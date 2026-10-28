@@ -1,0 +1,8 @@
+# Never commit recordings, exports, or verification reports.
+*.ogg
+*.opus
+*.oga
+*.zip
+export*/
+reports/
+__pycache__/

@@ -1,0 +1,2 @@
+# Keep the planning documents byte-for-byte: their SHA-256 fingerprints are cited.
+docs/** -text
