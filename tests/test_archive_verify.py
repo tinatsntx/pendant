@@ -40,7 +40,7 @@ def run(*argv) -> tuple[int, str]:
     out, err = io.StringIO(), io.StringIO()
     with redirect_stdout(out), redirect_stderr(err):
         status = av.main([str(a) for a in argv])
-    return status, out.getvalue()
+    return status, out.getvalue() + err.getvalue()
 
 
 LIFELOGS = {"data": {"lifelogs": [
@@ -152,6 +152,46 @@ class ScanTest(unittest.TestCase):
         # The scratch folder used for zip members is cleaned up.
         self.assertEqual(sorted(p.name for p in self.report.iterdir()),
                          ["manifest.json", "report.md"])
+
+    def test_missing_end_of_stream_is_grouped_as_one_warning_type(self):
+        for name in ("2026-10-01/a.ogg", "2026-10-02/b.ogg"):
+            target = self.export / "audio" / name
+            data = bytearray(target.read_bytes())
+            data[data.rfind(b"OggS") + 5] &= ~0x04  # clear the end-of-stream flag
+            target.write_bytes(bytes(data))
+        status, _ = run("scan", self.export, "--out", self.report, "--no-decode")
+        self.assertEqual(status, 0)
+        report = (self.report / "report.md").read_text()
+        self.assertIn("## Warnings by type", report)
+        self.assertIn("| stream # has no end-of-stream page | 2 |", report)
+        self.assertIn("decode check did not run", report)
+
+    def test_scratch_left_by_killed_run_is_removed(self):
+        stale = self.report / av.SCRATCH_NAME
+        stale.mkdir(parents=True)
+        (stale / av.SCRATCH_MARKER).write_text("")
+        (stale / "tmp123.ogg").write_bytes(b"leftover")
+        status, output = run("scan", self.export, "--out", self.report, "--no-decode")
+        self.assertEqual(status, 0)
+        self.assertFalse(stale.exists())
+        self.assertIn("removed temporary files", output)
+
+    def test_unmarked_scratch_folder_is_not_touched(self):
+        foreign = self.report / av.SCRATCH_NAME
+        foreign.mkdir(parents=True)
+        (foreign / "keep.txt").write_text("not ours")
+        status, _ = run("scan", self.export, "--out", self.report, "--no-decode")
+        self.assertEqual(status, 2)
+        self.assertTrue((foreign / "keep.txt").exists())
+
+    def test_old_version_temp_folder_is_reported_not_deleted(self):
+        legacy = self.report / "tmpqkxdem9y"
+        legacy.mkdir(parents=True)
+        (legacy / "tmptk0awhrr.ogg").write_bytes(b"leftover")
+        status, output = run("scan", self.export, "--out", self.report, "--no-decode")
+        self.assertEqual(status, 0)
+        self.assertTrue((legacy / "tmptk0awhrr.ogg").exists())
+        self.assertIn("archive_verify 0.1.0", output)
 
     def test_report_inside_export_is_refused(self):
         status, _ = run("scan", self.export, "--out", self.export / "report")

@@ -39,8 +39,17 @@ import tempfile
 import zipfile
 from pathlib import Path
 
-TOOL_VERSION = "0.1.0"
+TOOL_VERSION = "0.2.0"
 CHUNK = 1024 * 1024
+SCRATCH_NAME = ".archive_verify-scratch"
+SCRATCH_MARKER = "CREATED_BY_ARCHIVE_VERIFY"
+# Scratch folders made by version 0.1.0 (tempfile names) inside a report folder.
+LEGACY_SCRATCH = re.compile(r"tmp[a-z0-9_]{8}")
+KNOWN_WARNINGS = {
+    "stream # has no end-of-stream page":
+        "Limitless writes every audio clip without a final end-of-stream marker. "
+        "When the full decode check passed, this is not a sign of damage.",
+}
 AUDIO_EXTS = {".ogg", ".opus", ".oga"}
 JSON_EXTS = {".json"}
 OPUS_RATE = 48000
@@ -361,6 +370,11 @@ def build_days(entries: list[dict]) -> dict[str, dict]:
     return dict(sorted(days.items()))
 
 
+def warning_kind(text: str) -> str:
+    """Group warnings that differ only in a stream serial number."""
+    return re.sub(r"0x[0-9a-f]+", "#", text)
+
+
 def write_report(out: Path, root: Path, entries: list[dict],
                  opts: argparse.Namespace) -> int:
     days = build_days(entries)
@@ -403,8 +417,23 @@ def write_report(out: Path, root: Path, entries: list[dict],
         lines += [f"- `{e['path']}`: " + "; ".join(e["errors"][:5]) for e in bad[:200]]
         lines.append("")
     if warn:
-        lines += ["## Warnings", ""]
-        lines += [f"- `{e['path']}`: " + "; ".join(e["warnings"][:5]) for e in warn[:200]]
+        kinds: dict[str, list[str]] = {}
+        for e in warn:
+            for w in e["warnings"]:
+                kinds.setdefault(warning_kind(w), []).append(e["path"])
+        lines += ["## Warnings by type", "",
+                  "Every file with each warning is listed in manifest.json.", "",
+                  "| Warning | Files | Example file |", "|---|---|---|"]
+        for kind, paths in sorted(kinds.items(), key=lambda kv: -len(kv[1])):
+            lines.append(f"| {kind} | {len(paths)} | `{paths[0]}` |")
+        lines.append("")
+        for kind in kinds:
+            if kind in KNOWN_WARNINGS:
+                note = KNOWN_WARNINGS[kind]
+                if not opts.ffmpeg:
+                    note += (" The decode check did not run this time, so a truncated"
+                             " file cannot be ruled out.")
+                lines += [f"- *{kind}*: {note}"]
         lines.append("")
     lines += ["## By day", "",
               "Durations are h:mm:ss. Record span is for information only: conversation"
@@ -437,6 +466,26 @@ def _is_within(child: Path, parent: Path) -> bool:
         return False
 
 
+def prepare_scratch(out: Path) -> Path | None:
+    """Make an empty scratch folder in `out` for zip members being decoded.
+
+    A folder left by a run that was killed is removed first, but only if it
+    carries this tool's marker file. Returns None for a folder that does not.
+    """
+    scratch = out / SCRATCH_NAME
+    if scratch.exists():
+        if not (scratch / SCRATCH_MARKER).is_file():
+            return None
+        shutil.rmtree(scratch)
+        print("note: removed temporary files left by an interrupted earlier run",
+              file=sys.stderr)
+    scratch.mkdir()
+    (scratch / SCRATCH_MARKER).write_text(
+        "Temporary copies of zip members, made while decoding. Safe to delete.\n",
+        encoding="utf-8")
+    return scratch
+
+
 def cmd_scan(opts: argparse.Namespace) -> int:
     root = Path(opts.export_dir).resolve()
     out = Path(opts.out).resolve()
@@ -454,20 +503,31 @@ def cmd_scan(opts: argparse.Namespace) -> int:
             print("warning: ffmpeg not found; only structure checks will run "
                   "(add --python-crc to verify page CRCs, slowly)", file=sys.stderr)
     out.mkdir(parents=True, exist_ok=True)
+    scratch = prepare_scratch(out)
+    if scratch is None:
+        print(f"error: {out / SCRATCH_NAME} exists but was not made by this tool; "
+              "move it aside and run again", file=sys.stderr)
+        return 2
+    for old in sorted(p for p in out.iterdir() if p.is_dir() and LEGACY_SCRATCH.fullmatch(p.name)):
+        print(f"note: {old} looks like temporary files left by archive_verify 0.1.0 "
+              "(copies of audio from the export). It was not touched; it is safe to delete.",
+              file=sys.stderr)
     files = sorted(p for p in root.rglob("*") if p.is_file())
     entries: list[dict] = []
-    with tempfile.TemporaryDirectory(dir=out) as scratch, \
-            concurrent.futures.ThreadPoolExecutor(max_workers=opts.jobs) as pool:
-        futures = {pool.submit(scan_file, root, p, opts, Path(scratch)): p for p in files}
-        for n, fut in enumerate(concurrent.futures.as_completed(futures), 1):
-            path = futures[fut]
-            try:
-                entries += fut.result()
-            except OSError as exc:
-                entry = _new_entry(path.relative_to(root).as_posix(), kind_of(path.name))
-                entry["errors"].append(f"unreadable: {exc}")
-                entries.append(entry)
-            print(f"[{n}/{len(files)}] {path.relative_to(root)}", file=sys.stderr)
+    try:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=opts.jobs) as pool:
+            futures = {pool.submit(scan_file, root, p, opts, scratch): p for p in files}
+            for n, fut in enumerate(concurrent.futures.as_completed(futures), 1):
+                path = futures[fut]
+                try:
+                    entries += fut.result()
+                except OSError as exc:
+                    entry = _new_entry(path.relative_to(root).as_posix(), kind_of(path.name))
+                    entry["errors"].append(f"unreadable: {exc}")
+                    entries.append(entry)
+                print(f"[{n}/{len(files)}] {path.relative_to(root)}", file=sys.stderr)
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
     entries.sort(key=lambda e: e["path"])
     status = write_report(out, root, entries, opts)
     print(f"{'PASS' if status == 0 else 'FAIL'}: report written to {out / 'report.md'}")
