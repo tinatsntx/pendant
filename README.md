@@ -8,6 +8,7 @@ The plans and reviews behind it are in [`docs/`](docs/):
 - `claude-plan-for-iris-review.md`: the review packet sent to Iris.
 - `claude-response-to-iris-round2.md`: Claude's round-2 response to Iris.
 - `limitless-web-app-map.md`: a map of the Limitless web app's screens, covering navigation and settings only.
+- `iphone-app-plan.md`: the plan for Codex to build the iPhone app, with gated milestones, copy-ready Codex prompts and Claude's Mac review checklist.
 
 ## `archive_verify.py`: check a Limitless data export before trusting it
 
