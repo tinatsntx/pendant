@@ -1,0 +1,478 @@
+import Foundation
+import XCTest
+@testable import PendantCore
+
+private func hex(_ string: String) -> Data {
+    var data = Data()
+    var cursor = string.startIndex
+    while cursor < string.endIndex {
+        let next = string.index(cursor, offsetBy: 2)
+        data.append(UInt8(string[cursor..<next], radix: 16)!)
+        cursor = next
+    }
+    return data
+}
+
+private func synthetic(_ index: UInt32, session: UInt32 = 7, packet: Data? = nil) -> Data {
+    let frame = packet ?? (Data([0xb8]) + Data(repeating: UInt8(index % 200), count: 39))
+    let audio = Wire.bytes(4, frame) + Wire.integer(11, 1)
+    let page = Wire.integer(1, 1_750_000_000_000) + Wire.bytes(3, Wire.integer(1, 0) + Wire.bytes(2, audio))
+    return Wire.integer(2, UInt64(session)) + Wire.integer(4, UInt64(index)) + Wire.integer(5, UInt64(index)) + Wire.bytes(6, page)
+}
+
+private func fixture(_ name: String) throws -> [String: Any] {
+    let url = Bundle.module.url(forResource: name, withExtension: "json", subdirectory: "Fixtures")!
+    return try JSONSerialization.jsonObject(with: Data(contentsOf: url)) as! [String: Any]
+}
+
+private final class TestFiles: DurableFiles {
+    let base = LocalFiles()
+    var fail: ((String, URL) throws -> Void)?
+    var after: ((String, URL) throws -> Void)?
+    func read(_ url: URL) throws -> Data { try fail?("read", url); return try base.read(url) }
+    func writeOnce(_ bytes: Data, to url: URL) throws { try fail?("write", url); try base.writeOnce(bytes, to: url); try after?("write", url) }
+    func append(_ bytes: Data, to url: URL) throws { try fail?("append", url); try base.append(bytes, to: url); try after?("append", url) }
+}
+
+private final class Rig {
+    let parent: URL
+    let root: URL
+    let backup: URL
+    let scope: PageScope
+    let files = TestFiles()
+    var archive: Archive
+    init() throws {
+        parent = FileManager.default.temporaryDirectory.appendingPathComponent("pendant-core-" + UUID().uuidString)
+        root = parent.appendingPathComponent("primary")
+        backup = parent.appendingPathComponent("backup")
+        try FileManager.default.createDirectory(at: backup, withIntermediateDirectories: true)
+        scope = try PageScope(device: "synthetic-device", session: 7, epoch: "epoch-one")
+        archive = try Archive(root: root, backupRoot: backup, files: files)
+    }
+    deinit { archive.close(); try? FileManager.default.removeItem(at: parent) }
+    func capture(_ index: UInt32, raw: Data? = nil) throws {
+        try archive.capture(storageBuffer: raw ?? synthetic(index), scope: scope, index: index, day: "2026-10-30")
+    }
+    func boundary(_ newest: UInt32, oldest: UInt32 = 0) -> AckBoundary {
+        archive.boundary(scope: scope, oldest: oldest, newest: newest)
+    }
+    func reopen() throws {
+        archive.close()
+        // Explicit simulated operator recovery, after the test has inspected the
+        // failure. Production never clears a stale/faulted writer lock itself.
+        let writerLock = root.appendingPathComponent(".writer-lock")
+        if FileManager.default.fileExists(atPath: writerLock.path) { try FileManager.default.removeItem(at: writerLock) }
+        archive = try Archive(root: root, backupRoot: backup, files: files)
+    }
+}
+
+final class WireTests: XCTestCase {
+    func testVarintRoundTripIncludingMaximumAndDataSlices() throws {
+        for value: UInt64 in [0, 1, 127, 128, 16384, UInt64(UInt32.max), UInt64.max] {
+            let encoded = Wire.varint(value)
+            var offset = 0
+            XCTAssertEqual(try Wire.readVarint(encoded, &offset), value)
+            XCTAssertEqual(offset, encoded.count)
+        }
+        let data = Data([0, 8, 42]).dropFirst()
+        XCTAssertEqual(try Wire.fields(data).first?.value, 42)
+    }
+
+    func testMalformedVarintsAndLengthsFailClosed() {
+        for data in [Data([0x80]), Data(repeating: 0xff, count: 10), Data([0x80, 0]),
+                     Data([0]), Data([0x0a, 0xff, 0x7f]), Data([0x0b])] {
+            XCTAssertThrowsError(try Wire.fields(data), "\(data as NSData)")
+        }
+    }
+
+    func testFragmentReorderingReplayAndConflicts() throws {
+        func packet(_ seq: UInt64, _ bytes: Data, count: UInt64 = 3) -> Data {
+            Wire.integer(1, 55) + Wire.integer(2, seq) + Wire.integer(3, count) + Wire.bytes(4, bytes)
+        }
+        var assembler = FragmentReassembler()
+        XCTAssertNil(try assembler.receive(packet(2, Data([3]))))
+        XCTAssertNil(try assembler.receive(packet(0, Data([1]))))
+        XCTAssertNil(try assembler.receive(packet(0, Data([1]))))
+        XCTAssertEqual(try assembler.receive(packet(1, Data([2]))), Data([1, 2, 3]))
+        XCTAssertNil(try assembler.receive(packet(0, Data([1]))))
+        XCTAssertThrowsError(try assembler.receive(packet(0, Data([9]))))
+        XCTAssertThrowsError(try assembler.receive(packet(1, Data([2]))))
+        XCTAssertThrowsError(try Fragment(packet: packet(3, Data())))
+        XCTAssertThrowsError(try Fragment(packet: packet(0, Data(), count: 0)))
+        XCTAssertThrowsError(try Fragment(packet: packet(0, Data(), count: 257)))
+    }
+
+    func testFragmentCountMismatchAndMessageCapacity() throws {
+        var assembler = FragmentReassembler()
+        func packet(_ index: UInt64, _ count: UInt64) -> Data {
+            Wire.integer(1, index) + Wire.integer(2, 0) + Wire.integer(3, count) + Wire.bytes(4, Data())
+        }
+        XCTAssertNil(try assembler.receive(packet(0, 2)))
+        XCTAssertThrowsError(try assembler.receive(packet(0, 3)))
+        for i: UInt64 in 1...64 { XCTAssertNil(try assembler.receive(packet(i, 2))) }
+        XCTAssertThrowsError(try assembler.receive(packet(65, 2)))
+    }
+
+    func testGoldenCommandVectorsExceptCompiledOutAck() throws {
+        let vectors = try fixture("encoders")["vectors"] as! [[String: Any]]
+        var checked = 0
+        for vector in vectors {
+            let name = vector["name"] as! String
+            if name.hasPrefix("msg7") { continue } // Negative compiler test covers this API.
+            let command: CommandPolicy
+            if name.hasPrefix("msg6") { command = .setTime(milliseconds: (vector["timestampMs"] as! NSNumber).uint64Value) }
+            else if name.hasPrefix("msg21") { command = .getStatus }
+            else { command = .downloadPages(batch: vector["batchMode"] as! Bool, realtime: vector["realTime"] as! Bool) }
+            XCTAssertEqual(try command.encode(messageIndex: (vector["messageIndex"] as! NSNumber).uint32Value,
+                                               requestID: (vector["requestId"] as! NSNumber).uint64Value), hex(vector["hex"] as! String))
+            checked += 1
+        }
+        XCTAssertEqual(checked, 6)
+        XCTAssertThrowsError(try CommandPolicy.getStatus.encode(messageIndex: 0, requestID: 0))
+        XCTAssertThrowsError(try CommandPolicy.downloadPages(batch: true, realtime: true).encode(messageIndex: 0, requestID: 1))
+    }
+
+    func testEveryGoldenReceiveFixtureAndConservativeRejection() throws {
+        let names = ["single_fragment_audio_page", "three_fragments_out_of_order", "diagnostic_page_no_audio",
+                     "nested_audio_containers", "invalid_toc_interleaved", "device_status", "truncated_trailing_field",
+                     "audio_page_zero_frames", "overflow_varint_length", "fixed64_fields_page", "unknown_wiretype_page"]
+        for name in names {
+            let vector = try fixture(name)
+            var assembler = FragmentReassembler()
+            var buffers: [Data] = []
+            var status: StorageState?
+            for string in vector["packets"] as! [String] {
+                let packet = hex(string)
+                if name == "truncated_trailing_field" {
+                    // Original Omi salvages a valid prefix of a malformed outer wrapper.
+                    // Production RX rejects it; still exercise the inner golden frame vectors.
+                    XCTAssertThrowsError(try assembler.receive(packet))
+                    let payload = Wire.prefix(packet).fields.first { $0.number == 4 }!.bytes!
+                    buffers += try FlashPage.storageBuffers(in: payload)
+                } else if let payload = try assembler.receive(packet) {
+                    buffers += try FlashPage.storageBuffers(in: payload)
+                    status = try? StorageState(payload: payload)
+                }
+            }
+            let pages = buffers.map { FlashPage(storageBuffer: $0) }
+            let expected = vector["expectedPages"] as! [[String: Any]]
+            if !expected.isEmpty {
+                XCTAssertEqual(pages.count, expected.count, name)
+                for (page, expected) in zip(pages, expected) {
+                    XCTAssertEqual(page.index, (expected["index"] as! NSNumber).uint32Value, name)
+                    XCTAssertEqual(page.session, (expected["session"] as! NSNumber).uint32Value, name)
+                    XCTAssertEqual(page.timestampMilliseconds, (expected["timestampMs"] as! NSNumber).uint64Value, name)
+                    XCTAssertEqual(page.frames, (expected["frames"] as! [String]).map(hex), name)
+                }
+            } else { XCTAssertTrue(pages.allSatisfy { $0.frames.isEmpty }, name) }
+            XCTAssertTrue(pages.allSatisfy { $0.classification != .audio }, "Ambiguous golden schema must block: \(name)")
+            if let expected = vector["expectedStorageState"] as? [String: Any] {
+                XCTAssertEqual(status?.oldest, (expected["oldest_flash_page"] as! NSNumber).uint32Value)
+                XCTAssertEqual(status?.newest, (expected["newest_flash_page"] as! NSNumber).uint32Value)
+                XCTAssertEqual(status?.session, (expected["current_storage_session"] as! NSNumber).uint32Value)
+                XCTAssertEqual(status?.freePages, (expected["free_capture_pages"] as! NSNumber).uint64Value)
+                XCTAssertEqual(status?.totalPages, (expected["total_capture_pages"] as! NSNumber).uint64Value)
+            }
+        }
+    }
+
+    func testKnownSchemaAndEncryptionAreNotConfusedWithHeuristics() throws {
+        let raw = synthetic(42)
+        let page = FlashPage(storageBuffer: raw)
+        XCTAssertEqual(page.raw, raw)
+        XCTAssertEqual(page.classification, .audio)
+        XCTAssertEqual(page.frames.count, 1)
+        let encrypted = Wire.bytes(3, Wire.bytes(2, Wire.bytes(13, Data(repeating: 0xff, count: 40))))
+        let storage = Wire.integer(2, 7) + Wire.integer(5, 42) + Wire.bytes(6, encrypted)
+        XCTAssertEqual(FlashPage(storageBuffer: storage).classification, .suspectedEncrypted)
+        XCTAssertNotEqual(FlashPage(storageBuffer: synthetic(1, packet: Data([0xb0]) + Data(repeating: 0, count: 39))).classification, .audio)
+        let unknown = raw + Wire.integer(99, 1)
+        XCTAssertEqual(FlashPage(storageBuffer: unknown).classification, .unverified)
+        XCTAssertNotEqual(FlashPage(storageBuffer: raw + Wire.integer(4, 99)).classification, .audio)
+        XCTAssertNotEqual(FlashPage(storageBuffer: raw + Wire.bytes(3, Data([1]))).classification, .audio)
+    }
+}
+
+final class ArchiveTests: XCTestCase {
+    func testContiguousBoundaryStartsAtDeviceOldestAndSurvivesRestart() throws {
+        let r = try Rig()
+        try r.capture(12); try r.capture(10)
+        XCTAssertEqual(r.boundary(12, oldest: 10).token?.upTo, 10)
+        XCTAssertEqual(r.boundary(12, oldest: 10).blockedBy, .missing(11))
+        try r.capture(11)
+        XCTAssertEqual(r.boundary(12, oldest: 10).token?.upTo, 12)
+        XCTAssertNil(r.boundary(12, oldest: 10).blockedBy)
+        try r.reopen()
+        XCTAssertEqual(r.boundary(12, oldest: 10).token?.upTo, 12)
+        XCTAssertNil(r.boundary(12).token)
+    }
+
+    func testEveryUnsafePageBlocksWhileRawBytesRemain() throws {
+        let malformed = Data([0xff, 0xff])
+        let empty = Wire.integer(2, 7) + Wire.integer(5, 1) + Wire.bytes(6, Wire.integer(1, 500))
+        let encryptedPage = Wire.integer(1, 500) + Wire.bytes(3, Wire.bytes(2, Wire.bytes(13, Data(repeating: 1, count: 40))))
+        let encrypted = Wire.integer(2, 7) + Wire.integer(5, 1) + Wire.bytes(6, encryptedPage)
+        let unknown = synthetic(1) + Wire.integer(90, 2)
+        let highEntropy = Wire.integer(2, 7) + Wire.integer(5, 1) + Wire.bytes(6, Data((0..<1024).map { UInt8($0 % 256) }))
+        for raw in [malformed, empty, encrypted, unknown, highEntropy] {
+            let r = try Rig()
+            try r.capture(0); try r.capture(1, raw: raw); try r.capture(2)
+            XCTAssertEqual(r.boundary(2).token?.upTo, 0)
+            XCTAssertNotNil(r.boundary(2).blockedBy)
+            XCTAssertEqual(r.archive.entries.count, 3)
+            let entry = r.archive.entries[1]
+            XCTAssertTrue(entry.verified)
+            XCTAssertFalse(entry.ackable)
+            XCTAssertEqual(try Data(contentsOf: r.root.appendingPathComponent(entry.rawPath)), raw)
+        }
+    }
+
+    func testIdenticalReplayIsIdempotentAndConflictIsPermanent() throws {
+        let r = try Rig()
+        try r.capture(0); try r.capture(0)
+        XCTAssertEqual(r.archive.entries.count, 1)
+        XCTAssertThrowsError(try r.capture(0, raw: synthetic(0, packet: Data([0xf8]) + Data(repeating: 8, count: 39))))
+        XCTAssertNil(r.boundary(0).token)
+        try r.reopen()
+        XCTAssertNil(r.boundary(0).token)
+        XCTAssertEqual(try Data(contentsOf: r.root.appendingPathComponent(r.archive.entries[0].rawPath)), synthetic(0))
+    }
+
+    func testSessionEpochAndDeviceIsolationAndWrapFailClosed() throws {
+        let r = try Rig()
+        try r.capture(UInt32.max)
+        XCTAssertEqual(r.boundary(UInt32.max, oldest: UInt32.max).token?.upTo, UInt32.max)
+        XCTAssertEqual(r.boundary(0, oldest: UInt32.max).blockedBy, .wrapOrInvalidRange)
+        for scope in [try PageScope(device: "other-device", session: 7, epoch: "epoch-one"),
+                      try PageScope(device: "synthetic-device", session: 8, epoch: "epoch-one"),
+                      try PageScope(device: "synthetic-device", session: 7, epoch: "epoch-two")] {
+            XCTAssertNil(r.archive.boundary(scope: scope, oldest: UInt32.max, newest: UInt32.max).token)
+        }
+        let nextEpoch = try PageScope(device: r.scope.device, session: 7, epoch: "epoch-two")
+        try r.archive.capture(storageBuffer: synthetic(0), scope: nextEpoch, index: 0, day: "2026-10-30")
+        XCTAssertEqual(r.archive.boundary(scope: nextEpoch, oldest: 0, newest: 0).token?.upTo, 0)
+        XCTAssertNil(r.boundary(0).token)
+    }
+
+    func testCrashAfterRawWriteBeforeLedgerCommitRequiresReplay() throws {
+        let r = try Rig()
+        r.files.fail = { operation, _ in if operation == "append" { throw CoreError.storageFailure } }
+        XCTAssertThrowsError(try r.capture(0))
+        XCTAssertTrue(r.archive.entries.isEmpty)
+        XCTAssertNil(r.boundary(0).token)
+        r.files.fail = nil
+        try r.reopen()
+        XCTAssertNil(r.boundary(0).token)
+        try r.capture(0)
+        XCTAssertEqual(r.boundary(0).token?.upTo, 0)
+    }
+
+    func testPartialLedgerLineStopsRecoveryAndNeverTruncatesEvidence() throws {
+        let r = try Rig()
+        try r.capture(0)
+        r.archive.close()
+        let url = r.root.appendingPathComponent("ledger/ledger.jsonl")
+        let original = try Data(contentsOf: url)
+        let broken = original + Data("{\"partial\":".utf8)
+        try broken.write(to: url)
+        XCTAssertThrowsError(try Archive(root: r.root, backupRoot: r.backup))
+        XCTAssertEqual(try Data(contentsOf: url), broken)
+    }
+
+    func testInjectedInterruptionsAtDurabilityStagesRecoverConservatively() throws {
+        for stage in ["primary", "backup", "ledger"] {
+            let r = try Rig()
+            r.files.after = { operation, url in
+                if (stage == "primary" && operation == "write" && url.path.hasPrefix(r.root.path)) ||
+                   (stage == "backup" && operation == "write" && url.path.hasPrefix(r.backup.path)) ||
+                   (stage == "ledger" && operation == "append") { throw CoreError.storageFailure }
+            }
+            XCTAssertThrowsError(try r.capture(0))
+            XCTAssertNil(r.boundary(0).token)
+            r.files.after = nil
+            try r.reopen()
+            if stage == "ledger" { XCTAssertEqual(r.boundary(0).token?.upTo, 0) }
+            else { XCTAssertNil(r.boundary(0).token) }
+            try r.capture(0)
+            XCTAssertEqual(r.boundary(0).token?.upTo, 0)
+        }
+    }
+
+    func testScopeDirectoryNamesCannotAliasAndStaleWriterLockBlocks() throws {
+        let one = try PageScope(device: "foo-7", session: 7, epoch: "one")
+        let two = try PageScope(device: "foo", session: 7, epoch: "7-one")
+        XCTAssertNotEqual(one.directoryName, two.directoryName)
+        let r = try Rig()
+        r.archive.close()
+        try FileManager.default.createDirectory(at: r.root.appendingPathComponent(".writer-lock"), withIntermediateDirectories: false)
+        XCTAssertThrowsError(try Archive(root: r.root, backupRoot: r.backup))
+    }
+
+    func testFaultedWriterKeepsDurableLockEvenIfConflictEvidenceCannotBeWritten() throws {
+        let r = try Rig()
+        try r.capture(0)
+        r.files.fail = { operation, url in
+            if operation == "write" && url.path.contains("/quarantine/") { throw CocoaError(.fileWriteOutOfSpace) }
+        }
+        XCTAssertThrowsError(try r.capture(0, raw: synthetic(0, packet: Data([0xf8]) + Data(repeating: 5, count: 39))))
+        r.archive.close()
+        r.files.fail = nil
+        XCTAssertTrue(FileManager.default.fileExists(atPath: r.root.appendingPathComponent(".writer-lock").path))
+        XCTAssertThrowsError(try Archive(root: r.root, backupRoot: r.backup))
+    }
+
+    func testCorruptRawBackupAndLedgerAreDetectedAtBoundary() throws {
+        for target in ["primary", "backup", "ledger"] {
+            let r = try Rig()
+            try r.capture(0)
+            let entry = r.archive.entries[0]
+            let url = target == "ledger" ? r.root.appendingPathComponent("ledger/ledger.jsonl") :
+                (target == "primary" ? r.root : r.backup).appendingPathComponent(entry.rawPath)
+            try Data("damaged".utf8).write(to: url)
+            XCTAssertNil(r.boundary(0).token, target)
+        }
+    }
+
+    func testBackupDisappearsOrWasNeverConfigured() throws {
+        let r = try Rig()
+        try r.capture(0)
+        try FileManager.default.moveItem(at: r.backup, to: r.parent.appendingPathComponent("unmounted"))
+        XCTAssertNil(r.boundary(0).token)
+        XCTAssertThrowsError(try r.capture(1))
+        r.archive.close()
+        let withoutBackup = try Archive(root: r.parent.appendingPathComponent("no-backup"), backupRoot: nil)
+        defer { withoutBackup.close() }
+        try withoutBackup.capture(storageBuffer: synthetic(0), scope: r.scope, index: 0, day: "2026-10-30")
+        XCTAssertEqual(withoutBackup.boundary(scope: r.scope, oldest: 0, newest: 0).blockedBy, .backupUnavailable(0))
+    }
+
+    func testFullDiskLockedFilesAndReadbackFailureNeverCommitOrAdvance() throws {
+        for mode in ["disk", "locked", "readback", "backup"] {
+            let r = try Rig()
+            r.files.fail = { operation, url in
+                if mode == "disk" && operation == "write" { throw CocoaError(.fileWriteOutOfSpace) }
+                if mode == "locked" && operation == "append" { throw CocoaError(.fileWriteNoPermission) }
+                if mode == "readback" && operation == "read" && url.pathExtension == "page" { throw CocoaError(.fileReadNoPermission) }
+                if mode == "backup" && operation == "write" && url.path.hasPrefix(r.backup.path) { throw CoreError.storageFailure }
+            }
+            XCTAssertThrowsError(try r.capture(0), mode)
+            XCTAssertNil(r.boundary(0).token, mode)
+            XCTAssertTrue(r.archive.entries.isEmpty, mode)
+            r.files.fail = nil
+        }
+    }
+
+    func testPathTraversalSymlinksIdentityMismatchAndSecondWriterFailClosed() throws {
+        let r = try Rig()
+        XCTAssertThrowsError(try PageScope(device: "../outside", session: 7, epoch: "one"))
+        XCTAssertThrowsError(try PageScope(device: "a", session: 7, epoch: ".."))
+        XCTAssertThrowsError(try Archive(root: r.root, backupRoot: r.backup))
+        XCTAssertThrowsError(try Archive(root: r.parent.appendingPathComponent("nested"),
+                                        backupRoot: r.parent.appendingPathComponent("nested/backup")))
+        XCTAssertThrowsError(try r.archive.capture(storageBuffer: synthetic(0), scope: r.scope, index: 0, day: "2026-02-30"))
+        try r.capture(0, raw: synthetic(0, session: 8))
+        XCTAssertNil(r.boundary(0).token)
+        let link = r.parent.appendingPathComponent("alias")
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: r.root)
+        XCTAssertThrowsError(try Archive(root: link, backupRoot: r.backup))
+    }
+
+    func testTenThousandPageSyntheticRunNeverCrossesUnverifiedGap() throws {
+        let r = try Rig()
+        let gap: UInt32 = 5_013
+        // Reverse delivery exercises reordering, rather than a max(index) watermark.
+        for index in (UInt32(0)..<10_000).reversed() where index != gap { try r.capture(index) }
+        XCTAssertEqual(r.archive.entries.count, 9_999)
+        let boundary = r.boundary(9_999)
+        XCTAssertEqual(boundary.token?.upTo, gap - 1)
+        XCTAssertEqual(boundary.blockedBy, .missing(gap))
+        let verified = Set(r.archive.entries.filter { $0.verified && $0.ackable && $0.backupVerified }.map(\.index))
+        for index in UInt32(0)...boundary.token!.upTo { XCTAssertTrue(verified.contains(index)) }
+        try r.capture(gap)
+        XCTAssertEqual(r.archive.entries.count, 10_000)
+        XCTAssertEqual(r.boundary(9_999).token?.upTo, 9_999)
+        // No ACK bytes exist in this build; boundary tokens are logical test output only.
+    }
+}
+
+final class FormatAndSafetyTests: XCTestCase {
+    private var packageRoot: URL { URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent() }
+
+    func testSHA256PublishedVectors() {
+        XCTAssertEqual(SHA256.hex(Data()), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+        XCTAssertEqual(SHA256.hex(Data("abc".utf8)), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+        XCTAssertEqual(SHA256.hex(Data(repeating: 97, count: 1_000_000)), "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0")
+    }
+
+    func testOggLacingChecksumsGranulesAndOfflineSilenceOutput() throws {
+        let r = try Rig()
+        // RFC 6716's common 20 ms comfort-noise/silence packet; entirely synthetic.
+        let frames = [Data](repeating: Data([0xf8, 0xff, 0xfe]), count: 50)
+        let url = try r.archive.writeAudio(frames: frames, scope: r.scope, day: "2026-10-30", time: "140000", firstIndex: 0, lastIndex: 49)
+        let output = try Data(contentsOf: url)
+        XCTAssertEqual(Data(output[28..<36]), Data("OpusHead".utf8))
+        XCTAssertEqual(Data(output[36..<47]), Data([1, 1, 0, 0, 0x80, 0x3e, 0, 0, 0, 0, 0]))
+        try validateOgg(output, frameCount: 50)
+        for size in [254, 255, 256, 510, 1275] {
+            let packet = Data([0xb8]) + Data(repeating: 1, count: size - 1)
+            let data = try OggOpus.mux(frames: [packet])
+            try validateOgg(data, frameCount: 1)
+        }
+        XCTAssertThrowsError(try OggOpus.mux(frames: []))
+        XCTAssertThrowsError(try OggOpus.mux(frames: [Data([0xb0, 0, 0])]))
+        // Optional external integration runner uses the identical deterministic mux output.
+        if let destination = ProcessInfo.processInfo.environment["PENDANT_SYNTHETIC_OGG"] {
+            try output.write(to: URL(fileURLWithPath: destination), options: .withoutOverwriting)
+        }
+    }
+
+    private func validateOgg(_ data: Data, frameCount: Int) throws {
+        var offset = 0
+        var pageIndex = 0
+        while offset < data.count {
+            XCTAssertEqual(Data(data[offset..<offset + 4]), Data("OggS".utf8))
+            let count = Int(data[offset + 26])
+            let laces = Array(data[offset + 27..<offset + 27 + count])
+            let length = 27 + count + laces.reduce(0) { $0 + Int($1) }
+            var page = Data(data[offset..<offset + length])
+            func le(_ start: Int, _ count: Int) -> UInt64 { (0..<count).reduce(0) { $0 | UInt64(page[start + $1]) << (8 * $1) } }
+            XCTAssertEqual(le(18, 4), UInt64(pageIndex))
+            XCTAssertEqual(le(6, 8), pageIndex < 2 ? 0 : UInt64(pageIndex - 1) * 960)
+            XCTAssertEqual(page[5], pageIndex == 0 ? 2 : (pageIndex == frameCount + 1 ? 4 : 0))
+            XCTAssertLessThan(laces.last!, 255)
+            let saved = le(22, 4)
+            page.replaceSubrange(22..<26, with: [0, 0, 0, 0])
+            // Independent bitwise polynomial division, rather than calling the mux's CRC.
+            var polynomial: UInt64 = 0
+            for byte in page {
+                polynomial ^= UInt64(byte) << 24
+                for _ in 0..<8 {
+                    polynomial <<= 1
+                    if polynomial & 0x1_0000_0000 != 0 { polynomial ^= 0x1_04c11db7 }
+                }
+            }
+            XCTAssertEqual(UInt64(UInt32(truncatingIfNeeded: polynomial)), saved)
+            offset += length; pageIndex += 1
+        }
+        XCTAssertEqual(pageIndex, frameCount + 2)
+    }
+
+    func testSourcesHaveNoForbiddenCommandsNetworkingOrDependencies() throws {
+        let forbidden = ["UnpairBluetooth", "FactoryReset", "ClearPendantStorage", "ResetDevice", "SetServerPublicKey", "PerformFirmwareUpdate",
+                         "URLSession", "FoundationNetworking", "Network.framework", "import Network", "CoreBluetooth", "AccessorySetupKit", "http://", "https://"]
+        let sources = packageRoot.appendingPathComponent("Sources")
+        let enumerator = FileManager.default.enumerator(at: sources, includingPropertiesForKeys: nil)!
+        for case let file as URL in enumerator where file.pathExtension == "swift" {
+            let text = try String(contentsOf: file, encoding: .utf8)
+            for term in forbidden { XCTAssertFalse(text.contains(term), "\(file.lastPathComponent): \(term)") }
+            let opcode = #"(?:Wire\.(?:integer|bytes)\s*\(\s*(?:15|0x0[fF])\s*[,)]|case\s+\w+\s*=\s*(?:15|0x0[fF])\b)"#
+            XCTAssertNil(text.range(of: opcode, options: .regularExpression))
+            for line in text.split(separator: "\n") where line.hasPrefix("import ") { XCTAssertEqual(line, "import Foundation") }
+        }
+        let manifest = try String(contentsOf: packageRoot.appendingPathComponent("Package.swift"), encoding: .utf8)
+        XCTAssertFalse(manifest.contains(".package("))
+        let command = try String(contentsOf: sources.appendingPathComponent("PendantCore/CommandPolicy.swift"), encoding: .utf8)
+        XCTAssertTrue(command.contains("@available(*, unavailable"))
+        XCTAssertFalse(command.contains("Wire.bytes(7,"))
+    }
+}

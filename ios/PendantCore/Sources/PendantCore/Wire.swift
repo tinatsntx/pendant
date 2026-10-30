@@ -1,0 +1,155 @@
+import Foundation
+
+public enum CoreError: Error, Equatable {
+    case malformed, overflow, limit, conflict, invalidScope, unsafePath
+    case corruptLedger, storageFailure, archiveBusy, unsupportedAudio
+}
+
+/// A bounded protobuf wire subset, without a generated schema or external dependency.
+enum Wire {
+    struct Field: Equatable {
+        let number: UInt64
+        let value: UInt64?
+        let bytes: Data?
+        let type: UInt64
+    }
+
+    static func varint(_ value: UInt64) -> Data {
+        var v = value
+        var result = Data()
+        repeat {
+            let byte = UInt8(v & 0x7f)
+            v >>= 7
+            result.append(byte | (v == 0 ? 0 : 0x80))
+        } while v != 0
+        return result
+    }
+
+    static func readVarint(_ data: Data, _ offset: inout Int) throws -> UInt64 {
+        var value: UInt64 = 0
+        for n in 0..<10 {
+            guard offset < data.count else { throw CoreError.malformed }
+            let byte = data[data.startIndex + offset]
+            offset += 1
+            guard n != 9 || byte <= 1 else { throw CoreError.overflow }
+            value |= UInt64(byte & 0x7f) << (n * 7)
+            if byte & 0x80 == 0 {
+                guard n == 0 || byte != 0 else { throw CoreError.malformed }
+                return value
+            }
+        }
+        throw CoreError.overflow
+    }
+
+    static func integer(_ field: UInt64, _ value: UInt64) -> Data {
+        varint(field << 3) + varint(value)
+    }
+
+    static func bytes(_ field: UInt64, _ value: Data) -> Data {
+        varint((field << 3) | 2) + varint(UInt64(value.count)) + value
+    }
+
+    /// A partially parsed prefix is useful for salvage, but never implies ACK eligibility.
+    static func prefix(_ data: Data) -> (fields: [Field], complete: Bool) {
+        guard data.count <= 4 * 1024 * 1024 else { return ([], false) }
+        var fields: [Field] = []
+        var offset = 0
+        do {
+            while offset < data.count {
+                guard fields.count < 65_536 else { throw CoreError.limit }
+                let tag = try readVarint(data, &offset)
+                let number = tag >> 3
+                let type = tag & 7
+                guard number > 0, number <= 0x1fff_ffff else { throw CoreError.malformed }
+                switch type {
+                case 0:
+                    fields.append(Field(number: number, value: try readVarint(data, &offset), bytes: nil, type: type))
+                case 1, 2, 5:
+                    let count: Int
+                    if type == 2 {
+                        let length = try readVarint(data, &offset)
+                        guard length <= UInt64(data.count - offset) else { throw CoreError.malformed }
+                        count = Int(length)
+                    } else { count = type == 1 ? 8 : 4 }
+                    guard count <= data.count - offset else { throw CoreError.malformed }
+                    let start = data.startIndex + offset
+                    fields.append(Field(number: number, value: nil, bytes: Data(data[start..<start + count]), type: type))
+                    offset += count
+                default: throw CoreError.malformed
+                }
+            }
+            return (fields, true)
+        } catch { return (fields, false) }
+    }
+
+    static func fields(_ data: Data) throws -> [Field] {
+        let parsed = prefix(data)
+        guard parsed.complete else { throw CoreError.malformed }
+        return parsed.fields
+    }
+
+    static func unique(_ fields: [Field], _ number: UInt64) throws -> Field? {
+        let matches = fields.filter { $0.number == number }
+        guard matches.count <= 1 else { throw CoreError.conflict }
+        return matches.first
+    }
+}
+
+public struct Fragment: Equatable {
+    public let index: UInt32
+    public let sequence: Int
+    public let count: Int
+    public let payload: Data
+
+    // pendant-cli@5e0eace94042096a74944861cc4d60060cd3aa8f
+    // src/pendant_client/ble.py:14-25 (uint32 index; fields 1,2,3,4; zero-based sequence).
+    public init(packet: Data) throws {
+        let fields = try Wire.fields(packet)
+        guard fields.allSatisfy({ [1, 2, 3, 4].contains($0.number) }),
+              let index = try Wire.unique(fields, 1)?.value, index <= UInt32.max,
+              let sequence = try Wire.unique(fields, 2)?.value,
+              let count = try Wire.unique(fields, 3)?.value, count > 0, count <= 256,
+              sequence < count,
+              let payloadField = try Wire.unique(fields, 4), payloadField.type == 2,
+              let payload = payloadField.bytes, payload.count <= 65_536 else { throw CoreError.malformed }
+        self.index = UInt32(index)
+        self.sequence = Int(sequence)
+        self.count = Int(count)
+        self.payload = payload
+    }
+}
+
+/// One instance per explicitly scoped connection/epoch. Reset on a new connection.
+public struct FragmentReassembler {
+    private struct Group { let count: Int; var pieces: [Int: Data] = [:]; var size = 0 }
+    private var groups: [UInt32: Group] = [:]
+    private var poisoned: Set<UInt32> = []
+    public init() {}
+
+    public mutating func receive(_ packet: Data) throws -> Data? {
+        let fragment = try Fragment(packet: packet)
+        guard !poisoned.contains(fragment.index) else { throw CoreError.conflict }
+        if groups[fragment.index] == nil {
+            guard groups.count < 64 else { throw CoreError.limit }
+            groups[fragment.index] = Group(count: fragment.count)
+        }
+        var group = groups[fragment.index]!
+        if group.count != fragment.count ||
+            (group.pieces[fragment.sequence] != nil && group.pieces[fragment.sequence] != fragment.payload) {
+            groups.removeValue(forKey: fragment.index)
+            guard poisoned.count < 64 else { throw CoreError.limit }
+            poisoned.insert(fragment.index)
+            throw CoreError.conflict
+        }
+        if group.pieces[fragment.sequence] == nil {
+            guard group.size + fragment.payload.count <= 4 * 1024 * 1024 else { throw CoreError.limit }
+            group.pieces[fragment.sequence] = fragment.payload
+            group.size += fragment.payload.count
+        }
+        groups[fragment.index] = group
+        // pendant-cli@5e0eace94042096a74944861cc4d60060cd3aa8f ble.py:218-230.
+        guard group.pieces.count == group.count else { return nil }
+        groups.removeValue(forKey: fragment.index)
+        return (0..<group.count).reduce(into: Data()) { $0.append(group.pieces[$1]!) }
+    }
+}

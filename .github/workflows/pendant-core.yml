@@ -1,0 +1,29 @@
+name: PendantCore M0
+on:
+  pull_request:
+    branches: [main]
+    paths: ['ios/**', '.github/workflows/pendant-core.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pendant-core-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  synthetic-tests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    container:
+      image: swift:6.0-noble@sha256:1a1c10372d9c6c0ba9b6151085e0a26ee83a79968b3c738a47a70eac1a70bba4
+    defaults:
+      run:
+        working-directory: ios/PendantCore
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Build and test offline package (synthetic data only)
+        run: swift test
+      - name: Prove ACK and token creation are unavailable to clients
+        run: bash Scripts/check-api.sh

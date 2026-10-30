@@ -1,2 +1,6 @@
 # Keep the planning documents byte-for-byte: their SHA-256 fingerprints are cited.
 docs/** -text
+
+# Keep the Linux-tested Swift package and shell checks byte-stable on Windows.
+ios/** text eol=lf
+.github/workflows/pendant-core.yml text eol=lf

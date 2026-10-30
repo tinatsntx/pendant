@@ -1,0 +1,56 @@
+{
+  "repository": "BasedHardware/omi",
+  "revision": "fab07e226686d94f8ae506f5f83c64de947f53b6",
+  "path": "app/test/fixtures/limitless_golden",
+  "license": "MIT; see ios/NOTICE",
+  "fixtures": [
+    {
+      "file": "audio_page_zero_frames.json",
+      "gitBlobSHA": "b7b92588e1e86af6b26b18335748e0312d129cea"
+    },
+    {
+      "file": "device_status.json",
+      "gitBlobSHA": "88bd455536df7a84ee2bdb9aabd05d57995f0b84"
+    },
+    {
+      "file": "diagnostic_page_no_audio.json",
+      "gitBlobSHA": "8216b29df064d61a8141b4bfebec12a52661d059"
+    },
+    {
+      "file": "encoders.json",
+      "gitBlobSHA": "59c52adae2363825eed3e2df15eb31d4269b9a59"
+    },
+    {
+      "file": "fixed64_fields_page.json",
+      "gitBlobSHA": "24b8b9df387121378c698906a801c3746b5bbf85"
+    },
+    {
+      "file": "invalid_toc_interleaved.json",
+      "gitBlobSHA": "3796c3bd7a46dab2586c3e41db5246a8f46e63f8"
+    },
+    {
+      "file": "nested_audio_containers.json",
+      "gitBlobSHA": "aecfaa30e386e69e58b1561c0ba26a0afc186b3e"
+    },
+    {
+      "file": "overflow_varint_length.json",
+      "gitBlobSHA": "724684a12fc61362ec1c2d7063e77bb161541053"
+    },
+    {
+      "file": "single_fragment_audio_page.json",
+      "gitBlobSHA": "1357368d15cfa70e4b9b8cf0c5d093cdbd2d8a98"
+    },
+    {
+      "file": "three_fragments_out_of_order.json",
+      "gitBlobSHA": "bb0ee17aaf58aaa777161397dede5f6b2ea85b9e"
+    },
+    {
+      "file": "truncated_trailing_field.json",
+      "gitBlobSHA": "2cb2215a4bbd65b5afee06ae0b2d06efc5237f9e"
+    },
+    {
+      "file": "unknown_wiretype_page.json",
+      "gitBlobSHA": "d20ef2afc48b32f34ba986801a7804fb1c9a8a08"
+    }
+  ]
+}
