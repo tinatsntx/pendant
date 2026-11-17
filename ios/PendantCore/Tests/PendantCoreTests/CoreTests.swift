@@ -109,6 +109,57 @@ final class WireTests: XCTestCase {
         XCTAssertThrowsError(try assembler.receive(packet(65, 2)))
     }
 
+    func testOmittedFragmentSequenceDefaultsToZeroButRequiresValidEnvelope() throws {
+        let first = Wire.integer(1, 20) + Wire.integer(3, 2) + Wire.bytes(4, Data([1]))
+        let second = Wire.integer(1, 20) + Wire.integer(2, 1) + Wire.integer(3, 2) + Wire.bytes(4, Data([2]))
+        var reassembler = FragmentReassembler()
+        XCTAssertNil(try reassembler.receive(second))
+        XCTAssertEqual(try reassembler.receive(first), Data([1, 2]))
+        XCTAssertThrowsError(try Fragment(packet: first + Wire.bytes(2, Data([0]))))
+        XCTAssertThrowsError(try Fragment(packet: first + Wire.integer(2, 0) + Wire.integer(2, 0)))
+        XCTAssertThrowsError(try Fragment(packet: Wire.integer(3, 1) + Wire.bytes(4, Data([1]))))
+        XCTAssertThrowsError(try Fragment(packet: Wire.integer(1, 20) + Wire.bytes(4, Data([1]))))
+    }
+
+    func testStorageStatusDefaultsAndRejectsConflictingEnvelopes() throws {
+        let full = Wire.integer(1, 1) + Wire.integer(2, 9) + Wire.integer(3, 7) + Wire.integer(5, 100)
+        let direct = Wire.bytes(5, Wire.bytes(5, full))
+        let alternate = Wire.bytes(4, Wire.bytes(5, Wire.bytes(5, full)))
+        let status = try StorageState(payload: direct)
+        XCTAssertEqual(status.freePages, 0)
+        XCTAssertEqual(status.totalPages, 100)
+        XCTAssertEqual(status, try StorageState(payload: alternate))
+        let zero = try StorageState(payload: Wire.bytes(5, Wire.bytes(5, Wire.integer(5, 100))))
+        XCTAssertEqual(zero.oldest, 0)
+        XCTAssertEqual(zero.newest, 0)
+        XCTAssertEqual(zero.session, 0)
+        let other = Wire.integer(1, 4) + Wire.integer(2, 9) + Wire.integer(3, 8) + Wire.integer(5, 100)
+        let conflicting = Wire.bytes(4, Wire.bytes(5, Wire.bytes(5, other)))
+        for payload in [direct + conflicting, conflicting + direct, direct + alternate] {
+            XCTAssertThrowsError(try StorageState(payload: payload)) { error in
+                XCTAssertEqual(error as? CoreError, .conflict)
+            }
+        }
+        for value in [UInt64(Int32.max) + 1, UInt64(UInt32.max), UInt64.max] {
+            let badNewest = Wire.integer(2, value) + Wire.integer(5, 100)
+            XCTAssertThrowsError(try StorageState(payload: Wire.bytes(5, Wire.bytes(5, badNewest))))
+        }
+        let badFree = full + Wire.bytes(4, Data([0]))
+        XCTAssertThrowsError(try StorageState(payload: Wire.bytes(5, Wire.bytes(5, badFree))))
+        XCTAssertThrowsError(try StorageState(payload: Wire.bytes(5, Wire.bytes(5, Data()))))
+    }
+
+    func testFlashPageRejectsOutOfRangeSignedIdentity() {
+        let maximum = UInt32(Int32.max)
+        XCTAssertEqual(FlashPage(storageBuffer: synthetic(maximum, session: maximum)).index, maximum)
+        for raw in [synthetic(maximum + 1), synthetic(0, session: maximum + 1), synthetic(UInt32.max)] {
+            let page = FlashPage(storageBuffer: raw)
+            XCTAssertEqual(page.raw, raw)
+            XCTAssertNil(page.index)
+            XCTAssertEqual(page.classification, .malformed)
+        }
+    }
+
     func testGoldenCommandVectorsExceptCompiledOutAck() throws {
         let vectors = try fixture("encoders")["vectors"] as! [[String: Any]]
         var checked = 0
@@ -236,18 +287,29 @@ final class ArchiveTests: XCTestCase {
 
     func testSessionEpochAndDeviceIsolationAndWrapFailClosed() throws {
         let r = try Rig()
-        try r.capture(UInt32.max)
-        XCTAssertEqual(r.boundary(UInt32.max, oldest: UInt32.max).token?.upTo, UInt32.max)
-        XCTAssertEqual(r.boundary(0, oldest: UInt32.max).blockedBy, .wrapOrInvalidRange)
+        let last = UInt32(Int32.max)
+        try r.capture(last)
+        XCTAssertEqual(r.boundary(last, oldest: last).token?.upTo, last)
+        XCTAssertEqual(r.boundary(0, oldest: last).blockedBy, .wrapOrInvalidRange)
         for scope in [try PageScope(device: "other-device", session: 7, epoch: "epoch-one"),
                       try PageScope(device: "synthetic-device", session: 8, epoch: "epoch-one"),
                       try PageScope(device: "synthetic-device", session: 7, epoch: "epoch-two")] {
-            XCTAssertNil(r.archive.reverifyBoundary(scope: scope, oldest: UInt32.max, newest: UInt32.max).token)
+            XCTAssertNil(r.archive.reverifyBoundary(scope: scope, oldest: last, newest: last).token)
         }
         let nextEpoch = try PageScope(device: r.scope.device, session: 7, epoch: "epoch-two")
         try r.archive.capture(storageBuffer: synthetic(0), scope: nextEpoch, index: 0, day: "2026-10-30")
         XCTAssertEqual(r.archive.reverifyBoundary(scope: nextEpoch, oldest: 0, newest: 0).token?.upTo, 0)
         XCTAssertNil(r.boundary(0).token)
+    }
+
+    func testBoundaryArithmeticAtMaximumUnsignedIndex() throws {
+        let scope = try PageScope(device: "test-device", session: 7, epoch: "one")
+        let boundary = AckBoundary.evaluate(scope: scope, oldest: UInt32.max, newest: UInt32.max,
+                                            checkpoint: nil, issueToken: true) { index in
+            XCTAssertEqual(index, UInt32.max)
+            return nil
+        }
+        XCTAssertEqual(boundary.token?.upTo, UInt32.max)
     }
 
     func testFailedLedgerWriteStaysFaultedAcrossReopen() throws {

@@ -66,6 +66,7 @@ final class Ledger {
     }
 
     func close() throws {
+        try validateSegmentLengths()
         try seal(segment)
         try handle.close()
     }
@@ -81,9 +82,17 @@ final class Ledger {
     }
 
     func entry(_ scope: PageScope, _ index: UInt32) throws -> LedgerEntry? {
+        guard let location = try location(for: scope, index) else { return nil }
+        return try readEntry(at: location, scope: scope, index: index)
+    }
+
+    private func location(for scope: PageScope, _ index: UInt32) throws -> Location? {
         let pointer = lookup(scope, index)
         guard try LocalFiles.exists(pointer) else { return nil }
-        let location = try decoder.decode(Location.self, from: files.read(pointer))
+        return try decoder.decode(Location.self, from: files.read(pointer))
+    }
+
+    private func readEntry(at location: Location, scope: PageScope, index: UInt32) throws -> LedgerEntry {
         let name = location.segment
         guard name == "ledger.jsonl" || (name.hasSuffix(".jsonl") && UUID(uuidString: String(name.dropLast(6))) != nil),
               (1...Self.maximumRecordSize).contains(location.length) else { throw CoreError.corruptLedger }
@@ -126,33 +135,50 @@ final class Ledger {
         try forEachSegment { url in
             guard url.lastPathComponent != current else { return }
             let sealURL = url.appendingPathExtension("sealed")
-            if try LocalFiles.exists(sealURL) {
+            let sealed = try LocalFiles.exists(sealURL)
+            if sealed {
                 let length = try FileManager.default.attributesOfItem(atPath: url.path)[.size] as? NSNumber
                 guard let length, try files.read(sealURL) == Data(String(length.uint64Value).utf8) else {
                     throw CoreError.corruptLedger
                 }
-                return
+            } else {
+                try LocalFiles.checkPath(url)
+                let recoveringHandle = try FileHandle(forUpdating: url)
+                defer { try? recoveringHandle.close() }
+                try LocalFiles.sync(recoveringHandle)
             }
-            try LocalFiles.checkPath(url)
-            let recoveringHandle = try FileHandle(forUpdating: url)
-            defer { try? recoveringHandle.close() }
-            try LocalFiles.sync(recoveringHandle)
+            // A seal proves the expected length. The segment remains authoritative
+            // if a derived lookup file disappeared while the archive was closed.
             let torn = try Self.readRecords(url) { bytes, offset in
                 let recovered = try self.decode(bytes)
-                if let prior = try self.entry(recovered.scope, recovered.index) {
-                    guard prior.rawPath == recovered.rawPath, prior.sha256 == recovered.sha256 else {
-                        throw CoreError.conflict
-                    }
-                } else {
+                guard let location = try self.location(for: recovered.scope, recovered.index) else {
                     try self.publish(recovered, bytes: bytes, offset: offset, name: url.lastPathComponent)
+                    return
+                }
+                if location.segment == url.lastPathComponent && location.offset == offset {
+                    guard location.length == bytes.count, location.digest == SHA256.hex(bytes) else {
+                        throw CoreError.corruptLedger
+                    }
+                    return
+                }
+                // Legacy M0 may have duplicate rows for an identical raw page.
+                let prior = try self.readEntry(at: location, scope: recovered.scope, index: recovered.index)
+                guard prior.rawPath == recovered.rawPath, prior.sha256 == recovered.sha256 else {
+                    throw CoreError.conflict
                 }
             }
             if !torn.isEmpty {
                 // Keep the original segment so existing pointers remain valid.
                 let evidence = root.appendingPathComponent("recovery/ledger/\(url.lastPathComponent).torn")
-                try files.writeOnce(torn, to: evidence)
+                if sealed {
+                    guard try LocalFiles.exists(evidence), try files.read(evidence) == torn else {
+                        throw CoreError.corruptLedger
+                    }
+                } else {
+                    try files.writeOnce(torn, to: evidence)
+                }
             }
-            try seal(url)
+            if !sealed { try seal(url) }
         }
     }
 

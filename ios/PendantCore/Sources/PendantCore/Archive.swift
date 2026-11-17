@@ -355,22 +355,25 @@ public final class Archive {
         _ = try PageScope(device: receipt.scope.device, session: receipt.scope.session, epoch: receipt.scope.epoch)
         guard receipt.version == 1, receipt.firstIndex <= receipt.lastIndex else { throw CoreError.malformed }
         let indices = receipt.firstIndex...receipt.lastIndex
-        var digest = ExportReceipt.start(receipt.scope, first: receipt.firstIndex, last: receipt.lastIndex)
-        for index in indices {
-            guard let entry = try ledger.entry(receipt.scope, index) else { throw CoreError.malformed }
-            _ = try readVerified(entry, in: root)
-            digest = ExportReceipt.extend(digest, index: index, sha256: entry.sha256)
-        }
-        guard digest == receipt.rangeHash else { throw CoreError.malformed }
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.sortedKeys]
-        let receiptURL = root.appendingPathComponent("receipts/\(digest).json")
         do {
+            var digest = ExportReceipt.start(receipt.scope, first: receipt.firstIndex, last: receipt.lastIndex)
+            for index in indices {
+                guard let entry = try ledger.entry(receipt.scope, index) else { throw CoreError.malformed }
+                _ = try readVerified(entry, in: root)
+                digest = ExportReceipt.extend(digest, index: index, sha256: entry.sha256)
+            }
+            guard digest == receipt.rangeHash else { throw CoreError.malformed }
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.sortedKeys]
+            let receiptURL = root.appendingPathComponent("receipts/\(digest).json")
             try files.writeOnce(encoder.encode(receipt), to: receiptURL)
             for index in indices {
                 guard let entry = try ledger.entry(receipt.scope, index) else { throw CoreError.corruptLedger }
                 try files.writeOnce(Data(entry.sha256.utf8), to: receiptProof(entry))
             }
+        } catch CoreError.malformed {
+            // A gap or mismatched range digest means the incoming receipt is invalid.
+            throw CoreError.malformed
         } catch {
             handleFailure(error)
             throw error

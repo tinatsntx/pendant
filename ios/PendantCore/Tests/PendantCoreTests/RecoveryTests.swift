@@ -57,8 +57,10 @@ final class RecoveryTests: XCTestCase {
         }
         let receipt = ExportReceipt(scope: current, firstIndex: 0, lastIndex: 2, rangeHash: hash)
         XCTAssertThrowsError(try archive.importReceipt(receipt))
+        XCTAssertEqual(archive.state, .ready)
         try capture(archive, index: 1)
         XCTAssertThrowsError(try archive.importReceipt(.init(scope: current, firstIndex: 0, lastIndex: 2, rangeHash: "bad")))
+        XCTAssertEqual(archive.state, .ready)
         try archive.importReceipt(receipt)
         try archive.importReceipt(receipt)
         XCTAssertEqual(archive.reverifyBoundary(scope: current, oldest: 0, newest: 2).blockedBy, .decodeUnverified(0))
@@ -69,6 +71,43 @@ final class RecoveryTests: XCTestCase {
         XCTAssertEqual(preview.verifiedThrough, 2)
         XCTAssertNil(preview.token)
         XCTAssertEqual(reopened.reverifyBoundary(scope: current, oldest: 0, newest: 2).token?.upTo, 2)
+    }
+
+    func testReceiptImportFaultsTheArchiveWhenCommittedRawBytesAreDamaged() throws {
+        let sandbox = try sandbox()
+        let current = try scope()
+        let archive = try Archive(root: sandbox, backupRoot: nil)
+        try capture(archive, index: 0)
+        let entry = try XCTUnwrap(archive.entries.first)
+        let seed = ExportReceipt.start(current, first: 0, last: 0)
+        let hash = ExportReceipt.extend(seed, index: 0, sha256: entry.sha256)
+        try Data("damage".utf8).write(to: sandbox.appendingPathComponent(entry.rawPath))
+        let receipt = ExportReceipt(scope: current, firstIndex: 0, lastIndex: 0, rangeHash: hash)
+        XCTAssertThrowsError(try archive.importReceipt(receipt))
+        XCTAssertEqual(archive.state, .faulted(.integrity))
+        XCTAssertThrowsError(try capture(archive, index: 1))
+        archive.close()
+        XCTAssertEqual(try Archive(root: sandbox, backupRoot: nil).state, .faulted(.integrity))
+    }
+
+    func testSealedLedgerRebuildsMissingLookupFromCommittedDigest() throws {
+        let sandbox = try sandbox()
+        let current = try scope()
+        let archive = try Archive(root: sandbox, backupRoot: nil)
+        try capture(archive, index: 0)
+        let entry = try XCTUnwrap(archive.entries.first)
+        archive.close()
+        let lookup = sandbox.appendingPathComponent("ledger/index/\(current.directoryName)/0.json")
+        let originalLookup = try Data(contentsOf: lookup)
+        try FileManager.default.removeItem(at: lookup)
+        // The recovered index must derive from the committed segment, even when raw
+        // bytes are no longer trustworthy.
+        try Data("damage".utf8).write(to: sandbox.appendingPathComponent(entry.rawPath))
+        let reopened = try Archive(root: sandbox, backupRoot: nil)
+        XCTAssertEqual(reopened.entries, [entry])
+        XCTAssertEqual(try Data(contentsOf: lookup), originalLookup)
+        XCTAssertNil(reopened.reverifyBoundary(scope: current, oldest: 0, newest: 0).token)
+        XCTAssertEqual(reopened.state, .faulted(.integrity))
     }
 
     func testLegacyOrphansKeepTheirOriginalPathAndRequireMatchingReplay() throws {
