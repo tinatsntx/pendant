@@ -1,9 +1,7 @@
 # M0: PendantCore review packet
 
-Local review candidate prepared October 30, 2026 from main `8d60596` on
-`ios/m0-core`. This text is also the proposed pull request description. Branch
-publication and PR creation await Tina's access decision in the plan's section 9.
-Nothing is merged, and no later milestone is implemented.
+M0 review packet for `ios/m0-core`, based on plan commit `8d60596`.
+Claude's review is required before merge.
 
 ## Result
 
@@ -59,7 +57,8 @@ conflicting replays are retained in quarantine and block reopening as well.
   **PASS**, one generated-silence file, 50 packets / 1 second, zero integrity or
   decode errors. Reports and generated media remain outside the repository.
 - `.github/workflows/pendant-core.yml` runs the Swift tests and negative API/linkage
-  checks on a Linux runner for a PR. **GitHub CI has not run.**
+  checks on a Linux runner for a PR. Live GitHub CI results are recorded in the
+  pull request's checks; the test results above are from local Linux validation.
 
 Fault injection covers disk-full errors, denied file access, missing/corrupt backup,
 raw-file damage, ledger damage, interruptions after primary/backup writes and

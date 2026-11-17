@@ -12,8 +12,8 @@ bash Scripts/check-api.sh
 ```
 
 The Linux CI workflow uses the same pinned official Swift 6.0.3 container image
-tested locally. Publication and CI execution remain subject to Tina's branch/PR
-decision in the plan. No hardware access is involved in either command.
+tested locally. The M0 pull request shows the hosted CI results. Claude's review
+is required before merge. Both commands run entirely on synthetic data.
 
 ## Boundaries
 
