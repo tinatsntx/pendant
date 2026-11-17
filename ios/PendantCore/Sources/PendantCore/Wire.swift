@@ -93,6 +93,18 @@ enum Wire {
         guard matches.count <= 1 else { throw CoreError.conflict }
         return matches.first
     }
+
+    static func scalar(_ fields: [Field], _ number: UInt64, default fallback: UInt64) throws -> UInt64 {
+        guard let field = try unique(fields, number) else { return fallback }
+        guard let value = field.value else { throw CoreError.malformed }
+        return value
+    }
+
+    static func message(_ fields: [Field], _ number: UInt64) throws -> Data? {
+        guard let field = try unique(fields, number) else { return nil }
+        guard field.type == 2 else { throw CoreError.malformed }
+        return field.bytes
+    }
 }
 
 public struct Fragment: Equatable {
@@ -105,9 +117,11 @@ public struct Fragment: Equatable {
     // src/pendant_client/ble.py:14-25 (uint32 index; fields 1,2,3,4; zero-based sequence).
     public init(packet: Data) throws {
         let fields = try Wire.fields(packet)
+        // Both pinned readers default an absent sequence to zero (Omi:135-156,
+        // pendant-cli:190-204). An explicit field still needs a varint.
+        let sequence = try Wire.scalar(fields, 2, default: 0)
         guard fields.allSatisfy({ [1, 2, 3, 4].contains($0.number) }),
               let index = try Wire.unique(fields, 1)?.value, index <= UInt32.max,
-              let sequence = try Wire.unique(fields, 2)?.value,
               let count = try Wire.unique(fields, 3)?.value, count > 0, count <= 256,
               sequence < count,
               let payloadField = try Wire.unique(fields, 4), payloadField.type == 2,
