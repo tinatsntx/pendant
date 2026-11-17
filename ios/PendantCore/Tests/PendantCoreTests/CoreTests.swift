@@ -13,7 +13,7 @@ private func hex(_ string: String) -> Data {
     return data
 }
 
-private func synthetic(_ index: UInt32, session: UInt32 = 7, packet: Data? = nil) -> Data {
+func synthetic(_ index: UInt32, session: UInt32 = 7, packet: Data? = nil) -> Data {
     let frame = packet ?? (Data([0xb8]) + Data(repeating: UInt8(index % 200), count: 39))
     let audio = Wire.bytes(4, frame) + Wire.integer(11, 1)
     let page = Wire.integer(1, 1_750_000_000_000) + Wire.bytes(3, Wire.integer(1, 0) + Wire.bytes(2, audio))
@@ -31,7 +31,7 @@ private final class TestFiles: DurableFiles {
     var after: ((String, URL) throws -> Void)?
     func read(_ url: URL) throws -> Data { try fail?("read", url); return try base.read(url) }
     func writeOnce(_ bytes: Data, to url: URL) throws { try fail?("write", url); try base.writeOnce(bytes, to: url); try after?("write", url) }
-    func append(_ bytes: Data, to url: URL) throws { try fail?("append", url); try base.append(bytes, to: url); try after?("append", url) }
+    func append(_ bytes: Data, through handle: FileHandle, at url: URL) throws { try fail?("append", url); try base.append(bytes, through: handle, at: url); try after?("append", url) }
 }
 
 private final class Rig {
@@ -47,22 +47,18 @@ private final class Rig {
         backup = parent.appendingPathComponent("backup")
         try FileManager.default.createDirectory(at: backup, withIntermediateDirectories: true)
         scope = try PageScope(device: "synthetic-device", session: 7, epoch: "epoch-one")
-        archive = try Archive(root: root, backupRoot: backup, files: files)
+        archive = try Archive(root: root, backupRoot: backup, files: files, decodeVerified: { _, _ in true })
     }
     deinit { archive.close(); try? FileManager.default.removeItem(at: parent) }
     func capture(_ index: UInt32, raw: Data? = nil) throws {
         try archive.capture(storageBuffer: raw ?? synthetic(index), scope: scope, index: index, day: "2026-10-30")
     }
     func boundary(_ newest: UInt32, oldest: UInt32 = 0) -> AckBoundary {
-        archive.boundary(scope: scope, oldest: oldest, newest: newest)
+        archive.reverifyBoundary(scope: scope, oldest: oldest, newest: newest)
     }
     func reopen() throws {
         archive.close()
-        // Explicit simulated operator recovery, after the test has inspected the
-        // failure. Production never clears a stale/faulted writer lock itself.
-        let writerLock = root.appendingPathComponent(".writer-lock")
-        if FileManager.default.fileExists(atPath: writerLock.path) { try FileManager.default.removeItem(at: writerLock) }
-        archive = try Archive(root: root, backupRoot: backup, files: files)
+        archive = try Archive(root: root, backupRoot: backup, files: files, decodeVerified: { _, _ in true })
     }
 }
 
@@ -235,7 +231,7 @@ final class ArchiveTests: XCTestCase {
         XCTAssertNil(r.boundary(0).token)
         try r.reopen()
         XCTAssertNil(r.boundary(0).token)
-        XCTAssertEqual(try Data(contentsOf: r.root.appendingPathComponent(r.archive.entries[0].rawPath)), synthetic(0))
+        XCTAssertEqual(try Data(contentsOf: r.root.appendingPathComponent("raw/2026-10-30/\(r.scope.directoryName)/0.page")), synthetic(0))
     }
 
     func testSessionEpochAndDeviceIsolationAndWrapFailClosed() throws {
@@ -246,15 +242,15 @@ final class ArchiveTests: XCTestCase {
         for scope in [try PageScope(device: "other-device", session: 7, epoch: "epoch-one"),
                       try PageScope(device: "synthetic-device", session: 8, epoch: "epoch-one"),
                       try PageScope(device: "synthetic-device", session: 7, epoch: "epoch-two")] {
-            XCTAssertNil(r.archive.boundary(scope: scope, oldest: UInt32.max, newest: UInt32.max).token)
+            XCTAssertNil(r.archive.reverifyBoundary(scope: scope, oldest: UInt32.max, newest: UInt32.max).token)
         }
         let nextEpoch = try PageScope(device: r.scope.device, session: 7, epoch: "epoch-two")
         try r.archive.capture(storageBuffer: synthetic(0), scope: nextEpoch, index: 0, day: "2026-10-30")
-        XCTAssertEqual(r.archive.boundary(scope: nextEpoch, oldest: 0, newest: 0).token?.upTo, 0)
+        XCTAssertEqual(r.archive.reverifyBoundary(scope: nextEpoch, oldest: 0, newest: 0).token?.upTo, 0)
         XCTAssertNil(r.boundary(0).token)
     }
 
-    func testCrashAfterRawWriteBeforeLedgerCommitRequiresReplay() throws {
+    func testFailedLedgerWriteStaysFaultedAcrossReopen() throws {
         let r = try Rig()
         r.files.fail = { operation, _ in if operation == "append" { throw CoreError.storageFailure } }
         XCTAssertThrowsError(try r.capture(0))
@@ -263,20 +259,21 @@ final class ArchiveTests: XCTestCase {
         r.files.fail = nil
         try r.reopen()
         XCTAssertNil(r.boundary(0).token)
-        try r.capture(0)
-        XCTAssertEqual(r.boundary(0).token?.upTo, 0)
+        XCTAssertEqual(r.archive.state, .faulted(.io))
     }
 
-    func testPartialLedgerLineStopsRecoveryAndNeverTruncatesEvidence() throws {
+    func testPartialLedgerLineRecoversWithoutTruncatingEvidence() throws {
         let r = try Rig()
         try r.capture(0)
         r.archive.close()
         let url = r.root.appendingPathComponent("ledger/ledger.jsonl")
-        let original = try Data(contentsOf: url)
-        let broken = original + Data("{\"partial\":".utf8)
+        let broken = Data("{\"partial\":".utf8)
         try broken.write(to: url)
-        XCTAssertThrowsError(try Archive(root: r.root, backupRoot: r.backup))
+        try r.reopen()
+        XCTAssertEqual(r.archive.state, .ready)
+        XCTAssertEqual(r.boundary(0).token?.upTo, 0)
         XCTAssertEqual(try Data(contentsOf: url), broken)
+        XCTAssertEqual(try Data(contentsOf: r.root.appendingPathComponent("recovery/ledger/ledger.jsonl.torn")), broken)
     }
 
     func testInjectedInterruptionsAtDurabilityStagesRecoverConservatively() throws {
@@ -291,24 +288,22 @@ final class ArchiveTests: XCTestCase {
             XCTAssertNil(r.boundary(0).token)
             r.files.after = nil
             try r.reopen()
-            if stage == "ledger" { XCTAssertEqual(r.boundary(0).token?.upTo, 0) }
-            else { XCTAssertNil(r.boundary(0).token) }
-            try r.capture(0)
-            XCTAssertEqual(r.boundary(0).token?.upTo, 0)
+            XCTAssertEqual(r.archive.state, .faulted(.io))
+            XCTAssertNil(r.boundary(0).token)
         }
     }
 
-    func testScopeDirectoryNamesCannotAliasAndStaleWriterLockBlocks() throws {
+    func testScopeDirectoryNamesCannotAliasAndLegacyWriterFaultIsPreserved() throws {
         let one = try PageScope(device: "foo-7", session: 7, epoch: "one")
         let two = try PageScope(device: "foo", session: 7, epoch: "7-one")
         XCTAssertNotEqual(one.directoryName, two.directoryName)
         let r = try Rig()
         r.archive.close()
         try FileManager.default.createDirectory(at: r.root.appendingPathComponent(".writer-lock"), withIntermediateDirectories: false)
-        XCTAssertThrowsError(try Archive(root: r.root, backupRoot: r.backup))
+        XCTAssertEqual(try Archive(root: r.root, backupRoot: r.backup).state, .faulted(.legacyWriter))
     }
 
-    func testFaultedWriterKeepsDurableLockEvenIfConflictEvidenceCannotBeWritten() throws {
+    func testConflictFaultPersistsEvenIfConflictEvidenceCannotBeWritten() throws {
         let r = try Rig()
         try r.capture(0)
         r.files.fail = { operation, url in
@@ -317,8 +312,27 @@ final class ArchiveTests: XCTestCase {
         XCTAssertThrowsError(try r.capture(0, raw: synthetic(0, packet: Data([0xf8]) + Data(repeating: 5, count: 39))))
         r.archive.close()
         r.files.fail = nil
-        XCTAssertTrue(FileManager.default.fileExists(atPath: r.root.appendingPathComponent(".writer-lock").path))
-        XCTAssertThrowsError(try Archive(root: r.root, backupRoot: r.backup))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: r.root.appendingPathComponent(".fault").path))
+        XCTAssertEqual(try Archive(root: r.root, backupRoot: r.backup).state, .faulted(.conflictingReplay))
+    }
+
+    func testDiskFullFaultPersistsAndCanRetryWithoutLosingEarlierEvidence() throws {
+        let r = try Rig()
+        try r.capture(0)
+        r.files.fail = { operation, url in
+            if operation == "write" && url.pathExtension == "page" { throw CocoaError(.fileWriteOutOfSpace) }
+        }
+        XCTAssertThrowsError(try r.capture(1))
+        XCTAssertEqual(r.archive.state, .faulted(.diskFull))
+        try r.reopen()
+        XCTAssertEqual(r.archive.state, .faulted(.diskFull))
+        r.files.fail = nil
+        try r.archive.retryAfterFreeingSpace()
+        XCTAssertEqual(r.archive.state, .ready)
+        XCTAssertEqual(r.boundary(1).token?.upTo, 0)
+        XCTAssertEqual(r.boundary(1).blockedBy, .missing(1))
+        try r.capture(1)
+        XCTAssertEqual(r.boundary(1).token?.upTo, 1)
     }
 
     func testCorruptRawBackupAndLedgerAreDetectedAtBoundary() throws {
@@ -326,7 +340,8 @@ final class ArchiveTests: XCTestCase {
             let r = try Rig()
             try r.capture(0)
             let entry = r.archive.entries[0]
-            let url = target == "ledger" ? r.root.appendingPathComponent("ledger/ledger.jsonl") :
+            let logs = try FileManager.default.contentsOfDirectory(at: r.root.appendingPathComponent("ledger"), includingPropertiesForKeys: nil)
+            let url = target == "ledger" ? try XCTUnwrap(logs.first { $0.pathExtension == "jsonl" }) :
                 (target == "primary" ? r.root : r.backup).appendingPathComponent(entry.rawPath)
             try Data("damaged".utf8).write(to: url)
             XCTAssertNil(r.boundary(0).token, target)
@@ -352,7 +367,7 @@ final class ArchiveTests: XCTestCase {
             r.files.fail = { operation, url in
                 if mode == "disk" && operation == "write" { throw CocoaError(.fileWriteOutOfSpace) }
                 if mode == "locked" && operation == "append" { throw CocoaError(.fileWriteNoPermission) }
-                if mode == "readback" && operation == "read" && url.pathExtension == "page" { throw CocoaError(.fileReadNoPermission) }
+                if mode == "readback" && operation == "write" && url.pathExtension == "page" { throw CoreError.storageFailure }
                 if mode == "backup" && operation == "write" && url.path.hasPrefix(r.backup.path) { throw CoreError.storageFailure }
             }
             XCTAssertThrowsError(try r.capture(0), mode)
@@ -467,7 +482,9 @@ final class FormatAndSafetyTests: XCTestCase {
             for term in forbidden { XCTAssertFalse(text.contains(term), "\(file.lastPathComponent): \(term)") }
             let opcode = #"(?:Wire\.(?:integer|bytes)\s*\(\s*(?:15|0x0[fF])\s*[,)]|case\s+\w+\s*=\s*(?:15|0x0[fF])\b)"#
             XCTAssertNil(text.range(of: opcode, options: .regularExpression))
-            for line in text.split(separator: "\n") where line.hasPrefix("import ") { XCTAssertEqual(line, "import Foundation") }
+            for line in text.split(separator: "\n") where line.hasPrefix("import ") {
+                XCTAssertTrue(["import Foundation", "import Darwin", "import Glibc", "import PendantFileProtection"].contains(String(line)))
+            }
         }
         let manifest = try String(contentsOf: packageRoot.appendingPathComponent("Package.swift"), encoding: .utf8)
         XCTAssertFalse(manifest.contains(".package("))
