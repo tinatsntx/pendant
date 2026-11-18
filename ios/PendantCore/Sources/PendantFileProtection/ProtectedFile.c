@@ -2,7 +2,7 @@
 
 #if defined(__APPLE__)
 #include <TargetConditionals.h>
-#if TARGET_OS_IOS
+#if TARGET_OS_IOS && !TARGET_OS_SIMULATOR
 #include <fcntl.h>
 #include <sys/stat.h>
 

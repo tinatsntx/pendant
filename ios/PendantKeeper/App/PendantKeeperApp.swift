@@ -27,8 +27,8 @@ private struct TrialView: View {
                     .disabled(trial.running)
                     LabeledContent("Archive", value: trial.status)
                     LabeledContent("Committed pages", value: trial.snapshot.committedPages.formatted())
-                    if let observed = trial.snapshot.observedFileProtection {
-                        LabeledContent("Observed protection", value: observed)
+                    if !trial.snapshot.observedFileProtections.isEmpty {
+                        LabeledContent("Observed protection", value: trial.snapshot.observedFileProtections.joined(separator: ", "))
                     }
                     if trial.running {
                         Button("Stop test") { trial.stop() }
@@ -37,7 +37,7 @@ private struct TrialView: View {
                             .disabled(!trial.canCapture || !trial.protectedDataAvailable)
                     }
                     Button("Prepare USB export") { trial.export() }
-                        .disabled(trial.running || !trial.protectedDataAvailable)
+                        .disabled(!trial.canExport)
                     if let message = trial.message {
                         Text(message).foregroundStyle(.secondary)
                     }

@@ -1,5 +1,5 @@
 import Foundation
-#if os(iOS)
+#if os(iOS) && !targetEnvironment(simulator)
 import PendantFileProtection
 #endif
 #if canImport(Darwin)
@@ -34,7 +34,7 @@ final class LocalFiles: DurableFiles {
     }
 
     static func sync(_ handle: FileHandle) throws {
-        #if canImport(Darwin)
+        #if canImport(Darwin) && !targetEnvironment(simulator)
         while fcntl(handle.fileDescriptor, F_FULLFSYNC) != 0 {
             if errno != EINTR { throw posixError() }
         }
@@ -80,7 +80,9 @@ final class LocalFiles: DurableFiles {
 
     func create(_ url: URL) throws -> FileHandle {
         let fd: Int32
-        #if os(iOS)
+        // Simulator tests exercise the archive on the Mac's filesystem.
+        // File protection classes are measured on the physical iPhone.
+        #if os(iOS) && !targetEnvironment(simulator)
         fd = pendant_open_protected_file(url.path, protection == .completeUnlessOpen ? 1 : 0)
         #else
         fd = open(url.path, O_CREAT | O_EXCL | O_RDWR | O_CLOEXEC | O_NOFOLLOW, mode_t(S_IRUSR | S_IWUSR))

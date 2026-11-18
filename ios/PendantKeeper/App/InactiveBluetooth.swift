@@ -1,5 +1,6 @@
 import CoreBluetooth
 
+@MainActor
 enum InactiveBluetooth {
     // Protocol reference only. No central manager is constructed in M1.
     // pendant-cli@5e0eace94042096a74944861cc4d60060cd3aa8f
