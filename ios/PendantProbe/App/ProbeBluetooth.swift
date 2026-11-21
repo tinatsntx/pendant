@@ -161,8 +161,7 @@ final class ProbeBluetooth: NSObject, ProbeRadio, @preconcurrency CBCentralManag
         }
         let services = peripheral.services ?? []
         metadata.services = Array(Set(services.map { $0.uuid.uuidString })).sorted()
-        guard services.contains(where: { $0.uuid == pendantService }) else {
-            metadata.notes.append("The expected Pendant service was absent. No metadata was read.")
+        guard metadata.hasPendantService else {
             onEvent?(.readsFinished(metadata))
             return
         }
@@ -186,7 +185,7 @@ final class ProbeBluetooth: NSObject, ProbeRadio, @preconcurrency CBCentralManag
         guard active === peripheral, !isDisconnecting, let (reading, expected) = currentRead,
               service === expected, currentCharacteristic == nil else { return }
         if let error {
-            stopReads(after: error)
+            onEvent?(.failure("\(reading.label) characteristic discovery failed. \(error.localizedDescription)"))
             return
         }
         let matches = (service.characteristics ?? []).filter { $0.uuid == CBUUID(string: reading.characteristic) }
@@ -203,7 +202,7 @@ final class ProbeBluetooth: NSObject, ProbeRadio, @preconcurrency CBCentralManag
         guard active === peripheral, !isDisconnecting, characteristic === currentCharacteristic,
               let (reading, _) = currentRead else { return }
         if let error {
-            stopReads(after: error)
+            onEvent?(.failure("\(reading.label) read failed. \(error.localizedDescription)"))
             return
         }
         reading.record(characteristic.value, in: &metadata)
@@ -221,14 +220,6 @@ final class ProbeBluetooth: NSObject, ProbeRadio, @preconcurrency CBCentralManag
         let (reading, service) = pendingReads.removeFirst()
         currentRead = (reading, service)
         peripheral.discoverCharacteristics([CBUUID(string: reading.characteristic)], for: service)
-    }
-
-    private func stopReads(after error: Error) {
-        currentRead = nil
-        currentCharacteristic = nil
-        pendingReads.removeAll()
-        metadata.notes.append("Metadata reads stopped. \(error.localizedDescription)")
-        onEvent?(.readsFinished(metadata))
     }
 
     private func uuidStrings(_ value: Any?) -> [String] {

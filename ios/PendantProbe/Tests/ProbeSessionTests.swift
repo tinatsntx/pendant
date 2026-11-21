@@ -70,6 +70,22 @@ final class ProbeSessionTests: XCTestCase {
         XCTAssertEqual(session.report?.outcome, .failed)
     }
 
+    func testCompletedDiscoveryWithoutPendantServiceFailsAndRetainsServiceList() {
+        let candidate = makeCandidate(route: .alreadyConnected)
+        let radio = TestRadio(connected: [candidate])
+        let session = start(radio)
+        radio.emit(.ready)
+        session.choose(candidate.id)
+        let discovered = ProbeMetadata(services: ["180F", "180A"])
+        radio.emit(.readsFinished(discovered))
+        XCTAssertEqual(radio.calls.last, .disconnect)
+        radio.emit(.disconnected)
+        XCTAssertEqual(session.report?.metadata, discovered)
+        XCTAssertEqual(session.report?.outcome, .failed)
+        XCTAssertEqual(session.report?.reason, "The selected device did not expose the Pendant service.")
+        XCTAssertEqual(session.report?.disconnectConfirmed, true)
+    }
+
     func testScanTimeoutPreservesDiscoveredCandidateForSelection() async throws {
         let radio = TestRadio()
         let session = ProbeSession(makeRadio: { radio }, scanTimeout: .milliseconds(1))
@@ -114,6 +130,23 @@ final class ProbeSessionTests: XCTestCase {
         XCTAssertEqual(radio.calls, [.start, .retrieve, .stopScan, .connect(candidate.id), .disconnect, .shutdown])
     }
 
+    func testDisconnectFailurePreservesReadErrorAndObservedMetadata() throws {
+        let candidate = makeCandidate(route: .alreadyConnected)
+        let radio = TestRadio(connected: [candidate])
+        let session = start(radio)
+        radio.emit(.ready)
+        session.choose(candidate.id)
+        let observed = ProbeMetadata(services: [ProbeGATT.pendantService], batteryPercent: 55)
+        radio.emit(.readProgress(observed))
+        radio.emit(.failure("Firmware read failed."))
+        radio.emit(.failure("Bluetooth is off."))
+        let report = try XCTUnwrap(session.report)
+        XCTAssertEqual(report.outcome, .failed)
+        XCTAssertEqual(report.metadata, observed)
+        XCTAssertEqual(report.disconnectConfirmed, false)
+        XCTAssertEqual(report.reason, "Firmware read failed. Bluetooth is off.")
+    }
+
     func testReadTimeoutExportsOnlyMetadataReceivedBeforeDisconnect() async throws {
         let candidate = makeCandidate(route: .alreadyConnected)
         let radio = TestRadio(connected: [candidate])
@@ -147,7 +180,8 @@ final class ProbeSessionTests: XCTestCase {
         session.start(archiveAndSyncVerified: true, approved: true)
         radio.emit(.ready)
         session.choose(candidate.id)
-        radio.emit(.readsFinished(ProbeMetadata(batteryPercent: 12, firmwareRevision: "fixture")))
+        radio.emit(.readsFinished(ProbeMetadata(services: [ProbeGATT.pendantService],
+                                                batteryPercent: 12, firmwareRevision: "fixture")))
         try await wait(for: .finished, in: session)
         XCTAssertEqual(session.report?.outcome, .partial)
         XCTAssertEqual(session.report?.disconnectConfirmed, false)

@@ -5,8 +5,10 @@ It connects only after the operator selects a matching peripheral. It looks for
 already connected Pendants first and falls back to a service-filtered scan of up
 to 30 seconds. It discovers the service list, then reads Battery Level and
 Firmware Revision where the standard characteristics are readable. The app
-disconnects after the reads. The report records partial evidence, timeouts, or
-an unconfirmed disconnect.
+disconnects after the reads. A missing optional characteristic gives a partial
+result. A missing Pendant service or a Bluetooth read error fails the trial.
+The USB report retains the service list and values already observed, along with
+any error during disconnect.
 
 The build contains no PendantCore, characteristic writes, subscriptions,
 AccessorySetupKit, status query, audio download, or ACK path. The linkage build

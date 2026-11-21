@@ -30,6 +30,8 @@ struct ProbeMetadata: Codable, Equatable {
     var batteryPercent: Int?
     var firmwareRevision: String?
     var notes: [String] = []
+
+    var hasPendantService: Bool { services.contains(ProbeGATT.pendantService) }
 }
 
 struct ProbeReport: Codable, Equatable {
@@ -179,13 +181,16 @@ final class ProbeSession {
             self.metadata = metadata
         case .readsFinished(let metadata) where phase == .reading:
             self.metadata = metadata
+            guard metadata.hasPendantService else {
+                disconnect(.failed, reason: "The selected device did not expose the Pendant service.")
+                return
+            }
             let complete = metadata.batteryPercent != nil && metadata.firmwareRevision != nil
             disconnect(complete ? .passed : .partial, reason: nil)
         case .failure(let reason) where phase == .reading:
             disconnect(.failed, reason: reason)
         case .failure(let reason) where phase == .disconnecting:
-            finish(pendingOutcome == .passed ? .partial : pendingOutcome,
-                   reason: reason, disconnectConfirmed: false)
+            finishWithUnconfirmedDisconnect(reason)
         case .failure(let reason):
             finish(.failed, reason: reason)
         case .disconnected where phase == .disconnecting:
@@ -202,10 +207,14 @@ final class ProbeSession {
         pendingOutcome = outcome
         pendingReason = reason
         armDeadline(disconnectTimeout) {
-            let reason = [$0.pendingReason, "Disconnect could not be confirmed."].compactMap { $0 }.joined(separator: " ")
-            $0.finish(outcome == .passed ? .partial : outcome, reason: reason, disconnectConfirmed: false)
+            $0.finishWithUnconfirmedDisconnect("Disconnect could not be confirmed.")
         }
         radio?.disconnect()
+    }
+
+    private func finishWithUnconfirmedDisconnect(_ reason: String) {
+        let reasons = [pendingReason, reason].compactMap { $0 }.joined(separator: " ")
+        finish(pendingOutcome == .passed ? .partial : pendingOutcome, reason: reasons, disconnectConfirmed: false)
     }
 
     private func finish(_ outcome: ProbeReport.Outcome, reason: String?, disconnectConfirmed: Bool? = nil) {
