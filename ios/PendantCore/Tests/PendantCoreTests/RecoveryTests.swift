@@ -125,6 +125,53 @@ final class RecoveryTests: XCTestCase {
         XCTAssertEqual(archive.boundary(scope: current, oldest: 0, newest: 0).blockedBy, .backupUnavailable(0))
     }
 
+    func testRecoveryAfterOldMigrationMarkerFindsOrphanAndPreservesPendingEvidence() throws {
+        let root = try sandbox()
+        let current = try scope()
+        let path = "raw/2026-11-16/\(current.directoryName)/0.page"
+        let local = LocalFiles()
+        try local.writeOnce(synthetic(0), to: root.appendingPathComponent(path))
+        try local.writeOnce(Data("1".utf8), to: root.appendingPathComponent("ledger/.raw-layout"))
+        let evidence = root.appendingPathComponent("recovery/pending/.pending-saved")
+        try local.writeOnce(Data("saved".utf8), to: evidence)
+
+        let archive = try Archive(root: root, backupRoot: nil)
+        XCTAssertEqual(archive.state, .ready)
+        XCTAssertTrue(archive.entries.isEmpty)
+        archive.close()
+        let reopened = try Archive(root: root, backupRoot: nil)
+        let replay = Data("different bytes".utf8)
+        XCTAssertThrowsError(try reopened.capture(storageBuffer: replay, scope: current, index: 0, day: "2026-11-17")) {
+            XCTAssertEqual($0 as? CoreError, .conflict)
+        }
+        XCTAssertEqual(reopened.state, .faulted(.conflictingReplay))
+        XCTAssertTrue(reopened.entries.isEmpty)
+        XCTAssertEqual(try local.read(root.appendingPathComponent(path)), synthetic(0))
+        XCTAssertEqual(try local.read(evidence), Data("saved".utf8))
+        let quarantine = try FileManager.default.contentsOfDirectory(at: root.appendingPathComponent("quarantine"),
+                                                                     includingPropertiesForKeys: nil)
+        XCTAssertEqual(try quarantine.map(local.read), [replay])
+    }
+
+    func testRecoveryPreservesBothCopiesWhenOldMigrationRecordedADifferentDay() throws {
+        let root = try sandbox()
+        let current = try scope()
+        let original = "raw/2026-11-16/\(current.directoryName)/0.page"
+        let later = "raw/2026-11-17/\(current.directoryName)/0.page"
+        let local = LocalFiles()
+        try local.writeOnce(synthetic(0), to: root.appendingPathComponent(original))
+        try local.writeOnce(Data("later".utf8), to: root.appendingPathComponent(later))
+        let route = root.appendingPathComponent("ledger/locations/\(current.directoryName)/0.path")
+        try local.writeOnce(Data(later.utf8), to: route)
+        try local.writeOnce(Data("1".utf8), to: root.appendingPathComponent("ledger/.raw-layout"))
+
+        let archive = try Archive(root: root, backupRoot: nil)
+        XCTAssertEqual(archive.state, .faulted(.conflictingReplay))
+        XCTAssertEqual(try local.read(root.appendingPathComponent(original)), synthetic(0))
+        XCTAssertEqual(try local.read(root.appendingPathComponent(later)), Data("later".utf8))
+        XCTAssertEqual(try local.read(route), Data(later.utf8))
+    }
+
     func testMillionLedgerRowsStreamWithoutKeepingAHistoryInMemory() throws {
         let url = try sandbox().appendingPathComponent("million.jsonl")
         let log = try LocalFiles().create(url)

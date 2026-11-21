@@ -196,7 +196,9 @@ public final class Archive {
     }
 
     private func recoverRawLayout() throws {
-        let layout = root.appendingPathComponent("ledger/.raw-layout")
+        // The first migration could miss orphans when Foundation returned a different
+        // spelling of the archive root. Recheck those archives once under the writer lock.
+        let layout = root.appendingPathComponent("ledger/.raw-layout-v2")
         let migrate = try !LocalFiles.exists(layout)
         let recovery = root.appendingPathComponent("recovery/pending")
         var traversalError: Error?
@@ -208,7 +210,7 @@ public final class Archive {
             throw CoreError.storageFailure
         }
         for case let item as URL in enumerator {
-            if item.deletingLastPathComponent().path == root.path && item.lastPathComponent == "recovery" {
+            if item.lastPathComponent == "recovery" && enumerator.level == 1 {
                 enumerator.skipDescendants()
             } else if item.lastPathComponent.hasPrefix(".pending-") {
                 try LocalFiles.checkPath(item)
@@ -216,19 +218,20 @@ public final class Archive {
                 try FileManager.default.moveItem(at: item, to: recovery.appendingPathComponent(UUID().uuidString + "-" + item.lastPathComponent))
                 try LocalFiles.syncDirectory(recovery)
                 try LocalFiles.syncDirectory(item.deletingLastPathComponent())
-            } else if migrate && item.pathExtension == "page" && item.path.hasPrefix(root.path + "/raw/") {
-                let relative = String(item.path.dropFirst(root.path.count + 1))
-                let components = relative.split(separator: "/")
-                guard components.count == 4, Self.validDay(String(components[1])),
+            } else if migrate && item.pathExtension == "page" {
+                let components = Array(item.pathComponents.suffix(enumerator.level))
+                guard components.first == "raw" else { continue }
+                guard components.count == 4, Self.validDay(components[1]),
                       let index = UInt32(item.deletingPathExtension().lastPathComponent),
-                      components[3] == Substring("\(index).page") else { throw CoreError.corruptLedger }
+                      components[3] == "\(index).page" else { throw CoreError.corruptLedger }
                 try LocalFiles.checkPath(item)
                 let route = root.appendingPathComponent("ledger/locations/\(components[2])/\(index).path")
+                let relative = components.joined(separator: "/")
                 try files.writeOnce(Data(relative.utf8), to: route)
             }
         }
         if let traversalError { throw traversalError }
-        if migrate { try files.writeOnce(Data("1".utf8), to: layout) }
+        if migrate { try files.writeOnce(Data("2".utf8), to: layout) }
     }
 
     private func rawLocation(for scope: PageScope, index: UInt32, day: String) throws -> String {
