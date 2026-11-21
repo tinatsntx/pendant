@@ -2,7 +2,7 @@ import Foundation
 import XCTest
 @testable import PendantCore
 
-private func hex(_ string: String) -> Data {
+func hex(_ string: String) -> Data {
     var data = Data()
     var cursor = string.startIndex
     while cursor < string.endIndex {
@@ -20,7 +20,7 @@ func synthetic(_ index: UInt32, session: UInt32 = 7, packet: Data? = nil) -> Dat
     return Wire.integer(2, UInt64(session)) + Wire.integer(4, UInt64(index)) + Wire.integer(5, UInt64(index)) + Wire.bytes(6, page)
 }
 
-private func fixture(_ name: String) throws -> [String: Any] {
+func fixture(_ name: String) throws -> [String: Any] {
     let url = Bundle.module.url(forResource: name, withExtension: "json", subdirectory: "Fixtures")!
     return try JSONSerialization.jsonObject(with: Data(contentsOf: url)) as! [String: Any]
 }

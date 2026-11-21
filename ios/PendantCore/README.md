@@ -15,6 +15,13 @@ The Linux CI workflow uses the same pinned official Swift 6.0.3 container image
 tested locally. The pull request shows the hosted CI results. Claude's review
 is required before merge. Both commands run entirely on synthetic data.
 
+Run `swift test --filter DownloadReplayTests` for the M3 offline rehearsal.
+It receives three pinned fixture pages into separate archives, interrupts the
+second pass in the middle of a fragmented page, and replays the packets after
+reopening the archive. It checks the page indices and SHA-256 hashes from the
+files on disk. Whether a physical Pendant retains pages for a second download
+still requires a device trial.
+
 ## Boundaries
 
 - `CommandPolicy` encodes only clock time, storage status and download-mode
