@@ -8,6 +8,7 @@ public enum PageClassification: String, Codable, Sendable {
 /// Frames can be salvaged from an unsafe page; classification alone controls eligibility.
 public struct FlashPage {
     public let raw: Data
+    public private(set) var flashPageBytes: Data?
     public private(set) var index: UInt32?
     public private(set) var session: UInt32?
     public private(set) var timestampMilliseconds: UInt64?
@@ -29,6 +30,7 @@ public struct FlashPage {
             session = UInt32(s)
             guard let pageField = try Wire.unique(fields, 6), pageField.type == 2,
                   let page = pageField.bytes, !page.isEmpty else { return }
+            flashPageBytes = page
             let result = Wire.prefix(page)
             timestampMilliseconds = try Wire.unique(result.fields, 1)?.value
             var unknown = !result.complete || fields.contains {
@@ -89,6 +91,13 @@ public struct FlashPage {
         try Wire.fields(payload).filter { $0.number == 2 && $0.type == 2 }.compactMap(\.bytes)
     }
 
+    /// Inspect only the envelope identity before routing a batch frame. Do not parse historical flash content.
+    public static func trialIndex(of buffer: Data) throws -> UInt32 {
+        let fields = try Wire.fields(buffer)
+        guard let index = try Wire.unique(fields, 5)?.value, index <= UInt64(Int32.max) else { throw CoreError.malformed }
+        return UInt32(index)
+    }
+
     private static func extract(_ data: Data, depth: Int) -> (frames: [Data], complete: Bool) {
         guard depth < 8 else { return ([], false) }
         let parsed = Wire.prefix(data)
@@ -137,6 +146,30 @@ public struct StorageState: Equatable {
     public let totalPages: UInt64
 
     public init(payload: Data) throws {
+        let snapshot = try TrialStorageSnapshot(payload: payload)
+        guard let upper = UInt32(exactly: snapshot.newest) else { throw CoreError.malformed }
+        oldest = snapshot.oldest
+        newest = upper
+        session = snapshot.session
+        freePages = snapshot.freePages
+        totalPages = snapshot.totalPages
+    }
+}
+
+/// The signed newest index can be -1 before a first page exists.
+public struct TrialStorageSnapshot: Codable, Equatable {
+    public let oldest: UInt32
+    public let newest: Int64
+    public let session: UInt32
+    public let freePages: UInt64
+    public let totalPages: UInt64
+    public var isEmpty: Bool { newest < Int64(oldest) }
+
+    public static func fieldNumbers(in payload: Data) throws -> [UInt64] {
+        try Wire.fields(payload).map(\.number)
+    }
+
+    public init(payload: Data) throws {
         // Omi's fixture nests fields 4/5/5 (LimitlessProtocol.swift:429-502 at
         // fab07e226686d94f8ae506f5f83c64de947f53b6). pendant-cli's schema has
         // top-level field 5 (proto/server.proto:124-136 at 5e0eace94042096a74944861cc4d60060cd3aa8f).
@@ -162,10 +195,11 @@ public struct StorageState: Equatable {
         let sessionValue = try Wire.scalar(fields, 3, default: 0)
         let free = try Wire.scalar(fields, 4, default: 0)
         let total = try Wire.scalar(fields, 5, default: 0)
-        guard oldestValue <= UInt32.max, newestValue <= UInt64(Int32.max),
+        let signedNewest = Int64(bitPattern: newestValue)
+        guard oldestValue <= UInt32.max, (-1...Int64(Int32.max)).contains(signedNewest),
               sessionValue <= UInt32.max, total > 0, total <= UInt32.max,
               free <= total else { throw CoreError.malformed }
-        oldest = UInt32(oldestValue); newest = UInt32(newestValue); session = UInt32(sessionValue)
+        oldest = UInt32(oldestValue); newest = signedNewest; session = UInt32(sessionValue)
         freePages = free; totalPages = total
     }
 }

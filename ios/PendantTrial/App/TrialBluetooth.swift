@@ -1,0 +1,150 @@
+import CoreBluetooth
+import Foundation
+import PendantCore
+
+enum TrialCommand: String, CaseIterable {
+    case status, startBatch, stopBatch
+
+    func packet(index: UInt32) throws -> Data {
+        let command: CommandPolicy
+        switch self {
+        case .status: command = .getStatus
+        case .startBatch: command = .downloadPages(batch: true, realtime: false)
+        case .stopBatch: command = .downloadPages(batch: false, realtime: false)
+        }
+        return try command.encode(messageIndex: index, requestID: UInt64(index))
+    }
+}
+
+@MainActor
+final class TrialBluetooth: NSObject, @preconcurrency CBCentralManagerDelegate, @preconcurrency CBPeripheralDelegate {
+    enum Event {
+        case found(UUID, String), ready, payload(Data), wrote(TrialCommand), disconnected, failed(String)
+    }
+    var event: ((Event) -> Void)?
+    private let service = CBUUID(string: "632DE001-604C-446B-A80F-7963E950F3FB")
+    private let transmit = CBUUID(string: "632DE002-604C-446B-A80F-7963E950F3FB")
+    private let receive = CBUUID(string: "632DE003-604C-446B-A80F-7963E950F3FB")
+    private var central: CBCentralManager?
+    private var candidates: [UUID: CBPeripheral] = [:]
+    private var target: CBPeripheral?
+    private var tx: CBCharacteristic?
+    private var rx: CBCharacteristic?
+    private var assembler = FragmentReassembler()
+    private var index: UInt32 = 1
+    private var pending: [TrialCommand] = []
+    private var inboundBytes = 0
+    private var closing = false
+
+    func find() { central = CBCentralManager(delegate: self, queue: .main) }
+
+    func centralManagerDidUpdateState(_ central: CBCentralManager) {
+        if central.state == .unknown || central.state == .resetting { return }
+        guard central.state == .poweredOn else { event?(.failed("Bluetooth is unavailable (\(central.state.rawValue)).")); return }
+        guard target == nil, !closing else { return }
+        for p in central.retrieveConnectedPeripherals(withServices: [service]) { found(p) }
+        central.scanForPeripherals(withServices: [service])
+    }
+
+    private func found(_ p: CBPeripheral) {
+        guard target == nil, !closing else { return }
+        candidates[p.identifier] = p
+        event?(.found(p.identifier, p.name ?? "Pendant service"))
+    }
+
+    func centralManager(_ central: CBCentralManager, didDiscover peripheral: CBPeripheral,
+                        advertisementData: [String: Any], rssi RSSI: NSNumber) { found(peripheral) }
+
+    func connect(_ id: UUID) {
+        guard let p = candidates[id], let central else { event?(.failed("The selected Pendant is unavailable.")); return }
+        central.stopScan()
+        closing = false
+        pending = []
+        assembler = FragmentReassembler()
+        inboundBytes = 0
+        target = p
+        p.delegate = self
+        central.connect(p)
+    }
+
+    func centralManager(_ central: CBCentralManager, didConnect p: CBPeripheral) {
+        guard !closing, target === p else { return }
+        p.discoverServices([service])
+    }
+
+    func peripheral(_ p: CBPeripheral, didDiscoverServices error: Error?) {
+        guard !closing, target === p else { return }
+        let services = (p.services ?? []).filter { $0.uuid == service }
+        guard error == nil, services.count == 1 else { event?(.failed("Pendant service discovery failed.")); return }
+        p.discoverCharacteristics([transmit, receive], for: services[0])
+    }
+
+    func peripheral(_ p: CBPeripheral, didDiscoverCharacteristicsFor s: CBService, error: Error?) {
+        guard !closing, target === p, s.uuid == service else { return }
+        let t = (s.characteristics ?? []).filter { $0.uuid == transmit }
+        let r = (s.characteristics ?? []).filter { $0.uuid == receive }
+        guard error == nil, t.count == 1, r.count == 1, t[0].properties.contains(.write),
+              r[0].properties.contains(.notify) || r[0].properties.contains(.indicate) else {
+            event?(.failed("The expected Pendant command and notification characteristics are unavailable.")); return
+        }
+        tx = t[0]
+        rx = r[0]
+        p.setNotifyValue(true, for: r[0])
+    }
+
+    func peripheral(_ p: CBPeripheral, didUpdateNotificationStateFor c: CBCharacteristic, error: Error?) {
+        guard !closing, target === p, rx === c else { return }
+        guard error == nil, c.isNotifying else { event?(.failed("Pendant notifications unavailable.")); return }
+        event?(.ready)
+    }
+
+    func write(_ command: TrialCommand) throws {
+        guard !closing, let p = target, p.state == .connected, let tx, rx?.isNotifying == true,
+              index < UInt32.max, pending.count < 3 else { throw CoreError.conflict }
+        let data = try command.packet(index: index)
+        guard data.count <= p.maximumWriteValueLength(for: .withResponse) else { throw CoreError.limit }
+        index += 1
+        pending.append(command)
+        p.writeValue(data, for: tx, type: .withResponse)
+    }
+
+    func peripheral(_ p: CBPeripheral, didWriteValueFor c: CBCharacteristic, error: Error?) {
+        guard !closing, target === p, c === tx, !pending.isEmpty else { return }
+        let command = pending.removeFirst()
+        if let error { event?(.failed("Command \(command.rawValue) failed: \(error.localizedDescription)")); return }
+        event?(.wrote(command))
+    }
+
+    func peripheral(_ p: CBPeripheral, didUpdateValueFor c: CBCharacteristic, error: Error?) {
+        guard !closing, target === p, c === rx else { return }
+        guard error == nil, let bytes = c.value else { event?(.failed("Pendant notification failed.")); return }
+        inboundBytes += bytes.count
+        guard inboundBytes <= 20 * 1024 * 1024 else { event?(.failed("Trial receive limit reached.")); return }
+        do { if let message = try assembler.receive(bytes) { event?(.payload(message)) } }
+        catch { event?(.failed("Invalid Pendant fragment (\(error)).")) }
+    }
+
+    func disconnect() {
+        central?.stopScan()
+        closing = true
+        if let p = target, p.state != .disconnected { central?.cancelPeripheralConnection(p) }
+        else { clear(); event?(.disconnected) }
+    }
+    private func clear() {
+        target = nil
+        tx = nil
+        rx = nil
+        pending = []
+        assembler = FragmentReassembler()
+    }
+    func centralManager(_ central: CBCentralManager, didFailToConnect p: CBPeripheral, error: Error?) {
+        guard target === p else { return }
+        clear()
+        event?(.failed("Could not connect to the selected Pendant."))
+    }
+    func centralManager(_ central: CBCentralManager, didDisconnectPeripheral p: CBPeripheral, error: Error?) {
+        guard target === p else { return }
+        clear()
+        event?(.disconnected)
+    }
+}

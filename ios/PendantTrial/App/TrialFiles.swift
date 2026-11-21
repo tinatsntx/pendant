@@ -1,0 +1,121 @@
+import CryptoKit
+import Foundation
+import PendantCore
+
+struct Fingerprint: Codable, Equatable {
+    let session: UInt32
+    let index: UInt32
+    let bufferSHA256: String
+    let flashSHA256: String
+    let classification: String
+}
+
+struct TrialReport: Encodable {
+    let trial = UUID()
+    let started = Date()
+    var finished: Date?
+    var peripheral: String?
+    var result = "Preparing"
+    var snapshots: [TrialStorageSnapshot] = []
+    var commands: [String] = []
+    var expected: [UInt32] = []
+    var discardedBaseline: [[UInt32]] = [[], []]
+    var first: [Fingerprint] = []
+    var second: [Fingerprint] = []
+    var flashHashesMatch: Bool?
+    var bufferHashesMatch: Bool?
+}
+
+// Each connection writes its own archive. Reopen and hash the stored bytes before comparing.
+final class TrialFiles {
+    let folder: URL
+    private var archive: Archive?
+    private var passFolder: URL?
+    private var device = ""
+    private var day = ""
+    private var seen: [UInt32: Fingerprint] = [:]
+
+    init(id: UUID) throws {
+        folder = URL.documentsDirectory.appending(path: "Trial-" + id.uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false,
+            attributes: [.protectionKey: FileProtectionType.complete])
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        var url = folder
+        try url.setResourceValues(values)
+    }
+
+    func save(_ report: TrialReport) throws {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        encoder.dateEncodingStrategy = .iso8601
+        try encoder.encode(report).write(to: folder.appending(path: "report.json"),
+                                        options: [.atomic, .completeFileProtection])
+    }
+
+    func start(pass: Int, device: UUID) throws {
+        let root = folder.appending(path: "pass-\(pass)")
+        guard !FileManager.default.fileExists(atPath: root.path), archive == nil else { throw CoreError.conflict }
+        self.device = device.uuidString
+        day = String(ISO8601DateFormatter().string(from: Date()).prefix(10))
+        passFolder = root
+        seen = [:]
+        archive = try Archive(root: root, backupRoot: nil)
+    }
+
+    static func fingerprint(_ bytes: Data) throws -> Fingerprint {
+        let page = FlashPage(storageBuffer: bytes)
+        guard let index = page.index, let session = page.session, let flash = page.flashPageBytes else {
+            throw CoreError.malformed
+        }
+        func hash(_ data: Data) -> String {
+            CryptoKit.SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+        }
+        return Fingerprint(session: session, index: index, bufferSHA256: hash(bytes),
+                           flashSHA256: hash(flash), classification: page.classification.rawValue)
+    }
+
+    enum Capture: Equatable { case discarded(UInt32), stored(complete: Bool) }
+
+    func capture(_ bytes: Data, expected: Set<UInt32>, excluded: Set<UInt32> = []) throws -> Capture {
+        let index = try FlashPage.trialIndex(of: bytes)
+        guard !expected.contains(index) || !excluded.contains(index) else { throw CoreError.conflict }
+        if excluded.contains(index) { return .discarded(index) }
+        guard expected.contains(index) else { throw CoreError.invalidScope }
+        let mark = try Self.fingerprint(bytes)
+        guard let archive else { throw CoreError.invalidScope }
+        if let previous = seen[mark.index] {
+            guard previous == mark else { throw CoreError.conflict }
+        } else {
+            let scope = try PageScope(device: device, session: mark.session, epoch: "trial")
+            try archive.capture(storageBuffer: bytes, scope: scope, index: mark.index, day: day)
+            seen[mark.index] = mark
+        }
+        return .stored(complete: Set(seen.keys) == expected)
+    }
+
+    func finish() throws -> [Fingerprint] {
+        guard let passFolder else { return [] }
+        archive?.close()
+        archive = nil
+        self.passFolder = nil
+        let disk = try Archive(root: passFolder, backupRoot: nil)
+        defer { disk.close() }
+        var saved: [Fingerprint] = []
+        try disk.forEachEntry { entry in
+            let mark = try Self.fingerprint(Data(contentsOf: passFolder.appending(path: entry.rawPath)))
+            guard entry.sha256 == mark.bufferSHA256, seen[mark.index] == mark else { throw CoreError.conflict }
+            saved.append(mark)
+        }
+        guard saved.count == seen.count else { throw CoreError.conflict }
+        return saved.sorted { $0.index < $1.index }
+    }
+
+    static func compare(first: [Fingerprint], second: [Fingerprint], expected: [UInt32]) throws -> (flash: Bool, buffer: Bool) {
+        guard !expected.isEmpty, expected == Array(Set(expected)).sorted(),
+              first.map(\.index) == expected, second.map(\.index) == expected else { throw CoreError.conflict }
+        let pairs = zip(first, second)
+        return (pairs.allSatisfy { $0.session == $1.session && $0.flashSHA256 == $1.flashSHA256 },
+                pairs.allSatisfy { $0.session == $1.session && $0.bufferSHA256 == $1.bufferSHA256 })
+    }
+}
