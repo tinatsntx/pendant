@@ -7,7 +7,7 @@ final class TrialSession: ObservableObject {
     @Published private(set) var phase = Phase.idle
     @Published private(set) var message = "Pause recording and close Limitless before checking storage."
     @Published private(set) var names: [UUID: String] = [:]
-    private let radio = TrialBluetooth()
+    private let radio: any TrialRadio
     private var report = TrialReport()
     private var files: TrialFiles?
     private var selected: UUID?
@@ -24,7 +24,8 @@ final class TrialSession: ObservableObject {
     private var excluded: Set<UInt32> = []
     private let outsideLimit: Int64 = 32
 
-    init() {
+    init(radio: any TrialRadio = TrialBluetooth()) {
+        self.radio = radio
         if let id = TrialFiles.activeBatch, let prior = try? PreviousWindow(id: id), prior.interrupted {
             interruptedID = id
         } else { interruptedID = nil }
@@ -32,11 +33,11 @@ final class TrialSession: ObservableObject {
     }
 
     func find() {
-        guard phase == .idle else { return }
+        guard phase == .idle, interruptedID == nil else { return }
         do {
             files = try TrialFiles(id: report.trial)
             try status(.finding, "Choose your Pendant.")
-            radio.find()
+            radio.find(previous: nil)
             timeout(90)
         } catch { finish("Could not prepare trial files: \(error)") }
     }
@@ -48,7 +49,7 @@ final class TrialSession: ObservableObject {
     }
 
     func resume(_ id: UUID) {
-        guard phase == .idle else { return }
+        guard phase == .idle, interruptedID == nil || interruptedID == id else { return }
         do {
             let prior = try PreviousWindow(id: id)
             shouldStopPriorBatch = prior.interrupted
@@ -112,7 +113,10 @@ final class TrialSession: ObservableObject {
         // Log all attempted command writes, even if CoreBluetooth rejects the operation.
         report.commands.append("\(Date().ISO8601Format()) pass \(pass) \(command.rawValue)")
         try files?.save(report)
-        if command == .startBatch { try TrialFiles.markBatch(report.trial) }
+        if command == .startBatch {
+            try TrialFiles.markBatch(report.trial)
+            batchActive = true
+        }
         try radio.write(command)
     }
 
@@ -243,7 +247,6 @@ final class TrialSession: ObservableObject {
         isComplete = false
         try status(.receiving, "Downloading \(report.expected.count) test-window pages, pass \(pass) of 2.")
         timeout(80)
-        batchActive = true
         try send(.startBatch)
     }
 
@@ -275,13 +278,21 @@ final class TrialSession: ObservableObject {
                 }
             } catch { text += " Archive verification failed (\(error))." }
         }
-        if batchActive { text += " Batch-stop confirmation unavailable." }
-        report.finished = Date()
+        if batchActive {
+            text += " Batch-stop confirmation unavailable. Relaunch to resume the saved window."
+        } else {
+            report.finished = Date()
+        }
         report.result = text
         message = text
         do {
             try files?.save(report)
-            try TrialFiles.clearBatch(report.trial)
+            if !batchActive {
+                try TrialFiles.clearBatch(report.trial)
+                if let prior = report.resumedFrom, !shouldStopPriorBatch {
+                    try TrialFiles.clearBatch(prior)
+                }
+            }
         } catch { message += " Could not finish saving the trial state." }
     }
     private func timeout(_ seconds: UInt64) {

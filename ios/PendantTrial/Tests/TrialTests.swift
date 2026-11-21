@@ -4,6 +4,73 @@ import PendantCore
 @testable import PendantTrial
 
 final class TrialTests: XCTestCase {
+    @MainActor
+    func testUnconfirmedBatchStopSurvivesRelaunchAndRequiresCleanup() throws {
+        try XCTSkipIf(TrialFiles.activeBatch != nil, "The app already has an interrupted hardware trial.")
+        let device = UUID()
+        let radio = RecordingRadio()
+        let trial = TrialSession(radio: radio)
+        trial.find()
+        radio.event?(.found(device, "Test Pendant"))
+        trial.choose(device)
+        radio.event?(.ready)
+        func status(_ newest: UInt8) -> Data {
+            Data([42, 12, 42, 10, 8, 10, 16, newest, 24, 3, 32, 8, 40, 20])
+        }
+        radio.event?(.payload(status(9)))
+        XCTAssertEqual(trial.phase, .record)
+        trial.recorded()
+        radio.event?(.ready)
+        radio.event?(.payload(status(12)))
+        XCTAssertEqual(trial.phase, .receiving)
+        radio.event?(.payload(Data([18, 8, 16, 3, 40, 10, 50, 2, 8, 42])))
+        let original = try XCTUnwrap(TrialFiles.activeBatch)
+        func cleanUp(_ id: UUID) {
+            try? TrialFiles.clearBatch(id)
+            try? FileManager.default.removeItem(at: URL.documentsDirectory.appending(path: "Trial-" + id.uuidString))
+        }
+        defer { cleanUp(original) }
+
+        trial.abort("Operator stop")
+        XCTAssertEqual(radio.commands, [.status, .status, .startBatch, .stopBatch])
+        radio.event?(.disconnected) // No write confirmation arrived.
+        XCTAssertEqual(trial.phase, .done)
+        XCTAssertEqual(TrialFiles.activeBatch, original)
+        let window = try PreviousWindow(id: original)
+        XCTAssertTrue(window.interrupted)
+        XCTAssertEqual(window.expected, [10, 11, 12])
+        struct PartialReport: Decodable { let first: [Fingerprint] }
+        let report = URL.documentsDirectory.appending(path: "Trial-" + original.uuidString).appending(path: "report.json")
+        let partial = try JSONDecoder().decode(PartialReport.self, from: Data(contentsOf: report))
+        XCTAssertEqual(partial.first.map(\.index), [10])
+
+        let nextRadio = RecordingRadio()
+        let relaunched = TrialSession(radio: nextRadio)
+        let interrupted = try XCTUnwrap(relaunched.interruptedID)
+        XCTAssertEqual(interrupted, original)
+        relaunched.find()
+        relaunched.resume(UUID())
+        XCTAssertEqual(relaunched.phase, .idle)
+        relaunched.resume(interrupted)
+        nextRadio.event?(.found(device, "Test Pendant"))
+        nextRadio.event?(.ready)
+        XCTAssertEqual(nextRadio.commands, [.stopBatch])
+        nextRadio.event?(.payload(status(12)))
+        XCTAssertEqual(nextRadio.commands, [.stopBatch])
+        nextRadio.event?(.wrote(.stopBatch))
+        nextRadio.event?(.ready)
+        nextRadio.event?(.payload(status(12)))
+        XCTAssertEqual(nextRadio.commands, [.stopBatch, .status, .startBatch])
+        let retry = try XCTUnwrap(TrialFiles.activeBatch)
+        defer { cleanUp(retry) }
+        XCTAssertNotEqual(retry, original)
+        relaunched.abort("Operator stop")
+        nextRadio.event?(.wrote(.stopBatch))
+        XCTAssertEqual(relaunched.phase, .done)
+        XCTAssertNil(TrialFiles.activeBatch)
+        XCTAssertFalse(try PreviousWindow(id: retry).interrupted)
+    }
+
     func testOnlyStatusAndBatchCommandsHaveWireEncodings() throws {
         // Full single-fragment BLE writes. The only command tags are 21 and 8.
         let status = [UInt8]([0xaa, 1, 0])
@@ -81,9 +148,33 @@ final class TrialTests: XCTestCase {
         XCTAssertTrue(result.flash)
         XCTAssertFalse(result.buffer)
         XCTAssertTrue(try TrialFiles.compare(first: a, second: a, expected: [9]).buffer)
-        let different = try TrialFiles.fingerprint(Data([16, 3, 32, 1, 40, 9, 50, 2, 8, 41]))
+        let different = try TrialFiles.fingerprint(FlashPage(storageBuffer: Data([16, 3, 32, 1, 40, 9, 50, 2, 8, 41])))
         XCTAssertFalse(try TrialFiles.compare(first: a, second: [different], expected: [9]).flash)
         XCTAssertThrowsError(try TrialFiles.compare(first: a, second: [], expected: [9]))
         XCTAssertThrowsError(try TrialFiles.compare(first: [], second: [], expected: []))
     }
+
+    func testInWindowEnvelopeIsArchivedBeforeFlashValidation() throws {
+        let files = try TrialFiles(id: UUID())
+        defer { try? FileManager.default.removeItem(at: files.folder) }
+        try files.start(pass: 1, device: UUID())
+        let emptyFlash = Data([16, 3, 40, 9, 50, 0])
+        XCTAssertThrowsError(try files.capture(emptyFlash, expected: [9]))
+        let contents = try XCTUnwrap(FileManager.default.enumerator(at: files.folder, includingPropertiesForKeys: nil))
+        let pages = contents.compactMap { $0 as? URL }.filter { $0.pathExtension == "page" }
+        XCTAssertEqual(pages.count, 1)
+        let page = try XCTUnwrap(pages.first)
+        XCTAssertEqual(try Data(contentsOf: page), emptyFlash)
+        XCTAssertThrowsError(try files.finish())
+    }
+}
+
+@MainActor
+private final class RecordingRadio: TrialRadio {
+    var event: ((TrialBluetooth.Event) -> Void)?
+    private(set) var commands: [TrialCommand] = []
+    func find(previous: UUID?) {}
+    func connect(_ id: UUID) {}
+    func write(_ command: TrialCommand) throws { commands.append(command) }
+    func disconnect() { event?(.disconnected) }
 }

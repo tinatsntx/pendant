@@ -105,18 +105,18 @@ final class TrialFiles {
         day = String(ISO8601DateFormatter().string(from: Date()).prefix(10))
         passFolder = root
         seen = [:]
-        archive = try Archive(root: root, backupRoot: nil)
+        archive = try Archive(root: root, backupRoot: nil, protection: .completeUnlessOpen)
     }
 
-    static func fingerprint(_ bytes: Data) throws -> Fingerprint {
-        let page = FlashPage(storageBuffer: bytes)
+    private static func hash(_ data: Data) -> String {
+        CryptoKit.SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+    }
+
+    static func fingerprint(_ page: FlashPage) throws -> Fingerprint {
         guard let index = page.index, let session = page.session, let flash = page.flashPageBytes else {
             throw CoreError.malformed
         }
-        func hash(_ data: Data) -> String {
-            CryptoKit.SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
-        }
-        return Fingerprint(session: session, index: index, bufferSHA256: hash(bytes),
+        return Fingerprint(session: session, index: index, bufferSHA256: hash(page.raw),
                            flashSHA256: hash(flash), classification: page.classification.rawValue)
     }
 
@@ -127,14 +127,13 @@ final class TrialFiles {
         guard !expected.contains(index) || !excluded.contains(index) else { throw CoreError.conflict }
         if excluded.contains(index) { return .discarded(index) }
         guard expected.contains(index) else { throw CoreError.invalidScope }
-        let mark = try Self.fingerprint(bytes)
         guard let archive else { throw CoreError.invalidScope }
-        if let previous = seen[mark.index] {
-            guard previous == mark else { throw CoreError.conflict }
+        if let previous = seen[index] {
+            guard previous.bufferSHA256 == Self.hash(bytes) else { throw CoreError.conflict }
         } else {
-            let scope = try PageScope(device: device, session: mark.session, epoch: "trial")
-            try archive.capture(storageBuffer: bytes, scope: scope, index: mark.index, day: day)
-            seen[mark.index] = mark
+            let scope = try PageScope(device: device, session: FlashPage.trialSession(of: bytes), epoch: "trial")
+            let page = try archive.capture(storageBuffer: bytes, scope: scope, index: index, day: day)
+            seen[index] = try Self.fingerprint(page)
         }
         return .stored(complete: Set(seen.keys) == expected)
     }
@@ -144,11 +143,12 @@ final class TrialFiles {
         archive?.close()
         archive = nil
         self.passFolder = nil
-        let disk = try Archive(root: passFolder, backupRoot: nil)
+        let disk = try Archive(root: passFolder, backupRoot: nil, protection: .completeUnlessOpen)
         defer { disk.close() }
         var saved: [Fingerprint] = []
         try disk.forEachEntry { entry in
-            let mark = try Self.fingerprint(Data(contentsOf: passFolder.appending(path: entry.rawPath)))
+            let raw = try Data(contentsOf: passFolder.appending(path: entry.rawPath))
+            let mark = try Self.fingerprint(FlashPage(storageBuffer: raw))
             guard entry.sha256 == mark.bufferSHA256, seen[mark.index] == mark else { throw CoreError.conflict }
             saved.append(mark)
         }

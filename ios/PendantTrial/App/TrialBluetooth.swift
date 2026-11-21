@@ -17,11 +17,21 @@ enum TrialCommand: String, CaseIterable {
 }
 
 @MainActor
-final class TrialBluetooth: NSObject, @preconcurrency CBCentralManagerDelegate, @preconcurrency CBPeripheralDelegate {
+protocol TrialRadio: AnyObject {
+    var event: ((TrialBluetooth.Event) -> Void)? { get set }
+    func find(previous: UUID?)
+    func connect(_ id: UUID)
+    func write(_ command: TrialCommand) throws
+    func disconnect()
+}
+
+@MainActor
+final class TrialBluetooth: NSObject, TrialRadio, @preconcurrency CBCentralManagerDelegate, @preconcurrency CBPeripheralDelegate {
     enum Event {
         case found(UUID, String), ready, payload(Data), wrote(TrialCommand), disconnected, failed(String)
     }
     var event: ((Event) -> Void)?
+    // pendant-cli@5e0eace94042096a74944861cc4d60060cd3aa8f src/pendant_client/__init__.py:10-19.
     private let service = CBUUID(string: "632DE001-604C-446B-A80F-7963E950F3FB")
     private let transmit = CBUUID(string: "632DE002-604C-446B-A80F-7963E950F3FB")
     private let receive = CBUUID(string: "632DE003-604C-446B-A80F-7963E950F3FB")

@@ -13,8 +13,9 @@ struct PendantTrialApp: App {
                     case .idle:
                         if let id = trial.interruptedID {
                             Button("Resume interrupted download") { trial.resume(id) }
+                        } else {
+                            Button("Check Pendant storage") { trial.find() }
                         }
-                        Button("Check Pendant storage") { trial.find() }
                     case .finding:
                         ForEach(trial.names.keys.sorted(by: { $0.uuidString < $1.uuidString }), id: \.self) { id in
                             Button("\(trial.names[id] ?? "Pendant") · \(id.uuidString.suffix(6))") { trial.choose(id) }

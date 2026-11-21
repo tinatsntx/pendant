@@ -92,10 +92,19 @@ public struct FlashPage {
     }
 
     /// Inspect only the envelope identity before routing a batch frame. Do not parse historical flash content.
+    // pendant-cli@5e0eace94042096a74944861cc4d60060cd3aa8f proto/server.proto:281-288.
     public static func trialIndex(of buffer: Data) throws -> UInt32 {
+        try trialIdentifier(5, in: buffer)
+    }
+
+    public static func trialSession(of buffer: Data) throws -> UInt32 {
+        try trialIdentifier(2, in: buffer)
+    }
+
+    private static func trialIdentifier(_ field: UInt64, in buffer: Data) throws -> UInt32 {
         let fields = try Wire.fields(buffer)
-        guard let index = try Wire.unique(fields, 5)?.value, index <= UInt64(Int32.max) else { throw CoreError.malformed }
-        return UInt32(index)
+        guard let value = try Wire.unique(fields, field)?.value, value <= UInt64(Int32.max) else { throw CoreError.malformed }
+        return UInt32(value)
     }
 
     private static func extract(_ data: Data, depth: Int) -> (frames: [Data], complete: Bool) {

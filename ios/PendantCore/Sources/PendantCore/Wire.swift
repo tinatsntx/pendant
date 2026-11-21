@@ -145,6 +145,7 @@ public struct Fragment: Equatable {
         if let index, let number = index.value, number <= UInt32.max {
             self.index = UInt32(number)
         } else if index == nil, allowUnindexedSingle, count == 1 {
+            // UNVERIFIED across firmware. M3 observed omitted zero IDs only on standalone replies.
             self.index = 0
         } else { throw CoreError.malformed }
         self.sequence = Int(sequence)
