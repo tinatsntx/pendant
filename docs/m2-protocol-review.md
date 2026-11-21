@@ -3,8 +3,8 @@
 This source audit compares the M0 and M0.1 code on `main` at `14bfe49` with Omi
 `fab07e226686d94f8ae506f5f83c64de947f53b6` and pendant-cli
 `5e0eace94042096a74944861cc4d60060cd3aa8f`. The M2 probe reads standard GATT
-metadata. This audit records reference checks for independent review. Device
-behavior remains unverified.
+metadata. The November 20 trial below covers service discovery and standard
+metadata reads on one Pendant. The proprietary protocol remains unverified.
 
 | Area | What the pinned sources establish | Consequence |
 | --- | --- | --- |
@@ -23,3 +23,25 @@ Source references
 - [Pendant-cli UUIDs](https://github.com/MAkcanca/pendant-cli/blob/5e0eace94042096a74944861cc4d60060cd3aa8f/src/pendant_client/__init__.py#L10-L19), [frame reassembly](https://github.com/MAkcanca/pendant-cli/blob/5e0eace94042096a74944861cc4d60060cd3aa8f/src/pendant_client/ble.py#L188-L230), [battery read](https://github.com/MAkcanca/pendant-cli/blob/5e0eace94042096a74944861cc4d60060cd3aa8f/src/pendant_client/ble.py#L448-L455), [pairing behavior](https://github.com/MAkcanca/pendant-cli/blob/5e0eace94042096a74944861cc4d60060cd3aa8f/README.md#L79-L95)
 - [Pendant-cli status and command schemas](https://github.com/MAkcanca/pendant-cli/blob/5e0eace94042096a74944861cc4d60060cd3aa8f/proto/server.proto#L95-L198), [StorageBuffer and StorageState](https://github.com/MAkcanca/pendant-cli/blob/5e0eace94042096a74944861cc4d60060cd3aa8f/proto/server.proto#L281-L297), [page and audio schema](https://github.com/MAkcanca/pendant-cli/blob/5e0eace94042096a74944861cc4d60060cd3aa8f/proto/flash_page.proto#L23-L64)
 - [Bluetooth SIG Assigned Numbers](https://www.bluetooth.com/wp-content/uploads/Files/Specification/HTML/Assigned_Numbers/out/en/index-en.html), [Apple CoreBluetooth retrieval API](https://developer.apple.com/documentation/corebluetooth/cbcentralmanager/retrieveconnectedperipherals%28withservices%3A%29)
+
+## Physical iPhone trials, November 20, 2026
+
+The signed probe at `27045c4` ran on the iPhone already used with Limitless.
+The first trial stopped before device selection. The operator reported accepting
+an iOS prompt. The USB record contains no metadata or pairing history for that trial.
+
+| Completed trial (Central time) | Connection route | Limitless before | Probe battery | Limitless after | Probe disconnect |
+| --- | --- | --- | --- | --- | --- |
+| 8:57 p.m., on charger | Already connected | 100% | 77% | 100% | Confirmed |
+| 9:25 p.m., off charger | Already connected | 100% | 100% | 100% | Confirmed |
+
+Both completed trials returned `partial`. The Pendant exposed its proprietary
+service and the standard Battery Service. The standard Device Information
+service was absent, so the probe could not read a firmware revision. Limitless
+displayed `v1.1.20` and 0 KB ready for upload after each trial. The source of
+the earlier battery discrepancy is unresolved.
+
+The existing iPhone connection supported read-only metadata access without a
+factory reset. M3 must establish separately whether the Pendant retains pages
+after a download without an acknowledgement, including across an interrupted
+download.
