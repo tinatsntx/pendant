@@ -29,11 +29,14 @@ struct TrialReport: Encodable {
 
 struct PreviousWindow: Decodable {
     let trial: UUID
-    let finished: Date
+    let finished: Date?
+    let commands: [String]
     let peripheral: UUID
     let snapshots: [TrialStorageSnapshot]
     let expected: [UInt32]
     let flashHashesMatch: Bool?
+
+    var interrupted: Bool { finished == nil }
 
     init(id: UUID) throws {
         let path = URL.documentsDirectory.appending(path: "Trial-" + id.uuidString).appending(path: "report.json")
@@ -41,6 +44,7 @@ struct PreviousWindow: Decodable {
         decoder.dateDecodingStrategy = .iso8601
         self = try decoder.decode(Self.self, from: Data(contentsOf: path))
         guard trial == id, flashHashesMatch == nil, snapshots.count >= 2,
+              finished != nil || commands.contains(where: { $0.split(separator: " ").last == "startBatch" }),
               let lower = expected.first, let upper = expected.last, expected.count <= 256,
               upper >= lower, Int64(upper) - Int64(lower) + 1 == Int64(expected.count),
               expected == Array(lower...upper) else { throw CoreError.invalidScope }
@@ -70,6 +74,20 @@ final class TrialFiles {
         values.isExcludedFromBackup = true
         var url = folder
         try url.setResourceValues(values)
+    }
+
+    // A small local pointer lets a normal app relaunch offer the interrupted window.
+    // Keep the partial archive intact and redownload into a new trial directory.
+    private static var activeBatchURL: URL { URL.documentsDirectory.appending(path: ".active-batch") }
+    static var activeBatch: UUID? {
+        guard let text = try? String(contentsOf: activeBatchURL, encoding: .utf8) else { return nil }
+        return UUID(uuidString: text)
+    }
+    static func markBatch(_ id: UUID) throws {
+        try Data(id.uuidString.utf8).write(to: activeBatchURL, options: [.atomic, .completeFileProtection])
+    }
+    static func clearBatch(_ id: UUID) throws {
+        if activeBatch == id { try FileManager.default.removeItem(at: activeBatchURL) }
     }
 
     func save(_ report: TrialReport) throws {

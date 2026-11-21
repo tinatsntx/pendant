@@ -3,7 +3,7 @@ import PendantCore
 
 @MainActor
 final class TrialSession: ObservableObject {
-    enum Phase { case idle, finding, connecting, status, authorizeSkip, beforeRecording, record, receiving, stopping, disconnecting, done }
+    enum Phase { case idle, finding, connecting, clearingBatch, reconnecting, status, authorizeSkip, beforeRecording, record, receiving, stopping, disconnecting, done }
     @Published private(set) var phase = Phase.idle
     @Published private(set) var message = "Pause recording and close Limitless before checking storage."
     @Published private(set) var names: [UUID: String] = [:]
@@ -14,6 +14,8 @@ final class TrialSession: ObservableObject {
     private var pass = 0
     private var deadline: Task<Void, Never>?
     private var batchActive = false
+    private var shouldStopPriorBatch = false
+    let interruptedID: UUID?
     private var stopReason: String?
     private var count = 0
     private var lastSeenFields = ""
@@ -22,7 +24,12 @@ final class TrialSession: ObservableObject {
     private var excluded: Set<UInt32> = []
     private let outsideLimit: Int64 = 32
 
-    init() { radio.event = { [weak self] in self?.receive($0) } }
+    init() {
+        if let id = TrialFiles.activeBatch, let prior = try? PreviousWindow(id: id), prior.interrupted {
+            interruptedID = id
+        } else { interruptedID = nil }
+        radio.event = { [weak self] in self?.receive($0) }
+    }
 
     func find() {
         guard phase == .idle else { return }
@@ -37,8 +44,14 @@ final class TrialSession: ObservableObject {
     func resumeIfRequested() {
         guard phase == .idle, let value = ProcessInfo.processInfo.environment["PENDANT_RESUME_TRIAL"],
               let id = UUID(uuidString: value) else { return }
+        resume(id)
+    }
+
+    func resume(_ id: UUID) {
+        guard phase == .idle else { return }
         do {
             let prior = try PreviousWindow(id: id)
+            shouldStopPriorBatch = prior.interrupted
             files = try TrialFiles(id: report.trial)
             report.resumedFrom = id
             report.snapshots = Array(prior.snapshots.prefix(2))
@@ -99,6 +112,7 @@ final class TrialSession: ObservableObject {
         // Log all attempted command writes, even if CoreBluetooth rejects the operation.
         report.commands.append("\(Date().ISO8601Format()) pass \(pass) \(command.rawValue)")
         try files?.save(report)
+        if command == .startBatch { try TrialFiles.markBatch(report.trial) }
         try radio.write(command)
     }
 
@@ -113,6 +127,12 @@ final class TrialSession: ObservableObject {
                 }
             case .ready:
                 guard phase == .connecting else { return }
+                if shouldStopPriorBatch {
+                    try status(.clearingBatch, "Stopping the interrupted batch before reconnecting.")
+                    timeout(10)
+                    try send(.stopBatch)
+                    return
+                }
                 try status(.status, "Reading the Pendant’s flash-page range.")
                 timeout(15)
                 try send(.status)
@@ -140,14 +160,21 @@ final class TrialSession: ObservableObject {
                     if isComplete { try stopBatch() }
                 }
             case .wrote(let command):
-                if phase == .stopping && command == .stopBatch {
+                if phase == .clearingBatch && command == .stopBatch {
+                    shouldStopPriorBatch = false
+                    try status(.reconnecting, "Reconnecting to download the saved recording window.")
+                    timeout(10)
+                    radio.disconnect()
+                } else if phase == .stopping && command == .stopBatch {
                     batchActive = false
                     try status(.disconnecting, "Closing download \(pass).")
                     timeout(10)
                     radio.disconnect()
                 }
             case .disconnected:
-                if phase == .beforeRecording {
+                if phase == .reconnecting {
+                    connect()
+                } else if phase == .beforeRecording {
                     if let baseline = report.snapshots.first, !baseline.isEmpty {
                         try status(.authorizeSkip, "Existing pages \(baseline.oldest)–\(baseline.newest) will be discarded in memory. Both downloads will save only pages from the test window.")
                     } else { try status(.record, "Ready to record") }
@@ -252,7 +279,10 @@ final class TrialSession: ObservableObject {
         report.finished = Date()
         report.result = text
         message = text
-        do { try files?.save(report) } catch { message += " Could not save USB report." }
+        do {
+            try files?.save(report)
+            try TrialFiles.clearBatch(report.trial)
+        } catch { message += " Could not finish saving the trial state." }
     }
     private func timeout(_ seconds: UInt64) {
         deadline?.cancel()

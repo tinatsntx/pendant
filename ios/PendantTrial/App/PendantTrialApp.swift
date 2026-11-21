@@ -11,6 +11,9 @@ struct PendantTrialApp: App {
                     Section { Text(trial.message).accessibilityAddTraits(.isHeader) }
                     switch trial.phase {
                     case .idle:
+                        if let id = trial.interruptedID {
+                            Button("Resume interrupted download") { trial.resume(id) }
+                        }
                         Button("Check Pendant storage") { trial.find() }
                     case .finding:
                         ForEach(trial.names.keys.sorted(by: { $0.uuidString < $1.uuidString }), id: \.self) { id in

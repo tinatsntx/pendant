@@ -31,6 +31,36 @@ final class TrialTests: XCTestCase {
         XCTAssertFalse(try status(newest: [3]).isEmpty)
     }
 
+    func testInterruptedReportCanRestoreOnlyAnEstablishedRecordingWindow() throws {
+        var report = TrialReport()
+        let files = try TrialFiles(id: report.trial)
+        defer { try? FileManager.default.removeItem(at: files.folder) }
+        report.peripheral = UUID().uuidString
+        func snapshot(newest: UInt8) throws -> TrialStorageSnapshot {
+            try TrialStorageSnapshot(payload: Data([42, 12, 42, 10, 8, 10, 16, newest, 24, 3, 32, 8, 40, 20]))
+        }
+        report.snapshots = try [snapshot(newest: 9), snapshot(newest: 12)]
+        report.expected = [10, 11, 12]
+        report.commands = ["pass 1 status"]
+        try files.save(report)
+        XCTAssertThrowsError(try PreviousWindow(id: report.trial))
+        report.commands.append("pass 1 startBatch")
+        try files.save(report)
+        let prior = try PreviousWindow(id: report.trial)
+        XCTAssertTrue(prior.interrupted)
+        XCTAssertEqual(prior.expected, report.expected)
+        report.expected = [10, 12]
+        try files.save(report)
+        XCTAssertThrowsError(try PreviousWindow(id: report.trial))
+        report.expected = [10, 11, 12]
+        report.finished = Date()
+        try files.save(report)
+        XCTAssertFalse(try PreviousWindow(id: report.trial).interrupted)
+        report.flashHashesMatch = true
+        try files.save(report)
+        XCTAssertThrowsError(try PreviousWindow(id: report.trial))
+    }
+
     func testCompleteIndependentArchivesAndChangedEnvelope() throws {
         let files = try TrialFiles(id: UUID())
         defer { try? FileManager.default.removeItem(at: files.folder) }
