@@ -32,6 +32,7 @@ struct PendantTrialApp: App {
                     }
                 }.navigationTitle("Pendant Trial")
             }
+            .onAppear { trial.resumeIfRequested() }
             .onChange(of: scenePhase) { _, next in
                 if next == .background, trial.phase != .idle, trial.phase != .done {
                     trial.abort("Trial went into the background.")

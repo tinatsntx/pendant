@@ -30,24 +30,32 @@ final class TrialBluetooth: NSObject, @preconcurrency CBCentralManagerDelegate, 
     private var target: CBPeripheral?
     private var tx: CBCharacteristic?
     private var rx: CBCharacteristic?
-    private var assembler = FragmentReassembler()
+    private var assembler = FragmentReassembler(allowUnindexedSingle: true)
     private var index: UInt32 = 1
     private var pending: [TrialCommand] = []
     private var inboundBytes = 0
     private var closing = false
+    private var resumeID: UUID?
 
-    func find() { central = CBCentralManager(delegate: self, queue: .main) }
+    func find(previous: UUID? = nil) {
+        resumeID = previous
+        central = CBCentralManager(delegate: self, queue: .main)
+    }
 
     func centralManagerDidUpdateState(_ central: CBCentralManager) {
         if central.state == .unknown || central.state == .resetting { return }
         guard central.state == .poweredOn else { event?(.failed("Bluetooth is unavailable (\(central.state.rawValue)).")); return }
         guard target == nil, !closing else { return }
+        if let id = resumeID {
+            for p in central.retrievePeripherals(withIdentifiers: [id]) { found(p) }
+            if target != nil { return }
+        }
         for p in central.retrieveConnectedPeripherals(withServices: [service]) { found(p) }
-        central.scanForPeripherals(withServices: [service])
+        if target == nil { central.scanForPeripherals(withServices: [service]) }
     }
 
     private func found(_ p: CBPeripheral) {
-        guard target == nil, !closing else { return }
+        guard target == nil, !closing, resumeID == nil || resumeID == p.identifier else { return }
         candidates[p.identifier] = p
         event?(.found(p.identifier, p.name ?? "Pendant service"))
     }
@@ -60,7 +68,7 @@ final class TrialBluetooth: NSObject, @preconcurrency CBCentralManagerDelegate, 
         central.stopScan()
         closing = false
         pending = []
-        assembler = FragmentReassembler()
+        assembler = FragmentReassembler(allowUnindexedSingle: true)
         inboundBytes = 0
         target = p
         p.delegate = self
@@ -121,7 +129,7 @@ final class TrialBluetooth: NSObject, @preconcurrency CBCentralManagerDelegate, 
         inboundBytes += bytes.count
         guard inboundBytes <= 20 * 1024 * 1024 else { event?(.failed("Trial receive limit reached.")); return }
         do { if let message = try assembler.receive(bytes) { event?(.payload(message)) } }
-        catch { event?(.failed("Invalid Pendant fragment (\(error)).")) }
+        catch { event?(.failed("Invalid Pendant fragment (\(error)). \(Fragment.headerDescription(bytes))")) }
     }
 
     func disconnect() {
@@ -135,7 +143,7 @@ final class TrialBluetooth: NSObject, @preconcurrency CBCentralManagerDelegate, 
         tx = nil
         rx = nil
         pending = []
-        assembler = FragmentReassembler()
+        assembler = FragmentReassembler(allowUnindexedSingle: true)
     }
     func centralManager(_ central: CBCentralManager, didFailToConnect p: CBPeripheral, error: Error?) {
         guard target === p else { return }

@@ -34,6 +34,26 @@ final class TrialSession: ObservableObject {
         } catch { finish("Could not prepare trial files: \(error)") }
     }
 
+    func resumeIfRequested() {
+        guard phase == .idle, let value = ProcessInfo.processInfo.environment["PENDANT_RESUME_TRIAL"],
+              let id = UUID(uuidString: value) else { return }
+        do {
+            let prior = try PreviousWindow(id: id)
+            files = try TrialFiles(id: report.trial)
+            report.resumedFrom = id
+            report.snapshots = Array(prior.snapshots.prefix(2))
+            report.expected = prior.expected
+            let lower = prior.snapshots[1].oldest
+            if let first = prior.expected.first, lower < first { excluded = Set(lower..<first) }
+            selected = prior.peripheral
+            report.peripheral = prior.peripheral.uuidString
+            pass = 1
+            try status(.finding, "Reconnecting to the same Pendant for the saved recording window.")
+            timeout(30)
+            radio.find(previous: prior.peripheral)
+        } catch { finish("Could not resume the saved test window (\(error)).") }
+    }
+
     func choose(_ id: UUID) {
         guard phase == .finding, names[id] != nil else { return }
         selected = id
@@ -87,7 +107,10 @@ final class TrialSession: ObservableObject {
         do {
             switch event {
             case let .found(id, name):
-                if phase == .finding { names[id] = name }
+                if phase == .finding {
+                    if report.resumedFrom != nil, selected == id { connect() }
+                    else { names[id] = name }
+                }
             case .ready:
                 guard phase == .connecting else { return }
                 try status(.status, "Reading the Pendant’s flash-page range.")
@@ -172,7 +195,7 @@ final class TrialSession: ObservableObject {
         guard lower <= current.newest else {
             abort("The Pendant has no newly sealed pages after the baseline."); return
         }
-        if pass == 1 {
+        if pass == 1 && report.expected.isEmpty {
             guard current.newest - lower < 256 else {
                 abort("The device reported more than 256 new pages."); return
             }
@@ -180,10 +203,11 @@ final class TrialSession: ObservableObject {
         } else {
             guard let first = report.expected.first, let last = report.expected.last,
                   first >= current.oldest, Int64(last) <= current.newest else {
-                abort("The second storage range no longer covers every page from download one."); return
+                abort("The Pendant no longer reports the complete saved recording window."); return
             }
             let added = current.newest - Int64(last)
-            guard Int64(excluded.count) + added <= outsideLimit else {
+            let historical = Int64(first) - Int64(current.oldest)
+            guard historical + added <= outsideLimit else {
                 abort("More than \(outsideLimit) pages outside the test window would be received."); return
             }
             if added > 0 { excluded.formUnion((last + 1)...UInt32(current.newest)) }

@@ -121,6 +121,18 @@ final class WireTests: XCTestCase {
         XCTAssertThrowsError(try Fragment(packet: Wire.integer(1, 20) + Wire.bytes(4, Data([1]))))
     }
 
+    func testDefaultIndexForStandaloneTrialRepliesDoesNotDisturbMultipartGroups() throws {
+        var decoder = FragmentReassembler(allowUnindexedSingle: true)
+        let first = Wire.integer(1, 0) + Wire.integer(3, 2) + Wire.bytes(4, Data([1]))
+        let last = Wire.integer(1, 0) + Wire.integer(2, 1) + Wire.integer(3, 2) + Wire.bytes(4, Data([2]))
+        let standalone = Wire.integer(3, 1) + Wire.bytes(4, Data([42]))
+        XCTAssertNil(try decoder.receive(first))
+        XCTAssertEqual(try decoder.receive(standalone), Data([42]))
+        XCTAssertEqual(try decoder.receive(last), Data([1, 2]))
+        XCTAssertThrowsError(try decoder.receive(Wire.bytes(1, Data()) + standalone))
+        XCTAssertThrowsError(try decoder.receive(Wire.integer(3, 2) + Wire.bytes(4, Data([1]))))
+    }
+
     func testStorageStatusDefaultsAndRejectsConflictingEnvelopes() throws {
         let full = Wire.integer(1, 1) + Wire.integer(2, 9) + Wire.integer(3, 7) + Wire.integer(5, 100)
         let direct = Wire.bytes(5, Wire.bytes(5, full))

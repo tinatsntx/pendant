@@ -14,6 +14,7 @@ struct TrialReport: Encodable {
     let trial = UUID()
     let started = Date()
     var finished: Date?
+    var resumedFrom: UUID?
     var peripheral: String?
     var result = "Preparing"
     var snapshots: [TrialStorageSnapshot] = []
@@ -24,6 +25,32 @@ struct TrialReport: Encodable {
     var second: [Fingerprint] = []
     var flashHashesMatch: Bool?
     var bufferHashesMatch: Bool?
+}
+
+struct PreviousWindow: Decodable {
+    let trial: UUID
+    let finished: Date
+    let peripheral: UUID
+    let snapshots: [TrialStorageSnapshot]
+    let expected: [UInt32]
+    let flashHashesMatch: Bool?
+
+    init(id: UUID) throws {
+        let path = URL.documentsDirectory.appending(path: "Trial-" + id.uuidString).appending(path: "report.json")
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        self = try decoder.decode(Self.self, from: Data(contentsOf: path))
+        guard trial == id, flashHashesMatch == nil, snapshots.count >= 2,
+              let lower = expected.first, let upper = expected.last, expected.count <= 256,
+              upper >= lower, Int64(upper) - Int64(lower) + 1 == Int64(expected.count),
+              expected == Array(lower...upper) else { throw CoreError.invalidScope }
+        let baseline = snapshots[0], recorded = snapshots[1]
+        guard baseline.totalPages == recorded.totalPages, recorded.newest == Int64(upper),
+              (baseline.isEmpty ? Int64(recorded.oldest) : baseline.newest + 1) == Int64(lower),
+              Int64(lower) - Int64(recorded.oldest) >= 0, Int64(lower) - Int64(recorded.oldest) <= 32 else {
+            throw CoreError.invalidScope
+        }
+    }
 }
 
 // Each connection writes its own archive. Reopen and hash the stored bytes before comparing.
