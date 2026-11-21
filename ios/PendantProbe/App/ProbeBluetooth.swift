@@ -163,7 +163,7 @@ final class ProbeBluetooth: NSObject, ProbeRadio, @preconcurrency CBCentralManag
         metadata.services = Array(Set(services.map { $0.uuid.uuidString })).sorted()
         guard services.contains(where: { $0.uuid == pendantService }) else {
             metadata.notes.append("The expected Pendant service was absent. No metadata was read.")
-            onEvent?(.metadata(metadata))
+            onEvent?(.readsFinished(metadata))
             return
         }
         for reading in ProbeGATT.Reading.allCases {
@@ -214,9 +214,10 @@ final class ProbeBluetooth: NSObject, ProbeRadio, @preconcurrency CBCentralManag
         currentCharacteristic = nil
         guard !pendingReads.isEmpty else {
             currentRead = nil
-            onEvent?(.metadata(metadata))
+            onEvent?(.readsFinished(metadata))
             return
         }
+        onEvent?(.readProgress(metadata))
         let (reading, service) = pendingReads.removeFirst()
         currentRead = (reading, service)
         peripheral.discoverCharacteristics([CBUUID(string: reading.characteristic)], for: service)
@@ -227,7 +228,7 @@ final class ProbeBluetooth: NSObject, ProbeRadio, @preconcurrency CBCentralManag
         currentCharacteristic = nil
         pendingReads.removeAll()
         metadata.notes.append("Metadata reads stopped. \(error.localizedDescription)")
-        onEvent?(.metadata(metadata))
+        onEvent?(.readsFinished(metadata))
     }
 
     private func uuidStrings(_ value: Any?) -> [String] {

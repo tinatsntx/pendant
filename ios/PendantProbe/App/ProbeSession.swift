@@ -57,7 +57,8 @@ struct ProbeReport: Codable, Equatable {
 enum ProbeRadioEvent {
     case ready
     case discovered(ProbeCandidate)
-    case metadata(ProbeMetadata)
+    case readProgress(ProbeMetadata)
+    case readsFinished(ProbeMetadata)
     case failure(String)
     case disconnected
 }
@@ -174,7 +175,9 @@ final class ProbeSession {
             if !candidates.contains(where: { $0.id == candidate.id }) {
                 candidates.append(candidate)
             }
-        case .metadata(let metadata) where phase == .reading:
+        case .readProgress(let metadata) where phase == .reading:
+            self.metadata = metadata
+        case .readsFinished(let metadata) where phase == .reading:
             self.metadata = metadata
             let complete = metadata.batteryPercent != nil && metadata.firmwareRevision != nil
             disconnect(complete ? .passed : .partial, reason: nil)

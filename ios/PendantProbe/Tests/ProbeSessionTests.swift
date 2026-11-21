@@ -25,7 +25,7 @@ final class ProbeSessionTests: XCTestCase {
         XCTAssertEqual(radio.calls, [.start, .retrieve, .stopScan, .connect(candidate.id)])
 
         let metadata = ProbeMetadata(services: [ProbeGATT.pendantService], batteryPercent: 74, firmwareRevision: "1.1.20")
-        radio.emit(.metadata(metadata))
+        radio.emit(.readsFinished(metadata))
         XCTAssertEqual(session.phase, .disconnecting)
         XCTAssertNil(session.report)
         XCTAssertEqual(radio.calls.last, .disconnect)
@@ -52,8 +52,8 @@ final class ProbeSessionTests: XCTestCase {
         radio.emit(.discovered(candidate))
         XCTAssertEqual(session.candidates, [candidate])
         session.choose(candidate.id)
-        radio.emit(.metadata(ProbeMetadata(services: [ProbeGATT.pendantService], batteryPercent: 0,
-                                           notes: ["Firmware revision was absent."])))
+        radio.emit(.readsFinished(ProbeMetadata(services: [ProbeGATT.pendantService], batteryPercent: 0,
+                                                notes: ["Firmware revision was absent."])))
         radio.emit(.disconnected)
         XCTAssertEqual(session.report?.outcome, .partial)
         XCTAssertEqual(session.report?.advertisement, advertisement)
@@ -91,7 +91,7 @@ final class ProbeSessionTests: XCTestCase {
         session.choose(candidate.id)
         let oldCallback = radio.onEvent
         session.stop()
-        radio.emit(.metadata(ProbeMetadata(batteryPercent: 15, firmwareRevision: "ignored")))
+        radio.emit(.readsFinished(ProbeMetadata(batteryPercent: 15, firmwareRevision: "ignored")))
         XCTAssertEqual(radio.calls.last, .disconnect)
         radio.emit(.disconnected)
         oldCallback?(.ready)
@@ -114,6 +114,32 @@ final class ProbeSessionTests: XCTestCase {
         XCTAssertEqual(radio.calls, [.start, .retrieve, .stopScan, .connect(candidate.id), .disconnect, .shutdown])
     }
 
+    func testReadTimeoutExportsOnlyMetadataReceivedBeforeDisconnect() async throws {
+        let candidate = makeCandidate(route: .alreadyConnected)
+        let radio = TestRadio(connected: [candidate])
+        let session = ProbeSession(makeRadio: { radio }, connectionTimeout: .milliseconds(10))
+        session.start(archiveAndSyncVerified: true, approved: true)
+        radio.emit(.ready)
+        session.choose(candidate.id)
+        let observed = ProbeMetadata(services: [ProbeGATT.pendantService], batteryPercent: 74)
+        radio.emit(.readProgress(observed))
+        XCTAssertEqual(session.phase, .reading)
+
+        try await wait(for: .disconnecting, in: session)
+        var late = observed
+        late.firmwareRevision = "late"
+        radio.emit(.readProgress(late))
+        radio.emit(.readsFinished(late))
+        radio.emit(.disconnected)
+        let report = try XCTUnwrap(session.report)
+        XCTAssertEqual(report.outcome, .failed)
+        XCTAssertEqual(report.disconnectConfirmed, true)
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        let exported = try decoder.decode(ProbeReport.self, from: report.usbReportData())
+        XCTAssertEqual(exported.metadata, observed)
+    }
+
     func testMissingDisconnectConfirmationIsPartial() async throws {
         let candidate = makeCandidate(route: .alreadyConnected)
         let radio = TestRadio(connected: [candidate])
@@ -121,7 +147,7 @@ final class ProbeSessionTests: XCTestCase {
         session.start(archiveAndSyncVerified: true, approved: true)
         radio.emit(.ready)
         session.choose(candidate.id)
-        radio.emit(.metadata(ProbeMetadata(batteryPercent: 12, firmwareRevision: "fixture")))
+        radio.emit(.readsFinished(ProbeMetadata(batteryPercent: 12, firmwareRevision: "fixture")))
         try await wait(for: .finished, in: session)
         XCTAssertEqual(session.report?.outcome, .partial)
         XCTAssertEqual(session.report?.disconnectConfirmed, false)
