@@ -196,16 +196,18 @@ public struct TrialStorageSnapshot: Codable, Equatable {
 
     public static func confirmsBatchStopped(_ payload: Data, requestID: UInt32) throws -> Bool {
         // pendant-cli@5e0eace94042096a74944861cc4d60060cd3aa8f proto/server.proto:8-13,
-        // 95-105 (sync mode 6; OFF = 0), 124-132 (status 5 and response 6), 156-159 (ID and error).
-        // UNVERIFIED: this firmware may omit OFF or the request ID, or use the alternate Omi
-        // status layout. Keep cleanup pending unless a correlated reply explicitly reports OFF.
+        // 95-105 (sync mode 6; OFF = 0), 124-136 (status 5, response 6, and other content), 156-159 (ID and error).
+        // Proto3 omits default-valued enums with implicit presence (protobuf.dev/programming-guides/field_presence/).
+        // UNVERIFIED: whether the firmware uses this status layout and echoes the request ID.
+        // Require both fields in the same reassembled reply. Separate messages cannot establish correlation.
         let top = try Wire.fields(payload)
-        guard requestID != 0, try Wire.unique(top, 4) == nil,
+        let otherContentFields: Set<UInt64> = [1, 2, 3, 4, 7, 8, 9, 10]
+        guard requestID != 0, !top.contains(where: { otherContentFields.contains($0.number) }),
               let status = try Wire.message(top, 5), let response = try Wire.message(top, 6) else { return false }
         let fields = try Wire.fields(response)
         guard try Wire.scalar(fields, 1, default: 0) == UInt64(requestID),
               try Wire.unique(fields, 2) == nil else { return false }
-        return try Wire.unique(Wire.fields(status), 6)?.value == 0
+        return try Wire.scalar(Wire.fields(status), 6, default: 0) == 0
     }
 
     public init(payload: Data) throws {

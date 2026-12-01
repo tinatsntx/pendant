@@ -67,10 +67,13 @@ final class TrialBluetooth: NSObject, TrialRadio, @preconcurrency CBCentralManag
 
     func find(previous: UUID? = nil) {
         resumeID = previous
+        closing = false
+        candidates = [:]
         central = CBCentralManager(delegate: self, queue: .main)
     }
 
     func centralManagerDidUpdateState(_ central: CBCentralManager) {
+        guard central === self.central else { return }
         if central.state == .unknown || central.state == .resetting { return }
         guard central.state == .poweredOn else { event?(.failed("Bluetooth is unavailable (\(central.state.rawValue)).")); return }
         guard target == nil, !closing else { return }
@@ -89,7 +92,10 @@ final class TrialBluetooth: NSObject, TrialRadio, @preconcurrency CBCentralManag
     }
 
     func centralManager(_ central: CBCentralManager, didDiscover peripheral: CBPeripheral,
-                        advertisementData: [String: Any], rssi RSSI: NSNumber) { found(peripheral) }
+                        advertisementData: [String: Any], rssi RSSI: NSNumber) {
+        guard central === self.central else { return }
+        found(peripheral)
+    }
 
     func connect(_ id: UUID) {
         guard let p = candidates[id], let central else { event?(.failed("The selected Pendant is unavailable.")); return }

@@ -63,6 +63,25 @@ private final class Rig {
 }
 
 final class WireTests: XCTestCase {
+    func testCorrelatedStopStatusAcceptsOmittedOffModeAfterFragmentReassembly() throws {
+        let status = Wire.bytes(5, Data())
+        let response = Wire.bytes(6, Wire.integer(1, 42))
+        func fragment(_ sequence: UInt64, _ payload: Data) -> Data {
+            Wire.integer(1, 7) + Wire.integer(2, sequence) + Wire.integer(3, 2) + Wire.bytes(4, payload)
+        }
+        var assembler = FragmentReassembler(allowUnindexedSingle: true)
+        XCTAssertNil(try assembler.receive(fragment(0, status)))
+        let reply = try XCTUnwrap(assembler.receive(fragment(1, response)))
+        XCTAssertTrue(try TrialStorageSnapshot.confirmsBatchStopped(reply, requestID: 42))
+        for uncorrelated in [status, response, reply + Wire.bytes(4, Data()), reply + Wire.bytes(2, Data())] {
+            XCTAssertFalse(try TrialStorageSnapshot.confirmsBatchStopped(uncorrelated, requestID: 42))
+        }
+        XCTAssertFalse(try TrialStorageSnapshot.confirmsBatchStopped(reply, requestID: 43))
+        XCTAssertFalse(try TrialStorageSnapshot.confirmsBatchStopped(Wire.bytes(5, Wire.integer(6, 1)) + response, requestID: 42))
+        XCTAssertThrowsError(try TrialStorageSnapshot.confirmsBatchStopped(Wire.bytes(5, Wire.bytes(6, Data())) + response, requestID: 42))
+        XCTAssertThrowsError(try TrialStorageSnapshot.confirmsBatchStopped(Wire.bytes(5, Wire.integer(6, 0) + Wire.integer(6, 0)) + response, requestID: 42))
+    }
+
     func testVarintRoundTripIncludingMaximumAndDataSlices() throws {
         for value: UInt64 in [0, 1, 127, 128, 16384, UInt64(UInt32.max), UInt64.max] {
             let encoded = Wire.varint(value)

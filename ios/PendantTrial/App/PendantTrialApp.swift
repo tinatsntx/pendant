@@ -5,8 +5,21 @@ import UIKit
 @main
 struct PendantTrialApp: App {
     @StateObject private var trial = TrialSession()
-    @State private var windowToAbandon: UUID?
+    @State private var confirmation: RecoveryConfirmation?
     @Environment(\.scenePhase) private var scenePhase
+
+    private enum RecoveryConfirmation {
+        case abandon(UUID), recorder(UUID), idle(window: UUID, peripheral: UUID)
+
+        var title: String {
+            switch self {
+            case .abandon: "Abandon the saved recording window?"
+            case .recorder: "Use this Pendant for cleanup?"
+            case .idle: "Did a fresh status check show downloads are off?"
+            }
+        }
+    }
+
     var body: some Scene {
         WindowGroup {
             NavigationStack {
@@ -17,17 +30,35 @@ struct PendantTrialApp: App {
                         switch trial.recovery {
                         case .available(let id, abandoned: false):
                             Button("Resume saved download") { trial.resume(id) }
-                            Button("Abandon saved window…", role: .destructive) { windowToAbandon = id }
-                        case .available(let id, abandoned: true):
-                            Button("Finish batch cleanup") { trial.resume(id) }
+                            Button("Abandon saved window…", role: .destructive) { confirmation = .abandon(id) }
+                        case .available(_, abandoned: true):
+                            Button("Finish batch cleanup") { trial.retryBatchCleanup() }
                         case .blocked:
                             Button("Retry recovery check") { trial.reloadRecovery() }
+                            if let id = trial.blockedWindow, trial.pendingCleanup == nil {
+                                Button("Abandon unverifiable window…", role: .destructive) { confirmation = .abandon(id) }
+                            } else if trial.pendingCleanup != nil {
+                                if trial.recoveryPeripheral == nil {
+                                    Button("Identify the saved Pendant") { trial.findRecoveryRecorder() }
+                                } else {
+                                    Button("Retry batch cleanup") { trial.retryBatchCleanup() }
+                                }
+                            }
                         case .none:
                             Button("Check Pendant storage") { trial.find() }
                         }
-                    case .finding:
+                        if let id = trial.pendingCleanup, let peripheral = trial.recoveryPeripheral {
+                            Button("Check idle on a fresh connection") { trial.retryBatchCleanup(freshStatusOnly: true) }
+                            Button("Confirm idle from a fresh status check…") {
+                                confirmation = .idle(window: id, peripheral: peripheral)
+                            }
+                        }
+                    case .finding, .identifying:
                         ForEach(trial.names.keys.sorted(by: { $0.uuidString < $1.uuidString }), id: \.self) { id in
-                            Button("\(trial.names[id] ?? "Pendant") · \(id.uuidString.suffix(6))") { trial.choose(id) }
+                            Button("\(trial.names[id] ?? "Pendant") · \(id.uuidString.suffix(6))") {
+                                if trial.phase == .identifying { confirmation = .recorder(id) }
+                                else { trial.choose(id) }
+                            }
                         }
                     case .authorizeSkip:
                         Button("Discard listed pages in memory and continue") { trial.allowBaselineTransit() }
@@ -49,13 +80,27 @@ struct PendantTrialApp: App {
             .onReceive(NotificationCenter.default.publisher(for: UIApplication.protectedDataDidBecomeAvailableNotification)) { _ in
                 trial.reloadRecovery()
             }
-            .confirmationDialog("Abandon the saved recording window?", isPresented: Binding(
-                get: { windowToAbandon != nil }, set: { if !$0 { windowToAbandon = nil } }
-            ), presenting: windowToAbandon) { id in
-                Button("Abandon saved window", role: .destructive) { trial.abandon(id) }
+            .confirmationDialog(confirmation?.title ?? "", isPresented: Binding(
+                get: { confirmation != nil }, set: { if !$0 { confirmation = nil } }
+            ), presenting: confirmation) { decision in
+                switch decision {
+                case .abandon(let id):
+                    Button("Abandon saved window", role: .destructive) { trial.abandon(id) }
+                case .recorder(let id):
+                    Button("Use this Pendant") { trial.recoverRecorder(id) }
+                case .idle(let window, let peripheral):
+                    Button("I verified downloads are off") { trial.confirmRecorderIdle(window: window, peripheral: peripheral) }
+                }
                 Button("Cancel", role: .cancel) {}
-            } message: { _ in
-                Text("The saved archives stay on this iPhone. Any outstanding batch cleanup is still required before a new trial.")
+            } message: { decision in
+                switch decision {
+                case .abandon:
+                    Text("The saved archives stay on this iPhone. Any outstanding batch cleanup is still required before a new trial.")
+                case .recorder(let id):
+                    Text("Confirm that \(id.uuidString) identifies the same physical Pendant used for the saved window.")
+                case .idle(_, let peripheral):
+                    Text("Confirm only after a read-only status check on a fresh connection to this same Pendant (\(peripheral.uuidString)) reported download mode OFF.")
+                }
             }
             .onChange(of: scenePhase) { _, next in
                 if next == .background, trial.phase != .idle, trial.phase != .done {

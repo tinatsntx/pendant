@@ -46,10 +46,13 @@ struct PreviousWindow: Decodable {
 
     init(id: UUID, documents: URL = .documentsDirectory, fromRecovery: Bool = false,
          read: (URL) throws -> Data = { try Data(contentsOf: $0) }) throws {
-        let path = documents.appending(path: "Trial-" + id.uuidString).appending(path: "report.json")
+        try self.init(id: id, data: read(TrialFiles.reportURL(for: id, in: documents)), fromRecovery: fromRecovery)
+    }
+
+    init(id: UUID, data: Data, fromRecovery: Bool) throws {
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
-        self = try decoder.decode(Self.self, from: read(path))
+        self = try decoder.decode(Self.self, from: data)
         guard trial == id, snapshots.count >= 2,
               fromRecovery || flashHashesMatch == nil &&
                 (finished != nil || commands.contains(where: { $0.split(separator: " ").last == "startBatch" })),
@@ -65,6 +68,12 @@ struct PreviousWindow: Decodable {
             throw CoreError.invalidScope
         }
     }
+
+    static func recorder(in data: Data, for id: UUID) -> UUID? {
+        struct Identity: Decodable { let trial: UUID; let peripheral: UUID }
+        guard let identity = try? JSONDecoder().decode(Identity.self, from: data), identity.trial == id else { return nil }
+        return identity.peripheral
+    }
 }
 
 // Each connection writes its own archive. Reopen and hash the stored bytes before comparing.
@@ -78,13 +87,9 @@ final class TrialFiles {
     private var originalHashes: [UInt32: String] = [:]
 
     init(id: UUID, documents: URL = .documentsDirectory) throws {
-        folder = documents.appending(path: "Trial-" + id.uuidString)
+        folder = try Self.prepareEvidenceDirectory(in: documents).appending(path: "Trial-" + id.uuidString)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false,
-            attributes: [.protectionKey: FileProtectionType.complete])
-        var values = URLResourceValues()
-        values.isExcludedFromBackup = true
-        var url = folder
-        try url.setResourceValues(values)
+                                                attributes: [.protectionKey: FileProtectionType.complete])
     }
 
     // The pointer refers to the original window even when a retry uses a fresh archive.
@@ -92,21 +97,74 @@ final class TrialFiles {
         let window: UUID
         var cleanupPending: Bool
         var abandoned = false
+        var peripheral: UUID? = nil
+    }
+
+    enum RecoveryAction: String, Codable {
+        case recoveredRecorder, correlatedStopStatus, correlatedFreshStatus, operatorObservedIdle, abandoned
+    }
+
+    struct RecoveryEvent: Codable {
+        let action: RecoveryAction
+        let window: UUID
+        let peripheral: UUID?
+        let requestID: UInt32?
+        var date = Date()
+    }
+
+    static func evidenceDirectory(in documents: URL) -> URL {
+        documents.appending(path: "Trial Evidence", directoryHint: .isDirectory)
+    }
+
+    private static func prepareEvidenceDirectory(in documents: URL) throws -> URL {
+        var root = evidenceDirectory(in: documents)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true,
+                                                attributes: [.protectionKey: FileProtectionType.complete])
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        try root.setResourceValues(values)
+        return root
+    }
+
+    static func reportURL(for id: UUID, in documents: URL) throws -> URL {
+        let name = "Trial-" + id.uuidString
+        let root = evidenceDirectory(in: documents)
+        let parent = try contains(root) && contains(root.appending(path: name)) ? root : documents
+        return parent.appending(path: name).appending(path: "report.json")
+    }
+
+    private static func contains(_ file: URL) throws -> Bool {
+        try FileManager.default.contentsOfDirectory(atPath: file.deletingLastPathComponent().path).contains(file.lastPathComponent)
+    }
+
+    static func missing(_ file: URL, after error: Error) throws -> Bool {
+        let failure = error as NSError
+        guard failure.domain == NSCocoaErrorDomain,
+              [NSFileNoSuchFileError, NSFileReadNoSuchFileError].contains(failure.code) else { return false }
+        return try !contains(file.deletingLastPathComponent()) || !contains(file)
     }
 
     static func loadRecovery(in documents: URL,
                              read: (URL) throws -> Data = { try Data(contentsOf: $0) }) throws -> Recovery? {
-        let marker = documents.appending(path: ".active-batch")
-        let data: Data
-        do { data = try read(marker) }
-        catch {
-            let failure = error as NSError
-            guard failure.domain == NSCocoaErrorDomain,
-                  [NSFileNoSuchFileError, NSFileReadNoSuchFileError].contains(failure.code),
-                  try !FileManager.default.contentsOfDirectory(atPath: documents.path).contains(marker.lastPathComponent)
-            else { throw error }
-            return nil
+        let legacy = documents.appending(path: ".active-batch")
+        let root = evidenceDirectory(in: documents)
+        let marker = root.appending(path: ".active-batch")
+        let hasLegacy = try contains(legacy)
+        let hasMarker = try contains(root) && contains(marker)
+        guard !hasLegacy || !hasMarker else { throw CoreError.conflict }
+        guard hasLegacy || hasMarker else { return nil }
+        let data = try read(hasLegacy ? legacy : marker)
+        let record = try decodeRecovery(data)
+        if hasLegacy {
+            // Rename the folder first. If interrupted, the old marker still gates all new batches.
+            try migrateWindow(record.window, in: documents)
+            let destination = try prepareEvidenceDirectory(in: documents).appending(path: ".active-batch")
+            try FileManager.default.moveItem(at: legacy, to: destination)
         }
+        return record
+    }
+
+    private static func decodeRecovery(_ data: Data) throws -> Recovery {
         if let id = UUID(uuidString: String(decoding: data, as: UTF8.self)) {
             return Recovery(window: id, cleanupPending: true)
         }
@@ -115,14 +173,37 @@ final class TrialFiles {
         return record
     }
 
-    static func saveRecovery(_ next: Recovery?, replacing previous: Recovery?, in documents: URL) throws {
+    private static func migrateWindow(_ id: UUID, in documents: URL) throws {
+        let legacy = documents.appending(path: "Trial-" + id.uuidString)
+        guard try contains(legacy) else { return }
+        let destination = try prepareEvidenceDirectory(in: documents).appending(path: legacy.lastPathComponent)
+        guard try !contains(destination) else { throw CoreError.conflict }
+        try FileManager.default.moveItem(at: legacy, to: destination)
+    }
+
+    static func saveRecovery(_ next: Recovery?, replacing previous: Recovery?, in documents: URL,
+                             preservingMarker: Bool = false) throws {
         guard try loadRecovery(in: documents) == previous else { throw CoreError.conflict }
-        let marker = documents.appending(path: ".active-batch")
+        let root = try prepareEvidenceDirectory(in: documents)
+        let marker = root.appending(path: ".active-batch")
         if let next {
+            try migrateWindow(next.window, in: documents)
             try JSONEncoder().encode(next).write(to: marker, options: [.atomic, .completeFileProtection])
         } else if previous != nil {
-            try FileManager.default.removeItem(at: marker)
+            if preservingMarker {
+                try FileManager.default.moveItem(at: marker, to: root.appending(path: "abandoned-marker-\(UUID().uuidString)"))
+            } else {
+                try FileManager.default.removeItem(at: marker)
+            }
         }
+    }
+
+    static func logRecovery(_ action: RecoveryAction, window: UUID, peripheral: UUID?,
+                            requestID: UInt32? = nil, in documents: URL) throws {
+        let root = try prepareEvidenceDirectory(in: documents)
+        let event = RecoveryEvent(action: action, window: window, peripheral: peripheral, requestID: requestID)
+        try JSONEncoder().encode(event).write(to: root.appending(path: "recovery-\(UUID().uuidString).json"),
+                                             options: [.atomic, .completeFileProtection])
     }
 
     func save(_ report: TrialReport) throws {

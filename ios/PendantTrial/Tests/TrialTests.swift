@@ -39,13 +39,13 @@ final class TrialTests: XCTestCase {
         XCTAssertEqual(nextRadio.commands, [.stopBatch])
         nextRadio.event?(.wrote(.stopBatch))
         XCTAssertEqual(nextRadio.commands, [.stopBatch, .status])
-        for rejected in [stopStatus(request: 1), stopStatus(request: 2, mode: 1), stopStatus(request: 2, mode: nil),
+        for rejected in [stopStatus(request: 1), stopStatus(request: 2, mode: 1), stopStatus(request: 1, mode: nil),
                          stopStatus(request: 2, error: true), stopStatus(request: nil)] {
             nextRadio.event?(.payload(rejected))
             XCTAssertEqual(relaunched.phase, .clearingBatch)
             XCTAssertEqual(try TrialFiles.loadRecovery(in: documents), original)
         }
-        nextRadio.event?(.payload(stopStatus(request: 2)))
+        nextRadio.event?(.payload(stopStatus(request: 2, mode: nil)))
         XCTAssertEqual(relaunched.phase, .connecting)
         nextRadio.event?(.ready)
         nextRadio.event?(.payload(storageStatus(newest: 12)))
@@ -54,7 +54,8 @@ final class TrialTests: XCTestCase {
         relaunched.abort("Operator stop")
         confirmStop(radio: nextRadio)
         XCTAssertEqual(relaunched.phase, .done)
-        XCTAssertEqual(try TrialFiles.loadRecovery(in: documents), .init(window: original.window, cleanupPending: false))
+        XCTAssertEqual(try TrialFiles.loadRecovery(in: documents),
+                       .init(window: original.window, cleanupPending: false, peripheral: device))
     }
 
     @MainActor
@@ -68,19 +69,20 @@ final class TrialTests: XCTestCase {
         radio.event?(.failed("Synthetic receive failure"))
         confirmStop(radio: radio)
         XCTAssertEqual(trial.phase, .done)
-        XCTAssertEqual(try TrialFiles.loadRecovery(in: documents), .init(window: original.window, cleanupPending: false))
+        let stopped = TrialFiles.Recovery(window: original.window, cleanupPending: false, peripheral: device)
+        XCTAssertEqual(try TrialFiles.loadRecovery(in: documents), stopped)
         let partial = try readReport(original.window, in: documents)
         XCTAssertNil(partial.finished)
         XCTAssertEqual(partial.first.map(\.index), [10])
 
         // Beginning another pass can be interrupted before its new connection opens.
-        try TrialFiles.saveRecovery(original, replacing: .init(window: original.window, cleanupPending: false), in: documents)
+        try TrialFiles.saveRecovery(original, replacing: stopped, in: documents)
         let retryRadio = RecordingRadio()
         let retry = TrialSession(radio: retryRadio, documents: documents)
         reconnect(retry, radio: retryRadio, device: device, window: original.window)
         confirmStop(radio: retryRadio)
         retryRadio.event?(.failed("Synthetic reconnect failure"))
-        XCTAssertEqual(try TrialFiles.loadRecovery(in: documents), .init(window: original.window, cleanupPending: false))
+        XCTAssertEqual(try TrialFiles.loadRecovery(in: documents), stopped)
         XCTAssertEqual(try readReport(original.window, in: documents).first, partial.first)
 
         let finalRadio = RecordingRadio()
@@ -151,7 +153,7 @@ final class TrialTests: XCTestCase {
         let documents = try testDocuments()
         defer { try? FileManager.default.removeItem(at: documents) }
         let saved = try savedWindow(in: documents)
-        let marker = documents.appending(path: ".active-batch")
+        let marker = TrialFiles.evidenceDirectory(in: documents).appending(path: ".active-batch")
         let legacy = Data(saved.record.window.uuidString.utf8)
         try legacy.write(to: marker)
         for lockedFile in [marker, saved.report] {
@@ -166,6 +168,8 @@ final class TrialTests: XCTestCase {
             XCTAssertEqual(trial.recovery, .blocked)
             trial.find()
             trial.resume(saved.record.window)
+            trial.confirmRecorderIdle(window: saved.record.window, peripheral: saved.device)
+            trial.abandon(saved.record.window)
             XCTAssertTrue(trial.message.contains("New batches are blocked"))
             XCTAssertTrue(radio.lookups.isEmpty)
             locked = false
@@ -196,6 +200,183 @@ final class TrialTests: XCTestCase {
         XCTAssertEqual(trial.recovery, .blocked)
         XCTAssertTrue(radio.lookups.isEmpty)
         XCTAssertEqual(try TrialFiles.loadRecovery(in: documents), saved.record)
+    }
+
+    @MainActor
+    func testCleanupDeadlineAcrossRelaunchRequiresFreshIdleEvidence() async throws {
+        let documents = try testDocuments()
+        defer { try? FileManager.default.removeItem(at: documents) }
+        let saved = try savedWindow(in: documents)
+        let sleeper = ManualSleeper()
+        let retryRadio = RecordingRadio()
+        let retry = TrialSession(radio: retryRadio, documents: documents, sleep: { await sleeper.sleep($0) })
+        reconnect(retry, radio: retryRadio, device: saved.device, window: saved.record.window)
+        retryRadio.event?(.wrote(.stopBatch))
+        XCTAssertEqual(retryRadio.commands, [.stopBatch, .status])
+        let deadline = try XCTUnwrap(retry.deadline)
+        try await sleeper.waitUntilScheduled(10)
+        await sleeper.expire(10)
+        await deadline.value
+        XCTAssertEqual(retry.phase, .done)
+        XCTAssertEqual(try TrialFiles.loadRecovery(in: documents), saved.record)
+        XCTAssertTrue(try recoveryEvents(in: documents).isEmpty)
+        await sleeper.expireAll()
+
+        let radio = RecordingRadio()
+        let relaunched = TrialSession(radio: radio, documents: documents)
+        relaunched.find()
+        relaunched.confirmRecorderIdle(window: saved.record.window, peripheral: UUID())
+        relaunched.confirmRecorderIdle(window: UUID(), peripheral: saved.device)
+        XCTAssertTrue(radio.commands.isEmpty)
+        XCTAssertTrue(radio.lookups.isEmpty)
+        XCTAssertEqual(try TrialFiles.loadRecovery(in: documents), saved.record)
+
+        relaunched.confirmRecorderIdle(window: saved.record.window, peripheral: saved.device)
+        XCTAssertEqual(try TrialFiles.loadRecovery(in: documents)?.cleanupPending, false)
+        let evidence = try XCTUnwrap(recoveryEvents(in: documents).first)
+        XCTAssertEqual(evidence.action, .operatorObservedIdle)
+        XCTAssertEqual(evidence.peripheral, saved.device)
+        XCTAssertEqual(evidence.window, saved.record.window)
+        XCTAssertNil(evidence.requestID)
+        reconnect(relaunched, radio: radio, device: saved.device, window: saved.record.window)
+        XCTAssertEqual(radio.commands, [.status])
+        radio.event?(.payload(storageStatus(newest: 12)))
+        XCTAssertEqual(radio.commands, [.status, .startBatch])
+        relaunched.abort("End synthetic trial")
+    }
+
+    @MainActor
+    func testFreshStatusProbeRequiresCorrelatedOffAndSendsOnlyStatus() async throws {
+        let documents = try testDocuments()
+        defer { try? FileManager.default.removeItem(at: documents) }
+        let saved = try savedWindow(in: documents)
+        let radio = RecordingRadio()
+        let trial = TrialSession(radio: radio, documents: documents)
+        trial.retryBatchCleanup(freshStatusOnly: true)
+        XCTAssertEqual(radio.lookups, [saved.device])
+        radio.event?(.found(saved.device, "Test Pendant"))
+        radio.event?(.ready)
+        XCTAssertEqual(radio.commands, [.status])
+        for reply in [stopStatus(request: nil), stopStatus(request: 2, mode: nil), stopStatus(request: 1, mode: 1)] {
+            radio.event?(.payload(reply))
+            XCTAssertEqual(trial.phase, .clearingBatch)
+            XCTAssertEqual(try TrialFiles.loadRecovery(in: documents), saved.record)
+        }
+        radio.event?(.payload(stopStatus(request: 1, mode: nil)))
+        XCTAssertEqual(trial.phase, .done)
+        XCTAssertEqual(radio.commands, [.status])
+        XCTAssertEqual(try TrialFiles.loadRecovery(in: documents)?.cleanupPending, false)
+        let evidence = try XCTUnwrap(recoveryEvents(in: documents).first)
+        XCTAssertEqual(evidence.action, .correlatedFreshStatus)
+        XCTAssertEqual(evidence.requestID, 1)
+    }
+
+    @MainActor
+    func testUnverifiableReportsAllowCleanupThenLoggedAbandonment() async throws {
+        for kind in ["legacy range", "missing", "corrupt"] {
+            let documents = try testDocuments()
+            defer { try? FileManager.default.removeItem(at: documents) }
+            let saved = try savedWindow(in: documents)
+            let archive = saved.report.deletingLastPathComponent().appending(path: "preserved.page")
+            let raw = page(10)
+            try raw.write(to: archive)
+            switch kind {
+            case "missing":
+                try FileManager.default.removeItem(at: saved.report)
+            case "corrupt":
+                try Data([0xff]).write(to: saved.report)
+            default:
+                var json = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: saved.report)) as? [String: Any])
+                var snapshots = try XCTUnwrap(json["snapshots"] as? [[String: Any]])
+                snapshots[1]["oldest"] = 11
+                json["snapshots"] = snapshots
+                try JSONSerialization.data(withJSONObject: json).write(to: saved.report)
+            }
+            let originalReport = try? Data(contentsOf: saved.report)
+            let radio = RecordingRadio()
+            let trial = TrialSession(radio: radio, documents: documents)
+            XCTAssertEqual(trial.recovery, .blocked)
+            XCTAssertEqual(trial.blockedWindow, saved.record.window)
+            trial.find()
+            trial.resume(saved.record.window)
+            trial.abandon(saved.record.window)
+            XCTAssertTrue(radio.lookups.isEmpty)
+            XCTAssertEqual(try TrialFiles.loadRecovery(in: documents), saved.record)
+
+            if kind == "legacy range" {
+                XCTAssertEqual(trial.recoveryPeripheral, saved.device)
+            } else {
+                trial.retryBatchCleanup()
+                XCTAssertTrue(radio.lookups.isEmpty)
+                trial.findRecoveryRecorder()
+                trial.recoverRecorder(saved.device)
+                XCTAssertNil(try TrialFiles.loadRecovery(in: documents)?.peripheral)
+                radio.event?(.found(saved.device, "Test Pendant"))
+                trial.recoverRecorder(saved.device)
+                XCTAssertEqual(try TrialFiles.loadRecovery(in: documents)?.peripheral, saved.device)
+                XCTAssertTrue(radio.commands.isEmpty)
+            }
+            trial.retryBatchCleanup()
+            XCTAssertEqual(radio.lookups.last, saved.device)
+            radio.event?(.found(saved.device, "Test Pendant"))
+            radio.event?(.ready)
+            confirmStop(radio: radio)
+            XCTAssertEqual(radio.commands, [.stopBatch, .status])
+            XCTAssertEqual(trial.phase, .done)
+
+            let relaunched = TrialSession(radio: RecordingRadio(), documents: documents)
+            XCTAssertEqual(relaunched.recovery, .blocked)
+            XCTAssertNil(relaunched.pendingCleanup)
+            let root = TrialFiles.evidenceDirectory(in: documents)
+            let marker = try Data(contentsOf: root.appending(path: ".active-batch"))
+            relaunched.abandon(saved.record.window)
+            XCTAssertEqual(relaunched.recovery, .none)
+            XCTAssertNil(try TrialFiles.loadRecovery(in: documents))
+            XCTAssertEqual(try Data(contentsOf: archive), raw)
+            XCTAssertEqual(try? Data(contentsOf: saved.report), originalReport)
+            let preserved = try XCTUnwrap(FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)
+                .first { $0.lastPathComponent.hasPrefix("abandoned-marker-") })
+            XCTAssertEqual(try Data(contentsOf: preserved), marker)
+            let events = try recoveryEvents(in: documents)
+            XCTAssertEqual(Set(events.map(\.action)),
+                           kind == "legacy range" ? [.correlatedStopStatus, .abandoned] : [.recoveredRecorder, .correlatedStopStatus, .abandoned])
+            let stop = try XCTUnwrap(events.first { $0.action == .correlatedStopStatus })
+            XCTAssertEqual(stop.requestID, 2)
+            XCTAssertEqual(stop.peripheral, saved.device)
+        }
+    }
+
+    @MainActor
+    func testLegacyRecoveryMigrationKeepsMarkerReportAndArchiveTogether() async throws {
+        for folderAlreadyMoved in [false, true] {
+            let documents = try testDocuments()
+            defer { try? FileManager.default.removeItem(at: documents) }
+            let saved = try savedWindow(in: documents)
+            let root = TrialFiles.evidenceDirectory(in: documents)
+            let folder = saved.report.deletingLastPathComponent()
+            let legacyFolder = documents.appending(path: folder.lastPathComponent)
+            let marker = root.appending(path: ".active-batch")
+            let legacyMarker = documents.appending(path: ".active-batch")
+            let reportBytes = try Data(contentsOf: saved.report)
+            let markerBytes = Data(saved.record.window.uuidString.utf8)
+            try markerBytes.write(to: marker)
+            let raw = page(10)
+            try raw.write(to: folder.appending(path: "archive.page"))
+            if !folderAlreadyMoved { try FileManager.default.moveItem(at: folder, to: legacyFolder) }
+            try FileManager.default.moveItem(at: marker, to: legacyMarker)
+
+            let trial = TrialSession(radio: RecordingRadio(), documents: documents)
+            XCTAssertEqual(trial.recovery, .available(saved.record.window, abandoned: false))
+            XCTAssertEqual(try Data(contentsOf: marker), markerBytes)
+            XCTAssertEqual(try Data(contentsOf: saved.report), reportBytes)
+            XCTAssertEqual(try Data(contentsOf: folder.appending(path: "archive.page")), raw)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: legacyMarker.path))
+            XCTAssertFalse(FileManager.default.fileExists(atPath: legacyFolder.path))
+            #if os(iOS)
+            XCTAssertEqual(try root.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup, true)
+            #endif
+            XCTAssertEqual(try TrialFiles.loadRecovery(in: documents), saved.record)
+        }
     }
 
     @MainActor
@@ -427,6 +608,7 @@ private actor ManualSleeper {
     private var pending: [UInt64: CheckedContinuation<Void, Never>] = [:]
 
     func sleep(_ nanoseconds: UInt64) async {
+        guard !Task.isCancelled else { return }
         await withCheckedContinuation { pending[nanoseconds] = $0 }
     }
 
@@ -441,6 +623,12 @@ private actor ManualSleeper {
 
     func expire(_ seconds: UInt64) {
         pending.removeValue(forKey: seconds * 1_000_000_000)?.resume()
+    }
+
+    func expireAll() {
+        let continuations = pending.values
+        pending = [:]
+        for continuation in continuations { continuation.resume() }
     }
 }
 
@@ -509,7 +697,14 @@ private struct ReadReport: Decodable {
 }
 
 private func reportURL(_ id: UUID, in documents: URL) -> URL {
-    documents.appending(path: "Trial-" + id.uuidString).appending(path: "report.json")
+    TrialFiles.evidenceDirectory(in: documents).appending(path: "Trial-" + id.uuidString).appending(path: "report.json")
+}
+
+private func recoveryEvents(in documents: URL) throws -> [TrialFiles.RecoveryEvent] {
+    let root = TrialFiles.evidenceDirectory(in: documents)
+    return try FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)
+        .filter { $0.lastPathComponent.hasPrefix("recovery-") }
+        .map { try JSONDecoder().decode(TrialFiles.RecoveryEvent.self, from: Data(contentsOf: $0)) }
 }
 
 private func readReport(_ id: UUID, in documents: URL) throws -> ReadReport {
