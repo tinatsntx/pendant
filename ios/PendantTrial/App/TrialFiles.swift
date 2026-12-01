@@ -21,10 +21,16 @@ struct TrialReport: Encodable {
     var commands: [String] = []
     var expected: [UInt32] = []
     var discardedBaseline: [[UInt32]] = [[], []]
+    var pageErrors: [[TrialPageError]] = [[], []]
     var first: [Fingerprint] = []
     var second: [Fingerprint] = []
     var flashHashesMatch: Bool?
     var bufferHashesMatch: Bool?
+}
+
+struct TrialPageError: Codable {
+    let index: UInt32?
+    let reason: String
 }
 
 struct PreviousWindow: Decodable {
@@ -38,18 +44,22 @@ struct PreviousWindow: Decodable {
 
     var interrupted: Bool { finished == nil }
 
-    init(id: UUID) throws {
-        let path = URL.documentsDirectory.appending(path: "Trial-" + id.uuidString).appending(path: "report.json")
+    init(id: UUID, documents: URL = .documentsDirectory, fromRecovery: Bool = false,
+         read: (URL) throws -> Data = { try Data(contentsOf: $0) }) throws {
+        let path = documents.appending(path: "Trial-" + id.uuidString).appending(path: "report.json")
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
-        self = try decoder.decode(Self.self, from: Data(contentsOf: path))
-        guard trial == id, flashHashesMatch == nil, snapshots.count >= 2,
-              finished != nil || commands.contains(where: { $0.split(separator: " ").last == "startBatch" }),
+        self = try decoder.decode(Self.self, from: read(path))
+        guard trial == id, snapshots.count >= 2,
+              fromRecovery || flashHashesMatch == nil &&
+                (finished != nil || commands.contains(where: { $0.split(separator: " ").last == "startBatch" })),
               let lower = expected.first, let upper = expected.last, expected.count <= 256,
               upper >= lower, Int64(upper) - Int64(lower) + 1 == Int64(expected.count),
               expected == Array(lower...upper) else { throw CoreError.invalidScope }
         let baseline = snapshots[0], recorded = snapshots[1]
-        guard baseline.totalPages == recorded.totalPages, recorded.newest == Int64(upper),
+        guard (-1...Int64(Int32.max)).contains(baseline.newest), upper <= UInt32(Int32.max),
+              baseline.totalPages == recorded.totalPages, recorded.newest == Int64(upper),
+              baseline.oldest == recorded.oldest,
               (baseline.isEmpty ? Int64(recorded.oldest) : baseline.newest + 1) == Int64(lower),
               Int64(lower) - Int64(recorded.oldest) >= 0, Int64(lower) - Int64(recorded.oldest) <= 32 else {
             throw CoreError.invalidScope
@@ -65,9 +75,10 @@ final class TrialFiles {
     private var device = ""
     private var day = ""
     private var seen: [UInt32: Fingerprint] = [:]
+    private var originalHashes: [UInt32: String] = [:]
 
-    init(id: UUID) throws {
-        folder = URL.documentsDirectory.appending(path: "Trial-" + id.uuidString)
+    init(id: UUID, documents: URL = .documentsDirectory) throws {
+        folder = documents.appending(path: "Trial-" + id.uuidString)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false,
             attributes: [.protectionKey: FileProtectionType.complete])
         var values = URLResourceValues()
@@ -76,18 +87,42 @@ final class TrialFiles {
         try url.setResourceValues(values)
     }
 
-    // A small local pointer lets a normal app relaunch offer the interrupted window.
-    // Keep the partial archive intact and redownload into a new trial directory.
-    private static var activeBatchURL: URL { URL.documentsDirectory.appending(path: ".active-batch") }
-    static var activeBatch: UUID? {
-        guard let text = try? String(contentsOf: activeBatchURL, encoding: .utf8) else { return nil }
-        return UUID(uuidString: text)
+    // The pointer refers to the original window even when a retry uses a fresh archive.
+    struct Recovery: Codable, Equatable {
+        let window: UUID
+        var cleanupPending: Bool
+        var abandoned = false
     }
-    static func markBatch(_ id: UUID) throws {
-        try Data(id.uuidString.utf8).write(to: activeBatchURL, options: [.atomic, .completeFileProtection])
+
+    static func loadRecovery(in documents: URL,
+                             read: (URL) throws -> Data = { try Data(contentsOf: $0) }) throws -> Recovery? {
+        let marker = documents.appending(path: ".active-batch")
+        let data: Data
+        do { data = try read(marker) }
+        catch {
+            let failure = error as NSError
+            guard failure.domain == NSCocoaErrorDomain,
+                  [NSFileNoSuchFileError, NSFileReadNoSuchFileError].contains(failure.code),
+                  try !FileManager.default.contentsOfDirectory(atPath: documents.path).contains(marker.lastPathComponent)
+            else { throw error }
+            return nil
+        }
+        if let id = UUID(uuidString: String(decoding: data, as: UTF8.self)) {
+            return Recovery(window: id, cleanupPending: true)
+        }
+        let record = try JSONDecoder().decode(Recovery.self, from: data)
+        guard !record.abandoned || record.cleanupPending else { throw CoreError.invalidScope }
+        return record
     }
-    static func clearBatch(_ id: UUID) throws {
-        if activeBatch == id { try FileManager.default.removeItem(at: activeBatchURL) }
+
+    static func saveRecovery(_ next: Recovery?, replacing previous: Recovery?, in documents: URL) throws {
+        guard try loadRecovery(in: documents) == previous else { throw CoreError.conflict }
+        let marker = documents.appending(path: ".active-batch")
+        if let next {
+            try JSONEncoder().encode(next).write(to: marker, options: [.atomic, .completeFileProtection])
+        } else if previous != nil {
+            try FileManager.default.removeItem(at: marker)
+        }
     }
 
     func save(_ report: TrialReport) throws {
@@ -105,6 +140,7 @@ final class TrialFiles {
         day = String(ISO8601DateFormatter().string(from: Date()).prefix(10))
         passFolder = root
         seen = [:]
+        originalHashes = [:]
         archive = try Archive(root: root, backupRoot: nil, protection: .completeUnlessOpen)
     }
 
@@ -113,7 +149,8 @@ final class TrialFiles {
     }
 
     static func fingerprint(_ page: FlashPage) throws -> Fingerprint {
-        guard let index = page.index, let session = page.session, let flash = page.flashPageBytes else {
+        guard page.classification != .malformed, let index = page.index, let session = page.session,
+              let flash = page.flashPageBytes else {
             throw CoreError.malformed
         }
         return Fingerprint(session: session, index: index, bufferSHA256: hash(page.raw),
@@ -128,17 +165,30 @@ final class TrialFiles {
         if excluded.contains(index) { return .discarded(index) }
         guard expected.contains(index) else { throw CoreError.invalidScope }
         guard let archive else { throw CoreError.invalidScope }
-        if let previous = seen[index] {
-            guard previous.bufferSHA256 == Self.hash(bytes) else { throw CoreError.conflict }
-        } else {
-            let scope = try PageScope(device: device, session: FlashPage.trialSession(of: bytes), epoch: "trial")
-            let page = try archive.capture(storageBuffer: bytes, scope: scope, index: index, day: day)
-            seen[index] = try Self.fingerprint(page)
+        let hash = Self.hash(bytes)
+        if let original = originalHashes[index] {
+            if original != hash {
+                try archive.preserveUnverifiedCapture(bytes, index: index, conflictingReplay: true)
+                throw CoreError.conflict
+            }
+            guard seen[index] != nil else { throw CoreError.malformed }
+            return .stored(complete: Set(seen.keys) == expected)
         }
+        let session: UInt32
+        do { session = try FlashPage.trialSession(of: bytes) }
+        catch {
+            try archive.preserveUnverifiedCapture(bytes, index: index, conflictingReplay: false)
+            originalHashes[index] = hash
+            throw error
+        }
+        let scope = try PageScope(device: device, session: session, epoch: "trial")
+        let page = try archive.capture(storageBuffer: bytes, scope: scope, index: index, day: day)
+        originalHashes[index] = hash
+        seen[index] = try Self.fingerprint(page)
         return .stored(complete: Set(seen.keys) == expected)
     }
 
-    func finish() throws -> [Fingerprint] {
+    func finish(allowIncomplete: Bool = false) throws -> [Fingerprint] {
         guard let passFolder else { return [] }
         archive?.close()
         archive = nil
@@ -148,11 +198,13 @@ final class TrialFiles {
         var saved: [Fingerprint] = []
         try disk.forEachEntry { entry in
             let raw = try Data(contentsOf: passFolder.appending(path: entry.rawPath))
+            guard entry.sha256 == Self.hash(raw), originalHashes[entry.index] == entry.sha256 else { throw CoreError.conflict }
+            if allowIncomplete && seen[entry.index] == nil { return }
             let mark = try Self.fingerprint(FlashPage(storageBuffer: raw))
-            guard entry.sha256 == mark.bufferSHA256, seen[mark.index] == mark else { throw CoreError.conflict }
+            guard seen[mark.index] == mark else { throw CoreError.conflict }
             saved.append(mark)
         }
-        guard saved.count == seen.count else { throw CoreError.conflict }
+        guard saved.count == seen.count, allowIncomplete || originalHashes.count == seen.count else { throw CoreError.conflict }
         return saved.sorted { $0.index < $1.index }
     }
 

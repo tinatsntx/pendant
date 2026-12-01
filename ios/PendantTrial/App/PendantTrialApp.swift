@@ -1,8 +1,11 @@
+import Combine
 import SwiftUI
+import UIKit
 
 @main
 struct PendantTrialApp: App {
     @StateObject private var trial = TrialSession()
+    @State private var windowToAbandon: UUID?
     @Environment(\.scenePhase) private var scenePhase
     var body: some Scene {
         WindowGroup {
@@ -11,9 +14,15 @@ struct PendantTrialApp: App {
                     Section { Text(trial.message).accessibilityAddTraits(.isHeader) }
                     switch trial.phase {
                     case .idle:
-                        if let id = trial.interruptedID {
-                            Button("Resume interrupted download") { trial.resume(id) }
-                        } else {
+                        switch trial.recovery {
+                        case .available(let id, abandoned: false):
+                            Button("Resume saved download") { trial.resume(id) }
+                            Button("Abandon saved window…", role: .destructive) { windowToAbandon = id }
+                        case .available(let id, abandoned: true):
+                            Button("Finish batch cleanup") { trial.resume(id) }
+                        case .blocked:
+                            Button("Retry recovery check") { trial.reloadRecovery() }
+                        case .none:
                             Button("Check Pendant storage") { trial.find() }
                         }
                     case .finding:
@@ -37,6 +46,17 @@ struct PendantTrialApp: App {
                 }.navigationTitle("Pendant Trial")
             }
             .onAppear { trial.resumeIfRequested() }
+            .onReceive(NotificationCenter.default.publisher(for: UIApplication.protectedDataDidBecomeAvailableNotification)) { _ in
+                trial.reloadRecovery()
+            }
+            .confirmationDialog("Abandon the saved recording window?", isPresented: Binding(
+                get: { windowToAbandon != nil }, set: { if !$0 { windowToAbandon = nil } }
+            ), presenting: windowToAbandon) { id in
+                Button("Abandon saved window", role: .destructive) { trial.abandon(id) }
+                Button("Cancel", role: .cancel) {}
+            } message: { _ in
+                Text("The saved archives stay on this iPhone. Any outstanding batch cleanup is still required before a new trial.")
+            }
             .onChange(of: scenePhase) { _, next in
                 if next == .background, trial.phase != .idle, trial.phase != .done {
                     trial.abort("Trial went into the background.")

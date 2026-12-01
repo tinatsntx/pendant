@@ -88,21 +88,29 @@ public struct FlashPage {
     // omi@fab07e226686d94f8ae506f5f83c64de947f53b6
     // app/ios/Runner/Limitless/LimitlessProtocol.swift:183-210.
     public static func storageBuffers(in payload: Data) throws -> [Data] {
-        try Wire.fields(payload).filter { $0.number == 2 && $0.type == 2 }.compactMap(\.bytes)
+        let parsed = storageBufferPrefix(in: payload)
+        guard parsed.complete else { throw CoreError.malformed }
+        return parsed.buffers
+    }
+
+    /// Complete envelopes before a malformed outer field are still available for capture.
+    public static func storageBufferPrefix(in payload: Data) -> (buffers: [Data], complete: Bool) {
+        let parsed = Wire.prefix(payload)
+        return (parsed.fields.filter { $0.number == 2 && $0.type == 2 }.compactMap(\.bytes), parsed.complete)
     }
 
     /// Inspect only the envelope identity before routing a batch frame. Do not parse historical flash content.
     // pendant-cli@5e0eace94042096a74944861cc4d60060cd3aa8f proto/server.proto:281-288.
     public static func trialIndex(of buffer: Data) throws -> UInt32 {
-        try trialIdentifier(5, in: buffer)
+        // Use the parsed prefix only for evidence routing. Verification requires the full envelope.
+        try trialIdentifier(5, in: Wire.prefix(buffer).fields)
     }
 
     public static func trialSession(of buffer: Data) throws -> UInt32 {
-        try trialIdentifier(2, in: buffer)
+        try trialIdentifier(2, in: Wire.fields(buffer))
     }
 
-    private static func trialIdentifier(_ field: UInt64, in buffer: Data) throws -> UInt32 {
-        let fields = try Wire.fields(buffer)
+    private static func trialIdentifier(_ field: UInt64, in fields: [Wire.Field]) throws -> UInt32 {
         guard let value = try Wire.unique(fields, field)?.value, value <= UInt64(Int32.max) else { throw CoreError.malformed }
         return UInt32(value)
     }
@@ -176,6 +184,20 @@ public struct TrialStorageSnapshot: Codable, Equatable {
 
     public static func fieldNumbers(in payload: Data) throws -> [UInt64] {
         try Wire.fields(payload).map(\.number)
+    }
+
+    public static func confirmsBatchStopped(_ payload: Data, requestID: UInt32) throws -> Bool {
+        // pendant-cli@5e0eace94042096a74944861cc4d60060cd3aa8f proto/server.proto:8-13,
+        // 95-105 (sync mode 6; OFF = 0), 124-132 (status 5 and response 6), 156-159 (ID and error).
+        // UNVERIFIED: this firmware may omit OFF or the request ID, or use the alternate Omi
+        // status layout. Keep cleanup pending unless a correlated reply explicitly reports OFF.
+        let top = try Wire.fields(payload)
+        guard requestID != 0, try Wire.unique(top, 4) == nil,
+              let status = try Wire.message(top, 5), let response = try Wire.message(top, 6) else { return false }
+        let fields = try Wire.fields(response)
+        guard try Wire.scalar(fields, 1, default: 0) == UInt64(requestID),
+              try Wire.unique(fields, 2) == nil else { return false }
+        return try Wire.unique(Wire.fields(status), 6)?.value == 0
     }
 
     public init(payload: Data) throws {

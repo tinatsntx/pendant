@@ -16,12 +16,23 @@ enum TrialCommand: String, CaseIterable {
     }
 }
 
+enum TrialWriteBoundary {
+    static func send(_ packet: Data, index: UInt32, transmit: (Data) -> Void) throws {
+        let allowed: [CommandPolicy] = [.getStatus, .downloadPages(batch: true, realtime: false),
+                                        .downloadPages(batch: false, realtime: false)]
+        guard try allowed.contains(where: { try $0.encode(messageIndex: index, requestID: UInt64(index)) == packet }) else {
+            throw CoreError.invalidScope
+        }
+        transmit(packet)
+    }
+}
+
 @MainActor
 protocol TrialRadio: AnyObject {
     var event: ((TrialBluetooth.Event) -> Void)? { get set }
     func find(previous: UUID?)
     func connect(_ id: UUID)
-    func write(_ command: TrialCommand) throws
+    func write(_ command: TrialCommand) throws -> UInt32
     func disconnect()
 }
 
@@ -116,14 +127,18 @@ final class TrialBluetooth: NSObject, TrialRadio, @preconcurrency CBCentralManag
         event?(.ready)
     }
 
-    func write(_ command: TrialCommand) throws {
+    func write(_ command: TrialCommand) throws -> UInt32 {
         guard !closing, let p = target, p.state == .connected, let tx, rx?.isNotifying == true,
               index < UInt32.max, pending.count < 3 else { throw CoreError.conflict }
-        let data = try command.packet(index: index)
+        let requestID = index
+        let data = try command.packet(index: requestID)
         guard data.count <= p.maximumWriteValueLength(for: .withResponse) else { throw CoreError.limit }
-        index += 1
-        pending.append(command)
-        p.writeValue(data, for: tx, type: .withResponse)
+        try TrialWriteBoundary.send(data, index: requestID) { packet in
+            index += 1
+            pending.append(command)
+            p.writeValue(packet, for: tx, type: .withResponse)
+        }
+        return requestID
     }
 
     func peripheral(_ p: CBPeripheral, didWriteValueFor c: CBCharacteristic, error: Error?) {
