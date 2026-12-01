@@ -566,7 +566,7 @@ final class FormatAndSafetyTests: XCTestCase {
         try assertSafeSources(at: sources, imports: ["Foundation", "Darwin", "Glibc", "PendantFileProtection"], probe: false)
         let trial = packageRoot.deletingLastPathComponent().appendingPathComponent("PendantTrial/App")
         try assertSafeSources(at: trial, imports: ["Foundation", "CoreBluetooth", "Combine", "CryptoKit",
-                                                  "SwiftUI", "UIKit", "PendantCore"], probe: false)
+                                                  "SwiftUI", "UIKit", "PendantCore"], probe: false, trial: true)
         let manifest = try String(contentsOf: packageRoot.appendingPathComponent("Package.swift"), encoding: .utf8)
         XCTAssertFalse(manifest.contains(".package("))
         let command = try String(contentsOf: sources.appendingPathComponent("PendantCore/CommandPolicy.swift"), encoding: .utf8)
@@ -586,12 +586,23 @@ final class FormatAndSafetyTests: XCTestCase {
         XCTAssertNil(forbiddenSource(in: "try report.write(to: destination, options: .atomic)", probe: true))
     }
 
+    func testTrialSourceScanRejectsDirectGATTWriteOutsideBoundary() {
+        let fixture = "peripheral . writeValue(packet, for: characteristic, type: .withResponse)"
+        XCTAssertNotNil(forbiddenSource(in: fixture, probe: false, trialFile: "Other.swift"))
+        XCTAssertNotNil(forbiddenSource(in: fixture, probe: false, trialFile: "TrialBluetooth.swift"))
+        XCTAssertNil(forbiddenSource(in: Self.trialGATTBoundary, probe: false, trialFile: "TrialBluetooth.swift"))
+        XCTAssertNotNil(forbiddenSource(in: Self.trialGATTBoundary + "\n" + fixture, probe: false,
+                                        trialFile: "TrialBluetooth.swift"))
+        let alias = "let write = peripheral.writeValue"
+        XCTAssertNotNil(forbiddenSource(in: alias, probe: false, trialFile: "Other.swift"))
+    }
+
     func testProbeSourcesAreReadOnlyAndOffline() throws {
         let app = packageRoot.deletingLastPathComponent().appendingPathComponent("PendantProbe/App")
         try assertSafeSources(at: app, imports: ["Foundation", "SwiftUI", "Observation", "CoreBluetooth"], probe: true)
     }
 
-    private func assertSafeSources(at directory: URL, imports: [String], probe: Bool) throws {
+    private func assertSafeSources(at directory: URL, imports: [String], probe: Bool, trial: Bool = false) throws {
         var traversalError: Error?
         let enumerator = try XCTUnwrap(FileManager.default.enumerator(at: directory, includingPropertiesForKeys: nil,
                                                                     errorHandler: { _, error in
@@ -601,7 +612,10 @@ final class FormatAndSafetyTests: XCTestCase {
         var scanned = 0
         for case let file as URL in enumerator where file.pathExtension == "swift" {
             let source = try String(contentsOf: file, encoding: .utf8)
-            if let match = forbiddenSource(in: source, probe: probe) { XCTFail("\(file.path): \(match)") }
+            let trialFile = trial ? file.lastPathComponent : nil
+            if let match = forbiddenSource(in: source, probe: probe, trialFile: trialFile) {
+                XCTFail("\(file.path): \(match)")
+            }
             if !imports.contains("CoreBluetooth") {
                 XCTAssertFalse(source.contains("CoreBluetooth"), file.path)
             }
@@ -614,7 +628,18 @@ final class FormatAndSafetyTests: XCTestCase {
         XCTAssertGreaterThan(scanned, 0, directory.path)
     }
 
-    private func forbiddenSource(in source: String, probe: Bool) -> String? {
+    // The only GATT sink must take its bytes directly from the packet allowlist's closure.
+    private static let trialGATTBoundary = """
+        enum TrialWriteBoundary {
+            @MainActor
+            static func send(_ packet: Data, index: UInt32, peripheral: CBPeripheral, characteristic: CBCharacteristic) throws {
+                try send(packet, index: index) { allowedPacket in
+                    peripheral.writeValue(allowedPacket, for: characteristic, type: .withResponse)
+                }
+            }
+        """
+
+    private func forbiddenSource(in source: String, probe: Bool, trialFile: String? = nil) -> String? {
         let forbidden = ["UnpairBluetooth", "FactoryReset", "ClearPendantStorage", "ResetDevice", "SetServerPublicKey",
                          "PerformFirmwareUpdate", "PrepareForFirmwareUpdate", "SyncFirmwareUpdateState", "SetLed", "SetLEDBrightness",
                          "AcknowledgeProcessedData", "DeleteFlashPage", "URLSession", "FoundationNetworking",
@@ -627,6 +652,14 @@ final class FormatAndSafetyTests: XCTestCase {
             if let match = source.range(of: writePath, options: [.regularExpression, .caseInsensitive]) {
                 return String(source[match])
             }
+        }
+
+        let write = #"\bwriteValue\b"#
+        if let trialFile, let first = source.range(of: write, options: .regularExpression) {
+            guard trialFile == "TrialBluetooth.swift",
+                  let boundary = source.range(of: Self.trialGATTBoundary), boundary.contains(first.lowerBound),
+                  source[first.upperBound...].range(of: write, options: .regularExpression) == nil
+            else { return "writeValue outside the validated TrialWriteBoundary sink" }
         }
 
         let opcode = #"(?:Wire\.(?:integer|bytes)\s*\(\s*(?:15|0x0[fF])\s*[,)]|case\s+\w+\s*=\s*(?:15|0x0[fF])\b)"#

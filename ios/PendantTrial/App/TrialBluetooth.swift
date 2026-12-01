@@ -17,6 +17,13 @@ enum TrialCommand: String, CaseIterable {
 }
 
 enum TrialWriteBoundary {
+    @MainActor
+    static func send(_ packet: Data, index: UInt32, peripheral: CBPeripheral, characteristic: CBCharacteristic) throws {
+        try send(packet, index: index) { allowedPacket in
+            peripheral.writeValue(allowedPacket, for: characteristic, type: .withResponse)
+        }
+    }
+
     static func send(_ packet: Data, index: UInt32, transmit: (Data) -> Void) throws {
         let allowed: [CommandPolicy] = [.getStatus, .downloadPages(batch: true, realtime: false),
                                         .downloadPages(batch: false, realtime: false)]
@@ -133,11 +140,9 @@ final class TrialBluetooth: NSObject, TrialRadio, @preconcurrency CBCentralManag
         let requestID = index
         let data = try command.packet(index: requestID)
         guard data.count <= p.maximumWriteValueLength(for: .withResponse) else { throw CoreError.limit }
-        try TrialWriteBoundary.send(data, index: requestID) { packet in
-            index += 1
-            pending.append(command)
-            p.writeValue(packet, for: tx, type: .withResponse)
-        }
+        try TrialWriteBoundary.send(data, index: requestID, peripheral: p, characteristic: tx)
+        index += 1
+        pending.append(command)
         return requestID
     }
 
