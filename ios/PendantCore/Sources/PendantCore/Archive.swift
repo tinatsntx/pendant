@@ -301,14 +301,19 @@ public final class Archive {
                           UUID(uuidString: String(item.lastPathComponent.dropFirst(".pending-".count))) != nil,
                           try fileType(item) == .typeRegular else { throw CoreError.corruptLedger }
                 }
-                try LocalFiles.checkPath(item)
-                try LocalFiles.checkPath(recovery)
-                try LocalFiles.directory(recovery)
-                try FileManager.default.moveItem(at: item, to: recovery.appendingPathComponent(UUID().uuidString + "-" + item.lastPathComponent))
-                try LocalFiles.syncDirectory(recovery)
-                try LocalFiles.syncDirectory(item.deletingLastPathComponent())
+                try preserveRecoveryFile(item, in: recovery)
             }
         }
+    }
+
+    private func preserveRecoveryFile(_ item: URL, in recovery: URL) throws {
+        try LocalFiles.checkPath(item)
+        try LocalFiles.checkPath(recovery)
+        try LocalFiles.directory(recovery)
+        let destination = recovery.appendingPathComponent(UUID().uuidString + "-" + item.lastPathComponent)
+        try FileManager.default.moveItem(at: item, to: destination)
+        try LocalFiles.syncDirectory(recovery)
+        try LocalFiles.syncDirectory(item.deletingLastPathComponent())
     }
 
     private func traverse(_ directory: URL, visit: (URL, FileManager.DirectoryEnumerator) throws -> Void) throws {
@@ -360,7 +365,9 @@ public final class Archive {
                 throw CoreError.corruptLedger
             }
             let relative = "raw/\(day.lastPathComponent)/\(scope)/\(item.lastPathComponent)"
-            let candidate = try recoveryRawPage(relative, scopeDirectory: scope, index: index)
+            guard let candidate = try recoveryRawPage(relative, scopeDirectory: scope, index: index) else {
+                throw CoreError.corruptLedger
+            }
             if let entry = try ledger.entry(scopeDirectory: scope, index: index) {
                 if relative != entry.rawPath, try SHA256.hex(files.read(candidate)) != entry.sha256 {
                     throw CoreError.conflict
@@ -373,7 +380,9 @@ public final class Archive {
                 routeBytes = try files.read(route)
                 let routedPath = String(decoding: routeBytes, as: UTF8.self)
                 if routedPath != relative {
-                    let routedPage = try recoveryRawPage(routedPath, scopeDirectory: scope, index: index)
+                    guard let routedPage = try recoveryRawPage(routedPath, scopeDirectory: scope, index: index) else {
+                        throw CoreError.corruptLedger
+                    }
                     guard try files.read(routedPage) == files.read(candidate) else { throw CoreError.conflict }
                 }
             } else {
@@ -401,18 +410,35 @@ public final class Archive {
             }
             let scope = item.deletingLastPathComponent().lastPathComponent
             let relative = String(decoding: try files.read(item), as: UTF8.self)
-            let candidate = try recoveryRawPage(relative, scopeDirectory: scope, index: index)
-            if let entry = try ledger.entry(scopeDirectory: scope, index: index), relative != entry.rawPath {
+            let entry = try ledger.entry(scopeDirectory: scope, index: index)
+            guard let candidate = try recoveryRawPage(relative, scopeDirectory: scope, index: index) else {
+                guard entry == nil else { throw CoreError.corruptLedger }
+                // Capture publishes the route before the page and commits the ledger last.
+                try preserveRecoveryFile(item, in: root.appendingPathComponent("recovery/interrupted-routes"))
+                return
+            }
+            if let entry, relative != entry.rawPath {
                 guard try SHA256.hex(files.read(candidate)) == entry.sha256 else { throw CoreError.conflict }
             }
         }
     }
 
-    private func recoveryRawPage(_ path: String, scopeDirectory: String, index: UInt32) throws -> URL {
+    private func recoveryRawPage(_ path: String, scopeDirectory: String, index: UInt32) throws -> URL? {
         do {
             let page = try rawURL(path, in: root, scopeDirectory: scopeDirectory, index: index)
-            guard try LocalFiles.exists(page), try fileType(page) == .typeRegular else { throw CoreError.corruptLedger }
-            return page
+            if try LocalFiles.exists(page) {
+                guard try fileType(page) == .typeRegular else { throw CoreError.corruptLedger }
+                return page
+            }
+            // A dangling symlink in a parent also gives ENOENT for the page.
+            var parent = page.deletingLastPathComponent()
+            for _ in 0..<3 { // scope, day, and raw directories
+                if try LocalFiles.exists(parent), try fileType(parent) != .typeDirectory {
+                    throw CoreError.corruptLedger
+                }
+                parent.deleteLastPathComponent()
+            }
+            return nil
         } catch CoreError.unsafePath {
             throw CoreError.corruptLedger
         } catch let error as NSError where error.domain == NSPOSIXErrorDomain &&

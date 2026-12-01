@@ -26,12 +26,12 @@ private struct ProbeView: View {
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                 }
-                .disabled(session.canStop)
+                .disabled(session.stopButtonEnabled)
 
                 Section("Probe") {
                     Text(status)
                     if let legacyBackupError { Text(legacyBackupError) }
-                    if session.canStop {
+                    if session.stopButtonEnabled {
                         Button("Stop probe") { session.stop() }
                     } else {
                         Button("Find Pendant") {
@@ -76,8 +76,8 @@ private struct ProbeView: View {
             .navigationTitle("Pendant Probe")
         }
         .onChange(of: scenePhase, initial: true) { _, phase in
+            session.scenePhaseChanged(phase)
             if phase == .active { excludeLegacyReports() }
-            if phase == .background { session.didEnterBackground() }
         }
     }
 

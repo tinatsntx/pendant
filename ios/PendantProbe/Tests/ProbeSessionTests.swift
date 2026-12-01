@@ -9,6 +9,9 @@ final class ProbeSessionTests: XCTestCase {
         attemptStart(session, archiveAndSyncVerified: false, approved: true)
         attemptStart(session, archiveAndSyncVerified: true, approved: false)
         XCTAssertEqual(session.phase, .idle)
+        XCTAssertFalse(session.stopButtonEnabled)
+        session.scenePhaseChanged(.background)
+        XCTAssertNil(session.report)
         XCTAssertEqual(radio.calls, [])
     }
 
@@ -142,13 +145,47 @@ final class ProbeSessionTests: XCTestCase {
 
     func testStopButtonRemainsAvailableDuringDisconnect() {
         assertStopDuringDisconnect { session in
-            XCTAssertTrue(session.canStop)
-            if session.canStop { session.stop() }
+            XCTAssertTrue(session.stopButtonEnabled)
+            session.stop()
         }
     }
 
-    func testBackgroundingDuringDisconnectReportsStoppedAfterConfirmation() {
-        assertStopDuringDisconnect { $0.didEnterBackground() }
+    func testScenePhaseBackgroundDuringDisconnectReportsStoppedAfterConfirmation() {
+        assertStopDuringDisconnect { $0.scenePhaseChanged(.background) }
+    }
+
+    func testStopDuringPendingStopAppendsOperatorReason() {
+        let candidate = makeCandidate(route: .alreadyConnected)
+        let radio = TestRadio(connected: [candidate])
+        let session = start(radio)
+        radio.emit(.ready)
+        session.choose(candidate.id)
+
+        session.stop()
+        XCTAssertEqual(session.phase, .disconnecting)
+        session.scenePhaseChanged(.background)
+        XCTAssertEqual(radio.calls.filter { $0 == .disconnect }.count, 1)
+        radio.emit(.disconnected(error: nil))
+        XCTAssertEqual(session.report?.outcome, .stopped)
+        XCTAssertEqual(session.report?.reason, "Stopped by the operator. Stopped by the operator.")
+    }
+
+    func testActiveAndInactiveScenePhasesDoNotStopDisconnect() {
+        let candidate = makeCandidate(route: .alreadyConnected)
+        let radio = TestRadio(connected: [candidate])
+        let session = start(radio)
+        radio.emit(.ready)
+        session.choose(candidate.id)
+        let metadata = ProbeMetadata(services: [ProbeGATT.pendantService], batteryPercent: 99,
+                                     firmwareRevision: "fixture")
+        radio.emit(.readsFinished(metadata))
+        XCTAssertEqual(session.phase, .disconnecting)
+
+        session.scenePhaseChanged(.inactive)
+        session.scenePhaseChanged(.active)
+        radio.emit(.disconnected(error: nil))
+        XCTAssertEqual(session.report?.outcome, .passed)
+        XCTAssertNil(session.report?.reason)
     }
 
     private func assertStopDuringDisconnect(_ stop: (ProbeSession) -> Void,
@@ -169,6 +206,7 @@ final class ProbeSessionTests: XCTestCase {
         XCTAssertEqual(radio.calls.filter { $0 == .disconnect }.count, 1, file: file, line: line)
         radio.emit(.disconnected(error: nil))
         XCTAssertEqual(session.report?.outcome, .stopped, file: file, line: line)
+        XCTAssertFalse(session.stopButtonEnabled, file: file, line: line)
         XCTAssertEqual(session.report?.metadata, metadata, file: file, line: line)
         XCTAssertEqual(session.report?.disconnectConfirmed, true, file: file, line: line)
         XCTAssertEqual(session.report?.reason, "Stopped by the operator.", file: file, line: line)
@@ -186,6 +224,33 @@ final class ProbeSessionTests: XCTestCase {
         XCTAssertEqual(session.report?.outcome, .failed)
         XCTAssertEqual(session.report?.reason, "Bluetooth authentication failed.")
         XCTAssertEqual(radio.calls, [.start, .retrieve, .stopScan, .connect(candidate.id), .disconnect, .shutdown])
+    }
+
+    func testStopDuringDisconnectPreservesReadFailure() {
+        assertReadFailureSurvivesDisconnect { $0.stop() }
+    }
+
+    func testBackgroundingDuringDisconnectPreservesReadFailure() {
+        assertReadFailureSurvivesDisconnect { $0.scenePhaseChanged(.background) }
+    }
+
+    private func assertReadFailureSurvivesDisconnect(_ stop: (ProbeSession) -> Void,
+                                                     file: StaticString = #filePath, line: UInt = #line) {
+        let candidate = makeCandidate(route: .alreadyConnected)
+        let radio = TestRadio(connected: [candidate])
+        let session = start(radio)
+        radio.emit(.ready)
+        session.choose(candidate.id)
+        radio.emit(.failure("Firmware read failed."))
+        XCTAssertEqual(session.phase, .disconnecting, file: file, line: line)
+
+        stop(session)
+        XCTAssertNil(session.report, file: file, line: line)
+        XCTAssertEqual(radio.calls.filter { $0 == .disconnect }.count, 1, file: file, line: line)
+        radio.emit(.disconnected(error: nil))
+        XCTAssertEqual(session.report?.outcome, .failed, file: file, line: line)
+        XCTAssertEqual(session.report?.disconnectConfirmed, true, file: file, line: line)
+        XCTAssertEqual(session.report?.reason, "Firmware read failed. Stopped by the operator.", file: file, line: line)
     }
 
     func testDisconnectFailurePreservesReadErrorAndObservedMetadata() throws {

@@ -59,6 +59,11 @@ locked. An identical replay uses the original path, even across midnight.
 A kernel writer lock releases on process exit. A separate persistent fault
 records corruption, failed writes and conflicting replay. Recovery streams the
 valid prefix of open ledger segments and retains torn tails and pending files.
+On the first open without a `ledger/.raw-layout-v2` marker, a valid route for an
+uncommitted index with an absent raw page is treated as an interrupted capture.
+Recovery moves the route to `recovery/interrupted-routes/` and syncs both
+directories. A later replay can create a fresh route. If recovery finds a saved
+raw page for that index, it rebuilds the route to the saved page instead.
 Orphan raw pages remain ineligible until a matching replay. An M0 `.writer-lock`
 is reported as a legacy fault because the old lock could also indicate lost
 conflict evidence. Use `forEachEntry` to inspect large archives. The original
@@ -80,12 +85,14 @@ A damaged marker instead leaves the archive faulted and blocks capture.
    on the opened `Archive` from a local Swift utility linked against PendantCore.
    Under the archive's writer lock, recovery preserves the damaged marker and
    checks the ledger, each committed primary page, all entries under
-   `ledger/locations`, and available second-copy evidence. Every route must point
-   to an existing regular raw page for the same scope and index. Recovery keeps
-   byte-identical copies and their existing routes. An unrouted duplicate gets
-   one route to the earliest day's copy. The committed ledger path remains
-   authoritative, and an orphan stays ineligible until matching replay.
-   Invalid route entries and divergent copies block recovery.
+   `ledger/locations`, and available second-copy evidence. Recovery moves routes
+   from interrupted captures to `recovery/interrupted-routes/` as on the first
+   open. Every remaining route must point to a regular raw page for the same
+   scope and index. Recovery keeps byte-identical copies and their existing
+   routes. An unrouted duplicate gets one route to the earliest day's copy.
+   The committed ledger path remains authoritative, and an orphan stays
+   ineligible until matching replay. Missing committed pages, invalid route
+   entries, and divergent copies block recovery.
 3. On success, the damaged marker is in `recovery/raw-layout-v2/<id>/marker` and
    the old fault file is in `recovery/faults/`. The archive installs a verified
    version marker before clearing `.fault`. Confirm `.ready` and inspect the

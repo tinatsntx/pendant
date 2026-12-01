@@ -1,5 +1,12 @@
 import Foundation
 import Observation
+#if canImport(SwiftUI)
+import SwiftUI
+#else
+enum ScenePhase {
+    case active, inactive, background
+}
+#endif
 
 struct ProbeAdvertisement: Codable, Equatable {
     let localName: String?
@@ -156,11 +163,11 @@ final class ProbeSession {
         self.disconnectTimeout = disconnectTimeout
     }
 
-    var canStop: Bool { phase != .idle && phase != .finished }
-    var canStart: Bool { !canStop && archiveAndSyncVerified && approved }
+    var stopButtonEnabled: Bool { phase != .idle && phase != .finished }
+    var canStart: Bool { !stopButtonEnabled && archiveAndSyncVerified && approved }
 
-    func didEnterBackground() {
-        stop()
+    func scenePhaseChanged(_ phase: ScenePhase) {
+        if phase == .background { stop() }
     }
 
     func start() {
@@ -199,13 +206,12 @@ final class ProbeSession {
 
     func stop() {
         let reason = "Stopped by the operator."
-        guard canStop else { return }
+        guard stopButtonEnabled else { return }
         switch phase {
         case .reading:
             disconnect(.stopped, reason: reason)
         case .disconnecting:
-            guard pendingOutcome != .stopped else { return }
-            pendingOutcome = .stopped
+            if pendingOutcome != .failed { pendingOutcome = .stopped }
             pendingReason = [pendingReason, reason].compactMap { $0 }.joined(separator: " ")
         default:
             finish(.stopped, reason: reason)

@@ -186,16 +186,120 @@ final class RecoveryTests: XCTestCase {
     }
     #endif
 
-    func testMigrationRejectsUncommittedRouteToMissingRawPage() throws {
+    func testMigrationRecoversInterruptedCaptureAndPreservesRoute() throws {
+        try assertInterruptedCaptureRecovery(ownerRecovery: false)
+    }
+
+    func testOwnerMarkerRecoveryRecoversInterruptedCaptureAndPreservesRoute() throws {
+        try assertInterruptedCaptureRecovery(ownerRecovery: true)
+    }
+
+    private func assertInterruptedCaptureRecovery(ownerRecovery: Bool) throws {
         let root = try sandbox()
         let scope = try scope().directoryName
+        let marker = root.appendingPathComponent("ledger/.raw-layout-v2")
+        let fault = root.appendingPathComponent(".fault")
         let route = root.appendingPathComponent("ledger/locations/\(scope)/0.path")
         let routeBytes = Data("raw/2026-11-16/\(scope)/0.page".utf8)
         try LocalFiles().writeOnce(routeBytes, to: route)
+        if ownerRecovery { try LocalFiles().writeOnce(Data("3".utf8), to: marker) }
 
         let archive = try Archive(root: root, backupRoot: nil)
+        if ownerRecovery {
+            XCTAssertEqual(archive.state, .faulted(.integrity))
+            try archive.recoverRawLayoutMarker()
+        }
+        XCTAssertEqual(archive.state, .ready)
+        XCTAssertFalse(try LocalFiles.exists(route))
+        XCTAssertFalse(try LocalFiles.exists(fault))
+        XCTAssertEqual(try Data(contentsOf: marker), Data("2".utf8))
+        XCTAssertTrue(archive.entries.isEmpty)
+
+        let evidence = root.appendingPathComponent("recovery/interrupted-routes")
+        let saved = try FileManager.default.contentsOfDirectory(at: evidence, includingPropertiesForKeys: nil)
+        XCTAssertEqual(saved.count, 1)
+        let savedRoute = try XCTUnwrap(saved.first)
+        XCTAssertEqual(try Data(contentsOf: savedRoute), routeBytes)
+
+        try capture(archive, index: 0, day: "2026-11-17")
+        let replayPath = "raw/2026-11-17/\(scope)/0.page"
+        XCTAssertEqual(archive.entries.first?.rawPath, replayPath)
+        XCTAssertEqual(try Data(contentsOf: route), Data(replayPath.utf8))
+        XCTAssertEqual(try Data(contentsOf: root.appendingPathComponent(replayPath)), synthetic(0))
+        archive.close()
+
+        let reopened = try Archive(root: root, backupRoot: nil)
+        XCTAssertEqual(reopened.state, .ready)
+        XCTAssertEqual(reopened.entries.map(\.rawPath), [replayPath])
+        XCTAssertEqual(try Data(contentsOf: savedRoute), routeBytes)
+    }
+
+    func testMigrationRoutesSavedOrphanAfterPreservingInterruptedRoute() throws {
+        let root = try sandbox()
+        let scope = try scope().directoryName
+        let route = root.appendingPathComponent("ledger/locations/\(scope)/0.path")
+        let interruptedPath = "raw/2026-11-16/\(scope)/0.page"
+        let savedPath = "raw/2026-11-15/\(scope)/0.page"
+        let savedPage = root.appendingPathComponent(savedPath)
+        let local = LocalFiles()
+        try local.writeOnce(Data(interruptedPath.utf8), to: route)
+        try local.writeOnce(synthetic(0), to: savedPage)
+
+        let archive = try Archive(root: root, backupRoot: nil)
+        XCTAssertEqual(archive.state, .ready)
+        XCTAssertTrue(archive.entries.isEmpty)
+        XCTAssertEqual(try local.read(route), Data(savedPath.utf8))
+        try capture(archive, index: 0)
+        XCTAssertEqual(archive.entries.first?.rawPath, savedPath)
+        XCTAssertEqual(try local.read(savedPage), synthetic(0))
+    }
+
+    func testMigrationRejectsUncommittedRouteWithInvalidTarget() throws {
+        enum Target: CaseIterable { case directory, wrongIndex, danglingPage, danglingParent }
+        for target in Target.allCases {
+            let root = try sandbox()
+            let scope = try scope().directoryName
+            let parent = "raw/2026-11-16/\(scope)"
+            let path = "\(parent)/\(target == .wrongIndex ? 1 : 0).page"
+            let route = root.appendingPathComponent("ledger/locations/\(scope)/0.path")
+            let routeBytes = Data(path.utf8)
+            switch target {
+            case .directory:
+                try LocalFiles.directory(root.appendingPathComponent(path))
+            case .danglingPage:
+                let link = root.appendingPathComponent(path)
+                try LocalFiles.directory(link.deletingLastPathComponent())
+                try FileManager.default.createSymbolicLink(at: link, withDestinationURL: root.appendingPathComponent("absent"))
+            case .danglingParent:
+                let link = root.appendingPathComponent(parent)
+                try LocalFiles.directory(link.deletingLastPathComponent())
+                try FileManager.default.createSymbolicLink(at: link, withDestinationURL: root.appendingPathComponent("absent"))
+            case .wrongIndex:
+                try LocalFiles().writeOnce(synthetic(1), to: root.appendingPathComponent(path))
+            }
+            try LocalFiles().writeOnce(routeBytes, to: route)
+
+            let archive = try Archive(root: root, backupRoot: nil)
+            XCTAssertEqual(archive.state, .faulted(.integrity), "\(target)")
+            XCTAssertEqual(try Data(contentsOf: route), routeBytes)
+        }
+    }
+
+    func testMigrationRejectsCommittedRouteToMissingRawPage() throws {
+        let root = try sandbox()
+        let initial = try Archive(root: root, backupRoot: nil)
+        try capture(initial, index: 0)
+        let entry = try XCTUnwrap(initial.entries.first)
+        initial.close()
+        try FileManager.default.moveItem(at: root.appendingPathComponent(entry.rawPath),
+                                         to: root.appendingPathComponent("saved-page"))
+        try FileManager.default.removeItem(at: root.appendingPathComponent("ledger/.raw-layout-v2"))
+
+        let archive = try Archive(root: root, backupRoot: nil)
+        let route = root.appendingPathComponent("ledger/locations/\(entry.scope.directoryName)/0.path")
         XCTAssertEqual(archive.state, .faulted(.integrity))
-        XCTAssertEqual(try Data(contentsOf: route), routeBytes)
+        XCTAssertEqual(try Data(contentsOf: route), Data(entry.rawPath.utf8))
+        XCTAssertThrowsError(try capture(archive, index: 0))
     }
 
     func testMigrationRejectsUncommittedRouteThroughNonDirectory() throws {
@@ -464,15 +568,15 @@ final class RecoveryTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: root.appendingPathComponent(entry.rawPath)), synthetic(0))
     }
 
-    func testOwnerMarkerRecoveryCanRetryAfterRestoringMissingUncommittedPage() throws {
+    func testOwnerMarkerRecoveryCanRetryAfterRestoringMissingCommittedPage() throws {
         let root = try sandbox()
-        let scope = try scope().directoryName
         let initial = try Archive(root: root, backupRoot: nil)
+        try capture(initial, index: 0)
+        let entry = try XCTUnwrap(initial.entries.first)
         initial.close()
-        let path = "raw/2026-11-16/\(scope)/0.page"
-        let route = root.appendingPathComponent("ledger/locations/\(scope)/0.path")
-        let local = LocalFiles()
-        try local.writeOnce(Data(path.utf8), to: route)
+        let page = root.appendingPathComponent(entry.rawPath)
+        let savedPage = root.appendingPathComponent("saved-page")
+        try FileManager.default.moveItem(at: page, to: savedPage)
         try Data("3".utf8).write(to: root.appendingPathComponent("ledger/.raw-layout-v2"))
 
         let archive = try Archive(root: root, backupRoot: nil)
@@ -481,14 +585,16 @@ final class RecoveryTests: XCTestCase {
         }
         XCTAssertEqual(archive.state, .faulted(.integrity))
         XCTAssertTrue(try LocalFiles.exists(root.appendingPathComponent(".fault")))
+        XCTAssertThrowsError(try capture(archive, index: 0))
         archive.close()
 
-        try local.writeOnce(synthetic(0), to: root.appendingPathComponent(path))
+        try FileManager.default.moveItem(at: savedPage, to: page)
         let resumed = try Archive(root: root, backupRoot: nil)
         try resumed.recoverRawLayoutMarker()
         XCTAssertEqual(resumed.state, .ready)
         try capture(resumed, index: 0)
-        XCTAssertEqual(resumed.entries.first?.rawPath, path)
+        XCTAssertEqual(resumed.entries, [entry])
+        XCTAssertEqual(try Data(contentsOf: page), synthetic(0))
     }
 
     func testOwnerMarkerRecoveryRejectsCorruptReceiptProofAndKeepsFault() throws {
@@ -677,9 +783,17 @@ final class RecoveryTests: XCTestCase {
     }
 
     func testSIGKILLAtDurabilityBoundaries() throws {
+        let count = ProcessInfo.processInfo.environment["PENDANT_CRASH_ITERATIONS"].flatMap(Int.init) ?? 1_000
+        try assertSIGKILLRecovery(count: count, migrateM1Layout: false)
+    }
+
+    func testMigrationAfterSIGKILLAtDurabilityBoundaries() throws {
+        try assertSIGKILLRecovery(count: LocalFiles.Stage.allCases.count + 1, migrateM1Layout: true)
+    }
+
+    private func assertSIGKILLRecovery(count: Int, migrateM1Layout: Bool) throws {
         let base = try sandbox()
         let current = try scope()
-        let count = ProcessInfo.processInfo.environment["PENDANT_CRASH_ITERATIONS"].flatMap(Int.init) ?? 1_000
         let stageCount = LocalFiles.Stage.allCases.count + 1
         let testCase = "PendantCoreTests.RecoveryTests/testSIGKILLChild"
         var random: UInt64 = 0xa879_e921_27cb_21ef
@@ -709,6 +823,11 @@ final class RecoveryTests: XCTestCase {
                 return
             }
 
+            if migrateM1Layout {
+                // Leave the interrupted files in the same layout as a pre-marker writer.
+                try FileManager.default.moveItem(at: root.appendingPathComponent("ledger/.raw-layout-v2"),
+                                                 to: sandbox.appendingPathComponent("marker"))
+            }
             let reopened = try Archive(root: root, backupRoot: backup, decodeVerified: { _, _ in true })
             let shouldHaveEntry = stage == 2 || stage == 3
             XCTAssertEqual(reopened.state, .ready, "Trial \(trial)")
@@ -716,12 +835,26 @@ final class RecoveryTests: XCTestCase {
                            shouldHaveEntry ? 1 : 0, "Trial \(trial), stage \(stage)")
             XCTAssertEqual(try Data(contentsOf: root.appendingPathComponent("raw/2026-11-17/\(current.directoryName)/0.page")),
                            synthetic(0))
-            // Replay on a different day and keep using the original raw page path.
+            // Only migration of a route with no final page should choose a fresh path.
             try capture(reopened, index: 1, day: "2026-11-18")
+            let originalPath = "raw/2026-11-17/\(current.directoryName)/1.page"
+            let retiredRoute = migrateM1Layout && stage == 0
+            let replayPath = retiredRoute ? "raw/2026-11-18/\(current.directoryName)/1.page" : originalPath
+            XCTAssertEqual(reopened.entries.first(where: { $0.index == 1 })?.rawPath, replayPath)
+            if retiredRoute {
+                let recovery = root.appendingPathComponent("recovery/interrupted-routes")
+                let routes = try FileManager.default.contentsOfDirectory(at: recovery, includingPropertiesForKeys: nil)
+                XCTAssertEqual(routes.count, 1)
+                XCTAssertEqual(try Data(contentsOf: XCTUnwrap(routes.first)), Data(originalPath.utf8))
+            }
             XCTAssertEqual(reopened.reverifyBoundary(scope: current, oldest: 0, newest: 1).token?.upTo, 1)
             if stage == 0 || stage == stageCount - 1 {
                 let evidence = root.appendingPathComponent(stage == 0 ? "recovery/pending" : "recovery/ledger")
-                XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: evidence.path).count, 1)
+                let saved = try FileManager.default.contentsOfDirectory(at: evidence, includingPropertiesForKeys: nil)
+                XCTAssertEqual(saved.count, 1)
+                if retiredRoute {
+                    XCTAssertEqual(try Data(contentsOf: XCTUnwrap(saved.first)), synthetic(1))
+                }
             }
             reopened.close()
             try FileManager.default.removeItem(at: sandbox)
