@@ -59,7 +59,9 @@ final class TrialBluetooth: NSObject, TrialRadio, @preconcurrency CBCentralManag
     private var tx: CBCharacteristic?
     private var rx: CBCharacteristic?
     private var assembler = FragmentReassembler(allowUnindexedSingle: true)
-    private var index: UInt32 = 1
+    // pendant-cli@5e0eace94042096a74944861cc4d60060cd3aa8f proto/server.proto:140-150.
+    // Seed the request IDs to reduce reuse across relaunches. UNVERIFIED across firmware.
+    private var index = UInt32.random(in: 1...(UInt32.max / 2))
     private var pending: [TrialCommand] = []
     private var inboundBytes = 0
     private var closing = false

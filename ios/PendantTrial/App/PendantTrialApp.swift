@@ -32,12 +32,17 @@ struct PendantTrialApp: App {
                             Button("Resume saved download") { trial.resume(id) }
                             Button("Abandon saved window…", role: .destructive) { confirmation = .abandon(id) }
                         case .available(_, abandoned: true):
-                            Button("Finish batch cleanup") { trial.retryBatchCleanup() }
+                            if trial.recoveryPeripheral == nil {
+                                Button("Identify the saved Pendant") { trial.findRecoveryRecorder() }
+                            } else {
+                                Button("Finish batch cleanup") { trial.retryBatchCleanup() }
+                            }
                         case .blocked:
                             Button("Retry recovery check") { trial.reloadRecovery() }
-                            if let id = trial.blockedWindow, trial.pendingCleanup == nil {
+                            if let id = trial.blockedWindow {
                                 Button("Abandon unverifiable window…", role: .destructive) { confirmation = .abandon(id) }
-                            } else if trial.pendingCleanup != nil {
+                            }
+                            if trial.pendingCleanup != nil {
                                 if trial.recoveryPeripheral == nil {
                                     Button("Identify the saved Pendant") { trial.findRecoveryRecorder() }
                                 } else {
@@ -49,7 +54,7 @@ struct PendantTrialApp: App {
                         }
                         if let id = trial.pendingCleanup, let peripheral = trial.recoveryPeripheral {
                             Button("Check idle on a fresh connection") { trial.retryBatchCleanup(freshStatusOnly: true) }
-                            Button("Confirm idle from a fresh status check…") {
+                            Button("Log an idle observation…") {
                                 confirmation = .idle(window: id, peripheral: peripheral)
                             }
                         }
@@ -95,11 +100,11 @@ struct PendantTrialApp: App {
             } message: { decision in
                 switch decision {
                 case .abandon:
-                    Text("The saved archives stay on this iPhone. Any outstanding batch cleanup is still required before a new trial.")
+                    Text("The saved archives stay on this iPhone. If cleanup is pending, a fresh status reply from this Pendant must show downloads are off before any new batch can start.")
                 case .recorder(let id):
                     Text("Confirm that \(id.uuidString) identifies the same physical Pendant used for the saved window.")
                 case .idle(_, let peripheral):
-                    Text("Confirm only after a read-only status check on a fresh connection to this same Pendant (\(peripheral.uuidString)) reported download mode OFF.")
+                    Text("Log an observation from a fresh status check of this same Pendant (\(peripheral.uuidString)). The app still requires its own matching status reply before starting a batch.")
                 }
             }
             .onChange(of: scenePhase) { _, next in

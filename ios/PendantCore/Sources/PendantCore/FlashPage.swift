@@ -196,18 +196,64 @@ public struct TrialStorageSnapshot: Codable, Equatable {
 
     public static func confirmsBatchStopped(_ payload: Data, requestID: UInt32) throws -> Bool {
         // pendant-cli@5e0eace94042096a74944861cc4d60060cd3aa8f proto/server.proto:8-13,
-        // 95-105 (sync mode 6; OFF = 0), 124-136 (status 5, response 6, and other content), 156-159 (ID and error).
+        // 90-100 (sync mode 6; OFF = 0), 117-130 (status 5, response 6), 148-151 (ID and error).
         // Proto3 omits default-valued enums with implicit presence (protobuf.dev/programming-guides/field_presence/).
-        // UNVERIFIED: whether the firmware uses this status layout and echoes the request ID.
+        // UNVERIFIED: whether firmware echoes the request ID and omits OFF in this status layout.
         // Require both fields in the same reassembled reply. Separate messages cannot establish correlation.
         let top = try Wire.fields(payload)
-        let otherContentFields: Set<UInt64> = [1, 2, 3, 4, 7, 8, 9, 10]
-        guard requestID != 0, !top.contains(where: { otherContentFields.contains($0.number) }),
+        guard requestID != 0, top.allSatisfy({ $0.number == 5 || $0.number == 6 }),
               let status = try Wire.message(top, 5), let response = try Wire.message(top, 6) else { return false }
         let fields = try Wire.fields(response)
-        guard try Wire.scalar(fields, 1, default: 0) == UInt64(requestID),
-              try Wire.unique(fields, 2) == nil else { return false }
-        return try Wire.scalar(Wire.fields(status), 6, default: 0) == 0
+        guard fields.allSatisfy({ $0.number == 1 }),
+              try Wire.scalar(fields, 1, default: 0) == UInt64(requestID) else { return false }
+        let content = try Wire.fields(status)
+        guard try Wire.scalar(content, 6, default: 0) == 0 else { return false }
+        try validateDeviceStatus(content)
+        if try Wire.unique(content, 6) != nil { return true }
+        // Anchor implicit OFF to a recognizable storage status from the same reply.
+        guard let storage = try Wire.message(content, 5) else { return false }
+        return (try? Self(storage: storage)) != nil
+    }
+
+    private enum StatusField {
+        case unsigned(UInt64), signed32, string
+
+        func accepts(_ field: Wire.Field) -> Bool {
+            switch self {
+            case .unsigned(let maximum): return field.value.map { $0 <= maximum } == true
+            case .signed32: return field.value.map { Int32(exactly: Int64(bitPattern: $0)) != nil } == true
+            case .string: return field.type == 2 && field.bytes.flatMap { String(data: $0, encoding: .utf8) } != nil
+            }
+        }
+    }
+
+    private static func validateDeviceStatus(_ fields: [Wire.Field]) throws {
+        // Same pinned revision, proto/server.proto:90-100, 250-259, 278-284;
+        // proto/shared.proto:5-13, 24-32, 59-74, 87-91, 107-112.
+        let u32 = StatusField.unsigned(UInt64(UInt32.max))
+        let bool = StatusField.unsigned(1)
+        let nested: [UInt64: [StatusField]] = [
+            1: [.unsigned(3), .signed32, .signed32, .string],
+            2: [.string, .string],
+            3: [u32],
+            5: [u32, .signed32, u32, u32, u32],
+            7: [.unsigned(2), .unsigned(1), u32],
+            9: [.unsigned(2), .signed32, .signed32, .signed32, .signed32, .signed32, bool, bool, .unsigned(1)]
+        ]
+        guard Set(fields.map(\.number)).count == fields.count else { throw CoreError.conflict }
+        for field in fields {
+            switch field.number {
+            case 4 where u32.accepts(field), 6 where StatusField.unsigned(3).accepts(field), 8 where bool.accepts(field):
+                continue
+            default:
+                guard let schema = nested[field.number], field.type == 2, let bytes = field.bytes else { throw CoreError.malformed }
+                let members = try Wire.fields(bytes)
+                guard Set(members.map(\.number)).count == members.count,
+                      members.allSatisfy({ $0.number <= schema.count && schema[Int($0.number) - 1].accepts($0) }) else {
+                    throw CoreError.malformed
+                }
+            }
+        }
     }
 
     public init(payload: Data) throws {
@@ -227,8 +273,12 @@ public struct TrialStorageSnapshot: Codable, Equatable {
             status = inner
         } else { throw CoreError.malformed }
         guard let bytes = try Wire.message(Wire.fields(status), 5) else { throw CoreError.malformed }
-        let fields = try Wire.fields(bytes)
-        // pendant-cli server.proto:291-297. The proto3 scalars default to zero.
+        try self.init(storage: bytes)
+    }
+
+    private init(storage: Data) throws {
+        let fields = try Wire.fields(storage)
+        // pendant-cli server.proto:278-284. The proto3 scalars default to zero.
         // Keep the unknown-field and duplicate-field rejection used by the probe.
         guard fields.allSatisfy({ (1...5).contains($0.number) }) else { throw CoreError.malformed }
         let oldestValue = try Wire.scalar(fields, 1, default: 0)

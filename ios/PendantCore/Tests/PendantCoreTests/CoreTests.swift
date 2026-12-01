@@ -64,7 +64,7 @@ private final class Rig {
 
 final class WireTests: XCTestCase {
     func testCorrelatedStopStatusAcceptsOmittedOffModeAfterFragmentReassembly() throws {
-        let status = Wire.bytes(5, Data())
+        let status = Wire.bytes(5, Wire.bytes(5, Wire.integer(5, 20)))
         let response = Wire.bytes(6, Wire.integer(1, 42))
         func fragment(_ sequence: UInt64, _ payload: Data) -> Data {
             Wire.integer(1, 7) + Wire.integer(2, sequence) + Wire.integer(3, 2) + Wire.bytes(4, payload)
@@ -80,6 +80,25 @@ final class WireTests: XCTestCase {
         XCTAssertFalse(try TrialStorageSnapshot.confirmsBatchStopped(Wire.bytes(5, Wire.integer(6, 1)) + response, requestID: 42))
         XCTAssertThrowsError(try TrialStorageSnapshot.confirmsBatchStopped(Wire.bytes(5, Wire.bytes(6, Data())) + response, requestID: 42))
         XCTAssertThrowsError(try TrialStorageSnapshot.confirmsBatchStopped(Wire.bytes(5, Wire.integer(6, 0) + Wire.integer(6, 0)) + response, requestID: 42))
+    }
+
+    func testStopStatusRejectsEmptyOrWrongDeviceStatusInsideValidEnvelope() throws {
+        let response = Wire.bytes(6, Wire.integer(1, 42))
+        XCTAssertFalse(try TrialStorageSnapshot.confirmsBatchStopped(Wire.bytes(5, Data()) + response, requestID: 42))
+        XCTAssertFalse(try TrialStorageSnapshot.confirmsBatchStopped(Wire.bytes(5, Wire.bytes(5, Data())) + response, requestID: 42))
+        for malformed in [Wire.integer(5, 1), Wire.integer(10, 1), Wire.integer(8, 2), Wire.bytes(9, Wire.bytes(5, Data()))] {
+            XCTAssertThrowsError(try TrialStorageSnapshot.confirmsBatchStopped(Wire.bytes(5, malformed) + response, requestID: 42))
+        }
+    }
+
+    func testMatchingRequestCannotAuthorizeMalformedNestedStorageState() throws {
+        let response = Wire.bytes(6, Wire.integer(1, 42))
+        let malformed = Wire.bytes(5, Wire.bytes(1, Data()) + Wire.integer(5, 20))
+        for mode in [Data(), Wire.integer(6, 0)] {
+            let reply = Wire.bytes(5, malformed + mode) + response
+            XCTAssertFalse(try TrialStorageSnapshot.confirmsBatchStopped(reply, requestID: 43))
+            XCTAssertThrowsError(try TrialStorageSnapshot.confirmsBatchStopped(reply, requestID: 42))
+        }
     }
 
     func testVarintRoundTripIncludingMaximumAndDataSlices() throws {
