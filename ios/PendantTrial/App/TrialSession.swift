@@ -5,7 +5,7 @@ import PendantCore
 @MainActor
 final class TrialSession: ObservableObject {
     enum Phase { case idle, finding, identifying, connecting, clearingBatch, reconnecting, status, authorizeSkip, beforeRecording, record, receiving, stopping, disconnecting, done }
-    enum RecoveryState: Equatable { case none, available(UUID, abandoned: Bool), blocked }
+    enum RecoveryState: Equatable { case none, available(UUID, abandoned: Bool), blocked, ownerReview(TrialFiles.OwnerReview) }
     @Published private(set) var phase = Phase.idle
     @Published private(set) var message = TrialSession.idleMessage
     @Published private(set) var names: [UUID: String] = [:]
@@ -23,7 +23,6 @@ final class TrialSession: ObservableObject {
     private(set) var deadline: Task<Void, Never>?
     private var deadlineGeneration = 0
     private var recoveryRecord: TrialFiles.Recovery?
-    private var abandonedWindows: Set<UUID> = []
     private var window: PreviousWindow?
     private(set) var recoveryPeripheral: UUID?
     private var unverifiableWindow = false
@@ -68,8 +67,12 @@ final class TrialSession: ObservableObject {
         unverifiableWindow = false
         do {
             let journal = try recoveryStore.load()
+            if let review = journal.ownerReview {
+                recovery = .ownerReview(review)
+                message = "Needs owner review. New batches are blocked. Abandon the conflicting recovery records to proceed to batch cleanup."
+                return
+            }
             recoveryRecord = journal.active
-            abandonedWindows = Set(journal.abandoned.map(\.window))
             if let record = recoveryRecord {
                 if record.abandoned {
                     recoveryPeripheral = record.peripheral
@@ -77,18 +80,20 @@ final class TrialSession: ObservableObject {
                     message = "The saved window was abandoned. New batches are blocked until this Pendant reports downloads are off in response to a fresh status request."
                     return
                 }
-                let path = try TrialFiles.reportURL(for: record.window, in: documents)
+                var path: URL?
                 var data: Data?
                 do {
-                    let bytes = try readRecovery(path)
+                    let location = try TrialFiles.reportURL(for: record.window, in: documents)
+                    path = location
+                    let bytes = try readRecovery(location)
                     data = bytes
-                    let prior = try PreviousWindow(id: record.window, data: bytes, fromRecovery: true)
+                    let prior = try PreviousWindow(id: record.window, data: bytes)
                     guard record.peripheral == nil || record.peripheral == prior.peripheral else { throw CoreError.invalidScope }
                     window = prior
                     recoveryPeripheral = prior.peripheral
                 } catch {
-                    guard try error is DecodingError || error as? CoreError == .invalidScope ||
-                        TrialFiles.missing(path, after: error) else { throw error }
+                    guard try error is DecodingError || error as? CoreError == .invalidScope || error as? CoreError == .conflict ||
+                        path.map({ try TrialFiles.missing($0, after: error) }) == true else { throw error }
                     unverifiableWindow = true
                     recoveryPeripheral = record.peripheral ?? data.flatMap { PreviousWindow.recorder(in: $0, for: record.window) }
                     recovery = .blocked
@@ -131,6 +136,17 @@ final class TrialSession: ObservableObject {
             reloadRecovery()
             if !record.cleanupPending { message = "The saved recording window was abandoned. Its archives are still on this iPhone." }
         } catch { message = "Could not save the decision to abandon this window. Retry recovery." }
+    }
+
+    func abandon(_ review: TrialFiles.OwnerReview) {
+        guard phase == .idle else { return }
+        do { try recoveryStore.abandon(review) }
+        catch {
+            reloadRecovery()
+            message = "Could not save the decision to abandon these records. " + message
+            return
+        }
+        reloadRecovery()
     }
 
     func findRecoveryRecorder() {
@@ -205,13 +221,11 @@ final class TrialSession: ObservableObject {
     func resume(_ id: UUID) {
         guard phase == .idle else { return }
         reloadRecovery()
-        guard recovery != .blocked, !abandonedWindows.contains(id),
-              recoveryRecord == nil || recoveryRecord?.window == id else { return }
+        guard recovery == .available(id, abandoned: false), let prior = window else {
+            message = "Resume requires an active original window with a verifiable report. " + message
+            return
+        }
         do {
-            let prior = try window ?? PreviousWindow(id: id, documents: documents, read: readRecovery)
-            if recoveryRecord == nil {
-                try saveRecovery(.init(window: id, cleanupPending: prior.interrupted, peripheral: prior.peripheral))
-            }
             files = try TrialFiles(id: report.trial, documents: documents)
             report.resumedFrom = id
             report.snapshots = Array(prior.snapshots.prefix(2))
@@ -313,8 +327,7 @@ final class TrialSession: ObservableObject {
                     try send(.stopBatch)
                     return
                 }
-                try status(.status, pass == 0 ? "Reading the Pendant’s flash-page range."
-                           : "Checking the saved Pendant’s page range and whether downloads are off.")
+                try status(.status, "Checking the Pendant’s page range and whether downloads are off.")
                 timeout(15)
                 preflightRequest = try send(.status)
             case let .payload(data):
@@ -322,18 +335,16 @@ final class TrialSession: ObservableObject {
                 if phase == .status {
                     let fields = try TrialStorageSnapshot.fieldNumbers(in: data)
                     lastSeenFields = fields.map(String.init).joined(separator: ",")
-                    guard fields.contains(4) || fields.contains(5) else { return }
-                    if pass > 0 {
-                        guard let request = preflightRequest,
-                              (try? TrialStorageSnapshot.confirmsBatchStopped(data, requestID: request)) == true else {
-                            statusRejection = " New batches require a fresh, matching reply from this Pendant with downloads off."
-                            return
-                        }
+                    guard fields.contains(5) else { return }
+                    guard let request = preflightRequest,
+                          (try? TrialStorageSnapshot.confirmsBatchStopped(data, requestID: request)) == true else {
+                        statusRejection = Self.idleReplyRequired
+                        return
                     }
                     let snapshot: TrialStorageSnapshot
                     do { snapshot = try TrialStorageSnapshot(payload: data) }
                     catch { statusRejection = " Storage message \(lastSeenFields) could not be interpreted (\(error))."; return }
-                    try accept(snapshot, confirmedIdleBy: preflightRequest)
+                    try accept(snapshot, confirmedIdleBy: request)
                 } else if phase == .receiving || phase == .stopping {
                     try captureNotification(data)
                     if phase == .stopping { try confirmStop(from: data) }
@@ -433,7 +444,7 @@ final class TrialSession: ObservableObject {
         radio.disconnect()
     }
 
-    private func accept(_ current: TrialStorageSnapshot, confirmedIdleBy requestID: UInt32?) throws {
+    private func accept(_ current: TrialStorageSnapshot, confirmedIdleBy requestID: UInt32) throws {
         guard let files, let selected else { throw CoreError.storageFailure }
         report.snapshots.append(current)
         if pass == 0 {
@@ -441,6 +452,7 @@ final class TrialSession: ObservableObject {
                 abort("Baseline contains pages \(current.oldest)–\(current.newest). Stopped before recording or downloading."); return
             }
             try status(.beforeRecording, "Baseline checked. Disconnecting for offline recording.")
+            try saveRecovery(.init(window: report.trial, cleanupPending: false, peripheral: selected))
             timeout(10)
             radio.disconnect()
             return
@@ -464,7 +476,6 @@ final class TrialSession: ObservableObject {
             }
             report.expected = Array(UInt32(lower)...UInt32(current.newest))
             try files.save(report)
-            try saveRecovery(.init(window: report.trial, cleanupPending: false, peripheral: selected))
         } else {
             guard let first = report.expected.first, let last = report.expected.last,
                   first >= current.oldest, Int64(last) <= current.newest else {
@@ -534,11 +545,12 @@ final class TrialSession: ObservableObject {
         deadline = Task { [weak self, sleep] in
             do { try await sleep(seconds * 1_000_000_000) } catch { return }
             guard !Task.isCancelled, let self, self.deadlineGeneration == generation else { return }
-            let waitingForIdle = self.phase == .status && self.pass > 0 && self.statusRejection.isEmpty
-                ? " New batches require a fresh, matching reply from this Pendant with downloads off." : ""
+            let waitingForIdle = self.phase == .status && self.statusRejection.isEmpty ? Self.idleReplyRequired : ""
             self.abort("Timed out. Received \(self.count) messages on this connection. Last fields [\(self.lastSeenFields)]." + self.statusRejection + waitingForIdle)
         }
     }
+
+    private static let idleReplyRequired = " This step requires a fresh, matching reply from this Pendant with downloads off."
 
     private func cancelDeadline() {
         deadlineGeneration += 1

@@ -10,10 +10,12 @@ struct PendantTrialApp: App {
 
     private enum RecoveryConfirmation {
         case abandon(UUID), recorder(UUID), idle(window: UUID, peripheral: UUID)
+        case abandonConflict(TrialFiles.OwnerReview)
 
         var title: String {
             switch self {
             case .abandon: "Abandon the saved recording window?"
+            case .abandonConflict: "Abandon the conflicting recovery records?"
             case .recorder: "Use this Pendant for cleanup?"
             case .idle: "Did a fresh status check show downloads are off?"
             }
@@ -51,6 +53,10 @@ struct PendantTrialApp: App {
                             }
                         case .none:
                             Button("Check Pendant storage") { trial.find() }
+                        case .ownerReview(let review):
+                            ForEach(review.paths, id: \.self) { Text($0).textSelection(.enabled) }
+                            Text("Evidence copy in Trial Evidence: \(review.filename)")
+                            Button("Abandon conflicting records…", role: .destructive) { confirmation = .abandonConflict(review) }
                         }
                         if let id = trial.pendingCleanup, let peripheral = trial.recoveryPeripheral {
                             Button("Check idle on a fresh connection") { trial.retryBatchCleanup(freshStatusOnly: true) }
@@ -91,6 +97,8 @@ struct PendantTrialApp: App {
                 switch decision {
                 case .abandon(let id):
                     Button("Abandon saved window", role: .destructive) { trial.abandon(id) }
+                case .abandonConflict(let review):
+                    Button("Abandon conflicting records", role: .destructive) { trial.abandon(review) }
                 case .recorder(let id):
                     Button("Use this Pendant") { trial.recoverRecorder(id) }
                 case .idle(let window, let peripheral):
@@ -101,6 +109,8 @@ struct PendantTrialApp: App {
                 switch decision {
                 case .abandon:
                     Text("The saved archives stay on this iPhone. If cleanup is pending, a fresh status reply from this Pendant must show downloads are off before any new batch can start.")
+                case .abandonConflict:
+                    Text("All recovery copies and archives stay on this iPhone. Continue only if the records are from the same physical Pendant. You will need to identify it and confirm its download mode through batch cleanup.")
                 case .recorder(let id):
                     Text("Confirm that \(id.uuidString) identifies the same physical Pendant used for the saved window.")
                 case .idle(_, let peripheral):

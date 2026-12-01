@@ -16,26 +16,32 @@ public struct FlashPage {
     public private(set) var classification: PageClassification = .malformed
 
     public init(storageBuffer raw: Data) {
+        self.init(storageBuffer: raw, allowImplicitZeroIndex: false)
+    }
+
+    /// Trial playback accepts proto3's omitted index zero. The archive's ACK checks use the strict initializer.
+    public static func trialPage(storageBuffer raw: Data) -> FlashPage {
+        FlashPage(storageBuffer: raw, allowImplicitZeroIndex: true)
+    }
+
+    private init(storageBuffer raw: Data, allowImplicitZeroIndex: Bool) {
         self.raw = raw
         do {
             let fields = try Wire.fields(raw)
             // omi@fab07e226686d94f8ae506f5f83c64de947f53b6
             // app/ios/Runner/Limitless/LimitlessProtocol.swift:212-270.
-            // pendant-cli@5e0eace94042096a74944861cc4d60060cd3aa8f proto/server.proto:281-288.
-            // StorageBuffer session and index are signed int32 in the pinned schema.
-            // Require explicit, nonnegative identity for routing and eligibility.
-            guard let i = try Wire.unique(fields, 5)?.value, i <= UInt64(Int32.max),
-                  let s = try Wire.unique(fields, 2)?.value, s <= UInt64(Int32.max) else { return }
-            index = UInt32(i)
-            session = UInt32(s)
+            // pendant-cli@5e0eace94042096a74944861cc4d60060cd3aa8f proto/server.proto:268-276.
+            // StorageBuffer session and index are signed int32. Both must be nonnegative.
+            let i = try Self.trialIndex(in: fields, allowImplicitZero: allowImplicitZeroIndex)
+            let s = try Self.trialIdentifier(2, in: fields)
+            index = i
+            session = s
             guard let pageField = try Wire.unique(fields, 6), pageField.type == 2,
                   let page = pageField.bytes, !page.isEmpty else { return }
             flashPageBytes = page
             let result = Wire.prefix(page)
             timestampMilliseconds = try Wire.unique(result.fields, 1)?.value
-            var unknown = !result.complete || fields.contains {
-                !(1...7).contains($0.number) || ($0.number == 6 ? $0.type != 2 : $0.type != 0)
-            } || Set(fields.map(\.number)).count != fields.count
+            var unknown = !result.complete || !Self.hasKnownEnvelopeShape(fields)
             if result.fields.filter({ $0.number == 2 }).count > 1 { unknown = true }
             if let error = try Wire.unique(fields, 7), error.value != 0 { unknown = true }
             var encrypted = false
@@ -100,10 +106,10 @@ public struct FlashPage {
     }
 
     /// Inspect only the envelope identity before routing a batch frame. Do not parse historical flash content.
-    // pendant-cli@5e0eace94042096a74944861cc4d60060cd3aa8f proto/server.proto:281-288.
     public static func trialIndex(of buffer: Data) throws -> UInt32 {
         // Use the parsed prefix only for evidence routing. Verification requires the full envelope.
-        try trialIdentifier(5, in: Wire.prefix(buffer).fields)
+        let parsed = Wire.prefix(buffer)
+        return try trialIndex(in: parsed.fields, allowImplicitZero: parsed.complete)
     }
 
     /// Candidates from the same parsed prefix, solely for routing unverified evidence.
@@ -116,6 +122,23 @@ public struct FlashPage {
 
     public static func trialSession(of buffer: Data) throws -> UInt32 {
         try trialIdentifier(2, in: Wire.fields(buffer))
+    }
+
+    private static func trialIndex(in fields: [Wire.Field], allowImplicitZero: Bool) throws -> UInt32 {
+        // pendant-cli@5e0eace94042096a74944861cc4d60060cd3aa8f proto/server.proto:268-276.
+        // Proto3 omits a default int32 index. Require a recognizable, complete buffer to infer zero.
+        if allowImplicitZero, try Wire.unique(fields, 5) == nil, hasKnownEnvelopeShape(fields),
+           try Wire.message(fields, 6)?.isEmpty == false {
+            _ = try trialIdentifier(2, in: fields)
+            return 0
+        }
+        return try trialIdentifier(5, in: fields)
+    }
+
+    private static func hasKnownEnvelopeShape(_ fields: [Wire.Field]) -> Bool {
+        Set(fields.map(\.number)).count == fields.count && fields.allSatisfy {
+            (1...7).contains($0.number) && $0.type == ($0.number == 6 ? 2 : 0)
+        }
     }
 
     private static func trialIdentifier(_ field: UInt64, in fields: [Wire.Field]) throws -> UInt32 {
@@ -210,8 +233,10 @@ public struct TrialStorageSnapshot: Codable, Equatable {
         guard try Wire.scalar(content, 6, default: 0) == 0 else { return false }
         try validateDeviceStatus(content)
         if try Wire.unique(content, 6) != nil { return true }
-        // Anchor implicit OFF to a recognizable storage status from the same reply.
-        guard let storage = try Wire.message(content, 5) else { return false }
+        // UNVERIFIED: use has_all_fields (field 8) and valid storage to distinguish
+        // omitted default OFF from an omitted mode in a partial firmware update.
+        guard try Wire.scalar(content, 8, default: 0) == 1,
+              let storage = try Wire.message(content, 5) else { return false }
         return (try? Self(storage: storage)) != nil
     }
 

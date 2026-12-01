@@ -35,27 +35,14 @@ struct TrialPageError: Codable {
 
 struct PreviousWindow: Decodable {
     let trial: UUID
-    let finished: Date?
-    let commands: [String]
+    let resumedFrom: UUID?
     let peripheral: UUID
     let snapshots: [TrialStorageSnapshot]
     let expected: [UInt32]
-    let flashHashesMatch: Bool?
 
-    var interrupted: Bool { finished == nil }
-
-    init(id: UUID, documents: URL = .documentsDirectory, fromRecovery: Bool = false,
-         read: (URL) throws -> Data = { try Data(contentsOf: $0) }) throws {
-        try self.init(id: id, data: read(TrialFiles.reportURL(for: id, in: documents)), fromRecovery: fromRecovery)
-    }
-
-    init(id: UUID, data: Data, fromRecovery: Bool) throws {
-        let decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = .iso8601
-        self = try decoder.decode(Self.self, from: data)
-        guard trial == id, snapshots.count >= 2,
-              fromRecovery || flashHashesMatch == nil &&
-                (finished != nil || commands.contains(where: { $0.split(separator: " ").last == "startBatch" })),
+    init(id: UUID, data: Data) throws {
+        self = try JSONDecoder().decode(Self.self, from: data)
+        guard trial == id, resumedFrom == nil, snapshots.count >= 2,
               let lower = expected.first, let upper = expected.last, expected.count <= 256,
               upper >= lower, Int64(upper) - Int64(lower) + 1 == Int64(expected.count),
               expected == Array(lower...upper) else { throw CoreError.invalidScope }
@@ -99,8 +86,23 @@ final class TrialFiles {
     struct Recovery: Codable, Equatable {
         let window: UUID
         var cleanupPending: Bool
-        var abandoned = false
-        var peripheral: UUID? = nil
+        var abandoned: Bool
+        var peripheral: UUID?
+
+        init(window: UUID, cleanupPending: Bool, abandoned: Bool = false, peripheral: UUID? = nil) {
+            self.window = window
+            self.cleanupPending = cleanupPending
+            self.abandoned = abandoned
+            self.peripheral = peripheral
+        }
+
+        init(from decoder: Decoder) throws {
+            let fields = try decoder.container(keyedBy: CodingKeys.self)
+            window = try fields.decode(UUID.self, forKey: .window)
+            cleanupPending = try fields.decode(Bool.self, forKey: .cleanupPending)
+            abandoned = try fields.decodeIfPresent(Bool.self, forKey: .abandoned) ?? false
+            peripheral = try fields.decodeIfPresent(UUID.self, forKey: .peripheral)
+        }
     }
 
     enum RecoveryAction: String, Codable {
@@ -115,10 +117,19 @@ final class TrialFiles {
         var date = Date()
     }
 
+    struct OwnerReview: Codable, Equatable {
+        let id: UUID
+        let paths: [String]
+        var filename: String { "owner-review-\(id.uuidString).json" }
+    }
+
     struct RecoveryJournal: Codable {
         var active: Recovery?
         var abandoned: [Recovery] = []
         var events: [RecoveryEvent] = []
+        // The legacy files stay in place. Only the exact bytes already handled may be ignored.
+        var handledLegacy: [String: Data]?
+        var ownerReview: OwnerReview?
 
         func hasAbandoned(_ id: UUID) -> Bool {
             abandoned.contains { $0.window == id }
@@ -128,8 +139,6 @@ final class TrialFiles {
     struct RecoveryStore {
         enum Step: CaseIterable {
             case recordWritten, recordSynced, recordRenamed, recordDirectorySynced
-            case legacyWindowMoved, legacyDestinationSynced, legacySourceSynced
-            case legacyMarkerRemoved, legacyMarkerDirectorySynced
         }
 
         let documents: URL
@@ -140,29 +149,71 @@ final class TrialFiles {
         var directory: URL { applicationSupport.appending(path: "Pendant Trial Recovery", directoryHint: .isDirectory) }
         var marker: URL { directory.appending(path: "recovery-state.json") }
         var export: URL { TrialFiles.evidenceDirectory(in: documents).appending(path: marker.lastPathComponent) }
-        private var legacyMarkers: [URL] {
-            [documents, TrialFiles.evidenceDirectory(in: documents)].map { $0.appending(path: ".active-batch") }
+        func load() throws -> RecoveryJournal {
+            let bytes = try TrialFiles.contains(marker) ? read(marker) : nil
+            let decoded = bytes.flatMap { try? JSONDecoder().decode(RecoveryJournal.self, from: $0) }
+            var journal = decoded ?? RecoveryJournal()
+            let legacy = try legacyCopies()
+            let validActive = journal.active.map {
+                $0.abandoned == journal.hasAbandoned($0.window) && (!$0.abandoned || $0.cleanupPending)
+            } ?? true
+            let validJournal = bytes == nil || (decoded != nil && validActive)
+            if !validJournal || legacy.contains(where: { journal.handledLegacy?[$0.key] != $0.value }) {
+                let records = legacy.values.compactMap { try? decodeLegacy($0) }
+                if validJournal, journal.handledLegacy == nil, let first = records.first,
+                   records.count == legacy.count, records.allSatisfy({ $0 == first }),
+                   bytes == nil || journal.active == first, !first.abandoned || first.cleanupPending,
+                   first.abandoned || !journal.hasAbandoned(first.window) {
+                    journal.active = first
+                    if first.abandoned && !journal.hasAbandoned(first.window) { journal.abandoned.append(first) }
+                } else {
+                    var copies = legacy
+                    copies["Library/Application Support/Pendant Trial Recovery/recovery-state.json"] = bytes
+                    let review = OwnerReview(id: UUID(), paths: copies.keys.sorted())
+                    try TrialFiles.prepareDirectory(directory)
+                    // Preserve each source byte-for-byte before replacing the private journal.
+                    try DurableReplacement.write(JSONEncoder().encode(copies), to: directory.appending(path: review.filename),
+                                                 protection: .completeFileProtection)
+                    journal.active = nil
+                    journal.ownerReview = review
+                }
+                journal.handledLegacy = (journal.handledLegacy ?? [:]).merging(legacy) { _, current in current }
+                try commit(journal)
+            } else if let bytes {
+                try DurableReplacement.syncDirectory(directory)
+                exportCopy(bytes, to: export)
+            }
+            if let review = journal.ownerReview, let snapshot = try? Data(contentsOf: directory.appending(path: review.filename)) {
+                exportCopy(snapshot, to: export.deletingLastPathComponent().appending(path: review.filename))
+            }
+            return journal
         }
 
-        func load() throws -> RecoveryJournal {
-            if try TrialFiles.contains(directory), try TrialFiles.contains(marker) {
-                let bytes = try read(marker)
-                let journal = try JSONDecoder().decode(RecoveryJournal.self, from: bytes)
-                if let active = journal.active {
-                    guard active.abandoned == journal.hasAbandoned(active.window),
-                          !active.abandoned || active.cleanupPending else { throw CoreError.invalidScope }
-                }
-                try DurableReplacement.syncDirectory(directory)
-                try? retireLegacyMarkers()
-                exportCopy(bytes)
-                return journal
+        private func legacyCopies() throws -> [String: Data] {
+            var copies: [String: Data] = [:]
+            for (root, name) in [(documents, "Documents"), (TrialFiles.evidenceDirectory(in: documents), "Documents/Trial Evidence")] {
+                let legacy = root.appending(path: ".active-batch")
+                if try TrialFiles.contains(legacy) { copies[name + "/.active-batch"] = try read(legacy) }
             }
-            return try migrate()
+            return copies
+        }
+
+        func abandon(_ review: OwnerReview) throws {
+            var journal = try load()
+            guard journal.ownerReview == review else { throw CoreError.conflict }
+            _ = try read(directory.appending(path: review.filename))
+            // Conflicting records cannot establish idle, even when one says cleanup is complete.
+            let cleanup = Recovery(window: review.id, cleanupPending: true, abandoned: true)
+            journal.active = cleanup
+            journal.abandoned.append(cleanup)
+            journal.events.append(.init(action: .abandoned, window: cleanup.window, peripheral: nil))
+            journal.ownerReview = nil
+            try commit(journal)
         }
 
         func save(_ next: Recovery?, replacing previous: Recovery?, event: RecoveryEvent? = nil) throws {
             var journal = try load()
-            guard journal.active == previous else { throw CoreError.conflict }
+            guard journal.ownerReview == nil, journal.active == previous else { throw CoreError.conflict }
             if let previous, previous.cleanupPending, next?.cleanupPending != true {
                 guard let event, event.action == .correlatedFreshStatus || event.action == .correlatedStopStatus,
                       let request = event.requestID, request != 0, let recorder = event.peripheral,
@@ -186,67 +237,11 @@ final class TrialFiles {
             try commit(journal)
         }
 
-        private func migrate() throws -> RecoveryJournal {
-            let sources = try legacyMarkers.filter { try TrialFiles.contains($0.deletingLastPathComponent()) && TrialFiles.contains($0) }
-            let records = try sources.map { try decodeLegacy(read($0)) }
-            guard records.allSatisfy({ $0 == records.first }) else { throw CoreError.conflict }
-            var journal = RecoveryJournal(active: records.first)
-            for root in legacyMarkers.map({ $0.deletingLastPathComponent() }) where try TrialFiles.contains(root) {
-                let evidence = try FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)
-                for file in evidence where file.lastPathComponent.hasPrefix("abandoned-marker-") {
-                    var retired = try decodeLegacy(read(file))
-                    retired.abandoned = true
-                    if !journal.hasAbandoned(retired.window) { journal.abandoned.append(retired) }
-                }
-            }
-            if let active = journal.active {
-                guard active.abandoned || !journal.hasAbandoned(active.window),
-                      !active.abandoned || active.cleanupPending else { throw CoreError.conflict }
-                if active.abandoned && !journal.hasAbandoned(active.window) { journal.abandoned.append(active) }
-                // Leave the legacy marker in place until both the evidence move and private commit are durable.
-                try migrateWindow(active.window)
-            }
-            if !sources.isEmpty || !journal.abandoned.isEmpty {
-                try commit(journal)
-                try retireLegacyMarkers()
-            }
-            return journal
-        }
-
         private func decodeLegacy(_ data: Data) throws -> Recovery {
             if let id = UUID(uuidString: String(decoding: data, as: UTF8.self)) {
                 return Recovery(window: id, cleanupPending: true)
             }
             return try JSONDecoder().decode(Recovery.self, from: data)
-        }
-
-        private func migrateWindow(_ id: UUID) throws {
-            let legacy = documents.appending(path: "Trial-" + id.uuidString)
-            let root = TrialFiles.evidenceDirectory(in: documents)
-            if try TrialFiles.contains(legacy) {
-                try TrialFiles.prepareDirectory(root)
-                let destination = root.appending(path: legacy.lastPathComponent)
-                guard try !TrialFiles.contains(destination) else { throw CoreError.conflict }
-                try FileManager.default.moveItem(at: legacy, to: destination)
-                try checkpoint(.legacyWindowMoved)
-            }
-            if try TrialFiles.contains(root) {
-                try DurableReplacement.syncDirectory(root)
-                try checkpoint(.legacyDestinationSynced)
-            }
-            try DurableReplacement.syncDirectory(documents)
-            try checkpoint(.legacySourceSynced)
-        }
-
-        private func retireLegacyMarkers() throws {
-            for legacy in legacyMarkers {
-                let root = legacy.deletingLastPathComponent()
-                guard try TrialFiles.contains(root), try TrialFiles.contains(legacy) else { continue }
-                try FileManager.default.removeItem(at: legacy)
-                try checkpoint(.legacyMarkerRemoved)
-                try DurableReplacement.syncDirectory(root)
-                try checkpoint(.legacyMarkerDirectorySynced)
-            }
         }
 
         private func commit(_ journal: RecoveryJournal) throws {
@@ -261,10 +256,10 @@ final class TrialFiles {
                 case .directorySynced: try checkpoint(.recordDirectorySynced)
                 }
             }
-            exportCopy(bytes)
+            exportCopy(bytes, to: export)
         }
 
-        private func exportCopy(_ bytes: Data) {
+        private func exportCopy(_ bytes: Data, to export: URL) {
             // The shared copy can be removed by the owner. It is never read as recovery state.
             guard (try? Data(contentsOf: export)) != bytes else { return }
             do {
@@ -294,9 +289,11 @@ final class TrialFiles {
 
     static func reportURL(for id: UUID, in documents: URL) throws -> URL {
         let name = "Trial-" + id.uuidString
-        let root = evidenceDirectory(in: documents)
-        let parent = try contains(root) && contains(root.appending(path: name)) ? root : documents
-        return parent.appending(path: name).appending(path: "report.json")
+        let current = evidenceDirectory(in: documents).appending(path: name)
+        let legacy = documents.appending(path: name)
+        let hasCurrent = try contains(current)
+        guard try !hasCurrent || !contains(legacy) else { throw CoreError.conflict }
+        return (hasCurrent ? current : legacy).appending(path: "report.json")
     }
 
     private static func contains(_ file: URL) throws -> Bool {
@@ -382,7 +379,8 @@ final class TrialFiles {
         let scope = try PageScope(device: device, session: session, epoch: "trial")
         let page = try archive.capture(storageBuffer: bytes, scope: scope, index: index, day: day)
         originalHashes[index] = hash
-        seen[index] = try Self.fingerprint(page)
+        let trialPage = page.index == nil && index == 0 ? FlashPage.trialPage(storageBuffer: bytes) : page
+        seen[index] = try Self.fingerprint(trialPage)
         return .stored(complete: Set(seen.keys) == expected)
     }
 
@@ -398,7 +396,7 @@ final class TrialFiles {
             let raw = try Data(contentsOf: passFolder.appending(path: entry.rawPath))
             guard entry.sha256 == Self.hash(raw), originalHashes[entry.index] == entry.sha256 else { throw CoreError.conflict }
             if allowIncomplete && seen[entry.index] == nil { return }
-            let mark = try Self.fingerprint(FlashPage(storageBuffer: raw))
+            let mark = try Self.fingerprint(FlashPage.trialPage(storageBuffer: raw))
             guard seen[mark.index] == mark else { throw CoreError.conflict }
             saved.append(mark)
         }

@@ -64,7 +64,7 @@ private final class Rig {
 
 final class WireTests: XCTestCase {
     func testCorrelatedStopStatusAcceptsOmittedOffModeAfterFragmentReassembly() throws {
-        let status = Wire.bytes(5, Wire.bytes(5, Wire.integer(5, 20)))
+        let status = Wire.bytes(5, Wire.bytes(5, Wire.integer(5, 20)) + Wire.integer(8, 1))
         let response = Wire.bytes(6, Wire.integer(1, 42))
         func fragment(_ sequence: UInt64, _ payload: Data) -> Data {
             Wire.integer(1, 7) + Wire.integer(2, sequence) + Wire.integer(3, 2) + Wire.bytes(4, payload)
@@ -80,6 +80,18 @@ final class WireTests: XCTestCase {
         XCTAssertFalse(try TrialStorageSnapshot.confirmsBatchStopped(Wire.bytes(5, Wire.integer(6, 1)) + response, requestID: 42))
         XCTAssertThrowsError(try TrialStorageSnapshot.confirmsBatchStopped(Wire.bytes(5, Wire.bytes(6, Data())) + response, requestID: 42))
         XCTAssertThrowsError(try TrialStorageSnapshot.confirmsBatchStopped(Wire.bytes(5, Wire.integer(6, 0) + Wire.integer(6, 0)) + response, requestID: 42))
+    }
+
+    func testImplicitOffRequiresFullStatusWithValidStorage() throws {
+        let response = Wire.bytes(6, Wire.integer(1, 42))
+        let storage = Wire.bytes(5, Wire.integer(5, 20))
+        for hasAllFields in [Data(), Wire.integer(8, 0)] {
+            let partial = storage + hasAllFields
+            XCTAssertFalse(try TrialStorageSnapshot.confirmsBatchStopped(Wire.bytes(5, partial) + response, requestID: 42))
+            XCTAssertTrue(try TrialStorageSnapshot.confirmsBatchStopped(Wire.bytes(5, partial + Wire.integer(6, 0)) + response, requestID: 42))
+        }
+        XCTAssertTrue(try TrialStorageSnapshot.confirmsBatchStopped(Wire.bytes(5, storage + Wire.integer(8, 1)) + response, requestID: 42))
+        XCTAssertFalse(try TrialStorageSnapshot.confirmsBatchStopped(Wire.bytes(5, Wire.integer(8, 1)) + response, requestID: 42))
     }
 
     func testStopStatusRejectsEmptyOrWrongDeviceStatusInsideValidEnvelope() throws {
