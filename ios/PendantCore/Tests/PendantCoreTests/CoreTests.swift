@@ -297,6 +297,21 @@ final class ArchiveTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: r.root.appendingPathComponent("raw/2026-10-30/\(r.scope.directoryName)/0.page")), synthetic(0))
     }
 
+    func testPreservedEvidenceAllowsLaterCapturesButBlocksAckAfterReopen() throws {
+        for conflictingReplay in [true, false] {
+            let r = try Rig()
+            try r.capture(0)
+            XCTAssertNotNil(r.boundary(0).token)
+            try r.archive.preserveUnverifiedCapture(Data([0xff]), index: 0, conflictingReplay: conflictingReplay)
+            try r.capture(1)
+            XCTAssertEqual(r.archive.entries.count, 2)
+            XCTAssertNil(r.boundary(1).token)
+            try r.reopen()
+            XCTAssertEqual(r.archive.entries.count, 2)
+            XCTAssertNil(r.boundary(1).token)
+        }
+    }
+
     func testSessionEpochAndDeviceIsolationAndWrapFailClosed() throws {
         let r = try Rig()
         let last = UInt32(Int32.max)
@@ -547,17 +562,27 @@ final class FormatAndSafetyTests: XCTestCase {
     }
 
     func testSourcesHaveNoForbiddenCommandsNetworkingOrDependencies() throws {
-        let forbidden = ["UnpairBluetooth", "FactoryReset", "ClearPendantStorage", "ResetDevice", "SetServerPublicKey", "PerformFirmwareUpdate",
-                         "URLSession", "FoundationNetworking", "Network.framework", "import Network", "CoreBluetooth", "AccessorySetupKit", "http://", "https://"]
+        let forbidden = ["UnpairBluetooth", "FactoryReset", "ClearPendantStorage", "ResetDevice", "SetServerPublicKey",
+                         "PerformFirmwareUpdate", "PrepareForFirmwareUpdate", "SyncFirmwareUpdateState", "SetLed", "SetLEDBrightness",
+                         "AcknowledgeProcessedData", "DeleteFlashPage", "URLSession", "FoundationNetworking",
+                         "Network.framework", "import Network", "AccessorySetupKit", "http://", "https://"]
         let sources = packageRoot.appendingPathComponent("Sources")
-        let enumerator = FileManager.default.enumerator(at: sources, includingPropertiesForKeys: nil)!
-        for case let file as URL in enumerator where file.pathExtension == "swift" {
-            let text = try String(contentsOf: file, encoding: .utf8)
-            for term in forbidden { XCTAssertFalse(text.contains(term), "\(file.lastPathComponent): \(term)") }
-            let opcode = #"(?:Wire\.(?:integer|bytes)\s*\(\s*(?:15|0x0[fF])\s*[,)]|case\s+\w+\s*=\s*(?:15|0x0[fF])\b)"#
-            XCTAssertNil(text.range(of: opcode, options: .regularExpression))
-            for line in text.split(separator: "\n") where line.hasPrefix("import ") {
-                XCTAssertTrue(["import Foundation", "import Darwin", "import Glibc", "import PendantFileProtection"].contains(String(line)))
+        let trial = packageRoot.deletingLastPathComponent().appendingPathComponent("PendantTrial/App")
+        let coreImports = ["Foundation", "Darwin", "Glibc", "PendantFileProtection"]
+        let trialImports = ["Foundation", "CoreBluetooth", "Combine", "CryptoKit", "SwiftUI", "UIKit", "PendantCore"]
+        for (folder, imports) in [(sources, coreImports), (trial, trialImports)] {
+            let enumerator = try XCTUnwrap(FileManager.default.enumerator(at: folder, includingPropertiesForKeys: nil))
+            let files = enumerator.compactMap { $0 as? URL }.filter { $0.pathExtension == "swift" }
+            XCTAssertFalse(files.isEmpty, folder.path)
+            for file in files {
+                let text = try String(contentsOf: file, encoding: .utf8)
+                for term in forbidden { XCTAssertFalse(text.contains(term), "\(file.lastPathComponent): \(term)") }
+                if folder == sources { XCTAssertFalse(text.contains("CoreBluetooth"), file.lastPathComponent) }
+                let opcode = #"(?:Wire\.(?:integer|bytes)\s*\(\s*(?:15|0x0[fF])\s*[,)]|case\s+\w+\s*=\s*(?:15|0x0[fF])\b)"#
+                XCTAssertNil(text.range(of: opcode, options: .regularExpression), file.lastPathComponent)
+                for line in text.split(separator: "\n") where line.hasPrefix("import ") {
+                    XCTAssertTrue(imports.contains(String(line.dropFirst("import ".count))), "\(file.lastPathComponent): \(line)")
+                }
             }
         }
         let manifest = try String(contentsOf: packageRoot.appendingPathComponent("Package.swift"), encoding: .utf8)
