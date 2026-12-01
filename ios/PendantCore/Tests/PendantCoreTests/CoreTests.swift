@@ -557,6 +557,7 @@ final class FormatAndSafetyTests: XCTestCase {
             let opcode = #"(?:Wire\.(?:integer|bytes)\s*\(\s*(?:15|0x0[fF])\s*[,)]|case\s+\w+\s*=\s*(?:15|0x0[fF])\b)"#
             XCTAssertNil(text.range(of: opcode, options: .regularExpression))
             for line in text.split(separator: "\n") where line.hasPrefix("import ") {
+                if file.lastPathComponent == "ReceiptKeyStore.swift", line == "import Security" { continue }
                 XCTAssertTrue(["import Foundation", "import Darwin", "import Glibc", "import PendantFileProtection"].contains(String(line)))
             }
         }

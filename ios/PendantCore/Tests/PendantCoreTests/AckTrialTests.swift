@@ -38,7 +38,7 @@ final class AckTrialTests: XCTestCase {
         let rig = try AckTrialRig()
         try rig.capture(10...14)
         let state = try status(oldest: 10, newest: 14, free: 59)
-        let localVolume = try Archive.localVolumeIdentity(rig.root)
+        let localVolume = try rig.volumeIdentity(rig.root)
         let sameVolume = try XCTUnwrap(rig.readReceipt(10...12, pcVolume: localVolume))
         XCTAssertThrowsError(try rig.archive.importReceipt(sameVolume))
         let samePath = try XCTUnwrap(rig.readReceipt(10...12, pcPath: rig.root.path))
@@ -58,7 +58,7 @@ final class AckTrialTests: XCTestCase {
         _ = try rig.prepare(state, 10...14, through: 12, importReceipt: false)
     }
 
-    func testFreshPCReceiptCanAuthorizeWithoutReadableDestination() throws {
+    func testOfflineReceiptRequiresOwnerAttestationPersistedInPendingJournal() throws {
         let rig = try AckTrialRig(mounted: false)
         try rig.capture(10...14)
         let state = try status(oldest: 10, newest: 14, free: 59)
@@ -66,13 +66,93 @@ final class AckTrialTests: XCTestCase {
         XCTAssertNil(rig.archive.backupRoot)
         XCTAssertEqual(rig.archive.reverifyBoundary(scope: rig.scope, oldest: 10, newest: 12).blockedBy,
                        .backupUnavailable(10))
-        let authorization = try rig.prepare(state, 10...14, through: 12, importReceipt: false)
+        XCTAssertThrowsError(try rig.prepare(state, 10...14, through: 12, importReceipt: false)) {
+            XCTAssertEqual($0 as? AckPlanner.Refusal, .ownerBackupAttestationRequired)
+        }
+        XCTAssertEqual(try rig.archive.ackTrialDisposition(), .none)
+        let authorization = try rig.prepare(state, 10...14, through: 12, importReceipt: false, attestOfflineCopy: true)
         var submitted: UInt32?
         try rig.perform(authorization, status: state) { through, _ in submitted = through }
         XCTAssertEqual(submitted, 12)
         try rig.reopen()
+        XCTAssertNotNil(authorization.intent.proof?.offlineBackupAttestation)
+        XCTAssertEqual(try rig.archive.ackTrialState(), .pending(authorization.intent))
         try rig.confirm(status(oldest: 13, newest: 14, free: 62), pages: [synthetic(13), synthetic(14)])
         XCTAssertEqual(try rig.archive.ackTrialDisposition(), .confirmed)
+    }
+
+    func testReadableReceiptPathRequiresLiveCopyEvenWithoutConfiguredMount() throws {
+        let rig = try AckTrialRig(mounted: false)
+        try rig.capture(10...14)
+        let receipt = try XCTUnwrap(rig.readReceipt(10...12, pcPath: rig.backup.path))
+        try rig.archive.importReceipt(receipt)
+        let state = try status(oldest: 10, newest: 14, free: 59)
+        let authorization = try rig.prepare(state, 10...14, through: 12, importReceipt: false, attestOfflineCopy: true)
+        XCTAssertEqual(authorization.intent.proof?.readBackPath, rig.backup.path)
+        XCTAssertNil(authorization.intent.proof?.offlineBackupAttestation)
+        try FileManager.default.removeItem(at: rig.backup)
+        XCTAssertThrowsError(try rig.perform(authorization, status: state) { _, _ in XCTFail("Readable copy disappeared") })
+    }
+
+    func testReimportCannotDowngradePreviouslyReadableReceiptToOfflineAttestation() throws {
+        let rig = try AckTrialRig(mounted: false)
+        try rig.capture(10...14)
+        let receipt = try XCTUnwrap(rig.readReceipt(10...12, pcPath: rig.backup.path))
+        try rig.archive.importReceipt(receipt)
+        try FileManager.default.removeItem(at: rig.backup)
+        XCTAssertThrowsError(try rig.archive.importReceipt(receipt))
+        let state = try status(oldest: 10, newest: 14, free: 59)
+        XCTAssertThrowsError(try rig.prepare(state, 10...14, through: 12, importReceipt: false, attestOfflineCopy: true))
+        XCTAssertEqual(try rig.archive.ackTrialDisposition(), .none)
+    }
+
+    func testLegacyPCVerifierReceiptCannotAuthorizeEvenWithActiveChallenge() throws {
+        let rig = try AckTrialRig(mounted: false)
+        try rig.capture(10...14)
+        let legacy = try XCTUnwrap(rig.readReceipt(10...12, version: 3))
+        XCTAssertTrue(legacy.isAuthenticated(with: AckTrialRig.receiptKey))
+        XCTAssertThrowsError(try rig.archive.importReceipt(legacy))
+        let relabeled = ExportReceipt(version: ExportReceipt.durableVersion, scope: legacy.scope,
+            firstIndex: legacy.firstIndex, lastIndex: legacy.lastIndex, rangeHash: legacy.rangeHash,
+            destination: legacy.destination, challenge: legacy.challenge, authentication: legacy.authentication)
+        XCTAssertThrowsError(try rig.archive.importReceipt(relabeled))
+        let state = try status(oldest: 10, newest: 14, free: 59)
+        XCTAssertThrowsError(try rig.prepare(state, 10...14, through: 12, importReceipt: false, attestOfflineCopy: true))
+        XCTAssertEqual(try rig.archive.ackTrialDisposition(), .none)
+    }
+
+    func testMissingWrongLengthAndChangedReceiptKeysFailClosed() throws {
+        let rig = try AckTrialRig()
+        try rig.capture(10...14)
+        for badKey in [nil, Data(repeating: 1, count: 31)] {
+            rig.keyStore.key = badKey
+            XCTAssertThrowsError(try rig.archive.beginAckTrialReceipt(scope: rig.scope, indices: 10...12)) {
+                XCTAssertEqual($0 as? AckPlanner.Refusal, .receiptUnavailable)
+            }
+        }
+        rig.keyStore.key = AckTrialRig.receiptKey
+        let receipt = try XCTUnwrap(rig.readReceipt(10...12))
+        rig.keyStore.key = Data(repeating: 1, count: 32)
+        XCTAssertThrowsError(try rig.archive.importReceipt(receipt))
+        rig.keyStore.key = AckTrialRig.receiptKey
+        try rig.archive.importReceipt(receipt)
+        let state = try status(oldest: 10, newest: 14, free: 59)
+        let authorization = try rig.prepare(state, 10...14, through: 12, importReceipt: false)
+        rig.keyStore.key = nil
+        XCTAssertThrowsError(try rig.perform(authorization, status: state) { _, _ in XCTFail("Key is unavailable") }) {
+            XCTAssertEqual($0 as? AckPlanner.Refusal, .receiptUnavailable)
+        }
+    }
+
+    func testFirmwareWindowStabilityMustBeExplicitlyVerifiedBeforeSubmission() throws {
+        let rig = try AckTrialRig(trialConfiguration: .init())
+        try rig.capture(10...14)
+        let state = try status(oldest: 10, newest: 14, free: 59)
+        let authorization = try rig.prepare(state, 10...14, through: 12)
+        XCTAssertThrowsError(try rig.perform(authorization, status: state) { _, _ in XCTFail("Unverified firmware") }) {
+            XCTAssertEqual($0 as? AckPlanner.Refusal, .firmwareWindowStabilityUnverified)
+        }
+        XCTAssertEqual(try rig.archive.ackTrialDisposition(), .pending)
     }
 
     #if os(Linux)
@@ -80,30 +160,35 @@ final class AckTrialTests: XCTestCase {
         var verifier = URL(fileURLWithPath: #filePath)
         for _ in 0..<5 { verifier.deleteLastPathComponent() }
         verifier.appendPathComponent("archive_verify.py")
-        guard FileManager.default.fileExists(atPath: verifier.path) else {
-            throw XCTSkip("The PC verifier lives in the repository root")
-        }
-        let python = (ProcessInfo.processInfo.environment["PATH"] ?? "").split(separator: ":")
+        let environment = ProcessInfo.processInfo.environment
+        let python = (environment["PATH"] ?? "").split(separator: ":")
             .map { URL(fileURLWithPath: String($0)).appendingPathComponent("python3") }
             .first { FileManager.default.isExecutableFile(atPath: $0.path) }
-        guard let python else { throw XCTSkip("The integration fixture requires the PC verifier's Python interpreter") }
-        let rig = try AckTrialRig(mounted: false)
+        guard let python, FileManager.default.isReadableFile(atPath: verifier.path) else {
+            let message = "The integration fixture requires readable archive_verify.py and python3"
+            if environment["CI"]?.lowercased() == "true" { return XCTFail(message) }
+            throw XCTSkip(message)
+        }
+        let base = environment["PENDANT_TEST_BACKUP_BASE"] ?? environment["GITHUB_WORKSPACE"] ?? NSTemporaryDirectory()
+        let rig = try AckTrialRig(directory: URL(fileURLWithPath: base, isDirectory: true)
+                                  .resolvingSymlinksInPath().appendingPathComponent("pendant-receipt-\(UUID())"),
+                                  cleanDirectory: true)
         try rig.capture(10...14)
-        let independent = URL(fileURLWithPath: "/dev/shm").appendingPathComponent("pendant-receipt-\(UUID())")
-        try FileManager.default.createDirectory(at: independent, withIntermediateDirectories: false)
-        defer { try? FileManager.default.removeItem(at: independent) }
-        XCTAssertNotEqual(try Archive.localVolumeIdentity(rig.root), try Archive.localVolumeIdentity(independent))
-        try FileManager.default.copyItem(at: rig.backup.appendingPathComponent("raw"),
-                                         to: independent.appendingPathComponent("raw"))
+        let independent = rig.backup
+        // The synthetic source is on tmpfs. The signed destination must use the actual disk filesystem.
+        let source = URL(fileURLWithPath: "/dev/shm").appendingPathComponent("pendant-receipt-source-\(UUID())")
+        try FileManager.default.copyItem(at: rig.root.appendingPathComponent("raw"), to: source)
+        defer { try? FileManager.default.removeItem(at: source) }
+        XCTAssertNotEqual(try Archive.localVolumeIdentity(source), try Archive.localVolumeIdentity(independent))
         try Data(UUID().uuidString.utf8).write(to: independent.appendingPathComponent(".pendant-destination-id"))
         let keyFile = rig.directory.appendingPathComponent("synthetic-receipt.key")
-        try AckTrialRig.receiptKey.write(to: keyFile)
+        try LocalFiles().writeOnce(AckTrialRig.receiptKey, to: keyFile)
         let challenge = try rig.archive.beginAckTrialReceipt(scope: rig.scope, indices: 10...12)
         let pc = Process()
         pc.executableURL = python
         pc.arguments = [verifier.path, "pendant-receipt", independent.path, "--device", rig.scope.device,
                         "--session", "7", "--epoch", rig.scope.epoch, "--first", "10", "--last", "12",
-                        "--challenge", challenge.uuidString, "--key-file", keyFile.path]
+                        "--challenge", challenge.uuidString, "--key-file", keyFile.path, "--source-dir", source.path]
         let output = Pipe()
         pc.standardOutput = output
         try pc.run()
@@ -118,7 +203,8 @@ final class AckTrialTests: XCTestCase {
         let tampered = try JSONDecoder().decode(ExportReceipt.self, from: JSONSerialization.data(withJSONObject: fields))
         XCTAssertThrowsError(try rig.archive.importReceipt(tampered))
 
-        try rig.archive.importReceipt(JSONDecoder().decode(ExportReceipt.self, from: bytes))
+        let receipt = try JSONDecoder().decode(ExportReceipt.self, from: bytes)
+        try rig.archive.importReceipt(receipt)
         let state = try status(oldest: 10, newest: 14, free: 59)
         let trial = try rig.prepare(state, 10...14, through: 12, importReceipt: false)
         try rig.perform(trial, status: state) { through, _ in XCTAssertEqual(through, 12) }
@@ -141,7 +227,7 @@ final class AckTrialTests: XCTestCase {
             let state = try status(oldest: 10, newest: 14, free: 59)
             let authorization = try rig.prepare(state, 10...14, through: 12)
             var sent = false
-            // This runs after the last destination read, immediately before final submission checks.
+            // The connection check can invalidate earlier observations.
             var probed = false
             var invalidationError: Error?
             XCTAssertThrowsError(try rig.perform(authorization, status: state, activeConnection: {
@@ -396,6 +482,59 @@ final class AckTrialTests: XCTestCase {
         }
     }
 
+    func testConnectionCallbackCannotRemoveBackupAfterFinalReadBack() throws {
+        let rig = try AckTrialRig()
+        try rig.capture(10...14)
+        let state = try status(oldest: 10, newest: 14, free: 59)
+        let authorization = try rig.prepare(state, 10...14, through: 12)
+        let entry = try XCTUnwrap(rig.archive.entries.first { $0.index == 11 })
+        XCTAssertThrowsError(try rig.perform(authorization, status: state, activeConnection: {
+            do { try FileManager.default.removeItem(at: rig.backup.appendingPathComponent(entry.rawPath)) }
+            catch { XCTFail("Could not remove test page: \(error)") }
+            return rig.connection
+        }, submit: { _, _ in XCTFail("Backup disappeared in the connection callback") })) {
+            XCTAssertEqual($0 as? AckPlanner.Refusal, .boundary(.backupUnavailable(11)))
+        }
+        XCTAssertEqual(try rig.archive.ackTrialDisposition(), .pending)
+    }
+
+    func testKeyLookupCallbackCannotRemoveBackupAfterFinalReadBack() throws {
+        let rig = try AckTrialRig()
+        try rig.capture(10...14)
+        let state = try status(oldest: 10, newest: 14, free: 59)
+        let authorization = try rig.prepare(state, 10...14, through: 12)
+        let entry = try XCTUnwrap(rig.archive.entries.first { $0.index == 11 })
+        rig.keyStore.beforeLoad = {
+            try FileManager.default.removeItem(at: rig.backup.appendingPathComponent(entry.rawPath))
+        }
+        defer { rig.keyStore.beforeLoad = nil }
+        XCTAssertThrowsError(try rig.perform(authorization, status: state) { _, _ in XCTFail("Backup disappeared during key lookup") }) {
+            XCTAssertEqual($0 as? AckPlanner.Refusal, .boundary(.backupUnavailable(11)))
+        }
+        XCTAssertEqual(try rig.archive.ackTrialDisposition(), .pending)
+    }
+
+    func testFinalReadBackCatchesEarlierBackupRemovalDuringDecodeVerification() throws {
+        var victim: URL?
+        let rig = try AckTrialRig { entry in
+            if entry.index == 12, let path = victim {
+                do { try FileManager.default.removeItem(at: path) }
+                catch { XCTFail("Could not remove test page: \(error)") }
+                victim = nil
+            }
+            return true
+        }
+        try rig.capture(10...14)
+        let state = try status(oldest: 10, newest: 14, free: 59)
+        let authorization = try rig.prepare(state, 10...14, through: 12)
+        let entry = try XCTUnwrap(rig.archive.entries.first { $0.index == 10 })
+        victim = rig.backup.appendingPathComponent(entry.rawPath)
+        XCTAssertThrowsError(try rig.perform(authorization, status: state) { _, _ in XCTFail("Earlier backup disappeared") }) {
+            XCTAssertEqual($0 as? AckPlanner.Refusal, .boundary(.backupUnavailable(10)))
+        }
+        XCTAssertNil(victim)
+    }
+
     func testAuthorizationIsSingleUseEvenWhenWriterThrows() throws {
         let rig = try AckTrialRig()
         try rig.capture(10...14)
@@ -602,6 +741,16 @@ private final class AckTrialClock {
     var now = ContinuousClock.Instant.now
 }
 
+private final class TestReceiptKeyStore: ReceiptKeyStore {
+    var key: Data? = AckTrialRig.receiptKey
+    var beforeLoad: (() throws -> Void)?
+
+    func loadKey() throws -> Data? {
+        try beforeLoad?()
+        return key
+    }
+}
+
 private final class AckTrialRig {
     static let receiptKey = Data(repeating: 0x3c, count: 32)
     let directory: URL
@@ -610,23 +759,31 @@ private final class AckTrialRig {
     let scope: PageScope
     let clock: AckTrialClock
     let connection = UUID()
+    let keyStore = TestReceiptKeyStore()
     var archive: Archive
     private let ownsDirectory: Bool
     private let mounted: Bool
-    private let volumeIdentity: (URL) throws -> String
+    let volumeIdentity: (URL) throws -> String
+    private let trialConfiguration: AckPlanner.TrialConfiguration
 
-    init(directory: URL? = nil, local: LocalFiles = LocalFiles(), clock: AckTrialClock = AckTrialClock(),
+    init(directory: URL? = nil, cleanDirectory: Bool = false, local: LocalFiles = LocalFiles(), clock: AckTrialClock = AckTrialClock(),
          separateVolume: Bool = true, mounted: Bool = true,
+         trialConfiguration: AckPlanner.TrialConfiguration = .init(firmwareWindowStabilityVerified: true),
          decode: @escaping (LedgerEntry) -> Bool = { _ in true }) throws {
         self.directory = directory ?? FileManager.default.temporaryDirectory.resolvingSymlinksInPath()
             .appendingPathComponent("pendant-ack-trial-\(UUID().uuidString)")
-        ownsDirectory = directory == nil
+        ownsDirectory = directory == nil || cleanDirectory
         root = self.directory.appendingPathComponent("primary")
         backup = self.directory.appendingPathComponent("backup")
         self.clock = clock
         self.mounted = mounted
+        self.trialConfiguration = trialConfiguration
         let backupPath = backup.path
+        let primaryPath = root.path
         volumeIdentity = { url in
+            if separateVolume, url.path == primaryPath || url.path.hasPrefix(primaryPath + "/") {
+                return "posix:\(UInt64.max - 2)"
+            }
             if separateVolume, url.path == backupPath || url.path.hasPrefix(backupPath + "/") {
                 return "posix:\(UInt64.max - 1)"
             }
@@ -635,7 +792,7 @@ private final class AckTrialRig {
         try FileManager.default.createDirectory(at: backup, withIntermediateDirectories: true)
         scope = try PageScope(device: "synthetic-device", session: 7, epoch: "synthetic-epoch")
         archive = try Archive(root: root, backupRoot: mounted ? backup : nil, local: local, ackNow: { clock.now },
-                              pcReceiptKey: Self.receiptKey, volumeIdentity: volumeIdentity,
+                              receiptKeyStore: keyStore, trialConfiguration: trialConfiguration, volumeIdentity: volumeIdentity,
                               decodeVerified: { entry, _ in decode(entry) })
     }
 
@@ -648,7 +805,8 @@ private final class AckTrialRig {
         archive.close()
         let clock = self.clock
         archive = try Archive(root: root, backupRoot: mounted ? backup : nil, ackNow: { clock.now },
-                              pcReceiptKey: Self.receiptKey, volumeIdentity: volumeIdentity, decodeVerified: { _, _ in true })
+                              receiptKeyStore: keyStore, trialConfiguration: trialConfiguration,
+                              volumeIdentity: volumeIdentity, decodeVerified: { _, _ in true })
     }
 
     func capture(_ indices: ClosedRange<UInt32>) throws {
@@ -670,7 +828,7 @@ private final class AckTrialRig {
     }
 
     func readReceipt(_ indices: ClosedRange<UInt32>, pcVolume: String = "posix:\(UInt64.max)",
-                     pcPath: String? = nil) throws -> ExportReceipt? {
+                     pcPath: String? = nil, version: Int = ExportReceipt.durableVersion) throws -> ExportReceipt? {
         let entries = archive.entries.filter { indices.contains($0.index) }.sorted { $0.index < $1.index }
         guard entries.count == Int(indices.count),
               entries.allSatisfy({ FileManager.default.fileExists(atPath: backup.appendingPathComponent($0.rawPath).path) })
@@ -689,9 +847,10 @@ private final class AckTrialRig {
             digest = ExportReceipt.extend(digest, index: entry.index, sha256: hash)
         }
         let destination = ExportReceipt.Destination(id: id, verifiedAt: Int64(Date().timeIntervalSince1970),
-            pageHashes: hashes, volumeIdentity: pcVolume, path: pcPath ?? backup.path)
-        let proof = ExportReceipt.authenticate(destination: destination, challenge: challenge, rangeHash: digest, key: Self.receiptKey)
-        return ExportReceipt(version: 3, scope: scope, firstIndex: indices.lowerBound, lastIndex: indices.upperBound,
+            pageHashes: hashes, volumeIdentity: pcVolume, path: pcPath ?? (mounted ? backup.path : "/pc-only/\(id)"))
+        let proof = ExportReceipt.authenticate(version: version, destination: destination, challenge: challenge,
+                                               rangeHash: digest, key: Self.receiptKey)
+        return ExportReceipt(version: version, scope: scope, firstIndex: indices.lowerBound, lastIndex: indices.upperBound,
                              rangeHash: digest, destination: destination, challenge: challenge, authentication: proof)
     }
 
@@ -707,12 +866,14 @@ private final class AckTrialRig {
     }
 
     func prepare(_ before: StorageState, _ window: ClosedRange<UInt32>, through: UInt32, importReceipt: Bool = true,
-                 pages: [Data]? = nil, reviewed: AckPlanner.Status? = nil) throws -> Archive.AckAuthorization {
+                 pages: [Data]? = nil, reviewed: AckPlanner.Status? = nil,
+                 attestOfflineCopy: Bool = false) throws -> Archive.AckAuthorization {
         if importReceipt, try archive.ackTrialDisposition() == .none, before.oldest <= through {
             try self.importReceipt(before.oldest...through)
         }
         return try archive.prepareAckTrial(before: reviewed ?? snapshot(before), syntheticWindow: window,
-                                          through: through, download: download(window, pages: pages))
+                                          through: through, attestOfflineCopy: attestOfflineCopy,
+                                          download: download(window, pages: pages))
     }
 
     func perform(_ authorization: Archive.AckAuthorization, status: StorageState,

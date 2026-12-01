@@ -81,10 +81,11 @@ for tests and desktop callers. A second folder on the phone does not establish
 an independent copy.
 
 The [M4 PC receipt procedure](../../docs/m4-gated-ack-plan.md#pc-receipt-for-the-trial)
-produces an authenticated version 3 receipt. The PC verifier reads each page
-on the independent destination and records its hashes, UUID, path, OS volume
-identity and UTC timestamp. It authenticates the receipt with the paired PC
-key and the current trial challenge. For `rangeHash`, begin with SHA-256 of the
+produces an authenticated version 4 receipt. The PC verifier reads and flushes
+each covered page on the independent destination, flushes the directories and
+records the hashes, UUID, path, OS volume identity and UTC timestamp. It
+authenticates the receipt with the paired PC key and the current trial
+challenge. For `rangeHash`, begin with SHA-256 of the
 following UTF-8 text, including its final newline.
 
 ```text
@@ -97,11 +98,13 @@ pendant-raw-receipt-v1
 For each index in ascending order, hash the previous lowercase hex hash, the
 decimal index, and the page's lowercase hex SHA-256, each followed by a newline.
 Import the receipt within five minutes using a synchronized clock. If the
-independent destination is readable as `backupRoot`, the coordinator
-checks its volume and marker and rereads every covered page before submission.
-If the PC destination is inaccessible to the phone, the active version 3
-receipt provides the backup evidence. Version 2 imports remain available for
-legacy read-back, and trial authorization requires version 3.
+independent destination is readable through `backupRoot` or the receipt path,
+the coordinator checks its volume and marker and rereads every covered page
+before submission. A PC-only destination also requires the owner to attest that
+the exact snapshot is intact and will be kept through reconciliation. The
+pending journal records that attestation. Trial authorization requires version
+4. Version 2 imports support legacy read-back. Existing version 3 journals
+can only be reconciled with live read-back or abandoned.
 
 ```text
 raw/YYYY-MM-DD/d<length>-<device>-s<session>-e<epoch>/<index>.page

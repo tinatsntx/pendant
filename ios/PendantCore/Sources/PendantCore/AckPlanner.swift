@@ -26,7 +26,16 @@ enum AckPlanner {
 
     typealias Download = (_ connection: UUID, _ request: UUID) throws -> UnfilteredDownload
 
+    struct TrialConfiguration {
+        var firmwareWindowStabilityVerified = false
+    }
+
     struct Intent: Codable, Equatable {
+        struct OfflineBackupAttestation: Codable, Equatable {
+            let destinationID: UUID
+            let attestedAt: Date
+        }
+
         struct Proof: Codable, Equatable {
             let connectionID: UUID
             let statusRequestID: UUID
@@ -34,6 +43,8 @@ enum AckPlanner {
             // Optional to preserve read-only reconciliation of earlier journal versions.
             var receiptHash: String? = nil
             var captureRequestID: UUID? = nil
+            var readBackPath: String? = nil
+            var offlineBackupAttestation: OfflineBackupAttestation? = nil
         }
 
         let scope: PageScope
@@ -78,7 +89,7 @@ enum AckPlanner {
     enum Refusal: Error, Equatable {
         case invalidRange, scopeMismatch, inconsistentPageCount, windowMismatch
         case boundary(AckBoundary.Block), incompleteBoundary, missingSuffix(UInt32)
-        case receiptUnavailable, captureMismatch
+        case receiptUnavailable, ownerBackupAttestationRequired, captureMismatch, firmwareWindowStabilityUnverified
         case staleStatus, statusCorrelationMismatch, statusChanged
         case trialAlreadyRecorded, noPendingTrial, authorizationUnavailable, authorizationExpired, unexpectedObservation
     }

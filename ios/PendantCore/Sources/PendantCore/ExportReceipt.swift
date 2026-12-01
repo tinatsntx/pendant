@@ -42,16 +42,21 @@ public struct ExportReceipt: Codable, Equatable, Sendable {
         self.authentication = authentication
     }
 
-    static func authenticate(destination: Destination, challenge: UUID, rangeHash: String, key: Data) -> String? {
-        guard let volume = destination.volumeIdentity, let path = destination.path else { return nil }
-        let fields = ["pendant-pc-receipt-v3", challenge.uuidString.lowercased(), destination.id.uuidString.lowercased(),
+    static let durableVersion = 4
+
+    static func authenticate(version: Int, destination: Destination, challenge: UUID, rangeHash: String, key: Data) -> String? {
+        // Version 3 remains verifiable for read-only reconciliation of existing journals.
+        guard version == 3 || version == durableVersion, key.count == 32,
+              let volume = destination.volumeIdentity, let path = destination.path else { return nil }
+        let fields = ["pendant-pc-receipt-v\(version)", challenge.uuidString.lowercased(), destination.id.uuidString.lowercased(),
                       String(destination.verifiedAt), volume, rangeHash, path, ""]
         return SHA256.hmacHex(Data(fields.joined(separator: "\n").utf8), key: key)
     }
 
     func isAuthenticated(with key: Data?) -> Bool {
         guard let key, let destination, let challenge, let authentication, authentication.utf8.count == 64,
-              let expected = Self.authenticate(destination: destination, challenge: challenge, rangeHash: rangeHash, key: key)
+              let expected = Self.authenticate(version: version, destination: destination, challenge: challenge,
+                                               rangeHash: rangeHash, key: key)
         else { return false }
         return zip(authentication.utf8, expected.utf8).reduce(UInt8(0)) { $0 | ($1.0 ^ $1.1) } == 0
     }
