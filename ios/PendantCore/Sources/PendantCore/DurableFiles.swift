@@ -1,23 +1,59 @@
 import Foundation
+#if os(iOS) && !targetEnvironment(simulator)
+import PendantFileProtection
+#endif
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#endif
 
-/// Internal fault-injection seam; production always uses local, synchronous file IO.
+public enum ArchiveProtection: Sendable {
+    case completeUntilFirstUserAuthentication
+    case completeUnlessOpen
+
+}
+
 protocol DurableFiles: AnyObject {
     func read(_ url: URL) throws -> Data
     func writeOnce(_ bytes: Data, to url: URL) throws
-    func append(_ bytes: Data, to url: URL) throws
+    func append(_ bytes: Data, through handle: FileHandle, at url: URL) throws
 }
 
 final class LocalFiles: DurableFiles {
-    static func protect(_ url: URL) throws {
-        #if os(iOS)
-        try FileManager.default.setAttributes([.protectionKey: FileProtectionType.completeUnlessOpen], ofItemAtPath: url.path)
+    enum Stage: CaseIterable {
+        case pageWritten, pageRenamed, ledgerWritten, ledgerSynced
+    }
+
+    let protection: ArchiveProtection
+    private let stage: (Stage) -> Void
+
+    init(protection: ArchiveProtection = .completeUntilFirstUserAuthentication, stage: @escaping (Stage) -> Void = { _ in }) {
+        self.protection = protection
+        self.stage = stage
+    }
+
+    static func sync(_ handle: FileHandle) throws {
+        #if canImport(Darwin) && !targetEnvironment(simulator)
+        while fcntl(handle.fileDescriptor, F_FULLFSYNC) != 0 {
+            if errno != EINTR { throw posixError() }
+        }
+        #else
+        try handle.synchronize()
         #endif
     }
 
+    static func posixError() -> NSError {
+        NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+    }
+
     static func syncDirectory(_ url: URL) throws {
-        let handle = try FileHandle(forReadingFrom: url)
-        defer { try? handle.close() }
-        try handle.synchronize()
+        let fd = open(url.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)
+        guard fd >= 0 else { throw posixError() }
+        defer { _ = close(fd) }
+        while fsync(fd) != 0 {
+            if errno != EINTR { throw posixError() }
+        }
     }
 
     static func directory(_ url: URL) throws {
@@ -30,7 +66,6 @@ final class LocalFiles: DurableFiles {
         let parent = url.deletingLastPathComponent()
         try directory(parent)
         try manager.createDirectory(at: url, withIntermediateDirectories: false)
-        try protect(url)
         try syncDirectory(parent)
     }
 
@@ -43,41 +78,75 @@ final class LocalFiles: DurableFiles {
         return try Data(contentsOf: url)
     }
 
-    func writeOnce(_ bytes: Data, to url: URL) throws {
-        try Self.checkPath(url)
-        try Self.directory(url.deletingLastPathComponent())
-        if FileManager.default.fileExists(atPath: url.path) {
-            guard try read(url) == bytes else { throw CoreError.conflict }
-            // A prior attempt may have died after rename but before the directory
-            // barrier. Replay must reestablish durability, not merely compare bytes.
-            let existing = try FileHandle(forWritingTo: url)
-            defer { try? existing.close() }
-            try Self.protect(url)
-            try existing.synchronize()
-            try Self.syncDirectory(url.deletingLastPathComponent())
-            return
-        }
-        let temporary = url.deletingLastPathComponent().appendingPathComponent(".pending-" + UUID().uuidString)
-        // A failed write deliberately leaves its temporary file for operator inspection.
-        try bytes.write(to: temporary, options: .withoutOverwriting)
-        try Self.protect(temporary)
-        let handle = try FileHandle(forWritingTo: temporary)
-        defer { try? handle.close() }
-        try handle.synchronize()
-        try FileManager.default.moveItem(at: temporary, to: url)
-        try Self.syncDirectory(url.deletingLastPathComponent())
-        guard try read(url) == bytes else { throw CoreError.storageFailure }
+    func create(_ url: URL) throws -> FileHandle {
+        let fd: Int32
+        // Simulator tests exercise the archive on the Mac's filesystem.
+        // File protection classes are measured on the physical iPhone.
+        #if os(iOS) && !targetEnvironment(simulator)
+        fd = pendant_open_protected_file(url.path, protection == .completeUnlessOpen ? 1 : 0)
+        #else
+        fd = open(url.path, O_CREAT | O_EXCL | O_RDWR | O_CLOEXEC | O_NOFOLLOW, mode_t(S_IRUSR | S_IWUSR))
+        #endif
+        guard fd >= 0 else { throw Self.posixError() }
+        return FileHandle(fileDescriptor: fd, closeOnDealloc: true)
     }
 
-    func append(_ bytes: Data, to url: URL) throws {
+    func writeOnce(_ bytes: Data, to url: URL) throws {
         try Self.checkPath(url)
-        if !FileManager.default.fileExists(atPath: url.path) { try writeOnce(Data(), to: url) }
-        let handle = try FileHandle(forWritingTo: url)
+        let parent = url.deletingLastPathComponent()
+        try Self.directory(parent)
+        if FileManager.default.fileExists(atPath: url.path) {
+            let existing = try FileHandle(forUpdating: url)
+            defer { try? existing.close() }
+            guard try existing.read(upToCount: bytes.count + 1) ?? Data() == bytes else { throw CoreError.conflict }
+            try Self.sync(existing)
+            try Self.syncDirectory(parent)
+            return
+        }
+
+        let temporary = parent.appendingPathComponent(".pending-" + UUID().uuidString)
+        let handle = try create(temporary)
         defer { try? handle.close() }
-        try handle.seekToEnd()
         try handle.write(contentsOf: bytes)
-        // Foundation's throwing fsync barrier; pinned Omi BaseBatchAudioWriter.swift:319-326
-        // at fab07e226686d94f8ae506f5f83c64de947f53b6 uses the same primitive.
-        try handle.synchronize()
+        if url.pathExtension == "page" { stage(.pageWritten) }
+        try Self.sync(handle)
+        try handle.seek(toOffset: 0)
+        guard try handle.read(upToCount: bytes.count + 1) ?? Data() == bytes else { throw CoreError.storageFailure }
+        try handle.close()
+        try FileManager.default.moveItem(at: temporary, to: url)
+        if url.pathExtension == "page" { stage(.pageRenamed) }
+        try Self.syncDirectory(parent)
+    }
+
+    func append(_ bytes: Data, through handle: FileHandle, at url: URL) throws {
+        let offset = try handle.offset()
+        try handle.write(contentsOf: bytes)
+        stage(.ledgerWritten)
+        try Self.sync(handle)
+        stage(.ledgerSynced)
+        try handle.seek(toOffset: offset)
+        guard try handle.read(upToCount: bytes.count) == bytes else { throw CoreError.corruptLedger }
+    }
+
+    static func exists(_ url: URL) throws -> Bool {
+        var info = stat()
+        if lstat(url.path, &info) == 0 { return true }
+        if errno == ENOENT { return false }
+        throw posixError()
+    }
+}
+
+final class ArchiveWriterLock {
+    private let handle: FileHandle
+
+    init(_ url: URL) throws {
+        try LocalFiles.checkPath(url)
+        let fd = open(url.path, O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, mode_t(S_IRUSR | S_IWUSR))
+        guard fd >= 0 else { throw LocalFiles.posixError() }
+        handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        guard flock(fd, LOCK_EX | LOCK_NB) == 0 else {
+            if errno == EWOULDBLOCK { throw CoreError.archiveBusy }
+            throw LocalFiles.posixError()
+        }
     }
 }

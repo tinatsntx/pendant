@@ -1,4 +1,9 @@
 import Foundation
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#endif
 
 public struct PageScope: Codable, Hashable, Sendable {
     public let device: String
@@ -28,54 +33,212 @@ public struct LedgerEntry: Codable, Equatable, Sendable {
     public let ackable: Bool
 }
 
-/// Append-only JSONL. Only Archive can originate entries after a durable raw write.
-public struct Ledger {
-    public private(set) var entries: [LedgerEntry] = []
-    private(set) var bytes = Data()
-    let url: URL
-    let files: any DurableFiles
+/// A small immutable lookup file points to each committed JSONL record.
+/// The pointer is published only after the record is synced.
+final class Ledger {
+    struct Location: Codable, Equatable {
+        let segment: String
+        let offset: UInt64
+        let length: Int
+        let digest: String
+    }
 
-    init(url: URL, files: any DurableFiles) throws {
-        self.url = url; self.files = files
-        if FileManager.default.fileExists(atPath: url.path) {
-            bytes = try files.read(url)
-            guard bytes.isEmpty || bytes.last == 10 else { throw CoreError.corruptLedger }
-            let decoder = JSONDecoder()
-            do {
-                for line in bytes.split(separator: 10, omittingEmptySubsequences: false).dropLast() {
-                    guard !line.isEmpty else { throw CoreError.corruptLedger }
-                    let entry = try decoder.decode(LedgerEntry.self, from: Data(line))
-                    _ = try PageScope(device: entry.scope.device, session: entry.scope.session, epoch: entry.scope.epoch)
-                    guard entry.sha256.count == 64, entry.verified,
-                          entry.ackable == (entry.classification == .audio) else { throw CoreError.corruptLedger }
-                    entries.append(entry)
+    static let maximumRecordSize = 4096
+    private let root: URL
+    private let directory: URL
+    private let files: any DurableFiles
+    private let segment: URL
+    private let handle: FileHandle
+    private var offset: UInt64 = 0
+    private let encoder = JSONEncoder()
+    private let decoder = JSONDecoder()
+
+    init(root: URL, files: any DurableFiles, local: LocalFiles) throws {
+        self.root = root
+        self.files = files
+        directory = root.appendingPathComponent("ledger")
+        segment = directory.appendingPathComponent(UUID().uuidString + ".jsonl")
+        try LocalFiles.directory(directory)
+        encoder.outputFormatting = [.sortedKeys]
+        handle = try local.create(segment)
+        try LocalFiles.syncDirectory(directory)
+        try recover(excluding: segment.lastPathComponent)
+    }
+
+    func close() throws {
+        try validateSegmentLengths()
+        try seal(segment)
+        try handle.close()
+    }
+
+    private func seal(_ url: URL) throws {
+        let length = try FileManager.default.attributesOfItem(atPath: url.path)[.size] as? NSNumber
+        guard let length else { throw CoreError.corruptLedger }
+        try files.writeOnce(Data(String(length.uint64Value).utf8), to: url.appendingPathExtension("sealed"))
+    }
+
+    private func lookup(_ scope: PageScope, _ index: UInt32) -> URL {
+        directory.appendingPathComponent("index/\(scope.directoryName)/\(index).json")
+    }
+
+    func entry(_ scope: PageScope, _ index: UInt32) throws -> LedgerEntry? {
+        guard let location = try location(for: scope, index) else { return nil }
+        return try readEntry(at: location, scope: scope, index: index)
+    }
+
+    private func location(for scope: PageScope, _ index: UInt32) throws -> Location? {
+        let pointer = lookup(scope, index)
+        guard try LocalFiles.exists(pointer) else { return nil }
+        return try decoder.decode(Location.self, from: files.read(pointer))
+    }
+
+    private func readEntry(at location: Location, scope: PageScope, index: UInt32) throws -> LedgerEntry {
+        let name = location.segment
+        guard name == "ledger.jsonl" || (name.hasSuffix(".jsonl") && UUID(uuidString: String(name.dropLast(6))) != nil),
+              (1...Self.maximumRecordSize).contains(location.length) else { throw CoreError.corruptLedger }
+        let log = directory.appendingPathComponent(name)
+        try LocalFiles.checkPath(log)
+        let reader = try FileHandle(forReadingFrom: log)
+        defer { try? reader.close() }
+        try reader.seek(toOffset: location.offset)
+        guard let bytes = try reader.read(upToCount: location.length), bytes.count == location.length,
+              SHA256.hex(bytes) == location.digest else { throw CoreError.corruptLedger }
+        let entry = try decode(bytes)
+        guard entry.scope == scope, entry.index == index else { throw CoreError.corruptLedger }
+        return entry
+    }
+
+    private func decode(_ bytes: Data) throws -> LedgerEntry {
+        guard bytes.last == 10 else { throw CoreError.corruptLedger }
+        let entry = try decoder.decode(LedgerEntry.self, from: bytes)
+        _ = try PageScope(device: entry.scope.device, session: entry.scope.session, epoch: entry.scope.epoch)
+        guard entry.verified, entry.sha256.utf8.count == 64, entry.sha256.utf8.allSatisfy({
+            (48...57).contains($0) || (97...102).contains($0)
+        }) else { throw CoreError.corruptLedger }
+        return entry
+    }
+
+    private func publish(_ entry: LedgerEntry, bytes: Data, offset: UInt64, name: String) throws {
+        let location = Location(segment: name, offset: offset, length: bytes.count, digest: SHA256.hex(bytes))
+        try files.writeOnce(encoder.encode(location), to: lookup(entry.scope, entry.index))
+    }
+
+    func append(_ entry: LedgerEntry) throws {
+        let bytes = try encoder.encode(entry) + Data([10])
+        try files.append(bytes, through: handle, at: segment)
+        let start = offset
+        offset += UInt64(bytes.count)
+        try publish(entry, bytes: bytes, offset: start, name: segment.lastPathComponent)
+    }
+
+    private func recover(excluding current: String) throws {
+        try forEachSegment { url in
+            guard url.lastPathComponent != current else { return }
+            let sealURL = url.appendingPathExtension("sealed")
+            let sealed = try LocalFiles.exists(sealURL)
+            if sealed {
+                let length = try FileManager.default.attributesOfItem(atPath: url.path)[.size] as? NSNumber
+                guard let length, try files.read(sealURL) == Data(String(length.uint64Value).utf8) else {
+                    throw CoreError.corruptLedger
                 }
-            } catch { throw CoreError.corruptLedger }
+            } else {
+                try LocalFiles.checkPath(url)
+                let recoveringHandle = try FileHandle(forUpdating: url)
+                defer { try? recoveringHandle.close() }
+                try LocalFiles.sync(recoveringHandle)
+            }
+            // A seal proves the expected length. The segment remains authoritative
+            // if a derived lookup file disappeared while the archive was closed.
+            let torn = try Self.readRecords(url) { bytes, offset in
+                let recovered = try self.decode(bytes)
+                guard let location = try self.location(for: recovered.scope, recovered.index) else {
+                    try self.publish(recovered, bytes: bytes, offset: offset, name: url.lastPathComponent)
+                    return
+                }
+                if location.segment == url.lastPathComponent && location.offset == offset {
+                    guard location.length == bytes.count, location.digest == SHA256.hex(bytes) else {
+                        throw CoreError.corruptLedger
+                    }
+                    return
+                }
+                // Legacy M0 may have duplicate rows for an identical raw page.
+                let prior = try self.readEntry(at: location, scope: recovered.scope, index: recovered.index)
+                guard prior.rawPath == recovered.rawPath, prior.sha256 == recovered.sha256 else {
+                    throw CoreError.conflict
+                }
+            }
+            if !torn.isEmpty {
+                // Keep the original segment so existing pointers remain valid.
+                let evidence = root.appendingPathComponent("recovery/ledger/\(url.lastPathComponent).torn")
+                if sealed {
+                    guard try LocalFiles.exists(evidence), try files.read(evidence) == torn else {
+                        throw CoreError.corruptLedger
+                    }
+                } else {
+                    try files.writeOnce(torn, to: evidence)
+                }
+            }
+            if !sealed { try seal(url) }
         }
     }
 
-    mutating func append(_ entry: LedgerEntry) throws {
-        // Full integrity is checked before every boundary calculation. For append,
-        // verify the length and the new suffix rather than rereading a growing log
-        // twice for every page (quadratic IO on long captures).
-        if FileManager.default.fileExists(atPath: url.path) {
-            let attributes = try FileManager.default.attributesOfItem(atPath: url.path)
-            guard (attributes[.size] as? NSNumber)?.intValue == bytes.count else { throw CoreError.corruptLedger }
-        } else if !bytes.isEmpty { throw CoreError.corruptLedger }
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.sortedKeys]
-        let line = try encoder.encode(entry) + Data([10])
-        try files.append(line, to: url)
-        let handle = try FileHandle(forReadingFrom: url)
-        defer { try? handle.close() }
-        try handle.seek(toOffset: UInt64(bytes.count))
-        guard try handle.readToEnd() == line else { throw CoreError.corruptLedger }
-        bytes.append(line)
-        entries.append(entry)
+    func forEachEntry(_ body: (LedgerEntry) throws -> Void) throws {
+        try forEachSegment { url in
+            _ = try Self.readRecords(url) { bytes, offset in
+                let entry = try self.decode(bytes)
+                // Legacy M0 segments may contain several rows for an identical page.
+                let path = self.lookup(entry.scope, entry.index)
+                let location = try self.decoder.decode(Location.self, from: self.files.read(path))
+                if location.segment == url.lastPathComponent && location.offset == offset {
+                    guard SHA256.hex(bytes) == location.digest else { throw CoreError.corruptLedger }
+                    try body(entry)
+                }
+            }
+        }
     }
 
-    func validateDisk() throws {
-        if bytes.isEmpty && !FileManager.default.fileExists(atPath: url.path) { return }
-        guard try files.read(url) == bytes else { throw CoreError.corruptLedger }
+    func validateSegmentLengths() throws {
+        let size = try FileManager.default.attributesOfItem(atPath: segment.path)[.size] as? NSNumber
+        guard size?.uint64Value == offset else { throw CoreError.corruptLedger }
+    }
+
+    private func forEachSegment(_ body: (URL) throws -> Void) throws {
+        guard let entries = FileManager.default.enumerator(at: directory, includingPropertiesForKeys: nil,
+                                                           options: [.skipsSubdirectoryDescendants]) else {
+            throw CoreError.corruptLedger
+        }
+        for case let url as URL in entries where url.pathExtension == "jsonl" { try body(url) }
+    }
+
+    /// Stream fixed-size blocks. Only an unterminated final line is recoverable.
+    @discardableResult
+    static func readRecords(_ url: URL, _ body: (Data, UInt64) throws -> Void) throws -> Data {
+        try LocalFiles.checkPath(url)
+        let stream = try FileHandle(forReadingFrom: url)
+        defer { try? stream.close() }
+        var pending = Data()
+        var offset: UInt64 = 0
+        while let chunk = try stream.read(upToCount: 64 * 1024), !chunk.isEmpty {
+            try chunk.withUnsafeBytes { (buffer: UnsafeRawBufferPointer) in
+                guard let base = buffer.baseAddress else { return }
+                var start = 0
+                while start < buffer.count {
+                    let current = base.advanced(by: start)
+                    guard let newline = memchr(current, 10, buffer.count - start) else {
+                        pending.append(contentsOf: UnsafeRawBufferPointer(rebasing: buffer[start...]))
+                        break
+                    }
+                    let end = base.distance(to: UnsafeRawPointer(newline)) + 1
+                    pending.append(contentsOf: UnsafeRawBufferPointer(rebasing: buffer[start..<end]))
+                    guard pending.count <= maximumRecordSize else { throw CoreError.corruptLedger }
+                    try body(pending, offset)
+                    offset += UInt64(pending.count)
+                    pending.removeAll(keepingCapacity: true)
+                    start = end
+                }
+            }
+            guard pending.count <= maximumRecordSize else { throw CoreError.corruptLedger }
+        }
+        return pending
     }
 }

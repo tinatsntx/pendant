@@ -21,8 +21,10 @@ public struct FlashPage {
             // omi@fab07e226686d94f8ae506f5f83c64de947f53b6
             // app/ios/Runner/Limitless/LimitlessProtocol.swift:212-270.
             // pendant-cli@5e0eace94042096a74944861cc4d60060cd3aa8f proto/server.proto:281-288.
-            guard let i = try Wire.unique(fields, 5)?.value, i <= UInt32.max,
-                  let s = try Wire.unique(fields, 2)?.value, s <= UInt32.max else { return }
+            // StorageBuffer session and index are signed int32 in the pinned schema.
+            // Require explicit, nonnegative identity for routing and eligibility.
+            guard let i = try Wire.unique(fields, 5)?.value, i <= UInt64(Int32.max),
+                  let s = try Wire.unique(fields, 2)?.value, s <= UInt64(Int32.max) else { return }
             index = UInt32(i)
             session = UInt32(s)
             guard let pageField = try Wire.unique(fields, 6), pageField.type == 2,
@@ -141,26 +143,29 @@ public struct StorageState: Equatable {
         // UNVERIFIED: these disagree. Parsing supports both; a caller must not infer
         // a device's starting boundary from an unapproved hardware observation in M0.
         let top = try Wire.fields(payload)
-        let bytes: Data
-        if let direct = try Wire.unique(top, 5)?.bytes {
-            guard let nested = try Wire.unique(Wire.fields(direct), 5)?.bytes else { throw CoreError.malformed }
-            bytes = nested
-        } else {
-            guard let outer = try Wire.unique(top, 4)?.bytes,
-                  let inner = try Wire.unique(Wire.fields(outer), 5)?.bytes,
-                  let storage = try Wire.unique(Wire.fields(inner), 5)?.bytes else { throw CoreError.malformed }
-            bytes = storage
-        }
+        let direct = try Wire.message(top, 5)
+        let alternate = try Wire.message(top, 4)
+        guard direct == nil || alternate == nil else { throw CoreError.conflict }
+        let status: Data
+        if let direct {
+            status = direct
+        } else if let alternate, let inner = try Wire.message(Wire.fields(alternate), 5) {
+            status = inner
+        } else { throw CoreError.malformed }
+        guard let bytes = try Wire.message(Wire.fields(status), 5) else { throw CoreError.malformed }
         let fields = try Wire.fields(bytes)
-        guard fields.count == 5 else { throw CoreError.malformed }
-        var values: [UInt64] = []
-        for n: UInt64 in 1...5 {
-            guard let value = try Wire.unique(fields, n)?.value else { throw CoreError.malformed }
-            values.append(value)
-        }
-        guard values[0] <= UInt32.max, values[1] <= UInt32.max, values[2] <= UInt32.max,
-              values[3] <= values[4] else { throw CoreError.malformed }
-        oldest = UInt32(values[0]); newest = UInt32(values[1]); session = UInt32(values[2])
-        freePages = values[3]; totalPages = values[4]
+        // pendant-cli server.proto:291-297. The proto3 scalars default to zero.
+        // Keep the unknown-field and duplicate-field rejection used by the probe.
+        guard fields.allSatisfy({ (1...5).contains($0.number) }) else { throw CoreError.malformed }
+        let oldestValue = try Wire.scalar(fields, 1, default: 0)
+        let newestValue = try Wire.scalar(fields, 2, default: 0)
+        let sessionValue = try Wire.scalar(fields, 3, default: 0)
+        let free = try Wire.scalar(fields, 4, default: 0)
+        let total = try Wire.scalar(fields, 5, default: 0)
+        guard oldestValue <= UInt32.max, newestValue <= UInt64(Int32.max),
+              sessionValue <= UInt32.max, total > 0, total <= UInt32.max,
+              free <= total else { throw CoreError.malformed }
+        oldest = UInt32(oldestValue); newest = UInt32(newestValue); session = UInt32(sessionValue)
+        freePages = free; totalPages = total
     }
 }

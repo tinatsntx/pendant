@@ -1,149 +1,396 @@
 import Foundation
 
-/// Serialized single-writer raw archive. Use outside the repository for real capture data.
-/// A stale .writer-lock after process death intentionally requires operator inspection.
+public enum ArchiveFault: String, Codable, Sendable {
+    case diskFull, conflictingReplay, integrity, io, legacyWriter
+}
+
+public enum ArchiveState: Equatable, Sendable {
+    case ready, recovering, paused, faulted(ArchiveFault)
+}
+
 public final class Archive {
     public let root: URL
     public let backupRoot: URL?
+    private let protection: ArchiveProtection
+    private let local: LocalFiles
     private let files: any DurableFiles
-    private var ledger: Ledger
+    private let decodeVerified: (LedgerEntry, FlashPage) -> Bool
     private let lock = NSRecursiveLock()
-    private let writerLock: URL
+    private var writer: ArchiveWriterLock?
+    private var ledger: Ledger?
     private var closed = false
-    private var halted = false
+    private var dataAvailable: Bool
+    private var currentState: ArchiveState = .recovering
+    private var checkpoint: (scope: PageScope, oldest: UInt32, index: UInt32)?
 
-    public convenience init(root: URL, backupRoot: URL?) throws {
-        try self.init(root: root, backupRoot: backupRoot, files: LocalFiles())
+    public convenience init(root: URL, backupRoot: URL?, protection: ArchiveProtection = .completeUntilFirstUserAuthentication,
+                            protectedDataAvailable: Bool = true) throws {
+        try self.init(root: root, backupRoot: backupRoot, local: LocalFiles(protection: protection),
+                      protectedDataAvailable: protectedDataAvailable)
     }
 
-    init(root: URL, backupRoot: URL?, files: any DurableFiles) throws {
+    init(root: URL, backupRoot: URL?, local: LocalFiles = LocalFiles(), files: (any DurableFiles)? = nil,
+         protectedDataAvailable: Bool = true, decodeVerified: @escaping (LedgerEntry, FlashPage) -> Bool = { _, _ in false }) throws {
         self.root = root.standardizedFileURL
         self.backupRoot = backupRoot?.standardizedFileURL
-        self.files = files
+        protection = local.protection
+        self.local = local
+        self.files = files ?? local
+        self.decodeVerified = decodeVerified
+        dataAvailable = protectedDataAvailable
         try LocalFiles.checkPath(self.root)
         if let backup = self.backupRoot {
             try LocalFiles.checkPath(backup)
-            guard backup.path != self.root.path,
-                  !backup.path.hasPrefix(self.root.path + "/"), !self.root.path.hasPrefix(backup.path + "/") else {
-                throw CoreError.unsafePath
-            }
+            guard backup.path != self.root.path, !backup.path.hasPrefix(self.root.path + "/"),
+                  !self.root.path.hasPrefix(backup.path + "/") else { throw CoreError.unsafePath }
         }
-        try LocalFiles.directory(self.root)
-        writerLock = self.root.appendingPathComponent(".writer-lock", isDirectory: true)
-        do { try FileManager.default.createDirectory(at: writerLock, withIntermediateDirectories: false) }
-        catch { throw CoreError.archiveBusy }
-        do {
-            try LocalFiles.protect(writerLock)
-            try LocalFiles.syncDirectory(self.root)
-            try LocalFiles.directory(self.root.appendingPathComponent("ledger"))
-            ledger = try Ledger(url: self.root.appendingPathComponent("ledger/ledger.jsonl"), files: files)
-        } catch {
-            try? FileManager.default.removeItem(at: writerLock)
-            throw error
-        }
+        try open()
     }
 
     deinit { close() }
 
+    public var state: ArchiveState {
+        lock.lock()
+        defer { lock.unlock() }
+        return currentState
+    }
+
+    private var faultURL: URL { root.appendingPathComponent(".fault") }
+    private var quarantine: URL { root.appendingPathComponent("quarantine") }
+    private var reserve: URL { root.appendingPathComponent(".fault-reserve") }
+
+    private func open() throws {
+        if !dataAvailable && protection == .completeUnlessOpen {
+            currentState = .paused
+            return
+        }
+        currentState = .recovering
+        do {
+            try LocalFiles.directory(root)
+            if writer == nil { writer = try ArchiveWriterLock(root.appendingPathComponent(".archive-writer")) }
+            if try LocalFiles.exists(faultURL) {
+                let value = String(decoding: try local.read(faultURL), as: UTF8.self)
+                currentState = .faulted(ArchiveFault(rawValue: value) ?? .integrity)
+                return
+            }
+            // M0 used the same directory for a writer lock and a durable fault.
+            // Its presence cannot distinguish a crash from lost conflict evidence.
+            if try LocalFiles.exists(root.appendingPathComponent(".writer-lock")) {
+                currentState = .faulted(.legacyWriter)
+                return
+            }
+            if try LocalFiles.exists(quarantine),
+               try !FileManager.default.contentsOfDirectory(atPath: quarantine.path).isEmpty {
+                currentState = .faulted(.conflictingReplay)
+                return
+            }
+            try recoverRawLayout()
+            ledger = try Ledger(root: root, files: files, local: local)
+            try prepareReserve()
+            currentState = .ready
+        } catch CoreError.archiveBusy {
+            throw CoreError.archiveBusy
+        } catch {
+            handleFailure(error)
+        }
+    }
+
+    public func setProtectedDataAvailable(_ available: Bool) throws {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !closed else { throw CoreError.storageFailure }
+        dataAvailable = available
+        if case .faulted = currentState { return }
+        if !available && protection == .completeUnlessOpen {
+            checkpoint = nil
+            currentState = .paused
+        } else if ledger == nil {
+            try open()
+        } else {
+            currentState = .ready
+        }
+    }
+
     public func close() {
-        lock.lock(); defer { lock.unlock() }
+        lock.lock()
+        defer { lock.unlock() }
         guard !closed else { return }
+        if currentState == .ready {
+            do { try ledger?.close() }
+            catch { handleFailure(error) }
+        }
+        ledger = nil
+        writer = nil
         closed = true
-        // The preexisting, synced lock is also the durable fault marker. In
-        // particular, a disk-full failure may prevent writing quarantine evidence.
-        // Never let a normal close erase the only persistent reason to stop.
-        guard !halted else { return }
-        try? FileManager.default.removeItem(at: writerLock)
-        try? LocalFiles.syncDirectory(root)
     }
 
+    public func forEachEntry(_ body: (LedgerEntry) throws -> Void) throws {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !closed, let ledger else { throw CoreError.storageFailure }
+        try ledger.forEachEntry(body)
+    }
+
+    // Explicit snapshot for existing M0 callers. Use forEachEntry for large archives.
     public var entries: [LedgerEntry] {
-        lock.lock(); defer { lock.unlock() }
-        return ledger.entries
+        var result: [LedgerEntry] = []
+        do { try forEachEntry { result.append($0) }; return result }
+        catch { return [] }
     }
 
-    /// Caller supplies only routing identity; decoded identity must agree before eligibility.
+    private func prepareReserve() throws {
+        try local.writeOnce(Data(repeating: 0, count: 64 * 1024), to: reserve)
+    }
+
+    private func recordFault(_ fault: ArchiveFault) {
+        currentState = .faulted(fault)
+        checkpoint = nil
+        let bytes = Data(fault.rawValue.utf8)
+        do { try local.writeOnce(bytes, to: faultURL) }
+        catch {
+            // The reserve is disposable bookkeeping, never recording or recovery evidence.
+            do {
+                try FileManager.default.removeItem(at: reserve)
+                try LocalFiles.syncDirectory(root)
+                try local.writeOnce(bytes, to: faultURL)
+            } catch { /* Keep the live archive faulted if the volume cannot record the marker. */ }
+        }
+    }
+
+    private func handleFailure(_ error: Error) {
+        if case .faulted = currentState { return }
+        let failure = error as NSError
+        let cause = failure.userInfo[NSUnderlyingErrorKey] as? NSError ?? failure
+        if !dataAvailable && (failure.code == NSFileReadNoPermissionError || failure.code == NSFileWriteNoPermissionError ||
+                             (cause.domain == NSPOSIXErrorDomain && [1, 13].contains(cause.code))) {
+            checkpoint = nil
+            currentState = .paused
+        } else if (failure.domain == NSCocoaErrorDomain && failure.code == NSFileWriteOutOfSpaceError) ||
+                  (cause.domain == NSPOSIXErrorDomain && cause.code == 28) {
+            recordFault(.diskFull)
+        } else if error as? CoreError == .conflict {
+            recordFault(.conflictingReplay)
+        } else if error is DecodingError || error as? CoreError == .corruptLedger {
+            recordFault(.integrity)
+        } else {
+            recordFault(.io)
+        }
+    }
+
+    public func retryAfterFreeingSpace() throws {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !closed, dataAvailable, writer != nil, currentState == .faulted(.diskFull) else {
+            throw CoreError.storageFailure
+        }
+        try prepareReserve()
+        let marker = root.appendingPathComponent("recovery/faults/\(UUID().uuidString).fault")
+        try LocalFiles.directory(marker.deletingLastPathComponent())
+        if try LocalFiles.exists(faultURL) {
+            try FileManager.default.moveItem(at: faultURL, to: marker)
+            try LocalFiles.syncDirectory(marker.deletingLastPathComponent())
+            try LocalFiles.syncDirectory(root)
+        }
+        ledger = nil
+        try open()
+    }
+
+    private func recoverRawLayout() throws {
+        let layout = root.appendingPathComponent("ledger/.raw-layout")
+        let migrate = try !LocalFiles.exists(layout)
+        let recovery = root.appendingPathComponent("recovery/pending")
+        var traversalError: Error?
+        guard let enumerator = FileManager.default.enumerator(at: root, includingPropertiesForKeys: [.isDirectoryKey],
+                                                              options: [], errorHandler: { _, error in
+            traversalError = error
+            return false
+        }) else {
+            throw CoreError.storageFailure
+        }
+        for case let item as URL in enumerator {
+            if item.deletingLastPathComponent().path == root.path && item.lastPathComponent == "recovery" {
+                enumerator.skipDescendants()
+            } else if item.lastPathComponent.hasPrefix(".pending-") {
+                try LocalFiles.checkPath(item)
+                try LocalFiles.directory(recovery)
+                try FileManager.default.moveItem(at: item, to: recovery.appendingPathComponent(UUID().uuidString + "-" + item.lastPathComponent))
+                try LocalFiles.syncDirectory(recovery)
+                try LocalFiles.syncDirectory(item.deletingLastPathComponent())
+            } else if migrate && item.pathExtension == "page" && item.path.hasPrefix(root.path + "/raw/") {
+                let relative = String(item.path.dropFirst(root.path.count + 1))
+                let components = relative.split(separator: "/")
+                guard components.count == 4, Self.validDay(String(components[1])),
+                      let index = UInt32(item.deletingPathExtension().lastPathComponent),
+                      components[3] == Substring("\(index).page") else { throw CoreError.corruptLedger }
+                try LocalFiles.checkPath(item)
+                let route = root.appendingPathComponent("ledger/locations/\(components[2])/\(index).path")
+                try files.writeOnce(Data(relative.utf8), to: route)
+            }
+        }
+        if let traversalError { throw traversalError }
+        if migrate { try files.writeOnce(Data("1".utf8), to: layout) }
+    }
+
+    private func rawLocation(for scope: PageScope, index: UInt32, day: String) throws -> String {
+        let route = root.appendingPathComponent("ledger/locations/\(scope.directoryName)/\(index).path")
+        if try LocalFiles.exists(route) {
+            return String(decoding: try files.read(route), as: UTF8.self)
+        }
+        let path = "raw/\(day)/\(scope.directoryName)/\(index).page"
+        try files.writeOnce(Data(path.utf8), to: route)
+        return path
+    }
+
     @discardableResult
     public func capture(storageBuffer: Data, scope: PageScope, index: UInt32, day: String) throws -> FlashPage {
-        lock.lock(); defer { lock.unlock() }
-        guard !closed, !halted else { throw CoreError.storageFailure }
+        lock.lock()
+        defer { lock.unlock() }
+        guard !closed, let ledger, currentState == .ready ||
+            (currentState == .paused && protection == .completeUnlessOpen) else { throw CoreError.storageFailure }
         _ = try PageScope(device: scope.device, session: scope.session, epoch: scope.epoch)
         guard Self.validDay(day), storageBuffer.count <= 4 * 1024 * 1024 else { throw CoreError.invalidScope }
         do {
-            let previous = ledger.entries.last { $0.scope == scope && $0.index == index }
+            let previous = try ledger.entry(scope, index)
             let hash = SHA256.hex(storageBuffer)
             if let previous, previous.sha256 != hash {
-                // Preserve conflicting replay bytes; quarantine presence blocks every token,
-                // including after reopening. Never replace the original capture.
-                try files.writeOnce(storageBuffer, to: root.appendingPathComponent("quarantine/\(UUID().uuidString).page"))
                 throw CoreError.conflict
             }
-            let path = previous?.rawPath ?? "raw/\(day)/\(scope.directoryName)/\(index).page"
+            let path = try previous?.rawPath ?? rawLocation(for: scope, index: index, day: day)
             let primary = try rawURL(path, in: root, scope: scope, index: index)
             try files.writeOnce(storageBuffer, to: primary)
-            guard SHA256.hex(try files.read(primary)) == hash else { throw CoreError.storageFailure }
-            // Decode only after durable write, directory sync and read-back verification.
             let page = FlashPage(storageBuffer: storageBuffer)
             var backupVerified = false
             if let backupRoot {
-                // The configured destination must already exist (never recreate a lost mount).
                 var isDirectory: ObjCBool = false
-                guard FileManager.default.fileExists(atPath: backupRoot.path, isDirectory: &isDirectory), isDirectory.boolValue else {
-                    throw CoreError.storageFailure
-                }
+                guard FileManager.default.fileExists(atPath: backupRoot.path, isDirectory: &isDirectory),
+                      isDirectory.boolValue else { throw CoreError.storageFailure }
                 let backup = try rawURL(path, in: backupRoot, scope: scope, index: index)
                 try files.writeOnce(storageBuffer, to: backup)
-                backupVerified = SHA256.hex(try files.read(backup)) == hash
-                guard backupVerified else { throw CoreError.storageFailure }
+                backupVerified = true
             }
-            let identityMatches = page.index == index && page.session == scope.session
-            let classification = identityMatches ? page.classification : .unverified
-            let entry = LedgerEntry(scope: scope, index: index, rawPath: path, sha256: hash,
-                                    classification: classification, verified: true,
-                                    backupVerified: backupVerified, ackable: classification == .audio)
-            if previous != entry { try ledger.append(entry) }
+            if previous == nil {
+                let classification = page.index == index && page.session == scope.session ? page.classification : .unverified
+                let entry = LedgerEntry(scope: scope, index: index, rawPath: path, sha256: hash,
+                                        classification: classification, verified: true, backupVerified: backupVerified,
+                                        ackable: classification == .audio)
+                try ledger.append(entry)
+            }
             return page
+        } catch CoreError.conflict {
+            recordFault(.conflictingReplay)
+            try files.writeOnce(storageBuffer, to: quarantine.appendingPathComponent("\(UUID().uuidString).page"))
+            throw CoreError.conflict
         } catch {
-            halted = true
+            handleFailure(error)
             throw error
         }
     }
 
     public func boundary(scope: PageScope, oldest: UInt32, newest: UInt32) -> AckBoundary {
-        lock.lock(); defer { lock.unlock() }
-        guard !closed, !halted else { return .failed }
+        evaluate(scope: scope, oldest: oldest, newest: newest, full: false)
+    }
+
+    public func reverifyBoundary(scope: PageScope, oldest: UInt32, newest: UInt32) -> AckBoundary {
+        evaluate(scope: scope, oldest: oldest, newest: newest, full: true)
+    }
+
+    private func evaluate(scope: PageScope, oldest: UInt32, newest: UInt32, full: Bool) -> AckBoundary {
+        lock.lock()
+        defer { lock.unlock() }
+        if currentState == .paused { return .blocked(.protectedData) }
+        guard !closed, currentState == .ready, let ledger else { return .blocked(.storageFailure) }
         do {
-            try ledger.validateDisk()
-            let quarantine = root.appendingPathComponent("quarantine")
-            if FileManager.default.fileExists(atPath: quarantine.path),
-               !(try FileManager.default.contentsOfDirectory(atPath: quarantine.path)).isEmpty { return .failed }
-            return AckBoundary.evaluate(scope: scope, oldest: oldest, newest: newest, entries: ledger.entries) { entry in
-                let url = try self.rawURL(entry.rawPath, in: self.root, scope: entry.scope, index: entry.index)
-                let raw = try self.files.read(url)
-                guard SHA256.hex(raw) == entry.sha256,
-                      let backupRoot = self.backupRoot,
-                      SHA256.hex(try self.files.read(self.rawURL(entry.rawPath, in: backupRoot,
-                                                               scope: entry.scope, index: entry.index))) == entry.sha256 else {
-                    throw CoreError.storageFailure
-                }
-                // Never trust a persisted boolean as evidence of successful parsing.
+            _ = try PageScope(device: scope.device, session: scope.session, epoch: scope.epoch)
+            try ledger.validateSegmentLengths()
+            let start = checkpoint.flatMap { $0.scope == scope && $0.oldest == oldest && !full ? $0.index : nil }
+            let result = try AckBoundary.evaluate(scope: scope, oldest: oldest, newest: newest, checkpoint: start,
+                                                  issueToken: full) { index in
+                guard let entry = try ledger.entry(scope, index) else { return .missing(index) }
+                let raw = try readVerified(entry, in: root)
                 let page = FlashPage(storageBuffer: raw)
-                guard page.index == entry.index, page.session == entry.scope.session,
-                      page.classification == .audio else { throw CoreError.corruptLedger }
+                guard page.index == index, page.session == scope.session, page.classification == entry.classification,
+                      entry.classification == .audio || AckBoundary.approvedNonAudioClasses.contains(entry.classification) else {
+                    return .unsafePage(index, entry.classification)
+                }
+                guard try secondCopyVerified(entry) else { return .backupUnavailable(index) }
+                guard entry.classification != .audio || decodeVerified(entry, page) else { return .decodeUnverified(index) }
+                return nil
             }
-        } catch { return .failed }
+            checkpoint = result.verifiedThrough.map { (scope, oldest, $0) }
+            return result
+        } catch {
+            handleFailure(error)
+            return .blocked(currentState == .paused ? .protectedData : .storageFailure)
+        }
+    }
+
+    private func readVerified(_ entry: LedgerEntry, in directory: URL) throws -> Data {
+        let bytes = try files.read(rawURL(entry.rawPath, in: directory, scope: entry.scope, index: entry.index))
+        guard SHA256.hex(bytes) == entry.sha256 else { throw CoreError.corruptLedger }
+        return bytes
+    }
+
+    private func receiptProof(_ entry: LedgerEntry) -> URL {
+        root.appendingPathComponent("receipts/pages/\(entry.scope.directoryName)/\(entry.index).hash")
+    }
+
+    private func secondCopyVerified(_ entry: LedgerEntry) throws -> Bool {
+        if let backupRoot {
+            let path = try rawURL(entry.rawPath, in: backupRoot, scope: entry.scope, index: entry.index)
+            if try LocalFiles.exists(path) {
+                _ = try readVerified(entry, in: backupRoot)
+                return true
+            }
+        }
+        let path = receiptProof(entry)
+        guard try LocalFiles.exists(path) else { return false }
+        guard try files.read(path) == Data(entry.sha256.utf8) else { throw CoreError.corruptLedger }
+        return true
+    }
+
+    public func importReceipt(_ receipt: ExportReceipt) throws {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !closed, currentState == .ready, let ledger else { throw CoreError.storageFailure }
+        _ = try PageScope(device: receipt.scope.device, session: receipt.scope.session, epoch: receipt.scope.epoch)
+        guard receipt.version == 1, receipt.firstIndex <= receipt.lastIndex else { throw CoreError.malformed }
+        let indices = receipt.firstIndex...receipt.lastIndex
+        do {
+            var digest = ExportReceipt.start(receipt.scope, first: receipt.firstIndex, last: receipt.lastIndex)
+            for index in indices {
+                guard let entry = try ledger.entry(receipt.scope, index) else { throw CoreError.malformed }
+                _ = try readVerified(entry, in: root)
+                digest = ExportReceipt.extend(digest, index: index, sha256: entry.sha256)
+            }
+            guard digest == receipt.rangeHash else { throw CoreError.malformed }
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.sortedKeys]
+            let receiptURL = root.appendingPathComponent("receipts/\(digest).json")
+            try files.writeOnce(encoder.encode(receipt), to: receiptURL)
+            for index in indices {
+                guard let entry = try ledger.entry(receipt.scope, index) else { throw CoreError.corruptLedger }
+                try files.writeOnce(Data(entry.sha256.utf8), to: receiptProof(entry))
+            }
+        } catch CoreError.malformed {
+            // A gap or mismatched range digest means the incoming receipt is invalid.
+            throw CoreError.malformed
+        } catch {
+            handleFailure(error)
+            throw error
+        }
     }
 
     public func writeAudio(frames: [Data], scope: PageScope, day: String,
                            time: String, firstIndex: UInt32, lastIndex: UInt32) throws -> URL {
-        lock.lock(); defer { lock.unlock() }
-        guard !closed, !halted, Self.validDay(day), time.count == 6, time.utf8.allSatisfy({ (48...57).contains($0) }),
-              firstIndex <= lastIndex else { throw CoreError.invalidScope }
+        lock.lock()
+        defer { lock.unlock() }
+        guard !closed, currentState == .ready, Self.validDay(day), time.count == 6,
+              time.utf8.allSatisfy({ (48...57).contains($0) }), firstIndex <= lastIndex else { throw CoreError.invalidScope }
         _ = try PageScope(device: scope.device, session: scope.session, epoch: scope.epoch)
         let path = "audio/\(day)/\(time)-\(scope.directoryName)-\(firstIndex)-\(lastIndex).ogg"
         let url = root.appendingPathComponent(path)
         do { try files.writeOnce(OggOpus.mux(frames: frames), to: url) }
-        catch { halted = true; throw error }
+        catch { handleFailure(error); throw error }
         return url
     }
 

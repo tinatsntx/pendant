@@ -1,4 +1,4 @@
-name: PendantCore M0
+name: PendantCore
 on:
   pull_request:
     branches: [main]
@@ -24,6 +24,10 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Build and test offline package (synthetic data only)
+        env:
+          PENDANT_CRASH_ITERATIONS: "1000"
         run: swift test
       - name: Prove ACK and token creation are unavailable to clients
         run: bash Scripts/check-api.sh
+      - name: Test M1 synthetic archive and USB export
+        run: swift test --package-path ../PendantKeeper
