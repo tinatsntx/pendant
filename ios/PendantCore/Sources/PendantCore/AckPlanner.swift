@@ -4,6 +4,7 @@ import Foundation
 enum AckPlanner {
     static let statusLifetime: Duration = .seconds(5)
     static let authorizationLifetime: Duration = .seconds(30)
+    static let receiptLifetime: Duration = .seconds(300)
 
     /// The trusted connection owner supplies this from the correlated status response.
     struct Status {
@@ -23,11 +24,16 @@ enum AckPlanner {
         let pages: [Data]
     }
 
+    typealias Download = (_ connection: UUID, _ request: UUID) throws -> UnfilteredDownload
+
     struct Intent: Codable, Equatable {
         struct Proof: Codable, Equatable {
             let connectionID: UUID
             let statusRequestID: UUID
             let suffixHashes: [UInt32: String]
+            // Optional to preserve read-only reconciliation of earlier journal versions.
+            var receiptHash: String? = nil
+            var captureRequestID: UUID? = nil
         }
 
         let scope: PageScope
@@ -46,11 +52,15 @@ enum AckPlanner {
                   oldest <= upTo, upTo < newest, Self.hasConsistentCount(oldest: oldest, newest: newest,
                                                                          free: freePages, total: totalPages) else { return false }
             guard let proof else { return true }
-            return UInt64(proof.suffixHashes.count) == UInt64(newest) - UInt64(upTo) &&
+            return (proof.receiptHash.map(Self.isSHA256) ?? true) &&
+                UInt64(proof.suffixHashes.count) == UInt64(newest) - UInt64(upTo) &&
                 proof.suffixHashes.allSatisfy { index, hash in
-                    index > upTo && index <= newest && hash.utf8.count == 64 &&
-                        hash.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
+                    index > upTo && index <= newest && Self.isSHA256(hash)
                 }
+        }
+
+        private static func isSHA256(_ hash: String) -> Bool {
+            hash.utf8.count == 64 && hash.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
         }
 
         static func hasConsistentCount(oldest: UInt32, newest: UInt32, free: UInt64, total: UInt64) -> Bool {
@@ -68,6 +78,7 @@ enum AckPlanner {
     enum Refusal: Error, Equatable {
         case invalidRange, scopeMismatch, inconsistentPageCount, windowMismatch
         case boundary(AckBoundary.Block), incompleteBoundary, missingSuffix(UInt32)
+        case receiptUnavailable, captureMismatch
         case staleStatus, statusCorrelationMismatch, statusChanged
         case trialAlreadyRecorded, noPendingTrial, authorizationUnavailable, authorizationExpired, unexpectedObservation
     }
@@ -87,13 +98,6 @@ enum AckPlanner {
         }
     }
 
-    static func reverify(scope: PageScope, oldest: UInt32, through: UInt32, in archive: Archive) throws -> AckBoundary.Token {
-        let boundary = archive.reverifyBoundary(scope: scope, oldest: oldest, newest: through)
-        if let block = boundary.blockedBy { throw Refusal.boundary(block) }
-        guard let token = boundary.token, token.upTo == through else { throw Refusal.incompleteBoundary }
-        return token
-    }
-
     static func checkAfterStatus(_ after: Status, against intent: Intent) throws {
         // UNVERIFIED on firmware: exact reclamation and unchanged remaining storage are required.
         let state = after.state
@@ -106,14 +110,20 @@ enum AckPlanner {
     }
 
     static func checkRedelivery(_ pages: [Data], against intent: Intent) throws {
-        guard let expected = intent.proof?.suffixHashes, pages.count == expected.count else {
+        guard let expected = intent.proof?.suffixHashes,
+              matchesDownload(pages, session: intent.scope.session, count: expected.count, hash: { expected[$0] }) else {
             throw Refusal.unexpectedObservation
         }
+    }
+
+    static func matchesDownload(_ pages: [Data], session: UInt32, count: Int, hash: (UInt32) -> String?) -> Bool {
+        guard pages.count == count else { return false }
         var seen: Set<UInt32> = []
         for bytes in pages {
             let page = FlashPage(storageBuffer: bytes)
-            guard let index = page.index, page.session == intent.scope.session, seen.insert(index).inserted,
-                  expected[index] == SHA256.hex(bytes) else { throw Refusal.unexpectedObservation }
+            guard let index = page.index, page.session == session, seen.insert(index).inserted,
+                  hash(index) == SHA256.hex(bytes) else { return false }
         }
+        return true
     }
 }

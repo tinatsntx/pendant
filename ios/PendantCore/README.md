@@ -80,19 +80,12 @@ cannot produce an eligible audio token. A readable backup folder is supported
 for tests and desktop callers. A second folder on the phone does not establish
 an independent copy.
 
-On the trusted PC, assign the independent destination a UUID and store it as
-plain UTF-8 in `.pendant-destination-id` at the destination root. Keep this
-marker on the destination when copying the `raw/` tree. Run the verifier on
-that destination, with its root mounted locally:
-
-```sh
-python archive_verify.py pendant-receipt COPY_DIR --device DEVICE --session 7 --epoch EPOCH --first 10 --last 12 > receipt.json
-```
-
-Version 2 JSON includes `destination.id`, the UTC Unix timestamp in
-`destination.verifiedAt`, and `destination.pageHashes`, keyed by decimal page
-index. The verifier hashes each file by opening it on the destination. For
-`rangeHash`, begin with SHA-256 of the following UTF-8 text, including its final newline:
+The [M4 PC receipt procedure](../../docs/m4-gated-ack-plan.md#pc-receipt-for-the-trial)
+produces an authenticated version 3 receipt. The PC verifier reads each page
+on the independent destination and records its hashes, UUID, path, OS volume
+identity and UTC timestamp. It authenticates the receipt with the paired PC
+key and the current trial challenge. For `rangeHash`, begin with SHA-256 of the
+following UTF-8 text, including its final newline.
 
 ```text
 pendant-raw-receipt-v1
@@ -103,14 +96,12 @@ pendant-raw-receipt-v1
 
 For each index in ascending order, hash the previous lowercase hex hash, the
 decimal index, and the page's lowercase hex SHA-256, each followed by a newline.
-Import the receipt within five minutes with the destination mounted as
-`backupRoot` and a synchronized clock. The archive matches the destination
-marker and reads every page from both roots. The owner must establish that the
-configured destination is physically independent. The UUID identifies the
-destination and the receipt records a point-in-time read. Each full eligibility
-check reads the backup again and blocks on missing data, changed data or files
-that alias the primary. Legacy receipts and their per-page markers remain on
-disk as historical evidence.
+Import the receipt within five minutes using a synchronized clock. If the
+independent destination is readable as `backupRoot`, the coordinator
+checks its volume and marker and rereads every covered page before submission.
+If the PC destination is inaccessible to the phone, the active version 3
+receipt provides the backup evidence. Version 2 imports remain available for
+legacy read-back, and trial authorization requires version 3.
 
 ```text
 raw/YYYY-MM-DD/d<length>-<device>-s<session>-e<epoch>/<index>.page

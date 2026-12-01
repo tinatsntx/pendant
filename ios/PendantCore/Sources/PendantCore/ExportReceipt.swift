@@ -7,13 +7,18 @@ public struct ExportReceipt: Codable, Equatable, Sendable {
         public let verifiedAt: Int64
         /// Lowercase SHA-256 keyed by canonical decimal page index.
         public let pageHashes: [String: String]
+        /// Volume identity and absolute destination path observed by the PC verifier.
+        public let volumeIdentity: String?
+        public let path: String?
 
-        public init(id: UUID, verifiedAt: Int64, pageHashes: [String: String]) {
+        public init(id: UUID, verifiedAt: Int64, pageHashes: [String: String],
+                    volumeIdentity: String? = nil, path: String? = nil) {
             self.id = id
             self.verifiedAt = verifiedAt
             self.pageHashes = pageHashes
+            self.volumeIdentity = volumeIdentity
+            self.path = path
         }
-
     }
 
     public let version: Int
@@ -22,15 +27,33 @@ public struct ExportReceipt: Codable, Equatable, Sendable {
     public let lastIndex: UInt32
     public let rangeHash: String
     public let destination: Destination?
+    public let challenge: UUID?
+    public let authentication: String?
 
     public init(version: Int = 1, scope: PageScope, firstIndex: UInt32, lastIndex: UInt32, rangeHash: String,
-                destination: Destination? = nil) {
+                destination: Destination? = nil, challenge: UUID? = nil, authentication: String? = nil) {
         self.version = version
         self.scope = scope
         self.firstIndex = firstIndex
         self.lastIndex = lastIndex
         self.rangeHash = rangeHash
         self.destination = destination
+        self.challenge = challenge
+        self.authentication = authentication
+    }
+
+    static func authenticate(destination: Destination, challenge: UUID, rangeHash: String, key: Data) -> String? {
+        guard let volume = destination.volumeIdentity, let path = destination.path else { return nil }
+        let fields = ["pendant-pc-receipt-v3", challenge.uuidString.lowercased(), destination.id.uuidString.lowercased(),
+                      String(destination.verifiedAt), volume, rangeHash, path, ""]
+        return SHA256.hmacHex(Data(fields.joined(separator: "\n").utf8), key: key)
+    }
+
+    func isAuthenticated(with key: Data?) -> Bool {
+        guard let key, let destination, let challenge, let authentication, authentication.utf8.count == 64,
+              let expected = Self.authenticate(destination: destination, challenge: challenge, rangeHash: rangeHash, key: key)
+        else { return false }
+        return zip(authentication.utf8, expected.utf8).reduce(UInt8(0)) { $0 | ($1.0 ^ $1.1) } == 0
     }
 
     // The PC must derive the same chain from verified raw pages on its destination drive.

@@ -20,6 +20,8 @@ public final class Archive {
     private let files: any DurableFiles
     private let decodeVerified: (LedgerEntry, FlashPage) -> Bool
     private let ackNow: () -> ContinuousClock.Instant
+    private let pcReceiptKey: Data?
+    private let volumeIdentity: (URL) throws -> String
     private let lock = NSRecursiveLock()
     private var writer: ArchiveWriterLock?
     private var ledger: Ledger?
@@ -28,6 +30,8 @@ public final class Archive {
     private var currentState: ArchiveState = .recovering
     private var checkpoint: (scope: PageScope, oldest: UInt32, index: UInt32)?
     private var ackAuthorization: AckAuthorization?
+    private var ackReceiptChallenge: AckReceiptChallenge?
+    private var ackReceipt: (receipt: ExportReceipt, hash: String)?
 
     public convenience init(root: URL, backupRoot: URL?, protection: ArchiveProtection = .completeUntilFirstUserAuthentication,
                             protectedDataAvailable: Bool = true) throws {
@@ -37,6 +41,8 @@ public final class Archive {
 
     init(root: URL, backupRoot: URL?, local: LocalFiles = LocalFiles(), files: (any DurableFiles)? = nil,
          protectedDataAvailable: Bool = true, ackNow: @escaping () -> ContinuousClock.Instant = { .now },
+         pcReceiptKey: Data? = nil,
+         volumeIdentity: @escaping (URL) throws -> String = Archive.localVolumeIdentity,
          decodeVerified: @escaping (LedgerEntry, FlashPage) -> Bool = { _, _ in false }) throws {
         self.root = root.standardizedFileURL
         self.backupRoot = backupRoot?.standardizedFileURL
@@ -45,6 +51,8 @@ public final class Archive {
         self.files = files ?? local
         self.decodeVerified = decodeVerified
         self.ackNow = ackNow
+        self.pcReceiptKey = pcReceiptKey
+        self.volumeIdentity = volumeIdentity
         dataAvailable = protectedDataAvailable
         try LocalFiles.checkPath(self.root)
         if let backup = self.backupRoot {
@@ -108,7 +116,11 @@ public final class Archive {
         defer { lock.unlock() }
         guard !closed else { throw CoreError.storageFailure }
         dataAvailable = available
-        if !available { ackAuthorization = nil }
+        if !available {
+            ackAuthorization = nil
+            ackReceiptChallenge = nil
+            ackReceipt = nil
+        }
         if case .faulted = currentState { return }
         if !available && protection == .completeUnlessOpen {
             checkpoint = nil
@@ -125,6 +137,8 @@ public final class Archive {
         defer { lock.unlock() }
         guard !closed else { return }
         ackAuthorization = nil
+        ackReceiptChallenge = nil
+        ackReceipt = nil
         if currentState == .ready {
             do { try ledger?.close() }
             catch { handleFailure(error) }
@@ -312,6 +326,13 @@ public final class Archive {
     private var confirmedAckTrial: URL { root.appendingPathComponent("ledger/ack-trial.confirmed.json") }
     private var abandonedAckTrial: URL { root.appendingPathComponent("ledger/ack-trial.abandoned.json") }
 
+    private struct AckReceiptChallenge {
+        let id = UUID()
+        let scope: PageScope
+        let indices: ClosedRange<UInt32>
+        let issuedAt: ContinuousClock.Instant
+    }
+
     final class AckAuthorization {
         let intent: AckPlanner.Intent
         fileprivate let before: AckPlanner.Status
@@ -319,16 +340,6 @@ public final class Archive {
         fileprivate init(intent: AckPlanner.Intent, before: AckPlanner.Status) {
             self.intent = intent
             self.before = before
-        }
-    }
-
-    struct AckWrite: ~Copyable {
-        let boundary: AckBoundary.Token
-        let connectionID: UUID
-
-        fileprivate init(boundary: AckBoundary.Token, connectionID: UUID) {
-            self.boundary = boundary
-            self.connectionID = connectionID
         }
     }
 
@@ -370,21 +381,45 @@ public final class Archive {
         try writeAckTrialRecord(files.read(pendingAckTrial), to: abandonedAckTrial)
     }
 
+    /// Start the receipt exchange before the PC reads the independent raw copy.
+    func beginAckTrialReceipt(scope: PageScope, indices: ClosedRange<UInt32>) throws -> UUID {
+        lock.lock()
+        defer { lock.unlock() }
+        guard try ackTrialState() == .none else { throw AckPlanner.Refusal.trialAlreadyRecorded }
+        guard pcReceiptKey?.count == 32 else { throw AckPlanner.Refusal.receiptUnavailable }
+        _ = try PageScope(device: scope.device, session: scope.session, epoch: scope.epoch)
+        let challenge = AckReceiptChallenge(scope: scope, indices: indices, issuedAt: ackNow())
+        ackReceiptChallenge = challenge
+        ackReceipt = nil
+        return challenge.id
+    }
+
     func prepareAckTrial(before: AckPlanner.Status, syntheticWindow: ClosedRange<UInt32>,
-                         through: UInt32) throws -> AckAuthorization {
+                         through: UInt32, download: AckPlanner.Download) throws -> AckAuthorization {
         lock.lock()
         defer { lock.unlock() }
         guard try ackTrialState() == .none else { throw AckPlanner.Refusal.trialAlreadyRecorded }
         try AckPlanner.validate(before, through: through, now: ackNow())
         let state = before.state
         let scope = before.scope
-        _ = try AckPlanner.reverify(scope: scope, oldest: state.oldest, through: through, in: self)
+        let indices = state.oldest...through
+        try reverifyAckPrefix(scope: scope, indices: indices, receipt: ackReceipt?.receipt)
         guard syntheticWindow == state.oldest...state.newest else { throw AckPlanner.Refusal.windowMismatch }
         let suffix = try ackSuffixHashes(scope: scope, indices: (through + 1)...state.newest)
+        guard let proof = ackReceipt, hasFreshChallenge(for: proof.receipt),
+              proof.receipt.scope == scope, proof.receipt.firstIndex == indices.lowerBound,
+              proof.receipt.lastIndex == indices.upperBound else { throw AckPlanner.Refusal.receiptUnavailable }
+        let captureID = try verifyAckCapture(connection: before.connectionID, receipt: proof.receipt,
+                                             suffix: suffix, download: download)
         let intent = AckPlanner.Intent(scope: scope, oldest: state.oldest, newest: state.newest, upTo: through,
                                       freePages: state.freePages, totalPages: state.totalPages,
                                       proof: .init(connectionID: before.connectionID, statusRequestID: before.requestID,
-                                                   suffixHashes: suffix))
+                                                   suffixHashes: suffix, receiptHash: proof.hash,
+                                                   captureRequestID: captureID))
+        guard try ackTrialState() == .none else { throw AckPlanner.Refusal.trialAlreadyRecorded }
+        guard ackReceipt?.hash == proof.hash, hasFreshChallenge(for: proof.receipt) else {
+            throw AckPlanner.Refusal.receiptUnavailable
+        }
         try AckPlanner.checkFreshness(before, now: ackNow())
         try writeAckTrialRecord(JSONEncoder().encode(intent), to: pendingAckTrial)
         let authorization = AckAuthorization(intent: intent, before: before)
@@ -392,10 +427,13 @@ public final class Archive {
         return authorization
     }
 
-    /// The trusted runner serializes status and the write on the specified connection.
+    /// The trusted transport owns the quiescent connection and submits synchronously on it.
+    /// It checks the expected connection before encoding and submitting in the same call.
     func performAckTrialWrite(_ authorization: AckAuthorization,
+                              download: AckPlanner.Download,
                               readStatus: (UUID) throws -> AckPlanner.Status,
-                              write: (consuming AckWrite) throws -> Void) throws {
+                              activeConnection: () -> UUID?,
+                              submit: (_ through: UInt32, _ expectedConnection: UUID) throws -> Void) throws {
         lock.lock()
         defer { lock.unlock() }
         guard ackAuthorization === authorization else { throw AckPlanner.Refusal.authorizationUnavailable }
@@ -404,21 +442,32 @@ public final class Archive {
         let before = authorization.before
         try checkAckAuthorizationAge(authorization)
         guard try ackTrialState() == .pending(intent) else { throw AckPlanner.Refusal.noPendingTrial }
+        guard let proof = intent.proof, let imported = ackReceipt, proof.receiptHash == imported.hash,
+              hasFreshChallenge(for: imported.receipt) else { throw AckPlanner.Refusal.receiptUnavailable }
+        let captureID = try verifyAckCapture(connection: before.connectionID, receipt: imported.receipt,
+                                             suffix: proof.suffixHashes, download: download)
+        guard captureID != proof.captureRequestID else { throw AckPlanner.Refusal.captureMismatch }
         let latest = try freshAckStatus(readStatus)
         guard latest.requestID != before.requestID else { throw AckPlanner.Refusal.statusCorrelationMismatch }
         guard latest.connectionID == before.connectionID, latest.scope == intent.scope,
               latest.state == before.state else { throw AckPlanner.Refusal.statusChanged }
-        let token = try AckPlanner.reverify(scope: intent.scope, oldest: intent.oldest, through: intent.upTo, in: self)
+        try reverifyAckPrefix(scope: intent.scope, indices: intent.oldest...intent.upTo, receipt: imported.receipt)
         let suffix = try ackSuffixHashes(scope: intent.scope, indices: (intent.upTo + 1)...intent.newest)
-        guard suffix == intent.proof?.suffixHashes else { throw AckPlanner.Refusal.unexpectedObservation }
+        guard suffix == proof.suffixHashes else { throw AckPlanner.Refusal.unexpectedObservation }
+        guard activeConnection() == latest.connectionID else { throw AckPlanner.Refusal.statusChanged }
+        guard !closed, dataAvailable else { throw AckPlanner.Refusal.authorizationUnavailable }
         guard try ackTrialState() == .pending(intent) else { throw AckPlanner.Refusal.noPendingTrial }
-        try AckPlanner.checkFreshness(latest, now: ackNow())
+        guard ackReceipt?.hash == imported.hash, hasFreshChallenge(for: imported.receipt) else {
+            throw AckPlanner.Refusal.receiptUnavailable
+        }
         try checkAckAuthorizationAge(authorization)
-        try write(AckWrite(boundary: token, connectionID: latest.connectionID))
+        try AckPlanner.checkFreshness(latest, now: ackNow())
+        try submit(intent.upTo, latest.connectionID)
     }
 
     private func checkAckAuthorizationAge(_ authorization: AckAuthorization) throws {
-        guard authorization.before.receivedAt.duration(to: ackNow()) <= AckPlanner.authorizationLifetime else {
+        let age = authorization.before.receivedAt.duration(to: ackNow())
+        guard age >= .zero, age <= AckPlanner.authorizationLifetime else {
             throw AckPlanner.Refusal.authorizationExpired
         }
     }
@@ -435,24 +484,41 @@ public final class Archive {
     }
 
     func confirmAckTrial(readStatus: (UUID) throws -> AckPlanner.Status,
-                         download: (_ connection: UUID, _ request: UUID) throws -> AckPlanner.UnfilteredDownload) throws {
+                         download: AckPlanner.Download) throws {
         lock.lock()
         defer { lock.unlock() }
         guard case .pending(let intent) = try ackTrialState() else { throw AckPlanner.Refusal.noPendingTrial }
         let after = try freshAckStatus(readStatus)
         try AckPlanner.checkAfterStatus(after, against: intent)
-        let request = UUID()
-        let requestedAt = ackNow()
-        let batch = try download(after.connectionID, request)
-        guard batch.connectionID == after.connectionID, batch.requestID == request,
-              batch.startedAt >= requestedAt, batch.stoppedAt >= batch.startedAt, batch.stoppedAt <= ackNow() else {
+        guard let batch = try correlatedAckDownload(connection: after.connectionID, download: download) else {
             throw AckPlanner.Refusal.unexpectedObservation
         }
         try AckPlanner.checkRedelivery(batch.pages, against: intent)
-        _ = try AckPlanner.reverify(scope: intent.scope, oldest: intent.oldest, through: intent.upTo, in: self)
+        let receipt = try intent.proof?.receiptHash.map { try readAckReceipt(hash: $0, intent: intent) }
+        try reverifyAckPrefix(scope: intent.scope, indices: intent.oldest...intent.upTo, receipt: receipt)
         guard try ackTrialState() == .pending(intent) else { throw AckPlanner.Refusal.noPendingTrial }
         ackAuthorization = nil
         try writeAckTrialRecord(files.read(pendingAckTrial), to: confirmedAckTrial)
+    }
+
+    private func correlatedAckDownload(connection: UUID, download: AckPlanner.Download) throws -> AckPlanner.UnfilteredDownload? {
+        let request = UUID()
+        let requestedAt = ackNow()
+        let batch = try download(connection, request)
+        guard batch.connectionID == connection, batch.requestID == request, batch.startedAt >= requestedAt,
+              batch.stoppedAt >= batch.startedAt, batch.stoppedAt <= ackNow() else { return nil }
+        return batch
+    }
+
+    private func verifyAckCapture(connection: UUID, receipt: ExportReceipt, suffix: [UInt32: String],
+                                  download: AckPlanner.Download) throws -> UUID {
+        guard let prefix = receipt.destination?.pageHashes,
+              let batch = try correlatedAckDownload(connection: connection, download: download),
+              AckPlanner.matchesDownload(batch.pages, session: receipt.scope.session, count: prefix.count + suffix.count,
+                                         hash: { prefix[String($0)] ?? suffix[$0] }) else {
+            throw AckPlanner.Refusal.captureMismatch
+        }
+        return batch.requestID
     }
 
     private func ackSuffixHashes(scope: PageScope, indices: ClosedRange<UInt32>) throws -> [UInt32: String] {
@@ -480,7 +546,8 @@ public final class Archive {
         }
     }
 
-    private func evaluate(scope: PageScope, oldest: UInt32, newest: UInt32, full: Bool) -> AckBoundary {
+    private func evaluate(scope: PageScope, oldest: UInt32, newest: UInt32, full: Bool,
+                          verifyCopy: ((LedgerEntry) throws -> Bool)? = nil) -> AckBoundary {
         lock.lock()
         defer { lock.unlock() }
         if currentState == .paused { return .blocked(.protectedData) }
@@ -498,11 +565,12 @@ public final class Archive {
                       entry.classification == .audio || AckBoundary.approvedNonAudioClasses.contains(entry.classification) else {
                     return .unsafePage(index, entry.classification)
                 }
-                guard try secondCopyVerified(entry) else { return .backupUnavailable(index) }
+                let copyVerified = try verifyCopy?(entry) ?? secondCopyVerified(entry)
+                guard copyVerified else { return .backupUnavailable(index) }
                 guard entry.classification != .audio || decodeVerified(entry, page) else { return .decodeUnverified(index) }
                 return nil
             }
-            checkpoint = result.verifiedThrough.map { (scope, oldest, $0) }
+            if verifyCopy == nil { checkpoint = result.verifiedThrough.map { (scope, oldest, $0) } }
             return result
         } catch {
             handleFailure(error)
@@ -516,7 +584,7 @@ public final class Archive {
         return bytes
     }
 
-    private func independentCopyHash(_ entry: LedgerEntry) throws -> String? {
+    private func independentCopyHash(_ entry: LedgerEntry, onVolume volume: String? = nil) throws -> String? {
         guard let backupRoot else { return nil }
         let path = try rawURL(entry.rawPath, in: backupRoot, scope: entry.scope, index: entry.index)
         guard try LocalFiles.exists(path) else { return nil }
@@ -527,13 +595,82 @@ public final class Archive {
               let sourceDevice = source[.systemNumber] as? NSNumber, let sourceInode = source[.systemFileNumber] as? NSNumber,
               let copyDevice = copy[.systemNumber] as? NSNumber, let copyInode = copy[.systemFileNumber] as? NSNumber,
               sourceDevice != copyDevice || sourceInode != copyInode else { return nil }
+        if let volume, try volumeIdentity(path) != volume { return nil }
         return SHA256.hex(try files.read(path))
     }
 
-    private func secondCopyVerified(_ entry: LedgerEntry) throws -> Bool {
-        guard let digest = try independentCopyHash(entry) else { return false }
+    private func secondCopyVerified(_ entry: LedgerEntry, onVolume volume: String? = nil) throws -> Bool {
+        guard let digest = try independentCopyHash(entry, onVolume: volume) else { return false }
         guard digest == entry.sha256 else { throw CoreError.corruptLedger }
         return true
+    }
+
+    private func reverifyAckPrefix(scope: PageScope, indices: ClosedRange<UInt32>, receipt: ExportReceipt?) throws {
+        let destination = receipt?.destination
+        let mountedVolume = try destination.flatMap(checkAckDestination)
+        let boundary = evaluate(scope: scope, oldest: indices.lowerBound, newest: indices.upperBound, full: true) { entry in
+            if let destination {
+                guard destination.pageHashes[String(entry.index)] == entry.sha256 else { return false }
+                return try mountedVolume == nil || self.secondCopyVerified(entry, onVolume: mountedVolume)
+            }
+            return try self.secondCopyVerified(entry)
+        }
+        if let block = boundary.blockedBy { throw AckPlanner.Refusal.boundary(block) }
+        guard boundary.token?.upTo == indices.upperBound else { throw AckPlanner.Refusal.incompleteBoundary }
+    }
+
+    static func localVolumeIdentity(_ directory: URL) throws -> String {
+        guard let device = try FileManager.default.attributesOfItem(atPath: directory.path)[.systemNumber] as? NSNumber else {
+            throw CoreError.storageFailure
+        }
+        return "posix:\(device.uint64Value)"
+    }
+
+    private func checkAckDestination(_ destination: ExportReceipt.Destination) throws -> String? {
+        guard let volume = destination.volumeIdentity, let path = destination.path,
+              volume != (try volumeIdentity(root)) else { throw CoreError.malformed }
+        if path.hasPrefix("/") {
+            let observed = URL(fileURLWithPath: path).standardizedFileURL.path
+            guard volume.hasPrefix("posix:"), UInt64(volume.dropFirst("posix:".count)) != nil,
+                  observed != "/", observed != root.path, !observed.hasPrefix(root.path + "/"),
+                  !root.path.hasPrefix(observed + "/") else { throw CoreError.malformed }
+        } else {
+            let absoluteWindowsPath = path.range(of: #"^[A-Za-z]:[\\/]"#, options: .regularExpression) != nil
+            guard absoluteWindowsPath, volume.hasPrefix("windows:"),
+                  UUID(uuidString: String(volume.dropFirst("windows:".count))) != nil else { throw CoreError.malformed }
+        }
+        guard let backupRoot else { return nil }
+        let mountedVolume = try volumeIdentity(backupRoot)
+        guard mountedVolume != (try volumeIdentity(root)) else { throw CoreError.malformed }
+        try checkDestinationMarker(destination.id, in: backupRoot, onVolume: mountedVolume)
+        return mountedVolume
+    }
+
+    private func checkDestinationMarker(_ id: UUID, in directory: URL, onVolume volume: String? = nil) throws {
+        let marker = directory.appendingPathComponent(".pendant-destination-id")
+        guard try LocalFiles.exists(marker),
+              UUID(uuidString: String(decoding: try files.read(marker), as: UTF8.self)
+                  .trimmingCharacters(in: .whitespacesAndNewlines)) == id else { throw CoreError.malformed }
+        if let volume, try volumeIdentity(marker) != volume { throw CoreError.malformed }
+    }
+
+    private func hasFreshChallenge(for receipt: ExportReceipt) -> Bool {
+        guard let challenge = ackReceiptChallenge, receipt.version == 3, receipt.challenge == challenge.id,
+              receipt.scope == challenge.scope, receipt.firstIndex == challenge.indices.lowerBound,
+              receipt.lastIndex == challenge.indices.upperBound else { return false }
+        let age = challenge.issuedAt.duration(to: ackNow())
+        return age >= .zero && age <= AckPlanner.receiptLifetime
+    }
+
+    private func receiptURL(hash: String) -> URL { root.appendingPathComponent("receipts/\(hash).json") }
+
+    private func readAckReceipt(hash: String, intent: AckPlanner.Intent) throws -> ExportReceipt {
+        let bytes = try files.read(receiptURL(hash: hash))
+        let receipt = try JSONDecoder().decode(ExportReceipt.self, from: bytes)
+        guard SHA256.hex(bytes) == hash, receipt.version == 3, receipt.challenge != nil,
+              receipt.isAuthenticated(with: pcReceiptKey), receipt.scope == intent.scope,
+              receipt.firstIndex == intent.oldest, receipt.lastIndex == intent.upTo else { throw CoreError.corruptLedger }
+        return receipt
     }
 
     public func importReceipt(_ receipt: ExportReceipt) throws {
@@ -541,17 +678,30 @@ public final class Archive {
         defer { lock.unlock() }
         guard !closed, currentState == .ready, let ledger else { throw CoreError.storageFailure }
         _ = try PageScope(device: receipt.scope.device, session: receipt.scope.session, epoch: receipt.scope.epoch)
-        guard receipt.version == 2, let destination = receipt.destination, let backupRoot,
+        guard let destination = receipt.destination,
               receipt.firstIndex <= receipt.lastIndex,
               UInt64(destination.pageHashes.count) == UInt64(receipt.lastIndex) - UInt64(receipt.firstIndex) + 1 else {
             throw CoreError.malformed
         }
         let age = Date().timeIntervalSince1970 - Double(destination.verifiedAt)
         guard (0...300).contains(age) else { throw CoreError.malformed }
-        let marker = backupRoot.appendingPathComponent(".pendant-destination-id")
-        guard try LocalFiles.exists(marker),
-              UUID(uuidString: String(decoding: try files.read(marker), as: UTF8.self)
-                .trimmingCharacters(in: .whitespacesAndNewlines)) == destination.id else { throw CoreError.malformed }
+        let checkReadableCopy: Bool
+        let mountedVolume: String?
+        switch receipt.version {
+        case 2:
+            guard let backupRoot else { throw CoreError.malformed }
+            try checkDestinationMarker(destination.id, in: backupRoot)
+            checkReadableCopy = true
+            mountedVolume = nil
+        case 3:
+            guard hasFreshChallenge(for: receipt), receipt.isAuthenticated(with: pcReceiptKey) else {
+                throw CoreError.malformed
+            }
+            mountedVolume = try checkAckDestination(destination)
+            checkReadableCopy = mountedVolume != nil
+        default:
+            throw CoreError.malformed
+        }
         let indices = receipt.firstIndex...receipt.lastIndex
         do {
             var digest = ExportReceipt.start(receipt.scope, first: receipt.firstIndex, last: receipt.lastIndex)
@@ -559,15 +709,18 @@ public final class Archive {
                 guard let entry = try ledger.entry(receipt.scope, index) else { throw CoreError.malformed }
                 _ = try readVerified(entry, in: root)
                 guard let hash = destination.pageHashes[String(index)], hash == entry.sha256,
-                      try independentCopyHash(entry) == hash else { throw CoreError.malformed }
+                      try !checkReadableCopy || independentCopyHash(entry, onVolume: mountedVolume) == hash else {
+                    throw CoreError.malformed
+                }
                 digest = ExportReceipt.extend(digest, index: index, sha256: hash)
             }
             guard digest == receipt.rangeHash else { throw CoreError.malformed }
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.sortedKeys]
             let bytes = try encoder.encode(receipt)
-            let receiptURL = root.appendingPathComponent("receipts/\(SHA256.hex(bytes)).json")
-            try files.writeOnce(bytes, to: receiptURL)
+            let hash = SHA256.hex(bytes)
+            try files.writeOnce(bytes, to: receiptURL(hash: hash))
+            if receipt.version == 3 { ackReceipt = (receipt, hash) }
         } catch CoreError.malformed {
             // A gap or mismatched range digest means the incoming receipt is invalid.
             throw CoreError.malformed

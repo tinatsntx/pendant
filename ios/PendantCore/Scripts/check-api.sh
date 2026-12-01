@@ -51,6 +51,20 @@ if ! grep -q "'AckAuthorization' is inaccessible due to 'internal' protection le
 fi
 echo 'PASS: The one-shot ACK trial authorization is internal'
 
+cat > "$scratch/ack-write.swift" <<'SWIFT'
+@testable import PendantCore
+func cannotRetainWrite(_ write: consuming Archive.AckWrite) {}
+SWIFT
+if swiftc -typecheck -I "$modules" "$scratch/ack-write.swift" > "$scratch/ack-write.log" 2>&1; then
+    echo 'FAIL: ACK write capability can escape the coordinator'
+    exit 1
+fi
+if ! grep -q "'AckWrite' is not a member type of class 'PendantCore.Archive'" "$scratch/ack-write.log"; then
+    cat "$scratch/ack-write.log"
+    exit 1
+fi
+echo 'PASS: No retainable ACK write capability exists'
+
 if [ "$(uname -s)" = Linux ]; then
     ldd "$binary_dir/PendantCorePackageTests.xctest" > "$scratch/link.log"
     if grep -Eiq 'FoundationNetworking|libcurl|libNetwork|Network\.framework' "$scratch/link.log"; then
