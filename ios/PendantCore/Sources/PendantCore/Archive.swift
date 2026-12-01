@@ -8,6 +8,10 @@ public enum ArchiveState: Equatable, Sendable {
     case ready, recovering, paused, faulted(ArchiveFault)
 }
 
+public enum AckTrialDisposition: Equatable, Sendable {
+    case none, pending, confirmed, abandoned
+}
+
 public final class Archive {
     public let root: URL
     public let backupRoot: URL?
@@ -15,6 +19,7 @@ public final class Archive {
     private let local: LocalFiles
     private let files: any DurableFiles
     private let decodeVerified: (LedgerEntry, FlashPage) -> Bool
+    private let ackNow: () -> ContinuousClock.Instant
     private let lock = NSRecursiveLock()
     private var writer: ArchiveWriterLock?
     private var ledger: Ledger?
@@ -22,6 +27,7 @@ public final class Archive {
     private var dataAvailable: Bool
     private var currentState: ArchiveState = .recovering
     private var checkpoint: (scope: PageScope, oldest: UInt32, index: UInt32)?
+    private var ackAuthorization: AckAuthorization?
 
     public convenience init(root: URL, backupRoot: URL?, protection: ArchiveProtection = .completeUntilFirstUserAuthentication,
                             protectedDataAvailable: Bool = true) throws {
@@ -30,13 +36,15 @@ public final class Archive {
     }
 
     init(root: URL, backupRoot: URL?, local: LocalFiles = LocalFiles(), files: (any DurableFiles)? = nil,
-         protectedDataAvailable: Bool = true, decodeVerified: @escaping (LedgerEntry, FlashPage) -> Bool = { _, _ in false }) throws {
+         protectedDataAvailable: Bool = true, ackNow: @escaping () -> ContinuousClock.Instant = { .now },
+         decodeVerified: @escaping (LedgerEntry, FlashPage) -> Bool = { _, _ in false }) throws {
         self.root = root.standardizedFileURL
         self.backupRoot = backupRoot?.standardizedFileURL
         protection = local.protection
         self.local = local
         self.files = files ?? local
         self.decodeVerified = decodeVerified
+        self.ackNow = ackNow
         dataAvailable = protectedDataAvailable
         try LocalFiles.checkPath(self.root)
         if let backup = self.backupRoot {
@@ -100,6 +108,7 @@ public final class Archive {
         defer { lock.unlock() }
         guard !closed else { throw CoreError.storageFailure }
         dataAvailable = available
+        if !available { ackAuthorization = nil }
         if case .faulted = currentState { return }
         if !available && protection == .completeUnlessOpen {
             checkpoint = nil
@@ -115,6 +124,7 @@ public final class Archive {
         lock.lock()
         defer { lock.unlock() }
         guard !closed else { return }
+        ackAuthorization = nil
         if currentState == .ready {
             do { try ledger?.close() }
             catch { handleFailure(error) }
@@ -300,42 +310,166 @@ public final class Archive {
     // The one-shot M4 rehearsal journal uses the same writer lock and protection as the raw ledger.
     private var pendingAckTrial: URL { root.appendingPathComponent("ledger/ack-trial.pending.json") }
     private var confirmedAckTrial: URL { root.appendingPathComponent("ledger/ack-trial.confirmed.json") }
+    private var abandonedAckTrial: URL { root.appendingPathComponent("ledger/ack-trial.abandoned.json") }
+
+    final class AckAuthorization {
+        let intent: AckPlanner.Intent
+        fileprivate let before: AckPlanner.Status
+
+        fileprivate init(intent: AckPlanner.Intent, before: AckPlanner.Status) {
+            self.intent = intent
+            self.before = before
+        }
+    }
+
+    struct AckWrite: ~Copyable {
+        let boundary: AckBoundary.Token
+        let connectionID: UUID
+
+        fileprivate init(boundary: AckBoundary.Token, connectionID: UUID) {
+            self.boundary = boundary
+            self.connectionID = connectionID
+        }
+    }
 
     func ackTrialState() throws -> AckPlanner.TrialState {
         lock.lock()
         defer { lock.unlock() }
         guard !closed, currentState == .ready else { throw CoreError.storageFailure }
         let confirmed = try LocalFiles.exists(confirmedAckTrial)
+        let abandoned = try LocalFiles.exists(abandonedAckTrial)
         guard try LocalFiles.exists(pendingAckTrial) else {
-            guard !confirmed else { throw CoreError.corruptLedger }
+            guard !confirmed, !abandoned else { throw CoreError.corruptLedger }
             return .none
         }
         let bytes = try files.read(pendingAckTrial)
         let intent = try JSONDecoder().decode(AckPlanner.Intent.self, from: bytes)
-        guard intent.isValid else { throw CoreError.corruptLedger }
-        guard confirmed else { return .pending(intent) }
-        guard try files.read(confirmedAckTrial) == bytes else { throw CoreError.corruptLedger }
-        return .confirmed(intent)
+        guard intent.isValid, !(confirmed && abandoned) else { throw CoreError.corruptLedger }
+        guard confirmed || abandoned else { return .pending(intent) }
+        guard try files.read(confirmed ? confirmedAckTrial : abandonedAckTrial) == bytes else {
+            throw CoreError.corruptLedger
+        }
+        return confirmed ? .confirmed(intent) : .abandoned(intent)
     }
 
-    func prepareAckTrial(scope: PageScope, before: StorageState, syntheticWindow: ClosedRange<UInt32>,
-                         through: UInt32) throws -> AckPlanner.Plan {
+    public func ackTrialDisposition() throws -> AckTrialDisposition {
+        switch try ackTrialState() {
+        case .none: .none
+        case .pending: .pending
+        case .confirmed: .confirmed
+        case .abandoned: .abandoned
+        }
+    }
+
+    /// Permanently closes a pending trial and retains its intent and archived pages.
+    public func abandonPendingAckTrial() throws {
+        lock.lock()
+        defer { lock.unlock() }
+        guard case .pending = try ackTrialState() else { throw AckPlanner.Refusal.noPendingTrial }
+        ackAuthorization = nil
+        try writeAckTrialRecord(files.read(pendingAckTrial), to: abandonedAckTrial)
+    }
+
+    func prepareAckTrial(before: AckPlanner.Status, syntheticWindow: ClosedRange<UInt32>,
+                         through: UInt32) throws -> AckAuthorization {
         lock.lock()
         defer { lock.unlock() }
         guard try ackTrialState() == .none else { throw AckPlanner.Refusal.trialAlreadyRecorded }
-        let plan = try AckPlanner.plan(archive: self, scope: scope, before: before, syntheticWindow: syntheticWindow,
-                                       through: through)
-        try writeAckTrialRecord(JSONEncoder().encode(plan.intent), to: pendingAckTrial)
-        return plan
+        try AckPlanner.validate(before, through: through, now: ackNow())
+        let state = before.state
+        let scope = before.scope
+        _ = try AckPlanner.reverify(scope: scope, oldest: state.oldest, through: through, in: self)
+        guard syntheticWindow == state.oldest...state.newest else { throw AckPlanner.Refusal.windowMismatch }
+        let suffix = try ackSuffixHashes(scope: scope, indices: (through + 1)...state.newest)
+        let intent = AckPlanner.Intent(scope: scope, oldest: state.oldest, newest: state.newest, upTo: through,
+                                      freePages: state.freePages, totalPages: state.totalPages,
+                                      proof: .init(connectionID: before.connectionID, statusRequestID: before.requestID,
+                                                   suffixHashes: suffix))
+        try AckPlanner.checkFreshness(before, now: ackNow())
+        try writeAckTrialRecord(JSONEncoder().encode(intent), to: pendingAckTrial)
+        let authorization = AckAuthorization(intent: intent, before: before)
+        ackAuthorization = authorization
+        return authorization
     }
 
-    func confirmAckTrial(scope: PageScope, after: StorageState, redelivered: Set<UInt32>) throws {
+    /// The trusted runner serializes status and the write on the specified connection.
+    func performAckTrialWrite(_ authorization: AckAuthorization,
+                              readStatus: (UUID) throws -> AckPlanner.Status,
+                              write: (consuming AckWrite) throws -> Void) throws {
+        lock.lock()
+        defer { lock.unlock() }
+        guard ackAuthorization === authorization else { throw AckPlanner.Refusal.authorizationUnavailable }
+        ackAuthorization = nil
+        let intent = authorization.intent
+        let before = authorization.before
+        try checkAckAuthorizationAge(authorization)
+        guard try ackTrialState() == .pending(intent) else { throw AckPlanner.Refusal.noPendingTrial }
+        let latest = try freshAckStatus(readStatus)
+        guard latest.requestID != before.requestID else { throw AckPlanner.Refusal.statusCorrelationMismatch }
+        guard latest.connectionID == before.connectionID, latest.scope == intent.scope,
+              latest.state == before.state else { throw AckPlanner.Refusal.statusChanged }
+        let token = try AckPlanner.reverify(scope: intent.scope, oldest: intent.oldest, through: intent.upTo, in: self)
+        let suffix = try ackSuffixHashes(scope: intent.scope, indices: (intent.upTo + 1)...intent.newest)
+        guard suffix == intent.proof?.suffixHashes else { throw AckPlanner.Refusal.unexpectedObservation }
+        guard try ackTrialState() == .pending(intent) else { throw AckPlanner.Refusal.noPendingTrial }
+        try AckPlanner.checkFreshness(latest, now: ackNow())
+        try checkAckAuthorizationAge(authorization)
+        try write(AckWrite(boundary: token, connectionID: latest.connectionID))
+    }
+
+    private func checkAckAuthorizationAge(_ authorization: AckAuthorization) throws {
+        guard authorization.before.receivedAt.duration(to: ackNow()) <= AckPlanner.authorizationLifetime else {
+            throw AckPlanner.Refusal.authorizationExpired
+        }
+    }
+
+    private func freshAckStatus(_ readStatus: (UUID) throws -> AckPlanner.Status) throws -> AckPlanner.Status {
+        let requestedAt = ackNow()
+        let request = UUID()
+        let status = try readStatus(request)
+        guard status.requestID == request, status.receivedAt >= requestedAt else {
+            throw AckPlanner.Refusal.statusCorrelationMismatch
+        }
+        try AckPlanner.checkFreshness(status, now: ackNow())
+        return status
+    }
+
+    func confirmAckTrial(readStatus: (UUID) throws -> AckPlanner.Status,
+                         download: (_ connection: UUID, _ request: UUID) throws -> AckPlanner.UnfilteredDownload) throws {
         lock.lock()
         defer { lock.unlock() }
         guard case .pending(let intent) = try ackTrialState() else { throw AckPlanner.Refusal.noPendingTrial }
-        try AckPlanner.checkObservation(intent, scope: scope, after: after, redelivered: redelivered)
-        _ = try AckPlanner.reverify(intent, in: self)
+        let after = try freshAckStatus(readStatus)
+        try AckPlanner.checkAfterStatus(after, against: intent)
+        let request = UUID()
+        let requestedAt = ackNow()
+        let batch = try download(after.connectionID, request)
+        guard batch.connectionID == after.connectionID, batch.requestID == request,
+              batch.startedAt >= requestedAt, batch.stoppedAt >= batch.startedAt, batch.stoppedAt <= ackNow() else {
+            throw AckPlanner.Refusal.unexpectedObservation
+        }
+        try AckPlanner.checkRedelivery(batch.pages, against: intent)
+        _ = try AckPlanner.reverify(scope: intent.scope, oldest: intent.oldest, through: intent.upTo, in: self)
+        guard try ackTrialState() == .pending(intent) else { throw AckPlanner.Refusal.noPendingTrial }
+        ackAuthorization = nil
         try writeAckTrialRecord(files.read(pendingAckTrial), to: confirmedAckTrial)
+    }
+
+    private func ackSuffixHashes(scope: PageScope, indices: ClosedRange<UInt32>) throws -> [UInt32: String] {
+        guard let ledger else { throw CoreError.storageFailure }
+        var hashes: [UInt32: String] = [:]
+        for index in indices {
+            guard let entry = try ledger.entry(scope, index) else { throw AckPlanner.Refusal.missingSuffix(index) }
+            do {
+                let page = FlashPage(storageBuffer: try readVerified(entry, in: root))
+                guard page.index == index, page.session == scope.session else { throw CoreError.corruptLedger }
+                hashes[index] = entry.sha256
+            } catch {
+                handleFailure(error)
+                throw error
+            }
+        }
+        return hashes
     }
 
     private func writeAckTrialRecord(_ bytes: Data, to url: URL) throws {

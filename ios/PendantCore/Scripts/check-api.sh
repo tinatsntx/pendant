@@ -37,6 +37,20 @@ if ! grep -q "inaccessible due to 'fileprivate' protection level" "$scratch/toke
 fi
 echo 'PASS: ACK is unavailable and token construction is inaccessible to clients'
 
+cat > "$scratch/trial.swift" <<'SWIFT'
+import PendantCore
+func cannotAccessTrialAuthorization(_ authorization: Archive.AckAuthorization) {}
+SWIFT
+if swiftc -typecheck -I "$modules" "$scratch/trial.swift" > "$scratch/trial.log" 2>&1; then
+    echo 'FAIL: ACK trial authorization was exposed to clients'
+    exit 1
+fi
+if ! grep -q "'AckAuthorization' is inaccessible due to 'internal' protection level" "$scratch/trial.log"; then
+    cat "$scratch/trial.log"
+    exit 1
+fi
+echo 'PASS: The one-shot ACK trial authorization is internal'
+
 if [ "$(uname -s)" = Linux ]; then
     ldd "$binary_dir/PendantCorePackageTests.xctest" > "$scratch/link.log"
     if grep -Eiq 'FoundationNetworking|libcurl|libNetwork|Network\.framework' "$scratch/link.log"; then

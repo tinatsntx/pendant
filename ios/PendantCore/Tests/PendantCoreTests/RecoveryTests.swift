@@ -281,9 +281,9 @@ final class RecoveryTests: XCTestCase {
         guard let path = env["PENDANT_CRASH_ARCHIVE"],
               let stage = env["PENDANT_CRASH_STAGE"].flatMap(Int.init) else { return }
         let sandbox = URL(fileURLWithPath: path, isDirectory: true)
-        let local = LocalFiles { event in
+        let local = LocalFiles(stage: { event in
             if LocalFiles.Stage.allCases.firstIndex(of: event) == stage { _ = kill(getpid(), SIGKILL) }
-        }
+        })
         let files = stage == LocalFiles.Stage.allCases.count ? InterruptedAppend() : nil
         let archive = try Archive(root: sandbox.appendingPathComponent("primary"),
                                   backupRoot: sandbox.appendingPathComponent("backup"), local: local, files: files)
