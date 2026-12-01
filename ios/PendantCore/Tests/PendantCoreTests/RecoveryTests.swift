@@ -44,50 +44,121 @@ final class RecoveryTests: XCTestCase {
         XCTAssertEqual(reopen.entries.map(\.index), [0, 1])
     }
 
+    func testPrimaryOnlyReceiptCannotQualifyAsBackup() throws {
+        let sandbox = try sandbox()
+        let current = try scope()
+        let archive = try Archive(root: sandbox, backupRoot: nil, decodeVerified: { _, _ in true })
+        try capture(archive, index: 0)
+        let entry = try XCTUnwrap(archive.entries.first)
+        let seed = ExportReceipt.start(current, first: 0, last: 0)
+        let hash = ExportReceipt.extend(seed, index: 0, sha256: entry.sha256)
+        let receipt = ExportReceipt(scope: current, firstIndex: 0, lastIndex: 0, rangeHash: hash)
+        XCTAssertThrowsError(try archive.importReceipt(receipt))
+        let boundary = archive.reverifyBoundary(scope: current, oldest: 0, newest: 0)
+        XCTAssertEqual(boundary.blockedBy, .backupUnavailable(0))
+        XCTAssertNil(boundary.token)
+    }
+
     func testReceiptMustCoverEveryRawPageAndProductionDecodeRemainsBlocked() throws {
         let sandbox = try sandbox()
         let current = try scope()
-        let archive = try Archive(root: sandbox, backupRoot: nil)
+        let (root, backup, id) = try receiptDirectories(in: sandbox)
+        let archive = try Archive(root: root, backupRoot: backup)
         try capture(archive, index: 0)
         try capture(archive, index: 2)
+        let first = try XCTUnwrap(archive.entries.first)
+        let firstCopy = backup.appendingPathComponent(first.rawPath)
+        try FileManager.default.removeItem(at: firstCopy)
         XCTAssertEqual(archive.boundary(scope: current, oldest: 0, newest: 2).blockedBy, .backupUnavailable(0))
-        var hash = ExportReceipt.start(current, first: 0, last: 2)
-        for index: UInt32 in 0...2 {
-            hash = ExportReceipt.extend(hash, index: index, sha256: SHA256.hex(synthetic(index)))
-        }
-        let receipt = ExportReceipt(scope: current, firstIndex: 0, lastIndex: 2, rangeHash: hash)
-        XCTAssertThrowsError(try archive.importReceipt(receipt))
+        try FileManager.default.copyItem(at: root.appendingPathComponent(first.rawPath), to: firstCopy)
+        let hashes = Dictionary(uniqueKeysWithValues: (UInt32(0)...2).map { (String($0), SHA256.hex(synthetic($0))) })
+        XCTAssertThrowsError(try archive.importReceipt(makeReceipt(current, id: id, for: 0...2, hashes: hashes)))
         XCTAssertEqual(archive.state, .ready)
         try capture(archive, index: 1)
-        XCTAssertThrowsError(try archive.importReceipt(.init(scope: current, firstIndex: 0, lastIndex: 2, rangeHash: "bad")))
+        let receipt = try receiptReadBack(current, archive: archive, backup: backup, id: id, for: 0...2)
+        XCTAssertThrowsError(try archive.importReceipt(.init(version: 2, scope: current, firstIndex: 0, lastIndex: 2,
+                                                            rangeHash: "bad", destination: receipt.destination)))
         XCTAssertEqual(archive.state, .ready)
         try archive.importReceipt(receipt)
         try archive.importReceipt(receipt)
         XCTAssertEqual(archive.reverifyBoundary(scope: current, oldest: 0, newest: 2).blockedBy, .decodeUnverified(0))
         XCTAssertNil(archive.reverifyBoundary(scope: current, oldest: 0, newest: 2).token)
         archive.close()
-        let reopened = try Archive(root: sandbox, backupRoot: nil, decodeVerified: { _, _ in true })
+        let reopened = try Archive(root: root, backupRoot: backup, decodeVerified: { _, _ in true })
         let preview = reopened.boundary(scope: current, oldest: 0, newest: 2)
         XCTAssertEqual(preview.verifiedThrough, 2)
         XCTAssertNil(preview.token)
         XCTAssertEqual(reopened.reverifyBoundary(scope: current, oldest: 0, newest: 2).token?.upTo, 2)
     }
 
+    func testExportReceiptCannotReplaceFreshIndependentReadBack() throws {
+        let sandbox = try sandbox()
+        let current = try scope()
+        let (root, backup, id) = try receiptDirectories(in: sandbox)
+        let archive = try Archive(root: root, backupRoot: backup, decodeVerified: { _, _ in true })
+        try capture(archive, index: 0)
+        let receipt = try receiptReadBack(current, archive: archive, backup: backup, id: id, for: 0...0)
+        let hashes = try XCTUnwrap(receipt.destination?.pageHashes)
+        XCTAssertThrowsError(try archive.importReceipt(makeReceipt(current, id: UUID(), for: 0...0, hashes: hashes)))
+        XCTAssertThrowsError(try archive.importReceipt(makeReceipt(current, id: id, for: 0...0, hashes: hashes,
+                                                                   time: Date().addingTimeInterval(-301))))
+        XCTAssertThrowsError(try archive.importReceipt(makeReceipt(current, id: id, for: 0...0, hashes: hashes,
+                                                                   time: Date().addingTimeInterval(60))))
+        try archive.importReceipt(receipt)
+        XCTAssertNotNil(archive.reverifyBoundary(scope: current, oldest: 0, newest: 0).token)
+        let entry = try XCTUnwrap(archive.entries.first)
+        let copy = backup.appendingPathComponent(entry.rawPath)
+        try FileManager.default.removeItem(at: copy)
+        XCTAssertThrowsError(try archive.importReceipt(receipt))
+        XCTAssertEqual(archive.reverifyBoundary(scope: current, oldest: 0, newest: 0).blockedBy, .backupUnavailable(0))
+        try FileManager.default.linkItem(at: root.appendingPathComponent(entry.rawPath), to: copy)
+        XCTAssertThrowsError(try archive.importReceipt(receipt))
+        XCTAssertEqual(archive.reverifyBoundary(scope: current, oldest: 0, newest: 0).blockedBy, .backupUnavailable(0))
+    }
+
     func testReceiptImportFaultsTheArchiveWhenCommittedRawBytesAreDamaged() throws {
         let sandbox = try sandbox()
         let current = try scope()
-        let archive = try Archive(root: sandbox, backupRoot: nil)
+        let (root, backup, id) = try receiptDirectories(in: sandbox)
+        let archive = try Archive(root: root, backupRoot: backup)
         try capture(archive, index: 0)
         let entry = try XCTUnwrap(archive.entries.first)
-        let seed = ExportReceipt.start(current, first: 0, last: 0)
-        let hash = ExportReceipt.extend(seed, index: 0, sha256: entry.sha256)
-        try Data("damage".utf8).write(to: sandbox.appendingPathComponent(entry.rawPath))
-        let receipt = ExportReceipt(scope: current, firstIndex: 0, lastIndex: 0, rangeHash: hash)
+        let receipt = try receiptReadBack(current, archive: archive, backup: backup, id: id, for: 0...0)
+        try Data("damage".utf8).write(to: root.appendingPathComponent(entry.rawPath))
         XCTAssertThrowsError(try archive.importReceipt(receipt))
         XCTAssertEqual(archive.state, .faulted(.integrity))
         XCTAssertThrowsError(try capture(archive, index: 1))
         archive.close()
-        XCTAssertEqual(try Archive(root: sandbox, backupRoot: nil).state, .faulted(.integrity))
+        XCTAssertEqual(try Archive(root: root, backupRoot: backup).state, .faulted(.integrity))
+    }
+
+    private func receiptDirectories(in sandbox: URL) throws -> (root: URL, backup: URL, id: UUID) {
+        let root = sandbox.appendingPathComponent("primary")
+        let backup = sandbox.appendingPathComponent("backup")
+        let id = UUID()
+        try FileManager.default.createDirectory(at: backup, withIntermediateDirectories: true)
+        try Data(id.uuidString.utf8).write(to: backup.appendingPathComponent(".pendant-destination-id"))
+        return (root, backup, id)
+    }
+
+    private func receiptReadBack(_ scope: PageScope, archive: Archive, backup: URL, id: UUID,
+                                 for indices: ClosedRange<UInt32>) throws -> ExportReceipt {
+        var hashes: [String: String] = [:]
+        for entry in archive.entries where indices.contains(entry.index) {
+            hashes[String(entry.index)] = SHA256.hex(try Data(contentsOf: backup.appendingPathComponent(entry.rawPath)))
+        }
+        return makeReceipt(scope, id: id, for: indices, hashes: hashes)
+    }
+
+    private func makeReceipt(_ scope: PageScope, id: UUID, for indices: ClosedRange<UInt32>,
+                             hashes: [String: String], time: Date = Date()) -> ExportReceipt {
+        var digest = ExportReceipt.start(scope, first: indices.lowerBound, last: indices.upperBound)
+        for index in indices {
+            digest = ExportReceipt.extend(digest, index: index, sha256: hashes[String(index)] ?? "")
+        }
+        return .init(version: 2, scope: scope, firstIndex: indices.lowerBound, lastIndex: indices.upperBound,
+                     rangeHash: digest, destination: .init(id: id, verifiedAt: Int64(time.timeIntervalSince1970),
+                                                          pageHashes: hashes))
     }
 
     func testSealedLedgerRebuildsMissingLookupFromCommittedDigest() throws {

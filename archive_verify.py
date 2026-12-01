@@ -14,6 +14,9 @@ Commands
       Re-hash a backup copy against a manifest and list missing, changed and
       extra files. Use it for the two-copy and restore checks.
 
+  pendant-receipt COPY_DIR --device ID --session N --epoch ID --first N --last N
+      Read raw pages from the mounted independent copy and print a v2 receipt.
+
 Exit status: 0 = no integrity errors, 1 = integrity errors found, 2 = usage error.
 
 Standard library only (Python 3.11+). ffmpeg is optional and used only for
@@ -36,6 +39,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import uuid
 import zipfile
 from pathlib import Path
 
@@ -569,6 +573,57 @@ def cmd_check_copy(opts: argparse.Namespace) -> int:
     return 1 if failed else 0
 
 
+def cmd_pendant_receipt(opts: argparse.Namespace) -> int:
+    try:
+        if not all(re.fullmatch(r"[A-Za-z0-9-]{1,80}", value) for value in (opts.device, opts.epoch)):
+            raise ValueError("invalid device or epoch")
+        if not (0 <= opts.session <= 2**32 - 1 and 0 <= opts.first <= opts.last <= 2**31 - 1):
+            raise ValueError("invalid session or index range")
+        root = Path(opts.copy_dir).absolute()
+        raw = root / "raw"
+        marker = root / ".pendant-destination-id"
+        if any(p.resolve() != p for p in (root, raw, marker)) or not marker.is_file():
+            raise ValueError("the destination and its identity must be directly readable")
+        identity = str(uuid.UUID(marker.read_text(encoding="utf-8").strip()))
+        scope_dir = f"d{len(opts.device)}-{opts.device}-s{opts.session}-e{opts.epoch}"
+        hashes = {}
+        started = int(dt.datetime.now(dt.timezone.utc).timestamp())
+        for day in raw.iterdir():
+            if not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", day.name):
+                continue
+            dt.date.fromisoformat(day.name)
+            scope = day / scope_dir
+            if not scope.exists():
+                continue
+            if scope.resolve() != scope:
+                raise ValueError("linked destination page directory")
+            for page in scope.glob("*.page"):
+                if not re.fullmatch(r"0|[1-9][0-9]{0,9}", page.stem):
+                    continue
+                index = int(page.stem)
+                if not opts.first <= index <= opts.last:
+                    continue
+                if index in hashes or page.resolve() != page or not page.is_file():
+                    raise ValueError(f"duplicate or linked destination page {index}")
+                with page.open("rb") as stream:
+                    hashes[index] = hashlib.file_digest(stream, "sha256").hexdigest()
+        if len(hashes) != opts.last - opts.first + 1:
+            raise ValueError("destination does not contain every requested page")
+        digest = hashlib.sha256(
+            f"pendant-raw-receipt-v1\n{scope_dir}\n{opts.first}\n{opts.last}\n".encode()).hexdigest()
+        for index, page_hash in sorted(hashes.items()):
+            digest = hashlib.sha256(f"{digest}\n{index}\n{page_hash}\n".encode()).hexdigest()
+    except (OSError, ValueError) as err:
+        print(f"Cannot issue Pendant receipt: {err}", file=sys.stderr)
+        return 1
+    print(json.dumps({
+        "version": 2, "scope": {"device": opts.device, "session": opts.session, "epoch": opts.epoch},
+        "firstIndex": opts.first, "lastIndex": opts.last, "rangeHash": digest,
+        "destination": {"id": identity, "verifiedAt": started, "pageHashes": hashes},
+    }, sort_keys=True))
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     sub = parser.add_subparsers(dest="command", required=True)
@@ -587,6 +642,14 @@ def main(argv: list[str] | None = None) -> int:
     check.add_argument("--sample", type=int, default=0,
                        help="check only N randomly chosen files")
     check.set_defaults(func=cmd_check_copy)
+    pendant = sub.add_parser("pendant-receipt", help="hash raw pages on a mounted independent Pendant copy")
+    pendant.add_argument("copy_dir")
+    pendant.add_argument("--device", required=True)
+    pendant.add_argument("--session", type=int, required=True)
+    pendant.add_argument("--epoch", required=True)
+    pendant.add_argument("--first", type=int, required=True)
+    pendant.add_argument("--last", type=int, required=True)
+    pendant.set_defaults(func=cmd_pendant_receipt)
     opts = parser.parse_args(argv)
     return opts.func(opts)
 

@@ -73,6 +73,43 @@ class JsonTest(unittest.TestCase):
         self.assertIsNone(av.day_from_path("audio/clip.ogg"))
 
 
+def test_pendant_receipt_reads_every_page_at_the_identified_destination(tmp_path):
+    root = tmp_path.resolve()
+    first_dir = root / "raw" / "2026-11-20" / "d4-test-s7-etrial"
+    second_dir = root / "raw" / "2026-11-21" / first_dir.name
+    first_dir.mkdir(parents=True)
+    second_dir.mkdir(parents=True)
+    first = first_dir / "10.page"
+    last = second_dir / "11.page"
+    first.write_bytes(b"synthetic ten")
+    options = ("pendant-receipt", root, "--device", "test", "--session", 7,
+               "--epoch", "trial", "--first", 10, "--last", 11)
+    assert run(*options)[0] == 1  # The primary folder has no destination identity.
+    identity = "35ebd87d-79df-4cbd-828b-d1c026cd5012"
+    (root / ".pendant-destination-id").write_text(identity, encoding="utf-8")
+    assert run(*options)[0] == 1  # A marked destination still needs every page.
+    last.write_bytes(b"synthetic eleven")
+    fingerprint = tree_fingerprint(root)
+    result, body = run(*options)
+    assert result == 0, body
+    receipt = json.loads(body)
+    assert receipt["version"] == 2
+    assert receipt["scope"] == {"device": "test", "session": 7, "epoch": "trial"}
+    assert receipt["destination"]["id"] == identity
+    assert isinstance(receipt["destination"]["verifiedAt"], int)
+    assert receipt["destination"]["pageHashes"] == {
+        "10": hashlib.sha256(first.read_bytes()).hexdigest(),
+        "11": hashlib.sha256(last.read_bytes()).hexdigest(),
+    }
+    assert tree_fingerprint(root) == fingerprint
+    last.write_bytes(b"different destination bytes")
+    result, body = run(*options)
+    assert result == 0, body
+    assert json.loads(body)["rangeHash"] != receipt["rangeHash"]
+    (first_dir / last.name).write_bytes(last.read_bytes())
+    assert run(*options)[0] == 1  # A duplicate index across days is ambiguous.
+
+
 @unittest.skipUnless(FFMPEG, "ffmpeg not on PATH")
 class ScanTest(unittest.TestCase):
     def setUp(self):

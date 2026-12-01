@@ -80,9 +80,19 @@ cannot produce an eligible audio token. A readable backup folder is supported
 for tests and desktop callers. A second folder on the phone does not establish
 an independent copy.
 
-The receipt format is version 1. The PC verifier must compute it from pages
-read back from the independent destination. Begin with SHA-256 of the following
-UTF-8 text, including its final newline:
+On the trusted PC, assign the independent destination a UUID and store it as
+plain UTF-8 in `.pendant-destination-id` at the destination root. Keep this
+marker on the destination when copying the `raw/` tree. Run the verifier on
+that destination, with its root mounted locally:
+
+```sh
+python archive_verify.py pendant-receipt COPY_DIR --device DEVICE --session 7 --epoch EPOCH --first 10 --last 12 > receipt.json
+```
+
+Version 2 JSON includes `destination.id`, the UTC Unix timestamp in
+`destination.verifiedAt`, and `destination.pageHashes`, keyed by decimal page
+index. The verifier hashes each file by opening it on the destination. For
+`rangeHash`, begin with SHA-256 of the following UTF-8 text, including its final newline:
 
 ```text
 pendant-raw-receipt-v1
@@ -93,16 +103,20 @@ pendant-raw-receipt-v1
 
 For each index in ascending order, hash the previous lowercase hex hash, the
 decimal index, and the page's lowercase hex SHA-256, each followed by a newline.
-Import the final hash with the scope and inclusive range. The phone checks the
-entire range against its ledger and raw files. The PC-side receipt generator
-belongs to M4. The receipt relies on the owner importing it from the trusted PC
-verifier.
+Import the receipt within five minutes with the destination mounted as
+`backupRoot` and a synchronized clock. The archive matches the destination
+marker and reads every page from both roots. The owner must establish that the
+configured destination is physically independent. The UUID identifies the
+destination and the receipt records a point-in-time read. Each full eligibility
+check reads the backup again and blocks on missing data, changed data or files
+that alias the primary. Legacy receipts and their per-page markers remain on
+disk as historical evidence.
 
 ```text
 raw/YYYY-MM-DD/d<length>-<device>-s<session>-e<epoch>/<index>.page
 ledger/<launch>.jsonl
 ledger/index/<scope>/<index>.json
-receipts/<range-hash>.json
+receipts/<receipt-hash>.json
 audio/YYYY-MM-DD/HHMMSS-<scope>-<first>-<last>.ogg
 quarantine/<unique-id>.page
 recovery/

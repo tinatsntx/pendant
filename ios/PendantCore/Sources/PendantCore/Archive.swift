@@ -382,21 +382,23 @@ public final class Archive {
         return bytes
     }
 
-    private func receiptProof(_ entry: LedgerEntry) -> URL {
-        root.appendingPathComponent("receipts/pages/\(entry.scope.directoryName)/\(entry.index).hash")
+    private func independentCopyHash(_ entry: LedgerEntry) throws -> String? {
+        guard let backupRoot else { return nil }
+        let path = try rawURL(entry.rawPath, in: backupRoot, scope: entry.scope, index: entry.index)
+        guard try LocalFiles.exists(path) else { return nil }
+        let primary = try rawURL(entry.rawPath, in: root, scope: entry.scope, index: entry.index)
+        let source = try FileManager.default.attributesOfItem(atPath: primary.path)
+        let copy = try FileManager.default.attributesOfItem(atPath: path.path)
+        guard copy[.type] as? FileAttributeType == .typeRegular,
+              let sourceDevice = source[.systemNumber] as? NSNumber, let sourceInode = source[.systemFileNumber] as? NSNumber,
+              let copyDevice = copy[.systemNumber] as? NSNumber, let copyInode = copy[.systemFileNumber] as? NSNumber,
+              sourceDevice != copyDevice || sourceInode != copyInode else { return nil }
+        return SHA256.hex(try files.read(path))
     }
 
     private func secondCopyVerified(_ entry: LedgerEntry) throws -> Bool {
-        if let backupRoot {
-            let path = try rawURL(entry.rawPath, in: backupRoot, scope: entry.scope, index: entry.index)
-            if try LocalFiles.exists(path) {
-                _ = try readVerified(entry, in: backupRoot)
-                return true
-            }
-        }
-        let path = receiptProof(entry)
-        guard try LocalFiles.exists(path) else { return false }
-        guard try files.read(path) == Data(entry.sha256.utf8) else { throw CoreError.corruptLedger }
+        guard let digest = try independentCopyHash(entry) else { return false }
+        guard digest == entry.sha256 else { throw CoreError.corruptLedger }
         return true
     }
 
@@ -405,24 +407,33 @@ public final class Archive {
         defer { lock.unlock() }
         guard !closed, currentState == .ready, let ledger else { throw CoreError.storageFailure }
         _ = try PageScope(device: receipt.scope.device, session: receipt.scope.session, epoch: receipt.scope.epoch)
-        guard receipt.version == 1, receipt.firstIndex <= receipt.lastIndex else { throw CoreError.malformed }
+        guard receipt.version == 2, let destination = receipt.destination, let backupRoot,
+              receipt.firstIndex <= receipt.lastIndex,
+              UInt64(destination.pageHashes.count) == UInt64(receipt.lastIndex) - UInt64(receipt.firstIndex) + 1 else {
+            throw CoreError.malformed
+        }
+        let age = Date().timeIntervalSince1970 - Double(destination.verifiedAt)
+        guard (0...300).contains(age) else { throw CoreError.malformed }
+        let marker = backupRoot.appendingPathComponent(".pendant-destination-id")
+        guard try LocalFiles.exists(marker),
+              UUID(uuidString: String(decoding: try files.read(marker), as: UTF8.self)
+                .trimmingCharacters(in: .whitespacesAndNewlines)) == destination.id else { throw CoreError.malformed }
         let indices = receipt.firstIndex...receipt.lastIndex
         do {
             var digest = ExportReceipt.start(receipt.scope, first: receipt.firstIndex, last: receipt.lastIndex)
             for index in indices {
                 guard let entry = try ledger.entry(receipt.scope, index) else { throw CoreError.malformed }
                 _ = try readVerified(entry, in: root)
-                digest = ExportReceipt.extend(digest, index: index, sha256: entry.sha256)
+                guard let hash = destination.pageHashes[String(index)], hash == entry.sha256,
+                      try independentCopyHash(entry) == hash else { throw CoreError.malformed }
+                digest = ExportReceipt.extend(digest, index: index, sha256: hash)
             }
             guard digest == receipt.rangeHash else { throw CoreError.malformed }
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.sortedKeys]
-            let receiptURL = root.appendingPathComponent("receipts/\(digest).json")
-            try files.writeOnce(encoder.encode(receipt), to: receiptURL)
-            for index in indices {
-                guard let entry = try ledger.entry(receipt.scope, index) else { throw CoreError.corruptLedger }
-                try files.writeOnce(Data(entry.sha256.utf8), to: receiptProof(entry))
-            }
+            let bytes = try encoder.encode(receipt)
+            let receiptURL = root.appendingPathComponent("receipts/\(SHA256.hex(bytes)).json")
+            try files.writeOnce(bytes, to: receiptURL)
         } catch CoreError.malformed {
             // A gap or mismatched range digest means the incoming receipt is invalid.
             throw CoreError.malformed
