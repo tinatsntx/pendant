@@ -79,18 +79,22 @@ A damaged marker instead leaves the archive faulted and blocks capture.
 2. With protected data available, call `try archive.recoverRawLayoutMarker()`
    on the opened `Archive` from a local Swift utility linked against PendantCore.
    Under the archive's writer lock, recovery preserves the damaged marker and
-   checks the ledger, each committed primary page and its routes, and available
-   second-copy evidence.
-   Byte-identical duplicates are kept, and the committed ledger path remains
-   authoritative. Orphans and reserved routes stay ineligible. Ambiguous or
-   divergent copies block recovery.
+   checks the ledger, each committed primary page, all entries under
+   `ledger/locations`, and available second-copy evidence. Every route must point
+   to an existing regular raw page for the same scope and index. Recovery keeps
+   byte-identical copies and their existing routes. An unrouted duplicate gets
+   one route to the earliest day's copy. The committed ledger path remains
+   authoritative, and an orphan stays ineligible until matching replay.
+   Invalid route entries and divergent copies block recovery.
 3. On success, the damaged marker is in `recovery/raw-layout-v2/<id>/marker` and
    the old fault file is in `recovery/faults/`. The archive installs a verified
    version marker before clearing `.fault`. Confirm `.ready` and inspect the
    committed history with `forEachEntry` before resuming capture. If the call
-   throws, keep the evidence and resolve the reported access or integrity error.
-   After an interrupted replacement, reopen the archive and retry the same call
-   if it still reports the marker fault.
+   throws, keep the evidence and close the archive before repairing it. Restore
+   missing pages from a verified copy. If a route entry itself is invalid, preserve
+   it outside `ledger/locations` under `recovery/` so recovery can rebuild any
+   route for which it finds a valid page. Reopen the archive and retry the same
+   call while it reports the marker fault.
 
 `boundary` is an advisory checkpoint. `reverifyBoundary` starts at the supplied
 oldest index and rereads the original raw pages and their second-copy evidence.

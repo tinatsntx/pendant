@@ -156,8 +156,12 @@ final class ProbeSession {
         self.disconnectTimeout = disconnectTimeout
     }
 
-    var isActive: Bool { phase != .idle && phase != .finished }
-    var canStart: Bool { !isActive && archiveAndSyncVerified && approved }
+    var canStop: Bool { phase != .idle && phase != .finished }
+    var canStart: Bool { !canStop && archiveAndSyncVerified && approved }
+
+    func didEnterBackground() {
+        stop()
+    }
 
     func start() {
         guard canStart else { return }
@@ -195,7 +199,7 @@ final class ProbeSession {
 
     func stop() {
         let reason = "Stopped by the operator."
-        guard isActive else { return }
+        guard canStop else { return }
         switch phase {
         case .reading:
             disconnect(.stopped, reason: reason)

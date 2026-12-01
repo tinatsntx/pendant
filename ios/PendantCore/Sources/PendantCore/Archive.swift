@@ -294,6 +294,13 @@ public final class Archive {
             if enumerator.level == 1 && item.lastPathComponent == "recovery" {
                 enumerator.skipDescendants()
             } else if item.lastPathComponent.hasPrefix(".pending-") {
+                let parts = item.pathComponents.suffix(enumerator.level)
+                if parts.starts(with: ["ledger", "locations"]) {
+                    // Only a route write's temporary file belongs in pending recovery.
+                    guard parts.count == 4, PageScope.isDirectoryName(item.deletingLastPathComponent().lastPathComponent),
+                          UUID(uuidString: String(item.lastPathComponent.dropFirst(".pending-".count))) != nil,
+                          try fileType(item) == .typeRegular else { throw CoreError.corruptLedger }
+                }
                 try LocalFiles.checkPath(item)
                 try LocalFiles.checkPath(recovery)
                 try LocalFiles.directory(recovery)
@@ -325,27 +332,15 @@ public final class Archive {
     private func recoverRawRoutes(using ledger: Ledger, verifySecondCopies: Bool = false) throws {
         // The M0 migration could miss orphans when Foundation spelled the root differently.
         // Its committed ledger is authoritative even if an orphan is encountered first.
+        try verifyExistingRawRoutes(using: ledger)
         let raw = root.appendingPathComponent("raw")
         if try LocalFiles.exists(raw) {
-            try traverse(raw) { item, enumerator in
-                guard item.pathExtension == "page" else { return }
-                let parts = Array(item.pathComponents.suffix(enumerator.level))
-                guard parts.count == 3, let index = UInt32(item.deletingPathExtension().lastPathComponent) else {
-                    throw CoreError.corruptLedger
-                }
-                guard try item.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true else {
-                    throw CoreError.corruptLedger
-                }
-                let relative = "raw/" + parts.joined(separator: "/")
-                let scope = parts[1]
-                let candidate = try rawURL(relative, in: root, scopeDirectory: scope, index: index)
-                if let entry = try ledger.entry(scopeDirectory: scope, index: index) {
-                    if relative != entry.rawPath, try SHA256.hex(files.read(candidate)) != entry.sha256 {
-                        throw CoreError.conflict
-                    }
-                } else {
-                    try files.writeOnce(Data(relative.utf8), to: routeURL(scopeDirectory: scope, index: index))
-                }
+            try LocalFiles.checkPath(raw)
+            let days = try FileManager.default.contentsOfDirectory(at: raw, includingPropertiesForKeys: nil)
+            // With no existing route, prefer the earliest day for identical copies.
+            for day in days.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
+                guard day.pathExtension != "page" else { throw CoreError.corruptLedger }
+                if try fileType(day) == .typeDirectory { try recoverRawPages(in: day, using: ledger) }
             }
         }
         try ledger.forEachEntry { entry in
@@ -354,20 +349,80 @@ public final class Archive {
             let route = self.routeURL(scopeDirectory: entry.scope.directoryName, index: entry.index)
             if try !LocalFiles.exists(route) { try self.files.writeOnce(Data(entry.rawPath.utf8), to: route) }
         }
-        // Check routes separately so a route to a missing file cannot evade the raw-page walk.
-        if try LocalFiles.exists(rawRoutes) {
-            try traverse(rawRoutes) { item, enumerator in
-                guard item.pathExtension == "path" else { return }
-                guard enumerator.level == 2, let index = UInt32(item.deletingPathExtension().lastPathComponent),
-                      item.lastPathComponent == "\(index).path" else { throw CoreError.corruptLedger }
-                let scope = item.deletingLastPathComponent().lastPathComponent
-                let relative = String(decoding: try files.read(item), as: UTF8.self)
-                let candidate = try rawURL(relative, in: root, scopeDirectory: scope, index: index)
-                if let entry = try ledger.entry(scopeDirectory: scope, index: index), relative != entry.rawPath {
-                    guard try SHA256.hex(files.read(candidate)) == entry.sha256 else { throw CoreError.conflict }
+    }
+
+    private func recoverRawPages(in day: URL, using ledger: Ledger) throws {
+        try traverse(day) { item, enumerator in
+            guard item.pathExtension == "page" else { return }
+            let scope = item.deletingLastPathComponent().lastPathComponent
+            guard enumerator.level == 2, PageScope.isDirectoryName(scope),
+                  let index = UInt32(item.deletingPathExtension().lastPathComponent) else {
+                throw CoreError.corruptLedger
+            }
+            let relative = "raw/\(day.lastPathComponent)/\(scope)/\(item.lastPathComponent)"
+            let candidate = try recoveryRawPage(relative, scopeDirectory: scope, index: index)
+            if let entry = try ledger.entry(scopeDirectory: scope, index: index) {
+                if relative != entry.rawPath, try SHA256.hex(files.read(candidate)) != entry.sha256 {
+                    throw CoreError.conflict
                 }
+                return
+            }
+            let route = routeURL(scopeDirectory: scope, index: index)
+            let routeBytes: Data
+            if try LocalFiles.exists(route) {
+                routeBytes = try files.read(route)
+                let routedPath = String(decoding: routeBytes, as: UTF8.self)
+                if routedPath != relative {
+                    let routedPage = try recoveryRawPage(routedPath, scopeDirectory: scope, index: index)
+                    guard try files.read(routedPage) == files.read(candidate) else { throw CoreError.conflict }
+                }
+            } else {
+                routeBytes = Data(relative.utf8)
+            }
+            // Sync the selected route before publishing the layout marker.
+            try files.writeOnce(routeBytes, to: route)
+        }
+    }
+
+    private func verifyExistingRawRoutes(using ledger: Ledger) throws {
+        // Validate the tree before trying to read or write individual routes.
+        guard try LocalFiles.exists(rawRoutes) else { return }
+        guard try fileType(rawRoutes) == .typeDirectory else { throw CoreError.corruptLedger }
+        try traverse(rawRoutes) { item, enumerator in
+            if enumerator.level == 1 {
+                guard PageScope.isDirectoryName(item.lastPathComponent), try fileType(item) == .typeDirectory else {
+                    throw CoreError.corruptLedger
+                }
+                return
+            }
+            guard enumerator.level == 2, let index = UInt32(item.deletingPathExtension().lastPathComponent),
+                  item.lastPathComponent == "\(index).path", try fileType(item) == .typeRegular else {
+                throw CoreError.corruptLedger
+            }
+            let scope = item.deletingLastPathComponent().lastPathComponent
+            let relative = String(decoding: try files.read(item), as: UTF8.self)
+            let candidate = try recoveryRawPage(relative, scopeDirectory: scope, index: index)
+            if let entry = try ledger.entry(scopeDirectory: scope, index: index), relative != entry.rawPath {
+                guard try SHA256.hex(files.read(candidate)) == entry.sha256 else { throw CoreError.conflict }
             }
         }
+    }
+
+    private func recoveryRawPage(_ path: String, scopeDirectory: String, index: UInt32) throws -> URL {
+        do {
+            let page = try rawURL(path, in: root, scopeDirectory: scopeDirectory, index: index)
+            guard try LocalFiles.exists(page), try fileType(page) == .typeRegular else { throw CoreError.corruptLedger }
+            return page
+        } catch CoreError.unsafePath {
+            throw CoreError.corruptLedger
+        } catch let error as NSError where error.domain == NSPOSIXErrorDomain &&
+            error.code == Int(POSIXErrorCode.ENOTDIR.rawValue) {
+            throw CoreError.corruptLedger
+        }
+    }
+
+    private func fileType(_ url: URL) throws -> FileAttributeType? {
+        try FileManager.default.attributesOfItem(atPath: url.path)[.type] as? FileAttributeType
     }
 
     private func rawLocation(for scope: PageScope, index: UInt32, day: String) throws -> String {

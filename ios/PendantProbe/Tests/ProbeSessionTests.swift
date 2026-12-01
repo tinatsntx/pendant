@@ -137,6 +137,22 @@ final class ProbeSessionTests: XCTestCase {
     }
 
     func testStopDuringDisconnectWaitsForConfirmationAndReportsStopped() {
+        assertStopDuringDisconnect { $0.stop() }
+    }
+
+    func testStopButtonRemainsAvailableDuringDisconnect() {
+        assertStopDuringDisconnect { session in
+            XCTAssertTrue(session.canStop)
+            if session.canStop { session.stop() }
+        }
+    }
+
+    func testBackgroundingDuringDisconnectReportsStoppedAfterConfirmation() {
+        assertStopDuringDisconnect { $0.didEnterBackground() }
+    }
+
+    private func assertStopDuringDisconnect(_ stop: (ProbeSession) -> Void,
+                                            file: StaticString = #filePath, line: UInt = #line) {
         let candidate = makeCandidate(route: .alreadyConnected)
         let radio = TestRadio(connected: [candidate])
         let session = start(radio)
@@ -145,17 +161,17 @@ final class ProbeSessionTests: XCTestCase {
         let metadata = ProbeMetadata(services: [ProbeGATT.pendantService], batteryPercent: 99,
                                      firmwareRevision: "fixture")
         radio.emit(.readsFinished(metadata))
-        XCTAssertEqual(session.phase, .disconnecting)
+        XCTAssertEqual(session.phase, .disconnecting, file: file, line: line)
 
-        session.stop()
-        XCTAssertEqual(session.phase, .disconnecting)
-        XCTAssertNil(session.report)
-        XCTAssertEqual(radio.calls.filter { $0 == .disconnect }.count, 1)
+        stop(session)
+        XCTAssertEqual(session.phase, .disconnecting, file: file, line: line)
+        XCTAssertNil(session.report, file: file, line: line)
+        XCTAssertEqual(radio.calls.filter { $0 == .disconnect }.count, 1, file: file, line: line)
         radio.emit(.disconnected(error: nil))
-        XCTAssertEqual(session.report?.outcome, .stopped)
-        XCTAssertEqual(session.report?.metadata, metadata)
-        XCTAssertEqual(session.report?.disconnectConfirmed, true)
-        XCTAssertEqual(session.report?.reason, "Stopped by the operator.")
+        XCTAssertEqual(session.report?.outcome, .stopped, file: file, line: line)
+        XCTAssertEqual(session.report?.metadata, metadata, file: file, line: line)
+        XCTAssertEqual(session.report?.disconnectConfirmed, true, file: file, line: line)
+        XCTAssertEqual(session.report?.reason, "Stopped by the operator.", file: file, line: line)
     }
 
     func testReadFailureDisconnectsAndDoesNotRetry() {

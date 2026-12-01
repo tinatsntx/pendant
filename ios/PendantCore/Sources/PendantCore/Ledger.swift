@@ -20,6 +20,21 @@ public struct PageScope: Codable, Hashable, Sendable {
         self.device = device; self.session = session; self.epoch = epoch
     }
     var directoryName: String { "d\(device.utf8.count)-\(device)-s\(session)-e\(epoch)" }
+
+    static func isDirectoryName(_ name: String) -> Bool {
+        let parts = name.split(separator: "-", maxSplits: 1)
+        guard parts.count == 2, parts[0].first == "d",
+              let deviceLength = Int(parts[0].dropFirst()), (1...80).contains(deviceLength) else { return false }
+        let device = parts[1].prefix(deviceLength)
+        let suffix = parts[1].dropFirst(deviceLength)
+        guard suffix.hasPrefix("-s") else { return false }
+        let sessionAndEpoch = suffix.dropFirst(2)
+        guard let separator = sessionAndEpoch.range(of: "-e"),
+              let session = UInt32(sessionAndEpoch[..<separator.lowerBound]),
+              let scope = try? PageScope(device: String(device), session: session,
+                                        epoch: String(sessionAndEpoch[separator.upperBound...])) else { return false }
+        return scope.directoryName == name
+    }
 }
 
 public struct LedgerEntry: Codable, Equatable, Sendable {
