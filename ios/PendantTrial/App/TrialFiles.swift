@@ -160,7 +160,15 @@ final class TrialFiles {
     enum Capture: Equatable { case discarded(UInt32), stored(complete: Bool) }
 
     func capture(_ bytes: Data, expected: Set<UInt32>, excluded: Set<UInt32> = []) throws -> Capture {
-        let index = try FlashPage.trialIndex(of: bytes)
+        let index: UInt32
+        do { index = try FlashPage.trialIndex(of: bytes) }
+        catch {
+            if let candidate = FlashPage.trialIndexCandidates(of: bytes).first(where: expected.contains) {
+                guard let archive else { throw CoreError.invalidScope }
+                try archive.preserveUnverifiedCapture(bytes, index: candidate, conflictingReplay: false)
+            }
+            throw error
+        }
         guard !expected.contains(index) || !excluded.contains(index) else { throw CoreError.conflict }
         if excluded.contains(index) { return .discarded(index) }
         guard expected.contains(index) else { throw CoreError.invalidScope }

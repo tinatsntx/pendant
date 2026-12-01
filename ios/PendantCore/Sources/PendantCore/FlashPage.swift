@@ -106,6 +106,14 @@ public struct FlashPage {
         try trialIdentifier(5, in: Wire.prefix(buffer).fields)
     }
 
+    /// Candidates from the same parsed prefix, solely for routing unverified evidence.
+    public static func trialIndexCandidates(of buffer: Data) -> [UInt32] {
+        Wire.prefix(buffer).fields.compactMap { field in
+            guard field.number == 5, let value = field.value, value <= UInt64(Int32.max) else { return nil }
+            return UInt32(value)
+        }
+    }
+
     public static func trialSession(of buffer: Data) throws -> UInt32 {
         try trialIdentifier(2, in: Wire.fields(buffer))
     }

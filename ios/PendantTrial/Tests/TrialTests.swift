@@ -227,6 +227,27 @@ final class TrialTests: XCTestCase {
     }
 
     @MainActor
+    func testAmbiguousIndexPreservesEvidenceAndLaterValidPage() async throws {
+        let documents = try testDocuments()
+        defer { try? FileManager.default.removeItem(at: documents) }
+        let (trial, radio) = startTrial(in: documents)
+        let original = try XCTUnwrap(TrialFiles.loadRecovery(in: documents))
+        let outsideThenInside = page(99) + Data([40, 10])
+        let insideThenOutside = page(11) + Data([40, 99])
+        radio.event?(.payload(notification(outsideThenInside, insideThenOutside, page(10), page(12))))
+        XCTAssertEqual(trial.phase, .stopping)
+        confirmStop(radio: radio)
+        let report = try readReport(original.window, in: documents)
+        XCTAssertEqual(report.pageErrors[0].map(\.index), [10, 11])
+        XCTAssertEqual(report.first.map(\.index), [10, 12])
+        XCTAssertNil(report.finished)
+        let unverified = reportURL(original.window, in: documents).deletingLastPathComponent()
+            .appending(path: "pass-1/unverified")
+        let files = try FileManager.default.contentsOfDirectory(at: unverified, includingPropertiesForKeys: nil)
+        XCTAssertEqual(Set(try files.map { try Data(contentsOf: $0) }), [outsideThenInside, insideThenOutside])
+    }
+
+    @MainActor
     func testEmptyBaselineRejectsOldestAdvanceBeforeBatch() async throws {
         let documents = try testDocuments()
         defer { try? FileManager.default.removeItem(at: documents) }

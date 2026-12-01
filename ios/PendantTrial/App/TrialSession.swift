@@ -264,7 +264,9 @@ final class TrialSession: ObservableObject {
                 case .stored(let complete): isComplete = complete
                 }
             } catch {
-                errors.append(.init(index: try? FlashPage.trialIndex(of: bytes), reason: String(describing: error)))
+                let index = (try? FlashPage.trialIndex(of: bytes))
+                    ?? FlashPage.trialIndexCandidates(of: bytes).first(where: expected.contains)
+                errors.append(.init(index: index, reason: String(describing: error)))
             }
         }
         if !parsed.complete { errors.append(.init(index: nil, reason: "Malformed notification")) }
