@@ -172,6 +172,49 @@ final class RecoveryTests: XCTestCase {
         XCTAssertEqual(try local.read(route), Data(later.utf8))
     }
 
+    func testEmptyRawLayoutMarkerBlocksConflictingReplay() throws {
+        try assertInvalidRawLayoutMarkerBlocksConflictingReplay { marker in
+            try LocalFiles().writeOnce(Data(), to: marker)
+        }
+    }
+
+    func testDirectoryRawLayoutMarkerBlocksConflictingReplay() throws {
+        try assertInvalidRawLayoutMarkerBlocksConflictingReplay { marker in
+            try LocalFiles.directory(marker)
+        }
+    }
+
+    func testWrongRawLayoutMarkerContentsBlockConflictingReplay() throws {
+        try assertInvalidRawLayoutMarkerBlocksConflictingReplay { marker in
+            try LocalFiles().writeOnce(Data("3".utf8), to: marker)
+        }
+    }
+
+    private func assertInvalidRawLayoutMarkerBlocksConflictingReplay(
+        makeMarker: (URL) throws -> Void
+    ) throws {
+        let root = try sandbox()
+        let current = try scope()
+        let original = root.appendingPathComponent("raw/2026-11-16/\(current.directoryName)/0.page")
+        let replay = root.appendingPathComponent("raw/2026-11-17/\(current.directoryName)/0.page")
+        let route = root.appendingPathComponent("ledger/locations/\(current.directoryName)/0.path")
+        try LocalFiles().writeOnce(synthetic(0), to: original)
+        try makeMarker(root.appendingPathComponent("ledger/.raw-layout-v2"))
+
+        let archive = try Archive(root: root, backupRoot: nil)
+        XCTAssertEqual(archive.state, .faulted(.integrity))
+        XCTAssertThrowsError(try archive.capture(storageBuffer: Data("different bytes".utf8), scope: current,
+                                                 index: 0, day: "2026-11-17")) {
+            XCTAssertEqual($0 as? CoreError, .storageFailure)
+        }
+        XCTAssertTrue(archive.entries.isEmpty)
+        XCTAssertFalse(try LocalFiles.exists(replay))
+        XCTAssertFalse(try LocalFiles.exists(route))
+        XCTAssertEqual(try LocalFiles().read(original), synthetic(0))
+        archive.close()
+        XCTAssertEqual(try Archive(root: root, backupRoot: nil).state, .faulted(.integrity))
+    }
+
     func testMillionLedgerRowsStreamWithoutKeepingAHistoryInMemory() throws {
         let url = try sandbox().appendingPathComponent("million.jsonl")
         let log = try LocalFiles().create(url)

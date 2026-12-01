@@ -201,7 +201,17 @@ public final class Archive {
         // The first migration could miss orphans when Foundation returned a different
         // spelling of the archive root. Recheck those archives once under the writer lock.
         let layout = root.appendingPathComponent("ledger/.raw-layout-v2")
+        let version = Data("2".utf8)
         let migrate = try !LocalFiles.exists(layout)
+        if !migrate {
+            // A damaged marker leaves the migration history ambiguous. Fault without
+            // rewriting the marker or routes so a replay cannot choose a different raw page.
+            guard let attributes = try? layout.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey]),
+                  attributes.isRegularFile == true, attributes.isSymbolicLink == false,
+                  attributes.fileSize == version.count, (try? local.read(layout)) == version else {
+                throw CoreError.corruptLedger
+            }
+        }
         let recovery = root.appendingPathComponent("recovery/pending")
         var traversalError: Error?
         guard let enumerator = FileManager.default.enumerator(at: root, includingPropertiesForKeys: [.isDirectoryKey],
@@ -233,7 +243,7 @@ public final class Archive {
             }
         }
         if let traversalError { throw traversalError }
-        if migrate { try files.writeOnce(Data("2".utf8), to: layout) }
+        if migrate { try files.writeOnce(version, to: layout) }
     }
 
     private func rawLocation(for scope: PageScope, index: UInt32, day: String) throws -> String {

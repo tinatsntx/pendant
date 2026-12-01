@@ -21,12 +21,19 @@ enum ProbeGATT {
         func record(_ data: Data?, in metadata: inout ProbeMetadata) {
             switch self {
             case .battery:
+                // pendant-cli@5e0eace94042096a74944861cc4d60060cd3aa8f
+                // src/pendant_client/ble.py:450-455 reads the first byte as a 0...100 percentage.
+                // UNVERIFIED: The Pendant always returns exactly one byte. Reject longer values.
                 if let data, data.count == 1, let value = data.first, value <= 100 {
                     metadata.batteryPercent = Int(value)
                 } else {
                     metadata.notes.append("Battery level was not a one-byte percentage.")
                 }
             case .firmware:
+                // UNVERIFIED: The Pendant exposes the standard Firmware Revision value as UTF-8.
+                // Omi@fab07e226686d94f8ae506f5f83c64de947f53b6 desktop/macos/Desktop/Sources/
+                // Bluetooth/Connections/LimitlessDeviceConnection.swift:1127-1134 supplies a placeholder.
+                // Keep the value absent if decoding fails or the result is blank or has control characters.
                 if let data, let text = String(data: data, encoding: .utf8),
                    !text.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains),
                    !text.trimmingCharacters(in: .whitespaces).isEmpty {

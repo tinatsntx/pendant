@@ -54,6 +54,23 @@ struct ProbeReport: Codable, Equatable {
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         return try encoder.encode(self)
     }
+
+    func saveUSBReport(in documents: URL) throws -> URL {
+        var directory = documents.appendingPathComponent("Probe Reports", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        var resourceValues = URLResourceValues()
+        resourceValues.isExcludedFromBackup = true
+        try directory.setResourceValues(resourceValues)
+        directory.removeCachedResourceValue(forKey: .isExcludedFromBackupKey)
+        guard try directory.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup == true else {
+            throw CocoaError(.fileWriteUnknown, userInfo: [NSLocalizedDescriptionKey: "Could not verify backup exclusion for Probe Reports."])
+        }
+
+        let name = "M2-probe-\(UUID().uuidString).json"
+        let destination = directory.appendingPathComponent(name)
+        try usbReportData().write(to: destination, options: [.atomic, .completeFileProtection])
+        return destination
+    }
 }
 
 enum ProbeRadioEvent {
@@ -62,7 +79,7 @@ enum ProbeRadioEvent {
     case readProgress(ProbeMetadata)
     case readsFinished(ProbeMetadata)
     case failure(String)
-    case disconnected
+    case disconnected(error: String?)
 }
 
 @MainActor
@@ -87,6 +104,8 @@ final class ProbeSession {
     private(set) var phase: Phase = .idle
     private(set) var candidates: [ProbeCandidate] = []
     private(set) var report: ProbeReport?
+    var archiveAndSyncVerified = false
+    var approved = false
 
     private let makeRadio: () -> any ProbeRadio
     private let scanTimeout: Duration
@@ -112,9 +131,12 @@ final class ProbeSession {
     }
 
     var isActive: Bool { phase != .idle && phase != .finished }
+    var canStart: Bool { !isActive && archiveAndSyncVerified && approved }
 
-    func start(archiveAndSyncVerified: Bool, approved: Bool) {
-        guard !isActive, archiveAndSyncVerified, approved else { return }
+    func start() {
+        guard canStart else { return }
+        archiveAndSyncVerified = false
+        approved = false
         candidates = []
         selected = nil
         report = nil
@@ -193,10 +215,15 @@ final class ProbeSession {
             finishWithUnconfirmedDisconnect(reason)
         case .failure(let reason):
             finish(.failed, reason: reason)
-        case .disconnected where phase == .disconnecting:
-            finish(pendingOutcome, reason: pendingReason, disconnectConfirmed: true)
-        case .disconnected where phase == .reading:
-            finish(.failed, reason: "The connection ended before the reads completed.", disconnectConfirmed: true)
+        case .disconnected(let error) where phase == .disconnecting:
+            if let error {
+                let reasons = [pendingReason, error].compactMap { $0 }.joined(separator: " ")
+                finish(pendingOutcome == .stopped ? .stopped : .failed, reason: reasons, disconnectConfirmed: true)
+            } else {
+                finish(pendingOutcome, reason: pendingReason, disconnectConfirmed: true)
+            }
+        case .disconnected(let error) where phase == .reading:
+            finish(.failed, reason: error ?? "The connection ended before the reads completed.", disconnectConfirmed: true)
         default:
             break
         }

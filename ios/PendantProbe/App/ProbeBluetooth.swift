@@ -1,6 +1,6 @@
 import Foundation
 
-#if targetEnvironment(simulator)
+#if targetEnvironment(simulator) || os(Linux)
 @MainActor
 final class ProbeBluetooth: ProbeRadio {
     var onEvent: ((ProbeRadioEvent) -> Void)?
@@ -24,7 +24,8 @@ final class ProbeBluetooth: NSObject, ProbeRadio, @preconcurrency CBCentralManag
     private var central: CBCentralManager?
     private var peripherals: [UUID: CBPeripheral] = [:]
     private var active: CBPeripheral?
-    private var isDisconnecting = false
+    private var disconnectCallback = DisconnectCallback()
+    private var isDisconnecting: Bool { disconnectCallback.isDisconnecting }
     private var hasBeenReady = false
     private var receivedServices = false
     private var metadata = ProbeMetadata()
@@ -64,11 +65,13 @@ final class ProbeBluetooth: NSObject, ProbeRadio, @preconcurrency CBCentralManag
     }
 
     func disconnect() {
-        isDisconnecting = true
-        guard let active, active.state != .disconnected else {
-            onEvent?(.disconnected)
+        disconnectCallback.isDisconnecting = true
+        guard let active else {
+            onEvent?(.disconnected(error: nil))
             return
         }
+        // A disconnect callback may already be queued for this peripheral.
+        guard active.state != .disconnected else { return }
         central?.cancelPeripheralConnection(active)
     }
 
@@ -136,8 +139,10 @@ final class ProbeBluetooth: NSObject, ProbeRadio, @preconcurrency CBCentralManag
 
     func centralManager(_ central: CBCentralManager, didFailToConnect peripheral: CBPeripheral, error: Error?) {
         guard active === peripheral else { return }
+        peripheral.delegate = nil
+        active = nil
         if isDisconnecting {
-            onEvent?(.disconnected)
+            onEvent?(.disconnected(error: nil))
         } else {
             onEvent?(.failure(error?.localizedDescription ?? "The selected peripheral could not connect."))
         }
@@ -145,11 +150,7 @@ final class ProbeBluetooth: NSObject, ProbeRadio, @preconcurrency CBCentralManag
 
     func centralManager(_ central: CBCentralManager, didDisconnectPeripheral peripheral: CBPeripheral, error: Error?) {
         guard active === peripheral else { return }
-        if let error, !isDisconnecting {
-            onEvent?(.failure(error.localizedDescription))
-        } else {
-            onEvent?(.disconnected)
-        }
+        onEvent?(disconnectCallback.event(for: error))
     }
 
     func peripheral(_ peripheral: CBPeripheral, didDiscoverServices error: Error?) {
@@ -165,13 +166,8 @@ final class ProbeBluetooth: NSObject, ProbeRadio, @preconcurrency CBCentralManag
             onEvent?(.readsFinished(metadata))
             return
         }
-        for reading in ProbeGATT.Reading.allCases {
-            let matches = services.filter { $0.uuid == CBUUID(string: reading.service) }
-            if matches.count == 1, let service = matches.first {
-                pendingReads.append((reading, service))
-            } else {
-                metadata.notes.append("\(reading.label) service was \(matches.isEmpty ? "absent" : "ambiguous").")
-            }
+        pendingReads = Self.planMetadataReads(in: services, metadata: &metadata) { service, uuid in
+            service.uuid == CBUUID(string: uuid)
         }
         readNext(on: peripheral)
     }
@@ -231,3 +227,28 @@ final class ProbeBluetooth: NSObject, ProbeRadio, @preconcurrency CBCentralManag
     }
 }
 #endif
+
+extension ProbeBluetooth {
+    struct DisconnectCallback {
+        var isDisconnecting = false
+
+        func event(for error: Error?) -> ProbeRadioEvent {
+            // The terminal callback confirms the local disconnect even when it carries an error.
+            .disconnected(error: error?.localizedDescription)
+        }
+    }
+
+    static func planMetadataReads<Service>(in services: [Service], metadata: inout ProbeMetadata,
+                                           matchesService: (Service, String) -> Bool) -> [(ProbeGATT.Reading, Service)] {
+        var reads: [(ProbeGATT.Reading, Service)] = []
+        for reading in ProbeGATT.Reading.allCases {
+            let matches = services.filter { matchesService($0, reading.service) }
+            if matches.count == 1, let service = matches.first {
+                reads.append((reading, service))
+            } else {
+                metadata.notes.append("\(reading.label) service was \(matches.isEmpty ? "absent" : "ambiguous").")
+            }
+        }
+        return reads
+    }
+}

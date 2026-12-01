@@ -562,33 +562,74 @@ final class FormatAndSafetyTests: XCTestCase {
     }
 
     func testSourcesHaveNoForbiddenCommandsNetworkingOrDependencies() throws {
-        let forbidden = ["UnpairBluetooth", "FactoryReset", "ClearPendantStorage", "ResetDevice", "SetServerPublicKey",
-                         "PerformFirmwareUpdate", "PrepareForFirmwareUpdate", "SyncFirmwareUpdateState", "SetLed", "SetLEDBrightness",
-                         "AcknowledgeProcessedData", "DeleteFlashPage", "URLSession", "FoundationNetworking",
-                         "Network.framework", "import Network", "AccessorySetupKit", "http://", "https://"]
         let sources = packageRoot.appendingPathComponent("Sources")
+        try assertSafeSources(at: sources, imports: ["Foundation", "Darwin", "Glibc", "PendantFileProtection"], probe: false)
         let trial = packageRoot.deletingLastPathComponent().appendingPathComponent("PendantTrial/App")
-        let coreImports = ["Foundation", "Darwin", "Glibc", "PendantFileProtection"]
-        let trialImports = ["Foundation", "CoreBluetooth", "Combine", "CryptoKit", "SwiftUI", "UIKit", "PendantCore"]
-        for (folder, imports) in [(sources, coreImports), (trial, trialImports)] {
-            let enumerator = try XCTUnwrap(FileManager.default.enumerator(at: folder, includingPropertiesForKeys: nil))
-            let files = enumerator.compactMap { $0 as? URL }.filter { $0.pathExtension == "swift" }
-            XCTAssertFalse(files.isEmpty, folder.path)
-            for file in files {
-                let text = try String(contentsOf: file, encoding: .utf8)
-                for term in forbidden { XCTAssertFalse(text.contains(term), "\(file.lastPathComponent): \(term)") }
-                if folder == sources { XCTAssertFalse(text.contains("CoreBluetooth"), file.lastPathComponent) }
-                let opcode = #"(?:Wire\.(?:integer|bytes)\s*\(\s*(?:15|0x0[fF])\s*[,)]|case\s+\w+\s*=\s*(?:15|0x0[fF])\b)"#
-                XCTAssertNil(text.range(of: opcode, options: .regularExpression), file.lastPathComponent)
-                for line in text.split(separator: "\n") where line.hasPrefix("import ") {
-                    XCTAssertTrue(imports.contains(String(line.dropFirst("import ".count))), "\(file.lastPathComponent): \(line)")
-                }
-            }
-        }
+        try assertSafeSources(at: trial, imports: ["Foundation", "CoreBluetooth", "Combine", "CryptoKit",
+                                                  "SwiftUI", "UIKit", "PendantCore"], probe: false)
         let manifest = try String(contentsOf: packageRoot.appendingPathComponent("Package.swift"), encoding: .utf8)
         XCTAssertFalse(manifest.contains(".package("))
         let command = try String(contentsOf: sources.appendingPathComponent("PendantCore/CommandPolicy.swift"), encoding: .utf8)
         XCTAssertTrue(command.contains("@available(*, unavailable"))
         XCTAssertFalse(command.contains("Wire.bytes(7,"))
+    }
+
+    func testProbeSourceScanRejectsForbiddenWritePaths() {
+        let fixtures = ["peripheral.writeValue(data, for: characteristic, type: kind)",
+                        "let kind: CBCharacteristicWriteType = .withResponse",
+                        "characteristic.properties.contains(.write)",
+                        "characteristic.properties.contains(.writeWithoutResponse)"]
+        for source in fixtures {
+            XCTAssertNotNil(forbiddenSource(in: source, probe: true), source)
+        }
+        XCTAssertNil(forbiddenSource(in: "peripheral.readValue(for: characteristic)", probe: true))
+        XCTAssertNil(forbiddenSource(in: "try report.write(to: destination, options: .atomic)", probe: true))
+    }
+
+    func testProbeSourcesAreReadOnlyAndOffline() throws {
+        let app = packageRoot.deletingLastPathComponent().appendingPathComponent("PendantProbe/App")
+        try assertSafeSources(at: app, imports: ["Foundation", "SwiftUI", "Observation", "CoreBluetooth"], probe: true)
+    }
+
+    private func assertSafeSources(at directory: URL, imports: [String], probe: Bool) throws {
+        var traversalError: Error?
+        let enumerator = try XCTUnwrap(FileManager.default.enumerator(at: directory, includingPropertiesForKeys: nil,
+                                                                    errorHandler: { _, error in
+            traversalError = error
+            return false
+        }))
+        var scanned = 0
+        for case let file as URL in enumerator where file.pathExtension == "swift" {
+            let source = try String(contentsOf: file, encoding: .utf8)
+            if let match = forbiddenSource(in: source, probe: probe) { XCTFail("\(file.path): \(match)") }
+            if !imports.contains("CoreBluetooth") {
+                XCTAssertFalse(source.contains("CoreBluetooth"), file.path)
+            }
+            for line in source.split(whereSeparator: \.isNewline) where line.hasPrefix("import ") {
+                XCTAssertTrue(imports.contains(String(line.dropFirst("import ".count))), "\(file.path): \(line)")
+            }
+            scanned += 1
+        }
+        if let traversalError { throw traversalError }
+        XCTAssertGreaterThan(scanned, 0, directory.path)
+    }
+
+    private func forbiddenSource(in source: String, probe: Bool) -> String? {
+        let forbidden = ["UnpairBluetooth", "FactoryReset", "ClearPendantStorage", "ResetDevice", "SetServerPublicKey",
+                         "PerformFirmwareUpdate", "PrepareForFirmwareUpdate", "SyncFirmwareUpdateState", "SetLed", "SetLEDBrightness",
+                         "AcknowledgeProcessedData", "DeleteFlashPage", "URLSession", "FoundationNetworking",
+                         "Network.framework", "import Network", "AccessorySetupKit", "http://", "https://"]
+        if let term = forbidden.first(where: source.contains) { return term }
+
+        if probe {
+            let writePath = #"\b(?:writeValue|CBCharacteristicWriteType|setNotifyValue|CBPeripheralManager|PendantCore)\b|632DE002"#
+                + #"|\.\s*(?:(?:writeWithoutResponse|withResponse|withoutResponse)\b|write\b(?!\s*\())"#
+            if let match = source.range(of: writePath, options: [.regularExpression, .caseInsensitive]) {
+                return String(source[match])
+            }
+        }
+
+        let opcode = #"(?:Wire\.(?:integer|bytes)\s*\(\s*(?:15|0x0[fF])\s*[,)]|case\s+\w+\s*=\s*(?:15|0x0[fF])\b)"#
+        return source.range(of: opcode, options: .regularExpression).map { String(source[$0]) }
     }
 }
