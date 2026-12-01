@@ -65,6 +65,33 @@ conflict evidence. Use `forEachEntry` to inspect large archives. The original
 `entries` property explicitly collects a snapshot and uses memory proportional
 to the number of records.
 
+### Recover a damaged raw-layout marker
+
+An unreadable `ledger/.raw-layout-v2` pauses opening when access is denied. Once
+access returns, call `setProtectedDataAvailable(true)` or reopen the archive.
+A damaged marker instead leaves the archive faulted and blocks capture.
+
+1. Keep a copy of the archive and open the original with its usual protection
+   and backup settings. Leave the damaged marker and `.fault` in place. If you
+   already replaced the marker by hand after an older build recorded an integrity
+   fault, restore the damaged marker from your saved copy while the archive is
+   closed. Keep that copy until recovery finishes.
+2. With protected data available, call `try archive.recoverRawLayoutMarker()`
+   on the opened `Archive` from a local Swift utility linked against PendantCore.
+   Under the archive's writer lock, recovery preserves the damaged marker and
+   checks the ledger, each committed primary page and its routes, and available
+   second-copy evidence.
+   Byte-identical duplicates are kept, and the committed ledger path remains
+   authoritative. Orphans and reserved routes stay ineligible. Ambiguous or
+   divergent copies block recovery.
+3. On success, the damaged marker is in `recovery/raw-layout-v2/<id>/marker` and
+   the old fault file is in `recovery/faults/`. The archive installs a verified
+   version marker before clearing `.fault`. Confirm `.ready` and inspect the
+   committed history with `forEachEntry` before resuming capture. If the call
+   throws, keep the evidence and resolve the reported access or integrity error.
+   After an interrupted replacement, reopen the archive and retry the same call
+   if it still reports the marker fault.
+
 `boundary` is an advisory checkpoint. `reverifyBoundary` starts at the supplied
 oldest index and rereads the original raw pages and their second-copy evidence.
 It blocks at gaps, unknown classes and absent evidence. The approved non-audio

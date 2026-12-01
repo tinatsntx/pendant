@@ -58,6 +58,9 @@ public final class Archive {
     private var faultURL: URL { root.appendingPathComponent(".fault") }
     private var quarantine: URL { root.appendingPathComponent("quarantine") }
     private var reserve: URL { root.appendingPathComponent(".fault-reserve") }
+    private var rawLayoutMarker: URL { root.appendingPathComponent("ledger/.raw-layout-v2") }
+    private static let rawLayoutVersion = Data("2".utf8)
+    private static let rawLayoutFaultPrefix = "rawLayoutMarker:"
 
     private func open() throws {
         if !dataAvailable && protection == .completeUnlessOpen {
@@ -84,8 +87,23 @@ public final class Archive {
                 currentState = .faulted(.conflictingReplay)
                 return
             }
-            try recoverRawLayout()
-            ledger = try Ledger(root: root, files: files, local: local)
+            let marker: RawLayoutMarker
+            do { marker = try readRawLayoutMarker() }
+            catch where Self.isAccessError(error as NSError) {
+                currentState = .paused
+                return
+            }
+            if marker == .invalid {
+                recordFault(.integrity, detail: Self.rawLayoutFaultPrefix + UUID().uuidString)
+                return
+            }
+            try recoverPendingFiles()
+            let recovered = try Ledger(root: root, files: files, local: local)
+            if marker == .missing {
+                try recoverRawRoutes(using: recovered)
+                try files.writeOnce(Self.rawLayoutVersion, to: rawLayoutMarker)
+            }
+            ledger = recovered
             try prepareReserve()
             currentState = .ready
         } catch CoreError.archiveBusy {
@@ -142,10 +160,10 @@ public final class Archive {
         try local.writeOnce(Data(repeating: 0, count: 64 * 1024), to: reserve)
     }
 
-    private func recordFault(_ fault: ArchiveFault) {
+    private func recordFault(_ fault: ArchiveFault, detail: String? = nil) {
         currentState = .faulted(fault)
         checkpoint = nil
-        let bytes = Data(fault.rawValue.utf8)
+        let bytes = Data((detail ?? fault.rawValue).utf8)
         do { try local.writeOnce(bytes, to: faultURL) }
         catch {
             // The reserve is disposable bookkeeping, never recording or recovery evidence.
@@ -157,12 +175,19 @@ public final class Archive {
         }
     }
 
+    private static func isAccessError(_ error: NSError) -> Bool {
+        if error.domain == NSCocoaErrorDomain &&
+            [NSFileReadNoPermissionError, NSFileWriteNoPermissionError].contains(error.code) { return true }
+        if error.domain == NSPOSIXErrorDomain && [1, 13].contains(error.code) { return true }
+        guard let cause = error.userInfo[NSUnderlyingErrorKey] as? NSError else { return false }
+        return isAccessError(cause)
+    }
+
     private func handleFailure(_ error: Error) {
         if case .faulted = currentState { return }
         let failure = error as NSError
         let cause = failure.userInfo[NSUnderlyingErrorKey] as? NSError ?? failure
-        if !dataAvailable && (failure.code == NSFileReadNoPermissionError || failure.code == NSFileWriteNoPermissionError ||
-                             (cause.domain == NSPOSIXErrorDomain && [1, 13].contains(cause.code))) {
+        if !dataAvailable && Self.isAccessError(failure) {
             checkpoint = nil
             currentState = .paused
         } else if (failure.domain == NSCocoaErrorDomain && failure.code == NSFileWriteOutOfSpaceError) ||
@@ -184,68 +209,169 @@ public final class Archive {
             throw CoreError.storageFailure
         }
         try prepareReserve()
-        let marker = root.appendingPathComponent("recovery/faults/\(UUID().uuidString).fault")
-        try LocalFiles.directory(marker.deletingLastPathComponent())
-        if try LocalFiles.exists(faultURL) {
-            try FileManager.default.moveItem(at: faultURL, to: marker)
-            try LocalFiles.syncDirectory(marker.deletingLastPathComponent())
-            try LocalFiles.syncDirectory(root)
-        }
+        try preserveFaultMarker()
         ledger = nil
         try open()
     }
 
-    private func recoverRawLayout() throws {
-        // The first migration could miss orphans when Foundation returned a different
-        // spelling of the archive root. Recheck those archives once under the writer lock.
-        let layout = root.appendingPathComponent("ledger/.raw-layout-v2")
-        let version = Data("2".utf8)
-        let migrate = try !LocalFiles.exists(layout)
-        if !migrate {
-            // A damaged marker leaves the migration history ambiguous. Fault without
-            // rewriting the marker or routes so a replay cannot choose a different raw page.
-            guard let attributes = try? layout.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey]),
-                  attributes.isRegularFile == true, attributes.isSymbolicLink == false,
-                  attributes.fileSize == version.count, (try? local.read(layout)) == version else {
-                throw CoreError.corruptLedger
-            }
+    private func preserveFaultMarker() throws {
+        let marker = root.appendingPathComponent("recovery/faults/\(UUID().uuidString).fault")
+        if try LocalFiles.exists(faultURL) {
+            try LocalFiles.checkPath(marker.deletingLastPathComponent())
+            try LocalFiles.directory(marker.deletingLastPathComponent())
+            try FileManager.default.moveItem(at: faultURL, to: marker)
+            try LocalFiles.syncDirectory(marker.deletingLastPathComponent())
+            try LocalFiles.syncDirectory(root)
         }
-        let recovery = root.appendingPathComponent("recovery/pending")
-        var traversalError: Error?
-        guard let enumerator = FileManager.default.enumerator(at: root, includingPropertiesForKeys: [.isDirectoryKey],
-                                                              options: [], errorHandler: { _, error in
-            traversalError = error
-            return false
-        }) else {
+    }
+
+    private enum RawLayoutMarker { case missing, invalid, current }
+
+    private func readRawLayoutMarker() throws -> RawLayoutMarker {
+        let marker = rawLayoutMarker
+        try LocalFiles.checkPath(marker.deletingLastPathComponent())
+        guard try LocalFiles.exists(marker) else { return .missing }
+        let attributes = try marker.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey])
+        guard attributes.isRegularFile == true, attributes.isSymbolicLink == false,
+              attributes.fileSize == Self.rawLayoutVersion.count else { return .invalid }
+        return try files.read(marker) == Self.rawLayoutVersion ? .current : .invalid
+    }
+
+    /// Reverify the archive under the writer lock before replacing a damaged layout marker.
+    public func recoverRawLayoutMarker() throws {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !closed, dataAvailable, writer != nil, currentState == .faulted(.integrity) else {
             throw CoreError.storageFailure
         }
-        for case let item as URL in enumerator {
-            if item.lastPathComponent == "recovery" && enumerator.level == 1 {
+        // A legacy lock or quarantine still blocks opening the archive after marker recovery.
+        guard try !LocalFiles.exists(root.appendingPathComponent(".writer-lock")),
+              try !LocalFiles.exists(quarantine) || FileManager.default.contentsOfDirectory(atPath: quarantine.path).isEmpty else {
+            throw CoreError.storageFailure
+        }
+        let status = try readRawLayoutMarker()
+        let fault = try LocalFiles.exists(faultURL) ? String(decoding: local.read(faultURL), as: UTF8.self) : nil
+        let priorID = fault.flatMap { value in
+            value.hasPrefix(Self.rawLayoutFaultPrefix)
+                ? UUID(uuidString: String(value.dropFirst(Self.rawLayoutFaultPrefix.count))) : nil
+        }
+        guard priorID != nil || (status == .invalid && (fault == nil || fault == ArchiveFault.integrity.rawValue)) else {
+            throw CoreError.storageFailure
+        }
+        let id = priorID ?? UUID()
+        let evidence = root.appendingPathComponent("recovery/raw-layout-v2/\(id.uuidString)")
+        try LocalFiles.checkPath(evidence)
+        let damaged = evidence.appendingPathComponent("marker")
+        let preserved = try LocalFiles.exists(damaged)
+        // A resumed replacement must have the damaged marker in this incident's evidence.
+        guard preserved == (status != .invalid) else { throw CoreError.storageFailure }
+
+        if priorID == nil {
+            // If interrupted before the new fault is durable, the still-invalid marker blocks reopening.
+            try preserveFaultMarker()
+            try local.writeOnce(Data((Self.rawLayoutFaultPrefix + id.uuidString).utf8), to: faultURL)
+        }
+        if !preserved {
+            try LocalFiles.directory(evidence)
+            try FileManager.default.moveItem(at: rawLayoutMarker, to: damaged)
+        }
+        try LocalFiles.syncDirectory(evidence)
+        try LocalFiles.syncDirectory(rawLayoutMarker.deletingLastPathComponent())
+
+        try recoverPendingFiles()
+        let recovered = try Ledger(root: root, files: files, local: local)
+        try recoverRawRoutes(using: recovered, verifySecondCopies: true)
+        try prepareReserve()
+        try files.writeOnce(Self.rawLayoutVersion, to: rawLayoutMarker)
+        try preserveFaultMarker()
+        ledger = recovered
+        currentState = .ready
+    }
+
+    private func recoverPendingFiles() throws {
+        let recovery = root.appendingPathComponent("recovery/pending")
+        try traverse(root) { item, enumerator in
+            if enumerator.level == 1 && item.lastPathComponent == "recovery" {
                 enumerator.skipDescendants()
             } else if item.lastPathComponent.hasPrefix(".pending-") {
                 try LocalFiles.checkPath(item)
+                try LocalFiles.checkPath(recovery)
                 try LocalFiles.directory(recovery)
                 try FileManager.default.moveItem(at: item, to: recovery.appendingPathComponent(UUID().uuidString + "-" + item.lastPathComponent))
                 try LocalFiles.syncDirectory(recovery)
                 try LocalFiles.syncDirectory(item.deletingLastPathComponent())
-            } else if migrate && item.pathExtension == "page" {
-                let components = Array(item.pathComponents.suffix(enumerator.level))
-                guard components.first == "raw" else { continue }
-                guard components.count == 4, Self.validDay(components[1]),
-                      let index = UInt32(item.deletingPathExtension().lastPathComponent),
-                      components[3] == "\(index).page" else { throw CoreError.corruptLedger }
-                try LocalFiles.checkPath(item)
-                let route = root.appendingPathComponent("ledger/locations/\(components[2])/\(index).path")
-                let relative = components.joined(separator: "/")
-                try files.writeOnce(Data(relative.utf8), to: route)
             }
         }
+    }
+
+    private func traverse(_ directory: URL, visit: (URL, FileManager.DirectoryEnumerator) throws -> Void) throws {
+        try LocalFiles.checkPath(directory)
+        var traversalError: Error?
+        guard let enumerator = FileManager.default.enumerator(at: directory, includingPropertiesForKeys: nil,
+                                                              options: [], errorHandler: { _, error in
+            traversalError = error
+            return false
+        }) else { throw CoreError.storageFailure }
+        for case let item as URL in enumerator { try visit(item, enumerator) }
         if let traversalError { throw traversalError }
-        if migrate { try files.writeOnce(version, to: layout) }
+    }
+
+    private var rawRoutes: URL { root.appendingPathComponent("ledger/locations") }
+
+    private func routeURL(scopeDirectory: String, index: UInt32) -> URL {
+        rawRoutes.appendingPathComponent("\(scopeDirectory)/\(index).path")
+    }
+
+    private func recoverRawRoutes(using ledger: Ledger, verifySecondCopies: Bool = false) throws {
+        // The M0 migration could miss orphans when Foundation spelled the root differently.
+        // Its committed ledger is authoritative even if an orphan is encountered first.
+        let raw = root.appendingPathComponent("raw")
+        if try LocalFiles.exists(raw) {
+            try traverse(raw) { item, enumerator in
+                guard item.pathExtension == "page" else { return }
+                let parts = Array(item.pathComponents.suffix(enumerator.level))
+                guard parts.count == 3, let index = UInt32(item.deletingPathExtension().lastPathComponent) else {
+                    throw CoreError.corruptLedger
+                }
+                guard try item.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true else {
+                    throw CoreError.corruptLedger
+                }
+                let relative = "raw/" + parts.joined(separator: "/")
+                let scope = parts[1]
+                let candidate = try rawURL(relative, in: root, scopeDirectory: scope, index: index)
+                if let entry = try ledger.entry(scopeDirectory: scope, index: index) {
+                    if relative != entry.rawPath, try SHA256.hex(files.read(candidate)) != entry.sha256 {
+                        throw CoreError.conflict
+                    }
+                } else {
+                    try files.writeOnce(Data(relative.utf8), to: routeURL(scopeDirectory: scope, index: index))
+                }
+            }
+        }
+        try ledger.forEachEntry { entry in
+            _ = try self.readVerified(entry, in: self.root)
+            if verifySecondCopies { _ = try self.secondCopyVerified(entry) }
+            let route = self.routeURL(scopeDirectory: entry.scope.directoryName, index: entry.index)
+            if try !LocalFiles.exists(route) { try self.files.writeOnce(Data(entry.rawPath.utf8), to: route) }
+        }
+        // Check routes separately so a route to a missing file cannot evade the raw-page walk.
+        if try LocalFiles.exists(rawRoutes) {
+            try traverse(rawRoutes) { item, enumerator in
+                guard item.pathExtension == "path" else { return }
+                guard enumerator.level == 2, let index = UInt32(item.deletingPathExtension().lastPathComponent),
+                      item.lastPathComponent == "\(index).path" else { throw CoreError.corruptLedger }
+                let scope = item.deletingLastPathComponent().lastPathComponent
+                let relative = String(decoding: try files.read(item), as: UTF8.self)
+                let candidate = try rawURL(relative, in: root, scopeDirectory: scope, index: index)
+                if let entry = try ledger.entry(scopeDirectory: scope, index: index), relative != entry.rawPath {
+                    guard try SHA256.hex(files.read(candidate)) == entry.sha256 else { throw CoreError.conflict }
+                }
+            }
+        }
     }
 
     private func rawLocation(for scope: PageScope, index: UInt32, day: String) throws -> String {
-        let route = root.appendingPathComponent("ledger/locations/\(scope.directoryName)/\(index).path")
+        let route = routeURL(scopeDirectory: scope.directoryName, index: index)
         if try LocalFiles.exists(route) {
             return String(decoding: try files.read(route), as: UTF8.self)
         }
@@ -421,9 +547,15 @@ public final class Archive {
     }
 
     private func rawURL(_ path: String, in root: URL, scope: PageScope, index: UInt32) throws -> URL {
+        try rawURL(path, in: root, scopeDirectory: scope.directoryName, index: index)
+    }
+
+    private func rawURL(_ path: String, in root: URL, scopeDirectory: String, index: UInt32) throws -> URL {
         let parts = path.split(separator: "/", omittingEmptySubsequences: false)
         guard parts.count == 4, parts[0] == "raw", Self.validDay(String(parts[1])),
-              parts[2] == Substring(scope.directoryName), parts[3] == Substring("\(index).page") else { throw CoreError.unsafePath }
+              !scopeDirectory.isEmpty, scopeDirectory.utf8.allSatisfy({
+                  (65...90).contains($0) || (97...122).contains($0) || (48...57).contains($0) || $0 == 45
+              }), parts[2] == Substring(scopeDirectory), parts[3] == Substring("\(index).page") else { throw CoreError.unsafePath }
         let url = root.appendingPathComponent(path).standardizedFileURL
         guard url.path.hasPrefix(root.path + "/") else { throw CoreError.unsafePath }
         try LocalFiles.checkPath(url)

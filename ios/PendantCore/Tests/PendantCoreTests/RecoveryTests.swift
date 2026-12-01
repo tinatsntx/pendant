@@ -190,6 +190,158 @@ final class RecoveryTests: XCTestCase {
         }
     }
 
+    func testRawLayoutMarkerAccessFailurePausesAndCanRetry() throws {
+        let root = try sandbox()
+        let initial = try Archive(root: root, backupRoot: nil)
+        initial.close()
+        let files = LockedLayoutMarker()
+        let archive = try Archive(root: root, backupRoot: nil, files: files)
+
+        XCTAssertEqual(archive.state, .paused)
+        XCTAssertFalse(try LocalFiles.exists(root.appendingPathComponent(".fault")))
+        XCTAssertThrowsError(try capture(archive, index: 0))
+        files.locked = false
+        try archive.setProtectedDataAvailable(true)
+        XCTAssertEqual(archive.state, .ready)
+        try capture(archive, index: 0)
+    }
+
+    func testOwnerRecoversLegacyMarkerFaultAndPreservesEvidence() throws {
+        let root = try sandbox()
+        let archive = try Archive(root: root, backupRoot: nil)
+        try capture(archive, index: 0)
+        let entry = try XCTUnwrap(archive.entries.first)
+        archive.close()
+        let marker = root.appendingPathComponent("ledger/.raw-layout-v2")
+        let fault = root.appendingPathComponent(".fault")
+        let damage = Data("3".utf8)
+        try damage.write(to: marker)
+        try Data("integrity".utf8).write(to: fault)
+
+        let recovery = try Archive(root: root, backupRoot: nil)
+        XCTAssertEqual(recovery.state, .faulted(.integrity))
+        XCTAssertThrowsError(try capture(recovery, index: 1))
+        try recovery.recoverRawLayoutMarker()
+        XCTAssertEqual(recovery.state, .ready)
+        XCTAssertEqual(try Data(contentsOf: marker), Data("2".utf8))
+        XCTAssertFalse(try LocalFiles.exists(fault))
+        let evidence = root.appendingPathComponent("recovery/raw-layout-v2")
+        let incident = try XCTUnwrap(FileManager.default.contentsOfDirectory(at: evidence,
+                                                                            includingPropertiesForKeys: nil).first)
+        XCTAssertEqual(try Data(contentsOf: incident.appendingPathComponent("marker")), damage)
+        recovery.close()
+
+        let reopened = try Archive(root: root, backupRoot: nil)
+        var entries: [LedgerEntry] = []
+        try reopened.forEachEntry { entries.append($0) }
+        XCTAssertEqual(entries, [entry])
+        XCTAssertEqual(try Data(contentsOf: root.appendingPathComponent(entry.rawPath)), synthetic(0))
+        try capture(reopened, index: 1)
+    }
+
+    func testOwnerMarkerRecoveryKeepsFaultUntilEveryRouteVerifies() throws {
+        let root = try sandbox()
+        let current = try scope()
+        let initial = try Archive(root: root, backupRoot: nil)
+        try capture(initial, index: 0)
+        initial.close()
+        let marker = root.appendingPathComponent("ledger/.raw-layout-v2")
+        let damage = Data("3".utf8)
+        try damage.write(to: marker)
+        let badRoute = root.appendingPathComponent("ledger/locations/\(current.directoryName)/0.path")
+        try Data("raw/2026-11-19/\(current.directoryName)/0.page".utf8).write(to: badRoute)
+
+        let archive = try Archive(root: root, backupRoot: nil)
+        XCTAssertThrowsError(try archive.recoverRawLayoutMarker())
+        XCTAssertEqual(archive.state, .faulted(.integrity))
+        XCTAssertThrowsError(try archive.forEachEntry { _ in XCTFail("Faulted archive exposed the ledger") })
+        XCTAssertThrowsError(try capture(archive, index: 1))
+        let evidence = root.appendingPathComponent("recovery/raw-layout-v2")
+        let incident = try XCTUnwrap(FileManager.default.contentsOfDirectory(at: evidence,
+                                                                            includingPropertiesForKeys: nil).first)
+        XCTAssertEqual(try Data(contentsOf: incident.appendingPathComponent("marker")), damage)
+        archive.close()
+        let reopened = try Archive(root: root, backupRoot: nil)
+        XCTAssertEqual(reopened.state, .faulted(.integrity))
+        XCTAssertThrowsError(try reopened.recoverRawLayoutMarker())
+    }
+
+    func testInterruptedMarkerRecoveryResumesWithPreservedEvidence() throws {
+        let root = try sandbox()
+        let initial = try Archive(root: root, backupRoot: nil)
+        try capture(initial, index: 0)
+        initial.close()
+        let marker = root.appendingPathComponent("ledger/.raw-layout-v2")
+        let damage = Data("3".utf8)
+        try damage.write(to: marker)
+        let files = LockedLayoutMarker()
+        files.failMarkerWrite = true
+        let archive = try Archive(root: root, backupRoot: nil, files: files)
+        files.locked = false
+        try archive.setProtectedDataAvailable(true)
+        XCTAssertThrowsError(try archive.recoverRawLayoutMarker())
+        XCTAssertEqual(archive.state, .faulted(.integrity))
+        XCTAssertFalse(try LocalFiles.exists(marker))
+        XCTAssertTrue(try LocalFiles.exists(root.appendingPathComponent(".fault")))
+        archive.close()
+
+        let resumed = try Archive(root: root, backupRoot: nil)
+        XCTAssertEqual(resumed.state, .faulted(.integrity))
+        try resumed.recoverRawLayoutMarker()
+        XCTAssertEqual(resumed.state, .ready)
+        let evidence = root.appendingPathComponent("recovery/raw-layout-v2")
+        let incidents = try FileManager.default.contentsOfDirectory(at: evidence, includingPropertiesForKeys: nil)
+        XCTAssertEqual(incidents.count, 1)
+        let incident = try XCTUnwrap(incidents.first)
+        XCTAssertEqual(try Data(contentsOf: incident.appendingPathComponent("marker")), damage)
+        XCTAssertEqual(resumed.entries.map(\.index), [0])
+    }
+
+    func testMarkerRecoveryDoesNotClearUnrelatedIntegrityFault() throws {
+        let root = try sandbox()
+        let initial = try Archive(root: root, backupRoot: nil)
+        initial.close()
+        let fault = root.appendingPathComponent(".fault")
+        try Data("integrity".utf8).write(to: fault)
+        let archive = try Archive(root: root, backupRoot: nil)
+
+        XCTAssertThrowsError(try archive.recoverRawLayoutMarker())
+        XCTAssertEqual(archive.state, .faulted(.integrity))
+        XCTAssertTrue(try LocalFiles.exists(fault))
+    }
+
+    func testMigrationKeepsCommittedRouteAndBothIdenticalCopies() throws {
+        try assertLegacyDuplicate(earlierBytes: synthetic(0), expected: .ready)
+    }
+
+    func testMigrationFaultsWhenDuplicateDiffersFromCommittedDigest() throws {
+        try assertLegacyDuplicate(earlierBytes: Data("different".utf8), expected: .faulted(.conflictingReplay))
+    }
+
+    private func assertLegacyDuplicate(earlierBytes: Data, expected: ArchiveState) throws {
+        let root = try sandbox()
+        let current = try scope()
+        let initial = try Archive(root: root, backupRoot: nil)
+        try capture(initial, index: 0)
+        let entry = try XCTUnwrap(initial.entries.first)
+        initial.close()
+        let earlier = root.appendingPathComponent("raw/2026-11-16/\(current.directoryName)/0.page")
+        try LocalFiles().writeOnce(earlierBytes, to: earlier)
+        try FileManager.default.removeItem(at: root.appendingPathComponent("ledger/.raw-layout-v2"))
+        let route = root.appendingPathComponent("ledger/locations/\(current.directoryName)/0.path")
+
+        let reopened = try Archive(root: root, backupRoot: nil)
+        XCTAssertEqual(reopened.state, expected)
+        XCTAssertEqual(try Data(contentsOf: earlier), earlierBytes)
+        XCTAssertEqual(try Data(contentsOf: root.appendingPathComponent(entry.rawPath)), synthetic(0))
+        XCTAssertEqual(try Data(contentsOf: route), Data(entry.rawPath.utf8))
+        if expected == .ready {
+            try capture(reopened, index: 0, day: "2026-11-18")
+            XCTAssertEqual(reopened.entries, [entry])
+            XCTAssertFalse(try LocalFiles.exists(root.appendingPathComponent("raw/2026-11-18")))
+        }
+    }
+
     private func assertInvalidRawLayoutMarkerBlocksConflictingReplay(
         makeMarker: (URL) throws -> Void
     ) throws {
@@ -322,6 +474,25 @@ private final class NoReopenFiles: DurableFiles {
 
     func read(_ url: URL) throws -> Data { throw CocoaError(.fileReadNoPermission) }
     func writeOnce(_ bytes: Data, to url: URL) throws { try base.writeOnce(bytes, to: url) }
+    func append(_ bytes: Data, through handle: FileHandle, at url: URL) throws {
+        try base.append(bytes, through: handle, at: url)
+    }
+}
+
+private final class LockedLayoutMarker: DurableFiles {
+    private let base = LocalFiles()
+    var locked = true
+    var failMarkerWrite = false
+
+    func read(_ url: URL) throws -> Data {
+        if locked && url.lastPathComponent == ".raw-layout-v2" { throw CocoaError(.fileReadNoPermission) }
+        return try base.read(url)
+    }
+
+    func writeOnce(_ bytes: Data, to url: URL) throws {
+        if failMarkerWrite && url.lastPathComponent == ".raw-layout-v2" { throw CocoaError(.fileWriteOutOfSpace) }
+        try base.writeOnce(bytes, to: url)
+    }
     func append(_ bytes: Data, through handle: FileHandle, at url: URL) throws {
         try base.append(bytes, through: handle, at: url)
     }
