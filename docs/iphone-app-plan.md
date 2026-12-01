@@ -1,6 +1,6 @@
 # Pendant Keeper: iPhone App Build Plan (Codex builds, Claude reviews)
 
-Revision 2, prepared 2026-11-17 by Claude for Tina. It replaces the 2026-10-30 version. §11 lists what changed and why.
+Revision 2, prepared 2026-11-17 by Claude for Tina and refreshed 2026-12-01. It replaces the 2026-10-30 version. §11 lists what changed and why.
 
 **Roles**
 - **Codex** writes the app code, using its iOS skills and plugins. I haven't verified those; Tina reports that Codex has them.
@@ -16,33 +16,38 @@ Evidence labels used below:
 
 ---
 
-## 0. Where things stand on 2026-11-17
+## 0. Where things stand on 2026-12-01
 
-- **M0 is merged.** `PendantCore` is on `main` at `e893dc9` (PR #1). The CI check passed; Codex reports 24 tests. Tina had it merged before Claude's review, as a one-time exception. I have since read all of the M0 source. Nothing in it can encode an ACK or a destructive command, and nothing links a network library. Its storage layer would stop working on an iPhone, for the reasons in §2.1; fixing that is the new milestone **M0.1**. The line-by-line check of M0's protocol citations against the pinned Omi and pendant-cli files is still owed, and is due before M2.
-- **Phase 0, the archive, is not verified, and it is the only work with a deadline.** Tina's email of 2026-10-01 gives 2026-12-01 as the end of service, which is 14 days away. The export downloads that were blocked on 10-30 had links expiring about Nov 5–6. On 11-17 neither folder the README uses (`C:\Users\mstin\LimitlessArchive`, `C:\Users\mstin\pendant-reports`) existed on this PC. I checked folder names only and searched no further, so an archive may exist somewhere else.
-- **Still unknown:** the Mac model and macOS version, the iPhone model and iOS version, and the signing choice.
+| Milestone | Status and evidence |
+|---|---|
+| **M0** | [E] Merged in [#1](https://github.com/tinatsntx/pendant/pull/1) at [`e893dc9`](https://github.com/tinatsntx/pendant/commit/e893dc96dc4df5022d49bddab60022d46c857975). CI passed and the PR reports 24 Swift tests. Tina approved a one-time merge before Claude's review. The post-merge storage findings are in §2.1 and the [M0 review packet](m0-review.md). |
+| **M0.1** | [E] Merged in [#3](https://github.com/tinatsntx/pendant/pull/3) at [`0b6c622`](https://github.com/tinatsntx/pendant/commit/0b6c6223b1b36c99594089a306827a32745a1992). The PR and passing Linux CI cover kernel-lock release, interrupted writes and ledger recovery, protected-file pause, and scoped receipt validation. The pass list is empty and ACK remains compiled out. |
+| **M1** | [E] Merged in [#4](https://github.com/tinatsntx/pendant/pull/4) at [`14bfe49`](https://github.com/tinatsntx/pendant/commit/14bfe49b2b6a0e91c6b283249377f28406e3b674). The signed build at [`37f55b2`](https://github.com/tinatsntx/pendant/commit/37f55b27f4c9e79a21db01d45b2d5d86fdec66ca) passed both protection-class trials, ten interruption trials, and the `bluetooth-central` provisioning launch on the iPhone on Nov 20. All four wired USB exports passed full SHA-256 verification. Bluetooth stayed inactive. The [M1 runbook](../ios/PendantKeeper/README.md) gives the acceptance criteria. |
+| **M2** | [E] The signed build at [`27045c4`](https://github.com/tinatsntx/pendant/commit/27045c4bf5ba682fd8f93162a0b0d3efca6ff7ee) reached the Pendant through the existing iPhone connection on Nov 20. Both completed runs were partial: Battery Level was readable, Device Information was absent, and both disconnects were confirmed. See the [protocol audit and trial report](https://github.com/tinatsntx/pendant/blob/24bcff5d8c5a3736dc5bfb9029dbc7dd3f163d4c/docs/m2-protocol-review.md). `ios/m2-probe` at [`24bcff5`](https://github.com/tinatsntx/pendant/commit/24bcff5d8c5a3736dc5bfb9029dbc7dd3f163d4c) is open in [#6](https://github.com/tinatsntx/pendant/pull/6) and has yet to merge to `main`. |
+| **M3** | [E] [#5](https://github.com/tinatsntx/pendant/pull/5) is open and stacked on `ios/m2-probe`. Two independent downloads on Nov 20 matched all 13 pages. Both USB copies decoded to identical playback. After SIGKILL, the recovery build retrieved all 13 twice on the first relaunch. The [trial report](https://github.com/tinatsntx/pendant/blob/aabc2def32603e2e0faa49894c2f19653dc3b3e1/docs/m3-iphone-trial.md) records the physical builds [`60443bc`](https://github.com/tinatsntx/pendant/commit/60443bc9638e04b876101548089c640534c8914e) and [`00d8ae4`](https://github.com/tinatsntx/pendant/commit/00d8ae4933f891c4360682cf0b035a608e9d7b3e). The later PR head [`aabc2de`](https://github.com/tinatsntx/pendant/commit/aabc2def32603e2e0faa49894c2f19653dc3b3e1) adds recovery when batch stop is unconfirmed and has [synthetic CI evidence](https://github.com/tinatsntx/pendant/actions/runs/44865661743). The remaining M3 acceptance work and the M4 blocker are in §4. |
 
 **Order of work**
-1. Phase 0 (§0.1). Tina's time goes here first.
-2. M0.1 and the M0 protocol review. Neither needs a Mac or a device, so both can run now.
-3. M1, once the Mac and iPhone facts are known.
-4. Nothing touches the Pendant until Phase 0 is verified.
+1. Phase 0 (§0.1). Confirm account access and reconcile the official archive first. [U] The repository does not establish current full coverage, two verified copies of the final top-up, or a final sync after Nov 20.
+2. Finish review of #6 and verify the scope of the M0 protocol review (§5). Obtain Tina's merge approval for #6, then retarget #5 to `main` and recheck the review and CI on the resulting stack before seeking approval for #5.
+3. Work on the offline M4 preparation while those reviews run. Keep ACK compiled out until all §4.1 gates are met. M5 follows M4 and M6 follows M5 (§4.2).
 
-**There is no need to rush a device test in before the cutoff.** The cutoff ends the cloud, so only the exports depend on it. After a verified final sync nothing irreplaceable is on the Pendant, and the risk that our app and the official app interfere with each other goes down once the official app has nothing to upload to. What the cutoff does take away is the official app as a fallback, which is why the final sync and the decision in §0.1 step 4 matter.
+**The service clock applies to official recovery.** [E] The public announcement says existing Pendant customers are supported “throughout 2026” ([continuity plan](pendant-plan.md#21-limitless-service-and-export)). [I] That leaves about 30 days from Dec 1 to the Dec 31 planning horizon. The continuity plan also records Tina's earlier account email giving Dec 1. [U] The effective cutoff and timezone for this account are unconfirmed. Start the service-dependent work immediately if access still works. Treat Dec 31 as the planning horizon, subject to any earlier account-specific limit.
 
-### 0.1 Before the service ends (Tina: exports and look-only checks)
+### 0.1 December targets for the official archive (Tina)
 
-1. **Export everything again and verify it.** Request each month through the in-app export with audio included, and run `api_export.py` alongside it. Verify each download with `archive_verify.py scan`. Copy to two encrypted drives that are not the C: drive, and run `check-copy` on each. Aim to have every month verified by **Nov 24**.
-2. **Final sync and top-up on Nov 28–29.** Confirm the Limitless app shows nothing waiting, then run the API export with `--recheck-empty --settle-hours 0` and verify it. Treat **Nov 30** as the last day anything works, because the email does not state a time zone.
-3. **Record what only the official app and the iPhone can show**, by screenshot:
-   - the Pendant firmware version in the Limitless app;
-   - where the Pendant and the Limitless app appear in iPhone Settings: in Bluetooth's device list, under Privacy & Security → Bluetooth, or in an Accessories list. This shows how the Limitless app paired, which decides how our probe should connect (§3.5).
-4. **Decide what happens to recordings after the final sync** (§9). Anything recorded after it exists only on the Pendant. If the Pendant encrypts to a Limitless key [U], that audio may never be readable by anyone.
-5. **Do not** tap "Forget This Device" for the Pendant, uninstall the Limitless app, or reset the Pendant. Any of these can force a factory reset later (rule 10).
+| Target | Work |
+|---|---|
+| **Dec 1** | Check account access and read the latest account-specific notice. If access is already gone, record what could not be recovered and verify the copies already held. Preserve the existing pairing and the installed Limitless app. |
+| **Dec 1–7** | While access works, sync pending recordings through Limitless and record the queue status and app-reported firmware. Request missing or suspect date ranges with audio included. Fetch a GET-only API top-up if already approved and available. Keep the source exports and manifests. |
+| **Dec 8–20** | Reconcile date coverage, record gaps and decode failures, and retry missing ranges while official recovery is still available. Run `archive_verify.py scan`, then verify two independently recoverable encrypted copies with `check-copy` and restore-test them. Repeat the top-up while access works. |
+| **Dec 21–27** | Aim to finish the final official sync and export in this window, or sooner if the account notice requires it. Record the observed queue status, verify the final top-up on both copies, and decide whether to keep recording afterward (§9). |
+| **Dec 28–30** | Leave time for failed exports, gaps and restore checks if access remains. Dec 31 is the public end-of-year planning horizon. The last usable day and the post-cutoff app behavior remain [U]. |
+
+Official sync, in-app export, API retrieval and official recovery of any opaque or encrypted recordings must happen while the relevant service path works. Local archive verification and restore, the USB receipt/replay work, and the M4–M6 engineering can continue offline. A clean M4 window may be easier to establish while the official fallback is available [I]. M4 still needs fresh evidence of the Pendant's oldest retained page (§4.1).
 
 ### 0.2 The one-paragraph version
 
-`PendantCore` is a small Swift package with no Apple-only code and no network access. It holds the Pendant protocol encoder and decoder, a raw-page archive, a ledger, and the **contiguous-verified ACK boundary**: an acknowledgment, which frees the Pendant's copy of the audio, is allowed only up to the highest page below which every page has been saved, verified and copied off the phone. Its first version is merged. M0.1 makes its storage survive what an iPhone does to apps: kills, locks and restarts. Codex then wraps it in a SwiftUI app. The **first device build is a probe that writes nothing**, checking whether the app can reach the Pendant through the iPhone's **existing** pairing, which might avoid a reset entirely. Downloading, deleting, background reliability, transcription and search come one gated milestone at a time, each tested with synthetic speech. Claude reviews every PR and does the final build, test and audit on the Mac.
+`PendantCore` is a small Swift package with an iOS file-protection helper and no network access. It holds the protocol reader and encoder, the raw-page archive and ledger, and the **contiguous-verified ACK boundary**. An acknowledgment frees the Pendant's copy, so the boundary can advance only through pages saved, verified and copied off the phone. M0.1 and the M1 SwiftUI shell are merged. The separate M2 probe has read metadata through the existing iPhone pairing, and M3 has recovered a bounded recording after an interruption. The next gate is proving a clean cumulative range and its independent copy before any deletion trial. Background reliability, transcription and search follow in separate milestones. Claude reviews each milestone PR and does the final build, test and audit on the Mac.
 
 ---
 
@@ -88,25 +93,25 @@ Evidence labels used below:
 
 | Topic | Status |
 |---|---|
-| End of service | [E] Tina reports an email from Limitless dated 2026-10-01 giving 2026-12-01; I have not seen it, and the time zone is unknown. [E] Public pages still say support continues "throughout 2026". A web search on 11-17 found no public page naming Dec 1. Plan to Nov 30 |
-| After the cutoff | [U] What the Limitless app does once its service is gone. If it still connects, it might download and ACK pages into an app that can no longer upload them. Observe before M3 |
+| End of service | [E] The public commitment runs through 2026. The continuity plan records Tina's report of an October 1 account email giving December 1. [U] Account access on December 1, the applicable cutoff and its timezone. See §0.1 |
+| After the cutoff | [U] Whether Limitless can still connect, download or ACK once its service is gone. It stayed closed for M3. Preserve the pairing and verify the behavior before daily use |
 | BLE service / write / notify | [E] `632de001` / `632de002` / `632de003` `-604c-446b-a80f-7963e950f3fb`, plus the standard Battery (0x180F) and Device Information services |
 | Framing | [E] Protobuf wrapper `{1 index, 2 seq, 3 num_frags, 4 payload}`, reassembled by index and sequence. Commands carry `RequestData` in field 30. Omi's Swift encoder: `app/ios/Runner/Limitless/LimitlessProtocol.swift:86-126` |
 | Non-deleting commands | [E] SetCurrentTime = 6, DownloadFlashPages = 8 `{1: batch, 2: realtime}`, GetDeviceStatus = 21 (oldest/newest page, free/total pages). **6 and 8 still change device state** (clock, mode), so they are "non-deleting", not "read-only" |
-| Storage page | [E] A storage buffer carries session (2) and index (5) fields (`LimitlessProtocol.swift:228-229`). The two codebases disagree on the audio subfields: Omi finds frames by their first byte (`:426`), pendant-cli uses explicit fields 4/5. **Raw pages must be archived, not just the extracted frames.** [U] Which framing real pages follow |
-| Page length | [U] Omi's two constants contradict each other: `framesPerFlashPage = 8` and `secondsPerFlashPage = 1.4` (`app/lib/services/wals/wal.dart:13-14`, read 11-17), yet 8 frames of 20 ms is 0.16 s. Nothing may depend on page length until M3 measures it. It decides how many files a day of audio makes |
-| Audio | [E] Opus, 16 kHz mono, 20 ms frames. M0 checks only that a packet's first byte looks like such a frame; no decoder has run |
-| Bonding | [E] Required; the Pendant keeps **one bond at a time**. A new host needs the bond cleared on the Pendant, and pendant-cli documents only a factory reset for that. [I] The iPhone's bond is held by the system, not by one app, so a second app on the **same iPhone** might use it with no reset. Untested; this is M2's question |
+| Storage page | [E] A storage buffer carries session (2) and index (5) fields (`LimitlessProtocol.swift:228-229`). The two codebases disagree on audio extraction: Omi finds frames by their first byte (`:426`), pendant-cli uses explicit fields 4/5. M3 saved the full storage buffers within its test window and verified their hashes before comparing playback. [U] Full framing and page-class coverage beyond that window |
+| Page length | [U] Omi's `framesPerFlashPage = 8` and `secondsPerFlashPage = 1.4` do not agree (`app/lib/services/wals/wal.dart:13-14`, read 11-17). M3 measured 17.74 s across a 13-page recording window. The report does not establish a fixed page length, sustained rate, or files per day |
+| Audio | [E] The source references describe Opus, 16 kHz mono, 20 ms frames. M3's two USB captures decoded to the same 283,840 mono PCM samples at 16 kHz. [U] A recorded per-page libopus attestation and framing evidence suitable for advancing the boundary |
+| Bonding | [E] The pinned sources describe one bond at a time. M2 read standard metadata and M3 downloaded a bounded recording window through the existing pairing on the same iPhone. [U] What the first M2 prompt was, and what a different host or AccessorySetupKit migration would do to this bond |
 | AccessorySetupKit (ASK) | [E, read 11-17] An ASK app gets no Bluetooth permission prompt, and its `CBCentralManager` reports powered-on only when the app has paired accessories and returns only those in scans. The picker finds accessories by service UUID or company ID in their advertisement. Apple documents a one-time migration for an accessory the app already manages through CoreBluetooth, using the peripheral's identifier; a `CBCentralManager` must not be created before that migration finishes. [U] Whether an accessory bonded through another developer's app can be added by picker or migration; what removing an ASK accessory does to the bond. See §3.5 |
 | iOS background | [E, read 11-17] TN3115 (updated 2025-09-15 for iOS 26): an app is relaunched "if and only if" it is waiting on a specific Bluetooth event that then occurs. Relaunched after: removal from memory, a crash, a restart (with a passcode, not until the first unlock). Not relaunched after: a force-quit, or Bluetooth switched off in Settings. Relaunched after a Control Center Bluetooth toggle, but from iOS 26 only for ASK apps. The force-quit row also cites that ASK note without explaining it [U]. No timing guarantee |
 | Files while locked | [E, read 11-17] `completeUnlessOpen`: a file can be created while locked, but once closed it cannot be opened again until unlock; a file opened while unlocked stays usable. `completeUntilFirstUserAuthentication` (the iOS default): usable any time after the first unlock following a restart. The 10-30 plan named the first class without working through what it forbids. See §3.2 |
-| Durable writes on Apple systems | [I, from Apple's fsync man page, not re-read] `fsync` does not force data onto the flash; `F_FULLFSYNC` does. M0 uses `fsync` only |
-| Signing | [E, read 11-17] Free account: 10 App IDs and 3 devices, each expiring after 7 days; 3 apps per device; profiles expire 7 days after issue. "More advanced app capabilities" need the paid program. [U] Whether the `bluetooth-central` background mode and the ASK keys work on a free team; M1 tests it |
-| Xcode | [E, read 11-17] Xcode 27.0–27.2 need macOS Tahoe 26.6+ and install on devices with iOS 17+. Xcode 26.4–26.6 need macOS Tahoe 26.2+. Xcode 26.3 runs on macOS Sequoia 15.6+. The 26.x versions list "iOS 15 or later". [U] Whether a 26.x Xcode can install on an iPhone running iOS 27; Tina's Mac, macOS and iOS versions |
+| Durable writes on Apple systems | [E] M0.1 uses `F_FULLFSYNC` on Darwin ([#3](https://github.com/tinatsntx/pendant/pull/3)). [U] Physical power-loss durability, which needs separate evidence from a process kill |
+| Signing | [E] Signed M1 Debug and Provisioning builds ran on Tina's iPhone, and the Provisioning report listed `bluetooth-central`. M2 also ran signed. [U] Personal Team versus paid team, renewal and expiry behavior, and AccessorySetupKit provisioning. The signing selection stays local ([M1 runbook](../ios/PendantKeeper/README.md#signing-and-installation)) |
+| Mac and iPhone | [E] The M1 trials used macOS 26.6.2 and Xcode 26.6 (17F113), an iPhone 17 simulator on iOS 26.5, and the physical iPhone 16 Pro on iOS 27.3 ([#4](https://github.com/tinatsntx/pendant/pull/4)). [U] Exact Mac hardware model |
 | Encryption | [U] Pending pages may be encrypted to a Limitless key. Preserve them through the official sync before any transition. If M3 finds encrypted pages, see §4 |
-| Pendant firmware | [U] pendant-cli was tested only on v1.1.20 |
+| Pendant firmware | [E] Limitless displayed `v1.1.20` in both completed M2 runs, and the M3 report identifies the tested model as `LS-PT-01`. [U] Independent firmware readback. M2's standard Device Information service was absent |
 
-**Minimum iOS target:** iOS 18, because AccessorySetupKit requires it. [U] If Tina's iPhone is older, Milestone 1 must say so before going further.
+**Minimum iOS target:** iOS 18, because AccessorySetupKit requires it. [E] The iOS 27.3 trial phone already meets this target.
 
 ### 2.1 What the post-merge read of M0 found
 
@@ -199,7 +204,7 @@ Recovery rules:
 
 `completeUnlessOpen` lets the app add and verify new pages while the phone is locked, but it cannot reopen anything already closed. So until Tina next unlocks the phone there is no boundary check, no recovery after a background relaunch, and no overnight transcription. With the default class all of that works while locked. The price is weaker protection: on a phone that has been unlocked once since its last restart, the files can be decrypted while it is locked, which is how most apps' data is stored.
 
-**Recommendation: the default class (`completeUntilFirstUserAuthentication`) for the archive.** The design then has one behaviour instead of two, and overnight transcription stays possible. M0.1 makes the class a single setting and makes the write path correct for either. M1's locked-phone test runs under both, so Tina decides on measurements (§9). If recordings may include material with its own handling rules, such as work conversations, that weighs toward the stricter class and its costs.
+**Recommendation: the default class (`completeUntilFirstUserAuthentication`) for the archive.** The design then has one behaviour instead of two, and overnight transcription stays possible. [E] M1 measured both classes. The default allowed 15 commits after lock and a fresh closed-page read. `completeUnlessOpen` allowed 27 commits and denied the fresh read. Both archives were ready after unlock. The later M3 PR head `aabc2de` sets `CompleteUnlessOpen` on capture files and was verified with synthetic inputs. [U] Tina's production choice (§9). Recordings with separate handling rules weigh toward the stricter class and its costs.
 
 ### 3.3 What counts as the second copy
 
@@ -209,21 +214,21 @@ The agreed rule is that a page can be ACKed only when it is verified on two copi
 - **The boundary** is the highest contiguous index that is verified on the phone **and** covered by a receipt.
 - **The Pendant is the slack.** It holds about 35 hours of speech [E help page], so an export is needed every few days, not every day. The app shows how full the Pendant is and how long since the last receipt, and alerts below a free-page threshold. It never ACKs without a receipt by itself.
 
-The alternative is phone-only ACK: after an ACK the phone holds the only copy, and losing the phone loses everything since the last export. I recommend receipts. They are the rule already agreed, and they cost a cable export every few days. Tina decides before M4 (§9). The receipt support in `archive_verify.py` is PC-side work for Claude's side, due before M4.
+The two-copy rule is already agreed. [E] M0.1 validates a scoped receipt against every original raw page. The [receipt format](../ios/PendantCore/README.md#preservation-and-recovery) is documented. [U] Tina's approval of the cable-receipt workflow and exact off-phone destination (§9). The PC-side generator and end-to-end receipt round trip are due before the M4 trial. If a receipt is unavailable, the boundary stays blocked.
 
 ### 3.4 Pages that are not audio
 
 M0 passes only pages classed as audio. The agreed rule let other pages pass once they were preserved and classified. Without that, one odd page stops ACK forever (finding 6).
 
-- M3 produces a census of every page class seen on the real device, with counts and examples, from a synthetic recording.
+- The M3 report covers one bounded recording. The complete census of observed page classes, with counts and examples from synthetic recordings, is still due before an M4 deletion trial [U].
 - A class joins the pass list only through a reviewed code change that names the class, cites the M3 evidence and records Tina's approval. A pass-listed page still needs its raw bytes verified on both copies.
 - Never on the pass list: a page that looks encrypted, a malformed page, or a gap.
 - If such a page turns up in daily use, the app stops ACKing, says which page and why, and keeps downloading and archiving the pages above it.
 
 ### 3.5 How the app reaches the Pendant
 
-- **M2 to M4 use classic CoreBluetooth, with no AccessorySetupKit.** The app asks for the ordinary Bluetooth permission and finds the Pendant with `retrieveConnectedPeripherals(withServices:)`, which can return peripherals that other apps have connected [I, Apple's reference, not re-read], or with a short scan. Nothing about the system's pairing record changes.
-- **AccessorySetupKit comes at M5, by migration.** Apple's documented route for an app that already manages an accessory through CoreBluetooth is a one-time migration using the peripheral's identifier [E]. It is M5's first step and needs its own approval, because it is the first step that changes how iOS records the accessory.
+- **M2 to M4 use classic CoreBluetooth, with no AccessorySetupKit.** [E] Both completed M2 trials used `retrieveConnectedPeripherals(withServices:)` to reach the already-connected Pendant, and M3 used the existing pairing. The probe also has a short scan fallback. Keep the bond in place and stop if iOS asks to pair. The first M2 run ended before device selection, and the prompt the operator reported accepting is unidentified [U].
+- **AccessorySetupKit comes at M5, by migration.** Apple's documented route for an app that already manages an accessory through CoreBluetooth is a one-time migration using the peripheral's identifier [E]. It needs its own approval. M2 and M3 used separate test targets, so the intended daily app's ability to migrate this accessory under its own identity remains [U].
 - **Why not AccessorySetupKit first.** An ASK app can see only accessories added through its picker [E]. The picker finds accessories by their advertisement [E], and whether a Pendant that is already connected to this phone advertises at all is [U]. What the picker's pairing step does to an existing bond is [U], and so is what removing an ASK accessory does to it. With one bond and a factory reset as the only documented way back, those unknowns should not be the first thing tried.
 - **The cost of waiting.** From iOS 26, a non-ASK app is not relaunched after a Control Center Bluetooth toggle [E TN3115]. That matters for all-day use (M5). It does not matter for M2–M4, which Tina runs with the app open.
 
@@ -235,16 +240,30 @@ Each milestone ends with a PR that Claude reviews.
 
 | # | Milestone | Needs | Done when (acceptance tests) | Stop if |
 |---|---|---|---|---|
-| **M0** ✔ | `PendantCore` package and tests | Done | Merged at `e893dc9`. Protocol-citation review still owed (before M2) | n/a |
-| **M0.1** | Storage that survives a phone (findings 1–6 and 8) | **Nothing.** Linux CI; no Mac | §3.1–§3.4 implemented in `PendantCore`. **Real-kill test:** a child process captures synthetic pages and is killed with SIGKILL at random points, 1,000 times; every reopen succeeds with no manual step, no verified page is lost, and the boundary never passes an unverified page. **Cannot-reopen test:** with reopening closed files made to fail, capture of new pages continues and everything else pauses without a fault. **Scale test:** 1,000,000 ledger entries with bounded memory. Second-copy evidence accepts a backup folder or receipts, and with neither the boundary is blocked with a stated reason. The pass list exists and is empty. ACK is still compiled out | Any recovery path deletes or overwrites bytes |
-| **M1** | iOS app shell, plus storage tests on the iPhone with no Pendant | Mac on; signing chosen; iPhone model and iOS version known; M0.1 merged | `xcodebuild test` is green. The app launches on Tina's iPhone with BLE code present but **inactive**. The network-linkage test passes. Three tests with synthetic pages and no Bluetooth: **(a) locked phone**, under each protection class: capture runs past the moment iOS reports protected data unavailable, and each step's result is recorded; behaviour matches §3.2 and nothing faults. **(b) kill:** force-quit and Xcode-stop mid-capture, ten times; the app reopens its archive unaided and the exported archive passes `archive_verify.py scan` on the PC. **(c) provisioning:** whether a build with the `bluetooth-central` background mode installs under free signing | iOS older than 18, or no Xcode that both runs on her Mac and supports her iOS |
-| **M2** | **Probe build (test T-C)**: is there a reset-free route? | Phase 0 verified, with two off-drive copies; the last official sync showed nothing pending; the M0 protocol review is done; Tina's explicit approval | A separate build: classic CoreBluetooth only, no ASK keys, download and ACK **compiled out**. It looks for the Pendant among already-connected peripherals, then scans for up to 30 s. It reads Battery and Device Information, logs the firmware version, the service list and the advertisement contents if seen, then disconnects. It writes to no characteristic. Optionally, with a second approval and the Limitless app not running, it sends GetDeviceStatus (21) once. The result is written up: works / doesn't / partly | A pairing request appears (cancel it: iOS is trying to make a new bond). The connection disrupts the official app. Anything unexpected. Stop and report |
-| **M3** | Non-deleting download (test T-D) | M2 result plus Tina's transition decision. If M2 failed, this is where the reset question arises: **Tina decides**, after preservation. The Limitless app is kept from connecting by a reversible step Tina approves | Synthetic speech recorded offline. Two downloads **without ACK** give identical raw-page hashes. Killing the app mid-download, five times, loses zero pages; the archive reopens unaided and the exported archive passes the verifier. **Decode:** every extracted packet decodes with libopus without error; the exported Ogg passes a full decode on the PC; decoded length equals frames × 20 ms; Tina hears the script. **Census:** counts of every page class; which framing real pages follow; frames per page, seconds per page, pages and bytes per hour; download speed; what session and index do across a reconnect | The second download is missing pages (downloading itself destroys data). Any page is encrypted. Pages match neither framing. Stop, measure, report |
-| **M4** | Gated ACK (test T-E) | M3 passed; the second-copy rule chosen and built (§3.3); the pass list approved (§3.4); eligibility requires a libopus decode; Tina approves enabling ACK | Synthetic pages only, phone unlocked. The whole range is re-verified immediately before sending. The first ACK covers a short range. Free pages go up by the expected amount. Pages above the boundary are still delivered; nothing below it is redelivered. Five cycles, including one with the receipt withheld, where the boundary must not move | Any ACK covers a page that is unverified or has no receipt. Free pages change by an unexpected amount |
-| **M5** | All-day reliability | M4; approval for the AccessorySetupKit migration | First the one-time ASK migration, confirming the connection still works and no pairing request appears. Then Iris's matrix: 1 h, then 8 h locked-phone runs; 5 range-loss and reconnect cycles; force-quit, restart, Control Center and Airplane Mode cases (TN3115); full disk; low battery. Capture pauses and resumes across lock and unlock with no fault. Thirty days of synthetic pages on the phone: launch time, memory and boundary time measured, and raw-page packing decided from M3's page length. Storage-pressure alerts fire. With free signing, an expired profile loses nothing. Every gap is accounted for. Battery is measured and reported, **not promised** | Silent loss, or unexplained gaps. The migration asks to pair |
-| **M6** | Transcribe, search, export | M5 | WhisperKit with a bundled model, run while charging. With the stricter protection class, transcription runs only while the phone is unlocked. Word error rate on the synthetic script is reported. Search returns a known phrase and jumps to within ±2 s of it. A day exported to the PC passes `archive_verify.py scan` | Thermal or battery cost is unacceptable, or any network access is detected |
+| **M0** ✔ | `PendantCore` package and tests | Merged | [E] PR #1, `e893dc9`. The M2 source audit covers the pinned protocol sources. [U] Whether the full citation review required by rule 9 has been signed off (§5) | n/a |
+| **M0.1** ✔ | Storage that survives a phone (findings 1–6 and 8) | Merged | [E] PR #3, `0b6c622`. Linux CI exercises recovery with 1,000 process kills. The receipt validator and empty pass list are in place. [U] A documented 1,000,000-entry scale result. The PC-side receipt generator and physical power-loss evidence are still open | Any recovery path deletes or overwrites bytes |
+| **M1** ✔ | Offline iPhone shell and synthetic storage trials | Merged | [E] PR #4, `14bfe49`. Both file-protection trials, all ten interruptions, the signed Provisioning launch and four verified USB exports are recorded. [U] The signing team and renewal behavior | The app needs a device and signing path that can reproduce the run |
+| **M2** | **Read-only probe (T-C)** | Before a repeat: verified Phase 0, protocol citation review (§5), preserved pairing and Tina's explicit approval | [E] Tested on Nov 20, PR #6 open. The separate build used classic CoreBluetooth and an already-connected route in both completed trials. Both were partial. Characteristic writes, proprietary status, download and ACK were absent. [U] The first prompt and the 77% versus 100% battery discrepancy in the charger trial | Unexpected prompt, changed pairing or disruption to the official connection. Stop and report |
+| **M3** | **Non-deleting download (T-D)** | M2 review and merge. Tina approves each further hardware run and how Limitless is kept closed for it | [E] PR #5 records two identical downloads and offline playback, plus two qualifying interruption trials. The first run needed a second relaunch after timeout. The recovery build fetched all 13 pages twice in nine seconds on the first relaunch. [U] Five mid-download kills on the candidate build, full exported Ogg and per-page libopus evidence, full page-class and framing census, sustained download and page rates, and session/index behavior beyond the recorded reconnects | Missing pages on repeat, encrypted pages, unknown framing, or an unconfirmed stop that does not preserve recovery state |
+| **M4** | **Gated ACK (T-E)** | M3 gates closed, a clean oldest-to-boundary range, two verified copies, positive decode evidence and Tina's explicit approval (§4.1) | Synthetic pages only, phone unlocked. Re-verify the whole range before the first short ACK. The free-page change matches the expected count, pages above the boundary are still delivered, and ACKed pages do not return. Five cycles, including one with the receipt withheld and no boundary movement | Any unverified predecessor, missing receipt, uncertain range, unexpected free-page change or lost item above the boundary |
+| **M5** | All-day reliability | M4 and separate approval for AccessorySetupKit migration | Verify the existing bond still works after migration. Run 1 h then 8 h locked, five range-loss and reconnect cycles, force-quit, restart, Control Center and Airplane Mode cases, full disk, low battery, storage alerts and signing interruption. Capture pauses and resumes across lock and unlock when required, without a fault. Measure launch time, memory and boundary latency with 30 days of synthetic pages. Account for every gap and report measured battery life | Silent loss, unexplained gaps, or a pairing request during migration |
+| **M6** | Transcribe, search, export | M5 | Bundle WhisperKit's model and tokenizer. Process while charging, and only when unlocked if the stricter protection class is used. Report word error rate on the synthetic script. Search jumps to within ±2 s of a known phrase. Verify a day's PC export with `archive_verify.py scan` | Unacceptable thermal or battery cost, or any network access |
 
-**If M3 finds encrypted pages.** Our app cannot read them, and rule 2 forbids the one command known to change the Pendant's key. The choices then are a factory reset, which probably clears the key [U] and wipes the Pendant, or a separately reviewed exception to rule 2 that sets a key Tina owns. Neither happens without a new written proposal and Tina's decision.
+### 4.1 M4 needs a clean cumulative window
+
+[E] The final M3 trial reported oldest page **2610595** and captured synthetic test pages **2610599–2610611**. M3 discarded **2610595–2610598** in memory. A cumulative ACK through 2610611 would also cover those four unverified pages. The M3 window cannot serve as a synthetic-only deletion trial. See the [M3 trial report](https://github.com/tinatsntx/pendant/blob/aabc2def32603e2e0faa49894c2f19653dc3b3e1/docs/m3-iphone-trial.md#implication-for-m4).
+
+Before Tina approves an M4 test, review a procedure to establish a fresh window whose device-reported oldest page is the first verified synthetic page. While the official sync still works, it can preserve older recordings. [U] Whether it clears all predecessors or enables a clean window. Verify the actual oldest page and the scope of the contiguous range at the trial. If predecessors remain unverified, keep ACK compiled out and continue with non-deleting capture or synthetic replay. Preserve the existing pairing throughout.
+
+The receipt must cover the full candidate range from the oldest page. Positively decode each audio page with libopus, and require separate approval for any verified non-audio class. The approved pass list stays empty until that approval. Refresh status and re-verify the original raw bytes, the held copy and the evidence immediately before any approved send. A gap, prior page, unknown epoch, missing receipt or failed decode blocks the trial.
+
+### 4.2 Next steps for M4–M6
+
+1. **M4, start offline in December.** Prepare the PC receipt generator, USB export/import round trip, synthetic replay and fault tests for the four-page predecessor case, and Tina's trial script. Close the remaining M3 evidence items and obtain Tina's clean-window and ACK approvals before the physical trial. If the clean window is still unproven when official service ends, continue non-deleting work offline.
+2. **M5, after M4.** Confirm which app identity will migrate and how the existing pairing will be preserved. Get Tina's approval for migration and the reliability runs. Use the matrix above and decide daily file packing, alerts and signing renewal from those measurements. An absent receipt blocks ACK. The 30-day storage load is synthetic and the reliability work can extend into 2027.
+3. **M6, after M5.** Confirm Tina's transcription schedule, retention and backup choice. Benchmark bundled offline transcription, time-linked search and a full export/restore. Local processing of preserved recordings and app exports can continue after the service horizon.
+
+**If encrypted pages appear.** Preserve the raw bytes and block the boundary. Use official sync for recovery while it remains available. [U] Later recovery without Limitless. Any change to the pairing, firmware or key would require a separate written proposal and Tina's explicit decision outside this plan.
 
 **Daily-use claim:** only after N consecutive days with page continuity of at least 99.9%, zero unverified ACKs, and every receipt passing the verifier. Tina chooses N.
 
@@ -253,7 +272,7 @@ Each milestone ends with a PR that Claude reviews.
 ## 5. How Codex and Claude work together
 
 - **Repository:** `tinatsntx/pendant` (private), under `ios/`. One branch per milestone (`ios/m0.1-storage`, `ios/m1-shell`, …). Codex opens a PR per milestone and does not merge it.
-- **The review gate** is rule 9. M0 went in under the exception, so one post-merge item is open: Claude's check of M0's protocol citations against the pinned sources, due before M2.
+- **The review gate** is rule 9. M0 went in under the exception. [E] The [M2 source audit](https://github.com/tinatsntx/pendant/blob/24bcff5d8c5a3736dc5bfb9029dbc7dd3f163d4c/docs/m2-protocol-review.md) compares M0 and M0.1 with both pinned sources. [U] A recorded independent line-by-line sign-off. Confirm its scope before approving a dependent merge.
 - **CI:** the GitHub Actions workflow runs `swift test` and the API checks on Linux for `PendantCore`. Private repositories get a limited free allowance of Actions minutes. iOS builds run on the Mac, not in CI, unless Tina later chooses a hosted macOS runner (a cost category).
 - **Claude's review of each PR** can be done from Windows: it is a code read, plus running the tests if Swift is available.
 - **The final review on the Mac** (§8) adds the build, on-device synthetic tests and the audits that need Xcode.
@@ -263,7 +282,7 @@ Each milestone ends with a PR that Claude reviews.
 
 ## 6. Copy-ready Codex prompts
 
-### Prompt for M0.1 (can start now)
+### Archived prompt for M0.1 (merged)
 
 > Continue in the private repo `tinatsntx/pendant`. Work on branch `ios/m0.1-storage` from `main` and open a PR when done; do not merge it. Read `docs/iphone-app-plan.md` (revision 2) first. §1 is mandatory. §2.1 lists the findings to fix, and §3.1–§3.4 specify the behaviour. Change only `ios/PendantCore`, its tests and its CI workflow.
 >
@@ -284,7 +303,7 @@ Each milestone ends with a PR that Claude reviews.
 >
 > Do not add an ACK encoder. No network code, no dependencies, no real audio, no device interaction. Finish with the PR description containing the §7 checklist with each item answered.
 
-### Prompt for M1 (needs the Mac facts and the signing choice)
+### Archived prompt for M1 (merged)
 
 > Continue in `tinatsntx/pendant`, branch `ios/m1-shell` from `main`, after M0.1 is merged. Read `docs/iphone-app-plan.md`; §1 is mandatory. Implement only Milestone M1 as §4 defines it: the SwiftUI app shell with BLE code present but inactive, the network-linkage test, and the three on-device storage tests (locked phone under each protection class, kill, provisioning) driven by synthetic pages with no Bluetooth. Each on-device test is a build plus a written step-by-step script for Tina, and writes its results to a file she can export. Do not run anything on a device. Do not add AccessorySetupKit keys. Open a PR with the §7 checklist answered; do not merge it.
 
@@ -334,25 +353,30 @@ Each milestone ends with a PR that Claude reviews.
 
 ## 9. Decisions only Tina can make
 
+| Decision already acted on | Evidence and limits |
+|---|---|
+| Use the Mac and the existing iPhone for development and trials | [E] M1 used macOS 26.6.2, Xcode 26.6 and an iPhone 16 Pro on iOS 27.3. The exact Mac model remains [U]. [M1 results](https://github.com/tinatsntx/pendant/pull/4) |
+| Sign and install the trial builds locally | [E] Signed M1 Debug and Provisioning builds and the signed M2 probe ran on the iPhone. The record establishes the trial signing route. The team type and long-term choice remain [U]. [M1 results](https://github.com/tinatsntx/pendant/pull/4), [M2 report](https://github.com/tinatsntx/pendant/blob/24bcff5d8c5a3736dc5bfb9029dbc7dd3f163d4c/docs/m2-protocol-review.md) |
+| Proceed with the M2 read-only probe through the existing pairing | [E] The runbook requires Tina's approval and in-app confirmation. The signed probe records two completed runs on Nov 20. [U] The original approval message and the nature of the first iOS prompt. [M2 runbook](https://github.com/tinatsntx/pendant/blob/24bcff5d8c5a3736dc5bfb9029dbc7dd3f163d4c/ios/PendantProbe/README.md), [M2 report](https://github.com/tinatsntx/pendant/blob/24bcff5d8c5a3736dc5bfb9029dbc7dd3f163d4c/docs/m2-protocol-review.md) |
+| Keep the pairing and run M3 with Limitless closed | [E] #5 records the operator-approved Nov 20 trials with the existing pairing and the official app closed. The transition did not require a reset. The ongoing isolation method remains [U]. [M3 results](https://github.com/tinatsntx/pendant/pull/5) |
+
 | Decision | Needed by |
 |---|---|
-| Finish Phase 0: every month exported again, verified, and on two encrypted drives off the C: drive | **Nov 24**; final sync and top-up **Nov 28–29** |
-| After the final sync: stop recording until M3 passes, or keep recording and accept that the audio may be unreadable if the Pendant encrypts | Before the final sync |
-| Mac model and macOS version; iPhone model and iOS version | M1 |
-| Signing: start free and let M1's provisioning test show whether the paid program is needed, or pay now | M1 |
-| File-protection class for the archive (§3.2); I recommend the default class | M1, after the locked-phone test |
-| Approve the M2 probe | M2 |
-| How the Limitless app is kept from connecting during M3 and later: force-quitting it, or switching off its Bluetooth permission. Both are reversible | M3 |
-| Transition decision if M2 fails: reset or not | M3 |
-| What to do if pages are encrypted (§4) | Only if M3 finds it |
-| Second-copy rule (§3.3); I recommend receipts | Before M4 |
-| Which non-audio page classes may pass the boundary (§3.4) | M4 |
-| Approve enabling ACK | M4 |
-| Approve the AccessorySetupKit migration | M5 |
-| When the Pendant is nearly full and no receipt exists: stop recording, or allow a phone-only ACK | M5 |
-| Does she need transcripts the same day, or is overnight processing enough? How many hours a day? | M5–M6 scope |
-| Retention period for raw audio; whether iPhone backups include the archive (an iCloud backup is a cloud copy) | M6 |
-| Whether GitHub should enforce the review gate with branch protection, which may need a paid plan on a private repository | Optional |
+| [U] Confirm account access and archive completeness, including two recoverable copies of the final top-up | Before the applicable service cutoff (§0.1) |
+| [U] Whether to keep recording after the final sync when a future official recovery may be unavailable | Before the final sync |
+| [U] Whether to keep the current signing route or choose a different long-term team, and how renewal will work | Before M5 reliability tests |
+| [U] File-protection class for the production archive (§3.2) | Before the M4 candidate is validated |
+| [U] Approve the reviewed M2 and M3 merges, and each additional physical run | Before the relevant merge or run |
+| [U] How to keep Limitless from connecting during later trials, using a reversible step | Before the next paired trial |
+| [U] What action to take if encrypted pages appear (§4) | If observed, while official recovery remains available |
+| [U] Approve the cable receipt workflow and its independent destination (§3.3) | Before M4 |
+| [U] Which verified non-audio page classes may pass (§3.4) | Before any such class is used in M4 |
+| [U] Approve the clean-window procedure and separately approve enabling ACK | Before the M4 trial |
+| [U] Approve AccessorySetupKit migration on the existing bond | M5 |
+| [U] When to warn about storage pressure, and how to handle a missing receipt while ACK is blocked | M5 |
+| [U] Daily continuity trial length, same-day versus overnight transcripts, and daily audio volume | M5–M6 scope |
+| [U] Raw audio retention and whether iPhone backups include the archive | M6 |
+| [U] Whether to enforce the review gate with GitHub branch protection | Optional |
 
 ---
 
@@ -367,18 +391,28 @@ Each milestone ends with a PR that Claude reviews.
 | Code merged without review | Rule 9: Codex does not merge; an exception leaves a post-merge item that blocks the next dependent milestone |
 | Safe-on-a-PC design that cannot run on a phone, as in M0 | Rules 11 and 12; M1's on-device storage tests come before any Pendant contact |
 | The iPhone loses its half of the bond, forcing a factory reset | Rule 10; classic CoreBluetooth first, AccessorySetupKit only by migration (§3.5); Tina never taps "Forget This Device" |
-| The Limitless app drains the Pendant after the cutoff | Observe first; a reversible block chosen at M3 |
-| Exports lapse, the Pendant fills and stops recording | Fullness and receipt age on the status screen; alert threshold; Tina's stated choice for that case (§9) |
-| Page length turns out short, so a day makes far more files than assumed | M3 measures it; M5 decides packing before daily use |
+| The Limitless app drains the Pendant after the cutoff | Behavior is [U]. Keep the existing pairing and use a reversible isolation step Tina approves (§9) |
+| Cumulative ACK includes older unverified pages | Require a clean oldest-to-boundary window and a receipt for that whole range (§4.1) |
+| Exports lapse, the Pendant fills and stops recording | Keep ACK blocked. Use fullness and receipt-age alerts; Tina decides thresholds and response (§9) |
+| Page length turns out short, so a day makes far more files than assumed | Measure sustained page rates before deciding file packing for daily use in M5 |
 | Scope creep: features before reliability | Strict milestone order; later milestones are not implemented early |
-| Signing lapses (7-day free profiles) and the app stops launching | Choose signing at M1; unACKed data stays on the Pendant; M5 tests an expired profile |
-| The Mac can't run a suitable Xcode | Found at M1; fallback is the Windows drain-station path in `pendant-plan.md` |
+| Signing lapses and the app stops launching | M1 proved a signed trial build. M5 checks the chosen signing route, renewal and recovery after interruption |
+| A toolchain change breaks device support | M1 proved Xcode 26.6 on macOS 26.6.2 with iOS 27.3. Recheck compatibility when upgrading |
 
 ---
 
 ## 11. What changed in revision 2
 
-Three of these came from Codex's review after the merge; I checked each against the code and Apple's pages before adopting it.
+### December 1 refresh
+
+1. Added the M0–M3 merge and trial evidence, including the M2/M3 stack, the tested physical builds, and the later synthetic M3 result (§0, §4, §5).
+2. Recorded the hardware, signing and owner-operated trials alongside decisions still open (§2, §9).
+3. Replaced the November archive targets with a dated December timeline. The public support horizon and the reported account-specific date both remain visible (§0.1).
+4. Added the M4 clean-window blocker and the order of work for M4–M6. The trial still requires an independent receipt, positive decode evidence and Tina's explicit approval (§4.1–§4.2).
+
+### November 17 revision
+
+The original revision introduced the following changes. Its November archive targets and then-open status are superseded by the December refresh.
 
 1. **Phase 0 moved to the front** (§0, §0.1). The Nov 5–6 dates have passed and the archive is still unverified, with the cutoff 14 days away. Codex is right that no public page confirms Dec 1; the plan keeps Tina's email as the working date.
 2. **New milestone M0.1 and rules 11 and 12** (§2.1, §3.1). Codex flagged the stale writer lock and the locked-file problem. Reading the code showed the problem is wider: on a locked phone the first page fails, and any kill locks the archive for good. Recovery is now specified, and tested with real process kills.
