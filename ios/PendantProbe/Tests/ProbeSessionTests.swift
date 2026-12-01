@@ -6,10 +6,30 @@ final class ProbeSessionTests: XCTestCase {
     func testRadioDoesNotStartWithoutBothConfirmations() {
         let radio = TestRadio()
         let session = ProbeSession(makeRadio: { radio })
-        session.start(archiveAndSyncVerified: false, approved: true)
-        session.start(archiveAndSyncVerified: true, approved: false)
+        attemptStart(session, archiveAndSyncVerified: false, approved: true)
+        attemptStart(session, archiveAndSyncVerified: true, approved: false)
         XCTAssertEqual(session.phase, .idle)
         XCTAssertEqual(radio.calls, [])
+    }
+
+    func testEachTrialConsumesBothConfirmations() {
+        let radio = TestRadio()
+        let session = start(radio)
+        XCTAssertFalse(session.archiveAndSyncVerified)
+        XCTAssertFalse(session.approved)
+        session.stop()
+
+        session.approved = true
+        XCTAssertFalse(session.canStart)
+        session.start()
+        XCTAssertEqual(radio.calls, [.start, .shutdown])
+
+        session.archiveAndSyncVerified = true
+        XCTAssertTrue(session.canStart)
+        session.start()
+        XCTAssertEqual(radio.calls, [.start, .shutdown, .start])
+        XCTAssertFalse(session.archiveAndSyncVerified)
+        XCTAssertFalse(session.approved)
     }
 
     func testConnectedCandidatesRequireExplicitSelectionAndDisconnectConfirmation() {
@@ -29,7 +49,7 @@ final class ProbeSessionTests: XCTestCase {
         XCTAssertEqual(session.phase, .disconnecting)
         XCTAssertNil(session.report)
         XCTAssertEqual(radio.calls.last, .disconnect)
-        radio.emit(.disconnected)
+        radio.emit(.disconnected(error: nil))
         XCTAssertEqual(session.report?.outcome, .passed)
         XCTAssertEqual(session.report?.route, .alreadyConnected)
         XCTAssertEqual(session.report?.metadata, metadata)
@@ -54,7 +74,7 @@ final class ProbeSessionTests: XCTestCase {
         session.choose(candidate.id)
         radio.emit(.readsFinished(ProbeMetadata(services: [ProbeGATT.pendantService], batteryPercent: 0,
                                                 notes: ["Firmware revision was absent."])))
-        radio.emit(.disconnected)
+        radio.emit(.disconnected(error: nil))
         XCTAssertEqual(session.report?.outcome, .partial)
         XCTAssertEqual(session.report?.advertisement, advertisement)
         XCTAssertEqual(session.report?.metadata?.batteryPercent, 0)
@@ -63,7 +83,7 @@ final class ProbeSessionTests: XCTestCase {
     func testScanTimeoutDoesNotConnectAutomatically() async throws {
         let radio = TestRadio()
         let session = ProbeSession(makeRadio: { radio }, scanTimeout: .milliseconds(1))
-        session.start(archiveAndSyncVerified: true, approved: true)
+        attemptStart(session)
         radio.emit(.ready)
         try await wait(for: .finished, in: session)
         XCTAssertEqual(radio.calls, [.start, .retrieve, .scan, .stopScan, .shutdown])
@@ -79,7 +99,7 @@ final class ProbeSessionTests: XCTestCase {
         let discovered = ProbeMetadata(services: ["180F", "180A"])
         radio.emit(.readsFinished(discovered))
         XCTAssertEqual(radio.calls.last, .disconnect)
-        radio.emit(.disconnected)
+        radio.emit(.disconnected(error: nil))
         XCTAssertEqual(session.report?.metadata, discovered)
         XCTAssertEqual(session.report?.outcome, .failed)
         XCTAssertEqual(session.report?.reason, "The selected device did not expose the Pendant service.")
@@ -89,7 +109,7 @@ final class ProbeSessionTests: XCTestCase {
     func testScanTimeoutPreservesDiscoveredCandidateForSelection() async throws {
         let radio = TestRadio()
         let session = ProbeSession(makeRadio: { radio }, scanTimeout: .milliseconds(1))
-        session.start(archiveAndSyncVerified: true, approved: true)
+        attemptStart(session)
         radio.emit(.ready)
         let candidate = makeCandidate(route: .advertisement)
         radio.emit(.discovered(candidate))
@@ -109,7 +129,7 @@ final class ProbeSessionTests: XCTestCase {
         session.stop()
         radio.emit(.readsFinished(ProbeMetadata(batteryPercent: 15, firmwareRevision: "ignored")))
         XCTAssertEqual(radio.calls.last, .disconnect)
-        radio.emit(.disconnected)
+        radio.emit(.disconnected(error: nil))
         oldCallback?(.ready)
         XCTAssertEqual(session.report?.outcome, .stopped)
         XCTAssertNil(session.report?.metadata)
@@ -124,7 +144,7 @@ final class ProbeSessionTests: XCTestCase {
         session.choose(candidate.id)
         radio.emit(.failure("Bluetooth authentication failed."))
         XCTAssertEqual(radio.calls.last, .disconnect)
-        radio.emit(.disconnected)
+        radio.emit(.disconnected(error: nil))
         XCTAssertEqual(session.report?.outcome, .failed)
         XCTAssertEqual(session.report?.reason, "Bluetooth authentication failed.")
         XCTAssertEqual(radio.calls, [.start, .retrieve, .stopScan, .connect(candidate.id), .disconnect, .shutdown])
@@ -147,11 +167,35 @@ final class ProbeSessionTests: XCTestCase {
         XCTAssertEqual(report.reason, "Firmware read failed. Bluetooth is off.")
     }
 
+    func testCoreBluetoothDisconnectErrorAfterCancelFailsAndConfirmsLocalDisconnect() throws {
+        let candidate = makeCandidate(route: .alreadyConnected)
+        let radio = TestRadio(connected: [candidate])
+        let session = start(radio)
+        radio.emit(.ready)
+        session.choose(candidate.id)
+        let observed = ProbeMetadata(services: [ProbeGATT.pendantService], batteryPercent: 55,
+                                     firmwareRevision: "fixture")
+        radio.emit(.readsFinished(observed))
+        XCTAssertEqual(session.phase, .disconnecting)
+        XCTAssertEqual(radio.calls.last, .disconnect)
+        XCTAssertNil(session.report)
+
+        let message = "Synthetic disconnect error"
+        radio.coreBluetoothDidDisconnect(error: NSError(domain: "Synthetic", code: 1,
+                                                       userInfo: [NSLocalizedDescriptionKey: message]))
+        let report = try XCTUnwrap(session.report)
+        XCTAssertEqual(report.outcome, .failed)
+        XCTAssertEqual(report.metadata, observed)
+        XCTAssertEqual(report.disconnectConfirmed, true)
+        XCTAssertEqual(report.reason, message)
+        XCTAssertEqual(radio.calls.last, .shutdown)
+    }
+
     func testReadTimeoutExportsOnlyMetadataReceivedBeforeDisconnect() async throws {
         let candidate = makeCandidate(route: .alreadyConnected)
         let radio = TestRadio(connected: [candidate])
         let session = ProbeSession(makeRadio: { radio }, connectionTimeout: .milliseconds(10))
-        session.start(archiveAndSyncVerified: true, approved: true)
+        attemptStart(session)
         radio.emit(.ready)
         session.choose(candidate.id)
         let observed = ProbeMetadata(services: [ProbeGATT.pendantService], batteryPercent: 74)
@@ -163,7 +207,7 @@ final class ProbeSessionTests: XCTestCase {
         late.firmwareRevision = "late"
         radio.emit(.readProgress(late))
         radio.emit(.readsFinished(late))
-        radio.emit(.disconnected)
+        radio.emit(.disconnected(error: nil))
         let report = try XCTUnwrap(session.report)
         XCTAssertEqual(report.outcome, .failed)
         XCTAssertEqual(report.disconnectConfirmed, true)
@@ -177,7 +221,7 @@ final class ProbeSessionTests: XCTestCase {
         let candidate = makeCandidate(route: .alreadyConnected)
         let radio = TestRadio(connected: [candidate])
         let session = ProbeSession(makeRadio: { radio }, disconnectTimeout: .milliseconds(1))
-        session.start(archiveAndSyncVerified: true, approved: true)
+        attemptStart(session)
         radio.emit(.ready)
         session.choose(candidate.id)
         radio.emit(.readsFinished(ProbeMetadata(services: [ProbeGATT.pendantService],
@@ -189,13 +233,13 @@ final class ProbeSessionTests: XCTestCase {
     }
 
     func testMalformedReadValuesAreNotTreatedAsMetadata() {
-        for malformed: Data? in [nil, Data(), Data([101]), Data([1, 2])] {
+        for malformed: Data? in [nil, Data(), Data([101]), Data([1, 2]), Data([50, 0])] {
             var metadata = ProbeMetadata()
             ProbeGATT.Reading.battery.record(malformed, in: &metadata)
             XCTAssertNil(metadata.batteryPercent)
             XCTAssertEqual(metadata.notes.count, 1)
         }
-        for malformed: Data? in [nil, Data([0xff]), Data([0]), Data(" ".utf8)] {
+        for malformed: Data? in [nil, Data([0xff]), Data([0]), Data(" ".utf8), Data("1\u{0}.20".utf8)] {
             var metadata = ProbeMetadata()
             ProbeGATT.Reading.firmware.record(malformed, in: &metadata)
             XCTAssertNil(metadata.firmwareRevision)
@@ -207,6 +251,16 @@ final class ProbeSessionTests: XCTestCase {
         XCTAssertEqual(metadata.batteryPercent, 100)
         XCTAssertEqual(metadata.firmwareRevision, "1.1.20")
         XCTAssertEqual(metadata.notes, [])
+    }
+
+    func testAdapterSkipsFirmwareReadWhenDeviceInformationIsAbsent() {
+        let services = [ProbeGATT.pendantService, "180F"]
+        var metadata = ProbeMetadata(services: services)
+        let reads = ProbeBluetooth.planMetadataReads(in: services, metadata: &metadata, matchesService: ==)
+        XCTAssertEqual(reads.map(\.0), [.battery])
+        XCTAssertEqual(reads.map(\.1), ["180F"])
+        XCTAssertNil(metadata.firmwareRevision)
+        XCTAssertEqual(metadata.notes, ["Firmware revision service was absent."])
     }
 
     func testUSBReportRoundTripsSelectedEvidence() throws {
@@ -221,10 +275,45 @@ final class ProbeSessionTests: XCTestCase {
         XCTAssertEqual(try decoder.decode(ProbeReport.self, from: report.usbReportData()), report)
     }
 
+    func testUSBReportIsNotPublishedWhenExportDirectoryCannotBePrepared() throws {
+        let documents = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: documents, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: documents) }
+        let obstruction = documents.appendingPathComponent("Probe Reports")
+        try Data().write(to: obstruction)
+        let date = Date(timeIntervalSince1970: 1_700_000_000)
+        let report = ProbeReport(startedAt: date, finishedAt: date, outcome: .partial, route: nil,
+                                 advertisement: nil, metadata: nil, disconnectConfirmed: true, reason: nil)
+
+        XCTAssertThrowsError(try report.saveUSBReport(in: documents))
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: documents.path), ["Probe Reports"])
+    }
+
+    #if canImport(Darwin)
+    func testUSBReportIsPublishedInBackupExcludedDirectory() throws {
+        let documents = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: documents, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: documents) }
+        let date = Date(timeIntervalSince1970: 1_700_000_000)
+        let report = ProbeReport(startedAt: date, finishedAt: date, outcome: .partial, route: nil,
+                                 advertisement: nil, metadata: nil, disconnectConfirmed: true, reason: nil)
+
+        let destination = try report.saveUSBReport(in: documents)
+        let directory = destination.deletingLastPathComponent()
+        XCTAssertEqual(directory.lastPathComponent, "Probe Reports")
+        XCTAssertEqual(directory.deletingLastPathComponent().standardizedFileURL.path,
+                       documents.standardizedFileURL.path)
+        let freshDirectory = URL(fileURLWithPath: directory.path, isDirectory: true)
+        XCTAssertEqual(try freshDirectory.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup,
+                       true)
+        XCTAssertEqual(try Data(contentsOf: destination), try report.usbReportData())
+    }
+    #endif
+
     #if targetEnvironment(simulator)
     func testSimulatorBackendFailsWithoutUsingBluetooth() {
         let session = ProbeSession(makeRadio: { ProbeBluetooth() })
-        session.start(archiveAndSyncVerified: true, approved: true)
+        attemptStart(session)
         XCTAssertEqual(session.report?.outcome, .failed)
         XCTAssertEqual(session.report?.reason, "Bluetooth is disabled in the simulator build.")
     }
@@ -232,8 +321,14 @@ final class ProbeSessionTests: XCTestCase {
 
     private func start(_ radio: TestRadio) -> ProbeSession {
         let session = ProbeSession(makeRadio: { radio })
-        session.start(archiveAndSyncVerified: true, approved: true)
+        attemptStart(session)
         return session
+    }
+
+    private func attemptStart(_ session: ProbeSession, archiveAndSyncVerified: Bool = true, approved: Bool = true) {
+        session.archiveAndSyncVerified = archiveAndSyncVerified
+        session.approved = approved
+        session.start()
     }
 
     private func makeCandidate(route: ProbeCandidate.Route) -> ProbeCandidate {
@@ -259,6 +354,7 @@ private final class TestRadio: ProbeRadio {
     var onEvent: ((ProbeRadioEvent) -> Void)?
     private(set) var calls: [Call] = []
     private let connected: [ProbeCandidate]
+    private var disconnectCallback = ProbeBluetooth.DisconnectCallback()
 
     init(connected: [ProbeCandidate] = []) { self.connected = connected }
 
@@ -270,7 +366,11 @@ private final class TestRadio: ProbeRadio {
     func scan() { calls.append(.scan) }
     func stopScan() { calls.append(.stopScan) }
     func connect(to id: UUID) { calls.append(.connect(id)) }
-    func disconnect() { calls.append(.disconnect) }
+    func disconnect() {
+        disconnectCallback.isDisconnecting = true
+        calls.append(.disconnect)
+    }
     func shutdown() { calls.append(.shutdown) }
     func emit(_ event: ProbeRadioEvent) { onEvent?(event) }
+    func coreBluetoothDidDisconnect(error: Error?) { emit(disconnectCallback.event(for: error)) }
 }

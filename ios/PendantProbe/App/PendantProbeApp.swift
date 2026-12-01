@@ -11,17 +11,16 @@ struct PendantProbeApp: App {
 private struct ProbeView: View {
     @Environment(\.scenePhase) private var scenePhase
     @State private var session = ProbeSession(makeRadio: { ProbeBluetooth() })
-    @State private var archiveAndSyncVerified = false
-    @State private var approved = false
     @State private var exportMessage: String?
 
     var body: some View {
+        @Bindable var session = session
         NavigationStack {
             Form {
                 Section("Before starting") {
                     Toggle("Both archive copies and the final Limitless sync are verified",
-                           isOn: $archiveAndSyncVerified)
-                    Toggle("I approve this one probe", isOn: $approved)
+                           isOn: $session.archiveAndSyncVerified)
+                    Toggle("I approve this one probe", isOn: $session.approved)
                     Text("Use the iPhone already paired with the Pendant. If iOS asks to pair, cancel the prompt and stop the probe.")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
@@ -35,10 +34,9 @@ private struct ProbeView: View {
                     } else {
                         Button("Find Pendant") {
                             exportMessage = nil
-                            session.start(archiveAndSyncVerified: archiveAndSyncVerified, approved: approved)
-                            approved = false
+                            session.start()
                         }
-                        .disabled(!archiveAndSyncVerified || !approved)
+                        .disabled(!session.canStart)
                     }
                     if session.phase == .choosing || session.phase == .scanning {
                         ForEach(session.candidates) { candidate in
@@ -94,10 +92,8 @@ private struct ProbeView: View {
 
     private func save(_ report: ProbeReport) {
         do {
-            let name = "M2-probe-\(UUID().uuidString).json"
-            let destination = URL.documentsDirectory.appending(path: name)
-            try report.usbReportData().write(to: destination, options: [.atomic, .completeFileProtection])
-            exportMessage = "Saved \(name) for USB file sharing."
+            let destination = try report.saveUSBReport(in: .documentsDirectory)
+            exportMessage = "Saved \(destination.lastPathComponent) in Probe Reports for USB file sharing."
         } catch {
             exportMessage = error.localizedDescription
         }
