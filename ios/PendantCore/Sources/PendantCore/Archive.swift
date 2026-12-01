@@ -297,6 +297,55 @@ public final class Archive {
         evaluate(scope: scope, oldest: oldest, newest: newest, full: true)
     }
 
+    // The one-shot M4 rehearsal journal uses the same writer lock and protection as the raw ledger.
+    private var pendingAckTrial: URL { root.appendingPathComponent("ledger/ack-trial.pending.json") }
+    private var confirmedAckTrial: URL { root.appendingPathComponent("ledger/ack-trial.confirmed.json") }
+
+    func ackTrialState() throws -> AckPlanner.TrialState {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !closed, currentState == .ready else { throw CoreError.storageFailure }
+        let confirmed = try LocalFiles.exists(confirmedAckTrial)
+        guard try LocalFiles.exists(pendingAckTrial) else {
+            guard !confirmed else { throw CoreError.corruptLedger }
+            return .none
+        }
+        let bytes = try files.read(pendingAckTrial)
+        let intent = try JSONDecoder().decode(AckPlanner.Intent.self, from: bytes)
+        guard intent.isValid else { throw CoreError.corruptLedger }
+        guard confirmed else { return .pending(intent) }
+        guard try files.read(confirmedAckTrial) == bytes else { throw CoreError.corruptLedger }
+        return .confirmed(intent)
+    }
+
+    func prepareAckTrial(scope: PageScope, before: StorageState, syntheticWindow: ClosedRange<UInt32>,
+                         through: UInt32) throws -> AckPlanner.Plan {
+        lock.lock()
+        defer { lock.unlock() }
+        guard try ackTrialState() == .none else { throw AckPlanner.Refusal.trialAlreadyRecorded }
+        let plan = try AckPlanner.plan(archive: self, scope: scope, before: before, syntheticWindow: syntheticWindow,
+                                       through: through)
+        try writeAckTrialRecord(JSONEncoder().encode(plan.intent), to: pendingAckTrial)
+        return plan
+    }
+
+    func confirmAckTrial(scope: PageScope, after: StorageState, redelivered: Set<UInt32>) throws {
+        lock.lock()
+        defer { lock.unlock() }
+        guard case .pending(let intent) = try ackTrialState() else { throw AckPlanner.Refusal.noPendingTrial }
+        try AckPlanner.checkObservation(intent, scope: scope, after: after, redelivered: redelivered)
+        _ = try AckPlanner.reverify(intent, in: self)
+        try writeAckTrialRecord(files.read(pendingAckTrial), to: confirmedAckTrial)
+    }
+
+    private func writeAckTrialRecord(_ bytes: Data, to url: URL) throws {
+        do { try files.writeOnce(bytes, to: url) }
+        catch {
+            handleFailure(error)
+            throw error
+        }
+    }
+
     private func evaluate(scope: PageScope, oldest: UInt32, newest: UInt32, full: Bool) -> AckBoundary {
         lock.lock()
         defer { lock.unlock() }
