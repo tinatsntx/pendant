@@ -147,6 +147,24 @@ public struct FlashPage {
     }
 }
 
+/// Route an M3 download page using only its envelope, before inspecting flash content.
+public enum TrialPageRoute: Equatable {
+    case discarded(UInt32)
+    case store(PageScope, UInt32)
+
+    public init(storageBuffer: Data, device: String, expected: Set<UInt32>, excluded: Set<UInt32>) throws {
+        let index = try FlashPage.trialIndex(of: storageBuffer)
+        guard !expected.contains(index) || !excluded.contains(index) else { throw CoreError.conflict }
+        if excluded.contains(index) {
+            self = .discarded(index)
+            return
+        }
+        guard expected.contains(index) else { throw CoreError.invalidScope }
+        let session = try FlashPage.trialSession(of: storageBuffer)
+        self = .store(try PageScope(device: device, session: session, epoch: "trial"), index)
+    }
+}
+
 public struct StorageState: Equatable {
     public let oldest: UInt32
     public let newest: UInt32

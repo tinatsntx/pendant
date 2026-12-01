@@ -23,6 +23,7 @@ protocol DurableFiles: AnyObject {
 final class LocalFiles: DurableFiles {
     enum Stage: CaseIterable {
         case pageWritten, pageRenamed, ledgerWritten, ledgerSynced
+        case beforePageWrite, pageSynced, pageReadBack, pageDirectorySynced
     }
 
     let protection: ArchiveProtection
@@ -104,18 +105,23 @@ final class LocalFiles: DurableFiles {
             return
         }
 
+        let isPage = url.pathExtension == "page"
+        if isPage { stage(.beforePageWrite) }
         let temporary = parent.appendingPathComponent(".pending-" + UUID().uuidString)
         let handle = try create(temporary)
         defer { try? handle.close() }
         try handle.write(contentsOf: bytes)
-        if url.pathExtension == "page" { stage(.pageWritten) }
+        if isPage { stage(.pageWritten) }
         try Self.sync(handle)
+        if isPage { stage(.pageSynced) }
         try handle.seek(toOffset: 0)
         guard try handle.read(upToCount: bytes.count + 1) ?? Data() == bytes else { throw CoreError.storageFailure }
+        if isPage { stage(.pageReadBack) }
         try handle.close()
         try FileManager.default.moveItem(at: temporary, to: url)
-        if url.pathExtension == "page" { stage(.pageRenamed) }
+        if isPage { stage(.pageRenamed) }
         try Self.syncDirectory(parent)
+        if isPage { stage(.pageDirectorySynced) }
     }
 
     func append(_ bytes: Data, through handle: FileHandle, at url: URL) throws {

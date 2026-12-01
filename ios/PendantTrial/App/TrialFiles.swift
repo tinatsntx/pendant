@@ -123,19 +123,18 @@ final class TrialFiles {
     enum Capture: Equatable { case discarded(UInt32), stored(complete: Bool) }
 
     func capture(_ bytes: Data, expected: Set<UInt32>, excluded: Set<UInt32> = []) throws -> Capture {
-        let index = try FlashPage.trialIndex(of: bytes)
-        guard !expected.contains(index) || !excluded.contains(index) else { throw CoreError.conflict }
-        if excluded.contains(index) { return .discarded(index) }
-        guard expected.contains(index) else { throw CoreError.invalidScope }
-        guard let archive else { throw CoreError.invalidScope }
-        if let previous = seen[index] {
-            guard previous.bufferSHA256 == Self.hash(bytes) else { throw CoreError.conflict }
-        } else {
-            let scope = try PageScope(device: device, session: FlashPage.trialSession(of: bytes), epoch: "trial")
-            let page = try archive.capture(storageBuffer: bytes, scope: scope, index: index, day: day)
-            seen[index] = try Self.fingerprint(page)
+        switch try TrialPageRoute(storageBuffer: bytes, device: device, expected: expected, excluded: excluded) {
+        case .discarded(let index): return .discarded(index)
+        case let .store(scope, index):
+            guard let archive else { throw CoreError.invalidScope }
+            if let previous = seen[index] {
+                guard previous.bufferSHA256 == Self.hash(bytes) else { throw CoreError.conflict }
+            } else {
+                let page = try archive.capture(storageBuffer: bytes, scope: scope, index: index, day: day)
+                seen[index] = try Self.fingerprint(page)
+            }
+            return .stored(complete: Set(seen.keys) == expected)
         }
-        return .stored(complete: Set(seen.keys) == expected)
     }
 
     func finish() throws -> [Fingerprint] {

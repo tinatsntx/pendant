@@ -2,7 +2,7 @@ name: PendantCore
 on:
   pull_request:
     branches: [main]
-    paths: ['ios/**', '.github/workflows/pendant-core.yml']
+    paths: ['ios/**', 'archive_verify.py', 'tests/test_pendant_usb_export.py', '.github/workflows/pendant-core.yml']
   workflow_dispatch:
 
 permissions:
@@ -16,18 +16,24 @@ jobs:
   synthetic-tests:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
-    container:
-      image: swift:6.0-noble@sha256:1a1c10372d9c6c0ba9b6151085e0a26ee83a79968b3c738a47a70eac1a70bba4
-    defaults:
-      run:
-        working-directory: ios/PendantCore
+    env:
+      SWIFT_IMAGE: swift:6.0-noble@sha256:1a1c10372d9c6c0ba9b6151085e0a26ee83a79968b3c738a47a70eac1a70bba4
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - name: Build and test offline package (synthetic data only)
+      - name: Test offline capture, compile-time safety and USB export
+        run: |
+          mkdir "$RUNNER_TEMP/pendant-usb"
+          docker run --rm --network none \
+            --user "$(id -u):$(id -g)" --env HOME=/tmp \
+            --mount "type=bind,source=$GITHUB_WORKSPACE,target=/work,readonly" \
+            --mount "type=bind,source=$RUNNER_TEMP/pendant-usb,target=/replay" \
+            --env PENDANT_CRASH_ITERATIONS=1000 --env PENDANT_USB_TEST_EXPORT=/replay/export \
+            --workdir /work/ios/PendantCore "$SWIFT_IMAGE" bash -euc '
+              swift test --scratch-path /tmp/pendant-core
+              bash Scripts/check-api.sh --scratch-path /tmp/pendant-core
+              swift test --package-path ../PendantKeeper --scratch-path /tmp/pendant-keeper
+            '
+      - name: Verify the generated USB export with archive_verify.py
         env:
-          PENDANT_CRASH_ITERATIONS: "1000"
-        run: swift test
-      - name: Prove ACK and token creation are unavailable to clients
-        run: bash Scripts/check-api.sh
-      - name: Test M1 synthetic archive and USB export
-        run: swift test --package-path ../PendantKeeper
+          PENDANT_USB_TEST_EXPORT: ${{ runner.temp }}/pendant-usb/export
+        run: python3 -m unittest discover -s tests -p test_pendant_usb_export.py -v

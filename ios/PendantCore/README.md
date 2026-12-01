@@ -22,6 +22,22 @@ reopening the archive. It checks the page indices and SHA-256 hashes from the
 files on disk. Whether a physical Pendant retains pages for a second download
 still requires a device trial.
 
+Run `swift test --filter CaptureFaultReplayTests` for the synthetic notification
+and recovery tests. They use the M3 fragment reassembler, page routing, archive
+and Keeper USB exporter. Reordered and duplicate fragments, discarded baseline
+pages, unexpected pages, gaps, and empty or malformed pages exercise page routing
+and the boundary. On Linux the suite sends `SIGKILL` only to its own XCTest
+subprocess at each capture, primary and backup write, ledger, and export stage.
+Reopening checks disk evidence, the contiguous boundary and two replays with
+identical page hashes. A test-only decode predicate allows the boundary to
+advance on structural fixtures. The production build still requires decode
+verification and cannot encode an ACK.
+
+From the repository root, run `bash ios/PendantKeeper/Scripts/check-usb-round-trip.sh`
+with Swift 6 and Python 3.11 or newer. It generates three synthetic diagnostic
+pages through the Keeper USB exporter and checks the result with
+`archive_verify.py scan`. No USB connection is needed.
+
 ## Boundaries
 
 - `CommandPolicy` encodes only clock time, storage status and download-mode

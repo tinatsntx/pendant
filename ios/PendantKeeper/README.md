@@ -24,6 +24,11 @@ xcodebuild -project ios/PendantKeeper/PendantKeeper.xcodeproj \
 Choose a fresh result-bundle path for each run. Simulator tests use ordinary
 filesystem operations. The phone runs provide the file-protection evidence.
 
+To exercise the same USB export writer on a Mac or Linux without a phone, run
+`bash ios/PendantKeeper/Scripts/check-usb-round-trip.sh` from the repository root.
+The script uses Swift 6 and Python 3.11 or newer to export a synthetic day and
+verify its manifest, page inventory and SHA-256 digests via `archive_verify.py scan`.
+
 ## Signing and installation
 
 Record the Mac model, macOS and Xcode versions, and the iPhone model and iOS

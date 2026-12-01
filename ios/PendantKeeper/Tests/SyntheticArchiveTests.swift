@@ -20,6 +20,22 @@ final class SyntheticArchiveTests: XCTestCase {
         XCTAssertTrue(page.frames.isEmpty)
     }
 
+    func testWriteSyntheticDayForVerifier() throws {
+        guard let output = ProcessInfo.processInfo.environment["PENDANT_USB_TEST_EXPORT"] else {
+            throw XCTSkip("Set PENDANT_USB_TEST_EXPORT to a new export folder to generate the synthetic day.")
+        }
+        let destination = URL(fileURLWithPath: output, isDirectory: true)
+        let root = destination.deletingLastPathComponent().appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let profile = StorageProfile.unlessOpen
+        let archive = try SyntheticArchive(root: root, profile: profile, protectedDataAvailable: true)
+        defer { archive.archive.close() }
+        for index: UInt32 in 0..<3 { try archive.append(index) }
+        let report = TrialReport(schemaVersion: 2, profile: profile, osVersion: "synthetic",
+                                 backgroundModes: [], snapshot: try archive.inspect(), events: [])
+        try archive.export(to: destination, report: report.encoded())
+    }
+
     func testRestartAndExportHaveTheSameCommittedPages() throws {
         let sandbox = FileManager.default.temporaryDirectory.resolvingSymlinksInPath()
             .appendingPathComponent(UUID().uuidString)

@@ -2,7 +2,7 @@ import Foundation
 
 public enum CoreError: Error, Equatable {
     case malformed, overflow, limit, conflict, invalidScope, unsafePath
-    case corruptLedger, storageFailure, archiveBusy, unsupportedAudio
+    case corruptLedger, storageFailure, archiveBusy, unsupportedAudio, emptyArchive
 }
 
 /// A bounded protobuf wire subset, without a generated schema or external dependency.

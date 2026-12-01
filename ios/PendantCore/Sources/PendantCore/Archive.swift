@@ -8,6 +8,15 @@ public enum ArchiveState: Equatable, Sendable {
     case ready, recovering, paused, faulted(ArchiveFault)
 }
 
+private struct RawPageManifest: Encodable {
+    struct File: Encodable {
+        let path: String
+        let sha256: String
+    }
+
+    let files: [File]
+}
+
 public final class Archive {
     public let root: URL
     public let backupRoot: URL?
@@ -381,6 +390,49 @@ public final class Archive {
             handleFailure(error)
             throw error
         }
+    }
+
+    enum ExportStage: CaseIterable {
+        case pageCopied, manifestWritten, reportWritten, published
+    }
+
+    /// Publish the raw-page folder, its paths relative to `raw/`, and the caller's report.
+    public func exportRawPages(to destination: URL, report: Data,
+                               validate: (LedgerEntry, Data) throws -> Void = { _, _ in }) throws {
+        try exportRawPages(to: destination, report: report, validate: validate, stage: { _ in })
+    }
+
+    func exportRawPages(to destination: URL, report: Data,
+                        validate: (LedgerEntry, Data) throws -> Void = { _, _ in },
+                        stage: (ExportStage) -> Void) throws {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !closed, let ledger, currentState == .ready else { throw CoreError.storageFailure }
+        let manager = FileManager.default
+        let staging = root.deletingLastPathComponent().appendingPathComponent(".m1-export-\(UUID().uuidString)")
+        try manager.createDirectory(at: staging, withIntermediateDirectories: false)
+        defer { try? manager.removeItem(at: staging) }
+
+        var digests: [RawPageManifest.File] = []
+        try ledger.forEachEntry { entry in
+            let bytes = try readVerified(entry, in: root)
+            try validate(entry, bytes)
+            let target = staging.appendingPathComponent(entry.rawPath)
+            try manager.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try bytes.write(to: target, options: .withoutOverwriting)
+            digests.append(.init(path: String(entry.rawPath.dropFirst(4)), sha256: entry.sha256))
+            stage(.pageCopied)
+        }
+        guard !digests.isEmpty else { throw CoreError.emptyArchive }
+        let manifest = RawPageManifest(files: digests.sorted { $0.path < $1.path })
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        try encoder.encode(manifest).write(to: staging.appendingPathComponent("raw-manifest.json"))
+        stage(.manifestWritten)
+        try report.write(to: staging.appendingPathComponent("report.json"))
+        stage(.reportWritten)
+        try manager.moveItem(at: staging, to: destination)
+        stage(.published)
     }
 
     public func writeAudio(frames: [Data], scope: PageScope, day: String,

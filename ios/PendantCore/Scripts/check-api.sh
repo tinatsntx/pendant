@@ -3,7 +3,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 scratch="$(mktemp -d)"
 trap 'rm -rf -- "$scratch"' EXIT
-binary_dir="$(swift build --show-bin-path)"
+binary_dir="$(swift build --show-bin-path "$@")"
 modules="$binary_dir/Modules"
 
 cat > "$scratch/ack.swift" <<'SWIFT'

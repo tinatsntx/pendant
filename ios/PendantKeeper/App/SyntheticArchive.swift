@@ -33,12 +33,32 @@ enum ClosedPageRead: String, Codable {
     case otherFailure
 }
 
-private struct RawPageManifest: Encodable {
-    struct File: Encodable {
-        let path: String
-        let sha256: String
+struct TrialEvent: Codable {
+    let time: Date
+    let event: String
+    let runID: UUID?
+    let protectedDataAvailable: Bool
+    let systemProtectedDataAvailable: Bool?
+    let closedPageRead: ClosedPageRead?
+    let archiveState: String
+    let committedPages: UInt32
+    let detail: String?
+}
+
+struct TrialReport: Codable {
+    let schemaVersion: Int
+    let profile: StorageProfile
+    let osVersion: String
+    let backgroundModes: [String]
+    let snapshot: TrialSnapshot
+    let events: [TrialEvent]
+
+    func encoded() throws -> Data {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        encoder.dateEncodingStrategy = .iso8601
+        return try encoder.encode(self)
     }
-    let files: [File]
 }
 
 enum TrialError: LocalizedError {
@@ -94,26 +114,15 @@ final class SyntheticArchive {
     }
 
     func export(to destination: URL, report: Data) throws {
-        let files = FileManager.default
-        let staging = root.deletingLastPathComponent().appendingPathComponent(".m1-export-\(UUID().uuidString)")
-        try files.createDirectory(at: staging, withIntermediateDirectories: false)
-        defer { try? files.removeItem(at: staging) }
-        var digests: [RawPageManifest.File] = []
-        try archive.forEachEntry { entry in
-            guard entry.rawPath.hasPrefix("raw/") else { throw TrialError.unexpectedPage }
-            let target = staging.appendingPathComponent(entry.rawPath)
-            let bytes = try checkedBytes(for: entry)
-            try files.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
-            try bytes.write(to: target, options: .withoutOverwriting)
-            digests.append(.init(path: String(entry.rawPath.dropFirst(4)), sha256: entry.sha256))
+        do {
+            try archive.exportRawPages(to: destination, report: report) { entry, bytes in
+                guard bytes == Self.page(entry.index) else { throw TrialError.unexpectedPage }
+            }
+        } catch CoreError.emptyArchive {
+            throw TrialError.emptyArchive
+        } catch CoreError.corruptLedger, CoreError.unsafePath {
+            throw TrialError.unexpectedPage
         }
-        guard !digests.isEmpty else { throw TrialError.emptyArchive }
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        let manifest = RawPageManifest(files: digests.sorted { $0.path < $1.path })
-        try encoder.encode(manifest).write(to: staging.appendingPathComponent("raw-manifest.json"))
-        try report.write(to: staging.appendingPathComponent("report.json"))
-        try files.moveItem(at: staging, to: destination)
     }
 
     private func checkedBytes(for entry: LedgerEntry) throws -> Data {

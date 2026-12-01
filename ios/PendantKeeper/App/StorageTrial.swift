@@ -2,27 +2,6 @@ import Foundation
 import Observation
 import UIKit
 
-private struct TrialEvent: Codable {
-    let time: Date
-    let event: String
-    let runID: UUID?
-    let protectedDataAvailable: Bool
-    let systemProtectedDataAvailable: Bool?
-    let closedPageRead: ClosedPageRead?
-    let archiveState: String
-    let committedPages: UInt32
-    let detail: String?
-}
-
-private struct TrialReport: Codable {
-    let schemaVersion: Int
-    let profile: StorageProfile
-    let osVersion: String
-    let backgroundModes: [String]
-    let snapshot: TrialSnapshot
-    let events: [TrialEvent]
-}
-
 @MainActor
 @Observable
 final class StorageTrial {
@@ -160,10 +139,7 @@ final class StorageTrial {
             let report = TrialReport(schemaVersion: 2, profile: profile, osVersion: UIDevice.current.systemVersion,
                                      backgroundModes: Bundle.main.object(forInfoDictionaryKey: "UIBackgroundModes") as? [String] ?? [],
                                      snapshot: snapshot, events: events)
-            let encoder = JSONEncoder()
-            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-            encoder.dateEncodingStrategy = .iso8601
-            try storage.export(to: destination, report: encoder.encode(report))
+            try storage.export(to: destination, report: report.encoded())
             message = "Exported \(name) for USB file sharing."
         } catch { message = error.localizedDescription }
     }
