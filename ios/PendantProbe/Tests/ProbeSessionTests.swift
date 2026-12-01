@@ -136,6 +136,28 @@ final class ProbeSessionTests: XCTestCase {
         XCTAssertEqual(radio.calls.last, .shutdown)
     }
 
+    func testStopDuringDisconnectWaitsForConfirmationAndReportsStopped() {
+        let candidate = makeCandidate(route: .alreadyConnected)
+        let radio = TestRadio(connected: [candidate])
+        let session = start(radio)
+        radio.emit(.ready)
+        session.choose(candidate.id)
+        let metadata = ProbeMetadata(services: [ProbeGATT.pendantService], batteryPercent: 99,
+                                     firmwareRevision: "fixture")
+        radio.emit(.readsFinished(metadata))
+        XCTAssertEqual(session.phase, .disconnecting)
+
+        session.stop()
+        XCTAssertEqual(session.phase, .disconnecting)
+        XCTAssertNil(session.report)
+        XCTAssertEqual(radio.calls.filter { $0 == .disconnect }.count, 1)
+        radio.emit(.disconnected(error: nil))
+        XCTAssertEqual(session.report?.outcome, .stopped)
+        XCTAssertEqual(session.report?.metadata, metadata)
+        XCTAssertEqual(session.report?.disconnectConfirmed, true)
+        XCTAssertEqual(session.report?.reason, "Stopped by the operator.")
+    }
+
     func testReadFailureDisconnectsAndDoesNotRetry() {
         let candidate = makeCandidate(route: .alreadyConnected)
         let radio = TestRadio(connected: [candidate])
@@ -289,7 +311,52 @@ final class ProbeSessionTests: XCTestCase {
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: documents.path), ["Probe Reports"])
     }
 
+    func testLegacyReportUpgradeMatchesOnlyOriginalDirectFilesAndKeepsBytes() throws {
+        let documents = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: documents, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: documents) }
+        let id = "ABCDEF01-2345-6789-ABCD-EF0123456789"
+        let name = "M2-probe-\(id).json"
+        let legacy = documents.appendingPathComponent(name)
+        let bytes = Data("synthetic report".utf8)
+        try bytes.write(to: legacy)
+        for lookalike in ["M2-probe-\(id.lowercased()).json", "M2-probe-not-a-uuid.json", "M2-probe-\(id).JSON"] {
+            // The lowercase UUID can alias the real file on a case-insensitive volume.
+            let url = documents.appendingPathComponent(lookalike)
+            if !FileManager.default.fileExists(atPath: url.path) { try bytes.write(to: url) }
+        }
+        let unrelated = documents.appendingPathComponent("other.json")
+        try bytes.write(to: unrelated)
+        let directory = documents.appendingPathComponent("M2-probe-\(UUID().uuidString).json")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        try bytes.write(to: directory.appendingPathComponent(name))
+        try FileManager.default.createSymbolicLink(
+            at: documents.appendingPathComponent("M2-probe-\(UUID().uuidString).json"), withDestinationURL: unrelated)
+
+        var excluded: [String] = []
+        try ProbeReport.excludeLegacyUSBReports(in: documents) { url in
+            excluded.append(url.lastPathComponent)
+        }
+        XCTAssertEqual(excluded, [name])
+        XCTAssertEqual(try Data(contentsOf: legacy), bytes)
+    }
+
     #if canImport(Darwin)
+    func testLegacyReportUpgradeSetsVerifiedBackupExclusionInPlace() throws {
+        let documents = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: documents, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: documents) }
+        let legacy = documents.appendingPathComponent("M2-probe-\(UUID().uuidString).json")
+        let bytes = Data("legacy synthetic report".utf8)
+        try bytes.write(to: legacy)
+
+        try ProbeReport.excludeLegacyUSBReports(in: documents)
+        try ProbeReport.excludeLegacyUSBReports(in: documents)
+        let fresh = URL(fileURLWithPath: legacy.path)
+        XCTAssertEqual(try fresh.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup, true)
+        XCTAssertEqual(try Data(contentsOf: fresh), bytes)
+    }
+
     func testUSBReportIsPublishedInBackupExcludedDirectory() throws {
         let documents = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: documents, withIntermediateDirectories: false)

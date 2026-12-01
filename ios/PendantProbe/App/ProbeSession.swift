@@ -56,20 +56,46 @@ struct ProbeReport: Codable, Equatable {
     }
 
     func saveUSBReport(in documents: URL) throws -> URL {
-        var directory = documents.appendingPathComponent("Probe Reports", isDirectory: true)
+        let directory = documents.appendingPathComponent("Probe Reports", isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        var resourceValues = URLResourceValues()
-        resourceValues.isExcludedFromBackup = true
-        try directory.setResourceValues(resourceValues)
-        directory.removeCachedResourceValue(forKey: .isExcludedFromBackupKey)
-        guard try directory.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup == true else {
-            throw CocoaError(.fileWriteUnknown, userInfo: [NSLocalizedDescriptionKey: "Could not verify backup exclusion for Probe Reports."])
-        }
+        try Self.excludeFromBackup(directory)
 
-        let name = "M2-probe-\(UUID().uuidString).json"
-        let destination = directory.appendingPathComponent(name)
+        let destination = directory.appendingPathComponent(Self.reportName(UUID()))
         try usbReportData().write(to: destination, options: [.atomic, .completeFileProtection])
         return destination
+    }
+
+    static func excludeLegacyUSBReports(in documents: URL, exclude: (URL) throws -> Void = excludeFromBackup) throws {
+        let keys: Set<URLResourceKey> = [.isRegularFileKey, .isSymbolicLinkKey]
+        let candidates = try FileManager.default.contentsOfDirectory(at: documents, includingPropertiesForKeys: Array(keys))
+        var firstError: Error?
+        for url in candidates {
+            let name = url.lastPathComponent
+            guard name.hasPrefix("M2-probe-"), name.hasSuffix(".json"),
+                  let id = UUID(uuidString: String(name.dropFirst("M2-probe-".count).dropLast(".json".count))),
+                  name == reportName(id) else { continue }
+            do {
+                let values = try url.resourceValues(forKeys: keys)
+                guard values.isRegularFile == true, values.isSymbolicLink == false else { continue }
+                try exclude(url)
+            } catch {
+                if firstError == nil { firstError = error }
+            }
+        }
+        if let firstError { throw firstError }
+    }
+
+    private static func reportName(_ id: UUID) -> String { "M2-probe-\(id.uuidString).json" }
+
+    private static func excludeFromBackup(_ item: URL) throws {
+        var url = item
+        var resourceValues = URLResourceValues()
+        resourceValues.isExcludedFromBackup = true
+        try url.setResourceValues(resourceValues)
+        url.removeCachedResourceValue(forKey: .isExcludedFromBackupKey)
+        guard try url.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup == true else {
+            throw CocoaError(.fileWriteUnknown, userInfo: [NSLocalizedDescriptionKey: "Could not verify backup exclusion for \(url.lastPathComponent)."])
+        }
     }
 }
 
@@ -168,11 +194,17 @@ final class ProbeSession {
     }
 
     func stop() {
+        let reason = "Stopped by the operator."
         guard isActive else { return }
-        if phase == .reading {
-            disconnect(.stopped, reason: "Stopped by the operator.")
-        } else if phase != .disconnecting {
-            finish(.stopped, reason: "Stopped by the operator.")
+        switch phase {
+        case .reading:
+            disconnect(.stopped, reason: reason)
+        case .disconnecting:
+            guard pendingOutcome != .stopped else { return }
+            pendingOutcome = .stopped
+            pendingReason = [pendingReason, reason].compactMap { $0 }.joined(separator: " ")
+        default:
+            finish(.stopped, reason: reason)
         }
     }
 
