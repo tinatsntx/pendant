@@ -66,11 +66,49 @@ locked. An identical replay uses the original path, even across midnight.
 A kernel writer lock releases on process exit. A separate persistent fault
 records corruption, failed writes and conflicting replay. Recovery streams the
 valid prefix of open ledger segments and retains torn tails and pending files.
+On the first open without a `ledger/.raw-layout-v2` marker, a valid route for an
+uncommitted index with an absent raw page is treated as an interrupted capture.
+Recovery moves the route to `recovery/interrupted-routes/` and syncs both
+directories. A later replay can create a fresh route. If recovery finds a saved
+raw page for that index, it rebuilds the route to the saved page instead.
 Orphan raw pages remain ineligible until a matching replay. An M0 `.writer-lock`
 is reported as a legacy fault because the old lock could also indicate lost
 conflict evidence. Use `forEachEntry` to inspect large archives. The original
 `entries` property explicitly collects a snapshot and uses memory proportional
 to the number of records.
+
+### Recover a damaged raw-layout marker
+
+An unreadable `ledger/.raw-layout-v2` pauses opening when access is denied. Once
+access returns, call `setProtectedDataAvailable(true)` or reopen the archive.
+A damaged marker instead leaves the archive faulted and blocks capture.
+
+1. Keep a copy of the archive and open the original with its usual protection
+   and backup settings. Leave the damaged marker and `.fault` in place. If you
+   already replaced the marker by hand after an older build recorded an integrity
+   fault, restore the damaged marker from your saved copy while the archive is
+   closed. Keep that copy until recovery finishes.
+2. With protected data available, call `try archive.recoverRawLayoutMarker()`
+   on the opened `Archive` from a local Swift utility linked against PendantCore.
+   Under the archive's writer lock, recovery preserves the damaged marker and
+   checks the ledger, each committed primary page, all entries under
+   `ledger/locations`, and available second-copy evidence. Recovery moves routes
+   from interrupted captures to `recovery/interrupted-routes/` as on the first
+   open. Every remaining route must point to a regular raw page for the same
+   scope and index. Recovery keeps byte-identical copies and their existing
+   routes. An unrouted duplicate gets one route to the earliest day's copy.
+   The committed ledger path remains authoritative, and an orphan stays
+   ineligible until matching replay. Missing committed pages, invalid route
+   entries, and divergent copies block recovery.
+3. On success, the damaged marker is in `recovery/raw-layout-v2/<id>/marker` and
+   the old fault file is in `recovery/faults/`. The archive installs a verified
+   version marker before clearing `.fault`. Confirm `.ready` and inspect the
+   committed history with `forEachEntry` before resuming capture. If the call
+   throws, keep the evidence and close the archive before repairing it. Restore
+   missing pages from a verified copy. If a route entry itself is invalid, preserve
+   it outside `ledger/locations` under `recovery/` so recovery can rebuild any
+   route for which it finds a valid page. Reopen the archive and retry the same
+   call while it reports the marker fault.
 
 `boundary` is an advisory checkpoint. `reverifyBoundary` starts at the supplied
 oldest index and rereads the original raw pages and their second-copy evidence.

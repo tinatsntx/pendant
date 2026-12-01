@@ -12,6 +12,7 @@ private struct ProbeView: View {
     @Environment(\.scenePhase) private var scenePhase
     @State private var session = ProbeSession(makeRadio: { ProbeBluetooth() })
     @State private var exportMessage: String?
+    @State private var legacyBackupError: String?
 
     var body: some View {
         @Bindable var session = session
@@ -25,11 +26,12 @@ private struct ProbeView: View {
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                 }
-                .disabled(session.isActive)
+                .disabled(session.stopButtonEnabled)
 
                 Section("Probe") {
                     Text(status)
-                    if session.isActive {
+                    if let legacyBackupError { Text(legacyBackupError) }
+                    if session.stopButtonEnabled {
                         Button("Stop probe") { session.stop() }
                     } else {
                         Button("Find Pendant") {
@@ -73,8 +75,9 @@ private struct ProbeView: View {
             }
             .navigationTitle("Pendant Probe")
         }
-        .onChange(of: scenePhase) { _, phase in
-            if phase == .background { session.stop() }
+        .onChange(of: scenePhase, initial: true) { _, phase in
+            session.scenePhaseChanged(phase)
+            if phase == .active { excludeLegacyReports() }
         }
     }
 
@@ -96,6 +99,15 @@ private struct ProbeView: View {
             exportMessage = "Saved \(destination.lastPathComponent) in Probe Reports for USB file sharing."
         } catch {
             exportMessage = error.localizedDescription
+        }
+    }
+
+    private func excludeLegacyReports() {
+        do {
+            try ProbeReport.excludeLegacyUSBReports(in: .documentsDirectory)
+            legacyBackupError = nil
+        } catch {
+            legacyBackupError = "Could not exclude all older USB reports from backup. \(error.localizedDescription)"
         }
     }
 }

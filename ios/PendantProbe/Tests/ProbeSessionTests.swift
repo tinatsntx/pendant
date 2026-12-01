@@ -9,6 +9,9 @@ final class ProbeSessionTests: XCTestCase {
         attemptStart(session, archiveAndSyncVerified: false, approved: true)
         attemptStart(session, archiveAndSyncVerified: true, approved: false)
         XCTAssertEqual(session.phase, .idle)
+        XCTAssertFalse(session.stopButtonEnabled)
+        session.scenePhaseChanged(.background)
+        XCTAssertNil(session.report)
         XCTAssertEqual(radio.calls, [])
     }
 
@@ -136,6 +139,79 @@ final class ProbeSessionTests: XCTestCase {
         XCTAssertEqual(radio.calls.last, .shutdown)
     }
 
+    func testStopDuringDisconnectWaitsForConfirmationAndReportsStopped() {
+        assertStopDuringDisconnect { $0.stop() }
+    }
+
+    func testStopButtonRemainsAvailableDuringDisconnect() {
+        assertStopDuringDisconnect { session in
+            XCTAssertTrue(session.stopButtonEnabled)
+            session.stop()
+        }
+    }
+
+    func testScenePhaseBackgroundDuringDisconnectReportsStoppedAfterConfirmation() {
+        assertStopDuringDisconnect { $0.scenePhaseChanged(.background) }
+    }
+
+    func testStopDuringPendingStopAppendsOperatorReason() {
+        let candidate = makeCandidate(route: .alreadyConnected)
+        let radio = TestRadio(connected: [candidate])
+        let session = start(radio)
+        radio.emit(.ready)
+        session.choose(candidate.id)
+
+        session.stop()
+        XCTAssertEqual(session.phase, .disconnecting)
+        session.scenePhaseChanged(.background)
+        XCTAssertEqual(radio.calls.filter { $0 == .disconnect }.count, 1)
+        radio.emit(.disconnected(error: nil))
+        XCTAssertEqual(session.report?.outcome, .stopped)
+        XCTAssertEqual(session.report?.reason, "Stopped by the operator. Stopped by the operator.")
+    }
+
+    func testActiveAndInactiveScenePhasesDoNotStopDisconnect() {
+        let candidate = makeCandidate(route: .alreadyConnected)
+        let radio = TestRadio(connected: [candidate])
+        let session = start(radio)
+        radio.emit(.ready)
+        session.choose(candidate.id)
+        let metadata = ProbeMetadata(services: [ProbeGATT.pendantService], batteryPercent: 99,
+                                     firmwareRevision: "fixture")
+        radio.emit(.readsFinished(metadata))
+        XCTAssertEqual(session.phase, .disconnecting)
+
+        session.scenePhaseChanged(.inactive)
+        session.scenePhaseChanged(.active)
+        radio.emit(.disconnected(error: nil))
+        XCTAssertEqual(session.report?.outcome, .passed)
+        XCTAssertNil(session.report?.reason)
+    }
+
+    private func assertStopDuringDisconnect(_ stop: (ProbeSession) -> Void,
+                                            file: StaticString = #filePath, line: UInt = #line) {
+        let candidate = makeCandidate(route: .alreadyConnected)
+        let radio = TestRadio(connected: [candidate])
+        let session = start(radio)
+        radio.emit(.ready)
+        session.choose(candidate.id)
+        let metadata = ProbeMetadata(services: [ProbeGATT.pendantService], batteryPercent: 99,
+                                     firmwareRevision: "fixture")
+        radio.emit(.readsFinished(metadata))
+        XCTAssertEqual(session.phase, .disconnecting, file: file, line: line)
+
+        stop(session)
+        XCTAssertEqual(session.phase, .disconnecting, file: file, line: line)
+        XCTAssertNil(session.report, file: file, line: line)
+        XCTAssertEqual(radio.calls.filter { $0 == .disconnect }.count, 1, file: file, line: line)
+        radio.emit(.disconnected(error: nil))
+        XCTAssertEqual(session.report?.outcome, .stopped, file: file, line: line)
+        XCTAssertFalse(session.stopButtonEnabled, file: file, line: line)
+        XCTAssertEqual(session.report?.metadata, metadata, file: file, line: line)
+        XCTAssertEqual(session.report?.disconnectConfirmed, true, file: file, line: line)
+        XCTAssertEqual(session.report?.reason, "Stopped by the operator.", file: file, line: line)
+    }
+
     func testReadFailureDisconnectsAndDoesNotRetry() {
         let candidate = makeCandidate(route: .alreadyConnected)
         let radio = TestRadio(connected: [candidate])
@@ -148,6 +224,33 @@ final class ProbeSessionTests: XCTestCase {
         XCTAssertEqual(session.report?.outcome, .failed)
         XCTAssertEqual(session.report?.reason, "Bluetooth authentication failed.")
         XCTAssertEqual(radio.calls, [.start, .retrieve, .stopScan, .connect(candidate.id), .disconnect, .shutdown])
+    }
+
+    func testStopDuringDisconnectPreservesReadFailure() {
+        assertReadFailureSurvivesDisconnect { $0.stop() }
+    }
+
+    func testBackgroundingDuringDisconnectPreservesReadFailure() {
+        assertReadFailureSurvivesDisconnect { $0.scenePhaseChanged(.background) }
+    }
+
+    private func assertReadFailureSurvivesDisconnect(_ stop: (ProbeSession) -> Void,
+                                                     file: StaticString = #filePath, line: UInt = #line) {
+        let candidate = makeCandidate(route: .alreadyConnected)
+        let radio = TestRadio(connected: [candidate])
+        let session = start(radio)
+        radio.emit(.ready)
+        session.choose(candidate.id)
+        radio.emit(.failure("Firmware read failed."))
+        XCTAssertEqual(session.phase, .disconnecting, file: file, line: line)
+
+        stop(session)
+        XCTAssertNil(session.report, file: file, line: line)
+        XCTAssertEqual(radio.calls.filter { $0 == .disconnect }.count, 1, file: file, line: line)
+        radio.emit(.disconnected(error: nil))
+        XCTAssertEqual(session.report?.outcome, .failed, file: file, line: line)
+        XCTAssertEqual(session.report?.disconnectConfirmed, true, file: file, line: line)
+        XCTAssertEqual(session.report?.reason, "Firmware read failed. Stopped by the operator.", file: file, line: line)
     }
 
     func testDisconnectFailurePreservesReadErrorAndObservedMetadata() throws {
@@ -289,7 +392,52 @@ final class ProbeSessionTests: XCTestCase {
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: documents.path), ["Probe Reports"])
     }
 
+    func testLegacyReportUpgradeMatchesOnlyOriginalDirectFilesAndKeepsBytes() throws {
+        let documents = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: documents, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: documents) }
+        let id = "ABCDEF01-2345-6789-ABCD-EF0123456789"
+        let name = "M2-probe-\(id).json"
+        let legacy = documents.appendingPathComponent(name)
+        let bytes = Data("synthetic report".utf8)
+        try bytes.write(to: legacy)
+        for lookalike in ["M2-probe-\(id.lowercased()).json", "M2-probe-not-a-uuid.json", "M2-probe-\(id).JSON"] {
+            // The lowercase UUID can alias the real file on a case-insensitive volume.
+            let url = documents.appendingPathComponent(lookalike)
+            if !FileManager.default.fileExists(atPath: url.path) { try bytes.write(to: url) }
+        }
+        let unrelated = documents.appendingPathComponent("other.json")
+        try bytes.write(to: unrelated)
+        let directory = documents.appendingPathComponent("M2-probe-\(UUID().uuidString).json")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        try bytes.write(to: directory.appendingPathComponent(name))
+        try FileManager.default.createSymbolicLink(
+            at: documents.appendingPathComponent("M2-probe-\(UUID().uuidString).json"), withDestinationURL: unrelated)
+
+        var excluded: [String] = []
+        try ProbeReport.excludeLegacyUSBReports(in: documents) { url in
+            excluded.append(url.lastPathComponent)
+        }
+        XCTAssertEqual(excluded, [name])
+        XCTAssertEqual(try Data(contentsOf: legacy), bytes)
+    }
+
     #if canImport(Darwin)
+    func testLegacyReportUpgradeSetsVerifiedBackupExclusionInPlace() throws {
+        let documents = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: documents, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: documents) }
+        let legacy = documents.appendingPathComponent("M2-probe-\(UUID().uuidString).json")
+        let bytes = Data("legacy synthetic report".utf8)
+        try bytes.write(to: legacy)
+
+        try ProbeReport.excludeLegacyUSBReports(in: documents)
+        try ProbeReport.excludeLegacyUSBReports(in: documents)
+        let fresh = URL(fileURLWithPath: legacy.path)
+        XCTAssertEqual(try fresh.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup, true)
+        XCTAssertEqual(try Data(contentsOf: fresh), bytes)
+    }
+
     func testUSBReportIsPublishedInBackupExcludedDirectory() throws {
         let documents = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: documents, withIntermediateDirectories: false)
