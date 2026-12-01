@@ -58,6 +58,33 @@ final class AckTrialTests: XCTestCase {
         _ = try rig.prepare(state, 10...14, through: 12, importReceipt: false)
     }
 
+    func testPCOnlyReceiptMayShareRawPOSIXDeviceNumberWithPhoneButVisibleCopyMayNot() throws {
+        let rig = try AckTrialRig(mounted: false)
+        try rig.capture(10...14)
+        let state = try status(oldest: 10, newest: 14, free: 59)
+        // A Mac's st_dev is only meaningful on that Mac, so it can equal the phone's own number.
+        let phoneVolume = try rig.volumeIdentity(rig.root)
+        XCTAssertTrue(phoneVolume.hasPrefix("posix:"))
+        // The phone can see this copy, so the same identity is still a same-volume copy.
+        let visible = try XCTUnwrap(rig.readReceipt(10...12, pcVolume: phoneVolume, pcPath: rig.backup.path))
+        XCTAssertThrowsError(try rig.archive.importReceipt(visible)) {
+            XCTAssertEqual($0 as? CoreError, .malformed)
+        }
+        XCTAssertThrowsError(try rig.prepare(state, 10...14, through: 12, importReceipt: false, attestOfflineCopy: true))
+        XCTAssertEqual(try rig.archive.ackTrialDisposition(), .none)
+        // The same number on a destination the phone cannot see is not evidence of a shared volume.
+        let pcOnly = try XCTUnwrap(rig.readReceipt(10...12, pcVolume: phoneVolume))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: try XCTUnwrap(pcOnly.destination?.path)))
+        try rig.archive.importReceipt(pcOnly)
+        // It still needs the owner's offline-copy attestation, exactly like any PC-only receipt.
+        XCTAssertThrowsError(try rig.prepare(state, 10...14, through: 12, importReceipt: false)) {
+            XCTAssertEqual($0 as? AckPlanner.Refusal, .ownerBackupAttestationRequired)
+        }
+        let authorization = try rig.prepare(state, 10...14, through: 12, importReceipt: false, attestOfflineCopy: true)
+        XCTAssertNotNil(authorization.intent.proof?.offlineBackupAttestation)
+        XCTAssertNil(authorization.intent.proof?.readBackPath)
+    }
+
     func testOfflineReceiptRequiresOwnerAttestationPersistedInPendingJournal() throws {
         let rig = try AckTrialRig(mounted: false)
         try rig.capture(10...14)
@@ -554,6 +581,32 @@ final class AckTrialTests: XCTestCase {
         XCTAssertEqual(try rig.archive.ackTrialDisposition(), .pending)
     }
 
+    func testDiskFullFaultRevokesPreparedAuthorizationEvenAfterRetry() throws {
+        let files = FaultInjectingFiles()
+        let rig = try AckTrialRig(files: files)
+        try rig.capture(10...14)
+        let state = try status(oldest: 10, newest: 14, free: 59)
+        let authorization = try rig.prepare(state, 10...14, through: 12)
+        files.fail = { operation, url in
+            if operation == "write" && url.pathExtension == "page" { throw CocoaError(.fileWriteOutOfSpace) }
+        }
+        XCTAssertThrowsError(try rig.capture(15...15))
+        XCTAssertEqual(rig.archive.state, .faulted(.diskFull))
+        files.fail = nil
+        try rig.archive.retryAfterFreeingSpace()
+        XCTAssertEqual(rig.archive.state, .ready)
+        var writes = 0
+        XCTAssertThrowsError(try rig.perform(authorization, status: state) { _, _ in writes += 1 }) {
+            XCTAssertEqual($0 as? AckPlanner.Refusal, .authorizationUnavailable)
+        }
+        XCTAssertEqual(writes, 0)
+        // The durable journal survives, so the trial cannot be silently re-prepared either.
+        XCTAssertEqual(try rig.archive.ackTrialDisposition(), .pending)
+        XCTAssertThrowsError(try rig.prepare(state, 10...14, through: 12)) {
+            XCTAssertEqual($0 as? AckPlanner.Refusal, .trialAlreadyRecorded)
+        }
+    }
+
     func testAbandonmentKeepsOriginalJournalAndPermanentlyDisablesWrite() throws {
         let rig = try AckTrialRig()
         try rig.capture(10...14)
@@ -741,6 +794,17 @@ private final class AckTrialClock {
     var now = ContinuousClock.Instant.now
 }
 
+private final class FaultInjectingFiles: DurableFiles {
+    let base = LocalFiles()
+    var fail: ((String, URL) throws -> Void)?
+    func read(_ url: URL) throws -> Data { try fail?("read", url); return try base.read(url) }
+    func writeOnce(_ bytes: Data, to url: URL) throws { try fail?("write", url); try base.writeOnce(bytes, to: url) }
+    func append(_ bytes: Data, through handle: FileHandle, at url: URL) throws {
+        try fail?("append", url)
+        try base.append(bytes, through: handle, at: url)
+    }
+}
+
 private final class TestReceiptKeyStore: ReceiptKeyStore {
     var key: Data? = AckTrialRig.receiptKey
     var beforeLoad: (() throws -> Void)?
@@ -766,7 +830,8 @@ private final class AckTrialRig {
     let volumeIdentity: (URL) throws -> String
     private let trialConfiguration: AckPlanner.TrialConfiguration
 
-    init(directory: URL? = nil, cleanDirectory: Bool = false, local: LocalFiles = LocalFiles(), clock: AckTrialClock = AckTrialClock(),
+    init(directory: URL? = nil, cleanDirectory: Bool = false, local: LocalFiles = LocalFiles(),
+         files: (any DurableFiles)? = nil, clock: AckTrialClock = AckTrialClock(),
          separateVolume: Bool = true, mounted: Bool = true,
          trialConfiguration: AckPlanner.TrialConfiguration = .init(firmwareWindowStabilityVerified: true),
          decode: @escaping (LedgerEntry) -> Bool = { _ in true }) throws {
@@ -791,7 +856,7 @@ private final class AckTrialRig {
         }
         try FileManager.default.createDirectory(at: backup, withIntermediateDirectories: true)
         scope = try PageScope(device: "synthetic-device", session: 7, epoch: "synthetic-epoch")
-        archive = try Archive(root: root, backupRoot: mounted ? backup : nil, local: local, ackNow: { clock.now },
+        archive = try Archive(root: root, backupRoot: mounted ? backup : nil, local: local, files: files, ackNow: { clock.now },
                               receiptKeyStore: keyStore, trialConfiguration: trialConfiguration, volumeIdentity: volumeIdentity,
                               decodeVerified: { entry, _ in decode(entry) })
     }

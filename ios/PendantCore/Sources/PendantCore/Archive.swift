@@ -172,6 +172,10 @@ public final class Archive {
     private func recordFault(_ fault: ArchiveFault) {
         currentState = .faulted(fault)
         checkpoint = nil
+        // A fault revokes any live ACK authorization; recovery never revives it.
+        ackAuthorization = nil
+        ackReceiptChallenge = nil
+        ackReceipt = nil
         let bytes = Data(fault.rawValue.utf8)
         do { try local.writeOnce(bytes, to: faultURL) }
         catch {
@@ -720,8 +724,7 @@ public final class Archive {
     }
 
     private func checkAckDestination(_ destination: ExportReceipt.Destination, requiredReadBack: URL? = nil) throws -> AckReadBack? {
-        guard let volume = destination.volumeIdentity, let path = destination.path,
-              volume != (try volumeIdentity(root)) else { throw CoreError.malformed }
+        guard let volume = destination.volumeIdentity, let path = destination.path else { throw CoreError.malformed }
         if path.hasPrefix("/") {
             let observed = URL(fileURLWithPath: path).standardizedFileURL.path
             guard volume.hasPrefix("posix:"), UInt64(volume.dropFirst("posix:".count)) != nil,
@@ -732,10 +735,19 @@ public final class Archive {
             guard absoluteWindowsPath, volume.hasPrefix("windows:"),
                   UUID(uuidString: String(volume.dropFirst("windows:".count))) != nil else { throw CoreError.malformed }
         }
-        guard let directory = try requiredReadBack ?? backupRoot ?? visibleAckDestination(destination) else { return nil }
+        let phoneVolume = try volumeIdentity(root)
+        let visible = try requiredReadBack ?? backupRoot ?? visibleAckDestination(destination)
+        // A "posix:" identity is a raw st_dev that means something only on the host that
+        // measured it, so a Mac's number can equal the phone's by chance. Compare it with the
+        // phone's own volume only when the phone can see the destination, or when the identity
+        // is a volume UUID that is unique across hosts.
+        if visible != nil || volume.hasPrefix("windows:") {
+            guard volume != phoneVolume else { throw CoreError.malformed }
+        }
+        guard let directory = visible else { return nil }
         try LocalFiles.checkPath(directory)
         let mountedVolume = try volumeIdentity(directory)
-        guard mountedVolume != (try volumeIdentity(root)) else { throw CoreError.malformed }
+        guard mountedVolume != phoneVolume else { throw CoreError.malformed }
         try checkDestinationMarker(destination.id, in: directory, onVolume: mountedVolume)
         return .init(root: directory, volume: mountedVolume, localVolume: try Self.localVolumeIdentity(directory))
     }

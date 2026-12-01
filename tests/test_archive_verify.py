@@ -20,6 +20,8 @@ from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import archive_verify as av  # noqa: E402
 
@@ -276,23 +278,91 @@ def test_pendant_receipt_refuses_unresolved_or_volatile_block_device(tmp_path, m
         assert code == 1 and "backing" in output and '"authentication"' not in output
 
 
-def test_mac_apfs_backing_resolves_physical_stores_and_rejects_virtual_disks(monkeypatch):
+@pytest.mark.parametrize("shape", ["volume-stores", "container-info", "apfs-list"])
+def test_mac_apfs_backing_resolves_physical_stores_and_rejects_virtual_disks(monkeypatch, shape):
+    # Synthetic `diskutil` plists. Older and some current macOS releases list
+    # APFSPhysicalStores on the volume itself; others name only the container.
+    stores = [{"APFSPhysicalStore": "disk1s2"}, {"APFSPhysicalStore": "disk2s2"}]
     disks = {
-        "/dev/disk4s1": {"ParentWholeDisk": "disk4", "APFSPhysicalStores": [
-            {"APFSPhysicalStore": "disk1s2"}, {"APFSPhysicalStore": "disk2s2"},
-        ]},
+        "/dev/disk4s1": {"ParentWholeDisk": "disk4", "APFSContainerReference": "disk4"},
+        "disk4": {"WholeDisk": True, "DeviceIdentifier": "disk4", "VirtualOrPhysical": "Virtual"},
         "disk1s2": {"ParentWholeDisk": "disk1"},
         "disk2s2": {"ParentWholeDisk": "disk2"},
         "disk1": {"WholeDisk": True, "DeviceIdentifier": "disk1", "VirtualOrPhysical": "Physical"},
         "disk2": {"WholeDisk": True, "DeviceIdentifier": "disk2", "VirtualOrPhysical": "Physical"},
     }
-    monkeypatch.setattr(av.subprocess, "check_output", lambda argv, **kwargs: plistlib.dumps(disks.get(argv[-1], {})))
+    apfs_list = {"Containers": [
+        {"ContainerReference": "disk9", "PhysicalStores": [{"DeviceIdentifier": "disk9s2"}]},
+    ]}
+    if shape == "volume-stores":
+        disks["/dev/disk4s1"] = {"ParentWholeDisk": "disk4", "APFSPhysicalStores": stores}
+    elif shape == "container-info":
+        disks["disk4"]["APFSPhysicalStores"] = stores
+    else:
+        apfs_list["Containers"].append({"ContainerReference": "disk4", "PhysicalStores": [
+            {"DeviceIdentifier": store["APFSPhysicalStore"]} for store in stores]})
+
+    def diskutil(argv, **kwargs):
+        assert argv[0] == "/usr/sbin/diskutil"
+        if argv[1:] == ["apfs", "list", "-plist"]:
+            return plistlib.dumps(apfs_list)
+        assert argv[1:3] == ["info", "-plist"]
+        return plistlib.dumps(disks.get(argv[-1], {}))
+
+    monkeypatch.setattr(av.subprocess, "check_output", diskutil)
     assert av.mac_disks("/dev/disk4s1", "apfs") == {"disk1", "disk2"}
     disks["disk2"]["VirtualOrPhysical"] = "Virtual"
     with unittest.TestCase().assertRaisesRegex(ValueError, "virtual disk"):
         av.mac_disks("/dev/disk4s1", "apfs")
-    disks["/dev/disk4s1"].pop("APFSPhysicalStores")
+    disks["disk2"]["VirtualOrPhysical"] = "Physical"
+    # Fail closed when any physical store cannot be resolved.
+    disks.pop("disk2s2")
     assert not av.mac_disks("/dev/disk4s1", "apfs")
+    disks["disk2s2"] = {"ParentWholeDisk": "disk2"}
+    # Fail closed when no source lists the physical stores at all.
+    disks["/dev/disk4s1"].pop("APFSPhysicalStores", None)
+    disks["disk4"].pop("APFSPhysicalStores", None)
+    apfs_list["Containers"] = apfs_list["Containers"][:1]
+    assert not av.mac_disks("/dev/disk4s1", "apfs")
+    # Never trust a container reference that is not a whole-disk identifier.
+    disks["/dev/disk4s1"] = {"APFSContainerReference": "../disk4"}
+    disks["disk4"]["APFSPhysicalStores"] = stores
+    assert not av.mac_disks("/dev/disk4s1", "apfs")
+    # A missing volume plist also fails closed.
+    disks.pop("/dev/disk4s1")
+    assert not av.mac_disks("/dev/disk4s1", "apfs")
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="calls the real Win32 volume APIs")
+def test_windows_volume_runs_unmocked_on_a_real_directory():
+    # No mocks: this exercises the real ctypes signatures (including DeviceIoControl).
+    # A clean ValueError/OSError is acceptable (e.g. a RAM-disk TEMP); a TypeError is not.
+    with tempfile.TemporaryDirectory() as temporary:
+        try:
+            volume = av.windows_volume(Path(temporary).resolve(), destination=True)
+        except (ValueError, OSError):
+            return
+    assert isinstance(volume, av.ReceiptVolume)
+    assert volume.identity.startswith("windows:") and volume.windows_path is not None
+    assert volume.disks and all(disk.isdigit() for disk in volume.disks)
+
+
+@pytest.mark.parametrize("error", [TypeError("this function takes 8 arguments (7 given)"),
+                                   AttributeError("statfs"), IndexError("volume name"), KeyError("x")])
+def test_pendant_receipt_fails_closed_on_unexpected_errors(tmp_path, monkeypatch, error):
+    _, _, _, _, _, options = complete_receipt(tmp_path, monkeypatch)
+    assert run(*options)[0] == 0
+
+    def broken_discovery(path, device, *, destination):
+        raise error
+
+    monkeypatch.setattr(av, "receipt_volume", broken_discovery)
+    out, err = io.StringIO(), io.StringIO()
+    with redirect_stdout(out), redirect_stderr(err):
+        code = av.main([str(option) for option in options])
+    assert code == 1
+    assert out.getvalue() == ""
+    assert "Cannot issue Pendant receipt" in err.getvalue() and type(error).__name__ in err.getvalue()
 
 
 def test_windows_volume_refuses_ram_network_and_unresolved_local_destinations(tmp_path, monkeypatch):

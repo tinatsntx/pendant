@@ -645,22 +645,45 @@ def mac_mount(path: Path) -> tuple[Path, str, str, bool]:
 
 
 def mac_disks(source: str, kind: str) -> frozenset[str]:
+    def diskutil(*argv: str) -> dict:
+        try:
+            data = subprocess.check_output(["/usr/sbin/diskutil", *argv],
+                                           stderr=subprocess.DEVNULL, timeout=5)
+            result = plistlib.loads(data)
+        except (OSError, ValueError, subprocess.SubprocessError, plistlib.InvalidFileException):
+            return {}
+        return result if isinstance(result, dict) else {}
+
     def info(identifier: str) -> dict:
         if not isinstance(identifier, str) or not re.fullmatch(r"(?:/dev/)?disk[0-9]+(?:s[0-9]+)*", identifier):
             return {}
-        try:
-            data = subprocess.check_output(["/usr/sbin/diskutil", "info", "-plist", identifier],
-                                           stderr=subprocess.DEVNULL, timeout=5)
-            return plistlib.loads(data)
-        except (OSError, ValueError, subprocess.SubprocessError, plistlib.InvalidFileException):
-            return {}
+        return diskutil("info", "-plist", identifier)
+
+    def container_stores(container: str) -> list:
+        # An APFS volume (for example /dev/disk3s5) usually names only its
+        # synthesized container. Ask the container, then the APFS list.
+        if not isinstance(container, str) or not re.fullmatch(r"disk[0-9]+", container):
+            return []
+        stores = info(container).get("APFSPhysicalStores")
+        if isinstance(stores, list) and stores:
+            return stores
+        containers = diskutil("apfs", "list", "-plist").get("Containers")
+        for entry in containers if isinstance(containers, list) else []:
+            if isinstance(entry, dict) and entry.get("ContainerReference") == container:
+                stores = entry.get("PhysicalStores")
+                return stores if isinstance(stores, list) else []
+        return []
 
     volume = info(source)
     backing = [volume]
     if kind == "apfs":
         # The APFS container's virtual disk number is different from its physical stores.
+        stores = volume.get("APFSPhysicalStores")
+        if not isinstance(stores, list) or not stores:
+            stores = container_stores(volume.get("APFSContainerReference") or volume.get("ParentWholeDisk"))
+        # No resolvable physical store leaves `backing` empty, so the caller fails closed.
         backing = [info(store.get("APFSPhysicalStore", store.get("DeviceIdentifier", "")))
-                   for store in volume.get("APFSPhysicalStores", []) if isinstance(store, dict)]
+                   for store in stores if isinstance(store, dict)]
     disks = set()
     for item in backing:
         disk = item.get("ParentWholeDisk") or (item.get("DeviceIdentifier") if item.get("WholeDisk") else None)
@@ -683,10 +706,13 @@ def windows_volume(root: Path, *, destination: bool) -> ReceiptVolume:
     kernel = ctypes.WinDLL("kernel32", use_last_error=True)
     get_mount_path = kernel.GetVolumePathNameW
     get_mount_path.argtypes = (wintypes.LPCWSTR, wintypes.LPWSTR, wintypes.DWORD)
+    get_mount_path.restype = wintypes.BOOL
     get_volume_name = kernel.GetVolumeNameForVolumeMountPointW
     get_volume_name.argtypes = get_mount_path.argtypes
+    get_volume_name.restype = wintypes.BOOL
     get_drive_type = kernel.GetDriveTypeW
     get_drive_type.argtypes = (wintypes.LPCWSTR,)
+    get_drive_type.restype = wintypes.UINT
     mount = ctypes.create_unicode_buffer(32768)
     volume = ctypes.create_unicode_buffer(64)
     if not get_mount_path(str(root), mount, len(mount)):
@@ -699,11 +725,13 @@ def windows_volume(root: Path, *, destination: bool) -> ReceiptVolume:
     if not get_volume_name(mount.value, volume, len(volume)):
         raise ctypes.WinError(ctypes.get_last_error())
     device_path = volume.value.rstrip("\\")
+    guid = re.fullmatch(r"\\\\\?\\Volume\{([0-9A-Fa-f-]{36})\}", device_path)
+    if guid is None:
+        raise ValueError("unexpected Windows volume name")
     disks = windows_disk_extents(kernel, device_path)
     if not disks:
         raise ValueError("could not identify the physical disks for the Windows volume")
-    return ReceiptVolume("windows:" + str(uuid.UUID(device_path.split("{", 1)[1].split("}", 1)[0])),
-                         Path(mount.value), disks, device_path)
+    return ReceiptVolume("windows:" + str(uuid.UUID(guid[1])), Path(mount.value), disks, device_path)
 
 
 def windows_volume_handle(kernel, path: str, access: int):
@@ -715,6 +743,7 @@ def windows_volume_handle(kernel, path: str, access: int):
                        wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE)
     create.restype = wintypes.HANDLE
     kernel.CloseHandle.argtypes = (wintypes.HANDLE,)
+    kernel.CloseHandle.restype = wintypes.BOOL
     handle = create(path, access, 3, None, 3, 0, None)  # share reads/writes, OPEN_EXISTING
     if handle == ctypes.c_void_p(-1).value:
         raise ctypes.WinError(ctypes.get_last_error())
@@ -738,8 +767,11 @@ def windows_disk_extents(kernel, path: str) -> frozenset[str]:
     try:
         ioctl = kernel.DeviceIoControl
         ioctl.argtypes = (w.HANDLE, w.DWORD, w.LPVOID, w.DWORD, w.LPVOID, w.DWORD, w.LPDWORD, w.LPVOID)
+        ioctl.restype = w.BOOL
         data, returned = Extents(), w.DWORD()
-        if ioctl(handle, 0x560000, None, 0, c.byref(data), c.sizeof(data), c.byref(returned)) and data.count <= 256:
+        # IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS, synchronous (lpOverlapped is NULL).
+        if ioctl(handle, 0x560000, None, 0, c.byref(data), c.sizeof(data), c.byref(returned), None) \
+                and data.count <= 256:
             return frozenset(str(item.disk) for item in data.items[:data.count])
         return frozenset()
     finally:
@@ -811,6 +843,7 @@ def flush_receipt_directories(directories: set[Path], volume: ReceiptVolume, dev
         handle = windows_volume_handle(kernel, volume.windows_path, 0x40000000)
         try:
             kernel.FlushFileBuffers.argtypes = (wintypes.HANDLE,)
+            kernel.FlushFileBuffers.restype = wintypes.BOOL
             if not kernel.FlushFileBuffers(handle):
                 raise ctypes.WinError(ctypes.get_last_error())
         finally:
@@ -941,17 +974,21 @@ def cmd_pendant_receipt(opts: argparse.Namespace) -> int:
         # Keep these UTF-8 fields in sync with PendantCore's ExportReceipt.
         proof = f"pendant-pc-receipt-v4\n{challenge}\n{identity}\n{started}\n{volume.identity}\n{digest}\n{root}\n"
         authentication = hmac.new(key, proof.encode(), "sha256").hexdigest()
+        receipt = json.dumps({
+            "version": 4, "scope": {"device": opts.device, "session": opts.session, "epoch": opts.epoch},
+            "firstIndex": opts.first, "lastIndex": opts.last, "rangeHash": digest,
+            "challenge": challenge,
+            "authentication": authentication,
+            "destination": {"id": identity, "verifiedAt": started, "pageHashes": hashes,
+                            "volumeIdentity": volume.identity, "path": str(root)},
+        }, sort_keys=True)
     except (OSError, ValueError) as err:
         print(f"Cannot issue Pendant receipt: {err}", file=sys.stderr)
         return 1
-    print(json.dumps({
-        "version": 4, "scope": {"device": opts.device, "session": opts.session, "epoch": opts.epoch},
-        "firstIndex": opts.first, "lastIndex": opts.last, "rangeHash": digest,
-        "challenge": challenge,
-        "authentication": authentication,
-        "destination": {"id": identity, "verifiedAt": started, "pageHashes": hashes,
-                        "volumeIdentity": volume.identity, "path": str(root)},
-    }, sort_keys=True))
+    except Exception as err:  # noqa: BLE001 - fail closed on any unexpected platform or API error.
+        print(f"Cannot issue Pendant receipt: unexpected {type(err).__name__}: {err}", file=sys.stderr)
+        return 1
+    print(receipt)
     return 0
 
 
