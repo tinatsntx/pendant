@@ -15,7 +15,8 @@ Commands
       extra files. Use it for the two-copy and restore checks.
 
   pendant-receipt COPY_DIR --device ID --session N --epoch ID --first N --last N
-      Read raw pages from the mounted independent copy and print a v2 receipt.
+      --challenge UUID --key-file FILE
+      Read raw pages from the mounted independent copy and print an authenticated v3 receipt.
 
 Exit status: 0 = no integrity errors, 1 = integrity errors found, 2 = usage error.
 
@@ -29,6 +30,7 @@ import argparse
 import concurrent.futures
 import datetime as dt
 import hashlib
+import hmac
 import io
 import json
 import os
@@ -573,6 +575,24 @@ def cmd_check_copy(opts: argparse.Namespace) -> int:
     return 1 if failed else 0
 
 
+def pendant_volume_identity(root: Path, device: int) -> str:
+    if os.name != "nt":
+        return f"posix:{device}"
+    import ctypes
+    from ctypes import wintypes
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    get_mount_path = kernel.GetVolumePathNameW
+    get_mount_path.argtypes = (wintypes.LPCWSTR, wintypes.LPWSTR, wintypes.DWORD)
+    get_volume_name = kernel.GetVolumeNameForVolumeMountPointW
+    get_volume_name.argtypes = get_mount_path.argtypes
+    mount = ctypes.create_unicode_buffer(32768)
+    volume = ctypes.create_unicode_buffer(64)
+    if not get_mount_path(str(root), mount, len(mount)) or not get_volume_name(mount.value, volume, len(volume)):
+        raise ctypes.WinError(ctypes.get_last_error())
+    return "windows:" + str(uuid.UUID(volume.value.split("{", 1)[1].split("}", 1)[0]))
+
+
 def cmd_pendant_receipt(opts: argparse.Namespace) -> int:
     try:
         if not all(re.fullmatch(r"[A-Za-z0-9-]{1,80}", value) for value in (opts.device, opts.epoch)):
@@ -584,7 +604,21 @@ def cmd_pendant_receipt(opts: argparse.Namespace) -> int:
         marker = root / ".pendant-destination-id"
         if any(p.resolve() != p for p in (root, raw, marker)) or not marker.is_file():
             raise ValueError("the destination and its identity must be directly readable")
+        for ancestor in (root, *root.parents):
+            if any(os.path.lexists(ancestor / name)
+                   for name in ("ledger", ".archive-writer", ".writer-lock", ".fault-reserve")) or (
+                       ancestor.name.lower().startswith("trial-") and os.path.lexists(ancestor / "report.json")
+                   ):
+                raise ValueError("copy raw pages to a separate PC destination outside the phone archive or trial export")
         identity = str(uuid.UUID(marker.read_text(encoding="utf-8").strip()))
+        challenge = str(uuid.UUID(opts.challenge))
+        key = Path(opts.key_file).read_bytes()
+        if len(key) != 32:
+            raise ValueError("the PC receipt key must contain exactly 32 bytes")
+        device = root.stat().st_dev
+        volume = pendant_volume_identity(root, device)
+        if marker.stat().st_dev != device or raw.stat().st_dev != device:
+            raise ValueError("the destination identity and raw tree must be on the destination volume")
         scope_dir = f"d{len(opts.device)}-{opts.device}-s{opts.session}-e{opts.epoch}"
         hashes = {}
         started = int(dt.datetime.now(dt.timezone.utc).timestamp())
@@ -606,6 +640,9 @@ def cmd_pendant_receipt(opts: argparse.Namespace) -> int:
                 if index in hashes or page.resolve() != page or not page.is_file():
                     raise ValueError(f"duplicate or linked destination page {index}")
                 with page.open("rb") as stream:
+                    observed = os.fstat(stream.fileno())
+                    if observed.st_dev != device or observed.st_nlink != 1:
+                        raise ValueError(f"destination page {index} is on another volume or hard linked")
                     hashes[index] = hashlib.file_digest(stream, "sha256").hexdigest()
         if len(hashes) != opts.last - opts.first + 1:
             raise ValueError("destination does not contain every requested page")
@@ -613,13 +650,21 @@ def cmd_pendant_receipt(opts: argparse.Namespace) -> int:
             f"pendant-raw-receipt-v1\n{scope_dir}\n{opts.first}\n{opts.last}\n".encode()).hexdigest()
         for index, page_hash in sorted(hashes.items()):
             digest = hashlib.sha256(f"{digest}\n{index}\n{page_hash}\n".encode()).hexdigest()
+        if root.stat().st_dev != device or pendant_volume_identity(root, device) != volume:
+            raise ValueError("the destination volume changed during verification")
+        # Keep these UTF-8 fields in sync with PendantCore's ExportReceipt.
+        proof = f"pendant-pc-receipt-v3\n{challenge}\n{identity}\n{started}\n{volume}\n{digest}\n{root}\n"
+        authentication = hmac.new(key, proof.encode(), "sha256").hexdigest()
     except (OSError, ValueError) as err:
         print(f"Cannot issue Pendant receipt: {err}", file=sys.stderr)
         return 1
     print(json.dumps({
-        "version": 2, "scope": {"device": opts.device, "session": opts.session, "epoch": opts.epoch},
+        "version": 3, "scope": {"device": opts.device, "session": opts.session, "epoch": opts.epoch},
         "firstIndex": opts.first, "lastIndex": opts.last, "rangeHash": digest,
-        "destination": {"id": identity, "verifiedAt": started, "pageHashes": hashes},
+        "challenge": challenge,
+        "authentication": authentication,
+        "destination": {"id": identity, "verifiedAt": started, "pageHashes": hashes,
+                        "volumeIdentity": volume, "path": str(root)},
     }, sort_keys=True))
     return 0
 
@@ -649,6 +694,8 @@ def main(argv: list[str] | None = None) -> int:
     pendant.add_argument("--epoch", required=True)
     pendant.add_argument("--first", type=int, required=True)
     pendant.add_argument("--last", type=int, required=True)
+    pendant.add_argument("--challenge", required=True, help="the active trial's receipt challenge UUID")
+    pendant.add_argument("--key-file", required=True, help="the paired PC receipt key file (32 bytes)")
     pendant.set_defaults(func=cmd_pendant_receipt)
     opts = parser.parse_args(argv)
     return opts.func(opts)

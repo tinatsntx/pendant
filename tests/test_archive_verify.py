@@ -7,6 +7,7 @@ are skipped when ffmpeg is not on PATH.
 import hashlib
 import io
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -73,6 +74,33 @@ class JsonTest(unittest.TestCase):
         self.assertIsNone(av.day_from_path("audio/clip.ogg"))
 
 
+def test_pendant_receipt_refuses_marked_phone_primary(tmp_path):
+    root = tmp_path.resolve()
+    raw = root / "raw" / "2026-11-20" / "d4-test-s7-etrial"
+    raw.mkdir(parents=True)
+    (raw / "10.page").write_bytes(b"synthetic ten")
+    (root / "ledger").mkdir()
+    key = root / "test.key"
+    key.write_bytes(b"x" * 32)
+    (root / ".pendant-destination-id").write_text("35ebd87d-79df-4cbd-828b-d1c026cd5012", encoding="utf-8")
+    options = ("pendant-receipt", root, "--device", "test", "--session", 7,
+               "--epoch", "trial", "--first", 10, "--last", 10,
+               "--challenge", "aec40657-1339-4d43-8c55-e340bee32183", "--key-file", key)
+    assert run(*options)[0] == 1
+    (root / "ledger").rmdir()
+    export = root / "Trial-35ebd87d-79df-4cbd-828b-d1c026cd5012"
+    export.mkdir()
+    (export / "report.json").write_text("{}", encoding="utf-8")
+    exported_pass = export / "pass-1"
+    root.joinpath("raw").rename(exported_pass)
+    # A marked raw-only subtree still belongs to the phone trial export.
+    shutil.copyfile(root / ".pendant-destination-id", exported_pass / ".pendant-destination-id")
+    raw_tree = exported_pass / "raw"
+    raw_tree.mkdir()
+    (exported_pass / "2026-11-20").rename(raw_tree / "2026-11-20")
+    assert run(options[0], exported_pass, *options[2:])[0] == 1
+
+
 def test_pendant_receipt_reads_every_page_at_the_identified_destination(tmp_path):
     root = tmp_path.resolve()
     first_dir = root / "raw" / "2026-11-20" / "d4-test-s7-etrial"
@@ -82,8 +110,11 @@ def test_pendant_receipt_reads_every_page_at_the_identified_destination(tmp_path
     first = first_dir / "10.page"
     last = second_dir / "11.page"
     first.write_bytes(b"synthetic ten")
+    key = root / "test.key"
+    key.write_bytes(b"x" * 32)
+    challenge = "aec40657-1339-4d43-8c55-e340bee32183"
     options = ("pendant-receipt", root, "--device", "test", "--session", 7,
-               "--epoch", "trial", "--first", 10, "--last", 11)
+               "--epoch", "trial", "--first", 10, "--last", 11, "--challenge", challenge, "--key-file", key)
     assert run(*options)[0] == 1  # The primary folder has no destination identity.
     identity = "35ebd87d-79df-4cbd-828b-d1c026cd5012"
     (root / ".pendant-destination-id").write_text(identity, encoding="utf-8")
@@ -93,9 +124,17 @@ def test_pendant_receipt_reads_every_page_at_the_identified_destination(tmp_path
     result, body = run(*options)
     assert result == 0, body
     receipt = json.loads(body)
-    assert receipt["version"] == 2
+    assert receipt["version"] == 3
+    assert receipt["challenge"] == challenge
+    assert len(receipt["authentication"]) == 64
     assert receipt["scope"] == {"device": "test", "session": 7, "epoch": "trial"}
     assert receipt["destination"]["id"] == identity
+    assert receipt["destination"]["path"] == str(root)
+    volume = receipt["destination"]["volumeIdentity"]
+    if os.name == "nt":
+        assert volume.startswith("windows:")
+    else:
+        assert volume == f"posix:{root.stat().st_dev}"
     assert isinstance(receipt["destination"]["verifiedAt"], int)
     assert receipt["destination"]["pageHashes"] == {
         "10": hashlib.sha256(first.read_bytes()).hexdigest(),
