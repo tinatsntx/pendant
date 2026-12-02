@@ -98,6 +98,9 @@ private struct RecordingLibrary: View {
                                 detail(recording, index)
                             } label: {
                                 LabeledContent {
+                                    if recording.inICloudDrive {
+                                        Image(systemName: "icloud").accessibilityLabel("In iCloud Drive")
+                                    }
                                     Text(clockTime(recording.duration)).monospacedDigit()
                                 } label: {
                                     Text(recording.start, format: .dateTime.hour().minute().second())

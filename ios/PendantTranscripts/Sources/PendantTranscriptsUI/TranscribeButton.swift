@@ -8,8 +8,11 @@ public struct TranscribeButton: View {
     private let recordingStart: Date
     private let transcriber: any Transcriber
     private let store: TranscriptStore
+    private let sourceRevision: RecordingRevision?
     private let wallClockAt: (@Sendable (TimeInterval) -> Date)?
     private let onSaved: (Transcript) -> Void
+    // Archive follow-up still runs when the view disappears during the atomic save.
+    private let onCommitted: @MainActor () -> Void
 
     @State private var task: Task<Void, Never>?
     @State private var operation: UUID?
@@ -24,15 +27,19 @@ public struct TranscribeButton: View {
         recordingStart: Date,
         transcriber: any Transcriber = OnDeviceTranscriber(),
         store: TranscriptStore,
+        sourceRevision: RecordingRevision? = nil,
         wallClockAt: (@Sendable (TimeInterval) -> Date)? = nil,
+        onCommitted: @escaping @MainActor () -> Void = {},
         onSaved: @escaping (Transcript) -> Void
     ) {
         self.audioURL = audioURL
+        self.onCommitted = onCommitted
         self.prepareAudio = { audioURL }
         self.recordingID = recordingID
         self.recordingStart = recordingStart
         self.transcriber = transcriber
         self.store = store
+        self.sourceRevision = sourceRevision
         self.wallClockAt = wallClockAt
         self.onSaved = onSaved
     }
@@ -41,15 +48,19 @@ public struct TranscribeButton: View {
     public init(
         recordingID: String, recordingStart: Date,
         transcriber: any Transcriber = OnDeviceTranscriber(), store: TranscriptStore,
+        sourceRevision: RecordingRevision? = nil,
         wallClockAt: (@Sendable (TimeInterval) -> Date)? = nil,
+        onCommitted: @escaping @MainActor () -> Void = {},
         prepareAudio: @escaping () async throws -> URL, onSaved: @escaping (Transcript) -> Void
     ) {
         self.audioURL = nil
+        self.onCommitted = onCommitted
         self.prepareAudio = prepareAudio
         self.recordingID = recordingID
         self.recordingStart = recordingStart
         self.transcriber = transcriber
         self.store = store
+        self.sourceRevision = sourceRevision
         self.wallClockAt = wallClockAt
         self.onSaved = onSaved
     }
@@ -78,6 +89,7 @@ public struct TranscribeButton: View {
         }
         .onDisappear(perform: abandon)
         .onChange(of: recordingID) { abandon() }
+        .onChange(of: sourceRevision) { abandon() }
         .onChange(of: audioURL) { abandon() }
     }
 
@@ -123,7 +135,8 @@ public struct TranscribeButton: View {
                 try Task.checkCancellation()
                 switch result {
                 case .transcribed(let transcript):
-                    let saved = try await store.save(transcript, wallClockAt: wallClockAt)
+                    let saved = try await store.save(transcript, sourceRevision: sourceRevision, wallClockAt: wallClockAt)
+                    onCommitted()
                     if operation == id { onSaved(saved) }
                 case .unavailable(let reason):
                     message = reason

@@ -112,6 +112,24 @@ For recordings that omit silent gaps from the audio, pass the recording's offset
 
 Use the generated Markdown files as exports. The store rewrites them from JSON on updates and rebuilds. `try await store.rebuild()` recreates both projections, including after manually restoring JSON. A save interrupted after JSON commits is replayed on the next search or save. Retrying a save for the same ID replaces the previous transcript. Store files contain the text of recordings, so the host's archive protection and backup settings should cover the entire directory.
 
+## Automatic transcription and daily notes
+
+`AutoTranscriptionQueue` accepts an immutable recording snapshot and an async `exportWAV(recordingID)` closure. It compares each recording's ID, start, duration and revision with the saved source metadata, then recognizes pending recordings oldest first. The app adapter uses the public page range, page count and audio duration to detect growth. PendantAudio keeps its content digest package-scoped, so a same-size replacement with identical page metadata requires the host to supply a different revision.
+
+The queue checks installed speech engines and existing authorization before export. A failed recording stays queued while later recordings can proceed. Cancellation, including task expiration, stops active work. Each completed recording's source revision is committed in its transcript JSON. The next run restarts an interrupted recording from its beginning. Transcripts written before source revisions were recorded receive one automatic refresh. `auto-transcription.json` stores the backlog count, last attempt, unavailable reason and most recent recording failure.
+
+`DailySummarizer` groups passages by their mapped wall-clock day. It uses a fresh local model session for each bounded input and recursively combines partial notes. When the system model is unavailable or generation fails, the extractive engine selects keywords, representative sentences, explicit decisions, action items and identifiable names. Apple documents model availability and session context limits in its [Foundation Models guide](https://developer.apple.com/documentation/foundationmodels/generating-content-and-performing-tasks-with-foundation-models).
+
+Each generated `transcripts/YYYY-MM-DD.md` starts with a `## Summary` section, the engine name and the day's note, followed by timestamped passages. `summaries/YYYY-MM-DD.json` stores the note with a fingerprint of its source passages. A changed day immediately drops its stale note from Markdown and search. The next processing run regenerates it. `searchSummaries(_:limit:)` returns matching days, and `transcriptDay(_:)` returns the note and playback offsets. SQLite and Markdown can both be rebuilt from the saved JSON.
+
+## Keeper app integration
+
+The app delegate owns `KeeperAutomation`, which shares one `KeeperMedia`, transcript store and transcription coordinator for the open archive across foreground and background launches. The coordinator checks the index on archive open, unlock, each committed sync, and each manual transcript save. The manual button uses `KeeperAutoTranscription.input(recording).source` to mark the same recording revision as the queue. Its `onCommitted` callback schedules follow-up even if the user leaves the recording during the save.
+
+Keeper submits the external-power processing request when there is work. The handler awaits the shared archive on a cold launch and passes a five-minute deadline to `runCharging(deadline:)`. An earlier system expiration cancels the same task. The handler reports completion once after the work returns. The coordinator requests another opportunity for interrupted or outstanding work.
+
+`TodayView` and transcript search both open `RecordingDetailView` with the passage’s audio offset. `AutoTranscriptionStatusView` reads from the same store in Archive. The Keeper README includes the owner’s day-one checks for charging, daily notes and playback.
+
 ## Verification
 
 Run the following from `ios/PendantTranscripts`.

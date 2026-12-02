@@ -1,8 +1,7 @@
 import Foundation
 import PendantCore
 
-/// The only commands Pendant Keeper can express. There is no deletion command:
-/// `CommandPolicy.ack` stays compile-time unavailable and nothing here can reach it.
+/// Ordinary sync commands. Storage freeing uses a separate typed sink.
 enum KeeperCommand: String, CaseIterable, Codable {
     case status, startBatch, stopBatch
 
@@ -36,15 +35,34 @@ extension KeeperWriteBoundary {
 }
 
 enum KeeperRadioEvent {
-    case found(UUID, String), ready, payload(Data), wrote(KeeperCommand), disconnected(String?), failed(String)
+    case found(UUID, String), ready, payload(Data), invalidPayload(Data, String), wrote(KeeperCommand), statusWritten(UInt32), storageFreeWritten, disconnected(String?), failed(String)
+}
+
+/// A restored connection can already be connected or still be awaiting range.
+enum KeeperLinkState { case disconnected, connecting, connected, disconnecting }
+enum KeeperLinkAction {
+    case ignore, drain, restartPending, connect, awaitConnection, adopt
+
+    static func decide(recorder: UUID, wanted: UUID?, state: KeeperLinkState, fresh: Bool) -> Self {
+        guard wanted == nil || wanted == recorder else { return .ignore }
+        switch state {
+        case .connected: return fresh ? .drain : .adopt
+        case .connecting: return fresh ? .restartPending : .awaitConnection
+        case .disconnected: return .connect
+        case .disconnecting: return .drain
+        }
+    }
 }
 
 @MainActor
 protocol KeeperRadio: AnyObject {
     var event: ((KeeperRadioEvent) -> Void)? { get set }
-    func find(previous: UUID?)
+    func standby(_ id: UUID?, connected: @escaping (UUID, Bool) -> Void)
+    func find(previous: UUID?, fresh: Bool)
     func connect(_ id: UUID)
+    func beginGeneration(_ generation: UUID)
     func write(_ command: KeeperCommand) throws -> UInt32
+    func writeStorageFree(_ token: AckBoundary.Token) throws
     func disconnect()
     /// Detach a closing central and its peripheral callbacks before starting a new search.
     func retire()
@@ -89,4 +107,24 @@ protocol KeeperFilePolicy: Sendable {
     var remainingBackgroundTime: TimeInterval? { get }
     func begin(expiration: @escaping @MainActor () -> Void)
     func end()
+}
+
+/// A charging task may yield its background assertion after cancellation even if
+/// recognition is slow to unwind. Its initial archive access must have ended first.
+@MainActor
+final class ChargingExpiration {
+    private var archiveReadFinished = false
+    private var graceElapsed = false
+    private var finish: (() -> Void)?
+
+    init(finish: @escaping () -> Void) { self.finish = finish }
+
+    func finishedReadingArchive() { archiveReadFinished = true; finishIfReady() }
+    func endedGracePeriod() { graceElapsed = true; finishIfReady() }
+
+    private func finishIfReady() {
+        guard archiveReadFinished, graceElapsed, let finish else { return }
+        self.finish = nil
+        finish()
+    }
 }

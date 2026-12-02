@@ -18,6 +18,7 @@ public struct Recording: Identifiable, Sendable {
     /// its end. Returns nil for nonfinite positions and positions outside the recording.
     public func wallClockDate(atAudioOffset offset: TimeInterval) -> Date? { clock.date(at: offset) }
     public var pageCount: Int { slices.count }
+    public var inICloudDrive: Bool { slices.contains(where: \.inCloud) }
     /// Gaps or unavailable pages bordering this recording within the same scope.
     public internal(set) var issues: [RecordingIssue] = []
 
@@ -67,6 +68,7 @@ public struct RecordingIssue: Identifiable, Hashable, Sendable {
 struct PageSlice: Sendable {
     let entry: LedgerEntry
     let packets: Range<Int>
+    var inCloud = false
 }
 
 enum PendantOpus {

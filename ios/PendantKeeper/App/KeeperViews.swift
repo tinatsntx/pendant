@@ -43,7 +43,29 @@ struct SyncTab: View {
                         }
                     } else if engine.phase == .idle, engine.pendant != nil {
                         Button("Choose a different Pendant") { engine.chooseDifferentPendant() }
-                            .disabled(engine.recoveryNeeded || !engine.canSync)
+                            .disabled(engine.recoveryNeeded || engine.storagePending || !engine.canSync)
+                    }
+                }
+
+                if let auto = engine.automation {
+                    Section {
+                        Toggle("Automatic sync: \(auto.state.enabled ? "On" : "Off")", isOn: Binding(
+                            get: { auto.state.enabled }, set: { engine.setAutomaticEnabled($0) }))
+                            .disabled(!auto.state.qualified)
+                        if !auto.state.qualified {
+                            Text("Complete a manual sync to turn on automatic sync.").font(.footnote)
+                        }
+                        LabeledContent("Last automatic sync", value: auto.state.lastAutomatic?.formatted() ?? "None yet")
+                        if auto.state.enabled {
+                            LabeledContent("Next expected", value: engine.automaticExpectation)
+                        }
+                        LabeledContent("Pendant storage used", value: auto.state.storageFraction?.formatted(
+                            .percent.precision(.fractionLength(0))) ?? "Awaiting status")
+                        Toggle("Daily audio summary", isOn: Binding(get: { auto.state.dailyEnabled },
+                            set: { auto.setDailyEnabled($0, now: Date()) }))
+                            .disabled(!auto.state.qualified)
+                    } footer: {
+                        Text("Keep Keeper installed and leave Limitless closed. If you force-quit Keeper from the app switcher, open it again to resume automatic sync. iOS chooses background wake times.")
                     }
                 }
 
@@ -99,7 +121,7 @@ struct SyncTab: View {
                 }
 
                 Section {
-                    Text("Syncing only copies recordings. Pendant Keeper never deletes anything from the Pendant.")
+                    Text("Sync copies recordings to this iPhone. Archive shows whether storage freeing is enabled.")
                         .font(.footnote).foregroundStyle(.secondary)
                 }
             }
@@ -139,6 +161,7 @@ private struct ProgressRows: View {
 
 struct ArchiveTab: View {
     @Environment(SyncEngine.self) private var engine
+    @Environment(KeeperAutomation.self) private var automation
 
     var body: some View {
         NavigationStack {
@@ -148,6 +171,11 @@ struct ArchiveTab: View {
                     LabeledContent("Days covered", value: engine.summary.days.count.formatted())
                     LabeledContent("Hours (approx.)", value: String(format: "%.1f", Double(engine.summary.pages) * 1.4 / 3600))
                     LabeledContent("Archive", value: engine.summary.state)
+                }
+                if let storage = engine.storage {
+                    StorageOffloadSection(storage: storage, revision: engine.storageRevision) {
+                        engine.exportArchive(documents: .documentsDirectory, complete: true)
+                    }
                 }
                 if engine.summary.hasEvidence {
                     Section("Needs review") {
@@ -174,6 +202,24 @@ struct ArchiveTab: View {
                         }
                     }
                 }
+                StorageFreeingSettings(hasPassedTrial: engine.storageTrialPassed, pending: engine.storagePending,
+                                       ownerWantsAutomatic: engine.ownerWantsStorageFreeing,
+                                       canStartTrial: engine.canStartStorageTrial, notice: engine.storageFreeingNotice,
+                                       setAutomatic: engine.setAutomaticStorageFreeing, startTrial: engine.startStorageTrial)
+                Section("Automatic transcription") {
+                    if let store = automation.media?.transcripts {
+                        AutoTranscriptionStatusView(store: store)
+                    }
+                    if let problem = automation.problem ?? engine.libraryProblem {
+                        Text(problem).font(.footnote)
+                        Button("Retry") {
+                            if let library = engine.library { automation.schedule(in: library) }
+                            else { engine.launch() }
+                        }
+                    } else if automation.media?.transcripts == nil {
+                        ProgressView("Opening transcript library")
+                    }
+                }
                 if #available(iOS 26, *) {
                     Section("Speech model") { SpeechModelStatusView() }
                 }
@@ -181,11 +227,11 @@ struct ArchiveTab: View {
                     Button(exportLabel) {
                         engine.exportArchive(documents: .documentsDirectory)
                     }
-                        .disabled(engine.exporting || engine.phase != .idle || !engine.summary.canExport)
+                        .disabled(engine.exporting || engine.phase != .idle || engine.maintainingStorage || !engine.summary.canExport)
                     if let message = engine.exportMessage {
                         Text(message).font(.footnote)
                     }
-                    Text("Copies raw pages, the ledger and manifests to Files › On My iPhone › Pendant Keeper › Exports. Verify on a computer with archive_verify.py.")
+                    Text("Copies local pages, the ledger and manifests to Files › On My iPhone › Pendant Keeper › Exports. The manifest lists originals held in iCloud Drive.")
                         .font(.footnote).foregroundStyle(.secondary)
                 }
                 Section {

@@ -31,8 +31,17 @@ extension RecordingIndex {
     }
 
     public func exportWAVResult(_ recording: Recording, sampleRate: Int = 16_000) throws -> AudioExportResult {
+        try exportWAVResult(recording, sampleRate: sampleRate, allowCloudDownload: true)
+    }
+
+    /// Automatic recognition must stay local even when maintenance moves a page after indexing.
+    public func exportLocalWAV(_ recording: Recording) throws -> URL {
+        try exportWAVResult(recording, sampleRate: 16_000, allowCloudDownload: false).url
+    }
+
+    private func exportWAVResult(_ recording: Recording, sampleRate: Int, allowCloudDownload: Bool) throws -> AudioExportResult {
         guard sampleRate == 16_000 || sampleRate == 22_050 else { throw AudioError.invalidSampleRate }
-        return try exportPCM(recording, sampleRate: sampleRate, extension: "wav", settings: [
+        return try exportPCM(recording, sampleRate: sampleRate, extension: "wav", allowCloudDownload: allowCloudDownload, settings: [
             AVFormatIDKey: kAudioFormatLinearPCM,
             AVSampleRateKey: sampleRate,
             AVNumberOfChannelsKey: 1,
@@ -55,13 +64,13 @@ extension RecordingIndex {
         }.url
     }
 
-    private func exportPCM(_ recording: Recording, sampleRate: Int, extension suffix: String,
+    private func exportPCM(_ recording: Recording, sampleRate: Int, extension suffix: String, allowCloudDownload: Bool = true,
                            settings: [String: Any]) throws -> AudioExportResult {
         // Earlier PCM exports could count a silently dropped packet as decoded.
         try cachedExport(recording, filenameSuffix: "-pcm2-\(sampleRate).\(suffix)") { url in
             let file = try AVAudioFile(forWriting: url, settings: settings)
             defer { file.close() }
-            var reader = PacketReader(pages: pages, slices: recording.slices)
+            var reader = PacketReader(pages: pages, slices: recording.slices, allowCloudDownload: allowCloudDownload)
             return try OpusDecoder.decode(packetCount: recording.packetCount, format: file.processingFormat,
                                           nextPacket: { try reader.next() }, write: { try file.write(from: $0) })
         }
@@ -81,6 +90,8 @@ extension RecordingIndex {
            attributes.isRegularFile == true, attributes.isSymbolicLink == false, (attributes.fileSize ?? 0) > 0,
            getxattr(final.path, attribute, &storedCount, countSize, 0, XATTR_NOFOLLOW) == countSize,
            Int(UInt32(littleEndian: storedCount)) <= recording.packetCount {
+            // Opening the URL for sharing does not reliably advance the filesystem access time.
+            try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: final.path)
             return AudioExportResult(url: final, concealedPackets: Int(UInt32(littleEndian: storedCount)))
         }
 
@@ -105,12 +116,14 @@ extension RecordingIndex {
 private struct PacketReader {
     let pages: ArchivePages
     let slices: [PageSlice]
+    let allowCloudDownload: Bool
     private var nextSlice = 0
     private var remaining: ArraySlice<Data> = []
 
-    init(pages: ArchivePages, slices: [PageSlice]) {
+    init(pages: ArchivePages, slices: [PageSlice], allowCloudDownload: Bool = true) {
         self.pages = pages
         self.slices = slices
+        self.allowCloudDownload = allowCloudDownload
     }
 
     mutating func next() throws -> Data? {
@@ -121,11 +134,11 @@ private struct PacketReader {
         nextSlice += 1
         let page: FlashPage
         do {
-            page = try pages.withPage(slice.entry) { handle, stamp in
-                try pages.verifiedPage(slice.entry, handle: handle, stamp: stamp)
-            }
+            page = try pages.resolvedPage(slice.entry, allowCloudDownload: allowCloudDownload)
         } catch let failure as ArchivePages.ReadFailure {
             throw AudioError.pageUnavailable(slice.entry.index, failure.reason)
+        } catch let error as ArchiveOffloadError {
+            throw error
         } catch {
             throw AudioError.pageUnavailable(slice.entry.index, .unreadablePage)
         }

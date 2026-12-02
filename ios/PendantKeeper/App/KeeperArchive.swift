@@ -28,11 +28,11 @@ struct ArchiveSummary: Equatable {
 }
 
 enum IngestResult: Equatable {
-    case stored(UInt32), replay(UInt32), restored(UInt32), conflict(UInt32), unverified(UInt32?)
+    case stored(UInt32, audioSeconds: TimeInterval), replay(UInt32), restored(UInt32), conflict(UInt32), unverified(UInt32?)
 
     var index: UInt32? {
         switch self {
-        case .stored(let i), .replay(let i), .restored(let i), .conflict(let i): i
+        case .stored(let i, _), .replay(let i), .restored(let i), .conflict(let i): i
         case .unverified(let i): i
         }
     }
@@ -68,6 +68,7 @@ public final class KeeperArchive: @unchecked Sendable {
     public let root: URL
     let archive: Archive
     private var known: [Key: LedgerEntry] = [:]
+    private var backupMigrated = false
     private(set) var indexed = false
     @MainActor private var consumers: [Weak] = []
     private let now: @Sendable () -> Date
@@ -90,6 +91,9 @@ public final class KeeperArchive: @unchecked Sendable {
         // Capture files stay writable while locked if they were open (plan: CompleteUnlessOpen).
         archive = try Archive(root: self.root, backupRoot: nil, protection: .completeUnlessOpen,
                               protectedDataAvailable: protectedDataAvailable)
+        #if os(iOS)
+        archive.setOffloadStore(ICloudRecordingStore())
+        #endif
         if protectedDataAvailable { try buildIndex() }
     }
 
@@ -108,6 +112,10 @@ public final class KeeperArchive: @unchecked Sendable {
     func setProtectedDataAvailable(_ available: Bool) throws {
         try archive.setProtectedDataAvailable(available)
         if available && !indexed { try buildIndex() }
+        if available, indexed, !backupMigrated, let backup = policy as? KeeperArchiveBackupPolicy {
+            try backup.migrateExistingArchive()
+            backupMigrated = true
+        }
     }
 
     private func buildIndex() throws {
@@ -162,6 +170,7 @@ public final class KeeperArchive: @unchecked Sendable {
     }
 
     private func covers(_ entry: LedgerEntry) throws -> Bool {
+        if try archive.offloadedPage(entry) != nil { return true }
         do { return Self.validPage(try archive.verifiedPrimary(entry)) != nil }
         catch let error as CocoaError where error.code == .fileReadNoSuchFile { return false }
     }
@@ -229,7 +238,14 @@ public final class KeeperArchive: @unchecked Sendable {
         try archive.capture(storageBuffer: bytes, scope: scope, index: index, day: day(for: bytes))
         guard let entry = try archive.committedEntry(scope: scope, index: index) else { throw CoreError.corruptLedger }
         known[key] = entry
-        return .stored(index)
+        // Omi fab07e226686d94f8ae506f5f83c64de947f53b6
+        // app/ios/Runner/Batch/LimitlessBatchAudioWriter.swift:28,91-95 (50 packets/second).
+        let playable = (page.classification == .audio || page.classification == .unverified)
+            && page.timestampMilliseconds != nil && page.frames.allSatisfy { packet in
+                guard let toc = packet.first else { return false }
+                return [0xb8, 0x78, 0xf8].contains(toc)
+            }
+        return .stored(index, audioSeconds: playable ? Double(page.frames.count) / 50 : 0)
     }
 
     private static func validPage(_ bytes: Data) -> FlashPage? {
@@ -367,13 +383,20 @@ public final class KeeperArchive: @unchecked Sendable {
     // MARK: Export
 
     struct ManifestFile: Codable, Equatable { let path: String; let sha256: String }
-    struct Manifest: Codable { let files: [ManifestFile]; var evidenceOnly: Bool? }
+    struct Manifest: Codable {
+        let files: [ManifestFile]
+        var evidenceOnly: Bool?
+        var inICloudDrive: [ManifestFile]?
+    }
+
+    // Access only on the archive queue. This snapshot reuses the Keeper index built at open.
+    var storageEntries: [LedgerEntry] { known.values.sorted { $0.rawPath < $1.rawPath } }
 
     /// Copies verified raw pages, a consolidated ledger, evidence folders and manifests into
     /// Documents/Exports/<timestamp>/. The folder appears only after every page re-verifies.
     /// On a PC: `archive_verify.py scan <export> --out <report>` and
     /// `archive_verify.py check-copy <export>/export-manifest.json <export>`.
-    func export(documents: URL, staging: URL, extra: [String: Data] = [:]) throws -> URL {
+    func export(documents: URL, staging: URL, extra: [String: Data] = [:], complete: Bool = false) throws -> URL {
         guard archive.state == .ready else { throw KeeperArchiveError.unavailable(String(describing: archive.state)) }
         let files = FileManager.default
         let work = staging.appending(path: UUID().uuidString, directoryHint: .isDirectory)
@@ -381,13 +404,15 @@ public final class KeeperArchive: @unchecked Sendable {
         defer { try? files.removeItem(at: work) }
         var listed: [ManifestFile] = []
         var raw: [ManifestFile] = []
+        var inCloud: [ManifestFile] = []
         var ledgerLines = Data()
         let lineEncoder = JSONEncoder()
         lineEncoder.outputFormatting = [.sortedKeys]
         var entries: [LedgerEntry] = []
         try archive.forEachEntry { entries.append($0) }
         try checkForUnrecoveredWrites()
-        guard try rawFiles() == Set(entries.map(\.rawPath)) else {
+        let localPaths = try rawFiles()
+        guard localPaths.isSubset(of: Set(entries.map(\.rawPath))) else {
             throw KeeperArchiveError.damagedPage("unaccounted raw files")
         }
         entries.sort { ($0.rawPath, $0.index) < ($1.rawPath, $1.index) }
@@ -395,21 +420,29 @@ public final class KeeperArchive: @unchecked Sendable {
             guard entry.rawPath.hasPrefix("raw/"), !entry.rawPath.contains("..") else {
                 throw KeeperArchiveError.damagedPage(entry.rawPath)
             }
-            let source = root.appending(path: entry.rawPath)
-            let bytes = try Data(contentsOf: source)
+            ledgerLines.append(try lineEncoder.encode(entry))
+            ledgerLines.append(0x0a)
+            if !localPaths.contains(entry.rawPath) {
+                guard try archive.offloadedPage(entry) != nil else { throw KeeperArchiveError.damagedPage(entry.rawPath) }
+                if !complete {
+                    inCloud.append(.init(path: entry.rawPath, sha256: entry.sha256))
+                    continue
+                }
+            }
+            let bytes = try archive.verifiedPrimary(entry)
             guard Self.hash(bytes) == entry.sha256 else { throw KeeperArchiveError.damagedPage(entry.rawPath) }
             let target = work.appending(path: entry.rawPath)
             try files.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
             try bytes.write(to: target, options: .withoutOverwriting)
             listed.append(.init(path: entry.rawPath, sha256: entry.sha256))
             raw.append(.init(path: String(entry.rawPath.dropFirst(4)), sha256: entry.sha256))
-            ledgerLines.append(try lineEncoder.encode(entry))
-            ledgerLines.append(0x0a)
         }
         try write(ledgerLines, "ledger/ledger.jsonl", in: work, listing: &listed)
-        for file in try contents(root.appending(path: "recovery/pending")) {
-            try requireRegular(file)
-            try write(Data(contentsOf: file), "recovery/pending/" + file.lastPathComponent, in: work, listing: &listed)
+        for folder in ["recovery/pending", "offload-index/interrupted"] {
+            for file in try contents(root.appending(path: folder)) {
+                try requireRegular(file)
+                try write(Data(contentsOf: file), folder + "/" + file.lastPathComponent, in: work, listing: &listed)
+            }
         }
         var unconfirmedReceipts: [String] = []
         for folder in ["unverified", "conflicts", "quarantine"] {
@@ -459,9 +492,11 @@ public final class KeeperArchive: @unchecked Sendable {
             }
         }
         let encoder = JSONEncoder.keeper
-        try write(encoder.encode(Manifest(files: raw.sorted { $0.path < $1.path })), "raw-manifest.json",
+        let remoteRaw = inCloud.map { ManifestFile(path: String($0.path.dropFirst(4)), sha256: $0.sha256) }
+        try write(encoder.encode(Manifest(files: raw.sorted { $0.path < $1.path }, inICloudDrive: remoteRaw.isEmpty ? nil : remoteRaw)), "raw-manifest.json",
                   in: work, listing: &listed)
-        try encoder.encode(Manifest(files: listed.sorted { $0.path < $1.path }, evidenceOnly: entries.isEmpty))
+        try encoder.encode(Manifest(files: listed.sorted { $0.path < $1.path }, evidenceOnly: entries.isEmpty,
+                                   inICloudDrive: inCloud.isEmpty ? nil : inCloud))
             .write(to: work.appending(path: "export-manifest.json"), options: .withoutOverwriting)
 
         let exports = documents.appending(path: "Exports", directoryHint: .isDirectory)

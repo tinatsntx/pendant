@@ -81,6 +81,12 @@ struct SyncOutcome: Codable, Equatable, Identifiable {
     var needsCoverageReconciliation: Bool?
     var missing = 0
     var note = ""
+
+    var hasVerifiedCoverage: Bool {
+        result == .complete && missing == 0 && conflicts == 0 && unverified == 0
+    }
+
+    var isClean: Bool { hasVerifiedCoverage && outsideWindow == 0 }
 }
 
 struct JournalEvent: Codable, Equatable {
@@ -148,7 +154,7 @@ final class SyncJournalStore {
 
     private func persistRecorder(_ id: UUID) throws {
         try Self.prepare(directory, policy: policy)
-        try DurableReplacement.write(JSONEncoder().encode(id), to: identityFile, protection: policy.journalProtection)
+        try policy.writeSyncMetadata(JSONEncoder().encode(id), to: identityFile)
     }
 
     func identifyOriginal(_ pendant: RememberedPendant) throws {
@@ -222,7 +228,7 @@ final class SyncJournalStore {
             return journal
         }
         let copy = directory.appending(path: "sync-journal-unreadable-\(UUID().uuidString).json")
-        try DurableReplacement.write(bytes, to: copy, protection: policy.journalProtection)
+        try policy.writeSyncMetadata(bytes, to: copy)
         var replacement = SyncJournal()
         let record = SyncRecord(id: UUID(), peripheral: try savedRecorder(), window: nil, started: now(), batchMayBeActive: true)
         replacement.active = record
@@ -312,8 +318,7 @@ final class SyncJournalStore {
         }
         try Self.prepare(directory, policy: policy)
         // Until-first-unlock so a locked phone can still record a stop during a background sync.
-        try DurableReplacement.write(JSONEncoder.keeper.encode(trimmed), to: file,
-                                     protection: policy.journalProtection)
+        try policy.writeSyncMetadata(JSONEncoder.keeper.encode(trimmed), to: file)
         journal = trimmed
     }
 

@@ -7,12 +7,20 @@
   <key>LSSupportsOpeningDocumentsInPlace</key>
   <true/>
   <key>NSBluetoothAlwaysUsageDescription</key>
-  <string>Pendant Keeper uses Bluetooth to copy recordings from your paired Pendant to this iPhone. It never deletes anything from the Pendant.</string>
+  <string>Keeper uses Bluetooth to copy recordings from your paired Pendant. A storage-free trial you confirm, and automatic freeing after a successful trial, can permanently remove verified pages from the Pendant.</string>
   <key>NSSpeechRecognitionUsageDescription</key>
   <string>Transcripts are made on this iPhone and never leave it.</string>
   <key>UIBackgroundModes</key>
   <array>
     <string>bluetooth-central</string>
+    <string>fetch</string>
+    <string>processing</string>
+  </array>
+  <key>BGTaskSchedulerPermittedIdentifiers</key>
+  <array>
+    <string>com.tinatsntx.pendantkeeper.sync</string>
+    <string>com.tinatsntx.pendantkeeper.transcribe</string>
+    <string>com.tinatsntx.pendantkeeper.storage</string>
   </array>
 </dict>
 </plist>

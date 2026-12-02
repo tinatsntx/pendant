@@ -38,10 +38,10 @@ final class TaskScheduler: SyncScheduler {
 final class SyncEngine {
     enum Phase: Equatable {
         case idle, choosing, finding, connecting, checkingStatus, receiving, stopping
-        case stoppingInterrupted, disconnecting
+        case stoppingInterrupted, disconnecting, freeing
     }
 
-    enum Purpose: Equatable { case sync, cleanup(thenSync: Bool), freshStatus }
+    enum Purpose: Equatable { case sync, cleanup(thenSync: Bool), freshStatus, reconcile }
 
     struct Progress: Equatable {
         let window: SyncWindow
@@ -54,6 +54,7 @@ final class SyncEngine {
         var conflicts = 0
         var unverified = 0
         var outsideWindow = 0
+        var confirmedRecordingGrowth = false
         var malformedNotifications = 0
 
         var fraction: Double { window.count == 0 ? 1 : min(1, Double(received) / Double(window.count)) }
@@ -91,13 +92,62 @@ final class SyncEngine {
     private(set) var exportMessage: String?
 
     private(set) var library: KeeperArchive?
+    private(set) var storage: KeeperStorageOffload?
+    private(set) var storageRevision = 0
+    private(set) var maintenanceProblem: String?
+    private var maintenanceDue = false
+    private var maintenanceProgress: Foundation.Progress?
+    private var maintenanceWaiters: [CheckedContinuation<Bool, Never>] = []
+    private var activeFreeingJobs = 0
+    var maintainingStorage: Bool { maintenanceProgress != nil }
     private(set) var libraryProblem: String?
     private(set) var diskFull = false
     private(set) var outstanding: [OutstandingWindow] = []
     private(set) var exporting = false
     private var archiveReady = false
     private var protectedDataAvailable: Bool
+    private var lockedCaptureReady = false
+    private var waitForUnlock = false
     private var archiveOpening = false
+    private var archiveWaiters: [AsyncStream<Result<KeeperArchive, Error>>.Continuation] = []
+    var makeFreeing: (@MainActor (KeeperArchive, @escaping (String) -> Void) throws -> KeeperFreeing)?
+    private var freeing: KeeperFreeing?
+    private var freeingAvailable = false
+    private var batch: StorageFreeingBatch?
+    private var stoppedWitness: StorageFreeingBatch?
+    private var reserved: KeeperFreeingConnection?
+    private var freeingJob: Task<Void, Never>?
+    private var trialRecorder: UUID?
+    private var batchProblem: String?
+    private var suppressStorageWork = false
+    private var foreground = false
+    private var reconciliationRequested = false
+    private var nextReconciliation: Date?
+    private var qualifiedStorageDevice: String?
+    var storageTrialPassed: Bool {
+        guard let pendant else { return false }
+        return qualifiedStorageDevice == pendant.id.uuidString
+    }
+    private(set) var storagePending = false
+    private(set) var ownerWantsStorageFreeing = false
+    private(set) var storageFreeingNotice: String?
+    var storageFreeingAlert: String?
+    var canStartStorageTrial: Bool {
+        foreground && freeingAvailable && !storageTrialPassed && pendant != nil && !isBusy && !recoveryNeeded &&
+            !storagePending && !exporting && protectedDataAvailable && canSync
+    }
+    var onArchiveNeedsScheduling: (@MainActor (KeeperArchive) -> Void)?
+    let automation: AutoSyncScheduler?
+    private enum Attempt { case manual, automatic }
+    private var attempt: Attempt?
+    private var checkedSnapshot: TrialStorageSnapshot?
+    private var verified = false
+    private var skippedRecent = false
+    private var deferredForNewPages = false
+    private var requestedCharging = false
+    private var autoTimer: (any SyncTimer)?
+    private var pendingWake: AutoSyncScheduler.Trigger?
+    private var refreshCompletion: ((Bool) -> Void)?
     private let openArchive: (@Sendable (Bool) throws -> KeeperArchive)?
     private let work: any ArchiveWork
     private let background: (any KeeperBackgroundTask)?
@@ -129,7 +179,8 @@ final class SyncEngine {
     init(radio: any KeeperRadio, store: SyncJournalStore, library: KeeperArchive?, libraryProblem: String? = nil,
          work: any ArchiveWork = SerialArchiveWork(), protectedDataAvailable: Bool = true,
          openArchive: (@Sendable (Bool) throws -> KeeperArchive)? = nil, background: (any KeeperBackgroundTask)? = nil,
-         scheduler: any SyncScheduler = TaskScheduler(), timing: Timing = Timing()) {
+         scheduler: any SyncScheduler = TaskScheduler(), timing: Timing = Timing(), automation: AutoSyncScheduler? = nil) {
+        self.automation = automation
         self.work = work
         self.protectedDataAvailable = protectedDataAvailable
         self.openArchive = openArchive
@@ -137,6 +188,7 @@ final class SyncEngine {
         self.radio = radio
         self.store = store
         self.library = library
+        self.storage = library.map(KeeperStorageOffload.init(library:))
         self.libraryProblem = libraryProblem
         self.scheduler = scheduler
         self.timing = timing
@@ -148,7 +200,8 @@ final class SyncEngine {
     var journalURL: URL { store.file }
     var isBusy: Bool { phase != .idle }
     var canSync: Bool {
-        phase == .idle && journalProblem == nil && (recoveryNeeded || (archiveReady && protectedDataAvailable))
+        phase == .idle && activeFreeingJobs == 0 && !maintainingStorage && journalProblem == nil &&
+            (recoveryNeeded || (archiveReady && protectedDataAvailable))
     }
 
     // MARK: Journal
@@ -159,11 +212,12 @@ final class SyncEngine {
             var journal = try store.load()
             // Killed after a correlated OFF but before completion: the batch is known to be stopped.
             if let record = journal.active, !record.batchMayBeActive {
-                try store.complete(outcome(for: record, result: .interrupted,
-                                           note: "The app stopped after the Pendant confirmed downloads were off."))
+                try commit(outcome(for: record, result: .interrupted,
+                                   note: "The app stopped after the Pendant confirmed downloads were off."))
                 journal = store.journal
             }
             journalProblem = nil
+            automation?.migrate(journal.history)
             pendant = journal.pendant
             lastOutcome = journal.history.last
             outstanding = journal.outstanding ?? []
@@ -183,49 +237,93 @@ final class SyncEngine {
     func launch() {
         if !launched, journalProblem == nil {
             launched = true
-            if recoveryNeeded, phase == .idle { stopInterruptedSync() }
+            if recoveryNeeded && phase == .idle {
+                if journal.active?.peripheral != nil { stopInterruptedSync() }
+            } else {
+                wakeAutomatic(.launch)
+            }
+            configureAutomation()
+        }
+        if journalProblem != nil && protectedDataAvailable && automation?.state.enabled == true {
+            automation?.alert(.recovery, active: true)
         }
         guard library == nil, !archiveOpening, let openArchive else { return }
         archiveOpening = true
         let available = protectedDataAvailable
         work.submit({ try openArchive(available) }) { [weak self] result in
             guard let self else { return }
-            self.archiveOpening = false
-            do {
-                self.library = try result.get()
+            switch result {
+            case .success(let library):
+                self.library = library
+                self.storage = KeeperStorageOffload(library: library)
                 self.libraryProblem = nil
-                self.setProtectedDataAvailable(self.protectedDataAvailable)
-            } catch { self.libraryProblem = "The archive could not be opened (\(error))." }
+                self.setProtectedDataAvailable(self.protectedDataAvailable) { state in
+                    if case .success = state { self.onArchiveNeedsScheduling?(library) }
+                    self.finishOpening(state.map { _ in library })
+                }
+            case .failure(let error):
+                self.libraryProblem = "The archive could not be opened (\(error))."
+                self.completeRefresh(false)
+                self.finishOpening(result)
+            }
         }
+    }
+
+    private func finishOpening(_ result: Result<KeeperArchive, Error>) {
+        archiveOpening = false
+        for waiter in archiveWaiters {
+            waiter.yield(result)
+            waiter.finish()
+        }
+        archiveWaiters.removeAll()
+    }
+
+    /// A charging wake can arrive during a cold launch. Expiration cancels the wait
+    /// without cancelling the archive open that sync and the foreground UI share.
+    func archiveForProcessing() async throws -> KeeperArchive {
+        try Task.checkCancellation()
+        if let library, !archiveOpening { return library }
+        guard openArchive != nil else { throw KeeperArchiveError.notIndexed }
+        let (stream, waiter) = AsyncStream<Result<KeeperArchive, Error>>.makeStream()
+        archiveWaiters.append(waiter)
+        launch()
+        for await result in stream {
+            try Task.checkCancellation()
+            return try result.get()
+        }
+        throw CancellationError()
     }
 
     func syncNow() {
         guard phase == .idle else { return }
         reloadJournal()
+        if requestReconciliation() { return }
         guard journalProblem == nil else { return }
         guard canSync else {
             message = libraryProblem ?? KeeperArchiveError.notIndexed.errorDescription ?? ""
             return
         }
+        attempt = .manual
         automaticCleanupUsed = false
         if recoveryNeeded { begin(.cleanup(thenSync: true)) } else { begin(.sync) }
     }
 
     func stopInterruptedSync() {
-        guard phase == .idle, recoveryNeeded else { return }
+        guard phase == .idle, activeFreeingJobs == 0, recoveryNeeded else { return }
         automaticCleanupUsed = false
         begin(.cleanup(thenSync: false))
     }
 
     /// Status only, no stop command: for when a stop write could not be confirmed.
     func checkOnFreshConnection() {
-        guard phase == .idle, recoveryNeeded else { return }
+        guard phase == .idle, activeFreeingJobs == 0, recoveryNeeded else { return }
         automaticCleanupUsed = false
         begin(.freshStatus)
     }
 
     func chooseDifferentPendant() {
-        guard canSync, !recoveryNeeded else { return }
+        guard canSync, !recoveryNeeded, !storagePending else { return }
+        attempt = .manual
         purpose = .sync
         startChoosing()
     }
@@ -253,6 +351,7 @@ final class SyncEngine {
     /// The user's Stop button. A running batch is stopped cleanly and stays resumable.
     func cancel() {
         switch phase {
+        case .freeing: suspendFreeing()
         case .receiving: stopBatch(reason: "Stopped. Tap Sync now to continue; pages already saved are kept.")
         case .choosing, .finding, .connecting, .checkingStatus:
             automaticCleanupUsed = true
@@ -261,13 +360,122 @@ final class SyncEngine {
         }
     }
 
-    private var canStartArchive: Bool { archiveReady && protectedDataAvailable && journalProblem == nil && !recoveryNeeded }
+    private var automaticArchiveReady: Bool {
+        protectedDataAvailable ? archiveReady : lockedCaptureReady && !waitForUnlock
+    }
 
-    func setProtectedDataAvailable(_ available: Bool) {
+    private var canStartArchive: Bool {
+        let ready = attempt == .automatic ? automaticArchiveReady : archiveReady && protectedDataAvailable
+        return ready && journalProblem == nil && !recoveryNeeded
+    }
+
+    var automaticExpectation: String {
+        if attempt == .automatic { return "In progress" }
+        if recoveryNeeded || journalProblem != nil { return "After recovery" }
+        if diskFull { return "After freeing space" }
+        if !automaticArchiveReady { return protectedDataAvailable ? "Waiting for archive" : "After unlock" }
+        if let next = automation?.nextExpected, next > now() { return next.formatted() }
+        return "Next available wake"
+    }
+
+    func setAutomaticEnabled(_ value: Bool) {
+        automation?.setEnabled(value)
+        configureAutomation()
+        if value { wakeAutomatic(.foreground) }
+        else {
+            pendingWake = nil
+            if attempt == .automatic { cancel() }
+            completeRefresh(false)
+        }
+    }
+
+    func wakeAutomatic(_ trigger: AutoSyncScheduler.Trigger) {
+        if activeFreeingJobs > 0 || maintainingStorage { pendingWake = trigger; return }
+        if storagePending, !recoveryNeeded {
+            if !isBusy, nextReconciliation.map({ $0 <= now() }) ?? true { _ = requestReconciliation() }
+            return
+        }
+        guard let automation, launched else { return }
+        let decision = automation.decision(trigger, now: now(), busy: isBusy,
+            ready: pendant != nil && automaticArchiveReady && !exporting,
+            recovery: recoveryNeeded || journalProblem != nil, diskFull: diskFull)
+        switch decision {
+        case .start:
+            pendingWake = nil
+            attempt = .automatic
+            automaticCleanupUsed = false
+            begin(.sync)
+        case .wait:
+            if automation.state.enabled && (!automaticArchiveReady || exporting) { pendingWake = trigger }
+        case .recovery: automation.alert(.recovery, active: true)
+        case .diskFull: automation.alert(.diskFull, active: true)
+        case .busy: break
+        }
+    }
+
+    func backgroundRefresh(completion: @escaping (Bool) -> Void) {
+        guard refreshCompletion == nil else { completion(false); return }
+        refreshCompletion = completion
+        launch()
+        wakeAutomatic(.refresh)
+        let deferred = pendingWake != nil && (archiveOpening || activeFreeingJobs > 0 || maintainingStorage)
+        if attempt != .automatic, !(purpose == .reconcile && isBusy), !deferred { completeRefresh(true) }
+    }
+
+    func expireRefresh() {
+        guard let completion = refreshCompletion else { return }
+        refreshCompletion = nil
+        pendingWake = nil
+        if attempt == .automatic || purpose == .reconcile { backgroundTimeExpiring() }
+        completion(false)
+    }
+
+    private func completeRefresh(_ success: Bool) {
+        let completion = refreshCompletion
+        refreshCompletion = nil
+        completion?(success)
+    }
+
+    private func configureAutomation() {
+        guard let automation, launched, !isBusy, activeFreeingJobs == 0 else { return }
+        autoTimer?.cancel()
+        autoTimer = nil
+        let enabled = automation.state.enabled
+        automation.services.setRefreshEnabled(enabled)
+        automation.alert(.recovery, active: enabled && (recoveryNeeded || journalProblem != nil))
+        automation.alert(.diskFull, active: enabled && diskFull)
+        let pendingRecorder = freeing?.pendingScope.flatMap { UUID(uuidString: $0.device) }
+        let original = recoveryNeeded ? journal.active?.peripheral : (pendingRecorder ?? pendant?.id)
+        let id = enabled && journalProblem == nil ? original : nil
+        radio.standby(id) { [weak self] recorder, returned in
+            guard let self, recorder == id else { return }
+            self.wakeAutomatic(returned ? .reconnect : .interval)
+        }
+        guard id != nil, !isBusy, !recoveryNeeded, automaticArchiveReady, !diskFull,
+              let date = storagePending ? nextReconciliation : automation.nextExpected else { return }
+        // This timer only runs while iOS grants execution. BG refresh and BLE are independent wakes.
+        autoTimer = scheduler.after(max(1, date.timeIntervalSince(now()))) { [weak self] in
+            self?.wakeAutomatic(.interval)
+        }
+    }
+
+    func setProtectedDataAvailable(_ available: Bool,
+                                   afterUpdate: (@MainActor (Result<ArchiveState, Error>) -> Void)? = nil) {
+        let unlocked = available && !protectedDataAvailable
         protectedDataAvailable = available
+        if unlocked {
+            waitForUnlock = false
+            pendingWake = .unlock
+            if library == nil && journalProblem == nil { launch() }
+        }
         if !available {
+            maintenanceProgress?.cancel()
+            freeingAvailable = false
+            suspendFreeing()
             archiveReady = false
-            if phase == .receiving { stopBatch(reason: "Protected storage became unavailable. Unlock the iPhone to resume.") }
+            if phase == .receiving {
+                stopBatch(reason: "Protected storage became unavailable. Unlock the iPhone to resume.")
+            }
         }
         if available && phase == .idle && journalProblem != nil { reloadJournal(); launch() }
         guard let library else { return }
@@ -276,8 +484,21 @@ final class SyncEngine {
             return library.state
         }) { [weak self] result in
             guard let self else { return }
-            if case let .failure(error) = result { self.libraryProblem = error.localizedDescription }
+            if case let .failure(error) = result {
+                self.libraryProblem = error.localizedDescription
+                self.freeingAvailable = false
+                if self.makeFreeing != nil {
+                    self.storageFreeingNotice = "Storage freeing unavailable until archive preparation succeeds: \(error.localizedDescription)"
+                }
+                self.suspendFreeing()
+            } else if available, self.protectedDataAvailable, case .success(.ready) = result {
+                self.libraryProblem = nil
+                self.installFreeing(for: library)
+                self.freeingAvailable = self.freeing != nil
+            }
             if available { library.notifyConsumers() }
+            if unlocked, case .success = result { self.onArchiveNeedsScheduling?(library) }
+            afterUpdate?(result)
             self.refreshSummary()
         }
     }
@@ -285,9 +506,21 @@ final class SyncEngine {
     func retryAfterFreeingSpace() {
         guard phase == .idle, let library else { return }
         archiveReady = false
-        work.submit({ try library.retryAfterFreeingSpace() }) { [weak self] result in
-            if case let .failure(error) = result { self?.message = error.localizedDescription }
-            self?.refreshSummary()
+        work.submit({
+            try library.retryAfterFreeingSpace()
+            return library.state
+        }) { [weak self] result in
+            guard let self else { return }
+            switch result {
+            case .success(.ready) where self.protectedDataAvailable:
+                self.installFreeing(for: library)
+                self.freeingAvailable = self.freeing != nil
+            case .success: self.freeingAvailable = false
+            case .failure(let error):
+                self.freeingAvailable = false
+                self.message = error.localizedDescription
+            }
+            self.refreshSummary()
         }
     }
 
@@ -297,7 +530,20 @@ final class SyncEngine {
             guard let self, case let .success((summary, state, indexed)) = result else { return }
             self.summary = summary
             self.archiveReady = state == .ready && indexed && self.protectedDataAvailable
+            self.lockedCaptureReady = indexed && (state == .ready || state == .paused)
             self.diskFull = state == .faulted(.diskFull)
+            if self.phase == .idle {
+                guard self.activeFreeingJobs == 0 else { return }
+                if self.reconciliationRequested && self.beginReconciliationIfReady() { return }
+                self.startDueMaintenance()
+                if self.maintainingStorage { return }
+                if let wake = self.pendingWake, self.automaticArchiveReady {
+                    self.pendingWake = nil
+                    self.wakeAutomatic(wake)
+                }
+                self.configureAutomation()
+                if self.attempt != .automatic { self.completeRefresh(!self.diskFull && self.automaticArchiveReady) }
+            }
             if self.archiveReady, !self.outstanding.isEmpty { self.reconcileHistory() }
         }
     }
@@ -318,15 +564,20 @@ final class SyncEngine {
         }
     }
 
-    func exportArchive(documents: URL) {
-        guard phase == .idle, !exporting, let library else { return }
+    func exportArchive(documents: URL, complete: Bool = false) {
+        guard phase == .idle, activeFreeingJobs == 0, !maintainingStorage, !exporting, let library else {
+            exportMessage = "Export could not start. Wait for the archive to be ready and other work to finish, then retry."
+            return
+        }
         let staging = store.directory.appending(path: "ExportStaging", directoryHint: .isDirectory)
         do {
             let extra = ["sync-journal.json": try JSONEncoder.keeper.encode(store.journal)]
             exporting = true
-            work.submit({ try library.export(documents: documents, staging: staging, extra: extra) }) { [weak self] result in
+            work.submit({ try library.export(documents: documents, staging: staging, extra: extra, complete: complete) }) { [weak self] result in
                 guard let self else { return }
                 self.exporting = false
+                self.startDueMaintenance()
+                if let wake = self.pendingWake { self.wakeAutomatic(wake) }
                 do {
                     let folder = try result.get()
                     self.exportMessage = "Exported to Files › On My iPhone › Pendant Keeper › Exports › \(folder.lastPathComponent)."
@@ -336,9 +587,10 @@ final class SyncEngine {
     }
 
     func backgroundTimeExpiring() {
+        suspendFreeing()
         if phase == .receiving {
             stopBatch(reason: "Background time expired. Tap Sync now to resume.")
-        } else if purpose == .sync && [.finding, .choosing, .connecting, .checkingStatus].contains(phase) {
+        } else if (purpose == .sync || purpose == .reconcile) && [.finding, .choosing, .connecting, .checkingStatus].contains(phase) {
             cancel()
         }
     }
@@ -347,7 +599,8 @@ final class SyncEngine {
         backgroundDeadline?.cancel()
         backgroundDeadline = nil
         guard let remaining, remaining.isFinite, remaining < 86_400,
-              phase == .receiving || phase == .checkingStatus || phase == .connecting else { return }
+              phase == .receiving || phase == .checkingStatus || phase == .connecting
+                || phase == .freeing || (phase == .finding && (attempt == .automatic || purpose == .reconcile)) else { return }
         // Reserve the normal handshake timeout while iOS still grants execution time.
         let delay = remaining - timing.stop - 1
         if delay <= 0 { backgroundTimeExpiring() }
@@ -356,15 +609,261 @@ final class SyncEngine {
         }
     }
 
+    // MARK: Phone storage
+
+    func storageUsage() async throws -> KeeperStorageUsage {
+        guard let storage else { throw KeeperArchiveError.notIndexed }
+        // A usage read must see the receipt and local unlink on the same side of an offload.
+        return try await withCheckedThrowingContinuation { waiter in
+            work.submit({ try storage.usage() }) { waiter.resume(with: $0) }
+        }
+    }
+
+    private var canMaintainStorage: Bool {
+        phase == .idle && protectedDataAvailable && journalProblem == nil && !recoveryNeeded &&
+            journal.active == nil && !exporting && !storagePending && reserved == nil && activeFreeingJobs == 0
+    }
+
+    private func startDueMaintenance() {
+        guard phase == .idle, !maintainingStorage, activeFreeingJobs == 0 else { return }
+        if maintenanceDue, archiveReady, canMaintainStorage {
+            startMaintenance(until: Date(timeIntervalSinceNow: 5), progress: Foundation.Progress(totalUnitCount: 1))
+        } else if archiveChanged {
+            archiveChanged = false
+            library?.notifyConsumers()
+        }
+    }
+
+    /// A charging wake and post-sync work can join the same transaction. Ownership lasts
+    /// until the serial queue returns, even if iOS expires a background task mid-page.
+    func backgroundStorageMaintenance(until deadline: Date) async throws -> Bool {
+        _ = try await archiveForProcessing()
+        try Task.checkCancellation()
+        guard protectedDataAvailable, storage != nil, deadline > Date(),
+              maintainingStorage || canMaintainStorage else { return false }
+        let progress = maintenanceProgress ?? Foundation.Progress(totalUnitCount: 1)
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { waiter in
+                maintenanceWaiters.append(waiter)
+                if !maintainingStorage { startMaintenance(until: deadline, progress: progress) }
+            }
+        } onCancel: { progress.cancel() }
+    }
+
+    private func startMaintenance(until deadline: Date, progress: Foundation.Progress) {
+        guard let storage, let library else { return }
+        maintenanceDue = false
+        maintenanceProgress = progress
+        // Publish the committed sync and its maintenance in a single consumer update.
+        archiveChanged = false
+        work.submit({
+            try storage.runMaintenance(deadline: deadline, shouldContinue: { !progress.isCancelled })
+        }) { result in
+            self.maintenanceProgress = nil
+            let success: Bool
+            switch result {
+            case .success:
+                success = !progress.isCancelled
+                self.maintenanceProblem = nil
+            case .failure(let error):
+                success = false
+                self.maintenanceProblem = error.localizedDescription
+            }
+            // An earlier page may already have committed even when a later page failed.
+            self.storageRevision += 1
+            library.notifyConsumers()
+            let waiters = self.maintenanceWaiters
+            self.maintenanceWaiters.removeAll()
+            for waiter in waiters { waiter.resume(returning: success) }
+            self.refreshSummary()
+        }
+    }
+
+    // MARK: Storage freeing
+
+    private func installFreeing(for library: KeeperArchive) {
+        guard freeing == nil, let makeFreeing else { return }
+        do {
+            let coordinator = try makeFreeing(library) { [weak self] detail in
+                self?.storageFreeingNotice = detail
+                self?.storageFreeingAlert = detail
+                self?.refreshFreeingState()
+            }
+            freeing = coordinator
+            refreshFreeingState()
+            storageFreeingNotice = coordinator.notice
+            if coordinator.notice?.contains("locked") == true { storageFreeingAlert = coordinator.notice }
+            reconciliationRequested = coordinator.needsReconciliation
+        } catch {
+            storageFreeingNotice = "Storage freeing unavailable: \(error.localizedDescription)"
+        }
+    }
+
+    private func refreshFreeingState() {
+        qualifiedStorageDevice = freeing?.qualifiedDevice
+        storagePending = freeing?.needsReconciliation == true
+        if !storagePending { nextReconciliation = nil; reconciliationRequested = false }
+        ownerWantsStorageFreeing = freeing?.ownerWantsAutomatic == true
+    }
+
+    func setAutomaticStorageFreeing(_ enabled: Bool) {
+        guard let freeing else { return }
+        if enabled && maintainingStorage {
+            storageFreeingNotice = "Wait for iPhone storage maintenance to finish, then turn on automatic freeing."
+            return
+        }
+        do { try freeing.setAutomatic(enabled, for: pendant?.id) }
+        catch { storageFreeingNotice = "Storage freeing setting could not be saved: \(error.localizedDescription)" }
+        refreshFreeingState()
+    }
+
+    func startStorageTrial() {
+        guard canStartStorageTrial, let id = pendant?.id else { return }
+        trialRecorder = id
+        syncNow()
+        if phase == .idle { trialRecorder = nil }
+    }
+
+    func setStorageForeground(_ active: Bool) {
+        foreground = active
+        if !active, trialRecorder != nil { suspendFreeing() }
+    }
+
+    private func suspendFreeing() {
+        suppressStorageWork = true
+        trialRecorder = nil
+        guard let reserved else { return }
+        reserved.invalidate(CancellationError())
+        freeingJob?.cancel()
+        if phase == .receiving { stopBatch(reason: "Storage verification was interrupted.") }
+    }
+
+    private func requestReconciliation() -> Bool {
+        guard storagePending, !recoveryNeeded else { return false }
+        reconciliationRequested = true
+        _ = beginReconciliationIfReady()
+        return true
+    }
+
+    private func beginReconciliationIfReady() -> Bool {
+        guard phase == .idle, activeFreeingJobs == 0, !maintainingStorage, storagePending, freeingAvailable, !recoveryNeeded, journalProblem == nil, archiveReady,
+              protectedDataAvailable, !exporting, let scope = freeing?.pendingScope,
+              UUID(uuidString: scope.device) != nil else { return false }
+        reconciliationRequested = false
+        nextReconciliation = now().addingTimeInterval(300)
+        automaticCleanupUsed = false
+        begin(.reconcile)
+        return true
+    }
+
+    private func reserve(_ scope: PageScope) -> KeeperFreeingConnection {
+        cancelTimer()
+        phase = .freeing
+        let link = KeeperFreeingConnection(scope: scope, generation: connection, radio: radio,
+                                           scheduler: scheduler, timeout: timing.status)
+        reserved = link
+        return link
+    }
+
+    private func checkReservation(_ link: KeeperFreeingConnection, supervised: Bool = false) throws {
+        try Task.checkCancellation()
+        guard !maintainingStorage, reserved === link, link.generation == connection, target?.uuidString == link.scope.device,
+              !radioClosed, freeingAvailable, protectedDataAvailable, !suppressStorageWork,
+              !supervised || (foreground && trialRecorder == target) else { throw CancellationError() }
+        if let error = link.failure { throw error }
+    }
+
+    private func runFreeing(_ link: KeeperFreeingConnection, operation: @escaping @MainActor () async throws -> Void) {
+        message = "Checking archived pages and Pendant storage…"
+        activeFreeingJobs += 1
+        freeingJob = Task { [weak self] in
+            guard let self else { return }
+            defer {
+                self.activeFreeingJobs -= 1
+                if self.activeFreeingJobs == 0 {
+                    self.refreshFreeingState()
+                    self.configureAutomation()
+                    self.startDueMaintenance()
+                    self.refreshSummary()
+                }
+            }
+            let priorNotice = self.storageFreeingNotice
+            do {
+                try self.checkReservation(link)
+                try await operation()
+            } catch StorageFreeingError.recordingGrew {
+                if self.reserved === link, self.storageFreeingNotice == priorNotice {
+                    self.storageFreeingNotice = "The Pendant recorded new pages. Storage freeing will wait for the next sync."
+                }
+            } catch {
+                if self.reserved === link, self.storageFreeingNotice == priorNotice {
+                    self.storageFreeingNotice = "Storage freeing deferred: \(error.localizedDescription)"
+                }
+            }
+            self.refreshFreeingState()
+            guard self.reserved === link else { return }
+            // A failed follow-up must still complete its STOP handshake.
+            if self.phase == .receiving { self.stopBatch(reason: "Storage verification interrupted."); return }
+            if self.phase == .stopping { return }
+            self.end(self.lastOutcome?.result == .complete ? "Sync complete." : "Storage check finished.")
+        }
+    }
+
+    private func observeFollowingBatch(_ after: StorageFreeingStatus, on link: KeeperFreeingConnection) async throws -> StorageFreeingBatch {
+        try checkReservation(link)
+        guard phase == .freeing, !recoveryNeeded, journal.active == nil, let target,
+              after.connection == connection, after.scope == link.scope else { throw StorageFreeingError.wrongConnection }
+        let s = after.state
+        return try await link.observe {
+            try startBatch(state: s, target: target)
+        }
+    }
+
+    private func storageAnomaly(_ detail: String) {
+        batchProblem = detail
+        suppressStorageWork = true
+        guard let freeing else {
+            if makeFreeing != nil { storageFreeingNotice = detail; storageFreeingAlert = detail }
+            return
+        }
+        do { try freeing.reportAnomaly(detail) }
+        catch { storageFreeingNotice = "Storage freeing locked: \(detail) (\(error))"; storageFreeingAlert = storageFreeingNotice }
+        refreshFreeingState()
+    }
+
+    private func quiescentDelivery(_ data: Data, on link: KeeperFreeingConnection) -> Bool {
+        guard !StorageFreeingStatus.isControlEnvelope(data) else { return false }
+        let first = FlashPage.storageBufferPrefix(in: data).buffers.first
+        let index = first.flatMap { try? FlashPage.trialIndex(of: $0) }
+        let session = first.flatMap { try? FlashPage.trialSession(of: $0) }
+        let detail = "Unexpected delivery after STOP on \(link.scope.device): page \(index.map(String.init) ?? "?"), "
+            + "reported session \(session.map(String.init) ?? "?"), reserved session \(link.scope.session)."
+        storageAnomaly(detail)
+        link.invalidate(StorageFreeingError.unexpectedDelivery(detail))
+        preserveUnexpected(data, index: index ?? 0, detail: detail)
+        return true
+    }
+
+    private func preserveUnexpected(_ data: Data, index: UInt32, detail: String) {
+        if let library {
+            work.submit({ try library.preserve(data, index: index, conflict: false) }) { [weak self] result in
+                if case let .failure(error) = result { self?.storageFreeingNotice = "\(detail) Evidence write failed: \(error)" }
+            }
+        }
+    }
+
     // MARK: Connection flow
 
     private func begin(_ next: Purpose) {
         purpose = next
+        suppressStorageWork = false
+        batchProblem = nil
         progress = next == .sync ? nil : progress
         let wanted: UUID?
         switch next {
         case .sync: wanted = pendant?.id
         case .cleanup, .freshStatus: wanted = journal.active?.peripheral
+        case .reconcile: wanted = freeing?.pendingScope.flatMap { UUID(uuidString: $0.device) }
         }
         guard let wanted else { startChoosing(); return }
         target = wanted
@@ -372,10 +871,16 @@ final class SyncEngine {
         switch next {
         case .sync: message = "Looking for your Pendant…"
         case .cleanup: message = "Reconnecting to stop the interrupted download…"
+        case .reconcile: message = "Checking the previous storage-free request…"
         case .freshStatus: message = "Opening a fresh connection to check the original recorder’s status…"
         }
         arm(timing.find) { [weak self] in
             self?.fail("Couldn’t find the Pendant. Keep it close to the iPhone and make sure the Limitless app is closed.")
+        }
+        if attempt == .automatic || next == .reconcile {
+            background?.begin { [weak self] in self?.backgroundTimeExpiring() }
+            if let remaining = background?.remainingBackgroundTime { sceneBackgroundTimeChanged(remaining: remaining) }
+            guard phase == .finding else { return }
         }
         find(previous: wanted)
     }
@@ -390,7 +895,7 @@ final class SyncEngine {
         find(previous: nil)
     }
 
-    private func find(previous: UUID?) {
+    private func bindNewGeneration() {
         let generation = UUID()
         connection = generation
         radioClosed = false
@@ -398,7 +903,11 @@ final class SyncEngine {
             guard let self, self.connection == generation else { return }
             self.receive(event)
         }
-        radio.find(previous: previous)
+    }
+
+    private func find(previous: UUID?) {
+        bindNewGeneration()
+        radio.find(previous: previous, fresh: purpose != .sync)
     }
 
     private func connect() {
@@ -414,7 +923,36 @@ final class SyncEngine {
     }
 
     private func receive(_ event: KeeperRadioEvent) {
-        guard phase != .idle, endingBatch == nil else { return }
+        guard phase != .idle else { return }
+        if case let .invalidPayload(bytes, detail) = event {
+            storageAnomaly(detail)
+            reserved?.invalidate(StorageFreeingError.unexpectedDelivery(detail))
+            preserveUnexpected(bytes, index: 0, detail: detail)
+            if endingBatch == nil { fail(detail) }
+            return
+        }
+        if case let .payload(data) = event {
+            if batch != nil {
+                let rejected = batch?.rejection
+                batch?.receive(data)
+                if rejected == nil, let reason = batch?.rejection {
+                    storageAnomaly(reason)
+                    if freeing == nil, makeFreeing != nil { preserveUnexpected(data, index: 0, detail: reason) }
+                }
+                if !suppressStorageWork, let window = progress?.window,
+                   let outside = FlashPage.storageBufferPrefix(in: data).buffers.lazy.compactMap({ try? FlashPage.trialIndex(of: $0) })
+                       .first(where: { $0 < window.oldest || (reserved?.observing == true && $0 > window.newest) }) {
+                    let reason = "Page \(outside) outside \(window.oldest)–\(window.newest), session \(window.session), on \(target?.uuidString ?? "?")."
+                    storageAnomaly(reason)
+                    if freeing == nil, makeFreeing != nil { preserveUnexpected(data, index: outside, detail: reason) }
+                }
+            } else if phase == .freeing, let reserved, quiescentDelivery(data, on: reserved) { return }
+        }
+        if endingBatch != nil {
+            if case .disconnected = event { radioClosed = true; reserved?.invalidate(CancellationError()) }
+            if case .failed = event { reserved?.invalidate(CancellationError()) }
+            return
+        }
         if phase == .disconnecting {
             guard case .disconnected = event else { return }
             radioClosed = true
@@ -423,12 +961,24 @@ final class SyncEngine {
         }
         do {
             switch event {
+            case .invalidPayload: break // Preserved before the phase-specific routing.
             case let .found(id, name):
                 if phase == .choosing { candidates[id] = name }
                 else if phase == .finding, id == target { connect() }
             case .ready:
                 guard phase == .connecting else { return }
+                radio.beginGeneration(connection)
                 switch purpose {
+                case .reconcile:
+                    guard let freeing, let scope = freeing.pendingScope, scope.device == target?.uuidString else {
+                        throw StorageFreeingError.wrongConnection
+                    }
+                    let link = reserve(scope)
+                    runFreeing(link) {
+                        try await freeing.reconcile(on: link, observe: { after in
+                            try await self.observeFollowingBatch(after, on: link)
+                        })
+                    }
                 case .sync:
                     phase = .checkingStatus
                     message = "Checking the Pendant’s storage and that downloads are off…"
@@ -450,6 +1000,7 @@ final class SyncEngine {
                 }
             case let .payload(data):
                 switch phase {
+                case .freeing: try reserved?.receive(data)
                 case .checkingStatus: try preflight(data)
                 case .receiving: capture(data)
                 case .stopping:
@@ -458,6 +1009,8 @@ final class SyncEngine {
                 case .stoppingInterrupted: try confirmStop(data)
                 default: break
                 }
+            case let .statusWritten(id): reserved?.didWriteStatus(id)
+            case .storageFreeWritten: reserved?.didWriteStorageFree()
             case let .wrote(command):
                 if (phase == .stopping || phase == .stoppingInterrupted), purpose != .freshStatus, command == .stopBatch, stopStatusRequest == nil {
                     stopStatusRequest = try send(.status)
@@ -491,29 +1044,48 @@ final class SyncEngine {
         do { snapshot = try TrialStorageSnapshot(payload: data) }
         catch { statusRejection = " The storage status could not be read (\(error))."; return }
         preflightRequest = nil
-        guard !snapshot.isEmpty, let newest = UInt32(exactly: snapshot.newest) else {
-            disconnect(then: { [weak self] in self?.end("The Pendant has no stored pages to sync.") })
+        guard let target else { throw JournalError.wrongRecorder }
+        checkedSnapshot = snapshot
+        automation?.observe(snapshot)
+        if attempt == .automatic, automation?.recentlyVerified(snapshot, recorder: target, now: now()) == true {
+            skippedRecent = true
+            end("Checked the Pendant. Its recently synced page range is unchanged.")
             return
         }
-        let window = SyncWindow(oldest: snapshot.oldest, newest: newest, session: snapshot.session,
-                                freePages: snapshot.freePages, totalPages: snapshot.totalPages)
-        guard let target else { throw JournalError.wrongRecorder }
+        guard !snapshot.isEmpty else {
+            verified = true
+            end("The Pendant has no stored pages to sync.")
+            return
+        }
+        let state = try StorageState(snapshot: snapshot)
         guard canStartArchive, let library else { end("The archive is unavailable."); return }
         let generation = connection
-        work.submit({ try library.checkReady() }) { [weak self] result in
+        let allowOpenFiles = attempt == .automatic
+        work.submit({
+            if allowOpenFiles && library.canCapture { return }
+            try library.checkReady()
+        }) { [weak self] result in
             guard let self, self.phase == .checkingStatus, self.connection == generation else { return }
             do {
                 try result.get()
                 guard self.canStartArchive else { throw KeeperArchiveError.notIndexed }
-                try self.startBatch(window: window, target: target)
-            } catch { self.fail("Could not start the sync (\(error)).") }
+                try self.startBatch(state: state, target: target)
+            } catch {
+                if !self.protectedDataAvailable { self.waitForUnlock = true }
+                self.fail("Could not start the sync (\(error)).")
+            }
         }
     }
 
-    private func startBatch(window: SyncWindow, target: UUID) throws {
+    private func startBatch(state: StorageState, target: UUID) throws {
+        let window = SyncWindow(oldest: state.oldest, newest: state.newest, session: state.session,
+                                freePages: state.freePages, totalPages: state.totalPages)
         let record = SyncRecord(id: UUID(), peripheral: target, window: window, started: now(), batchMayBeActive: true)
         // The journal entry is durable before the batch request is written.
+        let scope = try PageScope(device: target.uuidString, session: window.session, epoch: KeeperArchive.epoch)
         try store.begin(record)
+        batchProblem = nil
+        batch = StorageFreeingBatch(scope: scope, connection: connection, startingAt: state)
         recoveryNeeded = true
         receivedIndices = []
         stopReason = nil
@@ -523,7 +1095,9 @@ final class SyncEngine {
         arm(timing.firstPage) { [weak self] in
             self?.stopBatch(reason: "The Pendant didn’t start sending pages. Tap Sync now to try again.")
         }
-        background?.begin { [weak self] in self?.backgroundTimeExpiring() }
+        if attempt != .automatic && reserved?.observing != true {
+            background?.begin { [weak self] in self?.backgroundTimeExpiring() }
+        }
         if let remaining = background?.remainingBackgroundTime { sceneBackgroundTimeChanged(remaining: remaining) }
         guard phase == .receiving else { return }
         try send(.startBatch)
@@ -557,14 +1131,21 @@ final class SyncEngine {
         guard var current = progress else { return }
         let time = now()
         let previousCount = current.received
+        var newAudioSeconds: TimeInterval = 0
         if malformed { current.malformedNotifications += 1 }
         for result in results {
             if result.changesArchive { archiveChanged = true }
             switch result {
-            case .stored: current.newPages += 1
+            case let .stored(_, seconds):
+                current.newPages += 1
+                newAudioSeconds += seconds
             case .replay, .restored: current.replayed += 1
-            case .conflict: current.conflicts += 1
-            case .unverified: current.unverified += 1
+            case let .conflict(index):
+                current.conflicts += 1
+                if !suppressStorageWork { storageAnomaly("Conflicting archived bytes for page \(index) on \(target?.uuidString ?? "?").") }
+            case let .unverified(index):
+                current.unverified += 1
+                if !suppressStorageWork { storageAnomaly("Unverified page \(index.map(String.init) ?? "?") on \(target?.uuidString ?? "?").") }
             }
             if let index = result.index {
                 if current.window.contains(index) {
@@ -579,10 +1160,15 @@ final class SyncEngine {
                 }
             }
         }
+        if newAudioSeconds > 0 {
+            automation?.addedAudio(seconds: newAudioSeconds, now: time, firstInBatch: !requestedCharging)
+            requestedCharging = true
+        }
         if let invalidated, receivedIndices.remove(invalidated) != nil { current.received -= 1 }
         progress = current
         if let failure {
-            let reason = "The archive couldn’t save pages (\(failure)). Nothing on the Pendant was removed."
+            if !protectedDataAvailable { waitForUnlock = true }
+            let reason = "The archive couldn’t save pages (\(failure)). Previously saved pages remain in the archive."
             if phase == .receiving {
                 stopBatch(reason: reason)
             } else {
@@ -612,6 +1198,12 @@ final class SyncEngine {
     }
 
     private func confirmStop(_ data: Data) throws {
+        if let request = stopStatusRequest, batch != nil,
+           (try? StorageFreeingStatus.matchesResponse(data, requestID: request)) == true,
+           (try? TrialStorageSnapshot.confirmsBatchStopped(data, requestID: request)) != true {
+            storageAnomaly("Invalid matching stop status for request \(request).")
+            if reserved?.observing == true { throw StorageFreeingError.unexpectedStatus }
+        }
         guard let request = stopStatusRequest, let target,
               (try? TrialStorageSnapshot.confirmsBatchStopped(data, requestID: request)) == true,
               let record = journal.active, record.batchMayBeActive else { return }
@@ -628,21 +1220,45 @@ final class SyncEngine {
                     self?.finishSync(for: record.id)
                 }
             }
-            disconnect(then: drain, onTimeout: drain)
+            if let witness = batch, freeingAvailable, protectedDataAvailable, !suppressStorageWork {
+                do {
+                    let stop = try StorageFreeingStatus(payload: data, scope: witness.scope, connection: connection, requestID: request)
+                    try batch?.finish(stop)
+                    if reserved == nil { _ = reserve(witness.scope) }
+                    stoppedWitness = batch
+                } catch StorageFreeingError.recordingGrew where reserved?.observing != true {
+                    progress?.confirmedRecordingGrowth = true
+                    storageFreeingNotice = "The Pendant recorded new pages. Storage freeing will wait for the next sync."
+                } catch {
+                    if witness.rejection == nil { storageAnomaly("Invalid batch observation on \(target): \(error)") }
+                }
+            }
+            batch = nil
+            if reserved != nil {
+                phase = .freeing
+                cancelTimer()
+                drain()
+            } else { disconnect(then: drain, onTimeout: drain) }
             return
         }
         // An interrupted batch is now confirmed off. Retire it; its saved pages stay in the archive.
-        try store.complete(outcome(for: journal.active ?? record, result: .interrupted,
-                                   note: "Stopped on a later connection."))
+        try commit(outcome(for: journal.active ?? record, result: .interrupted,
+                           note: "Stopped on a later connection."))
         lastOutcome = journal.history.last
         outstanding = journal.outstanding ?? []
         if archiveReady { reconcileHistory() }
         if purpose == .cleanup(thenSync: true) {
             disconnect(then: { [weak self] in
                 guard let self else { return }
-                self.purpose = .sync
-                self.progress = nil
-                self.connect()
+                if self.storagePending {
+                    self.reconciliationRequested = true
+                    self.end("Interrupted download stopped. Checking the pending storage request.")
+                } else {
+                    self.purpose = .sync
+                    self.progress = nil
+                    self.bindNewGeneration()
+                    self.connect()
+                }
             })
         } else {
             disconnect(then: { [weak self] in
@@ -665,8 +1281,11 @@ final class SyncEngine {
         result.missing = missing
         let covered = receivedIndices.sorted()
         result.missingRanges = PageGap(first: current.window.oldest, last: current.window.newest).removing(covered)
-        do { try store.complete(result, covered: covered) }
+        do { try commit(result, covered: covered) }
         catch { end("The sync stopped cleanly but its record could not be saved (\(error))."); return }
+        verified = result.isClean
+        deferredForNewPages = current.confirmedRecordingGrowth && result.hasVerifiedCoverage && !verified
+        if verified { maintenanceDue = true }
         lastOutcome = result
         outstanding = journal.outstanding ?? []
         var text = complete
@@ -675,7 +1294,36 @@ final class SyncEngine {
         if current.conflicts > 0 {
             text += " \(current.conflicts) page(s) differed from the archived copy and were kept separately for review."
         }
-        end(text)
+        if let link = reserved {
+            endingBatch = nil
+            let witness = stoppedWitness
+            stoppedWitness = nil
+            guard verified, let witness, link.failure == nil, let freeing else {
+                end(text)
+                return
+            }
+            if link.observing {
+                phase = .freeing
+                link.finishObservation(witness)
+                return
+            }
+            let supervised = trialRecorder != nil && trialRecorder == target && foreground
+            runFreeing(link) {
+                let performed = try await freeing.afterSync(witness, supervised: supervised, on: link, validate: {
+                    try self.checkReservation(link, supervised: supervised)
+                }, submitted: self.refreshFreeingState, observe: { after in
+                    try await self.observeFollowingBatch(after, on: link)
+                })
+                if !performed && supervised {
+                    self.storageFreeingNotice = "No eligible pages yet. Keep at least 64 pages and allow 24 hours after verification."
+                }
+            }
+        } else { end(text) }
+    }
+
+    private func commit(_ outcome: SyncOutcome, covered: [UInt32] = []) throws {
+        try store.complete(outcome, covered: covered)
+        if let library { onArchiveNeedsScheduling?(library) }
     }
 
     private func outcome(for record: SyncRecord, result: SyncOutcome.Result, note: String) -> SyncOutcome {
@@ -730,6 +1378,14 @@ final class SyncEngine {
 
     private func end(_ text: String) {
         cancelTimer()
+        if let batchProblem { reserved?.invalidate(StorageFreeingError.unexpectedDelivery(batchProblem)) }
+        else { reserved?.invalidate(CancellationError()) }
+        reserved = nil
+        freeingJob?.cancel()
+        freeingJob = nil
+        batch = nil
+        stoppedWitness = nil
+        trialRecorder = nil
         endingBatch = nil
         let gate = journal.active?.batchMayBeActive == true
         recoveryNeeded = gate
@@ -753,12 +1409,30 @@ final class SyncEngine {
         backgroundDeadline?.cancel()
         backgroundDeadline = nil
         background?.end()
-        phase = .idle
-        refreshSummary()
-        if archiveChanged {
-            archiveChanged = false
-            library?.notifyConsumers()
+        let success = !gate && (verified || skippedRecent)
+        if let automation, let attempt {
+            if success, let snapshot = checkedSnapshot, let target {
+                automation.succeeded(automatic: attempt == .automatic, snapshot: snapshot,
+                                     recorder: target, now: now(), skipped: skippedRecent)
+            } else if attempt == .automatic && !waitForUnlock && automation.state.enabled {
+                if !gate && deferredForNewPages { automation.deferredForNewPages(now: now()) }
+                else { automation.failed(now: now()) }
+            }
         }
+        attempt = nil
+        checkedSnapshot = nil
+        verified = false
+        skippedRecent = false
+        deferredForNewPages = false
+        requestedCharging = false
+        completeRefresh(success || (purpose == .reconcile && !storagePending && !gate))
+        connection = UUID()
+        radio.event = nil
+        phase = .idle
+        guard activeFreeingJobs == 0 else { return }
+        configureAutomation()
+        startDueMaintenance()
+        refreshSummary()
     }
 
     // MARK: Timers

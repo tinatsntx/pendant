@@ -1,0 +1,302 @@
+import Foundation
+@_spi(KeeperStorageFreeing) import PendantCore
+
+/// Keep all privileged Core access in this file. A typealias does not export SPI members.
+@MainActor
+final class KeeperFreeing {
+    private let core: StorageFreeingCoordinator
+    var qualifiedDevice: String? { core.qualifiedDevice(in: KeeperArchive.epoch) }
+    var ownerWantsAutomatic: Bool { core.ownerWantsAutomatic }
+    var pendingScope: PageScope? { core.pendingScope }
+    var needsReconciliation: Bool { core.needsReconciliation }
+    var notice: String? { core.notice }
+
+    init(archive: Archive, verifyAudio: @escaping (FlashPage) -> Bool,
+         prepareBackup: @escaping () throws -> Void, notify: @escaping (String) -> Void) throws {
+        core = try StorageFreeingCoordinator(archive: archive, verifyAudio: verifyAudio,
+                                             prepareBackup: prepareBackup, notify: notify)
+    }
+
+    #if SWIFT_PACKAGE
+    // The package test fixture drives Core's internal synthetic clock.
+    init(testCoordinator: StorageFreeingCoordinator) { core = testCoordinator }
+    #endif
+
+    func setAutomatic(_ enabled: Bool, for recorder: UUID?) throws {
+        try core.setAutomatic(enabled, for: recorder?.uuidString, epoch: KeeperArchive.epoch)
+    }
+    func reportAnomaly(_ detail: String) throws { try core.reportAnomaly(detail) }
+
+    /// Even before qualification, a clean window starts the age of each verified phone copy.
+    func afterSync(_ batch: StorageFreeingBatch, supervised: Bool, on link: KeeperFreeingConnection,
+                   validate: () throws -> Void, submitted: () -> Void,
+                   observe: @MainActor (StorageFreeingStatus) async throws -> StorageFreeingBatch) async throws -> Bool {
+        guard let plan = try await core.planAfterSync(batch, supervisedTrial: supervised) else { return false }
+        try validate()
+        guard supervised || core.automaticEnabled(for: link.scope) else { throw CancellationError() }
+        try await core.perform(plan, readStatus: link.readStatus, write: { token, status in
+            try validate()
+            guard status.connection == link.generation, status.scope == link.scope,
+                  supervised || (core.qualified(for: status.scope) && core.ownerWantsAutomatic) else {
+                throw StorageFreeingError.unavailable
+            }
+            try link.write(token)
+            submitted()
+        }, observeBatch: observe)
+        return true
+    }
+
+    func reconcile(on link: KeeperFreeingConnection,
+                   observe: @MainActor (StorageFreeingStatus) async throws -> StorageFreeingBatch) async throws {
+        try await core.reconcile(readStatus: link.readStatus, observeBatch: observe)
+    }
+}
+
+/// The general packet allowlist stays closed to operation 7. This overload accepts
+/// only the scoped capability during the coordinator's synchronous write callback.
+extension KeeperWriteBoundary {
+    static func send(_ token: AckBoundary.Token, scope: PageScope, connection: UUID,
+                     index: UInt32, transmit: (Data) throws -> Void) throws {
+        try CommandPolicy.ack(token, scope: scope, connection: connection, index: index, transmit: transmit)
+    }
+}
+
+protocol BackupResourceFlags: Sendable {
+    func setExcluded(_ excluded: Bool, at url: URL) throws
+}
+
+#if canImport(Darwin)
+struct DeviceBackupFlags: BackupResourceFlags {
+    func setExcluded(_ excluded: Bool, at url: URL) throws {
+        func current() throws -> Bool {
+            var fresh = URL(fileURLWithPath: url.path)
+            fresh.removeAllCachedResourceValues()
+            return try fresh.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup == true
+        }
+        if try current() != excluded {
+            var path = url
+            var flags = URLResourceValues()
+            flags.isExcludedFromBackup = excluded
+            try path.setResourceValues(flags)
+            guard try current() == excluded else { throw CoreError.storageFailure }
+        }
+    }
+}
+#endif
+
+/// Installed as the existing KeeperFilePolicy. The sync journal repeatedly calls
+/// excludeFromBackup on support itself. That ancestor must remain backup-eligible.
+struct KeeperArchiveBackupPolicy: KeeperFilePolicy {
+    let support: URL
+    let documents: URL
+    let flags: any BackupResourceFlags
+    let journalProtection: Data.WritingOptions = .completeFileProtectionUntilFirstUserAuthentication
+
+    func excludeFromBackup(_ directory: URL) throws {
+        if directory.resolvingSymlinksInPath().standardizedFileURL.path ==
+            support.resolvingSymlinksInPath().standardizedFileURL.path {
+            try apply()
+        } else {
+            try flags.setExcluded(true, at: directory)
+        }
+    }
+
+    /// On first open after unlock, migrate any explicit exclusions left on older
+    /// archive children. New raw/ledger files inherit eligibility from their parents.
+    func migrateExistingArchive() throws {
+        try apply()
+        for name in ["raw", "ledger", "offload-index"] {
+            let directory = support.appending(path: "Archive").appending(path: name)
+            guard FileManager.default.fileExists(atPath: directory.path) else { continue }
+            var failure: Error?
+            let keys: [URLResourceKey] = [.isRegularFileKey, .isDirectoryKey, .isSymbolicLinkKey]
+            guard let walk = FileManager.default.enumerator(at: directory, includingPropertiesForKeys: keys,
+                errorHandler: { _, error in failure = error; return false }) else { throw CoreError.storageFailure }
+            for case let child as URL in walk {
+                let metadata = try child.resourceValues(forKeys: Set(keys))
+                guard metadata.isSymbolicLink != true, metadata.isRegularFile == true || metadata.isDirectory == true else {
+                    throw CoreError.unsafePath
+                }
+                try flags.setExcluded(false, at: child)
+            }
+            if let failure { throw failure }
+        }
+    }
+
+    func apply() throws {
+        let files = FileManager.default
+        let support = self.support.resolvingSymlinksInPath().standardizedFileURL
+        let archive = support.appending(path: "Archive")
+        // Set exclusions before clearing the old inherited exclusion. Prepare known
+        // cache roots before the media/export subsystems can populate them.
+        for path in [support.appending(path: "Derived Audio"), support.appending(path: "Transcript Library"),
+                     support.appending(path: "ExportStaging"), documents.appending(path: "Exports")] {
+            try files.createDirectory(at: path, withIntermediateDirectories: true)
+            try flags.setExcluded(true, at: path)
+        }
+        func children(_ directory: URL) throws -> [URL] {
+            try files.contentsOfDirectory(at: directory, includingPropertiesForKeys: [.isSymbolicLinkKey])
+        }
+        for child in try children(support) where child.lastPathComponent != "Archive" {
+            guard try child.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink != true else {
+                throw CoreError.unsafePath
+            }
+            try flags.setExcluded(true, at: child)
+        }
+        if files.fileExists(atPath: archive.path) {
+            guard archive.standardizedFileURL.path == archive.resolvingSymlinksInPath().path else {
+                throw CoreError.unsafePath
+            }
+            let journal = archive.appending(path: "storage-freeing")
+            try files.createDirectory(at: journal, withIntermediateDirectories: true)
+            for child in try children(archive) {
+                guard try child.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink != true else {
+                    throw CoreError.unsafePath
+                }
+                let included = ["raw", "ledger", "offload-index"].contains(child.lastPathComponent)
+                if included {
+                    guard try child.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey]).isDirectory == true,
+                          child.standardizedFileURL.path == child.resolvingSymlinksInPath().path else { throw CoreError.unsafePath }
+                }
+                try flags.setExcluded(!included, at: child)
+            }
+            try flags.setExcluded(false, at: archive)
+        }
+        try flags.setExcluded(false, at: support)
+    }
+}
+
+
+extension KeeperFilePolicy {
+    /// Use at all three sync journal replacement sites, including corruption evidence.
+    func writeSyncMetadata(_ bytes: Data, to url: URL) throws {
+        try DurableReplacement.writePrepared(bytes, to: url, protection: journalProtection,
+                                             prepareTemporary: { try excludeFromBackup($0) })
+    }
+}
+
+private enum StorageTransportError: LocalizedError {
+    case timedOut
+    var errorDescription: String? { "The recorder did not complete the requested write or status check in time." }
+}
+
+/// Exclusive ownership of a single physical connection. A GET completes only after
+/// both its own ATT callback and its matching status. The RX timestamp stays intact.
+@MainActor
+final class KeeperFreeingConnection {
+    let scope: PageScope
+    let generation: UUID
+    private let radio: any KeeperRadio
+    private let scheduler: any SyncScheduler
+    private let timeout: TimeInterval
+    private(set) var failure: Error?
+    private var timer: (any SyncTimer)?
+    private var awaitingWrite = false
+    private var writeWaiter: CheckedContinuation<Void, Error>?
+    private var statusWaiter: CheckedContinuation<StorageFreeingStatus, Error>?
+    private var request: UInt32?
+    private var reply: StorageFreeingStatus?
+    private var wroteStatus = false
+    private var batchWaiter: CheckedContinuation<StorageFreeingBatch, Error>?
+    var observing: Bool { batchWaiter != nil }
+
+    init(scope: PageScope, generation: UUID, radio: any KeeperRadio, scheduler: any SyncScheduler, timeout: TimeInterval) {
+        self.scope = scope
+        self.generation = generation
+        self.radio = radio
+        self.scheduler = scheduler
+        self.timeout = timeout
+    }
+
+    private func armTimeout() {
+        timer?.cancel()
+        timer = scheduler.after(timeout) { [weak self] in self?.invalidate(StorageTransportError.timedOut) }
+    }
+
+    func invalidate(_ error: Error) {
+        failure = failure ?? error
+        timer?.cancel()
+        writeWaiter?.resume(throwing: error)
+        writeWaiter = nil
+        statusWaiter?.resume(throwing: error)
+        statusWaiter = nil
+        batchWaiter?.resume(throwing: error)
+        batchWaiter = nil
+        request = nil
+        reply = nil
+    }
+
+    func write(_ token: AckBoundary.Token) throws {
+        try Task.checkCancellation()
+        if let failure { throw failure }
+        try radio.writeStorageFree(token)
+        awaitingWrite = true
+    }
+
+    func didWriteStorageFree() {
+        awaitingWrite = false
+        writeWaiter?.resume()
+        writeWaiter = nil
+    }
+
+    func readStatus() async throws -> StorageFreeingStatus {
+        if let failure { throw failure }
+        try Task.checkCancellation()
+        armTimeout()
+        defer { timer?.cancel() }
+        if awaitingWrite {
+            try await withCheckedThrowingContinuation { writeWaiter = $0 }
+        }
+        if let failure { throw failure }
+        try Task.checkCancellation()
+        return try await withCheckedThrowingContinuation { continuation in
+            statusWaiter = continuation
+            wroteStatus = false
+            do { request = try radio.write(.status) }
+            catch { invalidate(error) }
+        }
+    }
+
+    func didWriteStatus(_ id: UInt32) {
+        guard request == id else { return }
+        wroteStatus = true
+        completeStatus()
+    }
+
+    func receive(_ payload: Data) throws {
+        guard let request else { return }
+        do {
+            guard try StorageFreeingStatus.matchesResponse(payload, requestID: request) else { return }
+            guard reply == nil else { throw StorageFreeingError.unexpectedStatus }
+            reply = try StorageFreeingStatus(payload: payload, scope: scope, connection: generation, requestID: request)
+            completeStatus()
+        } catch {
+            invalidate(StorageFreeingError.unexpectedStatus)
+            throw StorageFreeingError.unexpectedStatus
+        }
+    }
+
+    private func completeStatus() {
+        guard wroteStatus, let reply, let waiter = statusWaiter else { return }
+        statusWaiter = nil
+        request = nil
+        self.reply = nil
+        waiter.resume(returning: reply)
+    }
+
+    func observe(start: () throws -> Void) async throws -> StorageFreeingBatch {
+        if let failure { throw failure }
+        try Task.checkCancellation()
+        return try await withCheckedThrowingContinuation { continuation in
+            batchWaiter = continuation
+            do { try start() }
+            catch { invalidate(error) }
+        }
+    }
+
+    func finishObservation(_ batch: StorageFreeingBatch) {
+        let waiter = batchWaiter
+        batchWaiter = nil
+        waiter?.resume(returning: batch)
+    }
+}

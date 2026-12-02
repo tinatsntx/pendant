@@ -1,5 +1,9 @@
 import Foundation
+#if SWIFT_PACKAGE
+@_spi(KeeperStorageFreeing) @testable import PendantCore
+#else
 import PendantCore
+#endif
 import XCTest
 @testable import PendantKeeper
 
@@ -8,6 +12,13 @@ import XCTest
 @MainActor
 private final class FakeRadio: KeeperRadio {
     var event: ((KeeperRadioEvent) -> Void)?
+    private(set) var generation: UUID?
+    func beginGeneration(_ generation: UUID) { self.generation = generation }
+    var storageWriter: ((AckBoundary.Token) throws -> Void)?
+    func writeStorageFree(_ token: AckBoundary.Token) throws {
+        guard connected, let storageWriter else { throw StorageFreeingError.wrongConnection }
+        try storageWriter(token)
+    }
     private(set) var commands: [KeeperCommand] = []
     private(set) var lookups: [UUID?] = []
     private(set) var connects: [UUID] = []
@@ -15,11 +26,41 @@ private final class FakeRadio: KeeperRadio {
     private(set) var connecting = false
     private(set) var cancellations = 0
     private(set) var retirements = 0
+    var restored: (UUID, KeeperLinkState)?
+    var restorationActions: [KeeperLinkAction] = []
+    func restore(_ id: UUID, state: KeeperLinkState) {
+        restored = (id, state)
+        if let wanted = lookups.last, let fresh = freshLookups.last {
+            adoptRestored(wanted: wanted, fresh: fresh)
+        }
+    }
+
+    private func adoptRestored(wanted: UUID?, fresh: Bool) {
+        guard let (id, state) = restored else { return }
+        let action = KeeperLinkAction.decide(recorder: id, wanted: wanted, state: state, fresh: fresh)
+        restorationActions.append(action)
+        guard action != .ignore && action != .drain else { return }
+        restored = nil
+        send(.found(id, "Restored recorder"))
+        if action == .adopt { ready() }
+    }
+
     var poweredOn = true
     var delaysDisconnect = false
     var beforeWrite: ((KeeperCommand) -> Void)?
 
-    func find(previous: UUID?) { lookups.append(previous) }
+    var standing: UUID?
+    var onConnection: ((UUID, Bool) -> Void)?
+    private(set) var freshLookups: [Bool] = []
+    func standby(_ id: UUID?, connected: @escaping (UUID, Bool) -> Void) {
+        standing = id
+        onConnection = connected
+    }
+    func find(previous: UUID?, fresh: Bool) {
+        lookups.append(previous)
+        freshLookups.append(fresh)
+        adoptRestored(wanted: previous, fresh: fresh)
+    }
     func connect(_ id: UUID) { connects.append(id); connecting = true }
     func write(_ command: KeeperCommand) throws -> UInt32 {
         guard connected else { throw CoreError.conflict }
@@ -128,6 +169,7 @@ private final class RecordingFilePolicy: KeeperFilePolicy, @unchecked Sendable {
 @MainActor private final class BufferedWork: ArchiveWork {
     var hold = false
     private var pending: [() -> Void] = []
+    var pendingCount: Int { pending.count }
     func submit<T: Sendable>(_ operation: @escaping @Sendable () throws -> T,
                              then: @escaping @MainActor @Sendable (Result<T, Error>) -> Void) {
         let run = { then(Result(catching: operation)) }
@@ -154,6 +196,24 @@ private struct ImmediateWork: ArchiveWork {
 }
 
 @MainActor
+private final class AutomationSpy: KeeperAutomationServices {
+    var state = AutoSyncScheduler.State()
+    var notifications: [AutoSyncScheduler.Alert] = []
+    var permissionRequests = 0
+    var chargingRequests = 0
+    var refreshEnabled = false
+    var summaries: [Int?] = []
+
+    func load() -> AutoSyncScheduler.State { state }
+    func save(_ state: AutoSyncScheduler.State) { self.state = state }
+    func requestNotifications() { permissionRequests += 1 }
+    func notify(_ alert: AutoSyncScheduler.Alert) { notifications.append(alert) }
+    func setRefreshEnabled(_ enabled: Bool) { refreshEnabled = enabled }
+    func scheduleProcessing() { chargingRequests += 1 }
+    func dailySummary(minutes: Int?, day: Date) { summaries.append(minutes) }
+}
+
+@MainActor
 private struct Harness {
     let root: URL
     let radio = FakeRadio()
@@ -162,7 +222,8 @@ private struct Harness {
     let background = FakeBackground()
     let engine: SyncEngine
 
-    init(root: URL? = nil, policy: any KeeperFilePolicy = TestFilePolicy(), work: any ArchiveWork = ImmediateWork()) throws {
+    init(root: URL? = nil, policy: any KeeperFilePolicy = TestFilePolicy(), work: any ArchiveWork = ImmediateWork(),
+         services: AutomationSpy? = nil) throws {
         let base = root ?? FileManager.default.temporaryDirectory.resolvingSymlinksInPath()
             .appending(path: "PendantKeeper-" + UUID().uuidString)
         self.root = base
@@ -170,7 +231,8 @@ private struct Harness {
         let library = try KeeperArchive(root: base.appending(path: "Support/Archive"), protectedDataAvailable: true, policy: policy,
                                         now: { clock.date })
         engine = SyncEngine(radio: self.radio, store: SyncJournalStore(directory: base.appending(path: "Support"), policy: policy, now: { clock.date }),
-                            library: library, work: work, background: self.background, scheduler: scheduler)
+                            library: library, work: work, background: self.background, scheduler: scheduler,
+                            automation: services.map { AutoSyncScheduler(services: $0) })
     }
 
     var documents: URL { root.appending(path: "Documents") }
@@ -196,8 +258,9 @@ private func varint(_ value: UInt64) -> Data {
 private func scalar(_ field: UInt64, _ value: UInt64) -> Data { varint(field << 3) + varint(value) }
 private func message(_ field: UInt64, _ value: Data) -> Data { varint(field << 3 | 2) + varint(UInt64(value.count)) + value }
 
-private func status(oldest: UInt32, newest: UInt32, request: UInt32?, mode: UInt64? = 0, hasAllFields: Bool? = true) -> Data {
-    let storage = scalar(1, UInt64(oldest)) + scalar(2, UInt64(newest)) + scalar(3, 3) + scalar(4, 1_000) + scalar(5, 100_000)
+private func status(oldest: UInt32, newest: UInt32, request: UInt32?, mode: UInt64? = 0, hasAllFields: Bool? = true,
+                    free: UInt64 = 1_000, total: UInt64 = 100_000) -> Data {
+    let storage = scalar(1, UInt64(oldest)) + scalar(2, UInt64(newest)) + scalar(3, 3) + scalar(4, free) + scalar(5, total)
     var content = message(5, storage)
     if let mode { content += scalar(6, mode) }
     if let hasAllFields { content += scalar(8, hasAllFields ? 1 : 0) }
@@ -260,6 +323,34 @@ private func confirmStop(_ h: Harness, file: StaticString = #filePath, line: UIn
 
 @MainActor
 final class SyncEngineTests: XCTestCase, @unchecked Sendable {
+    func testUsageWaitsForOffloadAndCompleteExportReportsBusySync() async throws {
+        let work = BufferedWork()
+        let h = try Harness(work: work)
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        startSync(h, oldest: 1, newest: 1)
+        h.engine.exportArchive(documents: h.documents, complete: true)
+        XCTAssertFalse(h.engine.exporting)
+        XCTAssertTrue(h.engine.exportMessage?.contains("could not start") == true)
+        deliver(h, [1])
+        confirmStop(h)
+        let library = try XCTUnwrap(h.engine.library)
+        let entry = try XCTUnwrap(library.storageEntries.first)
+        let size = page(1).count
+        library.archive.setOffloadStore(StorageOffloadTests.Drive())
+        let later = h.clock.date + 366 * 86_400
+        work.hold = true
+        work.submit({ try library.archive.offload(entry, now: later) { true } == .offloaded }) { result in
+            XCTAssertEqual(try? result.get(), true)
+        }
+        let reading = Task { try await h.engine.storageUsage() }
+        for _ in 0..<1000 where work.pendingCount < 2 { await Task.yield() }
+        XCTAssertEqual(work.pendingCount, 2)
+        work.drain()
+        let usage = try await reading.value
+        XCTAssertEqual(usage.phoneBytes, 0)
+        XCTAssertEqual(usage.cloudBytes, size)
+    }
+
     #if os(iOS) && !SWIFT_PACKAGE
     func testTranscriptSearchNeedsFirstIndexEvenForAnEmptyLibrary() throws {
         let h = try Harness()
@@ -662,6 +753,10 @@ final class SyncEngineTests: XCTestCase, @unchecked Sendable {
         try bytes.write(to: pending)
         h.engine.exportArchive(documents: h.documents)
         XCTAssertTrue(h.engine.exportMessage?.contains(".pending-test.json") == true)
+        let index = h.archiveRoot.appending(path: "offload-index/raw/2026-12-02/synthetic")
+        try FileManager.default.createDirectory(at: index, withIntermediateDirectories: true)
+        let partialReceipt = Data("{".utf8)
+        try partialReceipt.write(to: index.appending(path: ".pending-" + UUID().uuidString))
         h.close()
         h = try Harness(root: h.root)
         XCTAssertTrue(h.engine.canSync)
@@ -674,6 +769,9 @@ final class SyncEngineTests: XCTestCase, @unchecked Sendable {
         let recovered = try XCTUnwrap(manifest.files.first { $0.path.hasPrefix("recovery/pending/") })
         XCTAssertEqual(recovered.sha256, KeeperArchive.hash(bytes))
         XCTAssertEqual(try Data(contentsOf: folder.appending(path: recovered.path)), bytes)
+        let metadata = try XCTUnwrap(manifest.files.first { $0.path.hasPrefix("offload-index/interrupted/") })
+        XCTAssertEqual(metadata.sha256, KeeperArchive.hash(partialReceipt))
+        XCTAssertEqual(try Data(contentsOf: folder.appending(path: metadata.path)), partialReceipt)
         XCTAssertFalse(manifest.files.contains { $0.path.hasPrefix("evidence/") || $0.path.hasPrefix("raw/") })
 
         #if os(macOS) || os(Linux)
@@ -1026,10 +1124,16 @@ final class SyncEngineTests: XCTestCase, @unchecked Sendable {
         try Data("diskFull".utf8).write(to: h.archiveRoot.appending(path: ".fault"))
         h = try Harness(root: h.root)
         XCTAssertTrue(h.engine.diskFull)
+        h.engine.makeFreeing = { library, notify in
+            try KeeperFreeing(archive: library.archive, verifyAudio: { _ in false }, prepareBackup: {}, notify: notify)
+        }
+        h.engine.setStorageForeground(true)
+        XCTAssertFalse(h.engine.canStartStorageTrial)
         h.engine.chooseDifferentPendant()
         XCTAssertEqual(h.engine.phase, .idle)
         h.engine.retryAfterFreeingSpace()
         XCTAssertTrue(h.engine.canSync)
+        XCTAssertTrue(h.engine.canStartStorageTrial)
         startSync(h, oldest: 1, newest: 1)
         deliver(h, [1])
         confirmStop(h)
@@ -1406,6 +1510,457 @@ final class SyncEngineTests: XCTestCase, @unchecked Sendable {
     }
 }
 
+@MainActor
+final class KeeperAutoTranscriptionTests: XCTestCase, @unchecked Sendable {
+    func testOnlyRemainingWorkRequestsAnotherWakeAndSubmissionCannotMaskAWorkError() async throws {
+        enum Failure: Error { case work, submission }
+        for remaining in [false, true] {
+            var requests = 0
+            try await KeeperChargingRun.perform(work: {}, needsCharging: { remaining }, request: { requests += 1 })
+            XCTAssertEqual(requests, remaining ? 1 : 0)
+            do {
+                try await KeeperChargingRun.perform(work: { throw Failure.work }, needsCharging: { remaining }) {
+                    requests += 1
+                    throw Failure.submission
+                }
+                XCTFail("Work failure was lost")
+            } catch Failure.work {}
+            XCTAssertEqual(requests, remaining ? 2 : 0)
+        }
+        var requests = 0
+        do {
+            try await KeeperChargingRun.perform(work: { throw Failure.work }, needsCharging: { throw Failure.work },
+                                                request: { requests += 1 })
+            XCTFail("Work failure was lost")
+        } catch Failure.work {}
+        XCTAssertEqual(requests, 1)
+    }
+}
+
+@MainActor
+final class AutoSyncTests: XCTestCase, @unchecked Sendable {
+    func testChargingExpirationWaitsForBothArchiveReleaseAndGraceInEitherOrder() async {
+        for readFirst in [true, false] {
+            var completions = 0
+            let expiration = ChargingExpiration { completions += 1 }
+            if readFirst { expiration.finishedReadingArchive() } else { expiration.endedGracePeriod() }
+            XCTAssertEqual(completions, 0)
+            expiration.endedGracePeriod()
+            expiration.finishedReadingArchive()
+            XCTAssertEqual(completions, 1)
+        }
+    }
+
+    private func snapshot(free: UInt64 = 100, newest: UInt32 = 2) throws -> TrialStorageSnapshot {
+        try TrialStorageSnapshot(payload: status(oldest: 1, newest: newest, request: 1, free: free, total: 100))
+    }
+
+    func testTriggerTableAndSafetySkips() async throws {
+        let services = AutomationSpy()
+        let policy = AutoSyncScheduler(services: services)
+        let now = Date()
+        let sample = try snapshot()
+        func decide(_ trigger: AutoSyncScheduler.Trigger, at date: Date, ready: Bool = true, busy: Bool = false,
+                    recovery: Bool = false, diskFull: Bool = false) -> AutoSyncScheduler.Decision {
+            policy.decision(trigger, now: date, busy: busy, ready: ready, recovery: recovery, diskFull: diskFull)
+        }
+        for trigger in AutoSyncScheduler.Trigger.allCases { XCTAssertEqual(decide(trigger, at: now), .wait) }
+        policy.observe(sample)
+        policy.succeeded(automatic: false, snapshot: sample, recorder: device, now: now, skipped: false)
+        for trigger in AutoSyncScheduler.Trigger.allCases {
+            XCTAssertEqual(decide(trigger, at: now), trigger == .interval ? .wait : .start)
+            XCTAssertEqual(decide(trigger, at: now, ready: false), .wait)
+            XCTAssertEqual(decide(trigger, at: now, busy: true), .busy)
+            XCTAssertEqual(decide(trigger, at: now, recovery: true), .recovery)
+            XCTAssertEqual(decide(trigger, at: now, diskFull: true), .diskFull)
+        }
+        XCTAssertEqual(decide(.interval, at: now + 1200), .start)
+        XCTAssertTrue(policy.recentlyVerified(sample, recorder: device, now: now + 599))
+        XCTAssertFalse(policy.recentlyVerified(try snapshot(newest: 3), recorder: device, now: now + 1))
+        XCTAssertFalse(policy.recentlyVerified(sample, recorder: UUID(), now: now + 1))
+        XCTAssertFalse(policy.recentlyVerified(sample, recorder: device, now: now + 600))
+        policy.setEnabled(false)
+        XCTAssertEqual(decide(.refresh, at: now + 1200), .wait)
+    }
+
+    func testStoragePressureAndAttentionNotificationsAreEdgeTriggered() async throws {
+        let services = AutomationSpy()
+        let policy = AutoSyncScheduler(services: services)
+        let now = Date()
+        let sample = try snapshot(free: 26)
+        policy.observe(sample)
+        XCTAssertTrue(services.notifications.isEmpty)
+        policy.succeeded(automatic: false, snapshot: sample, recorder: device, now: now, skipped: false)
+        for (free, delay) in [(26, 1200), (25, 600), (24, 600), (10, 300), (9, 300), (11, 600), (10, 300)] {
+            policy.observe(try snapshot(free: UInt64(free)))
+            XCTAssertEqual(policy.nextExpected, now + Double(delay))
+        }
+        XCTAssertEqual(services.notifications, [.storage75, .storage90, .storage90])
+        for alert: AutoSyncScheduler.Alert in [.recovery, .diskFull] {
+            policy.alert(alert, active: true)
+            policy.alert(alert, active: true)
+            policy.alert(alert, active: false)
+            policy.alert(alert, active: true)
+        }
+        XCTAssertEqual(services.notifications.suffix(4), [.recovery, .recovery, .diskFull, .diskFull])
+    }
+
+    func testPersistentBackoffAndSuccessfulReset() async throws {
+        let services = AutomationSpy()
+        var policy = AutoSyncScheduler(services: services)
+        let sample = try snapshot()
+        var now = Date()
+        policy.succeeded(automatic: false, snapshot: sample, recorder: device, now: now, skipped: false)
+        for seconds in [300, 600, 1200, 2400, 4800, 7200, 7200] {
+            policy.failed(now: now)
+            policy = AutoSyncScheduler(services: services)
+            XCTAssertEqual(policy.nextExpected, now + Double(seconds))
+            now += Double(seconds)
+            for trigger in AutoSyncScheduler.Trigger.allCases {
+                XCTAssertEqual(policy.decision(trigger, now: now - 1, busy: false, ready: true, recovery: false, diskFull: false), .wait)
+                XCTAssertEqual(policy.decision(trigger, now: now, busy: false, ready: true, recovery: false, diskFull: false), .start)
+            }
+        }
+        XCTAssertEqual(services.notifications, [.failures])
+        policy.succeeded(automatic: true, snapshot: sample, recorder: device, now: now, skipped: false)
+        XCTAssertEqual(policy.state.lastAutomatic, now)
+        XCTAssertEqual(policy.state.failures, 0)
+        XCTAssertNil(policy.state.retryAt)
+        XCTAssertEqual(services.permissionRequests, 1)
+    }
+
+    func testManualOnboardingRestoredLinkRecentSkipAndNewPages() async throws {
+        let services = AutomationSpy()
+        let h = try Harness(services: services)
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        h.engine.launch()
+        var scheduledCommits: [UUID] = []
+        h.engine.onArchiveNeedsScheduling = { [weak engine = h.engine] archive in
+            XCTAssertTrue(archive === engine?.library)
+            XCTAssertNil(engine?.journal.active)
+            if let id = engine?.journal.history.last?.id { scheduledCommits.append(id) }
+        }
+        XCTAssertNil(h.radio.standing)
+        XCTAssertEqual(services.permissionRequests, 0)
+        startSync(h, oldest: 1, newest: 1)
+        deliver(h, [1])
+        XCTAssertTrue(scheduledCommits.isEmpty)
+        XCTAssertFalse(services.state.enabled)
+        confirmStop(h)
+        XCTAssertTrue(services.state.enabled)
+        XCTAssertTrue(services.refreshEnabled)
+        XCTAssertEqual(h.radio.standing, device)
+        XCTAssertEqual(services.permissionRequests, 1)
+        h.clock.date += 60
+        h.radio.onConnection?(UUID(), true)
+        XCTAssertEqual(h.engine.phase, .idle)
+        h.radio.onConnection?(device, true)
+        XCTAssertNotNil(h.background.expiration)
+        h.radio.restore(device, state: .connected)
+        XCTAssertEqual(h.radio.restorationActions, [.adopt])
+        h.engine.wakeAutomatic(.foreground)
+        h.radio.send(.payload(status(oldest: 1, newest: 1, request: UInt32(h.radio.commands.count))))
+        XCTAssertEqual(h.radio.commands, [.status, .startBatch, .stopBatch, .status, .status])
+        XCTAssertEqual(h.engine.phase, .idle)
+        XCTAssertNil(h.background.expiration)
+        h.radio.onConnection?(device, true)
+        h.radio.restore(device, state: .connecting)
+        XCTAssertEqual(h.radio.restorationActions.last, .awaitConnection)
+        h.radio.ready()
+        h.radio.send(.payload(status(oldest: 1, newest: 2, request: UInt32(h.radio.commands.count))))
+        XCTAssertEqual(h.engine.phase, .receiving)
+        deliver(h, [1, 2])
+        confirmStop(h)
+        XCTAssertEqual(services.state.lastAutomatic, h.clock.date)
+        XCTAssertEqual(h.engine.lastOutcome?.newPages, 1)
+        XCTAssertEqual(scheduledCommits, h.engine.journal.history.map(\.id))
+        XCTAssertEqual(scheduledCommits.count, 2)
+        h.engine.setAutomaticEnabled(false)
+        XCTAssertNil(h.radio.standing)
+        XCTAssertFalse(services.refreshEnabled)
+        h.engine.wakeAutomatic(.launch)
+        XCTAssertEqual(h.engine.phase, .idle)
+    }
+
+    func testAnomalousCompleteWindowsCannotQualifyOrMigrateIntoAutomaticSync() async throws {
+        let cases = [notification([page(1), page(1, stamp: 42)]), notification([scalar(5, 1)]),
+                     Data([0xff]), notification([page(3)])]
+        for anomaly in cases {
+            let services = AutomationSpy()
+            let h = try Harness(services: services)
+            defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+            h.engine.launch()
+            startSync(h, oldest: 1, newest: 2)
+            h.radio.send(.payload(anomaly))
+            deliver(h, [1, 2])
+            confirmStop(h)
+            XCTAssertEqual(h.engine.lastOutcome?.result, .complete)
+            XCTAssertEqual(h.engine.lastOutcome?.isClean, false)
+            h.engine.reloadJournal()
+            XCTAssertFalse(services.state.enabled)
+            XCTAssertFalse(services.state.qualified)
+            XCTAssertNil(services.state.lastVerified)
+            XCTAssertEqual(services.permissionRequests, 0)
+            XCTAssertEqual(h.engine.storageRevision, 0)
+        }
+    }
+
+    func testAutomaticAnomalyKeepsPreviousVerificationAndIncreasesBackoff() async throws {
+        let services = AutomationSpy()
+        let h = try Harness(services: services)
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        h.engine.launch()
+        startSync(h, oldest: 1, newest: 1)
+        deliver(h, [1])
+        confirmStop(h)
+        let prior = try XCTUnwrap(services.state.lastVerified)
+        h.engine.automation?.failed(now: prior)
+        h.clock.date += 301
+        h.engine.wakeAutomatic(.foreground)
+        h.radio.send(.found(device, "Synthetic"))
+        h.radio.ready()
+        h.radio.send(.payload(status(oldest: 1, newest: 2, request: UInt32(h.radio.commands.count))))
+        deliver(h, [3, 1, 2])
+        confirmStop(h)
+        XCTAssertEqual(services.state.lastVerified, prior)
+        XCTAssertNil(services.state.lastAutomatic)
+        XCTAssertEqual(services.state.failures, 2)
+        XCTAssertEqual(services.state.retryAt, h.clock.date + 600)
+        XCTAssertEqual(h.engine.storageRevision, 1)
+    }
+
+    func testRestoredMidBatchRequiresFreshOriginalThenStopFirst() async throws {
+        let services = AutomationSpy()
+        var h = try Harness(services: services)
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        startSync(h, oldest: 1, newest: 1)
+        deliver(h, [1])
+        confirmStop(h)
+        startSync(h, oldest: 1, newest: 3)
+        h.close()
+        h = try Harness(root: h.root, services: services)
+        h.radio.restore(UUID(), state: .connected)
+        h.engine.launch()
+        XCTAssertEqual(h.radio.restorationActions, [.ignore])
+        h.radio.restore(device, state: .connected)
+        XCTAssertEqual(h.radio.restorationActions.last, .drain)
+        XCTAssertTrue(h.radio.commands.isEmpty)
+        h.engine.wakeAutomatic(.foreground)
+        h.radio.restore(device, state: .disconnected)
+        h.radio.ready()
+        XCTAssertEqual(h.radio.commands, [.stopBatch])
+        h.radio.send(.wrote(.stopBatch))
+        h.radio.send(.payload(offStatus(request: 1)))
+        XCTAssertTrue(h.engine.recoveryNeeded)
+        h.radio.send(.payload(offStatus(request: 2)))
+        XCTAssertFalse(h.engine.recoveryNeeded)
+        XCTAssertEqual(h.radio.commands, [.stopBatch, .status])
+        XCTAssertEqual(h.radio.standing, device)
+    }
+
+    func testFreshRecoveryRestartsPendingOriginalWithoutWaitingForDisconnect() async throws {
+        var h = try Harness()
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        startSync(h, oldest: 1, newest: 2)
+        h.close()
+        h = try Harness(root: h.root)
+        h.radio.restore(device, state: .connecting)
+        h.engine.launch()
+        XCTAssertEqual(h.radio.restorationActions, [.restartPending])
+        XCTAssertEqual(h.radio.connects, [device])
+        h.radio.ready()
+        XCTAssertEqual(h.radio.commands, [.stopBatch])
+        XCTAssertTrue(h.engine.recoveryNeeded)
+        XCTAssertEqual(KeeperLinkAction.decide(recorder: device, wanted: device,
+                                              state: .disconnecting, fresh: true), .drain)
+    }
+
+    func testBothBackgroundExpirationsStopAutomaticBatchAndFinishRefreshOnce() async throws {
+        for assertionExpires in [false, true] {
+            let services = AutomationSpy()
+            let h = try Harness(services: services)
+            defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+            h.engine.launch()
+            startSync(h, oldest: 1, newest: 1)
+            deliver(h, [1])
+            confirmStop(h)
+            var results: [Bool] = []
+            h.engine.backgroundRefresh { success in
+                if !assertionExpires {
+                    XCTAssertEqual(h.radio.commands.last, .stopBatch)
+                    XCTAssertEqual(h.engine.journal.active?.batchMayBeActive, true)
+                }
+                results.append(success)
+            }
+            XCTAssertNotNil(h.background.expiration)
+            h.radio.send(.found(device, "Original"))
+            h.radio.ready()
+            h.radio.send(.payload(status(oldest: 1, newest: 3, request: UInt32(h.radio.commands.count))))
+            deliver(h, [1])
+            if assertionExpires { h.background.expiration?() } else { h.engine.expireRefresh() }
+            if !assertionExpires { XCTAssertEqual(results, [false]) }
+            XCTAssertTrue(h.engine.recoveryNeeded)
+            XCTAssertEqual(h.radio.commands.last, .stopBatch)
+            XCTAssertEqual(h.engine.phase, .stopping)
+            h.engine.wakeAutomatic(.reconnect)
+            confirmStop(h)
+            XCTAssertEqual(results, [false])
+            XCTAssertEqual(h.engine.lastOutcome?.missing, 2)
+            XCTAssertNil(services.state.lastAutomatic)
+        }
+    }
+
+    func testLockDuringAutomaticWriteStopsBeforeArchiveQueueDrains() async throws {
+        let services = AutomationSpy()
+        let work = BufferedWork()
+        let h = try Harness(work: work, services: services)
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        h.engine.launch()
+        startSync(h, oldest: 1, newest: 1)
+        deliver(h, [1])
+        confirmStop(h)
+        h.engine.wakeAutomatic(.reconnect)
+        h.radio.restore(device, state: .connected)
+        h.radio.send(.payload(status(oldest: 1, newest: 3, request: UInt32(h.radio.commands.count))))
+        work.hold = true
+        deliver(h, [2])
+        h.engine.setProtectedDataAvailable(false)
+        XCTAssertEqual(h.radio.commands.last, .stopBatch)
+        confirmStop(h)
+        XCTAssertFalse(h.engine.recoveryNeeded)
+        XCTAssertNil(services.state.lastAutomatic)
+        work.drain()
+        XCTAssertEqual(h.engine.lastOutcome?.result, .incomplete)
+        XCTAssertEqual(h.engine.lastOutcome?.received, 1)
+    }
+
+    func testChargingExpirationWhileOpeningKeepsArchiveAvailableForNextWake() async throws {
+        let h = try Harness()
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        let library = try XCTUnwrap(h.engine.library)
+        let work = BufferedWork()
+        work.hold = true
+        let store = SyncJournalStore(directory: h.archiveRoot.deletingLastPathComponent(), policy: TestFilePolicy())
+        let engine = SyncEngine(radio: FakeRadio(), store: store, library: nil, work: work, openArchive: { _ in library })
+        var opens = 0
+        engine.onArchiveNeedsScheduling = { _ in opens += 1 }
+        let (entered, signal) = AsyncStream<Void>.makeStream()
+        let expired = Task {
+            signal.finish()
+            return try await engine.archiveForProcessing()
+        }
+        for await _ in entered {}
+        expired.cancel()
+        do {
+            _ = try await expired.value
+            XCTFail("An expired charging wake must stop waiting for the archive")
+        } catch is CancellationError {}
+        XCTAssertNil(engine.library)
+        work.drain()
+        let reopened = try await engine.archiveForProcessing()
+        XCTAssertTrue(reopened === library)
+        XCTAssertEqual(opens, 1)
+    }
+
+    func testColdLockedArchiveWaitsForUnlockAndCoalescesPendingWake() async throws {
+        let services = AutomationSpy()
+        let h = try Harness(services: services)
+        defer { try? FileManager.default.removeItem(at: h.root) }
+        startSync(h, oldest: 1, newest: 1)
+        deliver(h, [1])
+        confirmStop(h)
+        h.close()
+        let store = SyncJournalStore(directory: h.archiveRoot.deletingLastPathComponent(), policy: TestFilePolicy())
+        let work = BufferedWork()
+        let radio = FakeRadio()
+        let root = h.archiveRoot
+        let engine = SyncEngine(radio: radio, store: store, library: nil, work: work, protectedDataAvailable: false,
+                                openArchive: { available in
+            try KeeperArchive(root: root, protectedDataAvailable: available, policy: TestFilePolicy())
+        }, scheduler: h.scheduler, automation: AutoSyncScheduler(services: services))
+        defer { engine.library?.archive.close() }
+        work.hold = true
+        engine.launch()
+        var completions: [Bool] = []
+        engine.backgroundRefresh { completions.append($0) }
+        XCTAssertTrue(completions.isEmpty)
+        work.drain()
+        XCTAssertTrue(radio.commands.isEmpty)
+        XCTAssertTrue(radio.lookups.isEmpty)
+        XCTAssertEqual(radio.standing, device)
+        XCTAssertEqual(completions, [false])
+        engine.setProtectedDataAvailable(true)
+        engine.wakeAutomatic(.foreground)
+        XCTAssertEqual(radio.lookups, [device])
+        radio.restore(device, state: .connected)
+        XCTAssertEqual(radio.commands, [.status])
+    }
+
+    func testOptOutAndLegacyOnboardingSurviveLaunchWithoutPermissionPrompt() async throws {
+        let legacy = try Harness()
+        defer { try? FileManager.default.removeItem(at: legacy.root) }
+        startSync(legacy, oldest: 1, newest: 1)
+        deliver(legacy, [1])
+        confirmStop(legacy)
+        legacy.close()
+        let services = AutomationSpy()
+        var h = try Harness(root: legacy.root, services: services)
+        h.engine.launch()
+        XCTAssertEqual(h.radio.lookups, [device])
+        XCTAssertEqual(services.permissionRequests, 0)
+        h.engine.setAutomaticEnabled(false)
+        h.close()
+        h = try Harness(root: legacy.root, services: services)
+        defer { h.close() }
+        h.engine.launch()
+        XCTAssertFalse(services.state.enabled)
+        XCTAssertTrue(h.radio.lookups.isEmpty)
+        XCTAssertNil(h.radio.standing)
+        XCTAssertEqual(services.permissionRequests, 0)
+    }
+
+    func testAutomaticBackgroundExpirationBeforeStatusNeverStartsABatch() async throws {
+        let services = AutomationSpy()
+        let h = try Harness(services: services)
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        h.engine.launch()
+        startSync(h, oldest: 1, newest: 1)
+        deliver(h, [1])
+        confirmStop(h)
+        var completions: [Bool] = []
+        h.engine.backgroundRefresh { completions.append($0) }
+        h.background.expiration?()
+        XCTAssertEqual(h.engine.phase, .idle)
+        XCTAssertFalse(h.engine.recoveryNeeded)
+        XCTAssertEqual(completions, [false])
+        XCTAssertEqual(h.radio.commands, [.status, .startBatch, .stopBatch, .status])
+        XCTAssertEqual(services.state.failures, 1)
+    }
+
+    func testChargingAndOptionalDailyAudioSummaryCountOnlyNewAudio() async throws {
+        let services = AutomationSpy()
+        let h = try Harness(services: services)
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        let packet = Data([0xb8]) + Data(repeating: 1, count: 39)
+        let audio = message(3, message(2, message(4, packet) + scalar(11, 1)))
+        let buffer = scalar(2, 3) + scalar(5, 1) + message(6, scalar(1, 1_750_000_000_000) + audio)
+        for _ in 0..<2 {
+            startSync(h, oldest: 1, newest: 1)
+            deliver(h, [1], override: [1: buffer])
+            confirmStop(h)
+        }
+        XCTAssertEqual(services.chargingRequests, 1)
+        XCTAssertEqual(services.state.audioSeconds, 0.02, accuracy: 0.0001)
+        XCTAssertTrue(services.summaries.isEmpty)
+        let auto = try XCTUnwrap(h.engine.automation)
+        auto.setDailyEnabled(true, now: h.clock.date)
+        auto.addedAudio(seconds: 123, now: h.clock.date)
+        auto.addedAudio(seconds: 60, now: h.clock.date + 86400)
+        auto.setDailyEnabled(false, now: h.clock.date + 86400)
+        XCTAssertEqual(services.summaries, [0, 2, 1, nil])
+    }
+}
+
 final class KeeperWriteBoundaryTests: XCTestCase {
     func testOnlyStatusAndNonRealtimeBatchStartStopAreTransmitted() throws {
         for index: UInt32 in [1, 77, 4_000_000] {
@@ -1438,3 +1993,431 @@ final class KeeperWriteBoundaryTests: XCTestCase {
         }
     }
 }
+
+#if SWIFT_PACKAGE
+@MainActor
+private final class StorageSyncFixture {
+    let h: Harness
+    var writes: [UInt32] = []
+    let high: UInt32 = 100
+
+    init(root: URL? = nil, work: any ArchiveWork = ImmediateWork()) throws {
+        h = try Harness(root: root, work: work, services: AutomationSpy())
+        let clock = h.clock
+        h.engine.makeFreeing = { library, notify in
+            KeeperFreeing(testCoordinator: try StorageFreeingCoordinator(
+                archive: library.archive, policy: PhoneStoragePolicy(), verifyAudio: { $0.classification == .audio },
+                prepareBackup: {}, notify: notify, date: { clock.date }, uptime: { clock.date.timeIntervalSince1970 }))
+        }
+        h.radio.storageWriter = { [weak self] token in
+            guard let self, let generation = h.radio.generation, let recorder = h.radio.connects.last else {
+                throw StorageFreeingError.wrongConnection
+            }
+            let scope = try PageScope(device: recorder.uuidString, session: 3, epoch: KeeperArchive.epoch)
+            try KeeperWriteBoundary.send(token, scope: scope, connection: generation, index: 123) { packet in
+                XCTAssertThrowsError(try KeeperWriteBoundary.send(packet, index: 123) { _ in XCTFail("Raw ACK escaped") })
+                writes.append(token.upTo)
+            }
+            XCTAssertThrowsError(try KeeperWriteBoundary.send(token, scope: scope, connection: generation, index: 124) { _ in
+                XCTFail("The token was spent twice")
+            })
+        }
+        h.engine.setStorageForeground(true)
+        h.engine.setProtectedDataAvailable(true)
+        h.engine.launch()
+    }
+
+    func until(_ message: String, _ predicate: () -> Bool) async throws {
+        let deadline = ContinuousClock.now.advanced(by: .seconds(6))
+        while !predicate() {
+            guard ContinuousClock.now < deadline else {
+                XCTFail("\(message): phase \(h.engine.phase), \(h.engine.message), \(h.engine.storageFreeingNotice ?? "")")
+                throw CocoaError(.userCancelled)
+            }
+            try await Task.sleep(for: .milliseconds(2))
+        }
+    }
+
+    func reply(oldest: UInt32, newest: UInt32? = nil, request: UInt32? = nil) {
+        let id = request ?? UInt32(h.radio.commands.count)
+        let upper = newest ?? high
+        h.radio.send(.payload(status(oldest: oldest, newest: upper, request: id,
+                                     free: 1024 - UInt64(upper - oldest + 1), total: 1024)))
+    }
+
+    func connect(_ recorder: UUID = device) {
+        if h.engine.phase == .choosing {
+            h.radio.send(.found(recorder, "Synthetic"))
+            h.engine.choose(recorder)
+        } else {
+            XCTAssertEqual(h.radio.lookups.last, recorder)
+            h.radio.send(.found(recorder, "Synthetic"))
+        }
+        h.radio.ready()
+    }
+
+    func deliverAndStop(oldest: UInt32, deliveredThrough: UInt32? = nil, stopNewest: UInt32? = nil) {
+        XCTAssertEqual(h.engine.phase, .receiving)
+        let pages = (oldest...(deliveredThrough ?? high)).map { index in
+            let packet = Data([0xb8]) + Data(repeating: UInt8(index), count: 39)
+            let audio = message(3, scalar(1, 0) + message(2, message(4, packet) + scalar(11, 1)))
+            return scalar(2, 3) + scalar(4, UInt64(index)) + scalar(5, UInt64(index))
+                + message(6, scalar(1, 1_750_000_000_000) + audio)
+        }
+        h.radio.send(.payload(notification(pages)))
+        XCTAssertEqual(h.engine.phase, .stopping)
+        h.radio.send(.wrote(.stopBatch))
+        reply(oldest: oldest, newest: stopNewest)
+    }
+
+    func initialSync() async throws {
+        h.engine.syncNow()
+        connect()
+        reply(oldest: 1)
+        deliverAndStop(oldest: 1)
+        try await until("age verification") { self.h.engine.phase == .idle }
+        XCTAssertTrue(writes.isEmpty)
+        XCTAssertFalse(h.engine.storageTrialPassed)
+        h.clock.date += 86401
+    }
+
+    func waitForGET(after count: Int) async throws -> UInt32 {
+        try await until("fresh GET") { self.h.radio.commands.count > count && self.h.radio.commands.last == .status }
+        return UInt32(h.radio.commands.count)
+    }
+
+    func reachPrewrite(oldest: UInt32, trial: Bool) async throws -> UInt32 {
+        if trial { h.engine.startStorageTrial() } else { h.engine.wakeAutomatic(.foreground) }
+        connect()
+        reply(oldest: oldest)
+        deliverAndStop(oldest: oldest)
+        let n = h.radio.commands.count
+        return try await waitForGET(after: n)
+    }
+
+    func passFirstTrial() async throws {
+        try await initialSync()
+        let pre = try await reachPrewrite(oldest: 1, trial: true)
+        h.radio.send(.statusWritten(pre))
+        reply(oldest: 1)
+        try await until("trial submission") { self.writes == [32] }
+        h.radio.send(.storageFreeWritten)
+        let post = try await waitForGET(after: Int(pre))
+        h.radio.send(.statusWritten(post))
+        reply(oldest: 33)
+        try await until("trial observation") { self.h.engine.phase == .receiving }
+        deliverAndStop(oldest: 33)
+        try await until("qualified") { self.h.engine.phase == .idle && self.h.engine.storageTrialPassed }
+    }
+}
+
+@MainActor
+final class StorageSyncIntegrationTests: XCTestCase, @unchecked Sendable {
+    func testSwitchingRecordersScopesTrialAndAutomaticFreeing() async throws {
+        let f = try StorageSyncFixture()
+        defer { f.h.close(); try? FileManager.default.removeItem(at: f.h.root) }
+        let engine = f.h.engine
+        try await f.passFirstTrial()
+        let other = UUID()
+        engine.chooseDifferentPendant()
+        f.connect(other)
+        XCTAssertFalse(engine.storageTrialPassed)
+        f.reply(oldest: 1)
+        f.deliverAndStop(oldest: 1)
+        try await f.until("other recorder ready for trial") { engine.phase == .idle }
+        XCTAssertTrue(engine.canStartStorageTrial)
+
+        // Even mature pages on the second recorder cannot use the first recorder's pass.
+        f.h.clock.date += 86401
+        engine.syncNow()
+        f.connect(other)
+        f.reply(oldest: 1)
+        f.deliverAndStop(oldest: 1)
+        try await f.until("ordinary sync finished") { engine.phase == .idle }
+        XCTAssertEqual(f.writes, [32])
+        engine.setAutomaticStorageFreeing(false)
+        engine.setAutomaticStorageFreeing(true)
+        XCTAssertFalse(engine.ownerWantsStorageFreeing)
+
+        engine.chooseDifferentPendant()
+        f.connect(device)
+        XCTAssertTrue(engine.storageTrialPassed)
+        f.reply(oldest: 33)
+        f.deliverAndStop(oldest: 33)
+        try await f.until("qualified recorder ready") { engine.phase == .idle }
+        XCTAssertFalse(engine.canStartStorageTrial)
+        XCTAssertFalse(engine.ownerWantsStorageFreeing)
+        engine.setAutomaticStorageFreeing(true)
+        XCTAssertTrue(engine.ownerWantsStorageFreeing)
+        XCTAssertEqual(f.writes, [32])
+    }
+
+    func testRecordingGrowthDuringSyncDefersFreeingButUnexplainedDeliveryLocksIt() async throws {
+        let f = try StorageSyncFixture()
+        defer { f.h.close(); try? FileManager.default.removeItem(at: f.h.root) }
+        let engine = f.h.engine
+        try await f.passFirstTrial()
+
+        f.h.clock.date += 601
+        let prior = engine.automation?.state.lastVerified
+        let priorAlert = engine.storageFreeingAlert
+        engine.wakeAutomatic(.foreground)
+        f.connect()
+        f.reply(oldest: 33)
+        f.deliverAndStop(oldest: 33, deliveredThrough: 101, stopNewest: 101)
+        XCTAssertEqual(engine.phase, .idle)
+        XCTAssertEqual(engine.storageFreeingAlert, priorAlert)
+        XCTAssertTrue(engine.storageTrialPassed)
+        XCTAssertFalse(engine.storagePending)
+        XCTAssertEqual(f.writes, [32])
+        XCTAssertEqual(engine.lastOutcome?.outsideWindow, 1)
+        XCTAssertEqual(engine.automation?.state.lastVerified, prior)
+        XCTAssertEqual(engine.automation?.state.lastCheck, f.h.clock.date)
+        XCTAssertEqual(engine.automation?.state.failures, 0)
+
+        engine.wakeAutomatic(.foreground)
+        f.connect()
+        f.reply(oldest: 33, newest: 101)
+        XCTAssertEqual(engine.phase, .receiving)
+        // Page 103 cannot be explained by the STOP status, even with growth to 102.
+        f.deliverAndStop(oldest: 33, deliveredThrough: 103, stopNewest: 102)
+        XCTAssertTrue(engine.storageFreeingAlert?.contains("locked") == true)
+        XCTAssertFalse(engine.storageTrialPassed)
+        XCTAssertFalse(engine.storagePending)
+        XCTAssertEqual(f.writes, [32])
+    }
+
+    func testRecordingGrowthAtFollowingTrialStopStillLocksTheSubmittedTrial() async throws {
+        let f = try StorageSyncFixture()
+        defer { f.h.close(); try? FileManager.default.removeItem(at: f.h.root) }
+        let engine = f.h.engine
+        try await f.initialSync()
+        let pre = try await f.reachPrewrite(oldest: 1, trial: true)
+        f.h.radio.send(.statusWritten(pre))
+        f.reply(oldest: 1)
+        try await f.until("trial submission") { f.writes == [32] }
+        f.h.radio.send(.storageFreeWritten)
+        let post = try await f.waitForGET(after: Int(pre))
+        f.h.radio.send(.statusWritten(post))
+        f.reply(oldest: 33)
+        try await f.until("trial observation") { engine.phase == .receiving }
+        f.deliverAndStop(oldest: 33, stopNewest: 101)
+        try await f.until("post-write discrepancy settled") { engine.phase == .idle && !engine.storagePending }
+        XCTAssertTrue(engine.storageFreeingAlert?.contains("locked") == true)
+        XCTAssertFalse(engine.storageTrialPassed)
+        XCTAssertEqual(f.writes, [32])
+    }
+
+    func testDisconnectDefersSyncAndReconciliationUntilFreeingJobUnwinds() async throws {
+        for submitted in [false, true] {
+            let f = try StorageSyncFixture()
+            defer { f.h.close(); try? FileManager.default.removeItem(at: f.h.root) }
+            let engine = f.h.engine
+            try await f.initialSync()
+            let request = try await f.reachPrewrite(oldest: 1, trial: true)
+            if submitted {
+                f.h.radio.send(.statusWritten(request))
+                f.reply(oldest: 1)
+                try await f.until("pending write") { engine.storagePending }
+            }
+            let lookups = f.h.radio.lookups.count
+            f.h.radio.drop()
+            XCTAssertEqual(engine.phase, .idle)
+            XCTAssertFalse(engine.canSync)
+            engine.syncNow()
+            engine.wakeAutomatic(.foreground)
+            XCTAssertEqual(f.h.radio.lookups.count, lookups)
+            try await f.until("queued wake") { engine.phase == .finding }
+            XCTAssertEqual(f.h.radio.lookups.count, lookups + 1)
+            XCTAssertEqual(f.h.radio.freshLookups.last, submitted)
+            XCTAssertEqual(f.writes, submitted ? [32] : [])
+        }
+    }
+
+    func testMaintenanceExcludesDeletionThroughExpirationAndRefusesReservedConnection() async throws {
+        let queue = BufferedWork()
+        let f = try StorageSyncFixture(work: queue)
+        defer { f.h.close(); try? FileManager.default.removeItem(at: f.h.root) }
+        let engine = f.h.engine
+        try await f.initialSync()
+        XCTAssertEqual(engine.storageRevision, 1)
+        queue.hold = true
+        var maintenanceReturned = false
+        let job = Task {
+            defer { maintenanceReturned = true }
+            return try await engine.backgroundStorageMaintenance(until: .distantFuture)
+        }
+        try await f.until("maintenance claimed the archive") { engine.maintainingStorage }
+        XCTAssertFalse(engine.canStartStorageTrial)
+        engine.startStorageTrial()
+        let priorWrites = f.h.radio.commands
+        engine.syncNow()
+        XCTAssertEqual(f.h.radio.commands, priorWrites)
+        job.cancel()
+        await Task.yield()
+        XCTAssertFalse(maintenanceReturned)
+        XCTAssertTrue(engine.maintainingStorage)
+        queue.drain()
+        let completed = try await job.value
+        XCTAssertFalse(completed)
+        XCTAssertFalse(engine.maintainingStorage)
+        XCTAssertTrue(engine.canStartStorageTrial)
+        _ = try await f.reachPrewrite(oldest: 1, trial: true)
+        let duringPlan = try await engine.backgroundStorageMaintenance(until: .distantFuture)
+        XCTAssertFalse(duringPlan)
+        XCTAssertFalse(engine.maintainingStorage)
+        XCTAssertTrue(f.writes.isEmpty)
+        f.h.radio.drop()
+    }
+
+    func testTrialAndAutomaticSyncUseLiveTokensAndReconcileWithoutResending() async throws {
+        var fixture: StorageSyncFixture? = try StorageSyncFixture()
+        let root = fixture!.h.root
+        defer { try? FileManager.default.removeItem(at: root) }
+        do {
+            let f = try XCTUnwrap(fixture)
+            try await f.initialSync()
+            // Even a mature, complete ordinary sync cannot write before the supervised trial.
+            f.h.engine.syncNow()
+            f.connect()
+            f.reply(oldest: 1)
+            f.deliverAndStop(oldest: 1)
+            try await f.until("locked sync") { f.h.engine.phase == .idle }
+            XCTAssertTrue(f.writes.isEmpty)
+            let request = try await f.reachPrewrite(oldest: 1, trial: true)
+            let generation = f.h.radio.generation
+            f.reply(oldest: 1, request: request - 1)
+            f.reply(oldest: 1)
+            XCTAssertTrue(f.writes.isEmpty)
+            f.h.radio.send(.statusWritten(request))
+            try await f.until("trial submission") { f.writes == [32] }
+            XCTAssertFalse(f.h.engine.storageTrialPassed)
+            XCTAssertTrue(f.h.engine.storagePending)
+            XCTAssertEqual(f.h.radio.commands.count, Int(request))
+            f.h.radio.send(.storageFreeWritten)
+            let post = try await f.waitForGET(after: Int(request))
+            f.h.radio.send(.statusWritten(post))
+            f.reply(oldest: 33)
+            try await f.until("suffix observation") { f.h.engine.phase == .receiving }
+            XCTAssertNotNil(f.h.engine.journal.active)
+            f.deliverAndStop(oldest: 33)
+            try await f.until("supervised confirmation") { f.h.engine.phase == .idle }
+            XCTAssertEqual(generation, f.h.radio.generation)
+            XCTAssertTrue(f.h.engine.storageTrialPassed)
+            XCTAssertFalse(f.h.engine.storagePending)
+            let cancelled = try await f.reachPrewrite(oldest: 33, trial: false)
+            f.h.engine.setAutomaticStorageFreeing(false)
+            f.h.radio.send(.statusWritten(cancelled))
+            f.reply(oldest: 33)
+            try await f.until("kill switch") { f.h.engine.phase == .idle }
+            XCTAssertEqual(f.writes, [32])
+            XCTAssertFalse(f.h.engine.ownerWantsStorageFreeing)
+            XCTAssertFalse(f.h.engine.storagePending)
+            f.h.engine.setAutomaticStorageFreeing(true)
+            f.h.clock.date += 601
+            let next = try await f.reachPrewrite(oldest: 33, trial: false)
+            f.h.radio.send(.statusWritten(next))
+            f.reply(oldest: 33)
+            try await f.until("automatic submission") { f.writes == [32, 36] }
+            f.h.radio.drop()
+            try await f.until("disconnected") { f.h.engine.phase == .idle }
+            XCTAssertTrue(f.h.engine.storagePending)
+            f.h.close()
+        }
+        fixture = nil
+        await Task.yield()
+        // Restore a remembered selection that differs from the durable pending ACK.
+        let other = UUID()
+        let store = SyncJournalStore(directory: root.appending(path: "Support"), policy: TestFilePolicy())
+        _ = try store.load()
+        try store.remember(.init(id: other, name: "Other synthetic recorder"))
+        let resumed = try StorageSyncFixture(root: root)
+        defer { resumed.h.close() }
+        XCTAssertTrue(resumed.h.engine.storagePending)
+        XCTAssertEqual(resumed.h.engine.pendant?.id, other)
+        XCTAssertFalse(resumed.h.engine.canStartStorageTrial)
+        XCTAssertFalse(resumed.h.engine.storageTrialPassed)
+        XCTAssertEqual(resumed.h.engine.phase, .finding)
+        resumed.h.radio.send(.found(other, "Other synthetic recorder"))
+        XCTAssertTrue(resumed.h.radio.connects.isEmpty)
+        XCTAssertTrue(resumed.h.radio.commands.isEmpty)
+        resumed.connect()
+        let request = try await resumed.waitForGET(after: 0)
+        resumed.h.radio.send(.statusWritten(request))
+        resumed.reply(oldest: 37)
+        try await resumed.until("relaunch reconciliation") { !resumed.h.engine.storagePending }
+        XCTAssertTrue(resumed.writes.isEmpty)
+        XCTAssertEqual(resumed.h.radio.commands, [.status])
+        XCTAssertEqual(resumed.h.radio.connects, [device])
+        XCTAssertTrue(resumed.h.engine.canStartStorageTrial)
+    }
+
+    func testRelaunchStopsInterruptedTrialObservationBeforeCheckingPendingIntent() async throws {
+        let f = try StorageSyncFixture()
+        defer { f.h.close(); try? FileManager.default.removeItem(at: f.h.root) }
+        try await f.initialSync()
+        let pre = try await f.reachPrewrite(oldest: 1, trial: true)
+        f.h.radio.send(.statusWritten(pre))
+        f.reply(oldest: 1)
+        try await f.until("submission") { !f.writes.isEmpty }
+        f.h.radio.send(.storageFreeWritten)
+        let post = try await f.waitForGET(after: Int(pre))
+        f.h.radio.send(.statusWritten(post))
+        f.reply(oldest: 33)
+        try await f.until("observation journaled") { f.h.engine.phase == .receiving }
+        XCTAssertEqual(f.h.engine.journal.active?.batchMayBeActive, true)
+        // Snapshot the durable files at the instant both journals are pending.
+        let copy = f.h.root.deletingLastPathComponent().appending(path: UUID().uuidString)
+        try FileManager.default.copyItem(at: f.h.root, to: copy)
+        defer { try? FileManager.default.removeItem(at: copy) }
+        f.h.radio.drop()
+        let reopened = try StorageSyncFixture(root: copy)
+        defer { reopened.h.close() }
+        reopened.connect()
+        XCTAssertEqual(reopened.h.radio.commands, [.stopBatch])
+        reopened.h.radio.send(.wrote(.stopBatch))
+        reopened.reply(oldest: 33)
+        try await reopened.until("cleanup then reconciliation") { reopened.h.engine.phase == .finding }
+        reopened.connect()
+        let id = try await reopened.waitForGET(after: 2)
+        reopened.h.radio.send(.statusWritten(id))
+        reopened.reply(oldest: 33)
+        try await reopened.until("interrupted observation locked") { reopened.h.engine.phase == .idle }
+        XCTAssertEqual(reopened.h.radio.commands, [.stopBatch, .status, .status])
+        XCTAssertFalse(reopened.h.engine.storageTrialPassed)
+        XCTAssertFalse(reopened.h.engine.storagePending)
+        XCTAssertTrue(reopened.writes.isEmpty)
+    }
+
+    func testMalformedMatchingStatusAbortsBeforeSubmission() async throws {
+        let f = try StorageSyncFixture()
+        defer { f.h.close(); try? FileManager.default.removeItem(at: f.h.root) }
+        try await f.initialSync()
+        let request = try await f.reachPrewrite(oldest: 1, trial: true)
+        f.h.radio.send(.statusWritten(request))
+        f.h.radio.send(.payload(offStatus(request: request))) // Correlated OFF, missing the required storage state.
+        try await f.until("invalid status locked") { f.h.engine.phase == .idle && f.h.engine.storageFreeingAlert != nil }
+        XCTAssertTrue(f.writes.isEmpty)
+        XCTAssertFalse(f.h.engine.storageTrialPassed)
+        XCTAssertFalse(f.h.engine.storagePending)
+    }
+
+    func testUnsolicitedPageOnReservedConnectionLocksAndPreservesBytes() async throws {
+        let f = try StorageSyncFixture()
+        defer { f.h.close(); try? FileManager.default.removeItem(at: f.h.root) }
+        try await f.initialSync()
+        let request = try await f.reachPrewrite(oldest: 1, trial: true)
+        let unexpected = notification([page(101)])
+        f.h.radio.send(.payload(unexpected))
+        f.h.radio.send(.statusWritten(request))
+        f.reply(oldest: 1)
+        try await f.until("anomaly stopped trial") { f.h.engine.phase == .idle }
+        XCTAssertTrue(f.writes.isEmpty)
+        XCTAssertFalse(f.h.engine.storageTrialPassed)
+        XCTAssertTrue(f.h.engine.storageFreeingAlert?.contains("101") == true)
+        let evidence = try FileManager.default.contentsOfDirectory(at: f.h.archiveRoot.appending(path: "unverified"),
+                                                                   includingPropertiesForKeys: nil)
+        XCTAssertTrue(try evidence.contains { try Data(contentsOf: $0) == unexpected })
+    }
+}
+#endif

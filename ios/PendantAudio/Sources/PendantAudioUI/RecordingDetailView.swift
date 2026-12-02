@@ -59,6 +59,8 @@ private struct RecordingDetail: View {
     @State private var exportingOgg = false
     @State private var rate: Float = 1
     @State private var scrubbing = false
+    @State private var requestedDownload = false
+    @State private var downloadedPages = 0
     @State private var scrubTime = 0.0
 
     init(recording: Recording, index: RecordingIndex, initialOffset: TimeInterval?,
@@ -74,9 +76,16 @@ private struct RecordingDetail: View {
             Section {
                 if playback.isReady {
                     controls
+                } else if recording.inICloudDrive && !requestedDownload {
+                    Button { requestedDownload = true; playbackAttempt += 1 } label: {
+                        Label("Download from iCloud", systemImage: "icloud.and.arrow.down")
+                    }
+                    .accessibilityHint("Plays the recording after download and verification.")
                 } else if let playbackError {
                     Label(playbackError, systemImage: "exclamationmark.triangle")
                     Button("Retry Playback") { playbackAttempt += 1 }
+                } else if recording.inICloudDrive && downloadedPages < recording.pageCount {
+                    ProgressView("Downloading from iCloud", value: Double(downloadedPages), total: Double(recording.pageCount))
                 } else {
                     ProgressView("Preparing audio…")
                 }
@@ -166,10 +175,15 @@ private struct RecordingDetail: View {
         playbackError = nil
         let (index, recording) = (self.index, self.recording)
         do {
+            if recording.inICloudDrive {
+                guard requestedDownload else { return }
+                try await index.prepareDownload(recording) { downloadedPages = $0 }
+            }
             let result = try await performAudioWork { try index.exportM4AResult(recording) }
             try Task.checkCancellation()
             m4a = result
             try playback.load(result.url, rate: rate)
+            if requestedDownload { playback.toggle() }
         } catch is CancellationError {
             return
         } catch {
@@ -183,6 +197,7 @@ private struct RecordingDetail: View {
         defer { exportingOgg = false }
         let (index, recording) = (self.index, self.recording)
         do {
+            try await index.prepareDownload(recording)
             let url = try await performAudioWork { try index.exportOgg(recording) }
             try Task.checkCancellation()
             ogg = url

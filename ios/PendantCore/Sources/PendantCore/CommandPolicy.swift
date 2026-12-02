@@ -20,15 +20,25 @@ public enum CommandPolicy {
             guard !(batch && realtime) else { throw CoreError.malformed }
             command = Wire.bytes(8, Wire.integer(1, batch ? 1 : 0) + Wire.integer(2, realtime ? 1 : 0))
         }
-        // Same pinned file:86-96. Single-fragment TX; RequestData field 30.
-        let payload = command + Wire.bytes(30, Wire.integer(1, requestID) + Wire.integer(2, 0))
-        return Wire.integer(1, UInt64(messageIndex)) + Wire.integer(2, 0) + Wire.integer(3, 1) + Wire.bytes(4, payload)
+        return Self.envelope(command, index: messageIndex, request: requestID)
     }
 
-    // Same pinned file:117-122 identifies cumulative msg 7. No encoder exists in M0.
-    // Removing this compile-time prohibition requires the separately approved M4 change.
-    @available(*, unavailable, message: "ACK encoding is compiled out until approved Milestone 4")
-    public static func ack(_ token: AckBoundary.Token, messageIndex: UInt32, requestID: UInt64) -> Data {
-        fatalError("Unavailable in this milestone")
+    private static func envelope(_ command: Data, index: UInt32, request: UInt64) -> Data {
+        // Same pinned file:86-96. Single-fragment TX; RequestData field 30.
+        let payload = command + Wire.bytes(30, Wire.integer(1, request) + Wire.integer(2, 0))
+        return Wire.integer(1, UInt64(index)) + Wire.integer(2, 0) + Wire.integer(3, 1) + Wire.bytes(4, payload)
+    }
+
+    /// Submit synchronously while Archive holds its writer lock. The radio owner supplies
+    /// the live scope and connection generation. An attempted submission spends the grant.
+    @_spi(KeeperStorageFreeing)
+    public static func ack(_ token: AckBoundary.Token, scope: PageScope, connection: UUID,
+                           index: UInt32, transmit: (Data) throws -> Void) throws {
+        try token.consume(scope: scope, connection: connection)
+        guard index > 0 else { throw CoreError.invalidScope }
+        // omi@fab07e226686d94f8ae506f5f83c64de947f53b6 LimitlessProtocol.swift:117-122.
+        // pendant-cli@5e0eace94042096a74944861cc4d60060cd3aa8f proto/server.proto:72-74,161-171.
+        let command = Wire.bytes(7, Wire.integer(1, UInt64(token.upTo)))
+        try transmit(envelope(command, index: index, request: UInt64(index)))
     }
 }
