@@ -604,6 +604,94 @@ final class SyncEngineTests: XCTestCase, @unchecked Sendable {
     }
 
     @MainActor
+    func testPendingWriteExportsOnlyAfterRecoveryAndVerifiesOnCopy() async throws {
+        var h = try Harness()
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        let bytes = Data("{partial synthetic record".utf8)
+        let pending = h.archiveRoot.appending(path: "ledger/.pending-test.json")
+        try bytes.write(to: pending)
+        h.engine.exportArchive(documents: h.documents)
+        XCTAssertTrue(h.engine.exportMessage?.contains(".pending-test.json") == true)
+        h.close()
+        h = try Harness(root: h.root)
+        XCTAssertTrue(h.engine.canSync)
+        XCTAssertTrue(h.engine.summary.hasEvidence)
+        XCTAssertEqual(h.engine.summary.recoveredPendingFiles, 1)
+        let library = try XCTUnwrap(h.engine.library)
+        let folder = try library.export(documents: h.documents, staging: h.root.appending(path: "staging"))
+        let manifestURL = folder.appending(path: "export-manifest.json")
+        let manifest = try JSONDecoder().decode(KeeperArchive.Manifest.self, from: Data(contentsOf: manifestURL))
+        let recovered = try XCTUnwrap(manifest.files.first { $0.path.hasPrefix("recovery/pending/") })
+        XCTAssertEqual(recovered.sha256, KeeperArchive.hash(bytes))
+        XCTAssertEqual(try Data(contentsOf: folder.appending(path: recovered.path)), bytes)
+        XCTAssertFalse(manifest.files.contains { $0.path.hasPrefix("evidence/") || $0.path.hasPrefix("raw/") })
+
+        #if os(macOS) || os(Linux)
+        try XCTSkipUnless(FileManager.default.isExecutableFile(atPath: "/usr/bin/python3"), "PC verifier needs Python 3")
+        let script = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .appending(path: "../../../archive_verify.py").standardizedFileURL
+        func verify(_ arguments: [String]) throws -> Int32 {
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
+            process.arguments = [script.path] + arguments
+            try process.run()
+            process.waitUntilExit()
+            return process.terminationStatus
+        }
+        let scan = ["scan", folder.path, "--out", h.root.appending(path: "report").path, "--no-decode"]
+        let copy = ["check-copy", manifestURL.path, folder.path]
+        XCTAssertEqual(try verify(scan), 0)
+        XCTAssertEqual(try verify(copy), 0)
+        try Data("tampered".utf8).write(to: folder.appending(path: recovered.path))
+        XCTAssertEqual(try verify(scan), 1)
+        XCTAssertEqual(try verify(copy), 1)
+        #endif
+    }
+
+    func testEvidenceWriteFailureLeavesNoReceiptAndReopenBackfillsMissingReceipt() async throws {
+        var h = try Harness()
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        let bytes = Data([41])
+        let name = "1-" + KeeperArchive.hash(bytes) + ".page"
+        let evidence = h.archiveRoot.appending(path: "unverified")
+        let inventory = h.archiveRoot.appending(path: "evidence-inventory")
+        let receipt = inventory.appending(path: "unverified/" + name)
+        try Data([0]).write(to: evidence)
+        let library = try XCTUnwrap(h.engine.library)
+        XCTAssertThrowsError(try library.preserve(bytes, index: 1, conflict: false))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: receipt.path))
+        try FileManager.default.removeItem(at: evidence)
+        try Data([0]).write(to: inventory)
+        XCTAssertThrowsError(try library.preserve(bytes, index: 1, conflict: false))
+        XCTAssertEqual(try Data(contentsOf: evidence.appending(path: name)), bytes)
+        try FileManager.default.removeItem(at: inventory)
+        h.close()
+        h = try Harness(root: h.root)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: receipt.path))
+        h.engine.exportArchive(documents: h.documents)
+        XCTAssertTrue(h.engine.exportMessage?.hasPrefix("Exported") == true)
+    }
+
+    func testExportReportsLegacyOrphanReceiptWithoutClaimingItsBytes() async throws {
+        let h = try Harness()
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        let library = try XCTUnwrap(h.engine.library)
+        _ = try library.ingest(page(1), device: device)
+        let name = "5-" + KeeperArchive.hash(Data([88])) + ".page"
+        let inventory = h.archiveRoot.appending(path: "evidence-inventory/conflicts")
+        try FileManager.default.createDirectory(at: inventory, withIntermediateDirectories: true)
+        try Data(name.utf8).write(to: inventory.appending(path: name))
+        let folder = try library.export(documents: h.documents, staging: h.root.appending(path: "staging"))
+        let manifest = try JSONDecoder().decode(KeeperArchive.Manifest.self,
+                                                from: Data(contentsOf: folder.appending(path: "export-manifest.json")))
+        let report = try XCTUnwrap(manifest.files.first { $0.path == "recovery/unconfirmed-evidence-receipts.json" })
+        let bytes = try Data(contentsOf: folder.appending(path: report.path))
+        XCTAssertEqual(report.sha256, KeeperArchive.hash(bytes))
+        XCTAssertEqual(try JSONDecoder().decode([String].self, from: bytes), ["evidence-inventory/conflicts/" + name])
+        XCTAssertFalse(manifest.files.contains { $0.path == "evidence/conflicts/" + name })
+        XCTAssertTrue(FileManager.default.fileExists(atPath: inventory.appending(path: name).path))
+    }
+
     func testMalformedOnePageWindowNeedsAValidReplay() async throws {
         for bad in [scalar(5, 100), scalar(2, 3) + scalar(5, 100)] {
             let h = try Harness()

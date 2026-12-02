@@ -20,8 +20,9 @@ struct ArchiveSummary: Equatable {
     var unverifiedFiles = 0
     var conflictFiles = 0
     var quarantinedFiles = 0
+    var recoveredPendingFiles = 0
     var state = "ready"
-    var hasEvidence: Bool { unverifiedFiles + conflictFiles + quarantinedFiles > 0 }
+    var hasEvidence: Bool { unverifiedFiles + conflictFiles + quarantinedFiles + recoveredPendingFiles > 0 }
 }
 
 enum IngestResult: Equatable {
@@ -239,8 +240,8 @@ public final class KeeperArchive: @unchecked Sendable {
 
     func preserve(_ bytes: Data, index: UInt32, conflict: Bool) throws {
         let name = "\(index)-\(Self.hash(bytes)).page"
-        try recordEvidence(folder: conflict ? "conflicts" : "unverified", name: name)
         try archive.preserveUnverifiedCapture(bytes, index: index, conflictingReplay: conflict)
+        try recordEvidence(folder: conflict ? "conflicts" : "unverified", name: name)
     }
 
     /// Day folder from the page's own timestamp when plausible, else today's date.
@@ -271,6 +272,7 @@ public final class KeeperArchive: @unchecked Sendable {
         result.unverifiedFiles = Self.pageCount(in: root.appending(path: "unverified"))
         result.conflictFiles = Self.pageCount(in: root.appending(path: "conflicts"))
         result.quarantinedFiles = Self.pageCount(in: root.appending(path: "quarantine"))
+        result.recoveredPendingFiles = (try? contents(root.appending(path: "recovery/pending")).count) ?? 0
         guard archive.state == .ready else { return result }
         var days: [String: Int] = [:]
         var sessions = Set<String>()
@@ -316,11 +318,14 @@ public final class KeeperArchive: @unchecked Sendable {
     private func recordEvidence(folder: String, name: String) throws {
         let directory = root.appending(path: "evidence-inventory/" + folder)
         let receipt = directory.appending(path: name)
-        let bytes = Data(name.utf8)
+        // Legacy name-only receipts were written before the capture. Upgrade them
+        // only after preserve or buildIndex has seen the corresponding file.
+        let bytes = Data("saved\n\(name)".utf8)
         if FileManager.default.fileExists(atPath: receipt.path) {
             try requireRegular(receipt)
-            guard try Data(contentsOf: receipt) == bytes else { throw KeeperArchiveError.damagedPage(receipt.path) }
-            return
+            let existing = try Data(contentsOf: receipt)
+            if existing == bytes { return }
+            guard existing == Data(name.utf8) else { throw KeeperArchiveError.damagedPage(receipt.path) }
         }
         try SyncJournalStore.prepare(directory, policy: policy)
         try DurableReplacement.write(bytes, to: receipt, protection: policy.journalProtection)
@@ -337,6 +342,19 @@ public final class KeeperArchive: @unchecked Sendable {
             }
         }
         return paths
+    }
+
+    private func checkForUnrecoveredWrites() throws {
+        var failure: Error?
+        guard let walk = FileManager.default.enumerator(at: root, includingPropertiesForKeys: nil, errorHandler: { _, error in
+            failure = error
+            return false
+        }) else { throw CoreError.storageFailure }
+        for case let file as URL in walk {
+            if walk.level == 1 && file.lastPathComponent == "recovery" { walk.skipDescendants() }
+            else if file.lastPathComponent.hasPrefix(".pending-") { throw KeeperArchiveError.damagedPage(file.path) }
+        }
+        if let failure { throw failure }
     }
 
     // MARK: Export
@@ -361,9 +379,9 @@ public final class KeeperArchive: @unchecked Sendable {
         lineEncoder.outputFormatting = [.sortedKeys]
         var entries: [LedgerEntry] = []
         try archive.forEachEntry { entries.append($0) }
-        guard try rawFiles() == Set(entries.map(\.rawPath)),
-              try contents(root.appending(path: "recovery/pending")).isEmpty else {
-            throw KeeperArchiveError.damagedPage("unaccounted raw or pending files")
+        try checkForUnrecoveredWrites()
+        guard try rawFiles() == Set(entries.map(\.rawPath)) else {
+            throw KeeperArchiveError.damagedPage("unaccounted raw files")
         }
         entries.sort { ($0.rawPath, $0.index) < ($1.rawPath, $1.index) }
         for entry in entries {
@@ -382,13 +400,24 @@ public final class KeeperArchive: @unchecked Sendable {
             ledgerLines.append(0x0a)
         }
         try write(ledgerLines, "ledger/ledger.jsonl", in: work, listing: &listed)
+        for file in try contents(root.appending(path: "recovery/pending")) {
+            try requireRegular(file)
+            try write(Data(contentsOf: file), "recovery/pending/" + file.lastPathComponent, in: work, listing: &listed)
+        }
+        var unconfirmedReceipts: [String] = []
         for folder in ["unverified", "conflicts", "quarantine"] {
             let source = root.appending(path: folder)
             let evidence = try contents(source)
             let receipts = try contents(root.appending(path: "evidence-inventory/" + folder))
             let names = Set(evidence.map(\.lastPathComponent))
-            guard Set(receipts.map(\.lastPathComponent)).isSubset(of: names) else {
-                throw KeeperArchiveError.damagedPage("missing \(folder) evidence")
+            for receipt in receipts where !names.contains(receipt.lastPathComponent) {
+                try requireRegular(receipt)
+                let name = receipt.lastPathComponent
+                guard try Data(contentsOf: receipt) == Data(name.utf8),
+                      name.range(of: #"^[0-9]+-[0-9a-f]{64}\.page$"#, options: .regularExpression) != nil else {
+                    throw KeeperArchiveError.damagedPage("missing \(folder) evidence: \(name)")
+                }
+                unconfirmedReceipts.append("evidence-inventory/\(folder)/\(name)")
             }
             for file in evidence {
                 try requireRegular(file)
@@ -400,7 +429,11 @@ public final class KeeperArchive: @unchecked Sendable {
                 try write(bytes, "evidence/\(folder)/\(name)", in: work, listing: &listed)
             }
         }
-        guard !entries.isEmpty || listed.contains(where: { $0.path.hasPrefix("evidence/") }) else {
+        if !unconfirmedReceipts.isEmpty {
+            try write(JSONEncoder.keeper.encode(unconfirmedReceipts.sorted()), "recovery/unconfirmed-evidence-receipts.json",
+                      in: work, listing: &listed)
+        }
+        guard !entries.isEmpty || listed.contains(where: { $0.path.hasPrefix("evidence/") || $0.path.hasPrefix("recovery/") }) else {
             throw KeeperArchiveError.emptyArchive
         }
         for (name, bytes) in extra.sorted(by: { $0.key < $1.key }) {

@@ -254,6 +254,11 @@ def kind_of(name: str) -> str:
     return "other"
 
 
+def is_os_metadata(rel: str) -> bool:
+    name = rel.rsplit("/", 1)[-1]
+    return name == ".DS_Store" or name.startswith("._")
+
+
 def _check_content(entry: dict, data_path: Path | None, data: bytes | None,
                    opts: argparse.Namespace) -> None:
     """Fill in audio/JSON checks for one file or zip member."""
@@ -295,7 +300,12 @@ def keeper_evidence_error(rel: str, digest: str) -> str | None:
 def scan_file(root: Path, path: Path, opts: argparse.Namespace,
               scratch: Path) -> list[dict]:
     rel = path.relative_to(root).as_posix()
-    entry = _new_entry(rel, kind_of(path.name))
+    if is_os_metadata(rel):
+        return [_new_entry(rel, "ignored")]
+    # Interrupted writes may have any extension and may end mid-record. Their
+    # integrity comes from the Keeper export manifest, not a content decoder.
+    recovered = rel.startswith("recovery/pending/") and (root / "export-manifest.json").is_file()
+    entry = _new_entry(rel, "other" if recovered else kind_of(path.name))
     digest = hashlib.sha256()
     size = 0
     with open(path, "rb") as fh:
@@ -318,6 +328,9 @@ def scan_file(root: Path, path: Path, opts: argparse.Namespace,
         with zipfile.ZipFile(path) as zf:
             for info in zf.infolist():
                 if info.is_dir():
+                    continue
+                if is_os_metadata(info.filename):
+                    entries.append(_new_entry(f"{rel}!{info.filename}", "ignored"))
                     continue
                 member = _new_entry(f"{rel}!{info.filename}", kind_of(info.filename))
                 member["day"] = day_from_path(info.filename) or entry["day"]
@@ -390,7 +403,7 @@ def warning_kind(text: str) -> str:
 
 
 def write_report(out: Path, root: Path, entries: list[dict],
-                 opts: argparse.Namespace) -> int:
+                 opts: argparse.Namespace, ignored: list[str]) -> int:
     days = build_days(entries)
     bad = [e for e in entries if e["errors"]]
     warn = [e for e in entries if e["warnings"]]
@@ -400,7 +413,7 @@ def write_report(out: Path, root: Path, entries: list[dict],
         "created": dt.datetime.now().astimezone().isoformat(timespec="seconds"),
         "export_root": str(root),
         "options": {"ffmpeg_decode": bool(opts.ffmpeg), "python_crc": opts.python_crc},
-        "files": entries, "days": days,
+        "files": entries, "days": days, "ignored": ignored,
     }
     (out / "manifest.json").write_text(json.dumps(manifest, indent=1), encoding="utf-8")
 
@@ -426,6 +439,8 @@ def write_report(out: Path, root: Path, entries: list[dict],
         "FAIL: integrity errors found. Do not treat this export as a verified copy.",
         "",
     ]
+    if ignored:
+        lines += ["## Ignored OS metadata", ""] + [f"- `{rel}`" for rel in ignored] + [""]
     if bad:
         lines += ["## Errors", ""]
         lines += [f"- `{e['path']}`: " + "; ".join(e["errors"][:5]) for e in bad[:200]]
@@ -543,11 +558,16 @@ def cmd_scan(opts: argparse.Namespace) -> int:
     finally:
         shutil.rmtree(scratch, ignore_errors=True)
     entries.sort(key=lambda e: e["path"])
+    ignored = [e["path"] for e in entries if e["kind"] == "ignored"]
+    entries = [e for e in entries if e["kind"] != "ignored"]
+    for rel in ignored:
+        print(f"  IGNORED: {rel}")
     keeper_manifest = root / "export-manifest.json"
     if keeper_manifest.is_file():
         manifest_entry = next(e for e in entries if e["path"] == keeper_manifest.name)
         try:
             records = json.loads(keeper_manifest.read_bytes())["files"]
+            records = [record for record in records if not is_os_metadata(record["path"])]
             expected = {record["path"]: record["sha256"] for record in records}
             present = {e["path"]: e.get("sha256") for e in entries
                        if "member_of" not in e and e["path"] != keeper_manifest.name}
@@ -555,7 +575,7 @@ def cmd_scan(opts: argparse.Namespace) -> int:
                 manifest_entry["errors"].append("export manifest differs from the complete file inventory")
         except (KeyError, TypeError, ValueError, OSError) as exc:
             manifest_entry["errors"].append(f"unreadable export manifest: {exc}")
-    status = write_report(out, root, entries, opts)
+    status = write_report(out, root, entries, opts, ignored)
     print(f"{'PASS' if status == 0 else 'FAIL'}: report written to {out / 'report.md'}")
     return status
 
@@ -564,7 +584,9 @@ def cmd_check_copy(opts: argparse.Namespace) -> int:
     keeper = Path(opts.manifest).name == "export-manifest.json"
     manifest = json.loads(Path(opts.manifest).read_text(encoding="utf-8"))
     copy_root = Path(opts.copy_dir).resolve()
-    expected = {e["path"]: e for e in manifest["files"] if "member_of" not in e}
+    inventory = {e["path"]: e for e in manifest["files"] if "member_of" not in e}
+    ignored = {rel for rel in inventory if is_os_metadata(rel)}
+    expected = {rel: e for rel, e in inventory.items() if rel not in ignored}
     paths = sorted(expected)
     if opts.sample and opts.sample < len(paths):
         paths = sorted(random.sample(paths, opts.sample))
@@ -587,8 +609,11 @@ def cmd_check_copy(opts: argparse.Namespace) -> int:
     if not opts.sample:
         present = {p.relative_to(copy_root).as_posix()
                    for p in copy_root.rglob("*") if p.is_file()}
-        extra = sorted(present - set(expected))
+        ignored.update(rel for rel in present if is_os_metadata(rel))
+        extra = sorted(present - set(expected) - ignored)
     print(f"Checked {len(paths)} file(s) in {copy_root}: {ok} match")
+    for rel in sorted(ignored):
+        print(f"  IGNORED: {rel}")
     for label, items in (("MISSING", missing), ("CHANGED", changed), ("EXTRA", extra)):
         for rel in items:
             print(f"  {label}: {rel}")

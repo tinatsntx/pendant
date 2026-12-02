@@ -160,7 +160,10 @@ struct ArchiveTab: View {
                         if engine.summary.quarantinedFiles > 0 {
                             LabeledContent("Quarantined", value: engine.summary.quarantinedFiles.formatted())
                         }
-                        Text("These bytes are kept separately and never replace a verified page. They are included in exports under evidence/.")
+                        if engine.summary.recoveredPendingFiles > 0 {
+                            LabeledContent("Interrupted writes", value: engine.summary.recoveredPendingFiles.formatted())
+                        }
+                        Text("Exports include interrupted writes under recovery/pending/ and review pages under evidence/.")
                             .font(.footnote).foregroundStyle(.secondary)
                     }
                 }
