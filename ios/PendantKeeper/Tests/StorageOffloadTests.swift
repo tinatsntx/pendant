@@ -46,6 +46,78 @@ final class StorageOffloadTests: XCTestCase {
         return root
     }
 
+    #if os(iOS) || os(macOS)
+    private func savedExport() throws -> (storage: KeeperStorageOffload, documents: URL, saved: URL) {
+        let root = try sandbox()
+        let keeper = try KeeperArchive(root: root.appending(path: "Archive"), protectedDataAvailable: true, policy: Policy())
+        _ = try keeper.ingest(Data([16, 3, 40, 1, 50, 2, 8, 1]), device: UUID())
+        let container = root.appending(path: "container")
+        let saved = try keeper.export(documents: container.appending(path: "Documents"), staging: root.appending(path: "staging"))
+        let alias = root.appending(path: "container-alias")
+        try FileManager.default.createSymbolicLink(at: alias, withDestinationURL: container)
+        let storage = KeeperStorageOffload(library: keeper, store: nil, journalAllowsRemoval: { _ in true })
+        return (storage, alias.appending(path: "Documents"), saved)
+    }
+
+    func testListAndDeleteExportThroughContainerAlias() throws {
+        let (storage, documents, saved) = try savedExport()
+        let selection = documents.appending(path: "Exports").appending(path: saved.lastPathComponent)
+        XCTAssertEqual(try storage.exports(in: documents).map(\.path), [selection.path])
+        try storage.deleteConfirmedExport(selection, documents: documents)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: saved.path))
+    }
+
+    func testDeletionThroughAliasRequiresExactManifest() throws {
+        let (storage, documents, saved) = try savedExport()
+        let extra = saved.appending(path: "ledger/unlisted")
+        try Data([1]).write(to: extra)
+        XCTAssertThrowsError(try storage.deleteConfirmedExport(saved, documents: documents)) {
+            XCTAssertEqual($0 as? CoreError, .unsafePath)
+        }
+        XCTAssertEqual(try Data(contentsOf: extra), Data([1]))
+        try FileManager.default.removeItem(at: extra)
+        try storage.deleteConfirmedExport(saved, documents: documents)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: saved.path))
+    }
+
+    func testDeletionRefusesLinkInPlaceOfManifestFile() throws {
+        let (storage, documents, saved) = try savedExport()
+        let manifest = saved.appending(path: "raw-manifest.json")
+        let original = try Data(contentsOf: manifest)
+        let outside = documents.appending(path: "outside.json")
+        try FileManager.default.moveItem(at: manifest, to: outside)
+        try FileManager.default.createSymbolicLink(at: manifest, withDestinationURL: outside)
+        XCTAssertThrowsError(try storage.deleteConfirmedExport(saved, documents: documents)) {
+            XCTAssertEqual($0 as? CoreError, .unsafePath)
+        }
+        XCTAssertTrue(FileManager.default.fileExists(atPath: saved.path))
+        XCTAssertEqual(try Data(contentsOf: outside), original)
+    }
+
+    func testDeletionRefusesOutsideExportAndLinkedDirectories() throws {
+        let (storage, documents, saved) = try savedExport()
+        let files = FileManager.default
+        let outside = documents.appending(path: saved.lastPathComponent)
+        try files.copyItem(at: saved, to: outside)
+        func assertRefused(_ candidate: URL) {
+            XCTAssertThrowsError(try storage.deleteConfirmedExport(candidate, documents: documents)) {
+                XCTAssertEqual($0 as? CoreError, .unsafePath)
+            }
+            XCTAssertTrue(files.fileExists(atPath: outside.path))
+        }
+        assertRefused(outside)
+        let link = saved.deletingLastPathComponent().appending(path: saved.lastPathComponent + "-2")
+        try files.createSymbolicLink(at: link, withDestinationURL: saved)
+        assertRefused(link)
+        XCTAssertTrue(files.fileExists(atPath: saved.path))
+
+        let exports = documents.appending(path: "Exports")
+        try files.moveItem(at: exports, to: documents.appending(path: "original-exports"))
+        try files.createSymbolicLink(at: exports, withDestinationURL: documents)
+        assertRefused(exports.appending(path: outside.lastPathComponent))
+    }
+    #endif
+
     func testCleanupOnlyRemovesGeneratedFilesInLRUOrderAndStaleStaging() throws {
         let root = try sandbox()
         let files = FileManager.default

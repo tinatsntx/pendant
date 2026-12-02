@@ -262,30 +262,42 @@ struct KeeperStorageOffload: Sendable {
         catch ArchiveOffloadError.downloading { return false }
     }
 
-    #if os(iOS)
+    #if os(iOS) || os(macOS)
+    private func isExportDirectory(_ url: URL) throws -> Bool {
+        let values = try url.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+        return values.isDirectory == true && values.isSymbolicLink == false
+    }
+
+    private func canonicalPath(_ url: URL) -> String {
+        url.resolvingSymlinksInPath().standardizedFileURL.path
+    }
+
     func exports(in documents: URL) throws -> [URL] {
-        let folder = documents.resolvingSymlinksInPath().appending(path: "Exports")
-        guard folder.path == folder.resolvingSymlinksInPath().path else { throw CoreError.unsafePath }
+        let folder = documents.appending(path: "Exports")
         do {
-            return try FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil).filter {
+            guard try isExportDirectory(folder) else { throw CoreError.unsafePath }
+            let children = try FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)
+            return children.filter {
                 $0.lastPathComponent.range(of: #"^[0-9]{4}-[0-9]{2}-[0-9]{2}_[0-9]{6}(-[0-9]+)?$"#,
                                             options: .regularExpression) != nil
-            }.sorted { $0.path > $1.path }
+            }.map { folder.appending(path: $0.lastPathComponent) }.sorted { $0.path > $1.path }
         } catch let error as CocoaError where error.code == .fileReadNoSuchFile { return [] }
     }
 
     // Called only for a specifically selected export, after destructive confirmation.
     func deleteConfirmedExport(_ folder: URL, documents: URL) throws {
-        guard try exports(in: documents).contains(folder), folder.path == folder.resolvingSymlinksInPath().path else {
+        guard let listed = try exports(in: documents).first(where: { $0.lastPathComponent == folder.lastPathComponent }),
+              canonicalPath(listed.deletingLastPathComponent()) == canonicalPath(folder.deletingLastPathComponent()),
+              try isExportDirectory(listed) else {
             throw CoreError.unsafePath
         }
+        let selectedPath = canonicalPath(listed)
         var failure: NSError?
         var result: Result<Void, Error>?
-        NSFileCoordinator(filePresenter: nil).coordinate(writingItemAt: folder, options: .forDeleting, error: &failure) { url in
+        NSFileCoordinator(filePresenter: nil).coordinate(writingItemAt: listed, options: .forDeleting, error: &failure) { url in
             result = Result {
-                guard url == folder else { throw CoreError.unsafePath }
-                let manifest = try JSONDecoder().decode(KeeperArchive.Manifest.self, from: Data(contentsOf: url.appending(path: "export-manifest.json")))
-                let expected = Set(manifest.files.map(\.path))
+                guard canonicalPath(url) == selectedPath, try isExportDirectory(url),
+                      try isExportDirectory(listed.deletingLastPathComponent()) else { throw CoreError.unsafePath }
                 var actual: Set<String> = []
                 var walkError: Error?
                 guard let walk = FileManager.default.enumerator(at: url, includingPropertiesForKeys: nil, errorHandler: { _, error in
@@ -297,9 +309,12 @@ struct KeeperStorageOffload: Sendable {
                     guard values.isSymbolicLink == false else { throw CoreError.unsafePath }
                     if values.isDirectory == true { continue }
                     guard values.isRegularFile == true else { throw CoreError.unsafePath }
-                    actual.insert(String(item.path.dropFirst(url.path.count + 1)))
+                    actual.insert(item.pathComponents.suffix(walk.level).joined(separator: "/"))
                 }
                 if let walkError { throw walkError }
+                guard actual.contains("export-manifest.json") else { throw CoreError.unsafePath }
+                let manifest = try JSONDecoder().decode(KeeperArchive.Manifest.self, from: Data(contentsOf: url.appending(path: "export-manifest.json")))
+                let expected = Set(manifest.files.map(\.path))
                 guard actual == expected.union(["export-manifest.json"]), actual.contains("ledger/ledger.jsonl"),
                       actual.contains("raw-manifest.json") else { throw CoreError.unsafePath }
                 var originals: [String: LedgerEntry] = [:]
