@@ -109,6 +109,21 @@ private final class PhoneRig {
 
 @MainActor
 final class PhoneStorageTests: XCTestCase, @unchecked Sendable {
+    func testQualificationFollowsRecorderAndEpochAcrossRecordingSessions() async throws {
+        let r = try PhoneRig()
+        try await r.finish(r.plan())
+        let nextSession = try PageScope(device: r.scope.device, session: 8, epoch: r.scope.epoch)
+        XCTAssertTrue(r.coordinator.automaticEnabled(for: nextSession))
+        let otherEpoch = try PageScope(device: r.scope.device, session: 7, epoch: "next")
+        let otherDevice = try PageScope(device: "other", session: 7, epoch: r.scope.epoch)
+        for scope in [otherEpoch, otherDevice] {
+            XCTAssertFalse(r.coordinator.qualified(for: scope))
+            XCTAssertFalse(r.coordinator.automaticEnabled(for: scope))
+            XCTAssertThrowsError(try r.coordinator.setAutomatic(true, for: scope.device, epoch: scope.epoch))
+        }
+        XCTAssertTrue(r.coordinator.automaticEnabled(for: r.scope))
+    }
+
     func testInterruptedAgeReplacementStartsFreshDayAtNextVerification() async throws {
         let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -133,7 +148,7 @@ final class PhoneStorageTests: XCTestCase, @unchecked Sendable {
         r.elapsed += 1
         let plan = try requiredPlan(try await r.coordinator.planAfterSync(r.batch(), supervisedTrial: true))
         try await r.finish(plan)
-        XCTAssertTrue(r.coordinator.automaticEnabled)
+        XCTAssertTrue(r.coordinator.automaticEnabled(for: r.scope))
         XCTAssertEqual(r.writes, 1)
     }
 
@@ -164,7 +179,7 @@ final class PhoneStorageTests: XCTestCase, @unchecked Sendable {
                                            observeBatch: { after in try r.batch(oldest: after.state.oldest) })
         XCTAssertEqual(r.writes, 0)
         XCTAssertFalse(r.coordinator.needsReconciliation)
-        XCTAssertFalse(r.coordinator.hasPassedTrial)
+        XCTAssertFalse(r.coordinator.qualified(for: r.scope))
         assertNilValue(try await r.coordinator.planAfterSync(r.batch(oldest: 42)))
         let fresh = try requiredPlan(try await r.coordinator.planAfterSync(r.batch(oldest: 42), supervisedTrial: true))
         XCTAssertTrue(fresh.trial)
@@ -235,7 +250,7 @@ final class PhoneStorageTests: XCTestCase, @unchecked Sendable {
         let trial = try requiredPlan(try await r.coordinator.planAfterSync(r.batch(), supervisedTrial: true))
         XCTAssertEqual(trial.upTo, 41) // exactly 32, keeping 68 newer
         try await r.finish(trial)
-        XCTAssertTrue(r.coordinator.automaticEnabled)
+        XCTAssertTrue(r.coordinator.automaticEnabled(for: r.scope))
         let automatic = try requiredPlan(try await r.coordinator.planAfterSync(r.batch(oldest: 42)))
         XCTAssertEqual(automatic.upTo, 45) // retain newest 64
         var reads = 0
@@ -246,7 +261,7 @@ final class PhoneStorageTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(r.writes, 2)
         XCTAssertFalse(r.coordinator.needsReconciliation)
         do { _ = try await r.coordinator.planAfterSync(r.batch(oldest: 42)); XCTFail("Unsafe batch accepted") } catch {}
-        XCTAssertFalse(r.coordinator.hasPassedTrial)
+        XCTAssertFalse(r.coordinator.qualified(for: r.scope))
     }
 
     func testGapsEvidenceFailedDecodeIdentityAndSecondCopyBlock() async throws {
@@ -313,8 +328,8 @@ final class PhoneStorageTests: XCTestCase, @unchecked Sendable {
         } catch {}
         XCTAssertTrue(r.coordinator.needsReconciliation)
         try await r.coordinator.reconcile(readStatus: { try r.status(oldest: 12) }, observeBatch: { _ in try r.batch(oldest: 12) })
-        XCTAssertFalse(r.coordinator.hasPassedTrial)
-        XCTAssertThrowsError(try r.coordinator.setAutomatic(true))
+        XCTAssertFalse(r.coordinator.qualified(for: r.scope))
+        XCTAssertThrowsError(try r.coordinator.setAutomatic(true, for: r.scope.device, epoch: r.scope.epoch))
         XCTAssertEqual(r.writes, 1)
     }
 
@@ -346,7 +361,7 @@ final class PhoneStorageTests: XCTestCase, @unchecked Sendable {
                     case "shrink": return try r.status(newest: 12)
                     case "outside": return try r.status(oldest: 12)
                     case "reuse": return old
-                    default: try r.coordinator.setAutomatic(false); return try r.status()
+                    default: try r.coordinator.setAutomatic(false, for: r.scope.device, epoch: r.scope.epoch); return try r.status()
                     }
                 }, write: { try r.submit($0, $1) }, observeBatch: { _ in throw StorageFreeingError.unexpectedBatch })
                 XCTFail(kind)
@@ -379,7 +394,7 @@ final class PhoneStorageTests: XCTestCase, @unchecked Sendable {
             } catch let error as StorageFreeingError {
                 XCTAssertEqual(error == .recordingGrew, change == "growth", change)
             }
-            XCTAssertEqual(r.coordinator.automaticEnabled, change == "growth", change)
+            XCTAssertEqual(r.coordinator.automaticEnabled(for: r.scope), change == "growth", change)
             XCTAssertFalse(r.coordinator.needsReconciliation)
             XCTAssertEqual(r.writes, 1)
         }
@@ -405,13 +420,13 @@ final class PhoneStorageTests: XCTestCase, @unchecked Sendable {
             XCTAssertThrowsError(try CommandPolicy.ack(token, scope: scope, connection: mode == "wrong connection" ? UUID() : r.connection,
                                                       index: 1) { _ in XCTFail(mode) })
         }
-        try r.coordinator.setAutomatic(false)
-        XCTAssertFalse(r.coordinator.automaticEnabled)
+        try r.coordinator.setAutomatic(false, for: r.scope.device, epoch: r.scope.epoch)
+        XCTAssertFalse(r.coordinator.automaticEnabled(for: r.scope))
         r.backupAllowed = false
-        XCTAssertThrowsError(try r.coordinator.setAutomatic(true))
+        XCTAssertThrowsError(try r.coordinator.setAutomatic(true, for: r.scope.device, epoch: r.scope.epoch))
         r.backupAllowed = true
-        try r.coordinator.setAutomatic(true)
-        XCTAssertTrue(r.coordinator.automaticEnabled)
+        try r.coordinator.setAutomatic(true, for: r.scope.device, epoch: r.scope.epoch)
+        XCTAssertTrue(r.coordinator.automaticEnabled(for: r.scope))
     }
 
     func testFailedKillSwitchSaveRevokesOlderEnabledStateAcrossRelaunch() async throws {
@@ -420,20 +435,20 @@ final class PhoneStorageTests: XCTestCase, @unchecked Sendable {
         do {
             let r = try PhoneRig(directory: directory)
             try await r.finish(r.plan())
-            XCTAssertTrue(r.coordinator.automaticEnabled)
+            XCTAssertTrue(r.coordinator.automaticEnabled(for: r.scope))
             let state = r.root.appending(path: "storage-freeing/state.json")
             let saved = directory.appending(path: "last-good-state")
             try FileManager.default.moveItem(at: state, to: saved)
             try FileManager.default.createDirectory(at: state, withIntermediateDirectories: false)
-            XCTAssertThrowsError(try r.coordinator.setAutomatic(false))
-            XCTAssertFalse(r.coordinator.automaticEnabled)
+            XCTAssertThrowsError(try r.coordinator.setAutomatic(false, for: r.scope.device, epoch: r.scope.epoch))
+            XCTAssertFalse(r.coordinator.automaticEnabled(for: r.scope))
             try FileManager.default.removeItem(at: state)
             try FileManager.default.moveItem(at: saved, to: state)
         }
         let reopened = try PhoneRig(directory: directory, load: true)
-        XCTAssertFalse(reopened.coordinator.automaticEnabled)
-        XCTAssertFalse(reopened.coordinator.hasPassedTrial)
-        XCTAssertThrowsError(try reopened.coordinator.setAutomatic(true))
+        XCTAssertFalse(reopened.coordinator.automaticEnabled(for: reopened.scope))
+        XCTAssertFalse(reopened.coordinator.qualified(for: reopened.scope))
+        XCTAssertThrowsError(try reopened.coordinator.setAutomatic(true, for: reopened.scope.device, epoch: reopened.scope.epoch))
     }
 
     func testPostWriteAnomaliesPersistEvidenceAndRequireNewTrial() async throws {
@@ -453,15 +468,15 @@ final class PhoneStorageTests: XCTestCase, @unchecked Sendable {
                 })
                 XCTFail(kind)
             } catch {}
-            XCTAssertFalse(r.coordinator.automaticEnabled)
+            XCTAssertFalse(r.coordinator.automaticEnabled(for: r.scope))
             XCTAssertFalse(r.notices.isEmpty)
             if r.coordinator.needsReconciliation {
                 do { try await r.coordinator.reconcile(readStatus: { try r.status() }, observeBatch: { _ in try r.batch() }); XCTFail() }
                 catch {}
             }
             XCTAssertFalse(r.coordinator.needsReconciliation)
-            XCTAssertFalse(r.coordinator.hasPassedTrial)
-            XCTAssertThrowsError(try r.coordinator.setAutomatic(true))
+            XCTAssertFalse(r.coordinator.qualified(for: r.scope))
+            XCTAssertThrowsError(try r.coordinator.setAutomatic(true, for: r.scope.device, epoch: r.scope.epoch))
             XCTAssertEqual(r.writes, 1)
             let evidence = try FileManager.default.contentsOfDirectory(atPath: r.root.appending(path: "storage-freeing").path)
             XCTAssertTrue(evidence.contains { UUID(uuidString: String($0.dropLast(5))) != nil })
@@ -493,7 +508,7 @@ final class PhoneStorageTests: XCTestCase, @unchecked Sendable {
             } catch { XCTAssertTrue(["before-write", "during-observation"].contains(stage)) }
             XCTAssertEqual(reads, stage == "after-confirm" ? 0 : 1)
             XCTAssertFalse(r.coordinator.needsReconciliation)
-            XCTAssertEqual(r.coordinator.automaticEnabled, ["after-write", "after-confirm"].contains(stage))
+            XCTAssertEqual(r.coordinator.automaticEnabled(for: r.scope), ["after-write", "after-confirm"].contains(stage))
             XCTAssertEqual(r.writes, 0)
         }
     }

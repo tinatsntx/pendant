@@ -43,7 +43,7 @@ struct SyncTab: View {
                         }
                     } else if engine.phase == .idle, engine.pendant != nil {
                         Button("Choose a different Pendant") { engine.chooseDifferentPendant() }
-                            .disabled(engine.recoveryNeeded || !engine.canSync)
+                            .disabled(engine.recoveryNeeded || engine.storagePending || !engine.canSync)
                     }
                 }
 

@@ -5,7 +5,7 @@ import Foundation
 @MainActor
 final class KeeperFreeing {
     private let core: StorageFreeingCoordinator
-    var hasPassedTrial: Bool { core.hasPassedTrial }
+    var qualifiedDevice: String? { core.qualifiedDevice(in: KeeperArchive.epoch) }
     var ownerWantsAutomatic: Bool { core.ownerWantsAutomatic }
     var pendingScope: PageScope? { core.pendingScope }
     var needsReconciliation: Bool { core.needsReconciliation }
@@ -22,7 +22,9 @@ final class KeeperFreeing {
     init(testCoordinator: StorageFreeingCoordinator) { core = testCoordinator }
     #endif
 
-    func setAutomatic(_ enabled: Bool) throws { try core.setAutomatic(enabled) }
+    func setAutomatic(_ enabled: Bool, for recorder: UUID?) throws {
+        try core.setAutomatic(enabled, for: recorder?.uuidString, epoch: KeeperArchive.epoch)
+    }
     func reportAnomaly(_ detail: String) throws { try core.reportAnomaly(detail) }
 
     /// Even before qualification, a clean window starts the age of each verified phone copy.
@@ -31,11 +33,11 @@ final class KeeperFreeing {
                    observe: @MainActor (StorageFreeingStatus) async throws -> StorageFreeingBatch) async throws -> Bool {
         guard let plan = try await core.planAfterSync(batch, supervisedTrial: supervised) else { return false }
         try validate()
-        guard supervised || core.automaticEnabled else { throw CancellationError() }
+        guard supervised || core.automaticEnabled(for: link.scope) else { throw CancellationError() }
         try await core.perform(plan, readStatus: link.readStatus, write: { token, status in
             try validate()
             guard status.connection == link.generation, status.scope == link.scope,
-                  supervised || (core.hasPassedTrial && core.ownerWantsAutomatic) else {
+                  supervised || (core.qualified(for: status.scope) && core.ownerWantsAutomatic) else {
                 throw StorageFreeingError.unavailable
             }
             try link.write(token)

@@ -82,16 +82,22 @@ public final class StorageFreeingCoordinator {
     private nonisolated static let permitName = "owner-trial.permit"
     private var armFile: URL { directory.appending(path: Self.permitName) }
 
-    public var hasPassedTrial: Bool { !journalFault && armed && state.qualified != nil }
     // A normal recording-session change starts a new ledger scope. Qualification
     // belongs to this recorder and sequence epoch. Each individual write still
     // requires an exact session match from capture through confirmation.
-    private func qualified(for scope: PageScope) -> Bool {
-        state.qualified?.device == scope.device && state.qualified?.epoch == scope.epoch
+    public func qualifiedDevice(in epoch: String) -> String? {
+        guard !journalFault, armed, let scope = state.qualified, scope.epoch == epoch else { return nil }
+        return scope.device
+    }
+
+    public func qualified(for scope: PageScope) -> Bool {
+        qualifiedDevice(in: scope.epoch) == scope.device
     }
 
     public var ownerWantsAutomatic: Bool { state.ownerEnabled }
-    public var automaticEnabled: Bool { hasPassedTrial && state.ownerEnabled && state.pending == nil }
+    public func automaticEnabled(for scope: PageScope) -> Bool {
+        qualified(for: scope) && state.ownerEnabled && state.pending == nil
+    }
     public var pendingScope: PageScope? { state.pending?.scope }
     public var needsReconciliation: Bool { state.pending != nil }
     public var notice: String? { state.message }
@@ -184,10 +190,12 @@ public final class StorageFreeingCoordinator {
         var description: String { detail }
     }
 
-    public func setAutomatic(_ enabled: Bool) throws {
+    public func setAutomatic(_ enabled: Bool, for device: String?, epoch: String) throws {
         offered = nil
         if enabled {
-            guard hasPassedTrial, state.pending == nil else { throw StorageFreeingError.needsTrial }
+            guard let device, qualifiedDevice(in: epoch) == device, state.pending == nil else {
+                throw StorageFreeingError.needsTrial
+            }
             try prepareBackup()
             try archive.verifyPhoneCopiesForEnabling(confirmedThrough: state.confirmedThrough)
         }
@@ -230,7 +238,7 @@ public final class StorageFreeingCoordinator {
                 cursor = end + 1
             }
             guard firstYoung != window.oldest, window.newest - window.oldest >= policy.margin,
-                  trial || (automaticEnabled && qualified(for: status.scope)) else { return nil }
+                  trial || automaticEnabled(for: status.scope) else { return nil }
             let matureThrough = firstYoung.map { $0 - 1 } ?? window.newest
             let through = min(matureThrough, window.newest - policy.margin, window.oldest + (trial ? 31 : 127))
             let plan = Plan(upTo: through, trial: trial, id: ticket, status: status, hashes: batch.hashes)
@@ -288,7 +296,7 @@ public final class StorageFreeingCoordinator {
         if latest.state.isRecordingGrowth(since: plan.status.state) { throw StorageFreeingError.recordingGrew }
         do {
             guard latest.state == plan.status.state else { throw StorageFreeingError.changedWindow }
-            guard plan.trial || (automaticEnabled && qualified(for: latest.scope)) else {
+            guard plan.trial || automaticEnabled(for: latest.scope) else {
                 throw StorageFreeingError.needsTrial
             }
             try prepareBackup()

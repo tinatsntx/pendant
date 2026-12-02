@@ -2010,8 +2010,10 @@ private final class StorageSyncFixture {
                 prepareBackup: {}, notify: notify, date: { clock.date }, uptime: { clock.date.timeIntervalSince1970 }))
         }
         h.radio.storageWriter = { [weak self] token in
-            guard let self, let generation = h.radio.generation else { throw StorageFreeingError.wrongConnection }
-            let scope = try PageScope(device: device.uuidString, session: 3, epoch: KeeperArchive.epoch)
+            guard let self, let generation = h.radio.generation, let recorder = h.radio.connects.last else {
+                throw StorageFreeingError.wrongConnection
+            }
+            let scope = try PageScope(device: recorder.uuidString, session: 3, epoch: KeeperArchive.epoch)
             try KeeperWriteBoundary.send(token, scope: scope, connection: generation, index: 123) { packet in
                 XCTAssertThrowsError(try KeeperWriteBoundary.send(packet, index: 123) { _ in XCTFail("Raw ACK escaped") })
                 writes.append(token.upTo)
@@ -2043,13 +2045,13 @@ private final class StorageSyncFixture {
                                      free: 1024 - UInt64(upper - oldest + 1), total: 1024)))
     }
 
-    func connect() {
+    func connect(_ recorder: UUID = device) {
         if h.engine.phase == .choosing {
-            h.radio.send(.found(device, "Synthetic"))
-            h.engine.choose(device)
+            h.radio.send(.found(recorder, "Synthetic"))
+            h.engine.choose(recorder)
         } else {
-            XCTAssertEqual(h.radio.lookups.last, device)
-            h.radio.send(.found(device, "Synthetic"))
+            XCTAssertEqual(h.radio.lookups.last, recorder)
+            h.radio.send(.found(recorder, "Synthetic"))
         }
         h.radio.ready()
     }
@@ -2092,26 +2094,69 @@ private final class StorageSyncFixture {
         let n = h.radio.commands.count
         return try await waitForGET(after: n)
     }
+
+    func passFirstTrial() async throws {
+        try await initialSync()
+        let pre = try await reachPrewrite(oldest: 1, trial: true)
+        h.radio.send(.statusWritten(pre))
+        reply(oldest: 1)
+        try await until("trial submission") { self.writes == [32] }
+        h.radio.send(.storageFreeWritten)
+        let post = try await waitForGET(after: Int(pre))
+        h.radio.send(.statusWritten(post))
+        reply(oldest: 33)
+        try await until("trial observation") { self.h.engine.phase == .receiving }
+        deliverAndStop(oldest: 33)
+        try await until("qualified") { self.h.engine.phase == .idle && self.h.engine.storageTrialPassed }
+    }
 }
 
 @MainActor
 final class StorageSyncIntegrationTests: XCTestCase, @unchecked Sendable {
+    func testSwitchingRecordersScopesTrialAndAutomaticFreeing() async throws {
+        let f = try StorageSyncFixture()
+        defer { f.h.close(); try? FileManager.default.removeItem(at: f.h.root) }
+        let engine = f.h.engine
+        try await f.passFirstTrial()
+        let other = UUID()
+        engine.chooseDifferentPendant()
+        f.connect(other)
+        XCTAssertFalse(engine.storageTrialPassed)
+        f.reply(oldest: 1)
+        f.deliverAndStop(oldest: 1)
+        try await f.until("other recorder ready for trial") { engine.phase == .idle }
+        XCTAssertTrue(engine.canStartStorageTrial)
+
+        // Even mature pages on the second recorder cannot use the first recorder's pass.
+        f.h.clock.date += 86401
+        engine.syncNow()
+        f.connect(other)
+        f.reply(oldest: 1)
+        f.deliverAndStop(oldest: 1)
+        try await f.until("ordinary sync finished") { engine.phase == .idle }
+        XCTAssertEqual(f.writes, [32])
+        engine.setAutomaticStorageFreeing(false)
+        engine.setAutomaticStorageFreeing(true)
+        XCTAssertFalse(engine.ownerWantsStorageFreeing)
+
+        engine.chooseDifferentPendant()
+        f.connect(device)
+        XCTAssertTrue(engine.storageTrialPassed)
+        f.reply(oldest: 33)
+        f.deliverAndStop(oldest: 33)
+        try await f.until("qualified recorder ready") { engine.phase == .idle }
+        XCTAssertFalse(engine.canStartStorageTrial)
+        XCTAssertFalse(engine.ownerWantsStorageFreeing)
+        engine.setAutomaticStorageFreeing(true)
+        XCTAssertTrue(engine.ownerWantsStorageFreeing)
+        XCTAssertEqual(f.writes, [32])
+    }
+
     func testRecordingGrowthDuringSyncDefersFreeingButUnexplainedDeliveryLocksIt() async throws {
         let f = try StorageSyncFixture()
         defer { f.h.close(); try? FileManager.default.removeItem(at: f.h.root) }
         let engine = f.h.engine
-        try await f.initialSync()
-        let pre = try await f.reachPrewrite(oldest: 1, trial: true)
-        f.h.radio.send(.statusWritten(pre))
-        f.reply(oldest: 1)
-        try await f.until("trial submission") { f.writes == [32] }
-        f.h.radio.send(.storageFreeWritten)
-        let post = try await f.waitForGET(after: Int(pre))
-        f.h.radio.send(.statusWritten(post))
-        f.reply(oldest: 33)
-        try await f.until("trial observation") { engine.phase == .receiving }
-        f.deliverAndStop(oldest: 33)
-        try await f.until("qualified") { engine.phase == .idle && engine.storageTrialPassed }
+        try await f.passFirstTrial()
 
         f.h.clock.date += 601
         let prior = engine.automation?.state.lastVerified
@@ -2281,10 +2326,21 @@ final class StorageSyncIntegrationTests: XCTestCase, @unchecked Sendable {
         }
         fixture = nil
         await Task.yield()
+        // Restore a remembered selection that differs from the durable pending ACK.
+        let other = UUID()
+        let store = SyncJournalStore(directory: root.appending(path: "Support"), policy: TestFilePolicy())
+        _ = try store.load()
+        try store.remember(.init(id: other, name: "Other synthetic recorder"))
         let resumed = try StorageSyncFixture(root: root)
         defer { resumed.h.close() }
         XCTAssertTrue(resumed.h.engine.storagePending)
+        XCTAssertEqual(resumed.h.engine.pendant?.id, other)
+        XCTAssertFalse(resumed.h.engine.canStartStorageTrial)
+        XCTAssertFalse(resumed.h.engine.storageTrialPassed)
         XCTAssertEqual(resumed.h.engine.phase, .finding)
+        resumed.h.radio.send(.found(other, "Other synthetic recorder"))
+        XCTAssertTrue(resumed.h.radio.connects.isEmpty)
+        XCTAssertTrue(resumed.h.radio.commands.isEmpty)
         resumed.connect()
         let request = try await resumed.waitForGET(after: 0)
         resumed.h.radio.send(.statusWritten(request))
@@ -2292,6 +2348,8 @@ final class StorageSyncIntegrationTests: XCTestCase, @unchecked Sendable {
         try await resumed.until("relaunch reconciliation") { !resumed.h.engine.storagePending }
         XCTAssertTrue(resumed.writes.isEmpty)
         XCTAssertEqual(resumed.h.radio.commands, [.status])
+        XCTAssertEqual(resumed.h.radio.connects, [device])
+        XCTAssertTrue(resumed.h.engine.canStartStorageTrial)
     }
 
     func testRelaunchStopsInterruptedTrialObservationBeforeCheckingPendingIntent() async throws {

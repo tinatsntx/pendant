@@ -123,7 +123,11 @@ final class SyncEngine {
     private var foreground = false
     private var reconciliationRequested = false
     private var nextReconciliation: Date?
-    private(set) var storageTrialPassed = false
+    private var qualifiedStorageDevice: String?
+    var storageTrialPassed: Bool {
+        guard let pendant else { return false }
+        return qualifiedStorageDevice == pendant.id.uuidString
+    }
     private(set) var storagePending = false
     private(set) var ownerWantsStorageFreeing = false
     private(set) var storageFreeingNotice: String?
@@ -696,7 +700,7 @@ final class SyncEngine {
     }
 
     private func refreshFreeingState() {
-        storageTrialPassed = freeing?.hasPassedTrial == true
+        qualifiedStorageDevice = freeing?.qualifiedDevice
         storagePending = freeing?.needsReconciliation == true
         if !storagePending { nextReconciliation = nil; reconciliationRequested = false }
         ownerWantsStorageFreeing = freeing?.ownerWantsAutomatic == true
@@ -708,7 +712,7 @@ final class SyncEngine {
             storageFreeingNotice = "Wait for iPhone storage maintenance to finish, then turn on automatic freeing."
             return
         }
-        do { try freeing.setAutomatic(enabled) }
+        do { try freeing.setAutomatic(enabled, for: pendant?.id) }
         catch { storageFreeingNotice = "Storage freeing setting could not be saved: \(error.localizedDescription)" }
         refreshFreeingState()
     }

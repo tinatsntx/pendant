@@ -20,7 +20,7 @@ struct StorageFreeingSettings: View {
             if pending && !hasPassedTrial && ownerWantsAutomatic {
                 Button("Keep automatic freeing off after trial") { setAutomatic(false) }
             }
-            Button("First storage-free trial") { confirming = true }
+            Button(hasPassedTrial ? "Storage-free trial passed" : "Run first storage-free trial") { confirming = true }
                 .disabled(!canStartTrial || pending)
                 .confirmationDialog("Free up to 32 verified pages on this Pendant?", isPresented: $confirming) {
                     Button("Run first storage-free trial", role: .destructive, action: startTrial)
