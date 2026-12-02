@@ -104,4 +104,37 @@ final class StorageOffloadTests: XCTestCase {
         drive.data = Data([9])
         XCTAssertThrowsError(try keeper.export(documents: docs, staging: staging, complete: true))
     }
+
+    func testAutomaticDeletionJournalRetainsPendingAndUnconfirmedWindow() throws {
+        let root = try sandbox()
+        let keeper = try KeeperArchive(root: root.appending(path: "Archive"), protectedDataAvailable: true,
+                                       policy: Policy(), now: { Date(timeIntervalSince1970: 1_600_000_000) })
+        _ = try keeper.ingest(Data([16, 3, 40, 1, 50, 2, 8, 1]), device: UUID())
+        let entry = try XCTUnwrap(keeper.storageEntries.first)
+        let maintenance = KeeperStorageOffload(library: keeper, store: Drive(), journalAllowsRemoval: { _ in true })
+        let folder = keeper.root.appending(path: "storage-freeing")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let id = UUID()
+        let intent: [String: Any] = ["id": id.uuidString, "oldest": 0, "newest": 5,
+                                     "scope": ["device": entry.scope.device, "session": entry.scope.session, "epoch": entry.scope.epoch]]
+        func write(_ value: [String: Any], name: String) throws {
+            let data = try JSONSerialization.data(withJSONObject: value)
+            let record = ["bytes": data.base64EncodedString(), "digest": archiveSHA256(data)]
+            try JSONEncoder().encode(record).write(to: folder.appending(path: name))
+        }
+        try write(["ownerEnabled": true, "pending": intent], name: "state.json")
+        try maintenance.runMaintenance(deadline: .distantFuture)
+        XCTAssertNil(try keeper.archive.offloadedPage(entry))
+        try write(["ownerEnabled": false], name: "state.json")
+        let outcome = id.uuidString + ".json"
+        try write(["intent": intent, "confirmed": false], name: outcome)
+        try maintenance.runMaintenance(deadline: .distantFuture)
+        XCTAssertNil(try keeper.archive.offloadedPage(entry))
+        try Data("{}".utf8).write(to: folder.appending(path: outcome))
+        XCTAssertThrowsError(try maintenance.runMaintenance(deadline: .distantFuture))
+        XCTAssertNil(try keeper.archive.offloadedPage(entry))
+        try write(["intent": intent, "confirmed": true], name: outcome)
+        try maintenance.runMaintenance(deadline: .distantFuture)
+        XCTAssertNotNil(try keeper.archive.offloadedPage(entry))
+    }
 }

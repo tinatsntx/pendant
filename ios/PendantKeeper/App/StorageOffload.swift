@@ -102,6 +102,66 @@ struct KeeperStorageUsage: Sendable {
     var phoneBytesIncomplete = false
 }
 
+// Read-only projection of StorageFreeingCoordinator's digest-wrapped journal. The deletion
+// coordinator owns all transitions. One snapshot spans a maintenance pass on the host's exclusive lane.
+private struct DeletionJournalHolds {
+    struct Intent: Decodable {
+        let id: UUID
+        let scope: PageScope
+        let oldest: UInt32
+        let newest: UInt32
+    }
+    struct State: Decodable { let ownerEnabled: Bool; let pending: Intent? }
+    struct Outcome: Decodable { let intent: Intent; let confirmed: Bool }
+    struct Record: Decodable { let bytes: Data; let digest: String }
+
+    let stateURL: URL
+    let snapshot: Data?
+    var held: [Intent] = []
+
+    init(root: URL) throws {
+        let directory = root.appending(path: "storage-freeing")
+        stateURL = directory.appending(path: "state.json")
+        snapshot = try Self.read(stateURL)
+        if let snapshot, let intent = try Self.decode(State.self, snapshot).pending { held.append(intent) }
+        let children: [URL]
+        do { children = try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil) }
+        catch let error as CocoaError where error.code == .fileReadNoSuchFile { return }
+        if snapshot == nil, children.contains(where: { ![".lock", "ages"].contains($0.lastPathComponent) }) {
+            throw CoreError.corruptLedger
+        }
+        for child in children where child.pathExtension == "json" && child.lastPathComponent != "state.json" {
+            if child.lastPathComponent.hasPrefix("review-") { continue } // Human-readable diagnostic only.
+            guard snapshot != nil, let id = UUID(uuidString: child.deletingPathExtension().lastPathComponent),
+                  let bytes = try Self.read(child) else { throw CoreError.corruptLedger }
+            let outcome = try Self.decode(Outcome.self, bytes)
+            guard outcome.intent.id == id else { throw CoreError.corruptLedger }
+            if !outcome.confirmed { held.append(outcome.intent) }
+        }
+        guard held.allSatisfy({ $0.oldest <= $0.newest }) else { throw CoreError.corruptLedger }
+    }
+
+    private static func read(_ url: URL) throws -> Data? {
+        guard url.path == url.resolvingSymlinksInPath().path else { throw CoreError.unsafePath }
+        do {
+            guard try url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true else { throw CoreError.unsafePath }
+            return try Data(contentsOf: url)
+        } catch let error as CocoaError where error.code == .fileReadNoSuchFile { return nil }
+    }
+
+    private static func decode<T: Decodable>(_ type: T.Type, _ data: Data) throws -> T {
+        let record = try JSONDecoder().decode(Record.self, from: data)
+        guard archiveSHA256(record.bytes) == record.digest else { throw CoreError.corruptLedger }
+        return try JSONDecoder().decode(type, from: record.bytes)
+    }
+
+    func permits(_ entry: LedgerEntry) throws -> Bool {
+        guard !held.contains(where: { $0.scope == entry.scope && ($0.oldest...$0.newest).contains(entry.index) }) else { return false }
+        // A new intent or reconciliation after enumeration invalidates the pass, including at final unlink.
+        return try Self.read(stateURL) == snapshot
+    }
+}
+
 /// Call on the same serial queue as export and journal writes. The supplied journal
 /// check uses the deletion lane's current state; an indeterminate state must throw.
 struct KeeperStorageOffload: Sendable {
@@ -130,6 +190,7 @@ struct KeeperStorageOffload: Sendable {
         guard let free = disk[.systemFreeSize] as? NSNumber else { throw CoreError.storageFailure }
         try KeeperCacheCleanup(support: support).trim(freeBytes: free.intValue, deadline: deadline, shouldContinue: shouldContinue)
         guard Date() < deadline, shouldContinue(), store?.available == true else { return }
+        let deletion = try DeletionJournalHolds(root: library.root)
         let defaults = UserDefaults.standard
         let days = defaults.object(forKey: Self.retentionKey) as? Int ?? 30
         let entries = library.storageEntries
@@ -144,7 +205,7 @@ struct KeeperStorageOffload: Sendable {
                 defer { defaults.set(entry.rawPath, forKey: cursorKey) }
                 do {
                     _ = try library.archive.offload(entry, olderThan: days) {
-                        try Date() < deadline && shouldContinue() && journalAllowsRemoval(entry)
+                        try Date() < deadline && shouldContinue() && journalAllowsRemoval(entry) && deletion.permits(entry)
                     }
                 } catch ArchiveOffloadError.downloading { continue }
             }
