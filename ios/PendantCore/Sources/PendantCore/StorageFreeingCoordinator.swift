@@ -79,7 +79,8 @@ public final class StorageFreeingCoordinator {
     private var journalFault = false
     private var armed = false
     private static let armBytes = Data("owner-trial-v1".utf8)
-    private var armFile: URL { directory.appending(path: "owner-trial.permit") }
+    private nonisolated static let permitName = "owner-trial.permit"
+    private var armFile: URL { directory.appending(path: Self.permitName) }
 
     public var hasPassedTrial: Bool { !journalFault && armed && state.qualified != nil }
     // A normal recording-session change starts a new ledger scope. Qualification
@@ -130,8 +131,31 @@ public final class StorageFreeingCoordinator {
     /// replacing state.json fails, an older enabled setting cannot revive a write.
     private func revokePermit() throws {
         armed = false
-        if try LocalFiles.exists(armFile) { try FileManager.default.removeItem(at: armFile) }
+        try Self.removePermit(in: directory)
+    }
+
+    private nonisolated static func removePermit(in directory: URL) throws {
+        let permit = directory.appending(path: permitName)
+        if try LocalFiles.exists(permit) {
+            try LocalFiles.checkPath(permit)
+            guard try FileManager.default.attributesOfItem(atPath: permit.path)[.type] as? FileAttributeType == .typeRegular
+            else { throw StorageFreeingError.damagedJournal }
+            try FileManager.default.removeItem(at: permit)
+        }
         try LocalFiles.syncDirectory(directory)
+    }
+
+    /// State, permit, outcome and review writes share anonymous temporaries. Keep
+    /// committed intents for reconciliation and require a new trial to re-arm.
+    nonisolated static func recoverInterruptedWrite(_ item: URL) throws {
+        try LocalFiles.checkPath(item)
+        let directory = item.deletingLastPathComponent()
+        let writer = try ArchiveWriterLock(directory.appending(path: ".lock"))
+        try withExtendedLifetime(writer) {
+            try removePermit(in: directory)
+            try FileManager.default.removeItem(at: item)
+            try LocalFiles.syncDirectory(directory)
+        }
     }
 
     private func save(_ next: State) throws {

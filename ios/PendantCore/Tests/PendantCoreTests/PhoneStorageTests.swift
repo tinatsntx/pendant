@@ -109,6 +109,119 @@ private final class PhoneRig {
 
 @MainActor
 final class PhoneStorageTests: XCTestCase, @unchecked Sendable {
+    func testInterruptedAgeReplacementStartsFreshDayAtNextVerification() async throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        do {
+            let r = try PhoneRig(directory: directory)
+            _ = try await r.plan()
+            let ages = r.root.appending(path: "storage-freeing/ages/" + r.scope.directoryName)
+            // Even a complete, mature stamp in an unpublished temporary grants no age.
+            let old = try Data(contentsOf: ages.appending(path: "10.json"))
+            try old.write(to: ages.appending(path: ".pending-" + UUID().uuidString))
+            try Data("{".utf8).write(to: ages.appending(path: ".pending-" + UUID().uuidString))
+        }
+        do {
+            let r = try PhoneRig(directory: directory, load: true)
+            try r.archive.requirePhoneArchiveHealthy()
+            r.elapsed = 3 * 86_400
+            assertNilValue(try await r.coordinator.planAfterSync(r.batch(), supervisedTrial: true))
+        }
+        let r = try PhoneRig(directory: directory, load: true)
+        r.elapsed = 4 * 86_400 - 1
+        assertNilValue(try await r.coordinator.planAfterSync(r.batch(), supervisedTrial: true))
+        r.elapsed += 1
+        let plan = try requiredPlan(try await r.coordinator.planAfterSync(r.batch(), supervisedTrial: true))
+        try await r.finish(plan)
+        XCTAssertTrue(r.coordinator.automaticEnabled)
+        XCTAssertEqual(r.writes, 1)
+    }
+
+    func testInterruptedFreeingJournalKeepsCommittedIntentAndRequiresFreshTrial() async throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        do {
+            let r = try PhoneRig(directory: directory, newest: 46)
+            let plan = try await r.plan()
+            do {
+                try await r.coordinator.perform(plan, readStatus: {
+                    guard r.writes == 0 else { throw CoreError.storageFailure }
+                    return try r.status()
+                }, write: { try r.submit($0, $1) }, observeBatch: { _ in XCTFail(); return try r.batch() })
+                XCTFail("Expected interrupted confirmation")
+            } catch CoreError.storageFailure {}
+            XCTAssertEqual(r.writes, 1)
+            XCTAssertTrue(r.coordinator.needsReconciliation)
+            let journal = r.root.appending(path: "storage-freeing")
+            try Data(contentsOf: journal.appending(path: "owner-trial.permit"))
+                .write(to: journal.appending(path: ".pending-" + UUID().uuidString))
+        }
+        let r = try PhoneRig(directory: directory, newest: 46, load: true)
+        r.elapsed = 86_400
+        try r.archive.requirePhoneArchiveHealthy()
+        XCTAssertTrue(r.coordinator.needsReconciliation)
+        try await r.coordinator.reconcile(readStatus: { try r.status(oldest: 42) },
+                                           observeBatch: { after in try r.batch(oldest: after.state.oldest) })
+        XCTAssertEqual(r.writes, 0)
+        XCTAssertFalse(r.coordinator.needsReconciliation)
+        XCTAssertFalse(r.coordinator.hasPassedTrial)
+        assertNilValue(try await r.coordinator.planAfterSync(r.batch(oldest: 42)))
+        let fresh = try requiredPlan(try await r.coordinator.planAfterSync(r.batch(oldest: 42), supervisedTrial: true))
+        XCTAssertTrue(fresh.trial)
+    }
+
+    func testUnpublishedReceiptAndWindowWitnessAreDiscarded() async throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let folders = ["receipts", "windows/" + UUID().uuidString]
+        do {
+            let r = try PhoneRig(directory: directory)
+            _ = try await r.plan()
+            for folder in folders {
+                let parent = r.root.appending(path: folder)
+                try LocalFiles.directory(parent)
+                try Data("{".utf8).write(to: parent.appending(path: ".pending-" + UUID().uuidString))
+            }
+        }
+        let r = try PhoneRig(directory: directory, load: true)
+        for folder in folders {
+            XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: r.root.appending(path: folder).path), [])
+        }
+        try r.archive.requirePhoneArchiveHealthy()
+        r.elapsed = 86_400
+        try await r.finish(requiredPlan(try await r.coordinator.planAfterSync(r.batch(), supervisedTrial: true)))
+        XCTAssertEqual(r.writes, 1)
+    }
+
+    func testInterruptedRecordingOrLedgerWritesStillPreserveBytesAndBlockTrial() async throws {
+        for folder in ["raw/2026-12-02", "ledger", "ledger/locations", "storage-freeing/ages/unknown"] {
+            let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+            defer { try? FileManager.default.removeItem(at: directory) }
+            let bytes = synthetic(10)
+            do {
+                let r = try PhoneRig(directory: directory)
+                _ = try await r.plan()
+                var parent = r.root.appending(path: folder)
+                if folder == "ledger/locations" || folder.hasPrefix("raw/") {
+                    parent.append(path: r.scope.directoryName)
+                }
+                try LocalFiles.directory(parent)
+                try bytes.write(to: parent.appending(path: ".pending-" + UUID().uuidString))
+            }
+            let r = try PhoneRig(directory: directory, load: true)
+            r.elapsed = 86_400
+            let saved = try FileManager.default.contentsOfDirectory(at: r.root.appending(path: "recovery/pending"),
+                                                                    includingPropertiesForKeys: nil)
+            XCTAssertEqual(saved.count, 1, folder)
+            XCTAssertEqual(try Data(contentsOf: XCTUnwrap(saved.first)), bytes, folder)
+            do {
+                _ = try await r.coordinator.planAfterSync(r.batch(), supervisedTrial: true)
+                XCTFail("Interrupted write allowed freeing in \(folder)")
+            } catch StorageFreeingError.evidence {}
+            XCTAssertEqual(r.writes, 0, folder)
+        }
+    }
+
     func testAgeFloorMarginTrialCapAndLegacyReadback() async throws {
         let r = try PhoneRig(newest: 109, margin: 64)
         XCTAssertEqual(PhoneStoragePolicy(minimumAge: 0).minimumAge, 21_600)

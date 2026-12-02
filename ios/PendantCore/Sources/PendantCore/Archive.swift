@@ -327,26 +327,61 @@ public final class Archive {
 
     private func recoverPendingFiles() throws {
         let recovery = root.appendingPathComponent("recovery/pending")
+        var interruptedAges: [URL: [URL]] = [:]
         try traverse(root) { item, enumerator in
             if enumerator.level == 1 && item.lastPathComponent == "recovery" {
                 enumerator.skipDescendants()
             } else if item.lastPathComponent.hasPrefix(".pending-") {
                 let parts = item.pathComponents.suffix(enumerator.level)
-                if parts.starts(with: ["offload-index", "raw"]), parts.count == 5,
-                   UUID(uuidString: String(item.lastPathComponent.dropFirst(".pending-".count))) != nil,
-                   try fileType(item) == .typeRegular {
-                    // An interrupted metadata receipt never authorized removal. Preserve it away from live routes.
-                    try preserveRecoveryFile(item, in: root.appendingPathComponent("offload-index/interrupted"))
-                    return
+                let isTemporary = UUID(uuidString: String(item.lastPathComponent.dropFirst(".pending-".count))) != nil
+                if isTemporary, try fileType(item) == .typeRegular {
+                    let parent = item.deletingLastPathComponent()
+                    if parts.starts(with: ["offload-index", "raw"]), parts.count == 5 {
+                        // An interrupted metadata receipt never authorized removal. Preserve it away from live routes.
+                        try preserveRecoveryFile(item, in: root.appendingPathComponent("offload-index/interrupted"))
+                        return
+                    }
+                    if parts.starts(with: ["storage-freeing", "ages"]), parts.count == 4,
+                       PageScope.isDirectoryName(parent.lastPathComponent) {
+                        interruptedAges[parent, default: []].append(item)
+                        return
+                    }
+                    if parts.first == "storage-freeing", parts.count == 2 {
+                        try StorageFreeingCoordinator.recoverInterruptedWrite(item)
+                        return
+                    }
+                    // A missing PC receipt requires a fresh import. A missing mixed-session
+                    // window witness requires replay before Keeper can count that page.
+                    if (parts.first == "receipts" && parts.count == 2) ||
+                        (parts.first == "windows" && parts.count == 3 && UUID(uuidString: parent.lastPathComponent) != nil) {
+                        try LocalFiles.checkPath(item)
+                        try FileManager.default.removeItem(at: item)
+                        try LocalFiles.syncDirectory(parent)
+                        return
+                    }
                 }
                 if parts.starts(with: ["ledger", "locations"]) {
                     // Only a route write's temporary file belongs in pending recovery.
                     guard parts.count == 4, PageScope.isDirectoryName(item.deletingLastPathComponent().lastPathComponent),
-                          UUID(uuidString: String(item.lastPathComponent.dropFirst(".pending-".count))) != nil,
-                          try fileType(item) == .typeRegular else { throw CoreError.corruptLedger }
+                          isTemporary, try fileType(item) == .typeRegular else { throw CoreError.corruptLedger }
                 }
                 try preserveRecoveryFile(item, in: recovery)
             }
+        }
+        for (scope, pending) in interruptedAges {
+            // The temporary name has no page index. Re-verify this scope's pages from
+            // their raw copies and ledger on the next sync, starting their delay there.
+            try LocalFiles.checkPath(scope)
+            for stamp in try FileManager.default.contentsOfDirectory(at: scope, includingPropertiesForKeys: nil) {
+                guard let index = UInt32(stamp.deletingPathExtension().lastPathComponent),
+                      stamp.lastPathComponent == "\(index).json" else { continue }
+                guard try fileType(stamp) == .typeRegular else { throw CoreError.unsafePath }
+                try FileManager.default.removeItem(at: stamp)
+            }
+            // Keep a retry marker until invalidation is durable, including across a second crash.
+            try LocalFiles.syncDirectory(scope)
+            for item in pending { try FileManager.default.removeItem(at: item) }
+            try LocalFiles.syncDirectory(scope)
         }
     }
 

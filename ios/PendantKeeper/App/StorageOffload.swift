@@ -24,7 +24,7 @@ struct KeeperCacheCleanup {
         let sourcePath: String
         if ["evidence/unverified/", "evidence/conflicts/", "evidence/quarantine/"].contains(where: path.hasPrefix) {
             sourcePath = String(path.dropFirst("evidence/".count))
-        } else if ["raw/", "recovery/pending/", "windows/"].contains(where: path.hasPrefix) {
+        } else if ["raw/", "recovery/pending/", "offload-index/interrupted/", "windows/"].contains(where: path.hasPrefix) {
             sourcePath = path
         } else { return false }
         let source = support.appending(path: "Archive").appending(path: sourcePath)

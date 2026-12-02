@@ -438,9 +438,11 @@ public final class KeeperArchive: @unchecked Sendable {
             raw.append(.init(path: String(entry.rawPath.dropFirst(4)), sha256: entry.sha256))
         }
         try write(ledgerLines, "ledger/ledger.jsonl", in: work, listing: &listed)
-        for file in try contents(root.appending(path: "recovery/pending")) {
-            try requireRegular(file)
-            try write(Data(contentsOf: file), "recovery/pending/" + file.lastPathComponent, in: work, listing: &listed)
+        for folder in ["recovery/pending", "offload-index/interrupted"] {
+            for file in try contents(root.appending(path: folder)) {
+                try requireRegular(file)
+                try write(Data(contentsOf: file), folder + "/" + file.lastPathComponent, in: work, listing: &listed)
+            }
         }
         var unconfirmedReceipts: [String] = []
         for folder in ["unverified", "conflicts", "quarantine"] {
