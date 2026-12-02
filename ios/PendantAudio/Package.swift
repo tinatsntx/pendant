@@ -12,6 +12,6 @@ let package = Package(
     targets: [
         .target(name: "PendantAudio", dependencies: ["PendantCore"]),
         .target(name: "PendantAudioUI", dependencies: ["PendantAudio", "PendantCore"]),
-        .testTarget(name: "PendantAudioTests", dependencies: ["PendantAudio", "PendantCore"])
+        .testTarget(name: "PendantAudioTests", dependencies: ["PendantAudio", "PendantAudioUI", "PendantCore"])
     ]
 )

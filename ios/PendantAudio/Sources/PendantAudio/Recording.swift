@@ -1,12 +1,11 @@
+import CryptoKit
 import Foundation
 import PendantCore
 
 /// A contiguous run of archived audio within one device, session, and sequence epoch.
 public struct Recording: Identifiable, Sendable {
     /// Stable across refreshes and app launches while the recording's first packet remains the same.
-    public var id: String {
-        "\(scope.device):\(scope.session):\(scope.epoch):\(firstIndex):\(slices[0].packets.lowerBound)"
-    }
+    public let id: String
 
     public let scope: PageScope
     public var firstIndex: UInt32 { slices[0].entry.index }
@@ -26,6 +25,31 @@ public struct Recording: Identifiable, Sendable {
     let slices: [PageSlice]
     let clock: RecordingClock
     var packetCount: Int { clock.packetCount }
+
+    package struct PlaybackRevision: Hashable, Sendable {
+        let archive: URL
+        let digest: String
+    }
+    package let playbackRevision: PlaybackRevision
+
+    init(scope: PageScope, issues: [RecordingIssue], archiveRoot: URL, slices: [PageSlice], clock: RecordingClock) {
+        self.scope = scope
+        self.issues = issues
+        self.archiveRoot = archiveRoot
+        self.slices = slices
+        self.clock = clock
+        let first = slices[0]
+        id = "\(scope.device):\(scope.session):\(scope.epoch):\(first.entry.index):\(first.packets.lowerBound)"
+        // Compute once during indexing. Growth and same-length content changes must
+        // invalidate both playback state and derived files while the list ID stays stable.
+        var digest = SHA256()
+        digest.update(data: Data("PendantAudio export v2\n\(id)\n".utf8))
+        for slice in slices {
+            let identity = "\(slice.entry.sha256):\(slice.packets.lowerBound):\(slice.packets.upperBound)\n"
+            digest.update(data: Data(identity.utf8))
+        }
+        playbackRevision = PlaybackRevision(archive: archiveRoot, digest: hexDigest(digest.finalize()))
+    }
 }
 
 /// Missing or unusable source indices discovered during a refresh.

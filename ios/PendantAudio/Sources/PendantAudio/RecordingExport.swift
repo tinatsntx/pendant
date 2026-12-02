@@ -1,6 +1,5 @@
 import AudioToolbox
 import AVFoundation
-import CryptoKit
 import Darwin
 import Foundation
 import PendantCore
@@ -71,14 +70,8 @@ extension RecordingIndex {
                       generate: (URL) throws -> Int) throws -> AudioExportResult {
         guard recording.archiveRoot == pages.root else { throw AudioError.incompatibleRecording }
         try Task.checkCancellation()
-        var digest = SHA256()
-        digest.update(data: Data("PendantAudio export v2\n\(recording.id)\n".utf8))
-        for slice in recording.slices {
-            let identity = "\(slice.entry.sha256):\(slice.packets.lowerBound):\(slice.packets.upperBound)\n"
-            digest.update(data: Data(identity.utf8))
-        }
         let directory = try workingDirectory()
-        let name = "recording-\(recording.firstIndex)-\(hexDigest(digest.finalize()))\(filenameSuffix)"
+        let name = "recording-\(recording.firstIndex)-\(recording.playbackRevision.digest)\(filenameSuffix)"
         let final = directory.appending(path: name)
         let attribute = "com.pendantkeeper.audio.concealed-packets"
         let countSize = MemoryLayout<UInt32>.size

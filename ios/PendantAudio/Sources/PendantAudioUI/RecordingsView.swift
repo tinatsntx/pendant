@@ -5,19 +5,36 @@ import SwiftUI
 
 /// A browsable recording library. Present inside the app's NavigationStack.
 public struct RecordingsView: View {
-    private let index: Result<RecordingIndex, any Error>
-    @Environment(\.calendar) private var calendar
-    @Environment(\.timeZone) private var timeZone
-    @State private var snapshot: RecordingIndex.Snapshot?
-    @State private var loading = false
-    @State private var failure: String?
+    private struct LibraryID: Hashable {
+        let archive: ObjectIdentifier
+        let derivedRoot: URL
+        let maximumGap: TimeInterval
+    }
+    private let libraryID: LibraryID
+    private let makeIndex: @Sendable () throws -> RecordingIndex
 
     /// Uses the app's open archive. Put regenerable files in a separate app-owned directory.
     public init(archive: Archive, derivedRoot: URL, maximumGap: TimeInterval = 30) {
-        index = Result { try RecordingIndex(archive: archive, derivedRoot: derivedRoot, maximumGap: maximumGap) }
+        libraryID = LibraryID(archive: ObjectIdentifier(archive), derivedRoot: derivedRoot, maximumGap: maximumGap)
+        makeIndex = RecordingIndex.loader(archive: archive, derivedRoot: derivedRoot, maximumGap: maximumGap)
     }
 
     public var body: some View {
+        RecordingLibrary(makeIndex: makeIndex).id(libraryID)
+    }
+}
+
+private struct RecordingLibrary: View {
+    let makeIndex: @Sendable () throws -> RecordingIndex
+    @Environment(\.calendar) private var calendar
+    @Environment(\.timeZone) private var timeZone
+    @State private var library: (index: RecordingIndex, snapshot: RecordingIndex.Snapshot)?
+    @State private var loading = false
+    @State private var failure: String?
+
+    init(makeIndex: @escaping @Sendable () throws -> RecordingIndex) { self.makeIndex = makeIndex }
+
+    var body: some View {
         List {
             if loading {
                 ProgressView("Indexing recordings…")
@@ -28,7 +45,7 @@ public struct RecordingsView: View {
                     Button("Retry") { Task { await refresh() } }
                 }
             }
-            if let snapshot, case .success(let index) = index {
+            if let (index, snapshot) = library {
                 let grouped = recordingsByDay(snapshot.recordings)
                 if !snapshot.issues.isEmpty {
                     Section {
@@ -63,7 +80,7 @@ public struct RecordingsView: View {
             }
         }
         .navigationTitle("Recordings")
-        .task { if snapshot == nil { await refresh() } }
+        .task { if library == nil { await refresh() } }
         .refreshable { await refresh() }
     }
 
@@ -80,8 +97,12 @@ public struct RecordingsView: View {
         failure = nil
         defer { loading = false }
         do {
-            let index = try index.get()
-            snapshot = try await performAudioWork { try index.refresh() }
+            let makeIndex = self.makeIndex
+            let previous = library?.index
+            library = try await performAudioWork {
+                let index = try previous ?? makeIndex()
+                return (index, try index.refresh())
+            }
         } catch is CancellationError {
             return
         } catch {

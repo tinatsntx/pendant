@@ -54,6 +54,8 @@ final class RecordingIndexTests: XCTestCase {
         try rig.capture(3, offset: 40)
         let extended = try XCTUnwrap(index.refresh().recordings.first)
         XCTAssertEqual(extended.id, first.id)
+        XCTAssertNotEqual(extended.playbackRevision, first.playbackRevision)
+        XCTAssertEqual(try index.refresh().recordings.first?.playbackRevision, extended.playbackRevision)
         XCTAssertEqual(extended.lastIndex, 3)
         XCTAssertEqual(extended.pageCount, 3)
 
