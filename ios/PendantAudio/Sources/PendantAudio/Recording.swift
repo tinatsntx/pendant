@@ -12,16 +12,20 @@ public struct Recording: Identifiable, Sendable {
     public var firstIndex: UInt32 { slices[0].entry.index }
     public var lastIndex: UInt32 { slices[slices.count - 1].entry.index }
     /// Start time of the first included page, adjusted for a split within that page.
-    public let start: Date
+    public var start: Date { clock.start }
     /// Encoded audio duration, in seconds.
-    public var duration: TimeInterval { Double(packetCount) * PendantOpus.packetDuration }
+    public var duration: TimeInterval { clock.duration }
+    /// Page-anchored wall clock for a position in the concatenated audio, including
+    /// its end. Returns nil for nonfinite positions and positions outside the recording.
+    public func wallClockDate(atAudioOffset offset: TimeInterval) -> Date? { clock.date(at: offset) }
     public var pageCount: Int { slices.count }
     /// Gaps or unavailable pages bordering this recording within the same scope.
     public internal(set) var issues: [RecordingIssue] = []
 
     let archiveRoot: URL
     let slices: [PageSlice]
-    let packetCount: Int
+    let clock: RecordingClock
+    var packetCount: Int { clock.packetCount }
 }
 
 /// Missing or unusable source indices discovered during a refresh.
@@ -46,7 +50,6 @@ enum PendantOpus {
     // app/ios/Runner/Batch/LimitlessBatchAudioWriter.swift:28,91-95 (50 fps, 16000 Hz, mono).
     static let sampleRate = 16_000
     static let packetsPerSecond = 50
-    static let packetDuration = 1.0 / Double(packetsPerSecond)
     static let maximumDuration: TimeInterval = 60 * 60
 
     // Match PendantCore.OggOpus.mux and the 20 ms subset of FlashPage's TOC heuristic.

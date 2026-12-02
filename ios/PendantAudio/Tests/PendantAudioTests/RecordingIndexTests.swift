@@ -31,6 +31,8 @@ final class RecordingIndexTests: XCTestCase {
         XCTAssertEqual(first.pageCount, 2)
         XCTAssertEqual(first.duration, 0.06, accuracy: 0.000_001)
         XCTAssertEqual(first.start, Date(timeIntervalSince1970: Double(SyntheticArchive.timestamp) / 1_000))
+        XCTAssertEqual(first.wallClockDate(atAudioOffset: 0.02), first.start.addingTimeInterval(30))
+        XCTAssertEqual(first.wallClockDate(atAudioOffset: first.duration), first.start.addingTimeInterval(30.04))
         XCTAssertEqual(snapshot.issues.map(\.reason), [.missingPages, .malformedPage])
         XCTAssertEqual(snapshot.issues.map(\.indices), [3...3, 6...6])
         XCTAssertEqual(first.issues, [snapshot.issues[0]])
@@ -90,6 +92,9 @@ final class RecordingIndexTests: XCTestCase {
         XCTAssertEqual(recordings.map(\.pageCount), [2, 1])
         XCTAssertEqual(recordings.map { $0.slices.last?.packets }, [0..<1, 1..<3])
         XCTAssertEqual(Set(recordings.map(\.id)).count, 2)
+        let split = try XCTUnwrap(recordings.last)
+        XCTAssertEqual(split.wallClockDate(atAudioOffset: 0),
+                       Date(timeIntervalSince1970: Double(SyntheticArchive.timestamp) / 1_000).addingTimeInterval(0.02))
     }
 
     func testHourOfPageTimestampsSplitsEvenWhenAudioIsShort() throws {
