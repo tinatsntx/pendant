@@ -33,7 +33,9 @@ final class AudioExportTests: XCTestCase {
         let recording = try XCTUnwrap(index.refresh().recordings.first)
         XCTAssertEqual(recording.pageCount, 2)
         XCTAssertEqual(recording.duration, 1)
-        let m4a = try index.exportM4A(recording)
+        let result = try index.exportM4AResult(recording)
+        XCTAssertEqual(result.concealedPackets, 0)
+        let m4a = result.url
         XCTAssertEqual(try AVAudioPlayer(contentsOf: m4a).duration, 1, accuracy: 1.0 / 16_000)
         let wav = try index.exportWAV(recording)
         let resampled = try index.exportWAV(recording, sampleRate: 22_050)
@@ -57,6 +59,44 @@ final class AudioExportTests: XCTestCase {
         }
         XCTAssertEqual(try index.exportM4A(recording), m4a)
         XCTAssertEqual(try index.exportWAV(recording), wav)
+        XCTAssertThrowsError(try index.exportWAV(recording, sampleRate: 48_000))
+    }
+
+    func testRejectedPacketBecomesSilenceAndDecodingResumes() throws {
+        let format = try XCTUnwrap(AVAudioFormat(standardFormatWithSampleRate: 22_050, channels: 1))
+        var packets = try encodeTone(opusRate: 16_000)
+        // Invalid frame-count byte (zero frames) in an Opus code-3 packet.
+        packets[20] = Data([0xfb, 0])
+        var remaining = packets[...]
+        var samples: [Float] = []
+        let concealed = try OpusDecoder.decode(packetCount: packets.count, format: format,
+                                               nextPacket: { remaining.popFirst() }) { buffer in
+            let channel = try XCTUnwrap(buffer.floatChannelData?[0])
+            samples.append(contentsOf: UnsafeBufferPointer(start: channel, count: Int(buffer.frameLength)))
+        }
+        XCTAssertEqual(concealed, 1)
+        XCTAssertEqual(samples.count, packets.count * 441)
+        guard samples.count == packets.count * 441 else { return }
+        XCTAssertTrue(samples[(20 * 441)..<(21 * 441)].allSatisfy { $0 == 0 })
+        XCTAssertTrue(samples[(22 * 441)..<(25 * 441)].contains { abs($0) > 0.02 })
+    }
+
+    func testCachedExportRetainsConcealmentCount() throws {
+        let rig = try SyntheticArchive()
+        defer { rig.close() }
+        try rig.capture(1, packets: Array(repeating: SyntheticArchive.packet, count: 4))
+        let index = try RecordingIndex(archive: rig.archive, derivedRoot: rig.derivedRoot)
+        let recording = try XCTUnwrap(index.refresh().recordings.first)
+        let first = try index.cachedExport(recording, filenameSuffix: ".fixture") { url in
+            try Data([1, 2, 3]).write(to: url)
+            return 1
+        }
+        let cached = try index.cachedExport(recording, filenameSuffix: ".fixture") { _ in
+            XCTFail("Expected the published file and its concealment count")
+            return 0
+        }
+        XCTAssertEqual(cached, first)
+        XCTAssertEqual(cached.concealedPackets, 1)
     }
 
     func testOggUsesOriginalPacketsFromCoreGoldenFixture() throws {

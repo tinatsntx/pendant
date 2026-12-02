@@ -18,11 +18,22 @@ public struct RecordingIndex: Sendable {
     /// Uses the caller's open archive. The derived directory is created on demand.
     /// The maximum gap is measured between consecutive page timestamps in seconds.
     public init(archive: Archive, derivedRoot: URL, maximumGap: TimeInterval = 30) throws {
-        guard archive.root.isFileURL, derivedRoot.isFileURL, maximumGap.isFinite, maximumGap >= 0 else {
+        try self.init(source: LedgerReader(archive), derivedRoot: derivedRoot, maximumGap: maximumGap)
+    }
+
+    // Capture only the archive's read-only bridge for the UI's background indexing task.
+    package static func loader(archive: Archive, derivedRoot: URL,
+                               maximumGap: TimeInterval) -> @Sendable () throws -> RecordingIndex {
+        let source = LedgerReader(archive)
+        return { try RecordingIndex(source: source, derivedRoot: derivedRoot, maximumGap: maximumGap) }
+    }
+
+    private init(source: LedgerReader, derivedRoot: URL, maximumGap: TimeInterval) throws {
+        guard source.root.isFileURL, derivedRoot.isFileURL, maximumGap.isFinite, maximumGap >= 0 else {
             throw CocoaError(.fileWriteInvalidFileName)
         }
-        self.source = LedgerReader(archive)
-        self.pages = ArchivePages(root: archive.root.resolvingSymlinksInPath().standardizedFileURL)
+        self.source = source
+        self.pages = ArchivePages(root: source.root.resolvingSymlinksInPath().standardizedFileURL)
         self.derivedRoot = derivedRoot.standardizedFileURL
         self.maximumGap = maximumGap
         _ = try workingDirectory()
@@ -116,6 +127,7 @@ public struct RecordingIndex: Sendable {
 // The archive owner controls the lifetime of the open ledger.
 private final class LedgerReader: @unchecked Sendable {
     private let archive: Archive
+    var root: URL { archive.root }
 
     init(_ archive: Archive) { self.archive = archive }
 

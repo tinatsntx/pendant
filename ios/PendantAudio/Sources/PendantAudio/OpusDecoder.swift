@@ -13,92 +13,124 @@ enum OpusDecoder {
         return AVAudioFormat(streamDescription: &stream)
     }
 
-    /// Keep one converter for the whole run so inter-packet state survives page boundaries.
-    static func decode(packetCount: Int, format: AVAudioFormat, nextPacket: @escaping () throws -> Data?,
-                       write: (AVAudioPCMBuffer) throws -> Void) throws {
+    /// Healthy packets share converter state, including across page boundaries.
+    /// The result counts source packets replaced with 20 ms of PCM silence.
+    @discardableResult
+    static func decode(packetCount: Int, format: AVAudioFormat, nextPacket: () throws -> Data?,
+                       write: (AVAudioPCMBuffer) throws -> Void) throws -> Int {
         guard let inputFormat = inputFormat(),
               let converter = AVAudioConverter(from: inputFormat, to: format),
-              let output = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 8_192) else {
-            throw AudioError.codecUnavailable
-        }
-        let input = PacketInput(format: inputFormat, count: packetCount, nextPacket: nextPacket)
-        let expected = Int((Double(packetCount) * format.sampleRate / Double(PendantOpus.packetsPerSecond)).rounded())
-        var written = 0
-        while true {
-            try Task.checkCancellation()
-            var error: NSError?
-            let status = converter.convert(to: output, error: &error) { _, status in
-                input.fill(status)
-            }
-            if let failure = input.failure { throw failure }
-            if let error { throw error }
-            let length = Int(output.frameLength)
-            let keep = min(length, expected - written)
+              let output = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 8_192),
+              let samples = output.floatChannelData?[0] else { throw AudioError.codecUnavailable }
+        let input = PacketInput(format: inputFormat)
+        var budget = PCMFrameBudget(packetCount: packetCount,
+                                    framesPerPacket: Int(format.sampleRate) / PendantOpus.packetsPerSecond)
+
+        func writeOutput(through packets: Int) throws {
+            let keep = budget.take(Int(output.frameLength), through: packets)
             if keep > 0 {
                 output.frameLength = AVAudioFrameCount(keep)
                 try write(output)
-                written += keep
-            }
-            switch status {
-            case .endOfStream:
-                guard input.consumed == packetCount, written == expected else { throw AudioError.decodingFailed }
-                return
-            case .haveData where length > 0:
-                continue
-            default:
-                throw AudioError.decodingFailed
             }
         }
-    }
 
-    // The converter pulls input synchronously during convert. This state and its buffer
-    // belong to one decoding call and are never shared by different converters.
-    private final class PacketInput: @unchecked Sendable {
-        private let buffer: AVAudioCompressedBuffer
-        private let count: Int
-        private let nextPacket: () throws -> Data?
-        private var sentTail = false
-        private(set) var consumed = 0
-        private(set) var failure: (any Error)?
-
-        init(format: AVAudioFormat, count: Int, nextPacket: @escaping () throws -> Data?) {
-            buffer = AVAudioCompressedBuffer(format: format, packetCapacity: 1, maximumPacketSize: 1_275)
-            self.count = count
-            self.nextPacket = nextPacket
+        func pad(through packets: Int) throws {
+            while budget.missingFrames(through: packets) > 0 {
+                try Task.checkCancellation()
+                let count = budget.take(Int(output.frameCapacity), through: packets)
+                samples.update(repeating: 0, count: count)
+                output.frameLength = AVAudioFrameCount(count)
+                try write(output)
+            }
         }
 
-        func fill(_ status: UnsafeMutablePointer<AVAudioConverterInputStatus>) -> AVAudioCompressedBuffer? {
-            status.pointee = .endOfStream
-            guard failure == nil else { return nil }
-            do {
-                let packet: Data
-                if consumed < count {
-                    guard let data = try nextPacket(), (1...buffer.maximumPacketSize).contains(data.count) else {
-                        throw AudioError.decodingFailed
-                    }
-                    packet = data
-                    consumed += 1
-                } else if !sentTail {
-                    // Apple holds back a short tail at end of input. Feed the standard 20 ms
-                    // silence packet used by PendantCoreTests and trim to the archive duration.
-                    sentTail = true
-                    packet = Data([0xf8, 0xff, 0xfe])
-                } else {
+        // Offer just one packet, then signal temporary input starvation. This makes a
+        // rejection attributable to a source packet without reopening the healthy stream.
+        func convertPacket(_ packet: Data, through packets: Int) throws -> Bool {
+            guard try input.load(packet) else { return false }
+            repeat {
+                try Task.checkCancellation()
+                output.frameLength = 0
+                var error: NSError?
+                let status = converter.convert(to: output, error: &error) { _, status in input.pull(status) }
+                guard error == nil, status == .inputRanDry || status == .haveData else { return false }
+                if input.pending && (status == .inputRanDry || output.frameLength == 0) { return false }
+                try writeOutput(through: packets)
+                if input.pending && budget.missingFrames(through: packets) == 0 { return false }
+            } while input.pending
+            return true
+        }
+
+        func finishRun(through packets: Int) throws {
+            // SRC/decoder delay varies. Supply a bounded tail, then ask for any remaining
+            // frames at EOF. Synthetic tail packets never count toward the source duration.
+            let silence = Data([0xf8, 0xff, 0xfe])
+            for _ in 0..<8 {
+                if budget.missingFrames(through: packets) == 0 { break }
+                if try !convertPacket(silence, through: packets) { break }
+            }
+            while budget.missingFrames(through: packets) > 0 {
+                try Task.checkCancellation()
+                output.frameLength = 0
+                var error: NSError?
+                let status = converter.convert(to: output, error: &error) { _, status in
+                    status.pointee = .endOfStream
                     return nil
                 }
-                guard let description = buffer.packetDescriptions else { throw AudioError.codecUnavailable }
-                packet.copyBytes(to: buffer.data.assumingMemoryBound(to: UInt8.self), count: packet.count)
-                buffer.byteLength = UInt32(packet.count)
-                buffer.packetCount = 1
-                description.pointee = AudioStreamPacketDescription(
-                    mStartOffset: 0, mVariableFramesInPacket: 0, mDataByteSize: UInt32(packet.count)
-                )
-                status.pointee = .haveData
-                return buffer
-            } catch {
-                failure = error
+                if status == .error || error != nil { break }
+                let length = output.frameLength
+                try writeOutput(through: packets)
+                if status != .haveData || length == 0 { break }
+            }
+            try pad(through: packets)
+        }
+
+        for offset in 0..<packetCount {
+            try Task.checkCancellation()
+            guard let packet = try nextPacket() else { throw AudioError.decodingFailed }
+            if try !convertPacket(packet, through: offset + 1) {
+                guard budget.recordLoss() else { throw AudioError.tooManyDamagedPackets }
+                // Drain the healthy prefix if this converter can still supply it. Then
+                // silence the rejected packet's entire slot before starting the next run.
+                try finishRun(through: offset)
+                try pad(through: offset + 1)
+                converter.reset()
+            }
+        }
+        try finishRun(through: packetCount)
+        return budget.concealedPackets
+    }
+
+    // The input block is called synchronously. Each decoding call owns one buffer.
+    private final class PacketInput: @unchecked Sendable {
+        private let buffer: AVAudioCompressedBuffer
+        private(set) var pending = false
+
+        init(format: AVAudioFormat) {
+            buffer = AVAudioCompressedBuffer(format: format, packetCapacity: 1, maximumPacketSize: 1_275)
+        }
+
+        func load(_ data: Data) throws -> Bool {
+            guard (1...buffer.maximumPacketSize).contains(data.count) else { return false }
+            guard let description = buffer.packetDescriptions else { throw AudioError.codecUnavailable }
+            data.copyBytes(to: buffer.data.assumingMemoryBound(to: UInt8.self), count: data.count)
+            buffer.byteLength = UInt32(data.count)
+            buffer.packetCount = 1
+            description.pointee = AudioStreamPacketDescription(
+                mStartOffset: 0, mVariableFramesInPacket: 0, mDataByteSize: UInt32(data.count)
+            )
+            pending = true
+            return true
+        }
+
+        func pull(_ status: UnsafeMutablePointer<AVAudioConverterInputStatus>) -> AVAudioCompressedBuffer? {
+            guard pending else {
+                status.pointee = .noDataNow
                 return nil
             }
+            pending = false
+            status.pointee = .haveData
+            return buffer
         }
     }
 }

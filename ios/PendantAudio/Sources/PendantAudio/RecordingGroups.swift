@@ -19,9 +19,8 @@ struct RecordingGroups {
     private var scope: PageScope?
     private var previousIndex: UInt32?
     private var previousTime: UInt64?
-    private var start: Date = .distantPast
     private var slices: [PageSlice] = []
-    private var packetCount = 0
+    private var clock = RecordingClock(packetsPerSecond: PendantOpus.packetsPerSecond)
 
     init(root: URL, maximumGap: TimeInterval) {
         self.root = root
@@ -58,7 +57,7 @@ struct RecordingGroups {
         let pageStart = Date(timeIntervalSince1970: Double(timestamp) / 1_000)
         if let previousTime,
            timestamp < previousTime || Double(timestamp - previousTime) / 1_000 > maximumGap ||
-           pageStart.timeIntervalSince(start) >= PendantOpus.maximumDuration {
+           pageStart.timeIntervalSince(clock.start) >= PendantOpus.maximumDuration {
             endRecording()
         }
         if !pendingIssues.isEmpty {
@@ -69,15 +68,13 @@ struct RecordingGroups {
 
         var offset = 0
         while offset < count {
-            if slices.isEmpty {
-                start = pageStart.addingTimeInterval(Double(offset) * PendantOpus.packetDuration)
-            }
-            let length = min(maximumPackets - packetCount, count - offset)
-            slices.append(PageSlice(entry: entry, packets: offset..<(offset + length)))
-            packetCount += length
+            let length = min(maximumPackets - clock.packetCount, count - offset)
+            let packets = offset..<(offset + length)
+            slices.append(PageSlice(entry: entry, packets: packets))
+            clock.append(pageStart: pageStart, packets: packets)
             offset += length
             previousTime = timestamp
-            if packetCount == maximumPackets { endRecording() }
+            if clock.packetCount == maximumPackets { endRecording() }
         }
     }
 
@@ -96,11 +93,11 @@ struct RecordingGroups {
 
     private mutating func endRecording() {
         guard let scope, !slices.isEmpty else { return }
-        recordings.append(Recording(scope: scope, start: start, issues: currentIssues,
-                                    archiveRoot: root, slices: slices, packetCount: packetCount))
+        recordings.append(Recording(scope: scope, issues: currentIssues,
+                                    archiveRoot: root, slices: slices, clock: clock))
         currentIssues.removeAll()
         slices.removeAll()
-        packetCount = 0
+        clock = RecordingClock(packetsPerSecond: PendantOpus.packetsPerSecond)
         previousTime = nil
     }
 
