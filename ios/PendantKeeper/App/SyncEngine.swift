@@ -1251,8 +1251,8 @@ final class SyncEngine {
         result.missingRanges = PageGap(first: current.window.oldest, last: current.window.newest).removing(covered)
         do { try commit(result, covered: covered) }
         catch { end("The sync stopped cleanly but its record could not be saved (\(error))."); return }
-        verified = complete
-        if complete { maintenanceDue = true }
+        verified = result.isClean
+        if verified { maintenanceDue = true }
         lastOutcome = result
         outstanding = journal.outstanding ?? []
         var text = complete
@@ -1265,9 +1265,7 @@ final class SyncEngine {
             endingBatch = nil
             let witness = stoppedWitness
             stoppedWitness = nil
-            let clean = complete && current.conflicts == 0 && current.unverified == 0 &&
-                current.malformedNotifications == 0 && current.outsideWindow == 0
-            guard clean, let witness, link.failure == nil, let freeing else {
+            guard verified, let witness, link.failure == nil, let freeing else {
                 end(text)
                 return
             }

@@ -1601,6 +1601,53 @@ final class AutoSyncTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(h.engine.phase, .idle)
     }
 
+    func testAnomalousCompleteWindowsCannotQualifyOrMigrateIntoAutomaticSync() async throws {
+        let cases = [notification([page(1), page(1, stamp: 42)]), notification([scalar(5, 1)]),
+                     Data([0xff]), notification([page(3)])]
+        for anomaly in cases {
+            let services = AutomationSpy()
+            let h = try Harness(services: services)
+            defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+            h.engine.launch()
+            startSync(h, oldest: 1, newest: 2)
+            h.radio.send(.payload(anomaly))
+            deliver(h, [1, 2])
+            confirmStop(h)
+            XCTAssertEqual(h.engine.lastOutcome?.result, .complete)
+            XCTAssertEqual(h.engine.lastOutcome?.isClean, false)
+            h.engine.reloadJournal()
+            XCTAssertFalse(services.state.enabled)
+            XCTAssertFalse(services.state.qualified)
+            XCTAssertNil(services.state.lastVerified)
+            XCTAssertEqual(services.permissionRequests, 0)
+            XCTAssertEqual(h.engine.storageRevision, 0)
+        }
+    }
+
+    func testAutomaticAnomalyKeepsPreviousVerificationAndIncreasesBackoff() async throws {
+        let services = AutomationSpy()
+        let h = try Harness(services: services)
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        h.engine.launch()
+        startSync(h, oldest: 1, newest: 1)
+        deliver(h, [1])
+        confirmStop(h)
+        let prior = try XCTUnwrap(services.state.lastVerified)
+        h.engine.automation?.failed(now: prior)
+        h.clock.date += 301
+        h.engine.wakeAutomatic(.foreground)
+        h.radio.send(.found(device, "Synthetic"))
+        h.radio.ready()
+        h.radio.send(.payload(status(oldest: 1, newest: 2, request: UInt32(h.radio.commands.count))))
+        deliver(h, [3, 1, 2])
+        confirmStop(h)
+        XCTAssertEqual(services.state.lastVerified, prior)
+        XCTAssertNil(services.state.lastAutomatic)
+        XCTAssertEqual(services.state.failures, 2)
+        XCTAssertEqual(services.state.retryAt, h.clock.date + 600)
+        XCTAssertEqual(h.engine.storageRevision, 1)
+    }
+
     func testRestoredMidBatchRequiresFreshOriginalThenStopFirst() async throws {
         let services = AutomationSpy()
         var h = try Harness(services: services)

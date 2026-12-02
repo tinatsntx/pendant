@@ -81,6 +81,10 @@ struct SyncOutcome: Codable, Equatable, Identifiable {
     var needsCoverageReconciliation: Bool?
     var missing = 0
     var note = ""
+
+    var isClean: Bool {
+        result == .complete && missing == 0 && conflicts == 0 && unverified == 0 && outsideWindow == 0
+    }
 }
 
 struct JournalEvent: Codable, Equatable {

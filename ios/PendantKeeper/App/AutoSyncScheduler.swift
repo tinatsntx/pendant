@@ -53,7 +53,7 @@ final class AutoSyncScheduler {
 
     func migrate(_ history: [SyncOutcome]) {
         // Before automation existed, every completed transfer was owner initiated.
-        guard !state.qualified, let last = history.last(where: { $0.result == .complete }) else { return }
+        guard !state.qualified, let last = history.last(where: \.isClean) else { return }
         var next = state
         next.qualified = true
         next.enabled = true
