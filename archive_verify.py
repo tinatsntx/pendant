@@ -283,6 +283,15 @@ def _new_entry(rel: str, kind: str) -> dict:
             "errors": [], "warnings": []}
 
 
+def keeper_evidence_error(rel: str, digest: str) -> str | None:
+    if not rel.startswith("evidence/"):
+        return None
+    match = re.fullmatch(r"evidence/(?:unverified|conflicts|quarantine)/[0-9]+-([0-9a-f]{64})\.page", rel)
+    if not match or match[1] != digest:
+        return "evidence bytes do not match the digest in the capture filename"
+    return None
+
+
 def scan_file(root: Path, path: Path, opts: argparse.Namespace,
               scratch: Path) -> list[dict]:
     rel = path.relative_to(root).as_posix()
@@ -295,6 +304,11 @@ def scan_file(root: Path, path: Path, opts: argparse.Namespace,
             size += len(chunk)
     entry["size"] = size
     entry["sha256"] = digest.hexdigest()
+    if rel.startswith(("evidence/unverified/", "evidence/conflicts/", "evidence/quarantine/")) or (
+            rel.startswith("evidence/") and (root / "export-manifest.json").is_file()):
+        problem = keeper_evidence_error(rel, entry["sha256"])
+        if problem:
+            entry["errors"].append(problem)
     if entry["kind"] != "zip":
         _check_content(entry, path, None, opts)
         return [entry]
@@ -529,12 +543,25 @@ def cmd_scan(opts: argparse.Namespace) -> int:
     finally:
         shutil.rmtree(scratch, ignore_errors=True)
     entries.sort(key=lambda e: e["path"])
+    keeper_manifest = root / "export-manifest.json"
+    if keeper_manifest.is_file():
+        manifest_entry = next(e for e in entries if e["path"] == keeper_manifest.name)
+        try:
+            records = json.loads(keeper_manifest.read_bytes())["files"]
+            expected = {record["path"]: record["sha256"] for record in records}
+            present = {e["path"]: e.get("sha256") for e in entries
+                       if "member_of" not in e and e["path"] != keeper_manifest.name}
+            if len(expected) != len(records) or expected != present:
+                manifest_entry["errors"].append("export manifest differs from the complete file inventory")
+        except (KeyError, TypeError, ValueError, OSError) as exc:
+            manifest_entry["errors"].append(f"unreadable export manifest: {exc}")
     status = write_report(out, root, entries, opts)
     print(f"{'PASS' if status == 0 else 'FAIL'}: report written to {out / 'report.md'}")
     return status
 
 
 def cmd_check_copy(opts: argparse.Namespace) -> int:
+    keeper = Path(opts.manifest).name == "export-manifest.json"
     manifest = json.loads(Path(opts.manifest).read_text(encoding="utf-8"))
     copy_root = Path(opts.copy_dir).resolve()
     expected = {e["path"]: e for e in manifest["files"] if "member_of" not in e}
@@ -551,7 +578,8 @@ def cmd_check_copy(opts: argparse.Namespace) -> int:
         with open(target, "rb") as fh:
             while chunk := fh.read(CHUNK):
                 digest.update(chunk)
-        if digest.hexdigest() == expected[rel].get("sha256"):
+        if (digest.hexdigest() == expected[rel].get("sha256")
+                and not (keeper and keeper_evidence_error(rel, digest.hexdigest()))):
             ok += 1
         else:
             changed.append(rel)
@@ -564,7 +592,7 @@ def cmd_check_copy(opts: argparse.Namespace) -> int:
     for label, items in (("MISSING", missing), ("CHANGED", changed), ("EXTRA", extra)):
         for rel in items:
             print(f"  {label}: {rel}")
-    failed = bool(missing or changed)
+    failed = bool(missing or changed or (keeper and set(extra) - {"export-manifest.json"}))
     print("PASS: copy matches the manifest" if not failed else "FAIL: copy does not match")
     return 1 if failed else 0
 

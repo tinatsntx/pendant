@@ -57,6 +57,23 @@ class OggCrcTest(unittest.TestCase):
         self.assertEqual(av.ogg_crc(b"123456789"), 0x89A1897F)
 
 
+def test_keeper_rejects_tampered_evidence_even_with_matching_export_manifest(tmp_path):
+    export = tmp_path / "export"
+    folder = export / "evidence" / "unverified"
+    folder.mkdir(parents=True)
+    original = b"synthetic capture"
+    path = folder / f"12-{hashlib.sha256(original).hexdigest()}.page"
+    path.write_bytes(b"altered synthetic capture")
+    manifest = export / "export-manifest.json"
+    manifest.write_text(json.dumps({"files": [{"path": path.relative_to(export).as_posix(),
+                                               "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}]}))
+    for args in (["scan", export, "--out", tmp_path / "report", "--no-decode"],
+                 ["check-copy", manifest, export]):
+        run = subprocess.run([sys.executable, av.__file__, *args], capture_output=True, text=True)
+        assert run.returncode == 1, run.stderr
+        assert "FAIL" in run.stdout
+
+
 class JsonTest(unittest.TestCase):
     def test_records_by_day(self):
         result = av.check_json(json.dumps(LIFELOGS).encode())
