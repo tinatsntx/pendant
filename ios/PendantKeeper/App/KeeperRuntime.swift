@@ -108,3 +108,23 @@ protocol KeeperFilePolicy: Sendable {
     func begin(expiration: @escaping @MainActor () -> Void)
     func end()
 }
+
+/// A charging task may yield its background assertion after cancellation even if
+/// recognition is slow to unwind. Its initial archive access must have ended first.
+@MainActor
+final class ChargingExpiration {
+    private var archiveReadFinished = false
+    private var graceElapsed = false
+    private var finish: (() -> Void)?
+
+    init(finish: @escaping () -> Void) { self.finish = finish }
+
+    func finishedReadingArchive() { archiveReadFinished = true; finishIfReady() }
+    func endedGracePeriod() { graceElapsed = true; finishIfReady() }
+
+    private func finishIfReady() {
+        guard archiveReadFinished, graceElapsed, let finish else { return }
+        self.finish = nil
+        finish()
+    }
+}

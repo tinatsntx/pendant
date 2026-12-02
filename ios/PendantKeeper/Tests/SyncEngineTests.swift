@@ -1476,6 +1476,18 @@ final class SyncEngineTests: XCTestCase, @unchecked Sendable {
 
 @MainActor
 final class AutoSyncTests: XCTestCase, @unchecked Sendable {
+    func testChargingExpirationWaitsForBothArchiveReleaseAndGraceInEitherOrder() async {
+        for readFirst in [true, false] {
+            var completions = 0
+            let expiration = ChargingExpiration { completions += 1 }
+            if readFirst { expiration.finishedReadingArchive() } else { expiration.endedGracePeriod() }
+            XCTAssertEqual(completions, 0)
+            expiration.endedGracePeriod()
+            expiration.finishedReadingArchive()
+            XCTAssertEqual(completions, 1)
+        }
+    }
+
     private func snapshot(free: UInt64 = 100, newest: UInt32 = 2) throws -> TrialStorageSnapshot {
         try TrialStorageSnapshot(payload: status(oldest: 1, newest: newest, request: 1, free: free, total: 100))
     }

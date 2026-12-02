@@ -30,15 +30,17 @@ final class KeeperAutoTranscription {
     }
 
     /// Cancel the enclosing task from the BGProcessingTask expiration handler.
-    func runCharging(deadline: Date) async throws {
+    func runCharging(deadline: Date, expiration: ChargingExpiration) async throws {
         guard !running else { throw TranscriptionWorkError.alreadyRunning }
         running = true
         defer { running = false }
         do {
             try await withTranscriptionDeadline(deadline) {
-                try await self.process(deadline: deadline)
+                try await self.process(deadline: deadline, expiration: expiration)
             }
         } catch {
+            // The deadline group joins its children, including an in-flight index read.
+            expiration.finishedReadingArchive()
             // An inaccessible backlog can be retried. An exhausted one needs a new revision.
             if (try? await queue.needsCharging()) != false {
                 do { try requestCharging() }
@@ -48,8 +50,11 @@ final class KeeperAutoTranscription {
         }
     }
 
-    private func process(deadline: Date) async throws {
+    private func process(deadline: Date, expiration: ChargingExpiration) async throws {
         let snapshot = try await refresh()
+        // All later input is a local file read. Neither recognition nor summaries
+        // enter the archive or an NSFileCoordinator accessor.
+        expiration.finishedReadingArchive()
         let recordings = snapshot.recordings.map(Self.input)
         let byID = Dictionary(uniqueKeysWithValues: snapshot.recordings.map { ($0.id, $0) })
         let index = media.index

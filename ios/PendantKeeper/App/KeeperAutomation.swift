@@ -58,17 +58,19 @@ final class KeeperAutomation {
         if let archive { schedule(in: archive) }
     }
 
-    func onChargingProcessing(engine: SyncEngine, deadline: Date) async throws {
+    func onChargingProcessing(engine: SyncEngine, deadline: Date, expiration: ChargingExpiration) async throws {
         let coordinator: KeeperAutoTranscription
         do {
             let library = try await withTranscriptionDeadline(deadline) { try await engine.archiveForProcessing() }
             try Task.checkCancellation()
             coordinator = try self.coordinator(for: library)
         } catch {
-            try requestCharging()
+            expiration.finishedReadingArchive()
+            do { try requestCharging() }
+            catch { NSLog("Keeper could not reschedule transcription: %@", error.localizedDescription) }
             throw error
         }
-        try await coordinator.runCharging(deadline: deadline)
+        try await coordinator.runCharging(deadline: deadline, expiration: expiration)
     }
 }
 
@@ -130,14 +132,18 @@ final class IPhoneAutomation: KeeperAutomationServices {
                 guard let task = task as? BGProcessingTask else { task.setTaskCompleted(success: false); return }
                 self.processingQueued = false
                 let completion = TaskCompletion(task)
+                let expiration = ChargingExpiration { completion.finish(false) }
                 let deadline = Date(timeIntervalSinceNow: 5 * 60)
                 let job = Task { @MainActor in
                     do {
-                        try await automation.onChargingProcessing(engine: engine, deadline: deadline)
+                        try await automation.onChargingProcessing(engine: engine, deadline: deadline, expiration: expiration)
                         completion.finish(!Task.isCancelled)
                     } catch { completion.finish(false) }
                 }
-                task.expirationHandler = { job.cancel() }
+                task.expirationHandler = {
+                    job.cancel()
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { expiration.endedGracePeriod() }
+                }
             }
         }
         scheduler.register(forTaskWithIdentifier: storageID, using: .main) { task in
@@ -190,8 +196,12 @@ final class IPhoneAutomation: KeeperAutomationServices {
         let request = BGProcessingTaskRequest(identifier: processingID)
         request.requiresExternalPower = true
         request.requiresNetworkConnectivity = false
-        try BGTaskScheduler.shared.submit(request)
-        processingQueued = true
+        do {
+            try BGTaskScheduler.shared.submit(request)
+            processingQueued = true
+        } catch let error as BGTaskScheduler.Error where error.code == .unavailable {
+            NSLog("Keeper charging transcription scheduling unavailable: %@", error.localizedDescription)
+        }
     }
 
     func requestNotifications() {
