@@ -676,9 +676,17 @@ final class RecoveryTests: XCTestCase {
         let entry = try XCTUnwrap(initial.entries.first)
         let seed = ExportReceipt.start(current, first: 0, last: 0)
         let rangeHash = ExportReceipt.extend(seed, index: 0, sha256: entry.sha256)
-        try initial.importReceipt(.init(scope: current, firstIndex: 0, lastIndex: 0, rangeHash: rangeHash))
+        let legacy = ExportReceipt(version: 1, scope: current, firstIndex: 0, lastIndex: 0, rangeHash: rangeHash)
+        XCTAssertThrowsError(try initial.importReceipt(legacy))
         initial.close()
+        // Recreate the receipt and per-page hash left on disk by an M3 import.
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        let receiptBytes = try encoder.encode(legacy)
+        let receiptURL = root.appendingPathComponent("receipts/\(rangeHash).json")
+        try LocalFiles().writeOnce(receiptBytes, to: receiptURL)
         let proof = root.appendingPathComponent("receipts/pages/\(current.directoryName)/0.hash")
+        try LocalFiles().writeOnce(Data(entry.sha256.utf8), to: proof)
         XCTAssertEqual(try Data(contentsOf: proof), Data(entry.sha256.utf8))
         let damage = Data(repeating: 48, count: 64)
         try damage.write(to: proof)
@@ -686,6 +694,14 @@ final class RecoveryTests: XCTestCase {
         try assertOwnerRecoveryKeepsFault(root: root, backup: nil)
         XCTAssertEqual(try Data(contentsOf: proof), damage)
         XCTAssertEqual(try Data(contentsOf: root.appendingPathComponent(entry.rawPath)), synthetic(0))
+        try Data(entry.sha256.utf8).write(to: proof)
+        let recovered = try Archive(root: root, backupRoot: nil, decodeVerified: { _, _ in true })
+        try recovered.recoverRawLayoutMarker()
+        XCTAssertEqual(recovered.state, .ready)
+        XCTAssertEqual(try Data(contentsOf: receiptURL), receiptBytes)
+        let boundary = recovered.reverifyBoundary(scope: current, oldest: 0, newest: 0)
+        XCTAssertEqual(boundary.blockedBy, .backupUnavailable(0))
+        XCTAssertNil(boundary.token)
     }
 
     private func assertOwnerRecoveryKeepsFault(root: URL, backup: URL?,

@@ -144,6 +144,9 @@ the exact snapshot is intact and will be kept through reconciliation. The
 pending journal records that attestation. Trial authorization requires version
 4. Version 2 imports support legacy read-back. Existing version 3 journals
 can only be reconciled with live read-back or abandoned.
+During raw-layout repair, the archive checks any per-page hashes left by a
+version 1 import against the ledger. A mismatch keeps the archive faulted.
+These legacy hashes cannot authorize an ACK.
 
 ```text
 raw/YYYY-MM-DD/d<length>-<device>-s<session>-e<epoch>/<index>.page

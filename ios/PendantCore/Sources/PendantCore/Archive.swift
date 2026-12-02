@@ -383,7 +383,15 @@ public final class Archive {
         }
         try ledger.forEachEntry { entry in
             _ = try self.readVerified(entry, in: self.root)
-            if verifySecondCopies { _ = try self.secondCopyVerified(entry) }
+            if verifySecondCopies {
+                _ = try self.secondCopyVerified(entry)
+                // M3 persisted these per-page hashes. Check their integrity during repair only.
+                let proof = self.root.appendingPathComponent("receipts/pages/\(entry.scope.directoryName)/\(entry.index).hash")
+                if try LocalFiles.exists(proof) {
+                    guard try self.fileType(proof) == .typeRegular,
+                          try self.files.read(proof) == Data(entry.sha256.utf8) else { throw CoreError.corruptLedger }
+                }
+            }
             let route = self.routeURL(scopeDirectory: entry.scope.directoryName, index: entry.index)
             if try !LocalFiles.exists(route) { try self.files.writeOnce(Data(entry.rawPath.utf8), to: route) }
         }
