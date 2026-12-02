@@ -1967,6 +1967,32 @@ private final class StorageSyncFixture {
 
 @MainActor
 final class StorageSyncIntegrationTests: XCTestCase {
+    func testDisconnectDefersSyncAndReconciliationUntilFreeingJobUnwinds() async throws {
+        for submitted in [false, true] {
+            let f = try StorageSyncFixture()
+            defer { f.h.close(); try? FileManager.default.removeItem(at: f.h.root) }
+            let engine = f.h.engine
+            try await f.initialSync()
+            let request = try await f.reachPrewrite(oldest: 1, trial: true)
+            if submitted {
+                f.h.radio.send(.statusWritten(request))
+                f.reply(oldest: 1)
+                try await f.until("pending write") { engine.storagePending }
+            }
+            let lookups = f.h.radio.lookups.count
+            f.h.radio.drop()
+            XCTAssertEqual(engine.phase, .idle)
+            XCTAssertFalse(engine.canSync)
+            engine.syncNow()
+            engine.wakeAutomatic(.foreground)
+            XCTAssertEqual(f.h.radio.lookups.count, lookups)
+            try await f.until("queued wake") { engine.phase == .finding }
+            XCTAssertEqual(f.h.radio.lookups.count, lookups + 1)
+            XCTAssertEqual(f.h.radio.freshLookups.last, submitted)
+            XCTAssertEqual(f.writes, submitted ? [32] : [])
+        }
+    }
+
     func testMaintenanceExcludesDeletionThroughExpirationAndRefusesReservedConnection() async throws {
         let queue = BufferedWork()
         let f = try StorageSyncFixture(work: queue)

@@ -194,7 +194,8 @@ final class SyncEngine {
     var journalURL: URL { store.file }
     var isBusy: Bool { phase != .idle }
     var canSync: Bool {
-        phase == .idle && !maintainingStorage && journalProblem == nil && (recoveryNeeded || (archiveReady && protectedDataAvailable))
+        phase == .idle && activeFreeingJobs == 0 && !maintainingStorage && journalProblem == nil &&
+            (recoveryNeeded || (archiveReady && protectedDataAvailable))
     }
 
     // MARK: Journal
@@ -302,14 +303,14 @@ final class SyncEngine {
     }
 
     func stopInterruptedSync() {
-        guard phase == .idle, recoveryNeeded else { return }
+        guard phase == .idle, activeFreeingJobs == 0, recoveryNeeded else { return }
         automaticCleanupUsed = false
         begin(.cleanup(thenSync: false))
     }
 
     /// Status only, no stop command: for when a stop write could not be confirmed.
     func checkOnFreshConnection() {
-        guard phase == .idle, recoveryNeeded else { return }
+        guard phase == .idle, activeFreeingJobs == 0, recoveryNeeded else { return }
         automaticCleanupUsed = false
         begin(.freshStatus)
     }
@@ -383,7 +384,7 @@ final class SyncEngine {
     }
 
     func wakeAutomatic(_ trigger: AutoSyncScheduler.Trigger) {
-        if maintainingStorage { pendingWake = trigger; return }
+        if activeFreeingJobs > 0 || maintainingStorage { pendingWake = trigger; return }
         if storagePending, !recoveryNeeded {
             if !isBusy, nextReconciliation.map({ $0 <= now() }) ?? true { _ = requestReconciliation() }
             return
@@ -411,7 +412,8 @@ final class SyncEngine {
         refreshCompletion = completion
         launch()
         wakeAutomatic(.refresh)
-        if attempt != .automatic, !(purpose == .reconcile && isBusy), !(archiveOpening && pendingWake != nil) { completeRefresh(true) }
+        let deferred = pendingWake != nil && (archiveOpening || activeFreeingJobs > 0 || maintainingStorage)
+        if attempt != .automatic, !(purpose == .reconcile && isBusy), !deferred { completeRefresh(true) }
     }
 
     func expireRefresh() {
@@ -429,7 +431,7 @@ final class SyncEngine {
     }
 
     private func configureAutomation() {
-        guard let automation, launched, !isBusy else { return }
+        guard let automation, launched, !isBusy, activeFreeingJobs == 0 else { return }
         autoTimer?.cancel()
         autoTimer = nil
         let enabled = automation.state.enabled
@@ -513,6 +515,7 @@ final class SyncEngine {
             self.lockedCaptureReady = indexed && (state == .ready || state == .paused)
             self.diskFull = state == .faulted(.diskFull)
             if self.phase == .idle {
+                guard self.activeFreeingJobs == 0 else { return }
                 if self.reconciliationRequested && self.beginReconciliationIfReady() { return }
                 self.startDueMaintenance()
                 if self.maintainingStorage { return }
@@ -714,7 +717,7 @@ final class SyncEngine {
     }
 
     private func beginReconciliationIfReady() -> Bool {
-        guard phase == .idle, !maintainingStorage, storagePending, freeingAvailable, !recoveryNeeded, journalProblem == nil, archiveReady,
+        guard phase == .idle, activeFreeingJobs == 0, !maintainingStorage, storagePending, freeingAvailable, !recoveryNeeded, journalProblem == nil, archiveReady,
               protectedDataAvailable, !exporting, let scope = freeing?.pendingScope,
               UUID(uuidString: scope.device) != nil else { return false }
         reconciliationRequested = false
@@ -748,7 +751,12 @@ final class SyncEngine {
             guard let self else { return }
             defer {
                 self.activeFreeingJobs -= 1
-                self.startDueMaintenance()
+                if self.activeFreeingJobs == 0 {
+                    self.refreshFreeingState()
+                    self.configureAutomation()
+                    self.startDueMaintenance()
+                    self.refreshSummary()
+                }
             }
             let priorNotice = self.storageFreeingNotice
             do {
@@ -1388,6 +1396,7 @@ final class SyncEngine {
         connection = UUID()
         radio.event = nil
         phase = .idle
+        guard activeFreeingJobs == 0 else { return }
         configureAutomation()
         startDueMaintenance()
         refreshSummary()
