@@ -9,6 +9,34 @@ final class CaptureFaultReplayTests: XCTestCase {
     private let device = "synthetic-pendant"
     private let day = "2026-01-01"
 
+    func testInterleavedFragmentGroupsKeepDuplicatesAndConflictsScoped() throws {
+        let sandbox = try makeReplaySandbox()
+        defer { try? FileManager.default.removeItem(at: sandbox) }
+        let archive = try openReplayArchive(in: sandbox)
+        defer { archive.close() }
+        let scope = try makeScope()
+        var replay = NotificationReplay(archive: archive, device: device, day: day, expected: [0, 1, 2])
+        let a = notifications(synthetic(0), message: 100, count: 4)
+        let b = notifications(synthetic(1), message: 101, count: 4)
+        let c = notifications(synthetic(2), message: 102, count: 4)
+        var changed = c[2]
+        changed[changed.count - 1] ^= 1
+        for packet in [a[2], b[3], c[2], a[0], b[1], a[2], b[3], b[0]] {
+            XCTAssertTrue(try replay.receive(packet).isEmpty)
+        }
+        XCTAssertThrowsError(try replay.receive(changed)) { XCTAssertEqual($0 as? CoreError, .conflict) }
+        XCTAssertThrowsError(try replay.receive(c[0])) { XCTAssertEqual($0 as? CoreError, .conflict) }
+        XCTAssertEqual(try replay.receive(b[2]), [.store(scope, 1)])
+        // A trailing duplicate arrives after publication. Completing its second
+        // group replays the same identity without adding a second ledger row.
+        XCTAssertTrue(try replay.receive(b[2]).isEmpty)
+        XCTAssertTrue(try replay.receive(a[3]).isEmpty)
+        XCTAssertEqual(try replay.receive(a[1]), [.store(scope, 0)])
+        XCTAssertEqual(try [b[0], b[3], b[1]].flatMap { try replay.receive($0) }, [.store(scope, 1)])
+        XCTAssertEqual(try verifiedHashes(archive, scope: scope), [0: SHA256.hex(synthetic(0)), 1: SHA256.hex(synthetic(1))])
+        assertBoundary(archive, scope: scope, oldest: 0, newest: 2, through: 1, blockedBy: .missing(2))
+    }
+
     func testNotificationReplayKeepsTheBoundaryBehindGapsAndUnsafePages() throws {
         let sandbox = try makeReplaySandbox()
         defer { try? FileManager.default.removeItem(at: sandbox) }
@@ -78,7 +106,31 @@ final class CaptureFaultReplayTests: XCTestCase {
                 crash(at: rawCopiesStarted == 1 ? .primary(stage) : .backup(stage))
             }
         }
-        let archive = try openReplayArchive(in: sandbox, local: local)
+        let files = TestFiles(base: local)
+        let archive = try openReplayArchive(in: sandbox, local: local, files: files)
+        if environment["PENDANT_REPLAY_PREFIX"] == "1" {
+            // This process owns the active writer from the first row until SIGKILL.
+            let scope = try makeScope()
+            for prior in 0..<index {
+                try archive.capture(storageBuffer: synthetic(prior), scope: scope, index: prior, day: day)
+            }
+        }
+        if fault == .tornAppend {
+            files.interceptAppend = { row, handle in
+                try handle.write(contentsOf: row.prefix(row.count / 2))
+                crash(at: .tornAppend)
+            }
+        }
+        // DurableFiles exposes the edges of route and lookup writes. LocalFiles has
+        // no mid-write or mid-rename hook for ledger/locations or ledger/index.
+        files.fail = { operation, url in
+            if operation == "write", url.pathExtension == "path" { crash(at: .beforeRoute) }
+            if operation == "write", url.path.contains("/ledger/index/") { crash(at: .beforeIndex) }
+        }
+        files.after = { operation, url in
+            if operation == "write", url.pathExtension == "path" { crash(at: .afterRoute) }
+            if operation == "write", url.path.contains("/ledger/index/") { crash(at: .afterIndex) }
+        }
         var replay = NotificationReplay(archive: archive, device: device, day: captureDay, expected: [index])
         for packet in notifications(synthetic(index, session: session, timestamp: timestamp), message: UInt64(index), count: 8).reversed() {
             _ = try replay.receive(packet, stage: crash)
@@ -87,6 +139,36 @@ final class CaptureFaultReplayTests: XCTestCase {
             crash(at: .export($0))
         })
         XCTFail("Crash hook did not fire at \(fault)")
+    }
+
+    func testKilledWriterRecoversLargeUnsealedSegmentAndPreservesTornAppend() throws {
+        let sandbox = try makeReplaySandbox()
+        defer { try? FileManager.default.removeItem(at: sandbox) }
+        let index: UInt32 = 1_100
+        try killReplayWriter(in: sandbox, at: .tornAppend, index: index, writePrefix: true)
+        let ledger = sandbox.appendingPathComponent("primary/ledger")
+        let logs = try FileManager.default.contentsOfDirectory(at: ledger, includingPropertiesForKeys: nil)
+            .filter { $0.pathExtension == "jsonl" }
+        XCTAssertEqual(logs.count, 1)
+        let log = try XCTUnwrap(logs.first)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: log.appendingPathExtension("sealed").path))
+        let bytes = try Data(contentsOf: log)
+        XCTAssertEqual(bytes.filter { $0 == 10 }.count, Int(index))
+        let torn = Data(bytes.suffix(from: try XCTUnwrap(bytes.lastIndex(of: 10)) + 1))
+        XCTAssertTrue(torn.starts(with: Data("{".utf8)))
+        let scope = try makeScope()
+        for attempt in 0..<2 {
+            let archive = try openReplayArchive(in: sandbox)
+            let evidence = archive.root.appendingPathComponent("recovery/ledger/\(log.lastPathComponent).torn")
+            XCTAssertEqual(try Data(contentsOf: evidence), torn)
+            if attempt == 0 {
+                assertBoundary(archive, scope: scope, oldest: 0, newest: index,
+                               through: index - 1, blockedBy: .missing(index))
+                try archive.capture(storageBuffer: synthetic(index), scope: scope, index: index, day: day)
+            }
+            XCTAssertEqual(archive.reverifyBoundary(scope: scope, oldest: 0, newest: index).token?.upTo, index)
+            archive.close()
+        }
     }
 
     func testCaptureAndFixtureExportCrashesReopenWithoutAdvancingPastUnverifiedPages() throws {
@@ -249,7 +331,8 @@ func openReplayArchive(in sandbox: URL, local: LocalFiles = LocalFiles(protectio
 
 #if os(Linux)
 func killReplayWriter(in sandbox: URL, at fault: ReplayFault, index: UInt32 = 1, session: UInt32 = 7,
-                      day: String = "2026-01-01", timestamp: UInt64 = 1_750_000_000_000) throws {
+                      day: String = "2026-01-01", timestamp: UInt64 = 1_750_000_000_000,
+                      writePrefix: Bool = false) throws {
     let child = Process()
     child.executableURL = URL(fileURLWithPath: CommandLine.arguments[0])
     child.arguments = ["PendantCoreTests.CaptureFaultReplayTests/testCrashChild"]
@@ -258,6 +341,7 @@ func killReplayWriter(in sandbox: URL, at fault: ReplayFault, index: UInt32 = 1,
         "PENDANT_REPLAY_FAULT": String(try XCTUnwrap(ReplayFault.allCases.firstIndex(of: fault))),
         "PENDANT_REPLAY_INDEX": String(index), "PENDANT_REPLAY_SESSION": String(session),
         "PENDANT_REPLAY_DAY": day, "PENDANT_REPLAY_TIMESTAMP": String(timestamp),
+        "PENDANT_REPLAY_PREFIX": writePrefix ? "1" : "0",
     ]
     child.standardOutput = FileHandle.nullDevice
     try child.run()
@@ -318,20 +402,22 @@ struct NotificationReplay {
 }
 
 enum ReplayFault: Equatable, CaseIterable {
+    case beforeRoute, afterRoute, beforeIndex, afterIndex, tornAppend
     case fragmentBuffered, received, primary(LocalFiles.Stage), backup(LocalFiles.Stage)
     case ledger(LocalFiles.Stage), committed, export(ReplayExportStage)
 
     static let allCases: [Self] = {
         let rawStages = LocalFiles.Stage.allCases.filter { $0 != .ledgerWritten && $0 != .ledgerSynced }
-        return [.fragmentBuffered, .received] + rawStages.map(Self.primary) + rawStages.map(Self.backup)
-            + [.ledger(.ledgerWritten), .ledger(.ledgerSynced), .committed] + ReplayExportStage.allCases.map(Self.export)
+        return [.fragmentBuffered, .received, .beforeRoute, .afterRoute] + rawStages.map(Self.primary) + rawStages.map(Self.backup)
+            + [.tornAppend, .ledger(.ledgerWritten), .ledger(.ledgerSynced), .beforeIndex, .afterIndex, .committed]
+            + ReplayExportStage.allCases.map(Self.export)
     }()
 
     var recoversLedgerRow: Bool {
         // A complete appended row can be synced and published by recovery even when
         // the process died before it published the lookup. Raw and backup preceded it.
         switch self {
-        case .ledger, .committed, .export: true
+        case .ledger, .beforeIndex, .afterIndex, .committed, .export: true
         default: false
         }
     }
@@ -340,10 +426,10 @@ enum ReplayFault: Equatable, CaseIterable {
 
     var placements: (primary: Placement, backup: Placement) {
         switch self {
-        case .fragmentBuffered, .received: (.absent, .absent)
+        case .fragmentBuffered, .received, .beforeRoute, .afterRoute: (.absent, .absent)
         case .primary(let stage): (Self.placement(at: stage), .absent)
         case .backup(let stage): (.published, Self.placement(at: stage))
-        case .ledger, .committed, .export: (.published, .published)
+        case .ledger, .beforeIndex, .afterIndex, .tornAppend, .committed, .export: (.published, .published)
         }
     }
 

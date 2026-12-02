@@ -31,9 +31,15 @@ final class TestFiles: DurableFiles {
     init(base: LocalFiles = LocalFiles()) { self.base = base }
     var fail: ((String, URL) throws -> Void)?
     var after: ((String, URL) throws -> Void)?
+    var interceptAppend: ((Data, FileHandle) throws -> Void)?
     func read(_ url: URL) throws -> Data { try fail?("read", url); return try base.read(url) }
     func writeOnce(_ bytes: Data, to url: URL) throws { try fail?("write", url); try base.writeOnce(bytes, to: url); try after?("write", url) }
-    func append(_ bytes: Data, through handle: FileHandle, at url: URL) throws { try fail?("append", url); try base.append(bytes, through: handle, at: url); try after?("append", url) }
+    func append(_ bytes: Data, through handle: FileHandle, at url: URL) throws {
+        try fail?("append", url)
+        try interceptAppend?(bytes, handle)
+        try base.append(bytes, through: handle, at: url)
+        try after?("append", url)
+    }
 }
 
 private final class Rig {
