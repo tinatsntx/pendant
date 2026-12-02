@@ -5,7 +5,7 @@ import PendantCore
 /// One pair of immutable documents per ledger route. iOS handles all transfers.
 struct ICloudRecordingStore: ArchiveCloudStore {
     static let containerIdentifier = "iCloud.com.tinatsntx.pendantkeeper"
-    private let manager = FileManager.default
+    private var manager: FileManager { .default }
 
     private var container: URL? {
         #if KEEPER_ICLOUD

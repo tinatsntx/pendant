@@ -9,11 +9,12 @@ private final class FlagFixture: BackupResourceFlags, @unchecked Sendable {
     var reject: URL?
 
     func setExcluded(_ excluded: Bool, at url: URL) throws {
-        if reject?.path == url.path { throw CoreError.storageFailure }
-        lock.withLock { values[url.path] = excluded }
+        let path = url.standardizedFileURL.path
+        if reject?.standardizedFileURL.path == path { throw CoreError.storageFailure }
+        lock.withLock { values[path] = excluded }
     }
 
-    func value(_ url: URL) -> Bool? { lock.withLock { values[url.path] } }
+    func value(_ url: URL) -> Bool? { lock.withLock { values[url.standardizedFileURL.path] } }
 }
 
 final class StorageFreeingFilePolicyTests: XCTestCase {

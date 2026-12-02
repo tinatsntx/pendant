@@ -50,7 +50,7 @@ struct SyncTab: View {
                 if let auto = engine.automation {
                     Section {
                         Toggle("Automatic sync: \(auto.state.enabled ? "On" : "Off")", isOn: Binding(
-                            get: { auto.state.enabled }, set: engine.setAutomaticEnabled))
+                            get: { auto.state.enabled }, set: { engine.setAutomaticEnabled($0) }))
                             .disabled(!auto.state.qualified)
                         if !auto.state.qualified {
                             Text("Complete a manual sync to turn on automatic sync.").font(.footnote)

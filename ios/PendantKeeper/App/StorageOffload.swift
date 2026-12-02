@@ -133,7 +133,7 @@ private struct DeletionJournalHolds {
         for child in children where child.pathExtension == "json" && child.lastPathComponent != "state.json" {
             if child.lastPathComponent.hasPrefix("review-") { continue } // Human-readable diagnostic only.
             guard snapshot != nil, let id = UUID(uuidString: child.deletingPathExtension().lastPathComponent),
-                  let bytes = try Self.read(child) else { throw CoreError.corruptLedger }
+                  let bytes = try Self.read(directory.appending(path: child.lastPathComponent)) else { throw CoreError.corruptLedger }
             let outcome = try Self.decode(Outcome.self, bytes)
             guard outcome.intent.id == id else { throw CoreError.corruptLedger }
             if !outcome.confirmed { held.append(outcome.intent) }
