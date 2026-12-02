@@ -13,7 +13,7 @@ Add the following entry to the **host app's** Info.plist.
 <string>Transcribe your Pendant recordings on this device so you can search and replay them.</string>
 ```
 
-The package reads existing files and needs only the speech-recognition usage description. It requests speech authorization when the user taps **Transcribe** or calls `transcribe` from another user-initiated action.
+The package reads existing files. The on-device analyzer on OS 26 transcribes them without a speech-recognition permission prompt. If transcription uses the legacy recognizer, the package checks its authorization and requests permission when needed. The legacy path selects an on-device-capable locale from Apple's supported list, preferring the requested locale, then a same-language equivalent, then US English.
 
 Create one shared `TranscriptStore` for a writable directory under the app's private storage. Choose the time zone for daily exports when creating the store. The default is the app's current time zone at initialization.
 
