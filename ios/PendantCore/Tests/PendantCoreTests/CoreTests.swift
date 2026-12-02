@@ -13,10 +13,11 @@ func hex(_ string: String) -> Data {
     return data
 }
 
-func synthetic(_ index: UInt32, session: UInt32 = 7, packet: Data? = nil) -> Data {
+func synthetic(_ index: UInt32, session: UInt32 = 7, packet: Data? = nil,
+               timestamp: UInt64 = 1_750_000_000_000) -> Data {
     let frame = packet ?? (Data([0xb8]) + Data(repeating: UInt8(index % 200), count: 39))
     let audio = Wire.bytes(4, frame) + Wire.integer(11, 1)
-    let page = Wire.integer(1, 1_750_000_000_000) + Wire.bytes(3, Wire.integer(1, 0) + Wire.bytes(2, audio))
+    let page = Wire.integer(1, timestamp) + Wire.bytes(3, Wire.integer(1, 0) + Wire.bytes(2, audio))
     return Wire.integer(2, UInt64(session)) + Wire.integer(4, UInt64(index)) + Wire.integer(5, UInt64(index)) + Wire.bytes(6, page)
 }
 
@@ -25,8 +26,9 @@ func fixture(_ name: String) throws -> [String: Any] {
     return try JSONSerialization.jsonObject(with: Data(contentsOf: url)) as! [String: Any]
 }
 
-private final class TestFiles: DurableFiles {
-    let base = LocalFiles()
+final class TestFiles: DurableFiles {
+    let base: LocalFiles
+    init(base: LocalFiles = LocalFiles()) { self.base = base }
     var fail: ((String, URL) throws -> Void)?
     var after: ((String, URL) throws -> Void)?
     func read(_ url: URL) throws -> Data { try fail?("read", url); return try base.read(url) }

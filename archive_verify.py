@@ -1,4 +1,4 @@
-"""Read-only verifier for a Limitless data export (JSON + Ogg Opus audio).
+"""Read-only verifier for Limitless data and Pendant Keeper USB exports.
 
 The export folder is only ever opened for reading. Everything this tool
 produces goes into a separate report folder, which must not sit inside the
@@ -8,7 +8,8 @@ Commands
   scan EXPORT_DIR --out REPORT_DIR
       Hash every file (and every member of every .zip), check each Ogg Opus
       file's structure, optionally decode it fully with ffmpeg, parse every
-      JSON file, and write manifest.json + report.md to REPORT_DIR.
+      JSON file, check Pendant Keeper raw pages against raw-manifest.json,
+      and write manifest.json + report.md to REPORT_DIR.
 
   check-copy MANIFEST COPY_DIR [--sample N]
       Re-hash a backup copy against a manifest and list missing, changed and
@@ -39,8 +40,10 @@ import tempfile
 import zipfile
 from pathlib import Path
 
-TOOL_VERSION = "0.2.0"
+TOOL_VERSION = "0.3.0"
 CHUNK = 1024 * 1024
+RAW_MANIFEST = "raw-manifest.json"
+RAW_PAGE_PATH = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}/[A-Za-z0-9-]+/[0-9]+\.page")
 SCRATCH_NAME = ".archive_verify-scratch"
 SCRATCH_MARKER = "CREATED_BY_ARCHIVE_VERIFY"
 # Scratch folders made by version 0.1.0 (tempfile names) inside a report folder.
@@ -296,6 +299,10 @@ def scan_file(root: Path, path: Path, opts: argparse.Namespace,
               scratch: Path) -> list[dict]:
     rel = path.relative_to(root).as_posix()
     entry = _new_entry(rel, kind_of(path.name))
+    is_raw_page = rel.startswith("raw/") and rel.endswith(".page")
+    if (rel == RAW_MANIFEST or is_raw_page) and path.is_symlink():
+        entry["errors"].append("symbolic link in raw-page export")
+        return [entry]
     digest = hashlib.sha256()
     size = 0
     with open(path, "rb") as fh:
@@ -358,6 +365,54 @@ def scan_file(root: Path, path: Path, opts: argparse.Namespace,
     except zipfile.BadZipFile as exc:
         entry["errors"].append(f"not a readable zip: {exc}")
     return entries
+
+
+def verify_raw_manifest(root: Path, entries: list[dict]) -> None:
+    top_level = {entry["path"]: entry for entry in entries if "member_of" not in entry}
+    raw = {path: entry for path, entry in top_level.items() if path.startswith("raw/")}
+    manifest = top_level.get(RAW_MANIFEST)
+    if manifest is None:
+        first_page = min((path for path in raw if path.endswith(".page")), default=None)
+        if first_page is not None:
+            raw[first_page]["errors"].append("raw-page export is missing raw-manifest.json")
+        return
+    errors = manifest["errors"]
+    if errors:
+        return
+    try:
+        data = (root / RAW_MANIFEST).read_bytes()
+        if hashlib.sha256(data).hexdigest() != manifest["sha256"]:
+            errors.append("raw manifest changed during scan")
+            return
+        document = json.loads(data)
+    except (ValueError, OSError) as exc:
+        errors.append(f"unreadable raw manifest: {exc}")
+        return
+    rows = document.get("files") if isinstance(document, dict) else None
+    if not isinstance(rows, list) or not rows:
+        errors.append("expected a nonempty files array in the raw manifest")
+        return
+
+    listed = set()
+    for row in rows:
+        path = row.get("path") if isinstance(row, dict) else None
+        if not isinstance(path, str) or not RAW_PAGE_PATH.fullmatch(path):
+            errors.append(f"invalid raw manifest path: {path!r}")
+            continue
+        rel = f"raw/{path}"
+        if rel in listed:
+            errors.append(f"duplicate raw manifest path: {rel}")
+            continue
+        listed.add(rel)
+        digest = row.get("sha256")
+        if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+            errors.append(f"invalid SHA-256 for raw page: {rel}")
+        elif rel not in raw:
+            errors.append(f"missing raw page: {rel}")
+        elif raw[rel].get("sha256") != digest:
+            raw[rel]["errors"].append("SHA-256 mismatch against raw-manifest.json")
+    for rel in raw.keys() - listed:
+        raw[rel]["errors"].append("raw file not listed in raw-manifest.json")
 
 
 # --------------------------------------------------------------------------
@@ -542,6 +597,7 @@ def cmd_scan(opts: argparse.Namespace) -> int:
                 print(f"[{n}/{len(files)}] {path.relative_to(root)}", file=sys.stderr)
     finally:
         shutil.rmtree(scratch, ignore_errors=True)
+    verify_raw_manifest(root, entries)
     entries.sort(key=lambda e: e["path"])
     keeper_manifest = root / "export-manifest.json"
     if keeper_manifest.is_file():
