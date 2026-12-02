@@ -2067,6 +2067,27 @@ final class StorageSyncIntegrationTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(f.writes, [32])
     }
 
+    func testRecordingGrowthAtFollowingTrialStopStillLocksTheSubmittedTrial() async throws {
+        let f = try StorageSyncFixture()
+        defer { f.h.close(); try? FileManager.default.removeItem(at: f.h.root) }
+        let engine = f.h.engine
+        try await f.initialSync()
+        let pre = try await f.reachPrewrite(oldest: 1, trial: true)
+        f.h.radio.send(.statusWritten(pre))
+        f.reply(oldest: 1)
+        try await f.until("trial submission") { f.writes == [32] }
+        f.h.radio.send(.storageFreeWritten)
+        let post = try await f.waitForGET(after: Int(pre))
+        f.h.radio.send(.statusWritten(post))
+        f.reply(oldest: 33)
+        try await f.until("trial observation") { engine.phase == .receiving }
+        f.deliverAndStop(oldest: 33, stopNewest: 101)
+        try await f.until("post-write discrepancy settled") { engine.phase == .idle && !engine.storagePending }
+        XCTAssertTrue(engine.storageFreeingAlert?.contains("locked") == true)
+        XCTAssertFalse(engine.storageTrialPassed)
+        XCTAssertEqual(f.writes, [32])
+    }
+
     func testDisconnectDefersSyncAndReconciliationUntilFreeingJobUnwinds() async throws {
         for submitted in [false, true] {
             let f = try StorageSyncFixture()
