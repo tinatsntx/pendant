@@ -15,6 +15,24 @@ struct KeeperCacheCleanup {
         catch let error as CocoaError where error.code == .fileReadNoSuchFile { return [] }
     }
 
+    // An interrupted export may be the last readable copy if a primary disappeared later.
+    // Keep the whole staging job if any original or recovery payload lacks a matching source.
+    private func canDiscardStagedFile(_ file: URL, job: URL) throws -> Bool {
+        let path = String(file.path.dropFirst(job.path.count + 1))
+        if ["ledger/ledger.jsonl", "raw-manifest.json", "export-manifest.json", "sync-journal.json",
+            "recovery/unconfirmed-evidence-receipts.json"].contains(path) { return true }
+        let sourcePath: String
+        if ["evidence/unverified/", "evidence/conflicts/", "evidence/quarantine/"].contains(where: path.hasPrefix) {
+            sourcePath = String(path.dropFirst("evidence/".count))
+        } else if ["raw/", "recovery/pending/", "windows/"].contains(where: path.hasPrefix) {
+            sourcePath = path
+        } else { return false }
+        let source = support.appending(path: "Archive").appending(path: sourcePath)
+        guard source.path == source.resolvingSymlinksInPath().path, FileManager.default.fileExists(atPath: source.path),
+              try source.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true else { return false }
+        return FileManager.default.contentsEqual(atPath: source.path, andPath: file.path)
+    }
+
     @discardableResult
     func trim(budget: Int = budget, freeBytes: Int, now: Date = Date(), deadline: Date = .distantFuture,
               shouldContinue: () -> Bool = { !Task.isCancelled }) throws -> Int {
@@ -41,7 +59,7 @@ struct KeeperCacheCleanup {
                 }
             }
         }
-        for directory in try children(support.appending(path: "ExportStaging")) {
+        jobs: for directory in try children(support.appending(path: "ExportStaging")) {
             guard Date() < deadline, shouldContinue() else { return freed }
             let values = try directory.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey, .contentModificationDateKey])
             if UUID(uuidString: directory.lastPathComponent) != nil, values.isDirectory == true,
@@ -55,8 +73,11 @@ struct KeeperCacheCleanup {
                 }
                 for case let item as URL in walk {
                     guard Date() < deadline, shouldContinue() else { return freed }
-                    let info = try item.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey])
-                    if info.isRegularFile == true { size += info.fileSize ?? 0 }
+                    let info = try item.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey, .isDirectoryKey, .isSymbolicLinkKey])
+                    guard info.isSymbolicLink == false else { continue jobs }
+                    if info.isDirectory == true { continue }
+                    guard info.isRegularFile == true, try canDiscardStagedFile(item, job: directory) else { continue jobs }
+                    size += info.fileSize ?? 0
                 }
                 if let error { throw error }
                 try files.removeItem(at: directory)

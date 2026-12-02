@@ -37,10 +37,12 @@ final class StorageOffloadTests: XCTestCase {
         let cache = "Derived Audio/PendantAudio-test/"
         let staleJob = "ExportStaging/" + UUID().uuidString
         let liveJob = "ExportStaging/" + UUID().uuidString
+        let orphanJob = "ExportStaging/" + UUID().uuidString
         let temp = cache + "." + UUID().uuidString + "-pcm2-16000.wav"
-        let protectedPaths = ["Archive/raw/old.page", "Archive/ledger/a.json", "sync-journal.json",
+        let protectedPaths = ["Archive/raw/old.page", "Archive/raw/test.page", "Archive/ledger/a.json", "sync-journal.json",
                               "Archive/conflicts/a.page", "Transcript Library/index.json", "Exports/saved/a.wav",
-                              cache + "index.json", cache + "user.m4a", liveJob + "/raw/test.page"]
+                              cache + "index.json", cache + "user.m4a", liveJob + "/raw/test.page",
+                              orphanJob + "/raw/last-copy.page"]
         let old = cache + "recording-old.wav"
         let recent = cache + "recording-new.m4a"
         for path in protectedPaths + [old, recent, staleJob + "/raw/test.page", temp] {
@@ -48,7 +50,7 @@ final class StorageOffloadTests: XCTestCase {
             try files.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
             try Data(repeating: 1, count: 10).write(to: url)
         }
-        for path in [old, temp, staleJob] {
+        for path in [old, temp, staleJob, orphanJob] {
             try files.setAttributes([.modificationDate: now.addingTimeInterval(-90_000)], ofItemAtPath: root.appendingPathComponent(path).path)
         }
         try cleanup.trim(budget: 10, freeBytes: KeeperCacheCleanup.freeSpaceFloor, now: now)
