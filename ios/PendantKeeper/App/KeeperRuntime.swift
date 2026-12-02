@@ -41,14 +41,13 @@ enum KeeperRadioEvent {
 /// A restored connection can already be connected or still be awaiting range.
 enum KeeperLinkState { case disconnected, connecting, connected, disconnecting }
 enum KeeperLinkAction {
-    case ignore, drain, connect, awaitConnection, adopt
+    case ignore, drain, restartPending, connect, awaitConnection, adopt
 
     static func decide(recorder: UUID, wanted: UUID?, state: KeeperLinkState, fresh: Bool) -> Self {
         guard wanted == nil || wanted == recorder else { return .ignore }
-        if fresh && state != .disconnected { return .drain }
         switch state {
-        case .connected: return .adopt
-        case .connecting: return .awaitConnection
+        case .connected: return fresh ? .drain : .adopt
+        case .connecting: return fresh ? .restartPending : .awaitConnection
         case .disconnected: return .connect
         case .disconnecting: return .drain
         }

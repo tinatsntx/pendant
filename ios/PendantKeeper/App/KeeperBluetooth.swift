@@ -51,6 +51,7 @@ final class KeeperBluetooth: NSObject, KeeperRadio, @preconcurrency CBCentralMan
     private var returnedAfterLoss = false
     private var fresh = false
     private var draining: CBPeripheral?
+    private var restartingPending: UUID?
     private var restored: [UUID: CBPeripheral] = [:]
 
     // Recreate this manager during didFinishLaunching, including a headless restoration launch.
@@ -148,7 +149,7 @@ final class KeeperBluetooth: NSObject, KeeperRadio, @preconcurrency CBCentralMan
     private func found(_ p: CBPeripheral) {
         guard target == nil, draining == nil, !closing, linkAction(p) != .ignore else { return }
         candidates[p.identifier] = p
-        if watching == p.identifier {
+        if restartingPending == p.identifier || watching == p.identifier {
             connect(p.identifier)
         } else {
             event?(.found(p.identifier, p.name ?? "Pendant"))
@@ -172,12 +173,25 @@ final class KeeperBluetooth: NSObject, KeeperRadio, @preconcurrency CBCentralMan
         inboundBytes = 0
         target = p
         p.delegate = self
-        switch linkAction(p) {
+        var action = linkAction(p)
+        if restartingPending == id {
+            restartingPending = nil
+            if action == .restartPending { action = .connect }
+        }
+        switch action {
         case .adopt: linkConnected(p)
         case .awaitConnection: break // The restored/standing connect is already pending.
         case .connect:
             let options = watching == p.identifier ? [CBConnectPeripheralOptionEnableAutoReconnect: true] : nil
             central.connect(p, options: options)
+        case .restartPending:
+            // Cancelling a pending connect need not produce a disconnect callback.
+            // A new central also fences off any late failure from the old request.
+            retire()
+            restartingPending = id
+            resumeID = id
+            closing = false
+            openForRestoration()
         case .drain:
             // Drain only after this recorder has been selected. Merely displaying
             // candidates for an unidentified recovery gate must not cancel any link.
@@ -188,7 +202,7 @@ final class KeeperBluetooth: NSObject, KeeperRadio, @preconcurrency CBCentralMan
     }
 
     func centralManager(_ central: CBCentralManager, didConnect p: CBPeripheral) {
-        guard central === self.central, !closing, target === p else { return }
+        guard central === self.central, !closing, draining == nil, target === p else { return }
         linkConnected(p)
     }
 
@@ -293,6 +307,7 @@ final class KeeperBluetooth: NSObject, KeeperRadio, @preconcurrency CBCentralMan
     }
 
     private func disconnect(reason: String?) {
+        restartingPending = nil
         generation = nil
         liveScope = nil
         statusRequest = nil
@@ -314,6 +329,7 @@ final class KeeperBluetooth: NSObject, KeeperRadio, @preconcurrency CBCentralMan
             if let p = draining ?? target { central.cancelPeripheralConnection(p) }
         }
         draining = nil
+        restartingPending = nil
         restored = [:]
         central?.delegate = nil
         clear()

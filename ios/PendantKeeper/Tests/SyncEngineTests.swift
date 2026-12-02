@@ -1630,6 +1630,23 @@ final class AutoSyncTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(h.radio.standing, device)
     }
 
+    func testFreshRecoveryRestartsPendingOriginalWithoutWaitingForDisconnect() async throws {
+        var h = try Harness()
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        startSync(h, oldest: 1, newest: 2)
+        h.close()
+        h = try Harness(root: h.root)
+        h.radio.restore(device, state: .connecting)
+        h.engine.launch()
+        XCTAssertEqual(h.radio.restorationActions, [.restartPending])
+        XCTAssertEqual(h.radio.connects, [device])
+        h.radio.ready()
+        XCTAssertEqual(h.radio.commands, [.stopBatch])
+        XCTAssertTrue(h.engine.recoveryNeeded)
+        XCTAssertEqual(KeeperLinkAction.decide(recorder: device, wanted: device,
+                                              state: .disconnecting, fresh: true), .drain)
+    }
+
     func testBothBackgroundExpirationsStopAutomaticBatchAndFinishRefreshOnce() async throws {
         for assertionExpires in [false, true] {
             let services = AutomationSpy()
