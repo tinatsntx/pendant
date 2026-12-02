@@ -59,14 +59,17 @@ final class AudioInput {
     }
 
     private func read(upTo count: AVAudioFrameCount) throws -> AVAudioPCMBuffer? {
-        let frames = AVAudioFrameCount(min(Int64(count), endFrame - file.framePosition))
+        let frames = AudioReadBounds.frameCount(upTo: count, position: file.framePosition, end: endFrame)
         guard frames > 0 else { return nil }
         guard let buffer = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: frames) else {
             throw AudioInputError.invalidAudioFormat
         }
         try file.read(into: buffer, frameCount: frames)
-        guard buffer.frameLength > 0 else { throw AudioInputError.unreadableAudio }
-        return buffer
+        if buffer.frameLength > 0 { return buffer }
+        let packetFrames = file.fileFormat.streamDescription.pointee.mFramesPerPacket
+        guard AudioReadBounds.isAtFileEnd(position: file.framePosition, length: file.length, framesPerPacket: packetFrames)
+        else { throw AudioInputError.unreadableAudio }
+        return nil
     }
 
     // AVAudioConverter calls the input block synchronously during convert. The reader and
