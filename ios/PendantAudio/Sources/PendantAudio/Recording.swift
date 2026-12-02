@@ -64,15 +64,17 @@ enum AudioError: LocalizedError {
     case invalidSampleRate
     case codecUnavailable
     case decodingFailed
+    case tooManyDamagedPackets
 
     var errorDescription: String? {
         switch self {
         case .unsafeLocation: "Choose a local derived-data directory outside the archive."
         case .incompatibleRecording: "This recording belongs to a different archive."
         case let .pageUnavailable(index, reason): "Archived page \(index) cannot be read (\(reason.rawValue))."
-        case .invalidSampleRate: "The WAV sample rate must be between 8,000 and 192,000 Hz."
+        case .invalidSampleRate: "Choose a WAV sample rate of 16,000 or 22,050 Hz."
         case .codecUnavailable: "The system audio converter is unavailable."
         case .decodingFailed: "The Opus stream could not be decoded to its expected duration."
+        case .tooManyDamagedPackets: "Too many Opus packets are damaged to export playable audio."
         }
     }
 }
