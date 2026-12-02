@@ -1,0 +1,47 @@
+import Foundation
+
+/// One timestamp per included page slice, keyed by its offset in the exported audio.
+struct RecordingClock: Sendable {
+    private struct Anchor: Sendable {
+        let offset: TimeInterval
+        let date: Date
+    }
+
+    let packetsPerSecond: Int
+    private var anchors: [Anchor] = []
+    private(set) var packetCount = 0
+
+    init(packetsPerSecond: Int) { self.packetsPerSecond = packetsPerSecond }
+
+    // Every published recording has at least one nonempty page slice.
+    var start: Date { anchors[0].date }
+    var duration: TimeInterval { seconds(packetCount) }
+
+    mutating func append(pageStart: Date, packets: Range<Int>) {
+        let date = pageStart.addingTimeInterval(seconds(packets.lowerBound))
+        anchors.append(Anchor(offset: duration, date: date))
+        packetCount += packets.count
+    }
+
+    func date(at offset: TimeInterval) -> Date? {
+        guard offset.isFinite, offset >= 0, offset <= duration, !anchors.isEmpty else { return nil }
+        // Find the last anchor at or before the offset. At an exact join the new
+        // page owns the timestamp, even if the wall clock jumped between pages.
+        var lower = 0
+        var upper = anchors.count
+        while lower < upper {
+            let middle = lower + (upper - lower) / 2
+            if anchors[middle].offset <= offset {
+                lower = middle + 1
+            } else {
+                upper = middle
+            }
+        }
+        let anchor = anchors[lower - 1]
+        return anchor.date.addingTimeInterval(offset - anchor.offset)
+    }
+
+    private func seconds(_ count: Int) -> TimeInterval {
+        Double(count) / Double(packetsPerSecond)
+    }
+}

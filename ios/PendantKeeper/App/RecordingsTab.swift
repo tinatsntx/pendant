@@ -1,0 +1,214 @@
+import Foundation
+import Observation
+import PendantAudio
+import PendantAudioUI
+import PendantTranscripts
+import PendantTranscriptsUI
+import SwiftUI
+
+@MainActor
+@Observable
+final class KeeperMedia: ArchiveConsumer {
+    let index: RecordingIndex
+    private let transcriptDirectory: URL
+    private(set) var transcripts: TranscriptStore?
+    private(set) var refreshID = 0
+    private(set) var hasIndexed = false
+    private var recordings: [String: Recording] = [:]
+
+    init(library: KeeperArchive) throws {
+        let support = library.root.deletingLastPathComponent()
+        let audio = support.appending(path: "Derived Audio", directoryHint: .isDirectory)
+        try Self.prepare(audio)
+        index = try RecordingIndex(archive: library.archive, derivedRoot: audio)
+        transcriptDirectory = support.appending(path: "Transcript Library", directoryHint: .isDirectory)
+        library.addConsumer(self)
+    }
+
+    func openTranscriptStore() throws -> TranscriptStore {
+        if let transcripts { return transcripts }
+        try Self.prepare(transcriptDirectory)
+        let store = try TranscriptStore(directory: transcriptDirectory)
+        transcripts = store
+        return store
+    }
+
+    private static func prepare(_ directory: URL) throws {
+        try SyncJournalStore.prepare(directory, policy: IPhoneFilePolicy())
+        try FileManager.default.setAttributes([.protectionKey: FileProtectionType.completeUnlessOpen],
+                                              ofItemAtPath: directory.path)
+    }
+
+    func archiveDidChange(archive: KeeperArchive) {
+        refreshID += 1
+    }
+
+    func update(_ snapshot: RecordingIndex.Snapshot) {
+        recordings = Dictionary(uniqueKeysWithValues: snapshot.recordings.map { ($0.id, $0) })
+        hasIndexed = true
+    }
+
+    func recording(id: String) -> Recording? { recordings[id] }
+}
+
+struct KeeperLibraryTab: View {
+    enum Section { case today, recordings }
+    private enum Destination: Hashable {
+        case search
+        case passage(recordingID: String, offset: TimeInterval)
+    }
+
+    let section: Section
+    @Environment(SyncEngine.self) private var engine
+    @Environment(KeeperAutomation.self) private var automation
+    @State private var path = NavigationPath()
+
+    init(section: Section) { self.section = section }
+
+    var body: some View {
+        NavigationStack(path: $path) {
+            if let media = automation.media {
+                root(media)
+                    .navigationDestination(for: Destination.self) { destination in
+                        switch destination {
+                        case .search:
+                            if let store = media.transcripts {
+                                TranscriptSearchView(store: store, onSelect: openPassage)
+                                    .navigationTitle("Search Transcripts")
+                            } else {
+                                transcriptsUnavailable
+                            }
+                        case let .passage(id, offset):
+                            if let recording = media.recording(id: id) {
+                                KeeperRecordingDetail(recording: recording, index: media.index,
+                                                      transcripts: media.transcripts, initialOffset: offset)
+                            } else if !media.hasIndexed && automation.problem == nil {
+                                ProgressView("Loading recordings")
+                            } else {
+                                ContentUnavailableView("Recording Unavailable", systemImage: "waveform")
+                            }
+                        }
+                    }
+            } else if let problem = automation.problem ?? engine.libraryProblem {
+                ContentUnavailableView {
+                    Label("Library Unavailable", systemImage: "exclamationmark.circle")
+                } description: {
+                    Text(problem)
+                } actions: {
+                    Button("Retry") {
+                        if let library = engine.library { automation.schedule(in: library) }
+                        else { engine.launch() }
+                    }
+                }
+            } else {
+                ProgressView("Opening library")
+            }
+        }
+    }
+
+    @ViewBuilder private func root(_ media: KeeperMedia) -> some View {
+        switch section {
+        case .today:
+            if let store = media.transcripts {
+                TodayView(store: store, onSelectPassage: openPassage)
+            } else {
+                transcriptsUnavailable
+            }
+        case .recordings:
+            RecordingsView(index: media.index, refreshID: media.refreshID, onRefresh: media.update) { recording, index in
+                KeeperRecordingDetail(recording: recording, index: index, transcripts: media.transcripts)
+            }
+            .toolbar {
+                ToolbarItem(placement: .primaryAction) {
+                    NavigationLink(value: Destination.search) {
+                        Label("Search", systemImage: "magnifyingglass")
+                    }
+                    .disabled(!media.hasIndexed)
+                }
+            }
+        }
+    }
+
+    private var transcriptsUnavailable: some View {
+        ContentUnavailableView("Transcripts Unavailable", systemImage: "exclamationmark.circle",
+                               description: Text(automation.problem ?? "Open Archive to retry."))
+    }
+
+    private func openPassage(_ id: String, _ offset: TimeInterval) {
+        path.append(Destination.passage(recordingID: id, offset: offset))
+    }
+}
+
+private struct KeeperRecordingDetail: View {
+    let recording: Recording
+    let index: RecordingIndex
+    let transcripts: TranscriptStore?
+    @Environment(KeeperAutomation.self) private var automation
+    var initialOffset: TimeInterval?
+
+    var body: some View {
+        RecordingDetailView(recording: recording, index: index, initialOffset: initialOffset) { seek in
+            Section("Transcript") {
+                if let store = transcripts {
+                    KeeperTranscript(recording: recording, index: index, store: store, seek: seek)
+                } else {
+                    Label(automation.problem ?? "Transcripts unavailable", systemImage: "exclamationmark.triangle")
+                }
+            }
+        }
+    }
+}
+
+private struct KeeperTranscript: View {
+    let recording: Recording
+    let index: RecordingIndex
+    let store: TranscriptStore
+    let seek: (TimeInterval) -> Void
+    @Environment(KeeperAutomation.self) private var automation
+    @State private var transcript: Transcript?
+    @State private var loadError: String?
+
+    var body: some View {
+        TranscribeButton(recordingID: recording.id, recordingStart: recording.start, store: store,
+                         sourceRevision: KeeperAutoTranscription.input(recording).source,
+                         wallClockAt: { [recording] in recording.transcriptDate(at: $0) },
+                         onCommitted: automation.manualTranscriptSaved) {
+            try await index.prepareDownload(recording)
+            let export = Task.detached(priority: .userInitiated) { [index, recording] in
+                try index.exportWAV(recording, sampleRate: 16_000)
+            }
+            return try await withTaskCancellationHandler {
+                try await export.value
+            } onCancel: {
+                export.cancel()
+            }
+        } onSaved: { saved in
+            transcript = saved
+            loadError = nil
+        }
+        .task(id: recording.id) {
+            for await _ in await store.updates() {
+                do {
+                    let saved = try await store.transcript(for: recording.id)
+                    try Task.checkCancellation()
+                    transcript = saved
+                    loadError = nil
+                } catch {
+                    if !Task.isCancelled { loadError = error.localizedDescription }
+                }
+            }
+        }
+        if let loadError {
+            Label(loadError, systemImage: "exclamationmark.triangle")
+        }
+        if let transcript {
+            TranscriptView(recordingID: recording.id, transcript: transcript, embeddedInList: true, seek: seek)
+        }
+    }
+}
+
+extension Recording {
+    func transcriptDate(at offset: TimeInterval) -> Date {
+        wallClockDate(atAudioOffset: min(max(0, offset), duration)) ?? start.addingTimeInterval(offset)
+    }
+}

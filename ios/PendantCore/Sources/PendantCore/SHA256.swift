@@ -13,7 +13,22 @@ enum SHA256 {
         0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2
     ]
     private static func rotate(_ x: UInt32, _ n: UInt32) -> UInt32 { (x >> n) | (x << (32 - n)) }
+
     static func hex(_ data: Data) -> String {
+        digest(data).map { String(format: "%08x", $0) }.joined()
+    }
+
+    static func hmacHex(_ data: Data, key: Data) -> String? {
+        guard key.count == 32 else { return nil }
+        let block = key + Data(repeating: 0, count: 32)
+        let inner = Data(block.map { $0 ^ 0x36 }) + data
+        let innerBytes = digest(inner).flatMap { word in
+            [24, 16, 8, 0].map { UInt8(truncatingIfNeeded: word >> $0) }
+        }
+        return hex(Data(block.map { $0 ^ 0x5c }) + Data(innerBytes))
+    }
+
+    private static func digest(_ data: Data) -> [UInt32] {
         var bytes = Array(data)
         let bitCount = UInt64(bytes.count) * 8
         bytes.append(0x80)
@@ -42,6 +57,9 @@ enum SHA256 {
             }
             for (i, value) in [a,b,c,d,e,f,g,h].enumerated() { state[i] = state[i] &+ value }
         }
-        return state.map { String(format: "%08x", $0) }.joined()
+        return state
     }
 }
+
+/// The hexadecimal digest used in archive ledgers and evidence filenames.
+public func archiveSHA256(_ data: Data) -> String { SHA256.hex(data) }

@@ -1,0 +1,261 @@
+import PendantTranscriptsUI
+import SwiftUI
+
+struct SyncTab: View {
+    @Environment(SyncEngine.self) private var engine
+
+    var body: some View {
+        NavigationStack {
+            List {
+                if engine.phase == .idle, engine.recoveryNeeded || engine.journalProblem != nil {
+                    Section {
+                        Label(engine.journalProblem ?? "The last sync was interrupted. The Pendant may still be sending pages. Stop it before syncing again.",
+                              systemImage: "exclamationmark.triangle.fill")
+                            .foregroundStyle(.orange)
+                        if engine.journalProblem != nil {
+                            Button("Retry") { engine.reloadJournal(); engine.launch() }
+                        } else {
+                            Button("Stop interrupted sync") { engine.stopInterruptedSync() }
+                            Button("Check on a fresh connection") { engine.checkOnFreshConnection() }
+                        }
+                    }
+                }
+
+                Section("Pendant") {
+                    if let pendant = engine.pendant {
+                        LabeledContent(pendant.name, value: "…" + pendant.id.uuidString.suffix(6))
+                    } else {
+                        Text("No Pendant chosen yet.").foregroundStyle(.secondary)
+                    }
+                    if engine.phase == .choosing {
+                        if engine.recoveryNeeded { Text("Identify the original recorder").bold() }
+                        if engine.candidates.isEmpty {
+                            HStack { ProgressView(); Text("Searching…") }
+                        }
+                        ForEach(engine.candidates.keys.sorted(by: { $0.uuidString < $1.uuidString }), id: \.self) { id in
+                            if engine.recoveryNeeded {
+                                Button("Identify \(engine.candidates[id] ?? "Pendant") · \(id.uuidString) as the original") {
+                                    engine.identifyOriginalRecorder(id)
+                                }
+                            } else {
+                                Button("\(engine.candidates[id] ?? "Pendant") · …\(id.uuidString.suffix(6))") { engine.choose(id) }
+                            }
+                        }
+                    } else if engine.phase == .idle, engine.pendant != nil {
+                        Button("Choose a different Pendant") { engine.chooseDifferentPendant() }
+                            .disabled(engine.recoveryNeeded || engine.storagePending || !engine.canSync)
+                    }
+                }
+
+                if let auto = engine.automation {
+                    Section {
+                        Toggle("Automatic sync: \(auto.state.enabled ? "On" : "Off")", isOn: Binding(
+                            get: { auto.state.enabled }, set: { engine.setAutomaticEnabled($0) }))
+                            .disabled(!auto.state.qualified)
+                        if !auto.state.qualified {
+                            Text("Complete a manual sync to turn on automatic sync.").font(.footnote)
+                        }
+                        LabeledContent("Last automatic sync", value: auto.state.lastAutomatic?.formatted() ?? "None yet")
+                        if auto.state.enabled {
+                            LabeledContent("Next expected", value: engine.automaticExpectation)
+                        }
+                        LabeledContent("Pendant storage used", value: auto.state.storageFraction?.formatted(
+                            .percent.precision(.fractionLength(0))) ?? "Awaiting status")
+                        Toggle("Daily audio summary", isOn: Binding(get: { auto.state.dailyEnabled },
+                            set: { auto.setDailyEnabled($0, now: Date()) }))
+                            .disabled(!auto.state.qualified)
+                    } footer: {
+                        Text("Keep Keeper installed and leave Limitless closed. If you force-quit Keeper from the app switcher, open it again to resume automatic sync. iOS chooses background wake times.")
+                    }
+                }
+
+                Section("Sync") {
+                    Text(engine.message).font(.callout)
+                    if let progress = engine.progress, engine.phase != .idle || progress.received > 0 {
+                        ProgressRows(progress: progress, running: engine.phase != .idle)
+                    }
+                    if engine.phase == .idle {
+                        Button {
+                            engine.syncNow()
+                        } label: {
+                            Label("Sync now", systemImage: "arrow.down.circle.fill").font(.headline)
+                        }
+                        .disabled(!engine.canSync)
+                    } else if [.choosing, .finding, .connecting, .checkingStatus, .receiving].contains(engine.phase) {
+                        Button("Stop", role: .destructive) { engine.cancel() }
+                    } else {
+                        HStack { ProgressView(); Text("Finishing safely…").foregroundStyle(.secondary) }
+                    }
+                    if engine.diskFull && engine.phase == .idle {
+                        Button("Retry after freeing space") { engine.retryAfterFreeingSpace() }
+                    }
+                    if let problem = engine.libraryProblem {
+                        Text(problem).foregroundStyle(.red)
+                    }
+                }
+
+                if !engine.outstanding.isEmpty {
+                    Section("Outstanding pages from saved windows") {
+                        ForEach(engine.outstanding) { saved in
+                            Text("Recorder …\(saved.peripheral.uuidString.suffix(6)), session \(saved.window.session): "
+                                 + saved.gaps.map(\.label).joined(separator: ", "))
+                        }
+                    }
+                }
+                if let last = engine.lastOutcome {
+                    Section("Last sync") {
+                        LabeledContent("Finished", value: last.finished.formatted(date: .abbreviated, time: .shortened))
+                        LabeledContent("Result", value: last.result.label)
+                        if let window = last.window {
+                            LabeledContent("Pendant pages", value: "\(window.oldest)–\(window.newest)")
+                        }
+                        if last.result != .interrupted {
+                            LabeledContent("New pages", value: last.newPages.formatted())
+                            LabeledContent("Already archived", value: last.replayed.formatted())
+                            if last.missing > 0 { LabeledContent("Still to download", value: last.missing.formatted()) }
+                            if last.conflicts > 0 { LabeledContent("Kept for review", value: last.conflicts.formatted()) }
+                            if last.unverified > 0 { LabeledContent("Unverified", value: last.unverified.formatted()) }
+                        }
+                        if !last.note.isEmpty { Text(last.note).font(.footnote).foregroundStyle(.secondary) }
+                    }
+                }
+
+                Section {
+                    Text("Sync copies recordings to this iPhone. Archive shows whether storage freeing is enabled.")
+                        .font(.footnote).foregroundStyle(.secondary)
+                }
+            }
+            .navigationTitle("Pendant Keeper")
+        }
+    }
+}
+
+private struct ProgressRows: View {
+    let progress: SyncEngine.Progress
+    let running: Bool
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            ProgressView(value: progress.fraction)
+            Text("\(progress.received.formatted()) of \(progress.window.count.formatted()) pages")
+                .font(.subheadline.monospacedDigit())
+            HStack {
+                if let rate = progress.rate {
+                    Text(String(format: "%.1f pages/s", rate))
+                }
+                if running, let remaining = progress.remainingSeconds {
+                    Text("· about \(Duration.seconds(remaining).formatted(.units(allowed: [.hours, .minutes, .seconds], width: .abbreviated, maximumUnitCount: 2))) left")
+                }
+            }
+            .font(.caption.monospacedDigit())
+            .foregroundStyle(.secondary)
+            Text("\(progress.newPages.formatted()) new · \(progress.replayed.formatted()) already archived"
+                 + (progress.conflicts > 0 ? " · \(progress.conflicts) kept for review" : "")
+                 + (progress.unverified > 0 ? " · \(progress.unverified) unverified" : ""))
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+        .padding(.vertical, 4)
+    }
+}
+
+struct ArchiveTab: View {
+    @Environment(SyncEngine.self) private var engine
+    @Environment(KeeperAutomation.self) private var automation
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section("On this iPhone") {
+                    LabeledContent("Pages archived", value: engine.summary.pages.formatted())
+                    LabeledContent("Days covered", value: engine.summary.days.count.formatted())
+                    LabeledContent("Hours (approx.)", value: String(format: "%.1f", Double(engine.summary.pages) * 1.4 / 3600))
+                    LabeledContent("Archive", value: engine.summary.state)
+                }
+                if let storage = engine.storage {
+                    StorageOffloadSection(storage: storage, revision: engine.storageRevision) {
+                        engine.exportArchive(documents: .documentsDirectory, complete: true)
+                    }
+                }
+                if engine.summary.hasEvidence {
+                    Section("Needs review") {
+                        if engine.summary.conflictFiles > 0 {
+                            LabeledContent("Differing replays", value: engine.summary.conflictFiles.formatted())
+                        }
+                        if engine.summary.unverifiedFiles > 0 {
+                            LabeledContent("Unverified pages", value: engine.summary.unverifiedFiles.formatted())
+                        }
+                        if engine.summary.quarantinedFiles > 0 {
+                            LabeledContent("Quarantined", value: engine.summary.quarantinedFiles.formatted())
+                        }
+                        if engine.summary.recoveredPendingFiles > 0 {
+                            LabeledContent("Interrupted writes", value: engine.summary.recoveredPendingFiles.formatted())
+                        }
+                        Text("Exports include interrupted writes under recovery/pending/ and review pages under evidence/.")
+                            .font(.footnote).foregroundStyle(.secondary)
+                    }
+                }
+                if !engine.summary.days.isEmpty {
+                    Section("Days") {
+                        ForEach(engine.summary.days.reversed()) { day in
+                            LabeledContent(day.day, value: "\(day.pages.formatted()) pages")
+                        }
+                    }
+                }
+                StorageFreeingSettings(hasPassedTrial: engine.storageTrialPassed, pending: engine.storagePending,
+                                       ownerWantsAutomatic: engine.ownerWantsStorageFreeing,
+                                       canStartTrial: engine.canStartStorageTrial, notice: engine.storageFreeingNotice,
+                                       setAutomatic: engine.setAutomaticStorageFreeing, startTrial: engine.startStorageTrial)
+                Section("Automatic transcription") {
+                    if let store = automation.media?.transcripts {
+                        AutoTranscriptionStatusView(store: store)
+                    }
+                    if let problem = automation.problem ?? engine.libraryProblem {
+                        Text(problem).font(.footnote)
+                        Button("Retry") {
+                            if let library = engine.library { automation.schedule(in: library) }
+                            else { engine.launch() }
+                        }
+                    } else if automation.media?.transcripts == nil {
+                        ProgressView("Opening transcript library")
+                    }
+                }
+                if #available(iOS 26, *) {
+                    Section("Speech model") { SpeechModelStatusView() }
+                }
+                Section("Export") {
+                    Button(exportLabel) {
+                        engine.exportArchive(documents: .documentsDirectory)
+                    }
+                        .disabled(engine.exporting || engine.phase != .idle || engine.maintainingStorage || !engine.summary.canExport)
+                    if let message = engine.exportMessage {
+                        Text(message).font(.footnote)
+                    }
+                    Text("Copies local pages, the ledger and manifests to Files › On My iPhone › Pendant Keeper › Exports. The manifest lists originals held in iCloud Drive.")
+                        .font(.footnote).foregroundStyle(.secondary)
+                }
+                Section {
+                    NavigationLink("Diagnostics") { DiagnosticsView() }
+                }
+            }
+            .navigationTitle("Archive")
+            .refreshable { engine.refreshSummary() }
+            .onAppear { engine.refreshSummary() }
+        }
+    }
+
+    private var exportLabel: String {
+        if engine.summary.hasOnlyReceipts { return "Export receipt report" }
+        return engine.summary.pages == 0 && engine.summary.hasEvidence ? "Export evidence only" : "Export archive"
+    }
+}
+
+extension SyncOutcome.Result {
+    var label: String {
+        switch self {
+        case .complete: "Complete"
+        case .incomplete: "Partial — sync again to continue"
+        case .interrupted: "Interrupted, then stopped safely"
+        }
+    }
+}

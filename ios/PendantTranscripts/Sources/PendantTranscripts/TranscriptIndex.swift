@@ -1,0 +1,187 @@
+import Foundation
+
+public struct TranscriptSearchHit: Equatable, Sendable {
+    public let recordingID: String
+    public let offsetSeconds: TimeInterval
+    public let snippet: String
+}
+
+struct TranscriptIndex {
+    private struct Anchor: Codable {
+        let byteOffset: Int
+        let seconds: TimeInterval
+    }
+
+    private static let opening: Character = "\u{1}"
+    private static let closing: Character = "\u{2}"
+    private let db: SQLiteDatabase
+
+    init(url: URL) throws {
+        db = try SQLiteDatabase(url: url)
+    }
+
+    func createSchema() throws {
+        try db.execute("CREATE TABLE recordings (id TEXT NOT NULL UNIQUE, revision TEXT)")
+        try db.execute("""
+            CREATE TABLE transcript_days (
+                recording_id TEXT NOT NULL,
+                day TEXT NOT NULL,
+                PRIMARY KEY (recording_id, day)
+            )
+            """)
+        try db.execute("CREATE INDEX days_by_date ON transcript_days (day)")
+        try db.execute("CREATE VIRTUAL TABLE transcript_fts USING fts5(body, anchors UNINDEXED, tokenize='unicode61')")
+        try db.execute("CREATE VIRTUAL TABLE summary_fts USING fts5(day UNINDEXED, body, tokenize='unicode61')")
+    }
+
+    func beginUpdates() throws { try db.execute("BEGIN IMMEDIATE") }
+    func commitUpdates() throws { try db.execute("COMMIT") }
+
+    func update(_ transcript: Transcript, days: Set<String>) throws {
+        let key = [transcript.recordingID]
+        try db.execute("INSERT OR IGNORE INTO recordings (id) VALUES (?)", key)
+        if let revision = transcript.sourceRevision {
+            let json = String(decoding: try JSONEncoder().encode(revision), as: UTF8.self)
+            try db.execute("UPDATE recordings SET revision = ? WHERE id = ?", [json] + key)
+        } else {
+            try db.execute("UPDATE recordings SET revision = NULL WHERE id = ?", key)
+        }
+        try db.execute("DELETE FROM transcript_fts WHERE rowid = (SELECT rowid FROM recordings WHERE id = ?)", key)
+        try db.execute("DELETE FROM transcript_days WHERE recording_id = ?", key)
+        for day in days {
+            try db.execute("INSERT INTO transcript_days (recording_id, day) VALUES (?, ?)", key + [day])
+        }
+
+        var body = ""
+        var anchors: [Anchor] = []
+        var byteCount = 0
+        for segment in transcript.segments {
+            let text = segment.text.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
+                .replacingOccurrences(of: String(Self.opening), with: " ")
+                .replacingOccurrences(of: String(Self.closing), with: " ")
+                .replacingOccurrences(of: "\0", with: " ")
+            guard !text.isEmpty else { continue }
+            if !body.isEmpty {
+                body.append(" ")
+                byteCount += 1
+            }
+            anchors.append(Anchor(byteOffset: byteCount, seconds: segment.startOffset))
+            body.append(text)
+            byteCount += text.utf8.count
+        }
+        let encoded = String(decoding: try JSONEncoder().encode(anchors), as: UTF8.self)
+        try db.execute(
+            "INSERT INTO transcript_fts (rowid, body, anchors) SELECT rowid, ?, ? FROM recordings WHERE id = ?",
+            [body, encoded, transcript.recordingID]
+        )
+    }
+
+    func days(for recordingID: String) throws -> Set<String> {
+        var result: Set<String> = []
+        try db.query("SELECT day FROM transcript_days WHERE recording_id = ?", [recordingID]) {
+            result.insert(SQLiteDatabase.text($0, 0))
+        }
+        return result
+    }
+
+    func revisions() throws -> [String: RecordingRevision] {
+        var revisions: [String: RecordingRevision] = [:]
+        try db.query("SELECT id, revision FROM recordings WHERE revision IS NOT NULL") { row in
+            try Task.checkCancellation()
+            let json = Data(SQLiteDatabase.text(row, 1).utf8)
+            revisions[SQLiteDatabase.text(row, 0)] = try JSONDecoder().decode(RecordingRevision.self, from: json)
+        }
+        return revisions
+    }
+
+    func recordings(for day: String) throws -> [String] {
+        var result: [String] = []
+        try db.query("SELECT recording_id FROM transcript_days WHERE day = ?", [day]) {
+            result.append(SQLiteDatabase.text($0, 0))
+        }
+        return result
+    }
+
+    func replaceSummary(_ summary: DailySummary?, for day: String) throws {
+        try db.execute("DELETE FROM summary_fts WHERE day = ?", [day])
+        if let summary {
+            try db.execute("INSERT INTO summary_fts (day, body) VALUES (?, ?)", [day, summary.text])
+        }
+    }
+
+    func days(summarized: Bool) throws -> [String] {
+        let sql = summarized ? "SELECT day FROM summary_fts ORDER BY day DESC" : """
+            SELECT DISTINCT day FROM transcript_days
+            EXCEPT SELECT day FROM summary_fts ORDER BY day
+            """
+        var days: [String] = []
+        try db.query(sql) { days.append(SQLiteDatabase.text($0, 0)) }
+        return days
+    }
+
+    func searchSummaries(_ query: String, limit: Int) throws -> [DailySummaryMatch] {
+        let phrase = "\"" + query.replacingOccurrences(of: "\"", with: "\"\"") + "\""
+        var matches: [DailySummaryMatch] = []
+        try db.query("""
+            SELECT day, snippet(summary_fts, 1, '', '', '…', 20) FROM summary_fts
+            WHERE summary_fts MATCH ? ORDER BY rank, day DESC LIMIT ?
+            """, [phrase, String(limit)]) {
+            matches.append(DailySummaryMatch(day: SQLiteDatabase.text($0, 0), snippet: SQLiteDatabase.text($0, 1)))
+        }
+        return matches
+    }
+
+    func search(_ query: String, limit: Int) throws -> [TranscriptSearchHit] {
+        guard limit > 0, query.contains(where: { $0.isLetter || $0.isNumber }) else { return [] }
+        let phrase = "\"" + query.replacingOccurrences(of: "\"", with: "\"\"") + "\""
+        let sql = """
+            SELECT r.id, f.anchors, highlight(transcript_fts, 0, char(1), char(2))
+            FROM transcript_fts f JOIN recordings r ON r.rowid = f.rowid
+            WHERE transcript_fts MATCH ?
+            ORDER BY rank, r.id
+            LIMIT ?
+            """
+        var hits: [TranscriptSearchHit] = []
+        try db.query(sql, [phrase, String(limit)]) { row in
+            try Task.checkCancellation()
+            guard hits.count < limit else { return }
+            let id = SQLiteDatabase.text(row, 0)
+            let data = Data(SQLiteDatabase.text(row, 1).utf8)
+            let anchors = try JSONDecoder().decode([Anchor].self, from: data)
+            let marked = SQLiteDatabase.text(row, 2)
+            hits.append(contentsOf: Self.hits(in: marked, anchors: anchors, id: id, limit: limit - hits.count))
+        }
+        return hits
+    }
+
+    private static func hits(in marked: String, anchors: [Anchor], id: String, limit: Int) -> [TranscriptSearchHit] {
+        guard !anchors.isEmpty else { return [] }
+        var hits: [TranscriptSearchHit] = []
+        var cursor = marked.startIndex
+        var byteOffset = 0
+        var anchorIndex = 0
+        while hits.count < limit,
+              let start = marked[cursor...].firstIndex(of: opening),
+              let end = marked[start...].firstIndex(of: closing) {
+            let matchStart = marked.index(after: start)
+            byteOffset += marked[cursor..<start].utf8.count
+            while anchorIndex + 1 < anchors.count, anchors[anchorIndex + 1].byteOffset <= byteOffset {
+                anchorIndex += 1
+            }
+            let before = marked[..<start].suffix(55).filter(Self.isContent)
+            let after = marked[marked.index(after: end)...].prefix(55).filter(Self.isContent)
+            let match = marked[matchStart..<end]
+            var snippet = (String(before) + String(match) + String(after)).trimmingCharacters(in: .whitespaces)
+            if marked[..<start].suffix(56).count > 55 { snippet = "…" + snippet }
+            if marked[marked.index(after: end)...].prefix(56).count > 55 { snippet += "…" }
+            hits.append(TranscriptSearchHit(recordingID: id, offsetSeconds: anchors[anchorIndex].seconds, snippet: snippet))
+            byteOffset += match.utf8.count
+            cursor = marked.index(after: end)
+        }
+        return hits
+    }
+
+    private static func isContent(_ character: Character) -> Bool {
+        character != opening && character != closing
+    }
+}

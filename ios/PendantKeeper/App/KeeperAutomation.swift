@@ -1,0 +1,248 @@
+@preconcurrency import BackgroundTasks
+import Foundation
+import Observation
+import PendantTranscripts
+import UIKit
+@preconcurrency import UserNotifications
+
+@MainActor
+@Observable
+final class KeeperAutomation {
+    private(set) var media: KeeperMedia?
+    private(set) var problem: String?
+    private var archive: KeeperArchive?
+    private var auto: KeeperAutoTranscription?
+    private var scheduling: Task<Void, Never>?
+    private let requestCharging: @MainActor () throws -> Void
+
+    init(requestCharging: @escaping @MainActor () throws -> Void) {
+        self.requestCharging = requestCharging
+    }
+
+    private func coordinator(for library: KeeperArchive) throws -> KeeperAutoTranscription {
+        if archive !== library {
+            scheduling?.cancel()
+            archive = library
+            media = nil
+            auto = nil
+            problem = nil
+        }
+        if let auto { return auto }
+        let shared: KeeperMedia
+        if let media { shared = media }
+        else {
+            shared = try KeeperMedia(library: library)
+            media = shared
+        }
+        let coordinator = try KeeperAutoTranscription(media: shared, requestCharging: requestCharging)
+        auto = coordinator
+        return coordinator
+    }
+
+    func schedule(in library: KeeperArchive) {
+        scheduling?.cancel()
+        do {
+            let auto = try coordinator(for: library)
+            scheduling = Task {
+                do {
+                    try await auto.scheduleIfNeeded()
+                    if !Task.isCancelled { problem = nil }
+                } catch {
+                    if !Task.isCancelled { problem = error.localizedDescription }
+                }
+            }
+        } catch { problem = error.localizedDescription }
+    }
+
+    func manualTranscriptSaved() {
+        if let archive { schedule(in: archive) }
+    }
+
+    func onChargingProcessing(engine: SyncEngine, deadline: Date, expiration: ChargingExpiration) async throws {
+        let coordinator: KeeperAutoTranscription
+        do {
+            let library = try await withTranscriptionDeadline(deadline) { try await engine.archiveForProcessing() }
+            try Task.checkCancellation()
+            coordinator = try self.coordinator(for: library)
+        } catch {
+            expiration.finishedReadingArchive()
+            do { try requestCharging() }
+            catch { NSLog("Keeper could not reschedule transcription: %@", error.localizedDescription) }
+            throw error
+        }
+        try await coordinator.runCharging(deadline: deadline, expiration: expiration)
+    }
+}
+
+@MainActor
+private final class TaskCompletion {
+    private var task: BGTask?
+    var isPending: Bool { task != nil }
+    init(_ task: BGTask) { self.task = task }
+    func finish(_ success: Bool) {
+        guard let task else { return }
+        self.task = nil
+        task.expirationHandler = nil
+        task.setTaskCompleted(success: success)
+    }
+}
+
+@MainActor
+final class IPhoneAutomation: KeeperAutomationServices {
+    private let refreshID = "com.tinatsntx.pendantkeeper.sync"
+    private let processingID = "com.tinatsntx.pendantkeeper.transcribe"
+    private let storageID = "com.tinatsntx.pendantkeeper.storage"
+    private let summaryID = "keeper.daily-summary"
+    private let defaultsKey = "keeper.automatic-sync.v1"
+    private let notifications = UNUserNotificationCenter.current()
+    private var refreshQueued = false
+    private var processingQueued = false
+    private var permission: Task<Bool, Never>?
+
+    func load() -> AutoSyncScheduler.State {
+        guard let data = UserDefaults.standard.data(forKey: defaultsKey),
+              let state = try? JSONDecoder().decode(AutoSyncScheduler.State.self, from: data) else { return .init() }
+        return state
+    }
+
+    func save(_ state: AutoSyncScheduler.State) {
+        if let data = try? JSONEncoder().encode(state) { UserDefaults.standard.set(data, forKey: defaultsKey) }
+    }
+
+    func register(engine: SyncEngine, automation: KeeperAutomation) {
+        let scheduler = BGTaskScheduler.shared
+        scheduler.register(forTaskWithIdentifier: refreshID, using: .main) { task in
+            MainActor.assumeIsolated {
+                guard let task = task as? BGAppRefreshTask else { task.setTaskCompleted(success: false); return }
+                let completion = TaskCompletion(task)
+                self.refreshQueued = false
+                self.setRefreshEnabled(engine.automation?.state.enabled == true)
+                task.expirationHandler = {
+                    // The scheduler uses the main queue for this task and its expiration.
+                    MainActor.assumeIsolated {
+                        guard completion.isPending else { return }
+                        engine.expireRefresh()
+                    }
+                }
+                engine.backgroundRefresh { success in completion.finish(success) }
+            }
+        }
+        scheduler.register(forTaskWithIdentifier: processingID, using: .main) { task in
+            MainActor.assumeIsolated {
+                guard let task = task as? BGProcessingTask else { task.setTaskCompleted(success: false); return }
+                self.processingQueued = false
+                let completion = TaskCompletion(task)
+                let expiration = ChargingExpiration { completion.finish(false) }
+                let deadline = Date(timeIntervalSinceNow: 5 * 60)
+                let job = Task { @MainActor in
+                    do {
+                        try await automation.onChargingProcessing(engine: engine, deadline: deadline, expiration: expiration)
+                        completion.finish(!Task.isCancelled)
+                    } catch { completion.finish(false) }
+                }
+                task.expirationHandler = {
+                    job.cancel()
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { expiration.endedGracePeriod() }
+                }
+            }
+        }
+        scheduler.register(forTaskWithIdentifier: storageID, using: .main) { task in
+            MainActor.assumeIsolated {
+                guard let task = task as? BGProcessingTask else { task.setTaskCompleted(success: false); return }
+                self.scheduleStorageProcessing()
+                let completion = TaskCompletion(task)
+                let deadline = Date(timeIntervalSinceNow: 5 * 60)
+                let job = Task { @MainActor in
+                    do {
+                        let success = try await engine.backgroundStorageMaintenance(until: deadline)
+                        completion.finish(success && !Task.isCancelled)
+                    } catch { completion.finish(false) }
+                }
+                task.expirationHandler = { job.cancel() }
+            }
+        }
+        scheduleStorageProcessing()
+    }
+
+    private func scheduleStorageProcessing() {
+        let request = BGProcessingTaskRequest(identifier: storageID)
+        request.requiresExternalPower = true
+        request.requiresNetworkConnectivity = true
+        do { try BGTaskScheduler.shared.submit(request) }
+        catch { NSLog("Keeper recording storage processing unavailable: %@", error.localizedDescription) }
+    }
+
+    func setRefreshEnabled(_ enabled: Bool) {
+        if !enabled {
+            BGTaskScheduler.shared.cancel(taskRequestWithIdentifier: refreshID)
+            refreshQueued = false
+        } else if !refreshQueued {
+            let request = BGAppRefreshTaskRequest(identifier: refreshID)
+            request.earliestBeginDate = Date(timeIntervalSinceNow: 30 * 60)
+            do {
+                try BGTaskScheduler.shared.submit(request)
+                refreshQueued = true
+            } catch { NSLog("Keeper background refresh unavailable: %@", error.localizedDescription) }
+        }
+    }
+
+    func scheduleProcessing() {
+        do { try submitChargingRequest() }
+        catch { NSLog("Keeper charging processing unavailable: %@", error.localizedDescription) }
+    }
+
+    func submitChargingRequest() throws {
+        guard !processingQueued else { return }
+        let request = BGProcessingTaskRequest(identifier: processingID)
+        request.requiresExternalPower = true
+        request.requiresNetworkConnectivity = false
+        do {
+            try BGTaskScheduler.shared.submit(request)
+            processingQueued = true
+        } catch let error as BGTaskScheduler.Error where error.code == .unavailable {
+            NSLog("Keeper charging transcription scheduling unavailable: %@", error.localizedDescription)
+        }
+    }
+
+    func requestNotifications() {
+        permission = Task { (try? await notifications.requestAuthorization(options: [.alert, .sound])) == true }
+    }
+
+    func notify(_ alert: AutoSyncScheduler.Alert) {
+        let body: String
+        switch alert {
+        case .storage75: body = "Your Pendant is at least 75% full. Keeper will check it more often."
+        case .storage90: body = "Your Pendant is at least 90% full. Open Sync to check archive coverage."
+        case .recovery: body = "Open Keeper with the original Pendant nearby to resolve the interrupted sync."
+        case .diskFull: body = "Your iPhone archive is full. Free space, then open Sync and tap Retry after freeing space."
+        case .failures: body = "Four or more automatic syncs failed. Open Sync to see what needs attention."
+        }
+        addNotification(id: "keeper." + alert.rawValue, body: body, trigger: nil)
+    }
+
+    func dailySummary(minutes: Int?, day: Date) {
+        guard let minutes else {
+            notifications.removePendingNotificationRequests(withIdentifiers: [summaryID])
+            return
+        }
+        let calendar = Calendar.current
+        guard let evening = calendar.date(bySettingHour: 21, minute: 0, second: 0, of: day),
+              evening > Date() else { return }
+        let date = calendar.dateComponents([.year, .month, .day, .hour, .minute], from: evening)
+        addNotification(id: summaryID, body: "Synced \(minutes) minutes of audio today.",
+                        trigger: UNCalendarNotificationTrigger(dateMatching: date, repeats: false))
+    }
+
+    private func addNotification(id: String, body: String, trigger: UNNotificationTrigger?) {
+        Task {
+            if let permission, !(await permission.value) { return }
+            let content = UNMutableNotificationContent()
+            content.title = "Pendant Keeper"
+            content.body = body
+            content.sound = .default
+            let request = UNNotificationRequest(identifier: id, content: content, trigger: trigger)
+            do { try await notifications.add(request) }
+            catch { NSLog("Keeper local notification unavailable: %@", error.localizedDescription) }
+        }
+    }
+}

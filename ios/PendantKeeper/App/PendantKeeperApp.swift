@@ -1,62 +1,124 @@
-import Combine
 import SwiftUI
 import UIKit
 
 @main
 struct PendantKeeperApp: App {
+    @UIApplicationDelegateAdaptor(KeeperAppDelegate.self) private var delegate
+    private var engine: SyncEngine { delegate.engine }
+    @Environment(\.scenePhase) private var scenePhase
+
     var body: some Scene {
-        WindowGroup { TrialView() }
+        WindowGroup {
+            TabView {
+                KeeperLibraryTab(section: .today)
+                    .tabItem { Label("Today", systemImage: "calendar") }
+                KeeperLibraryTab(section: .recordings)
+                    .tabItem { Label("Recordings", systemImage: "waveform") }
+                SyncTab()
+                    .tabItem { Label("Sync", systemImage: "arrow.triangle.2.circlepath") }
+                ArchiveTab()
+                    .tabItem { Label("Archive", systemImage: "archivebox") }
+            }
+            .environment(engine)
+            .environment(delegate.automation)
+            .onAppear { engine.setStorageForeground(scenePhase == .active) }
+            .alert("Pendant storage", isPresented: Binding(
+                get: { scenePhase == .active && engine.storageFreeingAlert != nil },
+                set: { if !$0 { engine.storageFreeingAlert = nil } }
+            )) {
+                Button("OK") { engine.storageFreeingAlert = nil }
+            } message: { Text(engine.storageFreeingAlert ?? "") }
+            .onChange(of: engine.phase) { _, phase in UIApplication.shared.isIdleTimerDisabled = phase != .idle }
+            .onChange(of: scenePhase) { _, next in
+                engine.setStorageForeground(next == .active)
+                engine.sceneBackgroundTimeChanged(remaining: next == .background ? UIApplication.shared.backgroundTimeRemaining : nil)
+                if next == .active {
+                    engine.setProtectedDataAvailable(UIApplication.shared.isProtectedDataAvailable)
+                    engine.launch()
+                    engine.wakeAutomatic(.foreground)
+                }
+            }
+        }
     }
 }
 
 @MainActor
-private struct TrialView: View {
-    @Environment(\.scenePhase) private var scenePhase
-    @AppStorage("m1-storage-profile") private var profile = StorageProfile.afterFirstUnlock
-    @State private var trial = StorageTrial()
+final class KeeperAppDelegate: NSObject, UIApplicationDelegate {
+    private let radio = KeeperBluetooth()
+    private let services = IPhoneAutomation()
+    lazy var automation = KeeperAutomation(requestCharging: services.submitChargingRequest)
+    lazy var engine = SyncEngine.live(protectedDataAvailable: UIApplication.shared.isProtectedDataAvailable,
+                                      radio: radio, services: services)
 
-    var body: some View {
-        NavigationStack {
-            Form {
-                Section("Synthetic storage test") {
-                    Picker("File protection", selection: $profile) {
-                        ForEach(StorageProfile.allCases) { option in
-                            Text(option.label).tag(option)
-                        }
-                    }
-                    .disabled(trial.running)
-                    LabeledContent("Archive", value: trial.status)
-                    LabeledContent("Committed pages", value: trial.snapshot.committedPages.formatted())
-                    if !trial.snapshot.observedFileProtections.isEmpty {
-                        LabeledContent("Observed protection", value: trial.snapshot.observedFileProtections.joined(separator: ", "))
-                    }
-                    if trial.running {
-                        Button("Stop test") { trial.stop() }
-                    } else {
-                        Button("Start synthetic capture") { trial.start() }
-                            .disabled(!trial.canCapture || !trial.protectedDataAvailable)
-                    }
-                    Button("Prepare USB export") { trial.export() }
-                        .disabled(!trial.canExport)
-                    if let message = trial.message {
-                        Text(message).foregroundStyle(.secondary)
-                    }
-                }
-                Section("Device") {
-                    LabeledContent("Bluetooth", value: "Inactive")
-                }
+    func application(_ application: UIApplication,
+                     didFinishLaunchingWithOptions options: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
+        engine.onArchiveNeedsScheduling = automation.schedule(in:)
+        services.register(engine: engine, automation: automation)
+        if options?[.bluetoothCentrals] != nil { radio.openForRestoration() }
+        engine.launch()
+        return true
+    }
+
+    func applicationProtectedDataWillBecomeUnavailable(_ application: UIApplication) {
+        engine.setProtectedDataAvailable(false)
+    }
+
+    func applicationProtectedDataDidBecomeAvailable(_ application: UIApplication) {
+        engine.setProtectedDataAvailable(true)
+    }
+}
+
+struct IPhoneFilePolicy: KeeperFilePolicy {
+    let journalProtection: Data.WritingOptions = .completeFileProtectionUntilFirstUserAuthentication
+
+    func excludeFromBackup(_ directory: URL) throws {
+        var folder = directory
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        try folder.setResourceValues(values)
+    }
+}
+
+@MainActor
+private final class IPhoneBackgroundTask: KeeperBackgroundTask {
+    private var task = UIBackgroundTaskIdentifier.invalid
+    var remainingBackgroundTime: TimeInterval? {
+        UIApplication.shared.applicationState == .background ? UIApplication.shared.backgroundTimeRemaining : nil
+    }
+
+    func begin(expiration: @escaping @MainActor () -> Void) {
+        guard task == .invalid else { return }
+        task = UIApplication.shared.beginBackgroundTask(withName: "Pendant sync") { [weak self] in
+            // UIKit calls its expiration handler on the main thread. Issue STOP before yielding the assertion.
+            MainActor.assumeIsolated {
+                expiration()
+                self?.end()
             }
-            .navigationTitle("Pendant Keeper")
         }
-        .task(id: profile) { trial.open(profile) }
-        .onChange(of: scenePhase) { _, phase in
-            if phase == .active { trial.availabilityChanged(UIApplication.shared.isProtectedDataAvailable) }
+    }
+
+    func end() {
+        let prior = task
+        task = .invalid
+        if prior != .invalid { UIApplication.shared.endBackgroundTask(prior) }
+    }
+}
+
+extension SyncEngine {
+    static func live(protectedDataAvailable available: Bool, radio: KeeperBluetooth, services: IPhoneAutomation) -> SyncEngine {
+        let directory = (try? SyncJournalStore.defaultDirectory())
+            ?? URL.applicationSupportDirectory.appending(path: "Pendant Keeper", directoryHint: .isDirectory)
+        let policy = KeeperArchiveBackupPolicy(support: directory.resolvingSymlinksInPath(),
+                                               documents: URL.documentsDirectory.resolvingSymlinksInPath(),
+                                               flags: DeviceBackupFlags())
+        let engine = SyncEngine(radio: radio, store: SyncJournalStore(directory: directory, policy: policy),
+                          library: nil, protectedDataAvailable: available, openArchive: { unlocked in
+            try KeeperArchive(root: directory.appending(path: "Archive"), protectedDataAvailable: unlocked, policy: policy)
+        }, background: IPhoneBackgroundTask(), automation: AutoSyncScheduler(services: services))
+        engine.makeFreeing = { library, notify in
+            try KeeperFreeing(archive: library.archive, verifyAudio: KeeperPageDecoder.verifies,
+                              prepareBackup: policy.apply, notify: notify)
         }
-        .onReceive(NotificationCenter.default.publisher(for: UIApplication.protectedDataWillBecomeUnavailableNotification)) { _ in
-            trial.availabilityChanged(false)
-        }
-        .onReceive(NotificationCenter.default.publisher(for: UIApplication.protectedDataDidBecomeAvailableNotification)) { _ in
-            trial.availabilityChanged(true)
-        }
+        return engine
     }
 }

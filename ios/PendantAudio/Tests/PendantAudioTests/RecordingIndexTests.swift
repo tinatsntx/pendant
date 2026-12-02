@@ -1,0 +1,172 @@
+import Foundation
+import PendantCore
+@testable import PendantAudio
+import XCTest
+
+final class RecordingIndexTests: XCTestCase {
+    @MainActor
+    func testOffloadPreservesRecordingAndTranscriptIdentityAfterIndexCacheRemoval() async throws {
+        final class Drive: ArchiveCloudStore, @unchecked Sendable {
+            var available = true
+            var data = Data()
+            var manifest = Data()
+            var downloaded = false
+            var pendingReads = 0
+            var requests = 0
+            func stage(_ bytes: Data, manifest: Data, for entry: LedgerEntry) { data = bytes; self.manifest = manifest }
+            func withSnapshot(for entry: LedgerEntry, _ body: (Data, Data, () throws -> Bool) throws -> Void) throws {
+                try body(data, manifest, { true })
+            }
+            func contentsOrRequestDownload(for entry: LedgerEntry) -> Data? {
+                requests += 1
+                if pendingReads > 0 { pendingReads -= 1; return nil }
+                return downloaded ? data : nil
+            }
+            func evictCachedPage(for entry: LedgerEntry) {}
+        }
+        let rig = try SyntheticArchive()
+        defer { rig.close() }
+        try rig.capture(1)
+        let index = try RecordingIndex(archive: rig.archive, derivedRoot: rig.derivedRoot)
+        let first = try XCTUnwrap(index.refresh().recordings.first)
+        let drive = Drive()
+        rig.archive.setOffloadStore(drive)
+        let entry = try XCTUnwrap(rig.archive.entries.first)
+        XCTAssertEqual(try rig.archive.offload(entry, now: Date(timeIntervalSince1970: 1_800_000_000)) { true }, .offloaded)
+        XCTAssertThrowsError(try index.exportLocalWAV(first))
+        XCTAssertEqual(drive.requests, 0)
+        try FileManager.default.removeItem(at: try index.workingDirectory().appending(path: "index.json"))
+        let remote = try XCTUnwrap(index.refresh().recordings.first)
+        XCTAssertEqual(first.id, remote.id)
+        XCTAssertEqual(first.duration, remote.duration)
+        XCTAssertTrue(remote.inICloudDrive)
+        XCTAssertEqual(drive.requests, 0)
+        XCTAssertFalse(try index.prepareDownload(remote, page: 0))
+        drive.downloaded = true
+        XCTAssertTrue(try index.prepareDownload(remote, page: 0))
+        drive.pendingReads = 1
+        let before = drive.requests
+        var progress: [Int] = []
+        try await index.prepareDownload(remote) { progress.append($0) }
+        XCTAssertEqual(drive.requests, before + 2)
+        XCTAssertEqual(progress, [1])
+        XCTAssertTrue(FileManager.default.fileExists(atPath: try index.exportOgg(remote).path))
+        drive.data = Data([9])
+        XCTAssertThrowsError(try index.prepareDownload(remote, page: 0))
+    }
+
+    func testGroupsPagesAndReportsIssues() throws {
+        let rig = try SyntheticArchive()
+        defer { rig.close() }
+        let other = try PageScope(device: rig.scope.device, session: 8, epoch: rig.scope.epoch)
+        let laterEpoch = try PageScope(device: rig.scope.device, session: 8, epoch: "later")
+        try rig.capture(2, offset: 30_000, packets: [SyntheticArchive.packet, SyntheticArchive.packet])
+        try rig.capture(1)
+        try rig.capture(4, offset: 31_000)
+        try rig.capture(5, offset: 61_001)
+        try rig.capture(6, offset: 61_002, bytes: Data([0xff]))
+        try rig.capture(7, offset: 61_003, packets: [])
+        try rig.capture(8, offset: 61_004)
+        try rig.capture(9, offset: 61_005, scope: other)
+        try rig.capture(10, offset: 61_006, scope: laterEpoch)
+        try rig.capture(11, offset: 61_005, scope: laterEpoch)
+
+        let index = try RecordingIndex(archive: rig.archive, derivedRoot: rig.derivedRoot)
+        var progress: [Int] = []
+        let snapshot = try index.refresh { progress.append($0) }
+        XCTAssertEqual(progress, [1, 10])
+        XCTAssertEqual(snapshot.recordings.map(\.firstIndex), [10, 9, 11, 8, 5, 4, 1])
+        XCTAssertEqual(snapshot.recordings.map(\.lastIndex), [10, 9, 11, 8, 5, 4, 2])
+        let first = try XCTUnwrap(snapshot.recordings.last)
+        XCTAssertEqual(first.scope, rig.scope)
+        XCTAssertEqual(first.pageCount, 2)
+        XCTAssertEqual(first.duration, 0.06, accuracy: 0.000_001)
+        XCTAssertEqual(first.start, Date(timeIntervalSince1970: Double(SyntheticArchive.timestamp) / 1_000))
+        XCTAssertEqual(first.wallClockDate(atAudioOffset: 0.02), first.start.addingTimeInterval(30))
+        XCTAssertEqual(first.wallClockDate(atAudioOffset: first.duration), first.start.addingTimeInterval(30.04))
+        XCTAssertEqual(snapshot.issues.map(\.reason), [.missingPages, .malformedPage])
+        XCTAssertEqual(snapshot.issues.map(\.indices), [3...3, 6...6])
+        XCTAssertEqual(first.issues, [snapshot.issues[0]])
+        XCTAssertEqual(snapshot.recordings.filter { $0.issues.contains(snapshot.issues[1]) }.map(\.firstIndex), [8, 5])
+
+        let strict = try RecordingIndex(archive: rig.archive, derivedRoot: rig.derivedRoot, maximumGap: 1)
+        XCTAssertEqual(try strict.refresh().recordings.count, 8)
+    }
+
+    func testIncrementalRefreshInvalidatesChangedRawFiles() throws {
+        let rig = try SyntheticArchive()
+        defer { rig.close() }
+        try rig.capture(1)
+        let index = try RecordingIndex(archive: rig.archive, derivedRoot: rig.derivedRoot)
+        let first = try XCTUnwrap(index.refresh().recordings.first)
+        let cache = try index.workingDirectory().appending(path: "index.json")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: cache.path))
+        try rig.capture(2, offset: 20)
+        try rig.capture(3, offset: 40)
+        let extended = try XCTUnwrap(index.refresh().recordings.first)
+        XCTAssertEqual(extended.id, first.id)
+        XCTAssertNotEqual(extended.playbackRevision, first.playbackRevision)
+        XCTAssertEqual(try index.refresh().recordings.first?.playbackRevision, extended.playbackRevision)
+        XCTAssertEqual(extended.lastIndex, 3)
+        XCTAssertEqual(extended.pageCount, 3)
+
+        let entries = rig.archive.entries.sorted { $0.index < $1.index }
+        let changed = rig.archive.root.appending(path: entries[1].rawPath)
+        let removed = rig.archive.root.appending(path: entries[2].rawPath)
+        let clean = try Data(contentsOf: changed)
+        var corrupt = clean
+        corrupt[corrupt.startIndex] ^= 1
+        try corrupt.write(to: changed, options: .atomic)
+        try FileManager.default.removeItem(at: removed)
+        let stale = try index.refresh()
+        XCTAssertEqual(stale.recordings.map(\.id), [first.id])
+        XCTAssertEqual(stale.issues.map(\.reason), [.hashMismatch, .unreadablePage])
+        XCTAssertEqual(stale.recordings.first?.issues, stale.issues)
+        XCTAssertThrowsError(try index.exportOgg(extended))
+
+        try clean.write(to: changed, options: .atomic)
+        try Data("invalid cache".utf8).write(to: cache)
+        let recovered = try index.refresh()
+        XCTAssertEqual(recovered.recordings.first?.lastIndex, 2)
+        XCTAssertEqual(recovered.issues.map(\.reason), [.unreadablePage])
+    }
+
+    func testHourLimitSplitsInsidePageAndKeepsPacketOffsets() throws {
+        let rig = try SyntheticArchive()
+        defer { rig.close() }
+        try rig.capture(1)
+        try rig.capture(2)
+        let entries = rig.archive.entries.sorted { $0.index < $1.index }
+        var groups = RecordingGroups(root: rig.archive.root, maximumGap: 30)
+        groups.add(entries[0], result: .audio(timestamp: SyntheticArchive.timestamp, packets: 179_999))
+        groups.add(entries[1], result: .audio(timestamp: SyntheticArchive.timestamp, packets: 3))
+        let recordings = groups.finish().recordings.reversed()
+        XCTAssertEqual(recordings.map(\.duration), [3_600, 0.04])
+        XCTAssertEqual(recordings.map(\.pageCount), [2, 1])
+        XCTAssertEqual(recordings.map { $0.slices.last?.packets }, [0..<1, 1..<3])
+        XCTAssertEqual(Set(recordings.map(\.id)).count, 2)
+        let split = try XCTUnwrap(recordings.last)
+        XCTAssertEqual(split.wallClockDate(atAudioOffset: 0),
+                       Date(timeIntervalSince1970: Double(SyntheticArchive.timestamp) / 1_000).addingTimeInterval(0.02))
+    }
+
+    func testHourOfPageTimestampsSplitsEvenWhenAudioIsShort() throws {
+        let rig = try SyntheticArchive()
+        defer { rig.close() }
+        try rig.capture(1)
+        try rig.capture(2, offset: 3_600_000)
+        let index = try RecordingIndex(archive: rig.archive, derivedRoot: rig.derivedRoot, maximumGap: 3_600)
+        XCTAssertEqual(try index.refresh().recordings.map(\.firstIndex), [2, 1])
+    }
+
+    func testRejectsCacheInsideArchiveIncludingThroughSymlink() throws {
+        let rig = try SyntheticArchive()
+        defer { rig.close() }
+        let internalRoot = rig.archive.root.appending(path: "raw/cache")
+        XCTAssertThrowsError(try RecordingIndex(archive: rig.archive, derivedRoot: internalRoot))
+        let alias = rig.directory.appending(path: "alias")
+        try FileManager.default.createSymbolicLink(at: alias, withDestinationURL: rig.archive.root)
+        XCTAssertThrowsError(try RecordingIndex(archive: rig.archive, derivedRoot: alias.appending(path: "raw/cache")))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: internalRoot.path))
+    }
+}
