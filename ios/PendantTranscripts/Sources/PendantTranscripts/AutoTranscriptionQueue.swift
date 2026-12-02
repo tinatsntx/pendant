@@ -15,11 +15,13 @@ public struct RecordingRevision: Codable, Equatable, Sendable {
 public struct TranscriptionRecording: Sendable {
     public let id: String
     public let source: RecordingRevision
+    let inICloudDrive: Bool
     let wallClockAt: (@Sendable (TimeInterval) -> Date)?
 
-    public init(id: String, start: Date, duration: TimeInterval, revision: String,
+    public init(id: String, start: Date, duration: TimeInterval, revision: String, inICloudDrive: Bool = false,
                 wallClockAt: (@Sendable (TimeInterval) -> Date)? = nil) {
         self.id = id
+        self.inICloudDrive = inICloudDrive
         self.source = RecordingRevision(start: start, duration: duration, revision: revision)
         self.wallClockAt = wallClockAt
     }
@@ -69,7 +71,7 @@ public actor AutoTranscriptionQueue {
     /// Each entry describes one distinct recording in the same immutable index snapshot.
     public func pending(in recordings: [TranscriptionRecording]) async throws -> [TranscriptionRecording] {
         let saved = try await store.indexedRevisions()
-        return recordings.filter { saved[$0.id] != $0.source }
+        return recordings.filter { !$0.inICloudDrive && saved[$0.id] != $0.source }
             .sorted { ($0.source.start, $0.id) < ($1.source.start, $1.id) }
     }
 
@@ -79,6 +81,11 @@ public actor AutoTranscriptionQueue {
         let count = try await pending(in: recordings).count
         if !running { try await store.updateQueuedCount(count) }
         return count
+    }
+
+    public func needsCharging() async throws -> Bool {
+        if try await store.autoTranscriptionStatus().queuedCount > 0 { return true }
+        return try await !store.daysNeedingSummary().isEmpty
     }
 
     public func run(_ recordings: [TranscriptionRecording], deadline: Date,

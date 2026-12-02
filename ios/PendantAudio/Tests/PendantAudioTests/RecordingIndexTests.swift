@@ -27,6 +27,8 @@ final class RecordingIndexTests: XCTestCase {
         rig.archive.setOffloadStore(drive)
         let entry = try XCTUnwrap(rig.archive.entries.first)
         XCTAssertEqual(try rig.archive.offload(entry, now: Date(timeIntervalSince1970: 1_800_000_000)) { true }, .offloaded)
+        XCTAssertThrowsError(try index.exportLocalWAV(first))
+        XCTAssertEqual(drive.requests, 0)
         try FileManager.default.removeItem(at: try index.workingDirectory().appending(path: "index.json"))
         let remote = try XCTUnwrap(index.refresh().recordings.first)
         XCTAssertEqual(first.id, remote.id)

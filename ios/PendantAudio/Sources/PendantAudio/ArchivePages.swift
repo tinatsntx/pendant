@@ -7,9 +7,9 @@ struct ArchivePages {
     let root: URL
     let source: LedgerReader
 
-    func resolvedPage(_ entry: LedgerEntry) throws -> FlashPage {
+    func resolvedPage(_ entry: LedgerEntry, allowCloudDownload: Bool = true) throws -> FlashPage {
         do { return try withPage(entry) { try verifiedPage(entry, handle: $0, stamp: $1) } }
-        catch ReadFailure.unreadablePage {
+        catch ReadFailure.unreadablePage where allowCloudDownload {
             guard try source.archive.offloadedPage(entry) != nil else { throw ReadFailure.unreadablePage }
             return FlashPage.trialPage(storageBuffer: try source.archive.verifiedPrimary(entry))
         }

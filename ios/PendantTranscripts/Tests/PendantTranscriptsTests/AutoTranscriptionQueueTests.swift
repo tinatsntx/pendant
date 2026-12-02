@@ -31,6 +31,24 @@ private func recording(_ id: String, _ time: Double, _ duration: Double = 1,
 
 private let wave: @Sendable (String) async throws -> URL = { _ in URL(fileURLWithPath: "/synthetic.wav") }
 
+@Test func cloudOnlyBacklogNeverExportsOrRequestsAChargingWake() async throws {
+    let root = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let store = try TranscriptStore(directory: root)
+    let speech = QueueSpeech()
+    let queue = AutoTranscriptionQueue(store: store, transcriber: speech) { nil }
+    let remote = TranscriptionRecording(id: "cloud", start: .distantPast, duration: 3, revision: "1", inICloudDrive: true)
+    #expect(try await queue.refresh([remote]) == 0)
+    #expect(try await !queue.needsCharging())
+    try await queue.run([remote], deadline: .now + 30) { _ in
+        Issue.record("Automatic transcription requested an iCloud recording")
+        return try await wave("cloud")
+    }
+    #expect(await speech.calls.isEmpty)
+    #expect(try await queue.refresh([remote, recording("local", 1)]) == 1)
+    #expect(try await queue.needsCharging())
+}
+
 @Test func queueProcessesOldestFirstAndRetriesOnlyMissingOrChangedRevisions() async throws {
     let root = try temporaryDirectory()
     defer { try? FileManager.default.removeItem(at: root) }
