@@ -11,7 +11,7 @@ let package = Package(
             dependencies: [.product(name: "PendantCore", package: "PendantCore")],
             path: "App",
             exclude: ["DiagnosticsView.swift", "Info.plist", "Info-Provisioning.plist", "KeeperViews.swift",
-                      "PendantKeeperApp.swift", "StorageTrial.swift"]
+                      "PendantKeeperApp.swift", "RecordingsTab.swift", "StorageTrial.swift"]
         ),
         .testTarget(
             name: "PendantKeeperTests",

@@ -8,6 +8,8 @@
   <true/>
   <key>NSBluetoothAlwaysUsageDescription</key>
   <string>Pendant Keeper uses Bluetooth to copy recordings from your paired Pendant to this iPhone. It never deletes anything from the Pendant.</string>
+  <key>NSSpeechRecognitionUsageDescription</key>
+  <string>Transcripts are made on this iPhone and never leave it.</string>
   <key>UIBackgroundModes</key>
   <array>
     <string>bluetooth-central</string>

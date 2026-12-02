@@ -2,8 +2,8 @@ import CryptoKit
 import Foundation
 import PendantCore
 
-/// Integration hook for later features (audio, transcripts). A consumer is told after a sync
-/// changes the archive. Consumers read `KeeperArchive.root`; only the sync engine writes.
+/// A consumer is told after a sync changes the archive or when it becomes readable again.
+/// Consumers use the existing open archive for reads. Only the sync engine writes.
 @MainActor
 public protocol ArchiveConsumer: AnyObject {
     func archiveDidChange(archive: KeeperArchive)

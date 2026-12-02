@@ -6,6 +6,8 @@ import SwiftUI
 public struct RecordingDetailView: View {
     private let recording: Recording
     private let index: RecordingIndex
+    private let initialPosition: TimeInterval
+    private let supplement: ((@escaping (TimeInterval) -> Void) -> AnyView)?
 
     @State private var player: AVAudioPlayer?
     @State private var m4a: URL?
@@ -17,10 +19,24 @@ public struct RecordingDetailView: View {
     @State private var rate: Float = 1
     @State private var scrubbing = false
     @State private var scrubTime = 0.0
+    @State private var pendingPosition: TimeInterval?
 
     public init(recording: Recording, index: RecordingIndex) {
         self.recording = recording
         self.index = index
+        initialPosition = 0
+        supplement = nil
+    }
+
+    /// Provides additional list content that can seek the player, including while audio is loading.
+    public init<Supplement: View>(
+        recording: Recording, index: RecordingIndex, initialPosition: TimeInterval = 0,
+        @ViewBuilder supplement: @escaping (@escaping (TimeInterval) -> Void) -> Supplement
+    ) {
+        self.recording = recording
+        self.index = index
+        self.initialPosition = initialPosition.isFinite ? initialPosition : 0
+        self.supplement = { AnyView(supplement($0)) }
     }
 
     public var body: some View {
@@ -39,6 +55,8 @@ public struct RecordingDetailView: View {
             } header: {
                 Text(recording.start, format: .dateTime.month().day().hour().minute().second())
             }
+
+            if let supplement { supplement(seek) }
 
             Section("Share") {
                 if let m4a { ShareLink(item: m4a) { Label("Share M4A", systemImage: "square.and.arrow.up") } }
@@ -119,12 +137,19 @@ public struct RecordingDetailView: View {
             let player = try AVAudioPlayer(contentsOf: url)
             player.enableRate = true
             player.rate = rate
+            player.currentTime = min(max(0, pendingPosition ?? initialPosition), player.duration)
             self.player = player
         } catch is CancellationError {
             return
         } catch {
             playbackError = error.localizedDescription
         }
+    }
+
+    private func seek(to position: TimeInterval) {
+        guard position.isFinite else { return }
+        pendingPosition = position
+        if let player { player.currentTime = min(max(0, position), player.duration) }
     }
 
     @MainActor

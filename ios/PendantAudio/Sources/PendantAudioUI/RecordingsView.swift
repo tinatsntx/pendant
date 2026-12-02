@@ -6,18 +6,37 @@ import SwiftUI
 /// A browsable recording library. Present inside the app's NavigationStack.
 public struct RecordingsView: View {
     private let index: Result<RecordingIndex, any Error>
+    private let refreshID: Int
+    private let detail: ((Recording, RecordingIndex) -> AnyView)?
+    private let onRefresh: (RecordingIndex.Snapshot) -> Void
     @Environment(\.calendar) private var calendar
     @Environment(\.timeZone) private var timeZone
     @State private var snapshot: RecordingIndex.Snapshot?
-    @State private var loading = false
+    @State private var loadedRefreshID: Int?
+    @State private var refreshAttempt: UUID?
     @State private var failure: String?
 
     /// Uses the app's open archive. Put regenerable files in a separate app-owned directory.
     public init(archive: Archive, derivedRoot: URL, maximumGap: TimeInterval = 30) {
         index = Result { try RecordingIndex(archive: archive, derivedRoot: derivedRoot, maximumGap: maximumGap) }
+        refreshID = 0
+        detail = nil
+        onRefresh = { _ in }
+    }
+
+    /// Shares the host's index and reloads when the host reports an archive change.
+    public init<Detail: View>(
+        index: RecordingIndex, refreshID: Int, onRefresh: @escaping (RecordingIndex.Snapshot) -> Void,
+        @ViewBuilder detail: @escaping (Recording, RecordingIndex) -> Detail
+    ) {
+        self.index = .success(index)
+        self.refreshID = refreshID
+        self.onRefresh = onRefresh
+        self.detail = { AnyView(detail($0, $1)) }
     }
 
     public var body: some View {
+        let loading = refreshAttempt != nil
         List {
             if loading {
                 ProgressView("Indexing recordings…")
@@ -47,7 +66,11 @@ public struct RecordingsView: View {
                     Section {
                         ForEach(grouped[day] ?? []) { recording in
                             NavigationLink {
-                                RecordingDetailView(recording: recording, index: index)
+                                if let detail {
+                                    detail(recording, index)
+                                } else {
+                                    RecordingDetailView(recording: recording, index: index)
+                                }
                             } label: {
                                 LabeledContent {
                                     Text(clockTime(recording.duration)).monospacedDigit()
@@ -63,7 +86,7 @@ public struct RecordingsView: View {
             }
         }
         .navigationTitle("Recordings")
-        .task { if snapshot == nil { await refresh() } }
+        .task(id: refreshID) { if loadedRefreshID != refreshID { await refresh() } }
         .refreshable { await refresh() }
     }
 
@@ -75,17 +98,21 @@ public struct RecordingsView: View {
 
     @MainActor
     private func refresh() async {
-        guard !loading else { return }
-        loading = true
+        let attempt = UUID()
+        refreshAttempt = attempt
         failure = nil
-        defer { loading = false }
+        defer { if refreshAttempt == attempt { refreshAttempt = nil } }
         do {
             let index = try index.get()
-            snapshot = try await performAudioWork { try index.refresh() }
+            let updated = try await performAudioWork { try index.refresh() }
+            guard refreshAttempt == attempt else { return }
+            snapshot = updated
+            loadedRefreshID = refreshID
+            onRefresh(updated)
         } catch is CancellationError {
             return
         } catch {
-            failure = error.localizedDescription
+            if refreshAttempt == attempt { failure = error.localizedDescription }
         }
     }
 }

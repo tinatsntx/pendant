@@ -13,9 +13,10 @@ struct PendantKeeperApp: App {
             TabView {
                 SyncTab()
                     .tabItem { Label("Sync", systemImage: "arrow.triangle.2.circlepath") }
+                RecordingsTab()
+                    .tabItem { Label("Recordings", systemImage: "waveform") }
                 ArchiveTab()
                     .tabItem { Label("Archive", systemImage: "archivebox") }
-                // A Recordings tab (playback, transcripts) is added here by the integrator via ArchiveConsumer.
             }
             .environmentObject(engine)
             .onAppear { engine.launch() }

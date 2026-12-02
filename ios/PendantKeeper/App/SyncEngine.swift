@@ -226,12 +226,14 @@ final class SyncEngine: ObservableObject {
 
     func setProtectedDataAvailable(_ available: Bool) {
         guard let library else { return }
+        let wasReady = library.state == .ready
         do { try library.setProtectedDataAvailable(available) }
         catch { message = "The archive could not change protection state (\(error))." }
         if available {
             if journalProblem != nil { reloadJournal() }
-            if phase == .idle { refreshSummary() }
+            if !wasReady && library.state == .ready { library.notifyConsumers() }
         }
+        if phase == .idle && (available || wasReady) { refreshSummary() }
     }
 
     func refreshSummary() {
