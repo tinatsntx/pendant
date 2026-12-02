@@ -1088,10 +1088,16 @@ final class SyncEngineTests: XCTestCase, @unchecked Sendable {
         try Data("diskFull".utf8).write(to: h.archiveRoot.appending(path: ".fault"))
         h = try Harness(root: h.root)
         XCTAssertTrue(h.engine.diskFull)
+        h.engine.makeFreeing = { library, notify in
+            try KeeperFreeing(archive: library.archive, verifyAudio: { _ in false }, prepareBackup: {}, notify: notify)
+        }
+        h.engine.setStorageForeground(true)
+        XCTAssertFalse(h.engine.canStartStorageTrial)
         h.engine.chooseDifferentPendant()
         XCTAssertEqual(h.engine.phase, .idle)
         h.engine.retryAfterFreeingSpace()
         XCTAssertTrue(h.engine.canSync)
+        XCTAssertTrue(h.engine.canStartStorageTrial)
         startSync(h, oldest: 1, newest: 1)
         deliver(h, [1])
         confirmStop(h)
@@ -2014,7 +2020,7 @@ private final class StorageSyncFixture {
 }
 
 @MainActor
-final class StorageSyncIntegrationTests: XCTestCase {
+final class StorageSyncIntegrationTests: XCTestCase, @unchecked Sendable {
     func testRecordingGrowthDuringSyncDefersFreeingButUnexplainedDeliveryLocksIt() async throws {
         let f = try StorageSyncFixture()
         defer { f.h.close(); try? FileManager.default.removeItem(at: f.h.root) }

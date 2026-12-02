@@ -18,6 +18,27 @@ private final class FlagFixture: BackupResourceFlags, @unchecked Sendable {
 }
 
 final class StorageFreeingFilePolicyTests: XCTestCase {
+    func testJournalPreparationThroughAnAliasedParentKeepsRawArchiveEligible() throws {
+        let files = FileManager.default
+        let root = files.temporaryDirectory.resolvingSymlinksInPath().appending(path: UUID().uuidString)
+        defer { try? files.removeItem(at: root) }
+        let real = root.appending(path: "real")
+        let alias = root.appending(path: "alias")
+        let support = real.appending(path: "Support")
+        let raw = support.appending(path: "Archive/raw")
+        try files.createDirectory(at: raw, withIntermediateDirectories: true)
+        try files.createSymbolicLink(at: alias, withDestinationURL: real)
+        let alternate = alias.appending(path: "Support")
+        for (configured, journalParent) in [(support, alternate), (alternate, support)] {
+            let flags = FlagFixture()
+            let policy = KeeperArchiveBackupPolicy(support: configured, documents: real.appending(path: "Docs"), flags: flags)
+            try SyncJournalStore.prepare(journalParent, policy: policy)
+            XCTAssertEqual(flags.value(support), false)
+            XCTAssertEqual(flags.value(raw), false)
+            XCTAssertNotEqual(flags.value(alternate), true)
+        }
+    }
+
     func testJournalIsExcludedBeforeItsInodeIsPublished() throws {
         final class InodeFlags: BackupResourceFlags, @unchecked Sendable {
             let lock = NSLock()

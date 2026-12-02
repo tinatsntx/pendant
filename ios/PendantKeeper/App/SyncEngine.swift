@@ -502,9 +502,21 @@ final class SyncEngine {
     func retryAfterFreeingSpace() {
         guard phase == .idle, let library else { return }
         archiveReady = false
-        work.submit({ try library.retryAfterFreeingSpace() }) { [weak self] result in
-            if case let .failure(error) = result { self?.message = error.localizedDescription }
-            self?.refreshSummary()
+        work.submit({
+            try library.retryAfterFreeingSpace()
+            return library.state
+        }) { [weak self] result in
+            guard let self else { return }
+            switch result {
+            case .success(.ready) where self.protectedDataAvailable:
+                self.installFreeing(for: library)
+                self.freeingAvailable = self.freeing != nil
+            case .success: self.freeingAvailable = false
+            case .failure(let error):
+                self.freeingAvailable = false
+                self.message = error.localizedDescription
+            }
+            self.refreshSummary()
         }
     }
 

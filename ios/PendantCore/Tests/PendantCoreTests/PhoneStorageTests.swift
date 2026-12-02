@@ -108,7 +108,7 @@ private final class PhoneRig {
 }
 
 @MainActor
-final class PhoneStorageTests: XCTestCase {
+final class PhoneStorageTests: XCTestCase, @unchecked Sendable {
     func testAgeFloorMarginTrialCapAndLegacyReadback() async throws {
         let r = try PhoneRig(newest: 109, margin: 64)
         XCTAssertEqual(PhoneStoragePolicy(minimumAge: 0).minimumAge, 21_600)

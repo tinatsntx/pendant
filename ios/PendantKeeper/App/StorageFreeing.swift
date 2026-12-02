@@ -91,7 +91,8 @@ struct KeeperArchiveBackupPolicy: KeeperFilePolicy {
     let journalProtection: Data.WritingOptions = .completeFileProtectionUntilFirstUserAuthentication
 
     func excludeFromBackup(_ directory: URL) throws {
-        if directory.standardizedFileURL.path == support.standardizedFileURL.path {
+        if directory.resolvingSymlinksInPath().standardizedFileURL.path ==
+            support.resolvingSymlinksInPath().standardizedFileURL.path {
             try apply()
         } else {
             try flags.setExcluded(true, at: directory)
@@ -122,6 +123,7 @@ struct KeeperArchiveBackupPolicy: KeeperFilePolicy {
 
     func apply() throws {
         let files = FileManager.default
+        let support = self.support.resolvingSymlinksInPath().standardizedFileURL
         let archive = support.appending(path: "Archive")
         // Set exclusions before clearing the old inherited exclusion. Prepare known
         // cache roots before the media/export subsystems can populate them.
