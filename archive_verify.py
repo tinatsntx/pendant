@@ -521,25 +521,35 @@ def prepare_scratch(out: Path) -> Path | None:
 
 def cloud_listing(manifest: dict, root: Path) -> list[dict]:
     """Cloud entries are separate from the verified physical inventory and must match the ledger."""
+    if not isinstance(manifest, dict):
+        raise ValueError("invalid export manifest")
     cloud = manifest.get("inICloudDrive", [])
     if not isinstance(cloud, list):
         raise ValueError("invalid iCloud Drive listing")
-    if not cloud:
+    included = {item["path"]: item["sha256"] for item in manifest["files"]}
+    if not cloud and not {"raw-manifest.json", "ledger/ledger.jsonl"}.issubset(included):
         return []
     records = {item["path"]: item["sha256"] for item in cloud}
-    included = {item["path"]: item["sha256"] for item in manifest["files"]}
     if len(records) != len(cloud) or records.keys() & included.keys():
         raise ValueError("overlapping or duplicate iCloud Drive listing")
+    ledger = {}
     with (root / "ledger/ledger.jsonl").open(encoding="utf-8") as ledger_file:
-        entries = [json.loads(line) for line in ledger_file]
-    ledger = {row["rawPath"]: row["sha256"] for row in entries if row["verified"] is True}
+        for line in ledger_file:
+            row = json.loads(line)
+            path = row["rawPath"]
+            if path in records and row["verified"] is not True:
+                raise ValueError("iCloud Drive entry is unverified in the ledger")
+            ledger[path] = row["sha256"]
     for path, digest in records.items():
         if (not re.fullmatch(r"raw/[0-9]{4}-[0-9]{2}-[0-9]{2}/[A-Za-z0-9-]+/[0-9]+\.page", path)
                 or not re.fullmatch(r"[a-f0-9]{64}", digest) or ledger.get(path) != digest):
             raise ValueError("iCloud Drive entry differs from the verified ledger")
     if ledger != records | {p: h for p, h in included.items() if p.startswith("raw/")}:
         raise ValueError("raw inventory differs from the ledger")
-    raw = json.loads((root / "raw-manifest.json").read_bytes())["inICloudDrive"]
+    raw_manifest = json.loads((root / "raw-manifest.json").read_bytes())
+    if not isinstance(raw_manifest, dict):
+        raise ValueError("invalid raw manifest")
+    raw = raw_manifest.get("inICloudDrive", [])
     if len(raw) != len(cloud) or {"raw/" + r["path"]: r["sha256"] for r in raw} != records:
         raise ValueError("iCloud Drive listing differs from the raw manifest")
     return cloud

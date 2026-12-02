@@ -79,7 +79,7 @@ def test_keeper_cloud_listing_is_reported_and_validated_against_ledger(tmp_path)
         assert status == 0 and "IN ICLOUD DRIVE" in output and digest in output
         assert "MISSING:" not in output
     assert path in (report / "report.md").read_text()
-    for cloud in [[dict(listing, sha256="0" * 64)], [dict(listing, path="evidence/1.page")], [listing, listing]]:
+    for cloud in [[], [dict(listing, sha256="0" * 64)], [dict(listing, path="evidence/1.page")], [listing, listing]]:
         write(cloud)
         assert run("scan", export, "--out", report, "--no-decode")[0] == 1
         assert run("check-copy", manifest, export)[0] == 1
