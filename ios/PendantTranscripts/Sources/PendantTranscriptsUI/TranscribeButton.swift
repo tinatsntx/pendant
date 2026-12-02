@@ -33,6 +33,7 @@ public struct TranscribeButton: View {
         self.recordingStart = recordingStart
         self.transcriber = transcriber
         self.store = store
+        self.wallClockAt = wallClockAt
         self.onSaved = onSaved
     }
 
@@ -40,6 +41,7 @@ public struct TranscribeButton: View {
     public init(
         recordingID: String, recordingStart: Date,
         transcriber: any Transcriber = OnDeviceTranscriber(), store: TranscriptStore,
+        wallClockAt: (@Sendable (TimeInterval) -> Date)? = nil,
         prepareAudio: @escaping () async throws -> URL, onSaved: @escaping (Transcript) -> Void
     ) {
         self.audioURL = nil

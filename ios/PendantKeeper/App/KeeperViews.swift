@@ -1,3 +1,4 @@
+import PendantTranscriptsUI
 import SwiftUI
 
 struct SyncTab: View {
@@ -169,6 +170,9 @@ struct ArchiveTab: View {
                             LabeledContent(day.day, value: "\(day.pages.formatted()) pages")
                         }
                     }
+                }
+                if #available(iOS 26, *) {
+                    Section("Speech model") { SpeechModelStatusView() }
                 }
                 Section("Export") {
                     Button(engine.summary.pages == 0 && engine.summary.hasEvidence ? "Export evidence only" : "Export archive") {

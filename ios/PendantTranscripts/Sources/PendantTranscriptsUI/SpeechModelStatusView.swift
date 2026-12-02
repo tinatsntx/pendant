@@ -67,6 +67,7 @@ private struct ModelControls: View {
                 Text(message).font(.footnote).foregroundStyle(.secondary)
             }
         }
+        .buttonStyle(.borderless)
         .task(id: shouldCheckStatus) {
             guard shouldCheckStatus else { return }
             let installer = SpeechAssetInstaller(locale: locale)

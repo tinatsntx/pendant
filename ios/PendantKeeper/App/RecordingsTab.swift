@@ -128,7 +128,7 @@ private struct KeeperTranscriptSearch: View {
         .navigationDestination(item: $selection) { hit in
             if let recording = media.recording(id: hit.recordingID) {
                 KeeperRecordingDetail(recording: recording, index: media.index, transcripts: media.transcripts,
-                                      initialPosition: hit.offset)
+                                      initialOffset: hit.offset)
             } else {
                 ContentUnavailableView("Recording Unavailable", systemImage: "waveform")
             }
@@ -145,10 +145,10 @@ private struct KeeperRecordingDetail: View {
     let recording: Recording
     let index: RecordingIndex
     let transcripts: Result<TranscriptStore, any Error>
-    var initialPosition: TimeInterval = 0
+    var initialOffset: TimeInterval?
 
     var body: some View {
-        RecordingDetailView(recording: recording, index: index, initialPosition: initialPosition) { seek in
+        RecordingDetailView(recording: recording, index: index, initialOffset: initialOffset) { seek in
             Section("Transcript") {
                 switch transcripts {
                 case .success(let store):
@@ -170,7 +170,9 @@ private struct KeeperTranscript: View {
     @State private var loadError: String?
 
     var body: some View {
-        TranscribeButton(recordingID: recording.id, recordingStart: recording.start, store: store) {
+        TranscribeButton(recordingID: recording.id, recordingStart: recording.start, store: store, wallClockAt: { offset in
+            recording.wallClockDate(atAudioOffset: offset) ?? recording.start.addingTimeInterval(offset)
+        }) {
             let export = Task.detached(priority: .userInitiated) { [index, recording] in
                 try index.exportWAV(recording, sampleRate: 16_000)
             }

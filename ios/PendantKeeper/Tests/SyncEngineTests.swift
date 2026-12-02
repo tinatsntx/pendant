@@ -559,6 +559,15 @@ final class SyncEngineTests: XCTestCase, @unchecked Sendable {
         XCTAssertFalse(h.engine.recoveryNeeded)
     }
 
+    private func regularFilePaths(in folder: URL) throws -> Set<String> {
+        var present = Set<String>()
+        let enumerator = try XCTUnwrap(FileManager.default.enumerator(at: folder, includingPropertiesForKeys: [.isRegularFileKey]))
+        for case let url as URL in enumerator where (try url.resourceValues(forKeys: [.isRegularFileKey])).isRegularFile == true {
+            present.insert(String(url.resolvingSymlinksInPath().path.dropFirst(folder.path.count + 1)))
+        }
+        return present
+    }
+
     @MainActor
     func testExportIsVerifiableByManifest() async throws {
         let h = try Harness()
@@ -577,11 +586,7 @@ final class SyncEngineTests: XCTestCase, @unchecked Sendable {
         let folder = exports.appending(path: folders[0]).resolvingSymlinksInPath()
         struct Manifest: Decodable { struct File: Decodable { let path: String; let sha256: String }; let files: [File] }
         let manifest = try JSONDecoder().decode(Manifest.self, from: Data(contentsOf: folder.appending(path: "export-manifest.json")))
-        var present = Set<String>()
-        let enumerator = try XCTUnwrap(FileManager.default.enumerator(at: folder, includingPropertiesForKeys: [.isRegularFileKey]))
-        for case let url as URL in enumerator where (try url.resourceValues(forKeys: [.isRegularFileKey])).isRegularFile == true {
-            present.insert(String(url.resolvingSymlinksInPath().path.dropFirst(folder.path.count + 1)))
-        }
+        let present = try regularFilePaths(in: folder)
         XCTAssertEqual(Set(manifest.files.map(\.path)).union(["export-manifest.json"]), present)
         for file in manifest.files {
             XCTAssertEqual(KeeperArchive.hash(try Data(contentsOf: folder.appending(path: file.path))), file.sha256, file.path)

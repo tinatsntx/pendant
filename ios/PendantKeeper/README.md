@@ -1,42 +1,40 @@
 # Pendant Keeper
 
-Pendant Keeper copies the full page range reported by an already-paired Limitless Pendant. It archives the original bytes and verifies them locally. Repeat syncs skip matching copies and preserve differing bytes separately. If a download is interrupted, Keeper confirms that the batch is off before starting another one. Sync never sends a deletion acknowledgement.
+Pendant Keeper copies recordings from an already-paired Limitless Pendant to the iPhone. It saves the original page bytes, verifies their hashes and tracks gaps in the page range the Pendant reported. A matching replay counts as already archived. Differing or unverified bytes are kept for review. Keeper can request status and start or stop a batch download. Deletion acknowledgements are compiled out, so syncing leaves the Pendant’s copy in place.
 
-- **Sync** shows the current page count, transfer rate, estimated time remaining, and the most recent result.
-- **Recordings** groups playable audio by day. Open a recording to play it, share audio, or transcribe it on the iPhone. Tap a transcript segment to seek. **Search** opens a recording at the matched passage.
-- **Archive** shows saved pages and evidence that needs review. **Export archive** copies raw pages, the ledger, and integrity manifests to Files. The synthetic storage tools are under **Diagnostics**.
+- **Sync** shows transfer progress, the last result and outstanding page ranges.
+- **Recordings** groups playable audio by day. Open a recording to play, seek, change speed, share audio or transcribe. Search a transcript to jump to a passage.
+- **Archive** shows saved pages, evidence needing review, speech model status on iOS 26, and the export to Files. **Diagnostics** shows recent journal events and the synthetic storage test.
 
-The archive, derived audio, and transcript library are stored in Application Support and excluded from iCloud backup. Speech recognition uses installed on-device capabilities. If the requested language is unavailable on-device, Keeper reports that and leaves the recording available for playback. Speech asset installation is disabled.
+The archive, derived audio and transcripts stay in Application Support and are excluded from iCloud backup. Recognition runs on the iPhone. On iOS 26, tapping **Download speech model** asks Apple’s system service to install the language model. Viewing model status does not start the download.
 
-## Build and install in Xcode
+## Install from Xcode
 
-Open `ios/PendantKeeper/PendantKeeper.xcodeproj` from `ios/keeper-app` in Xcode 26 or later. The app targets iOS 18 or later. In **Xcode → Settings → Accounts**, select the Apple Account for your signing team. In the **PendantKeeper** app target under **Signing & Capabilities**, enable **Automatically manage signing** and select your existing team for Debug and Provisioning. Keep that selection local. Both schemes use `com.tinatsntx.pendantkeeper`. If Xcode requires a different bundle ID, use the same ID for both schemes before your first install. A free Personal Team profile expires after seven days.
-
-Select the **PendantKeeper** scheme and your iPhone. Complete the iPhone trust and Developer Mode prompts if Xcode asks, then choose **Product → Run**. The **PendantKeeper-Provisioning** scheme is also available for checking provisioning. Both schemes include the same features.
-
-For a simulator test, run this from the repository root.
-
-```sh
-xcodebuild -project ios/PendantKeeper/PendantKeeper.xcodeproj \
-  -scheme PendantKeeper -destination 'platform=iOS Simulator,name=iPhone 17 Pro' \
-  -derivedDataPath build/DerivedData test
-```
+1. On the Mac, open `ios/PendantKeeper/PendantKeeper.xcodeproj` from the `ios/keeper-app` checkout in Xcode 26. The iPhone must run iOS 18 or later.
+2. In **Xcode → Settings → Accounts**, sign in with your Apple Account. Select the **PendantKeeper** app target, open **Signing & Capabilities**, enable **Automatically manage signing** and select your team. A free **Personal Team** works for development installs and its profile expires after seven days.
+3. Use `com.tinatsntx.pendantkeeper` as the bundle identifier. If Xcode says it is unavailable, choose a unique identifier under your team. Set the same team and identifier across configurations and keep them for future updates so the iPhone opens the same archive.
+4. Connect and unlock the iPhone, select the **PendantKeeper** scheme and the iPhone as the run destination, then choose **Product → Run**. Follow Xcode’s trust or Developer Mode prompts if shown. **PendantKeeper-Provisioning** builds the same app with the Provisioning configuration.
 
 ## First iPhone check
 
-1. Open Keeper with your iPhone unlocked and the already-paired Pendant nearby. Close Limitless. In **Sync**, tap **Sync now** and choose your Pendant if prompted. Allow Bluetooth access. Keep Keeper in the foreground for the first sync. Check **Last sync** for the reported page range, result, and new-page count. If Keeper reports that the batch may still be active, use **Stop interrupted sync** before trying again.
-2. Open **Recordings**, select a recording, and play it. Try pausing and seeking. Check that the date and audio match what you expected.
-3. On one short recording with speech, tap **Transcribe** and allow speech recognition if prompted. Tap a transcript segment and check where playback resumes. Search for a short phrase from that recording and check that the result opens at the passage.
-4. In **Archive**, tap **Export archive**. Copy the folder from **Files → On My iPhone → Pendant Keeper → Exports** using Files or Finder file sharing. From the repository root on the computer, run the commands below with a report path outside the copy.
+1. **Sync.** Close Limitless and keep the already-paired Pendant near the unlocked iPhone. Open Keeper, go to **Sync → Sync now**, allow Bluetooth access if prompted, and select your Pendant. Keep Keeper in the foreground.
+2. **Check coverage.** Watch the received page count, rate and estimated time. In **Last sync**, look for **Complete** or **Partial — sync again to continue**. For a partial result, check **Still to download**, **Outstanding pages from saved windows**, and the counts kept for review. In **Archive**, outstanding evidence appears under **Needs review**.
+3. **Play.** Open **Recordings**, choose a recording with a recognizable spoken passage, and tap **Play**. Check that the displayed day and the sound match the recording.
+4. **Transcribe and search.** On iOS 26, open **Archive → Speech model**. If offered, tap **Download speech model** once and keep the view open until it reports installation. An already-installed model is ready. Return to the recording, tap **Transcribe** and wait for the transcript. If the analyzer is unavailable, use the on-device recognition button when offered and allow speech recognition if prompted. Tap a segment and press **Play**. Then use **Recordings → Search**, enter a word you heard, tap the result and press **Play**. Both jumps should begin at the selected passage.
+5. **Export to the PC.** Open **Archive → Export archive** and wait for the destination folder to appear. An archive containing only evidence offers **Export evidence only**. In **Files → On My iPhone → Pendant Keeper → Exports**, copy the entire dated folder to external storage for the PC. Alternatively, connect the iPhone to the Mac, open **Finder → iPhone → Files → Pendant Keeper**, copy **Exports**, and transfer the dated folder to the PC.
+6. From the repository on the PC, run the verifier against the dated folder that contains `export-manifest.json`. Replace the example paths below. Keep the report directory outside the copy.
 
-```sh
-python3 archive_verify.py scan "/path/to/copied-export" --out "/path/to/verification-report"
-python3 archive_verify.py check-copy "/path/to/copied-export/export-manifest.json" "/path/to/copied-export"
-python3 archive_verify.py check-copy "/path/to/copied-export/raw-manifest.json" "/path/to/copied-export/raw"
-```
+   ```powershell
+   python archive_verify.py scan "D:\Keeper\copied-export" --out "D:\Keeper\verification-report"
+   python archive_verify.py check-copy "D:\Keeper\copied-export\export-manifest.json" "D:\Keeper\copied-export"
+   ```
 
-The full export check lists the manifest itself as an extra file. The raw check should report no extra files. The export contains the raw archive. Playable audio can be shared from recording details.
+   Look for **PASS**. Keep the export and report together for reference. The archive export includes raw pages, ledger, journal, manifests and any review evidence. Use the recording’s share controls for playable audio.
 
-## Known unverified items
+## If sync stops midway
 
-Keeper's integrated build still needs a signed install with the selected team, a first full sync against the physical Pendant, playback of real Pendant pages, and recognition with the iPhone's installed speech assets. Sustained sync while locked or out of range also needs physical testing. The simulator uses synthetic pages and validates the sync state machine, archive export, and app builds. The generic iOS build compiles with signing disabled.
+Relaunch Keeper with the original Pendant nearby and the iPhone unlocked. Keeper reads its journal and attempts to stop a possibly active batch on a fresh connection. If the warning persists, tap **Stop interrupted sync**. **Check on a fresh connection** requests the recorder’s status. If asked to identify the original recorder, select it only if you recognize it. Once Keeper confirms downloads are off, tap **Sync now** again. It verifies pages already saved and shows any ranges still outstanding. After a storage error, free space and use **Retry after freeing space**.
+
+## Verification limits
+
+The simulator exercises sync, interruption, storage faults and export with synthetic data. An unsigned generic iOS build checks device compilation and networking linkage. A signed install with your team, actual Pendant transfer and recovery, real audio playback, speech model installation and recognition, search alignment by ear, locked or background operation, and the phone-to-PC export round trip still need an owner-run check.
