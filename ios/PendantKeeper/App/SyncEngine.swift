@@ -415,10 +415,11 @@ final class SyncEngine {
     }
 
     func expireRefresh() {
-        guard refreshCompletion != nil else { return }
+        guard let completion = refreshCompletion else { return }
+        refreshCompletion = nil
         pendingWake = nil
         if attempt == .automatic || purpose == .reconcile { backgroundTimeExpiring() }
-        completeRefresh(false)
+        completion(false)
     }
 
     private func completeRefresh(_ success: Bool) {

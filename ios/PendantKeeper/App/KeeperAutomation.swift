@@ -116,10 +116,10 @@ final class IPhoneAutomation: KeeperAutomationServices {
                 self.refreshQueued = false
                 self.setRefreshEnabled(engine.automation?.state.enabled == true)
                 task.expirationHandler = {
-                    Task { @MainActor in
+                    // The scheduler uses the main queue for this task and its expiration.
+                    MainActor.assumeIsolated {
                         guard completion.isPending else { return }
                         engine.expireRefresh()
-                        completion.finish(false)
                     }
                 }
                 engine.backgroundRefresh { success in completion.finish(success) }
@@ -152,10 +152,7 @@ final class IPhoneAutomation: KeeperAutomationServices {
                         completion.finish(success && !Task.isCancelled)
                     } catch { completion.finish(false) }
                 }
-                task.expirationHandler = {
-                    job.cancel()
-                    Task { @MainActor in completion.finish(false) }
-                }
+                task.expirationHandler = { job.cancel() }
             }
         }
         scheduleStorageProcessing()

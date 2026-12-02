@@ -1657,13 +1657,20 @@ final class AutoSyncTests: XCTestCase, @unchecked Sendable {
             deliver(h, [1])
             confirmStop(h)
             var results: [Bool] = []
-            h.engine.backgroundRefresh { results.append($0) }
+            h.engine.backgroundRefresh { success in
+                if !assertionExpires {
+                    XCTAssertEqual(h.radio.commands.last, .stopBatch)
+                    XCTAssertEqual(h.engine.journal.active?.batchMayBeActive, true)
+                }
+                results.append(success)
+            }
             XCTAssertNotNil(h.background.expiration)
             h.radio.send(.found(device, "Original"))
             h.radio.ready()
             h.radio.send(.payload(status(oldest: 1, newest: 3, request: UInt32(h.radio.commands.count))))
             deliver(h, [1])
             if assertionExpires { h.background.expiration?() } else { h.engine.expireRefresh() }
+            if !assertionExpires { XCTAssertEqual(results, [false]) }
             XCTAssertTrue(h.engine.recoveryNeeded)
             XCTAssertEqual(h.radio.commands.last, .stopBatch)
             XCTAssertEqual(h.engine.phase, .stopping)
@@ -1968,7 +1975,11 @@ final class StorageSyncIntegrationTests: XCTestCase {
         try await f.initialSync()
         XCTAssertEqual(engine.storageRevision, 1)
         queue.hold = true
-        let job = Task { try await engine.backgroundStorageMaintenance(until: .distantFuture) }
+        var maintenanceReturned = false
+        let job = Task {
+            defer { maintenanceReturned = true }
+            return try await engine.backgroundStorageMaintenance(until: .distantFuture)
+        }
         try await f.until("maintenance claimed the archive") { engine.maintainingStorage }
         XCTAssertFalse(engine.canStartStorageTrial)
         engine.startStorageTrial()
@@ -1976,6 +1987,8 @@ final class StorageSyncIntegrationTests: XCTestCase {
         engine.syncNow()
         XCTAssertEqual(f.h.radio.commands, priorWrites)
         job.cancel()
+        await Task.yield()
+        XCTAssertFalse(maintenanceReturned)
         XCTAssertTrue(engine.maintainingStorage)
         queue.drain()
         let completed = try await job.value
