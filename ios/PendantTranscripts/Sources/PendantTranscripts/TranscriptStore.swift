@@ -82,6 +82,16 @@ public actor TranscriptStore {
         return try TranscriptIndex(url: database).revisions()
     }
 
+    /// A manual transcription can complete while the queue is exporting or recognizing.
+    /// Compare and save in one actor turn so the older operation cannot overwrite it.
+    func saveAutomatically(_ input: Transcript, recording: TranscriptionRecording,
+                           replacing previous: Transcript?) throws -> Bool {
+        let current = try transcript(for: recording.id)
+        guard current == previous else { return current?.sourceRevision == recording.source }
+        try save(input, sourceRevision: recording.source, wallClockAt: recording.wallClockAt)
+        return true
+    }
+
     public func autoTranscriptionStatus() throws -> AutoTranscriptionStatus {
         do {
             return try JSONDecoder().decode(AutoTranscriptionStatus.self, from: Data(contentsOf: queueStatusFile))

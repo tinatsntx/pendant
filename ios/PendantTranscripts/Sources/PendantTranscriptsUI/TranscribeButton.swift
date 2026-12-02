@@ -83,6 +83,7 @@ public struct TranscribeButton: View {
         }
         .onDisappear(perform: abandon)
         .onChange(of: recordingID) { abandon() }
+        .onChange(of: sourceRevision) { abandon() }
         .onChange(of: audioURL) { abandon() }
     }
 

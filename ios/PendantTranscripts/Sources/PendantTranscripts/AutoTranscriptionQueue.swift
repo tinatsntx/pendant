@@ -107,6 +107,12 @@ public actor AutoTranscriptionQueue {
 
         for recording in work {
             try Task.checkCancellation()
+            let previous = try await store.transcript(for: recording.id)
+            if previous?.sourceRevision == recording.source {
+                status.queuedCount -= 1
+                try await store.saveStatus(status)
+                continue
+            }
             let result: TranscriptionResult
             do {
                 let url = try await exportWAV(recording.id)
@@ -127,8 +133,9 @@ public actor AutoTranscriptionQueue {
                 guard transcript.recordingID == recording.id, transcript.recordingStart == recording.source.start else {
                     throw CocoaError(.coderInvalidValue)
                 }
-                try await store.save(transcript, sourceRevision: recording.source, wallClockAt: recording.wallClockAt)
-                status.queuedCount -= 1
+                if try await store.saveAutomatically(transcript, recording: recording, replacing: previous) {
+                    status.queuedCount -= 1
+                }
             case .unavailable(let reason):
                 status.engineUnavailableReason = reason
             }

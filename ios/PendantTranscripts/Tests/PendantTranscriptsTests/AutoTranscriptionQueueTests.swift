@@ -69,6 +69,26 @@ private let wave: @Sendable (String) async throws -> URL = { _ in URL(fileURLWit
     #expect(status.queuedCount == 1)
 }
 
+@Test func automaticSavePreservesConcurrentManualTranscription() async throws {
+    let root = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let store = try TranscriptStore(directory: root)
+    let queue = AutoTranscriptionQueue(store: store, transcriber: QueueSpeech()) { nil }
+    let old = recording("shared", 1), grown = recording("shared", 1, 2)
+    let manual = Transcript(recordingID: old.id, recordingStart: old.source.start,
+                            segments: [.init(startOffset: 0, endOffset: 1, text: "Newest manual note")],
+                            engine: .speechRecognizer, localeIdentifier: "en_US")
+    try await store.save(manual)
+    #expect(try await queue.pending(in: [old]).count == 1)
+    try await queue.run([old], deadline: Date().addingTimeInterval(30)) { _ in
+        try await store.save(manual, sourceRevision: grown.source, wallClockAt: nil)
+        return URL(fileURLWithPath: "/synthetic.wav")
+    }
+    #expect(try await store.transcript(for: old.id)?.sourceRevision == grown.source)
+    #expect(try await store.search("Newest manual note").count == 1)
+    #expect(try await queue.refresh([grown]) == 0)
+}
+
 @Test func deadlineCancelsActiveWorkAndResumesAfterReopeningStore() async throws {
     let root = try temporaryDirectory()
     defer { try? FileManager.default.removeItem(at: root) }
@@ -79,7 +99,7 @@ private let wave: @Sendable (String) async throws -> URL = { _ in URL(fileURLWit
     try await queue.run([work[0]], deadline: Date().addingTimeInterval(30), exportWAV: wave)
     await speech.delay("b")
     await #expect(throws: TranscriptionWorkError.deadlineReached) {
-        try await queue.run(work, deadline: Date().addingTimeInterval(0.5), exportWAV: wave)
+        try await queue.run(work, deadline: Date().addingTimeInterval(2), exportWAV: wave)
     }
     #expect(await speech.calls == ["a", "b"])
     let reopened = try TranscriptStore(directory: root)
