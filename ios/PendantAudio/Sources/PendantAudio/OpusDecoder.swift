@@ -54,7 +54,11 @@ enum OpusDecoder {
                 var error: NSError?
                 let status = converter.convert(to: output, error: &error) { _, status in input.pull(status) }
                 guard error == nil, status == .inputRanDry || status == .haveData else { return false }
-                if input.pending && (status == .inputRanDry || output.frameLength == 0) { return false }
+                // At both WAV rates, even the first healthy 20 ms packet produces PCM.
+                // Apple can consume a malformed packet and return .inputRanDry with
+                // zero frames and no NSError. That packet still needs its silence slot.
+                guard output.frameLength > 0 else { return false }
+                if input.pending && status == .inputRanDry { return false }
                 try writeOutput(through: packets)
                 if input.pending && budget.missingFrames(through: packets) == 0 { return false }
             } while input.pending

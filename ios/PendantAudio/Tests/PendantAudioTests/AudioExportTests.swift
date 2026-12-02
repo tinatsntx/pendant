@@ -63,22 +63,49 @@ final class AudioExportTests: XCTestCase {
     }
 
     func testRejectedPacketBecomesSilenceAndDecodingResumes() throws {
-        let format = try XCTUnwrap(AVAudioFormat(standardFormatWithSampleRate: 22_050, channels: 1))
         var packets = try encodeTone(opusRate: 16_000)
         // Invalid frame-count byte (zero frames) in an Opus code-3 packet.
         packets[20] = Data([0xfb, 0])
-        var remaining = packets[...]
-        var samples: [Float] = []
-        let concealed = try OpusDecoder.decode(packetCount: packets.count, format: format,
-                                               nextPacket: { remaining.popFirst() }) { buffer in
-            let channel = try XCTUnwrap(buffer.floatChannelData?[0])
-            samples.append(contentsOf: UnsafeBufferPointer(start: channel, count: Int(buffer.frameLength)))
+        for rate in [16_000, 22_050] {
+            let format = try XCTUnwrap(AVAudioFormat(standardFormatWithSampleRate: Double(rate), channels: 1))
+            var remaining = packets[...]
+            var samples: [Float] = []
+            let concealed = try OpusDecoder.decode(packetCount: packets.count, format: format,
+                                                   nextPacket: { remaining.popFirst() }) { buffer in
+                let channel = try XCTUnwrap(buffer.floatChannelData?[0])
+                samples.append(contentsOf: UnsafeBufferPointer(start: channel, count: Int(buffer.frameLength)))
+            }
+            let frames = rate / 50
+            XCTAssertEqual(concealed, 1)
+            XCTAssertEqual(samples.count, packets.count * frames)
+            guard samples.count == packets.count * frames else { continue }
+            XCTAssertTrue(samples[(18 * frames)..<(20 * frames)].contains { abs($0) > 0.02 })
+            XCTAssertTrue(samples[(20 * frames)..<(21 * frames)].allSatisfy { $0 == 0 })
+            XCTAssertTrue(samples[(22 * frames)..<(25 * frames)].contains { abs($0) > 0.02 })
         }
-        XCTAssertEqual(concealed, 1)
-        XCTAssertEqual(samples.count, packets.count * 441)
-        guard samples.count == packets.count * 441 else { return }
-        XCTAssertTrue(samples[(20 * 441)..<(21 * 441)].allSatisfy { $0 == 0 })
-        XCTAssertTrue(samples[(22 * 441)..<(25 * 441)].contains { abs($0) > 0.02 })
+    }
+
+    func testWAVExportWithDecodableCorruptPayload() throws {
+        let rig = try SyntheticArchive()
+        defer { rig.close() }
+        var packets = try encodeTone(opusRate: 48_000)
+        // Preserve the real TOC, but replace the encoded tone with deterministic junk.
+        // Apple decodes this payload to PCM, so it contributes no silence replacement.
+        let toc = try XCTUnwrap(packets[20].first)
+        let damaged = Data([toc] + (1...39).map { UInt8(truncatingIfNeeded: $0 * 73 + 29) })
+        XCTAssertNotEqual(damaged, packets[20])
+        XCTAssertTrue(PendantOpus.supports(damaged))
+        packets[20] = damaged
+        try rig.capture(1, packets: packets)
+        let index = try RecordingIndex(archive: rig.archive, derivedRoot: rig.derivedRoot)
+        let recording = try XCTUnwrap(index.refresh().recordings.first)
+        for rate in [16_000, 22_050] {
+            let result = try index.exportWAVResult(recording, sampleRate: rate)
+            XCTAssertEqual(result.concealedPackets, 0)
+            let file = try AVAudioFile(forReading: result.url)
+            XCTAssertEqual(file.fileFormat.sampleRate, Double(rate))
+            XCTAssertEqual(file.length, AVAudioFramePosition(rate))
+        }
     }
 
     func testCachedExportRetainsConcealmentCount() throws {

@@ -57,7 +57,8 @@ extension RecordingIndex {
 
     private func exportPCM(_ recording: Recording, sampleRate: Int, extension suffix: String,
                            settings: [String: Any]) throws -> AudioExportResult {
-        try cachedExport(recording, filenameSuffix: "-\(sampleRate).\(suffix)") { url in
+        // Earlier PCM exports could count a silently dropped packet as decoded.
+        try cachedExport(recording, filenameSuffix: "-pcm2-\(sampleRate).\(suffix)") { url in
             let file = try AVAudioFile(forWriting: url, settings: settings)
             defer { file.close() }
             var reader = PacketReader(pages: pages, slices: recording.slices)
