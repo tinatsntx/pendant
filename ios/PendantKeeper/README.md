@@ -7,7 +7,7 @@ Pendant Keeper copies recordings from an already-paired Limitless Pendant to the
 - **Sync** shows automatic sync settings, transfer progress, the last result and outstanding page ranges.
 - **Archive** shows saved pages, evidence needing review, the transcription queue, speech model status on iOS 26, and the export to Files. **Diagnostics** shows recent journal events and the synthetic storage test.
 
-The raw archive and ledger in Application Support are eligible for iCloud device backup. Derived audio, transcripts, exports and the storage-freeing journal are excluded. Recognition runs on the iPhone. On iOS 26, tapping **Download speech model** asks Apple’s system service to install the language model. Viewing model status does not start the download.
+Local raw pages, the ledger and the offload index in Application Support are eligible for iCloud device backup. Derived audio, transcripts, exports and the storage-freeing journal are excluded. Recognition runs on the iPhone. On iOS 26, tapping **Download speech model** asks Apple’s system service to install the language model. Viewing model status does not start the download.
 
 ## Install from Xcode
 
@@ -51,6 +51,14 @@ In **Archive → Pendant storage**, check that iCloud Backup is on for this iPho
 Complete a sync and allow 24 hours for the verified copies to age. **First storage-free trial** asks for confirmation before permanently freeing up to 32 eligible pages. Keep Keeper open for the trial. It retains the newest 64 pages, reads fresh recorder status, and downloads the remaining window to verify the result. With the default preference, passing the trial turns on **Automatic storage freeing**. It can free up to 128 eligible pages after a complete sync. Turn the toggle off to stop future automatic submissions.
 
 A pending request is checked against the original recorder after any interrupted batch has stopped. Keeper does not resend that request. If Keeper reports an anomaly, read its notice in Archive before considering another supervised trial.
+
+## Recording storage on the iPhone
+
+Archive shows original audio on this iPhone and in iCloud Drive. Keeper trims the least recently used derived audio when its cache exceeds 1 GB or free space falls below 2 GB. The two Personal Team schemes keep raw recordings on the phone.
+
+The **PendantKeeper-iCloud** scheme requires an Apple Developer Program team, an associated iCloud Documents container, and iCloud Drive enabled on the phone. Its default offload age is 30 days. Set an age from 7 to 365 days in Archive. Keeper re-hashes the Drive page and manifest, checks that iOS has uploaded both, and syncs a local receipt before removing the phone copy. Downloading a recording verifies its hash again. The Drive document then holds its original audio.
+
+The regular export lists Drive originals by path and hash. **Complete export with iCloud audio** downloads and verifies the originals before publishing the export. Recording storage maintenance runs after sync and during a power-and-network background opportunity. A pending or unconfirmed Pendant deletion holds raw-page offload.
 
 ## Automatic transcription and daily notes
 

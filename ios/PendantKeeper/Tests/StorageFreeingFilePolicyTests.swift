@@ -55,7 +55,7 @@ final class StorageFreeingFilePolicyTests: XCTestCase {
         let archive = support.appending(path: "Archive")
         let flags = FlagFixture()
         let policy = KeeperArchiveBackupPolicy(support: support, documents: documents, flags: flags)
-        for name in ["raw", "ledger", "storage-freeing", "windows", "conflicts"] {
+        for name in ["raw", "ledger", "offload-index", "storage-freeing", "windows", "conflicts"] {
             let dir = archive.appending(path: name)
             try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
             try flags.setExcluded(true, at: dir)
@@ -64,16 +64,18 @@ final class StorageFreeingFilePolicyTests: XCTestCase {
         try flags.setExcluded(true, at: archive)
         let page = archive.appending(path: "raw/legacy.page")
         let segment = archive.appending(path: "ledger/legacy.jsonl")
-        for file in [page, segment] {
+        let receipt = archive.appending(path: "offload-index/legacy.json")
+        for file in [page, segment, receipt] {
             try Data([0]).write(to: file)
             try flags.setExcluded(true, at: file)
         }
         try policy.migrateExistingArchive()
         XCTAssertEqual(flags.value(page), false)
         XCTAssertEqual(flags.value(segment), false)
+        XCTAssertEqual(flags.value(receipt), false)
         // The real sync journal re-prepares this exact parent after every journal commit.
         try SyncJournalStore.prepare(support, policy: policy)
-        for path in [support, archive, archive.appending(path: "raw"), archive.appending(path: "ledger")] {
+        for path in [support, archive, archive.appending(path: "raw"), archive.appending(path: "ledger"), archive.appending(path: "offload-index")] {
             XCTAssertEqual(flags.value(path), false, path.path)
         }
         for path in [archive.appending(path: "storage-freeing"), archive.appending(path: "conflicts"),

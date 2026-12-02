@@ -155,8 +155,8 @@ private struct DeletionJournalHolds {
         return try JSONDecoder().decode(type, from: record.bytes)
     }
 
-    func permits(_ entry: LedgerEntry) throws -> Bool {
-        guard !held.contains(where: { $0.scope == entry.scope && ($0.oldest...$0.newest).contains(entry.index) }) else { return false }
+    func permitsRemoval() throws -> Bool {
+        guard held.isEmpty else { return false }
         // A new intent or reconciliation after enumeration invalidates the pass, including at final unlink.
         return try Self.read(stateURL) == snapshot
     }
@@ -177,11 +177,19 @@ struct KeeperStorageOffload: Sendable {
         library.archive.setOffloadStore(store)
     }
 
-    #if os(iOS)
-    init(library: KeeperArchive, journalAllowsRemoval: @escaping @Sendable (LedgerEntry) throws -> Bool) {
-        self.init(library: library, store: ICloudRecordingStore(), journalAllowsRemoval: journalAllowsRemoval)
+    init(library: KeeperArchive) {
+        #if os(iOS)
+        let drive: (any ArchiveCloudStore)? = ICloudRecordingStore()
+        #else
+        let drive: (any ArchiveCloudStore)? = nil
+        #endif
+        self.init(library: library, store: drive) { _ in
+            switch try library.archive.ackTrialDisposition() {
+            case .none, .confirmed: return true
+            case .pending, .abandoned: return false
+            }
+        }
     }
-    #endif
 
     func runMaintenance(deadline: Date, shouldContinue: () -> Bool = { !Task.isCancelled }) throws {
         try library.checkReady()
@@ -191,6 +199,12 @@ struct KeeperStorageOffload: Sendable {
         try KeeperCacheCleanup(support: support).trim(freeBytes: free.intValue, deadline: deadline, shouldContinue: shouldContinue)
         guard Date() < deadline, shouldContinue(), store?.available == true else { return }
         let deletion = try DeletionJournalHolds(root: library.root)
+        guard try deletion.permitsRemoval() else { return }
+        // Check the manual M4 journal before starting any cloud transaction.
+        switch try library.archive.ackTrialDisposition() {
+        case .none, .confirmed: break
+        case .pending, .abandoned: return
+        }
         let defaults = UserDefaults.standard
         let days = defaults.object(forKey: Self.retentionKey) as? Int ?? 30
         let entries = library.storageEntries
@@ -205,7 +219,7 @@ struct KeeperStorageOffload: Sendable {
                 defer { defaults.set(entry.rawPath, forKey: cursorKey) }
                 do {
                     _ = try library.archive.offload(entry, olderThan: days) {
-                        try Date() < deadline && shouldContinue() && journalAllowsRemoval(entry) && deletion.permits(entry)
+                        try Date() < deadline && shouldContinue() && journalAllowsRemoval(entry) && deletion.permitsRemoval()
                     }
                 } catch ArchiveOffloadError.downloading { continue }
             }

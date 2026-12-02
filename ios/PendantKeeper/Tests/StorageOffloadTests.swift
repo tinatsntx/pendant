@@ -68,7 +68,7 @@ final class StorageOffloadTests: XCTestCase {
         let device = UUID()
         // StorageBuffer session 3, index 1, FlashPage timestamp 1 (fallback to capture day).
         let bytes = Data([16, 3, 40, 1, 50, 2, 8, 1])
-        XCTAssertEqual(try keeper.ingest(bytes, device: device), .stored(1))
+        XCTAssertEqual(try keeper.ingest(bytes, device: device), .stored(1, audioSeconds: 0))
         let entry = try XCTUnwrap(keeper.storageEntries.first)
         let drive = Drive()
         let held = KeeperStorageOffload(library: keeper, store: drive, journalAllowsRemoval: { _ in false })
@@ -125,9 +125,18 @@ final class StorageOffloadTests: XCTestCase {
         try write(["ownerEnabled": true, "pending": intent], name: "state.json")
         try maintenance.runMaintenance(deadline: .distantFuture)
         XCTAssertNil(try keeper.archive.offloadedPage(entry))
+        var other = intent
+        other["oldest"] = 50
+        other["newest"] = 90
+        try write(["ownerEnabled": true, "pending": other], name: "state.json")
+        try maintenance.runMaintenance(deadline: .distantFuture)
+        XCTAssertNil(try keeper.archive.offloadedPage(entry))
         try write(["ownerEnabled": false], name: "state.json")
         let outcome = id.uuidString + ".json"
         try write(["intent": intent, "confirmed": false], name: outcome)
+        try maintenance.runMaintenance(deadline: .distantFuture)
+        XCTAssertNil(try keeper.archive.offloadedPage(entry))
+        try write(["intent": other, "confirmed": false], name: outcome)
         try maintenance.runMaintenance(deadline: .distantFuture)
         XCTAssertNil(try keeper.archive.offloadedPage(entry))
         try Data("{}".utf8).write(to: folder.appending(path: outcome))

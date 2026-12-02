@@ -4,18 +4,7 @@ Tina approved iCloud Drive for older raw recordings on 2026-12-02. The default i
 
 ## Connect the concurrent Keeper branches
 
-1. Keep one `KeeperStorageOffload` per open `KeeperArchive` in `SyncEngine`. Set it when the library is initially supplied or opened, and release it when the library closes. Use the deletion branch's existing M4 disposition check below. The storage hook also reads the digest-wrapped `storage-freeing/state.json` and outcome files written by `StorageFreeingCoordinator`. It holds each pending or unconfirmed recorder/session/epoch window and rechecks the state bytes before unlink.
-
-   ```swift
-   storage = KeeperStorageOffload(library: library) { _ in
-       switch try library.archive.ackTrialDisposition() {
-       case .none, .confirmed: return true
-       case .pending, .abandoned: return false
-       }
-   }
-   ```
-
-   On the supplied `5f618c5` base the ACK encoder is unavailable and there is no automatic-deletion journal. There, use `KeeperStorageOffload(library: library, journalAllowsRemoval: { _ in true })`. Use the deletion branch's journal check as soon as that writer is present.
+1. Keep one `KeeperStorageOffload(library:)` per open `KeeperArchive` in `SyncEngine`. The storage hook checks the M4 disposition and the digest-wrapped state and outcomes written by `StorageFreeingCoordinator`. A pending or abandoned M4 trial, pending automatic ACK or unconfirmed automatic outcome holds the entire raw-page offload batch. It rechecks the journals and the Drive snapshot before unlink.
 
 2. At the end of a completed sync in `SyncEngine`, after correlated STOP and the durable journal transition, submit `try storage.runMaintenance(deadline: Date().addingTimeInterval(5))` to the engine's existing serial `work` queue. On the main actor, finish or cancel the deletion lane's `planAfterSync`, `perform`, and `reconcile` tasks first. Set a maintenance-in-progress flag before submission and clear it in the completion callback. Defer new deletion plans, owner trials and reconciliation while the flag is set. Use the same gate for background processing. This closes the race with a new intent during the final cloud check. Coalesce duplicate submissions. After successful maintenance, call `library.notifyConsumers()` and refresh the Archive summary on the main actor.
 3. Register a `BGProcessingTask` for `com.tinatsntx.pendantkeeper.storage` during app launch. Add `processing` to `UIBackgroundModes` and that identifier to `BGTaskSchedulerPermittedIdentifiers` in the autosync lane's plists. The supplied `Info-iCloud.plist` already includes both. Carry the autosync lane's other plist changes into this plist, including any other permitted task identifiers. Submit a `BGProcessingTaskRequest` with `requiresExternalPower = true` and `requiresNetworkConnectivity = true`. Resubmit for the following opportunity when a task starts. After opening the unlocked library, submit the same maintenance call on `work` with a bounded deadline. Give the BG task an expiration handler that cancels a shared Foundation `Progress`. Pass `shouldContinue: { !progress.isCancelled }` to the hook, and call `setTaskCompleted(success:)` once on completion or failed open. Each successful page has its own synced receipt. The next pass resumes after the last attempted route.
@@ -23,16 +12,16 @@ Tina approved iCloud Drive for older raw recordings on 2026-12-02. The default i
 
    ```swift
    if let storage = engine.storage {
-       StorageOffloadSection(storage: storage) {
+       StorageOffloadSection(storage: storage, revision: engine.storageRevision) {
            engine.exportArchive(documents: .documentsDirectory, complete: true)
        }
-       .disabled(engine.exporting || engine.phase != .idle)
+       .disabled(engine.exporting || engine.phase != .idle || engine.maintainingStorage)
    }
    ```
 
 5. The additive project edit is included. The app Sources phase contains `StorageOffload.swift`, `StorageOffloadViews.swift`, and `ICloudRecordingStore.swift`. The test Sources phase contains `StorageOffloadTests.swift`. Project, app, and test targets each have one new configuration named `PendantKeeper-iCloud`. Only the new app configuration defines `KEEPER_ICLOUD`, uses `Info-iCloud.plist`, and sets `CODE_SIGN_ENTITLEMENTS` to `App/PendantKeeper-iCloud.entitlements`. Preserve these additions when combining the autosync project edits. SwiftPM discovers `ArchiveOffload.swift` in PendantCore automatically.
 
-6. In the deletion branch's `StorageFreeing.swift`, include `offload-index` alongside `raw` and `ledger` in both `migrateExistingArchive()` and `apply()`. Device backup then retains the receipt and timing metadata needed to locate Drive originals after restore. When combining the `Archive.swift` hooks, keep the deletion lane's explicit `readVerified(..., using: local)` reads physical. Only the ordinary content resolver should fetch Drive bytes. An offload receipt supplies historical coverage; the phone-copy age checks and independent-copy checks still require their original evidence.
+6. In the deletion branch's `StorageFreeing.swift`, include `offload-index` alongside `raw` and `ledger` in both `migrateExistingArchive()` and `apply()`. Device backup then retains the receipt and timing metadata needed to locate Drive originals after restore. When combining the `Archive.swift` hooks, keep the deletion lane's explicit `readVerified(..., using: local)` reads physical. Only the ordinary content resolver should fetch Drive bytes. An offload receipt supplies historical coverage. The phone-copy age and independent-copy checks still require their original evidence. When re-enabling automatic freeing, a Drive-only page can be omitted from the phone inventory only if its exact scope and index are already covered by a durably confirmed Pendant deletion. Such a page cannot enter a new ACK.
 
 ## Signing and device verification
 
@@ -42,4 +31,4 @@ Cleanup retains an interrupted export if its raw pages or recovery evidence cann
 
 For offload, enroll in the Apple Developer Program, select the enrolled team, register the app ID with iCloud Documents and associate the iCloud container, then select **PendantKeeper-iCloud** in Xcode. Sign in to the intended Apple Account on the phone and enable iCloud Drive. The container ID defaults to `iCloud.com.tinatsntx.pendantkeeper`. If the team uses another ID, change it together in the entitlements, `Info-iCloud.plist`'s `NSUbiquitousContainers` dictionary and `ICloudRecordingStore.containerIdentifier` before the first offload. Existing uploaded pages belong to the original container.
 
-Build and test all three schemes on the Mac. With synthetic old pages on a signed iPhone, observe the account and upload status, verify the page and its neighboring manifest in Files, and confirm that an interrupted or offline upload keeps the local raw bytes. With upload complete, confirm the Archive storage totals and device cache eviction. Open the recording, request its download, play it, open its transcript, and verify both export modes on a computer. Exercise account sign-out, low storage and a BG task expiration. The uploaded Drive document is the retained original; deleting or editing it separately in Files affects subsequent downloads. The base Keeper also excludes its Application Support archive from device backup.
+Build and test all three schemes on the Mac. With synthetic old pages on a signed iPhone, observe the account and upload status, verify the page and its neighboring manifest in Files, and confirm that an interrupted or offline upload keeps the local raw bytes. With upload complete, confirm the Archive storage totals and device cache eviction. Open the recording, request its download, play it, open its transcript, and verify both export modes on a computer. Exercise account sign-out, low storage and a BG task expiration. The uploaded Drive document is the retained original; deleting or editing it separately in Files affects subsequent downloads. All three configurations include local raw pages, the ledger and the offload index in device backup. Derived caches, saved exports and the Pendant deletion journal are excluded.

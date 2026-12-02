@@ -89,6 +89,7 @@ private final class TaskCompletion {
 final class IPhoneAutomation: KeeperAutomationServices {
     private let refreshID = "com.tinatsntx.pendantkeeper.sync"
     private let processingID = "com.tinatsntx.pendantkeeper.transcribe"
+    private let storageID = "com.tinatsntx.pendantkeeper.storage"
     private let summaryID = "keeper.daily-summary"
     private let defaultsKey = "keeper.automatic-sync.v1"
     private let notifications = UNUserNotificationCenter.current()
@@ -139,6 +140,33 @@ final class IPhoneAutomation: KeeperAutomationServices {
                 task.expirationHandler = { job.cancel() }
             }
         }
+        scheduler.register(forTaskWithIdentifier: storageID, using: .main) { task in
+            MainActor.assumeIsolated {
+                guard let task = task as? BGProcessingTask else { task.setTaskCompleted(success: false); return }
+                self.scheduleStorageProcessing()
+                let completion = TaskCompletion(task)
+                let deadline = Date(timeIntervalSinceNow: 5 * 60)
+                let job = Task { @MainActor in
+                    do {
+                        let success = try await engine.backgroundStorageMaintenance(until: deadline)
+                        completion.finish(success && !Task.isCancelled)
+                    } catch { completion.finish(false) }
+                }
+                task.expirationHandler = {
+                    job.cancel()
+                    Task { @MainActor in completion.finish(false) }
+                }
+            }
+        }
+        scheduleStorageProcessing()
+    }
+
+    private func scheduleStorageProcessing() {
+        let request = BGProcessingTaskRequest(identifier: storageID)
+        request.requiresExternalPower = true
+        request.requiresNetworkConnectivity = true
+        do { try BGTaskScheduler.shared.submit(request) }
+        catch { NSLog("Keeper recording storage processing unavailable: %@", error.localizedDescription) }
     }
 
     func setRefreshEnabled(_ enabled: Bool) {

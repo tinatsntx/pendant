@@ -14,9 +14,11 @@ public protocol ArchiveCloudStore: Sendable {
 
 public enum ArchiveOffloadError: LocalizedError, Equatable {
     case unavailable, downloading, changedCopy, inaccessible
+    case phoneCopyRequired(UInt32)
     public var errorDescription: String? {
         switch self {
         case .unavailable: "iCloud offload needs the Apple Developer Program build — recordings stay on this iPhone"
+        case .phoneCopyRequired(let index): "Page \(index) is in iCloud Drive. A verified copy on this iPhone is required for Pendant storage freeing."
         case .downloading: "Downloading from iCloud"
         case .changedCopy: "The iCloud Drive copy failed verification."
         case .inaccessible: "The iCloud Drive document could not be read. Check iCloud Drive and retry."

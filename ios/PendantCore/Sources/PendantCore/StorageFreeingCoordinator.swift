@@ -165,7 +165,7 @@ public final class StorageFreeingCoordinator {
         if enabled {
             guard hasPassedTrial, state.pending == nil else { throw StorageFreeingError.needsTrial }
             try prepareBackup()
-            try archive.verifyPhoneCopiesForEnabling()
+            try archive.verifyPhoneCopiesForEnabling(confirmedThrough: state.confirmedThrough)
         }
         var next = state
         next.ownerEnabled = enabled

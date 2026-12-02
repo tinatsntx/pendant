@@ -4,6 +4,7 @@ import PendantCore
 
 struct StorageOffloadSection: View {
     let storage: KeeperStorageOffload
+    let revision: Int
     let startCompleteExport: () -> Void
     @AppStorage(KeeperStorageOffload.retentionKey) private var days = 30
     @State private var usage: KeeperStorageUsage?
@@ -46,7 +47,7 @@ struct StorageOffloadSection: View {
             }
             if let problem { Text(problem).foregroundStyle(.secondary) }
         }
-        .task { await refresh() }
+        .task(id: revision) { await refresh() }
         .task(id: downloading) {
             guard downloading else { return }
             do {

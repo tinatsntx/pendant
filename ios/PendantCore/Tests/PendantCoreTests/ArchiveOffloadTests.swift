@@ -153,6 +153,14 @@ final class ArchiveOffloadTests: XCTestCase {
         XCTAssertThrowsError(try f.archive.verifiedPrimary(f.entry)) { XCTAssertEqual($0 as? ArchiveOffloadError, .downloading) }
         XCTAssertTrue(f.drive.requested)
         f.drive.downloaded = true
+        XCTAssertNil(f.archive.reverifyBoundary(scope: f.scope, oldest: 1, newest: 1).token)
+        XCTAssertThrowsError(try f.archive.verifyPhoneCopiesForEnabling(confirmedThrough: [:])) {
+            XCTAssertEqual($0 as? ArchiveOffloadError, .phoneCopyRequired(1))
+        }
+        XCTAssertThrowsError(try f.archive.verifyPhoneCopiesForEnabling(confirmedThrough: [f.scope: 0]))
+        try f.archive.verifyPhoneCopiesForEnabling(confirmedThrough: [f.scope: 1])
+        XCTAssertNil(f.archive.reverifyBoundary(scope: f.scope, oldest: 1, newest: 1).token)
+        XCTAssertEqual(f.archive.state, .ready)
         XCTAssertEqual(try f.archive.verifiedPrimary(f.entry), synthetic(1))
         f.drive.bytes = Data([9])
         XCTAssertThrowsError(try f.archive.verifiedPrimary(f.entry)) { XCTAssertEqual($0 as? ArchiveOffloadError, .changedCopy) }

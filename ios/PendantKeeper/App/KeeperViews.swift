@@ -172,6 +172,15 @@ struct ArchiveTab: View {
                     LabeledContent("Hours (approx.)", value: String(format: "%.1f", Double(engine.summary.pages) * 1.4 / 3600))
                     LabeledContent("Archive", value: engine.summary.state)
                 }
+                if let storage = engine.storage {
+                    StorageOffloadSection(storage: storage, revision: engine.storageRevision) {
+                        engine.exportArchive(documents: .documentsDirectory, complete: true)
+                    }
+                    .disabled(engine.exporting || engine.phase != .idle || engine.maintainingStorage)
+                    if let problem = engine.maintenanceProblem {
+                        Text("Recording storage: \(problem)").foregroundStyle(.secondary)
+                    }
+                }
                 if engine.summary.hasEvidence {
                     Section("Needs review") {
                         if engine.summary.conflictFiles > 0 {
@@ -222,11 +231,11 @@ struct ArchiveTab: View {
                     Button(exportLabel) {
                         engine.exportArchive(documents: .documentsDirectory)
                     }
-                        .disabled(engine.exporting || engine.phase != .idle || !engine.summary.canExport)
+                        .disabled(engine.exporting || engine.phase != .idle || engine.maintainingStorage || !engine.summary.canExport)
                     if let message = engine.exportMessage {
                         Text(message).font(.footnote)
                     }
-                    Text("Copies raw pages, the ledger and manifests to Files › On My iPhone › Pendant Keeper › Exports. Verify on a computer with archive_verify.py.")
+                    Text("Copies local pages, the ledger and manifests to Files › On My iPhone › Pendant Keeper › Exports. The manifest lists originals held in iCloud Drive.")
                         .font(.footnote).foregroundStyle(.secondary)
                 }
                 Section {

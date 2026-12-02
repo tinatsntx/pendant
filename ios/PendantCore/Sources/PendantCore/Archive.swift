@@ -220,6 +220,8 @@ public final class Archive {
 
     private func handleFailure(_ error: Error) {
         if case .faulted = currentState { return }
+        // An intentionally offloaded page is ineligible as a phone copy. The archive remains usable.
+        if error is ArchiveOffloadError { return }
         let failure = error as NSError
         let cause = failure.userInfo[NSUnderlyingErrorKey] as? NSError ?? failure
         if !dataAvailable && Self.isAccessError(failure) {
@@ -938,7 +940,11 @@ public final class Archive {
     }
 
     private func readVerified(_ entry: LedgerEntry, in directory: URL, using reader: (any DurableFiles)? = nil) throws -> Data {
-        let bytes = try (reader ?? files).read(rawURL(entry.rawPath, in: directory, scope: entry.scope, index: entry.index))
+        let url = try rawURL(entry.rawPath, in: directory, scope: entry.scope, index: entry.index)
+        if directory == root, try !LocalFiles.exists(url), try uploadedReceipt(entry) != nil {
+            throw ArchiveOffloadError.phoneCopyRequired(entry.index)
+        }
+        let bytes = try (reader ?? files).read(url)
         guard SHA256.hex(bytes) == entry.sha256 else { throw CoreError.corruptLedger }
         return bytes
     }
@@ -1236,12 +1242,16 @@ extension Archive {
         try ledger.validateSegmentLengths()
     }
 
-    func verifyPhoneCopiesForEnabling() throws {
+    func verifyPhoneCopiesForEnabling(confirmedThrough: [PageScope: UInt32]) throws {
         lock.lock()
         defer { lock.unlock() }
         try requirePhoneArchiveHealthy()
         do {
             try forEachEntry { entry in
+                // Pages already confirmed removed on this exact recorder/session/epoch
+                // cannot enter another ACK. A valid Drive receipt explains their missing phone file.
+                if let prior = confirmedThrough[entry.scope], entry.index <= prior,
+                   try offloadedPage(entry) != nil { return }
                 _ = try readVerified(entry, in: root, using: local)
                 if backupRoot != nil, try !secondCopyVerified(entry, final: true) { throw CoreError.corruptLedger }
             }
@@ -1283,6 +1293,7 @@ extension Archive {
                                  date: () -> Date, uptime: () -> TimeInterval,
                                  decode: (FlashPage) -> Bool) throws -> Bool {
         let file = try rawURL(entry.rawPath, in: root, scope: entry.scope, index: entry.index)
+        if try offloadedPage(entry) != nil { throw StorageFreeingError.missingPage(entry.index) }
         let primary = try PhoneAge.FileIdentity(file)
         let backup = try backupRoot.map { directory in
             try PhoneAge.FileIdentity(rawURL(entry.rawPath, in: directory, scope: entry.scope, index: entry.index))

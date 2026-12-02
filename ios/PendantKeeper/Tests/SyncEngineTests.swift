@@ -1849,8 +1849,8 @@ private final class StorageSyncFixture {
     var writes: [UInt32] = []
     let high: UInt32 = 100
 
-    init(root: URL? = nil) throws {
-        h = try Harness(root: root, services: AutomationSpy())
+    init(root: URL? = nil, work: any ArchiveWork = ImmediateWork()) throws {
+        h = try Harness(root: root, work: work, services: AutomationSpy())
         let clock = h.clock
         h.engine.makeFreeing = { library, notify in
             KeeperFreeing(testCoordinator: try StorageFreeingCoordinator(
@@ -1943,6 +1943,36 @@ private final class StorageSyncFixture {
 
 @MainActor
 final class StorageSyncIntegrationTests: XCTestCase {
+    func testMaintenanceExcludesDeletionThroughExpirationAndRefusesReservedConnection() async throws {
+        let queue = BufferedWork()
+        let f = try StorageSyncFixture(work: queue)
+        defer { f.h.close(); try? FileManager.default.removeItem(at: f.h.root) }
+        let engine = f.h.engine
+        try await f.initialSync()
+        XCTAssertEqual(engine.storageRevision, 1)
+        queue.hold = true
+        let job = Task { try await engine.backgroundStorageMaintenance(until: .distantFuture) }
+        try await f.until("maintenance claimed the archive") { engine.maintainingStorage }
+        XCTAssertFalse(engine.canStartStorageTrial)
+        engine.startStorageTrial()
+        let priorWrites = f.h.radio.commands
+        engine.syncNow()
+        XCTAssertEqual(f.h.radio.commands, priorWrites)
+        job.cancel()
+        XCTAssertTrue(engine.maintainingStorage)
+        queue.drain()
+        let completed = try await job.value
+        XCTAssertFalse(completed)
+        XCTAssertFalse(engine.maintainingStorage)
+        XCTAssertTrue(engine.canStartStorageTrial)
+        _ = try await f.reachPrewrite(oldest: 1, trial: true)
+        let duringPlan = try await engine.backgroundStorageMaintenance(until: .distantFuture)
+        XCTAssertFalse(duringPlan)
+        XCTAssertFalse(engine.maintainingStorage)
+        XCTAssertTrue(f.writes.isEmpty)
+        f.h.radio.drop()
+    }
+
     func testTrialAndAutomaticSyncUseLiveTokensAndReconcileWithoutResending() async throws {
         var fixture: StorageSyncFixture? = try StorageSyncFixture()
         let root = fixture!.h.root
