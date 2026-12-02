@@ -28,14 +28,22 @@ public actor TranscriptStore {
     /// Replace the transcript for this recording ID and refresh the affected days and index.
     /// Once JSON is written, a projection error can be retried without duplicating the transcript.
     public func save(_ transcript: Transcript) throws {
+        try save(transcript, wallClockAt: nil)
+    }
+
+    /// Resolve audio offsets through the recording's timeline and persist the resulting dates
+    /// in JSON, so later saves, rebuilds and time-zone changes can regenerate daily exports.
+    @discardableResult
+    public func save(_ input: Transcript, wallClockAt: (@Sendable (TimeInterval) -> Date)?) throws -> Transcript {
         try Task.checkCancellation()
-        guard !transcript.recordingID.isEmpty, transcript.recordingStart.timeIntervalSinceReferenceDate.isFinite,
-              transcript.segments.allSatisfy({
+        guard !input.recordingID.isEmpty, input.recordingStart.timeIntervalSinceReferenceDate.isFinite,
+              input.segments.allSatisfy({
                   $0.startOffset.isFinite && $0.endOffset.isFinite && $0.startOffset >= 0
                       && $0.endOffset >= $0.startOffset && ($0.confidence?.isFinite ?? true)
               }) else {
             throw CocoaError(.fileWriteInapplicableStringEncoding)
         }
+        let transcript = try wallClockAt.map { try input.mappingWallClock($0) } ?? input
         let data = try JSONEncoder().encode(transcript)
         try ensureProjections()
         let index = try TranscriptIndex(url: database)
@@ -53,6 +61,7 @@ public actor TranscriptStore {
             try writeMarkdown(for: day, using: index)
         }
         try stampContents.write(to: projectionStamp, options: .atomic)
+        return transcript
     }
 
     public func transcript(for recordingID: String) throws -> Transcript? {
@@ -133,7 +142,7 @@ public actor TranscriptStore {
     }
 
     private func days(in transcript: Transcript) -> Set<String> {
-        let dates = transcript.segments.map { transcript.recordingStart.addingTimeInterval($0.startOffset) }
+        let dates = transcript.segments.map { transcript.startDate(for: $0) }
         return Set(dates.map { dayFormat.string(from: $0) })
     }
 
@@ -149,7 +158,7 @@ public actor TranscriptStore {
         for id in ids.sorted() {
             let transcript = try decode(file(for: id))
             for segment in transcript.segments {
-                let date = transcript.recordingStart.addingTimeInterval(segment.startOffset)
+                let date = transcript.startDate(for: segment)
                 let text = segment.text.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
                 if dayFormat.string(from: date) == day, !text.isEmpty {
                     paragraphs.append((date, text))

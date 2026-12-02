@@ -7,6 +7,7 @@ public struct TranscribeButton: View {
     private let recordingStart: Date
     private let transcriber: any Transcriber
     private let store: TranscriptStore
+    private let wallClockAt: (@Sendable (TimeInterval) -> Date)?
     private let onSaved: (Transcript) -> Void
 
     @State private var task: Task<Void, Never>?
@@ -21,6 +22,7 @@ public struct TranscribeButton: View {
         recordingStart: Date,
         transcriber: any Transcriber = OnDeviceTranscriber(),
         store: TranscriptStore,
+        wallClockAt: (@Sendable (TimeInterval) -> Date)? = nil,
         onSaved: @escaping (Transcript) -> Void
     ) {
         self.audioURL = audioURL
@@ -28,6 +30,7 @@ public struct TranscribeButton: View {
         self.recordingStart = recordingStart
         self.transcriber = transcriber
         self.store = store
+        self.wallClockAt = wallClockAt
         self.onSaved = onSaved
     }
 
@@ -92,8 +95,8 @@ public struct TranscribeButton: View {
                 try Task.checkCancellation()
                 switch result {
                 case .transcribed(let transcript):
-                    try await store.save(transcript)
-                    if operation == id { onSaved(transcript) }
+                    let saved = try await store.save(transcript, wallClockAt: wallClockAt)
+                    if operation == id { onSaved(saved) }
                 case .unavailable(let reason):
                     message = reason
                 }

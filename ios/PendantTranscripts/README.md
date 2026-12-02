@@ -108,6 +108,8 @@ Embed `SpeechModelStatusView()` in Archive or Settings inside an `if #available(
 
 `TranscriptStore` writes one atomic JSON file per recording ID under `recordings/`. It generates the daily `transcripts/YYYY-MM-DD.md` files in the configured time zone, using the absolute start time of each passage. Passages that begin after midnight appear on the next day. The SQLite FTS5 index returns literal phrase matches with a snippet and the offset of the passage where each match starts. Recognition timestamps set the seek precision.
 
+For recordings that omit silent gaps from the audio, pass the recording's offset-to-date mapping to `try await store.save(transcript, wallClockAt: dateAtAudioOffset)`. The optional `wallClockAt` argument on `TranscribeButton` accepts the same closure. The store saves the mapped start date of each passage in JSON and uses it for its Markdown timestamp and calendar day, including after a rebuild. Playback and search continue to use audio offsets. A passage without a mapped date uses `recordingStart + startOffset`, including in older saved transcripts.
+
 Use the generated Markdown files as exports. The store rewrites them from JSON on updates and rebuilds. `try await store.rebuild()` recreates both projections, including after manually restoring JSON. A save interrupted after JSON commits is replayed on the next search or save. Retrying a save for the same ID replaces the previous transcript. Store files contain the text of recordings, so the host's archive protection and backup settings should cover the entire directory.
 
 ## Verification

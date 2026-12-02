@@ -125,7 +125,7 @@ struct TranscriptIndex {
             let before = marked[..<start].suffix(55).filter(Self.isContent)
             let after = marked[marked.index(after: end)...].prefix(55).filter(Self.isContent)
             let match = marked[matchStart..<end]
-            var snippet = (String(before) + match + String(after)).trimmingCharacters(in: .whitespaces)
+            var snippet = (String(before) + String(match) + String(after)).trimmingCharacters(in: .whitespaces)
             if marked[..<start].suffix(56).count > 55 { snippet = "…" + snippet }
             if marked[marked.index(after: end)...].prefix(56).count > 55 { snippet += "…" }
             hits.append(TranscriptSearchHit(recordingID: id, offsetSeconds: anchors[anchorIndex].seconds, snippet: snippet))
