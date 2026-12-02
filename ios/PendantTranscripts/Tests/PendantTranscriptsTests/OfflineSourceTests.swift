@@ -6,10 +6,11 @@ import Testing
         .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
     let sources = root.appending(path: "Sources")
     let enumerator = try #require(FileManager.default.enumerator(at: sources, includingPropertiesForKeys: nil))
-    let files = enumerator.compactMap { $0 as? URL }.filter { $0.pathExtension == "swift" }
-    try #require(!files.isEmpty)
+    let productionSources = enumerator.compactMap { $0 as? URL }.filter { $0.pathExtension == "swift" }
+    try #require(!productionSources.isEmpty)
+    let files = productionSources + [root.appending(path: "Package.swift")]
     let forbidden = try [
-        #"\bURLSession\w*\b"#,
+        #"\b(?:NS)?URLSession\w*\b"#,
         #"\bNetwork\b"#,
         #"(?i)https?://"#,
         #"requiresOnDeviceRecognition\s*=\s*false"#,

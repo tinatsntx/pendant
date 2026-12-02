@@ -1,6 +1,6 @@
 # PendantTranscripts
 
-Local transcription, playback seek points, and search for Pendant Keeper. Both library products support iOS 18 and macOS 15 or later. The package accepts a local audio file URL, including 16 kHz mono WAV and other PCM-decodable formats that AVAudioFile can read.
+Local transcription, playback seek points, and search for Pendant Keeper. Both library products deploy to iOS 18 and macOS 15 or later and build with the OS 26 SDKs in Xcode 26. The package accepts a local audio file URL, including 16 kHz mono WAV and other PCM-decodable formats that AVAudioFile can read.
 
 ## Add to Pendant Keeper
 

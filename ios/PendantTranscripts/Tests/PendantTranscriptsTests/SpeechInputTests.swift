@@ -22,6 +22,13 @@ import Testing
     #expect(stitcher.segments[4].endOffset == 55.4)
 }
 
+@Test func aRepeatedWordBeyondTheOverlapIsRetained() {
+    var stitcher = ChunkStitcher()
+    stitcher.append([.init(startOffset: 54.8, endOffset: 55, text: "lantern")], at: 0, overlap: 2)
+    stitcher.append([.init(startOffset: 2.15, endOffset: 2.3, text: "lantern")], at: 53, overlap: 2)
+    #expect(stitcher.segments.count == 2)
+}
+
 @Test func audioInputConvertsAndBoundsAStereoWindow() throws {
     let directory = try temporaryDirectory()
     defer { try? FileManager.default.removeItem(at: directory) }

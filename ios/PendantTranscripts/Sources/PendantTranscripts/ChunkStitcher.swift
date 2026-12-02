@@ -16,7 +16,7 @@ struct ChunkStitcher {
         }
         let tolerance = 0.5
         let previousOverlap = Array(segments.reversed().prefix { $0.endOffset >= offset - tolerance }.reversed())
-        let newOverlap = incoming.prefix { $0.startOffset < offset + overlap + tolerance }
+        let newOverlap = incoming.prefix { $0.startOffset < offset + overlap }
         let maximum = min(previousOverlap.count, newOverlap.count)
         var duplicates = maximum
         while duplicates > 0 {
