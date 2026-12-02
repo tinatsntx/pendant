@@ -1,15 +1,39 @@
 import Foundation
 
 public struct AckBoundary {
-    public struct Token {
+    public final class Token {
+        // Diagnostic and receipt-mode boundaries carry no radio authority.
+        private var grant: Grant?
+        private let lock = NSLock()
         public let scope: PageScope
         public let oldest: UInt32
         public let upTo: UInt32
-        fileprivate init(scope: PageScope, oldest: UInt32, upTo: UInt32) {
+        fileprivate init(scope: PageScope, oldest: UInt32, upTo: UInt32, grant: Grant? = nil) {
+            self.grant = grant
             self.scope = scope
             self.oldest = oldest
             self.upTo = upTo
         }
+
+        func revoke() {
+            lock.lock()
+            defer { lock.unlock() }
+            grant = nil
+        }
+
+        func consume(scope: PageScope, connection: UUID) throws {
+            lock.lock()
+            defer { lock.unlock() }
+            let issued = grant
+            grant = nil
+            guard let issued, issued.connection == connection, self.scope == scope,
+                  ContinuousClock.now < issued.expires else { throw CoreError.invalidScope }
+        }
+    }
+
+    struct Grant {
+        let connection: UUID
+        let expires: ContinuousClock.Instant
     }
 
     public enum Block: Equatable, Sendable {
@@ -24,7 +48,7 @@ public struct AckBoundary {
     static let approvedNonAudioClasses: Set<PageClassification> = []
 
     static func evaluate(scope: PageScope, oldest: UInt32, newest: UInt32, checkpoint: UInt32?,
-                         issueToken: Bool, check: (UInt32) throws -> Block?) rethrows -> AckBoundary {
+                         issueToken: Bool, grant: Grant? = nil, check: (UInt32) throws -> Block?) rethrows -> AckBoundary {
         guard oldest <= newest else { return blocked(.wrapOrInvalidRange) }
         var last = checkpoint.map { min($0, newest) }
         var reason: Block?
@@ -40,7 +64,7 @@ public struct AckBoundary {
                 cursor += 1
             }
         }
-        let token = issueToken ? last.map { Token(scope: scope, oldest: oldest, upTo: $0) } : nil
+        let token = issueToken ? last.map { Token(scope: scope, oldest: oldest, upTo: $0, grant: reason == nil ? grant : nil) } : nil
         return AckBoundary(token: token, verifiedThrough: last, blockedBy: reason)
     }
 

@@ -624,8 +624,10 @@ final class FormatAndSafetyTests: XCTestCase {
         let manifest = try String(contentsOf: packageRoot.appendingPathComponent("Package.swift"), encoding: .utf8)
         XCTAssertFalse(manifest.contains(".package("))
         let command = try String(contentsOf: sources.appendingPathComponent("PendantCore/CommandPolicy.swift"), encoding: .utf8)
-        XCTAssertTrue(command.contains("@available(*, unavailable"))
-        XCTAssertFalse(command.contains("Wire.bytes(7,"))
+        XCTAssertTrue(command.contains("func ack(_ token: AckBoundary.Token, scope: PageScope, connection: UUID,"))
+        XCTAssertTrue(command.contains("try token.consume(scope: scope, connection: connection)"))
+        XCTAssertEqual(command.components(separatedBy: "Wire.bytes(7,").count, 2)
+        XCTAssertTrue(command.contains("Wire.bytes(7, Wire.integer(1, UInt64(token.upTo)))"))
     }
 
     func testProbeSourceScanRejectsForbiddenWritePaths() {
@@ -686,10 +688,18 @@ final class FormatAndSafetyTests: XCTestCase {
             if let match = forbiddenSource(in: source, probe: probe, trialFile: trialFile, keeperFile: keeperFile) {
                 XCTFail("\(file.path): \(match)")
             }
+            if file.lastPathComponent != "CommandPolicy.swift" {
+                XCTAssertNil(source.range(of: #"Wire\s*\.\s*bytes\s*\(\s*(?:7|0[xX]0*7)\s*,"#,
+                                          options: .regularExpression), file.path)
+            }
+            if file.lastPathComponent != "Archive.swift" {
+                XCTAssertFalse(source.contains("AckBoundary.Grant("), file.path)
+            }
             if !imports.contains("CoreBluetooth") {
                 XCTAssertFalse(source.contains("CoreBluetooth"), file.path)
             }
             for line in source.split(whereSeparator: \.isNewline) where line.hasPrefix("import ") {
+                if keeperFile == "StorageFreeingDecoder.swift", ["import AudioToolbox", "import AVFoundation"].contains(line) { continue }
                 if file.path == receiptKeyStore.path, line == "import Security" { continue }
                 XCTAssertTrue(imports.contains(String(line.dropFirst("import ".count))), "\(file.path): \(line)")
             }
@@ -721,6 +731,13 @@ final class FormatAndSafetyTests: XCTestCase {
             }
         """
 
+    private static let storageGATTBoundary = """
+                try send(token, scope: scope, connection: connection, index: index) { packet in
+                    guard packet.count <= peripheral.maximumWriteValueLength(for: .withResponse) else { throw CoreError.limit }
+                    peripheral.writeValue(packet, for: characteristic, type: .withResponse)
+                }
+        """
+
     private func forbiddenSource(in source: String, probe: Bool, trialFile: String? = nil,
                                  keeperFile: String? = nil) -> String? {
         let forbidden = ["UnpairBluetooth", "FactoryReset", "ClearPendantStorage", "ResetDevice", "SetServerPublicKey",
@@ -729,6 +746,13 @@ final class FormatAndSafetyTests: XCTestCase {
                          "Network.framework", "import Network", "AccessorySetupKit", "http://", "https://"]
         if let term = forbidden.first(where: source.contains) { return term }
 
+        if source.contains("@_spi") && (probe || trialFile != nil || (keeperFile != nil && keeperFile != "StorageFreeing.swift")) {
+            return "privileged import outside Keeper storage freeing"
+        }
+        if probe || trialFile != nil {
+            if let match = source.range(of: #"\b(?:StorageFreeing\w*|AckBoundary|PhoneStoragePolicy)\b|\.\s*ack\s*\("#,
+                                        options: .regularExpression) { return String(source[match]) }
+        }
         if probe {
             let writePath = #"\b(?:writeValue|CBCharacteristicWriteType|setNotifyValue|CBPeripheralManager|PendantCore)\b|632DE002"#
                 + #"|\.\s*(?:(?:writeWithoutResponse|withResponse|withoutResponse)\b|write\b(?!\s*\())"#
@@ -747,14 +771,20 @@ final class FormatAndSafetyTests: XCTestCase {
 
         if let keeperFile {
             if let first = source.range(of: write, options: .regularExpression) {
-                guard keeperFile == "KeeperBluetooth.swift",
-                      let boundary = source.range(of: Self.keeperGATTBoundary), boundary.contains(first.lowerBound),
+                let permitted = ["KeeperBluetooth.swift": Self.keeperGATTBoundary, "StorageFreeingRadio.swift": Self.storageGATTBoundary]
+                guard let exact = permitted[keeperFile],
+                      let boundary = source.range(of: exact), boundary.contains(first.lowerBound),
                       source[first.upperBound...].range(of: write, options: .regularExpression) == nil
                 else { return "writeValue outside the KeeperWriteBoundary sink" }
             }
             // Keeper may express only status and non-realtime batch start/stop.
             let extra = #"\.setTime\b|realtime:\s*true|\back\s*\("#
-            if let match = source.range(of: extra, options: .regularExpression) { return String(source[match]) }
+            let auditedCall = "try CommandPolicy.ack(token, scope: scope, connection: connection, index: index, transmit: transmit)"
+            var checked = source
+            if keeperFile == "StorageFreeing.swift", let only = checked.range(of: auditedCall) {
+                checked.removeSubrange(only)
+            }
+            if let match = checked.range(of: extra, options: .regularExpression) { return String(checked[match]) }
         }
 
         let opcode = #"(?:Wire\.(?:integer|bytes)\s*\(\s*(?:15|0x0[fF])\s*[,)]|case\s+\w+\s*=\s*(?:15|0x0[fF])\b)"#

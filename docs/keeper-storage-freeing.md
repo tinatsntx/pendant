@@ -1,0 +1,77 @@
+# Wiring storage freeing into Pendant Keeper
+
+Tina approved **Phone copy + iCloud Backup** on 2026-12-02. The raw pages and ledger belong in the encrypted device backup. A 24-hour delay gives iOS a backup opportunity. Keeper can check file eligibility for backup. Only iOS knows whether a particular backup finished.
+
+The branch supplies the coordinator, two packet allowlists, the file-policy adapter, an Apple Opus verifier, and a settings section. The app integration owner supplies the following hooks in the shared files. The existing app continues to issue only its three ordinary commands until those hooks land.
+
+## Target and launch
+
+1. Add `StorageFreeing.swift`, `StorageFreeingDecoder.swift`, `StorageFreeingRadio.swift`, and `StorageFreeingViews.swift` from `ios/PendantKeeper/App` to the Keeper app target. In `project.pbxproj`, give each a `PBXFileReference` under the App group and a `PBXBuildFile` in the app's `PBXSourcesBuildPhase`. Both schemes use that app target. SwiftPM discovers the new Core files and Keeper package sources automatically. Include the new file-policy tests in the Xcode test target if running them with that scheme.
+2. In `SyncEngine.live` in `PendantKeeperApp.swift`, use the canonical Application Support and Documents roots. Install the adapter as the file policy for **both** the sync journal and the archive. After opening/recovering the archive on unlock, run `migrateExistingArchive()` on the serialized archive queue once, including on upgrade. Surface any error and keep freeing locked. Preserve the existing file protection settings.
+
+```swift
+let policy = KeeperArchiveBackupPolicy(support: directory,
+    documents: URL.documentsDirectory.resolvingSymlinksInPath(), flags: DeviceBackupFlags())
+let store = SyncJournalStore(directory: directory, policy: policy)
+// In openArchive(unlocked):
+let library = try KeeperArchive(root: directory.appending(path: "Archive"),
+                               protectedDataAvailable: unlocked, policy: policy)
+if unlocked { try policy.migrateExistingArchive() }
+```
+
+3. In `SyncJournalStore.persistRecorder`, `load` (the unreadable-journal evidence copy) and `commit`, replace each `DurableReplacement.write(bytes, to: path, protection: policy.journalProtection)` with `try policy.writeSyncMetadata(bytes, to: path)`, using the same encoded bytes and destination as today. An atomic replacement creates a new inode. The helper sets exclusion on that inode before fsync and rename. Retain the existing `prepare` calls. The adapter prevents them from excluding the common parent again. Derived Audio, Transcript Library, export staging, Documents/Exports and the deletion journal stay excluded. The migration clears inherited and explicit legacy exclusions on raw pages and ledger files.
+4. **Info.plist and Info-Provisioning.plist require zero changes for backup.** iOS uses the URL resource flag on each file or directory. Keep existing Bluetooth permissions, background modes, and file-sharing settings. Backup policy requires no network or iCloud container entitlement.
+5. On the main actor retain one coordinator for the lifetime of this open archive. Use the new module-local alias, which confines the privileged import to the adapter. Publish its notice and state into the normal engine UI. Restore any saved notice on launch. When foregrounded, show anomalies as an alert. For an unattended sync, retain the visible notice until the owner returns.
+
+```swift
+let freeing = try KeeperFreeing(archive: library.archive,
+    verifyAudio: KeeperPageDecoder.verifies,
+    prepareBackup: { try policy.apply() },
+    notify: { [weak self] message in self?.storageFreeingNotice = message })
+```
+
+## SyncEngine and radio ownership
+
+Keep the existing serial archive queue, physical-peripheral checks, generation UUID, stop handshake and recovery journal. Reserve the radio exclusively from the successful sync through the ACK check. Defer ordinary background scheduling and other writes for that interval.
+
+- Create a `StorageFreeingBatch(scope:connection:)` when starting **each** batch. Build the scope with the actual peripheral UUID, the current correlated status session, and the archive epoch used for capture. Main's primary epoch is `KeeperArchive.epoch`; a repaired or old-session row cannot cover the requested scope.
+- Call `batch.receive(data)` for **every** reassembled notification before routing, including notifications received while stopping. Continue normal durable ingestion of all pages. The witness compares original envelope hashes and retains unexpected deliveries.
+- Create `StorageFreeingStatus(payload:scope:connection:requestID:)` in the matching radio callback, using the ID actually returned by `send(.status)` and the current connection generation. It enforces Keeper's correlated OFF and storage parser. Ignore unrelated status responses. Fail the current operation on a malformed matching response. Retire outstanding continuations on timeout or disconnect.
+- In `confirmStop`, finish the witness with the matched stop status. In the storage-freeing path, defer the current immediate disconnect until the prior archive work drains and `finishSync` durably records a complete, clean, gap-free result. Abort on malformed notifications, conflicts, out-of-window pages or interrupted cleanup. An unexpected storage delivery on the reserved, quiescent connection calls `try freeing.reportAnomaly(...)`; include its index/identity and preserve bytes through the normal evidence route. Apply the same reporting to a poisoned witness even when normal sync cannot complete.
+- Call the following sequence on that reserved connection. A regular successful sync establishes page ages even before qualification. Only an owner-confirmed action supplies `supervisedTrial: true`. If there is no eligible range, inform the owner and finish normally.
+
+```swift
+try witness.finish(stopStatus)
+if let plan = try await freeing.planAfterSync(witness, supervisedTrial: ownerRequestedTrial) {
+    try await freeing.perform(plan,
+        readStatus: { try await self.readFreshStorageStatus() },
+        write: { token, _ in try self.writeOnReservedRadio(token) },
+        observeBatch: { after in try await self.captureFollowingBatch(after: after) })
+}
+```
+
+`readFreshStorageStatus`, `writeOnReservedRadio`, and `captureFollowingBatch` are **integration hooks**. The status hook issues a new request on every call, awaits the matching reply, and constructs the status at receipt. A transport timeout/disconnect throws the transport error. A malformed or inconsistent matched observation throws `StorageFreeingError.unexpectedStatus`. The batch hook starts a fresh, unfiltered batch on the confirmation connection, ingests all deliveries, requests stop, drains pending captures, and returns the witness finished with a new correlated OFF status. Never create a witness from saved ledger rows, deduplicated sync counters, or cached status.
+
+## KeeperBluetooth packet boundary
+
+Preserve the three-command `KeeperCommand` enum and the existing byte allowlist. Extend the radio protocol with a **typed synchronous** submit method. Keep the connection's independently tracked live scope and generation in the radio. Clear both when retiring or disconnecting. Maintain them from correlated status, never from a token. A body inside `KeeperBluetooth` can use the following new overload directly.
+
+```swift
+guard !closing, let p = target, p.state == .connected, let tx, rx?.isNotifying == true,
+      let scope = liveScope, let generation = liveGeneration,
+      pending.isEmpty, index < UInt32.max else { throw StorageFreeingError.wrongConnection }
+try KeeperWriteBoundary.send(token, scope: scope, connection: generation, index: index,
+                             peripheral: p, characteristic: tx)
+index += 1
+pending.append(.storageFree)
+```
+
+Change the private pending FIFO element from `KeeperCommand` to a local enum with `.command(KeeperCommand)` and `.storageFree`; ordinary sends append `.command(command)`. In `didWriteValueFor`, retain the current peripheral/characteristic checks, pop exactly once, and dispatch the matching event. For `.storageFree`, resolve the ATT completion waiter or its error. The next status hook waits for this callback before sending GET. The ATT callback alone never confirms deletion. Submit on the delegate actor, synchronously inside the coordinator callback. Queuing an escaping token or encoded packet would break the connection and archive guarantees. The typed sink additionally checks the current peripheral, service, characteristic and maximum packet size.
+
+## Relaunch, owner controls and acceptance
+
+- If `freeing.needsReconciliation`, service Keeper's existing batch-stop cleanup first. Reconnect to the pending recorder (exposed as `freeing.pendingScope`), read fresh status, and call `try await freeing.reconcile(readStatus:observeBatch:)`. This API cannot transmit an ACK. Present pending, confirmed or abandoned status to the owner. A conclusive anomaly locks freeing until another owner-initiated trial.
+- In settings embed `StorageFreeingSettings(hasPassedTrial:pending:ownerWantsAutomatic:notice:setAutomatic:startTrial:)`. Bind to the coordinator's properties; call `setAutomatic(_:)` immediately, present thrown errors, and refresh observable state after each change. Start a foreground supervised sync only after the view's destructive confirmation. Recheck enablement after returning from any await. An explicit OFF survives confirmation and relaunch.
+- For a normal session change on the qualified recorder/epoch, capture a new complete window under that session. Fresh status, pages, intent, suffix comparison and final submission must agree on the exact scope. An index wrap or ambiguous sequence epoch requires a newly established epoch and a new trial.
+- The defaults retain 64 pages, limit the supervised trial to 32 and limit a later automatic write to 128 pages. The full observed window must match the archive while planning. Immediately before submission Core re-reads the deletion prefix and retained margin under the archive lock. A live plan expires within 30 seconds of the completed batch, and the final status/grant within five seconds of RX. Slow verification safely defers the write. Replacing a primary or configured second copy restarts its verified age.
+- On the Mac, build and test both schemes. On a physical iPhone check strict Opus validation, resource flags after upgrade and journal replacement, a device-backup restore, background/lock timing, and the owner's supervised trial. Firmware supplies no atomic compare-and-delete operation: the final OFF/status-to-write interval still depends on the recorder keeping that session/window stable. Preserve that physical result with the export and journal.

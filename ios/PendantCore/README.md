@@ -26,10 +26,9 @@ Pendant that pages survive for a second download; see
 ## Boundaries
 
 - `CommandPolicy` encodes only clock time, storage status and download-mode
-  requests. Those encoders do not send anything. **ACK encoding is unavailable at
-  compile time**, with no dormant encoder or enable flag. It requires an M4 code
-  change and Tina's approval. The negative compiler checks also prove that a client
-  cannot construct an `AckBoundary.Token`.
+  requests. Those encoders do not send anything. Keeper's privileged storage-freeing adapter can
+  submit a cumulative ACK using a live, single-use archive grant. Ordinary imports
+  cannot call the encoder or construct an `AckBoundary.Token`. [Policy and integration](../../docs/keeper-storage-freeing.md)
 - The protobuf reader rejects truncated, overflowing and conflicting fields.
   Fragment reassembly supports out-of-order pieces and identical duplicate pieces;
   conflicting pieces poison that message index. Create a new reassembler for each

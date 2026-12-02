@@ -1172,3 +1172,155 @@ public final class Archive {
         return url
     }
 }
+
+// MARK: Keeper phone-copy authorization
+
+extension Archive {
+    func requirePhoneArchiveHealthy() throws {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !closed, dataAvailable, currentState == .ready, writer != nil, let ledger,
+              try !LocalFiles.exists(faultURL), try ackTrialDisposition() != .pending else {
+            throw StorageFreeingError.unavailable
+        }
+        if try LocalFiles.exists(conflicts) || LocalFiles.exists(unverified) || LocalFiles.exists(root.appending(path: "recovery/pending")) {
+            throw StorageFreeingError.evidence
+        }
+        for folder in ["quarantine", "recovery/ledger",
+                       "evidence-inventory/conflicts", "evidence-inventory/unverified"] {
+            let path = root.appending(path: folder)
+            if try LocalFiles.exists(path) {
+                try LocalFiles.checkPath(path)
+                guard try fileType(path) == .typeDirectory,
+                      try FileManager.default.contentsOfDirectory(atPath: path.path).isEmpty else {
+                    throw StorageFreeingError.evidence
+                }
+            }
+        }
+        try ledger.validateSegmentLengths()
+    }
+
+    func verifyPhoneCopiesForEnabling() throws {
+        lock.lock()
+        defer { lock.unlock() }
+        try requirePhoneArchiveHealthy()
+        do {
+            try forEachEntry { entry in
+                _ = try readVerified(entry, in: root, using: local)
+                if backupRoot != nil, try !secondCopyVerified(entry, final: true) { throw CoreError.corruptLedger }
+            }
+        } catch { handleFailure(error); throw error }
+        try requirePhoneArchiveHealthy()
+    }
+
+    /// Establishes age only on the first verified observation of these file incarnations.
+    /// A restore/replacement starts a new delay, including on legacy captures without a stamp.
+    func verifyPhoneSlice(_ indices: ClosedRange<UInt32>, status: StorageFreeingStatus, hashes: [UInt32: String],
+                          policy: PhoneStoragePolicy, date: () -> Date, uptime: () -> TimeInterval,
+                          decode: (FlashPage) -> Bool) throws -> UInt32? {
+        lock.lock()
+        defer { lock.unlock() }
+        try requirePhoneArchiveHealthy()
+        var firstYoung: UInt32?
+        do {
+            for index in indices {
+                let mature = try checkPhoneIndex(index, scope: status.scope, hashes: hashes, policy: policy,
+                                                 establishAge: true, date: date, uptime: uptime, decode: decode)
+                if !mature, firstYoung == nil { firstYoung = index }
+            }
+        } catch let error as StorageFreeingError { throw error }
+        catch { handleFailure(error); throw error }
+        try requirePhoneArchiveHealthy()
+        return firstYoung
+    }
+
+    private func checkPhoneIndex(_ index: UInt32, scope: PageScope, hashes: [UInt32: String],
+                                 policy: PhoneStoragePolicy, establishAge: Bool, date: () -> Date,
+                                 uptime: () -> TimeInterval, decode: (FlashPage) -> Bool) throws -> Bool {
+        guard let entry = try ledger?.entry(scope, index) else { throw StorageFreeingError.missingPage(index) }
+        guard hashes[index] == entry.sha256 else { throw StorageFreeingError.unexpectedBatch }
+        return try verifyPhonePage(entry, policy: policy, establishAge: establishAge,
+                                   date: date, uptime: uptime, decode: decode)
+    }
+
+    private func verifyPhonePage(_ entry: LedgerEntry, policy: PhoneStoragePolicy, establishAge: Bool,
+                                 date: () -> Date, uptime: () -> TimeInterval,
+                                 decode: (FlashPage) -> Bool) throws -> Bool {
+        let file = try rawURL(entry.rawPath, in: root, scope: entry.scope, index: entry.index)
+        let primary = try PhoneAge.FileIdentity(file)
+        let backup = try backupRoot.map { directory in
+            try PhoneAge.FileIdentity(rawURL(entry.rawPath, in: directory, scope: entry.scope, index: entry.index))
+        }
+        let bytes = try readVerified(entry, in: root, using: local)
+        let page = FlashPage(storageBuffer: bytes)
+        guard entry.verified, entry.ackable, entry.classification == .audio, page.classification == .audio,
+              page.index == entry.index, page.session == entry.scope.session else {
+            throw StorageFreeingError.unsafePage(entry.index)
+        }
+        if backupRoot != nil, try !secondCopyVerified(entry, final: true) {
+            throw StorageFreeingError.unsafePage(entry.index)
+        }
+        let stamp = root.appending(path: "storage-freeing/ages/\(entry.scope.directoryName)/\(entry.index).json")
+        if try LocalFiles.exists(stamp) {
+            let age = try JSONDecoder().decode(PhoneAge.self, from: local.read(stamp))
+            if age.primary == primary, age.backup == backup, age.hash == entry.sha256 {
+                return age.isOldEnough(at: date(), uptime: uptime(), minimum: policy.minimumAge)
+            }
+        }
+        guard establishAge else { throw StorageFreeingError.noLongerEligible }
+        guard decode(page) else { throw StorageFreeingError.unsafePage(entry.index) }
+        // Prove durability on upgrade even for files written by an older Keeper.
+        try local.writeOnce(bytes, to: file)
+        if let backupRoot {
+            let copy = try rawURL(entry.rawPath, in: backupRoot, scope: entry.scope, index: entry.index)
+            try local.writeOnce(bytes, to: copy)
+        }
+        let age = PhoneAge(primary: primary, backup: backup, hash: entry.sha256, verified: date(), uptime: uptime())
+        try LocalFiles.directory(stamp.deletingLastPathComponent())
+        try DurableReplacement.write(JSONEncoder().encode(age), to: stamp, protection: .completeFileProtection)
+        return false
+    }
+
+    /// Re-read the deletion prefix and retained margin under the capture writer lock. The callback
+    /// must synchronously submit on its still-quiescent connection before it returns.
+    func reverifyBoundary(status: StorageFreeingStatus, hashes: [UInt32: String], through: UInt32,
+                          expires: ContinuousClock.Instant,
+                          policy: PhoneStoragePolicy, date: () -> Date, uptime: () -> TimeInterval,
+                          write: (AckBoundary.Token) throws -> Void) throws {
+        lock.lock()
+        defer { lock.unlock() }
+        guard through >= status.state.oldest, through < status.state.newest else {
+            throw StorageFreeingError.changedWindow
+        }
+        try requirePhoneArchiveHealthy()
+        guard status.state.newest - through >= policy.margin,
+              UInt64(hashes.count) == UInt64(status.state.newest - status.state.oldest) + 1 else {
+            throw StorageFreeingError.changedWindow
+        }
+        let grant = AckBoundary.Grant(connection: status.connection, expires: min(expires, status.received.advanced(by: AckPlanner.statusLifetime)))
+        let boundary: AckBoundary
+        do {
+            func recheck(_ index: UInt32) throws -> Bool {
+                try status.requireFresh(since: status.received)
+                return try checkPhoneIndex(index, scope: status.scope, hashes: hashes, policy: policy,
+                                    establishAge: false, date: date, uptime: uptime, decode: { _ in false })
+            }
+            // The complete batch was checked during planning. Check the retained margin
+            // and every page subject to this write again on the fresh OFF status.
+            let marginStart = status.state.newest - policy.margin + 1
+            for index in marginStart...status.state.newest { _ = try recheck(index) }
+            boundary = try AckBoundary.evaluate(scope: status.scope, oldest: status.state.oldest, newest: through,
+                                                checkpoint: nil, issueToken: true, grant: grant) { index in
+                guard try recheck(index) else { throw StorageFreeingError.noLongerEligible }
+                return nil
+            }
+        } catch let error as StorageFreeingError { throw error }
+        catch { handleFailure(error); throw error }
+        try requirePhoneArchiveHealthy()
+        try status.requireFresh(since: status.received)
+        guard ContinuousClock.now < expires else { throw StorageFreeingError.staleStatus }
+        guard let token = boundary.token, token.upTo == through else { throw StorageFreeingError.noLongerEligible }
+        defer { token.revoke() }
+        try write(token)
+    }
+}

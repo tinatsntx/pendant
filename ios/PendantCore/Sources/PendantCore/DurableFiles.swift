@@ -24,10 +24,18 @@ public enum DurableReplacement {
 
     public static func write(_ bytes: Data, to path: URL, protection: Data.WritingOptions,
                              checkpoint: (Stage) throws -> Void = { _ in }) throws {
+        try writePrepared(bytes, to: path, protection: protection, prepareTemporary: { _ in }, checkpoint: checkpoint)
+    }
+
+    /// Apply metadata such as backup exclusion to the same inode before durable publication.
+    public static func writePrepared(_ bytes: Data, to path: URL, protection: Data.WritingOptions,
+                                     prepareTemporary: (URL) throws -> Void,
+                                     checkpoint: (Stage) throws -> Void = { _ in }) throws {
         let root = path.deletingLastPathComponent()
         let temporary = root.appending(path: ".pending-" + UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: temporary) }
         try bytes.write(to: temporary, options: [.withoutOverwriting, protection])
+        try prepareTemporary(temporary)
         try checkpoint(.written)
         let handle = try FileHandle(forUpdating: temporary)
         defer { try? handle.close() }

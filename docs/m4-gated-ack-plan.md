@@ -1,6 +1,8 @@
 # M4 gated ACK trial plan
 
-This branch rehearses T-E offline. `CommandPolicy.ack` is unavailable at compile time in every product build. The encoder and flash simulator live in the test target and require `PENDANT_SYNTHETIC_ACK`, which is off by default. Physical T-E requires a later reviewed build and Tina’s explicit approval to send the one ACK.
+This document describes the offline PC-receipt rehearsal at `583e296`. Its compile-time guarantees refer to that revision. Tina approved a separate Keeper phone-copy policy on 2026-12-02. [Keeper policy and integration](keeper-storage-freeing.md)
+
+At the rehearsal revision, `CommandPolicy.ack` was unavailable at compile time in every product build. The encoder and flash simulator live in the test target and require `PENDANT_SYNTHETIC_ACK`, which is off by default. Physical T-E requires a later reviewed build and Tina’s explicit approval to send the one ACK.
 
 ## What the ACK covers
 
