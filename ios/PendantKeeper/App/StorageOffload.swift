@@ -1,0 +1,230 @@
+import Foundation
+import PendantCore
+
+/// Only the two app-owned staging namespaces and the audio renderer's products are disposable.
+struct KeeperCacheCleanup {
+    static let budget = 1_000_000_000
+    static let freeSpaceFloor = 2_000_000_000
+    let support: URL
+
+    private func children(_ directory: URL) throws -> [URL] {
+        guard directory.standardizedFileURL.path == directory.resolvingSymlinksInPath().path else {
+            throw CoreError.unsafePath
+        }
+        do { return try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil) }
+        catch let error as CocoaError where error.code == .fileReadNoSuchFile { return [] }
+    }
+
+    @discardableResult
+    func trim(budget: Int = budget, freeBytes: Int, now: Date = Date(), deadline: Date = .distantFuture,
+              shouldContinue: () -> Bool = { !Task.isCancelled }) throws -> Int {
+        let files = FileManager.default
+        let stale = now.addingTimeInterval(-86_400)
+        var freed = 0
+        var cached: [(url: URL, size: Int, lastUse: Date)] = []
+        for dir in try children(support.appending(path: "Derived Audio")) where dir.lastPathComponent.hasPrefix("PendantAudio-") {
+            guard try dir.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey]).isDirectory == true,
+                  dir.standardizedFileURL.path == dir.resolvingSymlinksInPath().path else { continue }
+            for file in try children(dir) {
+                guard Date() < deadline, shouldContinue() else { return freed }
+                let values = try file.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey,
+                                                               .contentModificationDateKey])
+                guard values.isRegularFile == true, values.isSymbolicLink == false,
+                      let size = values.fileSize, let modified = values.contentModificationDate else { continue }
+                let name = file.lastPathComponent
+                let audio = ["m4a", "wav", "ogg"].contains(file.pathExtension)
+                if audio || file.pathExtension == "tmp", name.hasPrefix("."), UUID(uuidString: String(name.dropFirst().prefix(36))) != nil {
+                    if modified < stale { try files.removeItem(at: file); freed += size }
+                } else if audio, name.hasPrefix("recording-") {
+                    // RecordingExport updates this timestamp on every cache hit, including sharing.
+                    cached.append((file, size, modified))
+                }
+            }
+        }
+        for directory in try children(support.appending(path: "ExportStaging")) {
+            guard Date() < deadline, shouldContinue() else { return freed }
+            let values = try directory.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey, .contentModificationDateKey])
+            if UUID(uuidString: directory.lastPathComponent) != nil, values.isDirectory == true,
+               values.isSymbolicLink == false, let modified = values.contentModificationDate, modified < stale {
+                // Export and maintenance are serialized by Keeper's archive queue.
+                var size = 0
+                var error: Error?
+                guard let walk = files.enumerator(at: directory, includingPropertiesForKeys: [.fileSizeKey, .isRegularFileKey],
+                                                  errorHandler: { _, failure in error = failure; return false }) else {
+                    throw CoreError.storageFailure
+                }
+                for case let item as URL in walk {
+                    guard Date() < deadline, shouldContinue() else { return freed }
+                    let info = try item.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey])
+                    if info.isRegularFile == true { size += info.fileSize ?? 0 }
+                }
+                if let error { throw error }
+                try files.removeItem(at: directory)
+                freed += size
+            }
+        }
+        var total = cached.reduce(0) { $0 + $1.size }
+        for file in cached.sorted(by: { ($0.lastUse, $0.url.path) < ($1.lastUse, $1.url.path) }) {
+            guard Date() < deadline, shouldContinue(), total > max(0, budget) || freed < Self.freeSpaceFloor - freeBytes else { break }
+            try files.removeItem(at: file.url)
+            freed += file.size
+            total -= file.size
+        }
+        return freed
+    }
+}
+
+struct KeeperStorageUsage: Sendable {
+    var phoneBytes = 0
+    var cloudBytes = 0
+    var available = false
+    var phoneBytesIncomplete = false
+}
+
+/// Call on the same serial queue as export and journal writes. The supplied journal
+/// check uses the deletion lane's current state; an indeterminate state must throw.
+struct KeeperStorageOffload: Sendable {
+    static let retentionKey = "keeper.storage.retentionDays"
+    private let library: KeeperArchive
+    private let store: (any ArchiveCloudStore)?
+    private let journalAllowsRemoval: @Sendable (LedgerEntry) throws -> Bool
+
+    init(library: KeeperArchive, store: (any ArchiveCloudStore)?, journalAllowsRemoval: @escaping @Sendable (LedgerEntry) throws -> Bool) {
+        self.library = library
+        self.store = store
+        self.journalAllowsRemoval = journalAllowsRemoval
+        library.archive.setOffloadStore(store)
+    }
+
+    #if os(iOS)
+    init(library: KeeperArchive, journalAllowsRemoval: @escaping @Sendable (LedgerEntry) throws -> Bool) {
+        self.init(library: library, store: ICloudRecordingStore(), journalAllowsRemoval: journalAllowsRemoval)
+    }
+    #endif
+
+    func runMaintenance(deadline: Date, shouldContinue: () -> Bool = { !Task.isCancelled }) throws {
+        try library.checkReady()
+        let support = library.root.deletingLastPathComponent()
+        let disk = try FileManager.default.attributesOfFileSystem(forPath: support.path)
+        guard let free = disk[.systemFreeSize] as? NSNumber else { throw CoreError.storageFailure }
+        try KeeperCacheCleanup(support: support).trim(freeBytes: free.intValue, deadline: deadline, shouldContinue: shouldContinue)
+        guard Date() < deadline, shouldContinue(), store?.available == true else { return }
+        let defaults = UserDefaults.standard
+        let days = defaults.object(forKey: Self.retentionKey) as? Int ?? 30
+        let entries = library.storageEntries
+        let cursorKey = "keeper.offload.cursor." + library.root.path
+        let cursor = defaults.string(forKey: cursorKey) ?? ""
+        let split = entries.firstIndex { $0.rawPath > cursor } ?? entries.endIndex
+        // Resume after the last attempted page. A slow upload never starves a later ready document.
+        for slice in [entries[split...], entries[..<split]] {
+            for entry in slice {
+                guard Date() < deadline, shouldContinue() else { return }
+                try Task.checkCancellation()
+                defer { defaults.set(entry.rawPath, forKey: cursorKey) }
+                do {
+                    _ = try library.archive.offload(entry, olderThan: days) {
+                        try Date() < deadline && shouldContinue() && journalAllowsRemoval(entry)
+                    }
+                } catch ArchiveOffloadError.downloading { continue }
+            }
+        }
+    }
+
+    func usage() throws -> KeeperStorageUsage {
+        var usage = KeeperStorageUsage(available: store?.available == true)
+        var entries: [LedgerEntry] = []
+        try library.archive.forEachEntry { entries.append($0) }
+        for entry in entries {
+            if let receipt = try library.archive.uploadedCopy(entry) {
+                usage.cloudBytes += receipt.byteCount
+                #if os(iOS)
+                if let drive = store as? ICloudRecordingStore {
+                    if usage.available, let cached = try? drive.cachedBytes(for: entry) { usage.phoneBytes += cached }
+                    else { usage.phoneBytesIncomplete = true }
+                }
+                #endif
+            }
+            if try library.archive.offloadedPage(entry) == nil {
+                let size = try library.root.appending(path: entry.rawPath).resourceValues(forKeys: [.fileSizeKey])
+                guard let count = size.fileSize else { throw CoreError.storageFailure }
+                usage.phoneBytes += count
+            }
+        }
+        return usage
+    }
+
+    func cloudEntriesForExport() throws -> [LedgerEntry] {
+        var entries: [LedgerEntry] = []
+        try library.archive.forEachEntry { entry in
+            if try library.archive.offloadedPage(entry) != nil { entries.append(entry) }
+        }
+        return entries
+    }
+
+    func prepareExportPage(_ entry: LedgerEntry) throws -> Bool {
+        do { _ = try library.archive.verifiedPrimary(entry); return true }
+        catch ArchiveOffloadError.downloading { return false }
+    }
+
+    #if os(iOS)
+    func exports(in documents: URL) throws -> [URL] {
+        let folder = documents.resolvingSymlinksInPath().appending(path: "Exports")
+        guard folder.path == folder.resolvingSymlinksInPath().path else { throw CoreError.unsafePath }
+        do {
+            return try FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil).filter {
+                $0.lastPathComponent.range(of: #"^[0-9]{4}-[0-9]{2}-[0-9]{2}_[0-9]{6}(-[0-9]+)?$"#,
+                                            options: .regularExpression) != nil
+            }.sorted { $0.path > $1.path }
+        } catch let error as CocoaError where error.code == .fileReadNoSuchFile { return [] }
+    }
+
+    // Called only for a specifically selected export, after destructive confirmation.
+    func deleteConfirmedExport(_ folder: URL, documents: URL) throws {
+        guard try exports(in: documents).contains(folder), folder.path == folder.resolvingSymlinksInPath().path else {
+            throw CoreError.unsafePath
+        }
+        var failure: NSError?
+        var result: Result<Void, Error>?
+        NSFileCoordinator(filePresenter: nil).coordinate(writingItemAt: folder, options: .forDeleting, error: &failure) { url in
+            result = Result {
+                guard url == folder else { throw CoreError.unsafePath }
+                let manifest = try JSONDecoder().decode(KeeperArchive.Manifest.self, from: Data(contentsOf: url.appending(path: "export-manifest.json")))
+                let expected = Set(manifest.files.map(\.path))
+                var actual: Set<String> = []
+                var walkError: Error?
+                guard let walk = FileManager.default.enumerator(at: url, includingPropertiesForKeys: nil, errorHandler: { _, error in
+                    walkError = error
+                    return false
+                }) else { throw CoreError.storageFailure }
+                for case let item as URL in walk {
+                    let values = try item.resourceValues(forKeys: [.isRegularFileKey, .isDirectoryKey, .isSymbolicLinkKey])
+                    guard values.isSymbolicLink == false else { throw CoreError.unsafePath }
+                    if values.isDirectory == true { continue }
+                    guard values.isRegularFile == true else { throw CoreError.unsafePath }
+                    actual.insert(String(item.path.dropFirst(url.path.count + 1)))
+                }
+                if let walkError { throw walkError }
+                guard actual == expected.union(["export-manifest.json"]), actual.contains("ledger/ledger.jsonl"),
+                      actual.contains("raw-manifest.json") else { throw CoreError.unsafePath }
+                var originals: [String: LedgerEntry] = [:]
+                try library.archive.forEachEntry { originals[$0.rawPath] = $0 }
+                for item in manifest.files {
+                    let bytes = try Data(contentsOf: url.appending(path: item.path))
+                    guard archiveSHA256(bytes) == item.sha256 else { throw CoreError.conflict }
+                    if let entry = originals[item.path] {
+                        guard entry.sha256 == item.sha256, try library.archive.verifiedPrimary(entry) == bytes else { throw CoreError.conflict }
+                    } else {
+                        // Leave exports containing recovery evidence, user additions or unknown formats intact.
+                        guard ["raw-manifest.json", "ledger/ledger.jsonl", "sync-journal.json"].contains(item.path)
+                                || (item.path.hasPrefix("windows/") && item.path.hasSuffix(".json")) else { throw CoreError.unsafePath }
+                    }
+                }
+                try FileManager.default.removeItem(at: url)
+            }
+        }
+        if let failure { throw failure }
+        guard let result else { throw CoreError.storageFailure }
+        try result.get()
+    }
+    #endif
+}

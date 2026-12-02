@@ -6,6 +6,107 @@
   };
   objectVersion = 56;
   objects = {
+    000000000000000000000C10 = {
+      isa = XCBuildConfiguration;
+      buildSettings = {
+        GENERATE_INFOPLIST_FILE = YES;
+        INFOPLIST_KEY_CFBundleDisplayName = "Pendant Keeper";
+        INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
+        INFOPLIST_KEY_UILaunchScreen_Generation = YES;
+        INFOPLIST_FILE = "App/Info-iCloud.plist";
+        CODE_SIGN_ENTITLEMENTS = "App/PendantKeeper-iCloud.entitlements";
+        SWIFT_ACTIVE_COMPILATION_CONDITIONS = "$(inherited) KEEPER_ICLOUD";
+        PRODUCT_NAME = "$(TARGET_NAME)";
+        PRODUCT_BUNDLE_IDENTIFIER = com.tinatsntx.pendantkeeper;
+        CURRENT_PROJECT_VERSION = 1;
+        MARKETING_VERSION = 0.2.0;
+        ENABLE_DEBUG_DYLIB = NO;
+        CODE_SIGN_STYLE = Automatic;
+        TARGETED_DEVICE_FAMILY = 1;
+      };
+      name = "PendantKeeper-iCloud";
+    };
+    000000000000000000000C11 = {
+      isa = XCBuildConfiguration;
+      buildSettings = {
+        GENERATE_INFOPLIST_FILE = YES;
+        PRODUCT_NAME = "$(TARGET_NAME)";
+        PRODUCT_BUNDLE_IDENTIFIER = com.tinatsntx.pendantkeeper.tests;
+        CODE_SIGN_STYLE = Automatic;
+        TARGETED_DEVICE_FAMILY = 1;
+        TEST_HOST = "$(BUILT_PRODUCTS_DIR)/PendantKeeper.app/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/PendantKeeper";
+        BUNDLE_LOADER = "$(TEST_HOST)";
+      };
+      name = "PendantKeeper-iCloud";
+    };
+    000000000000000000000C12 = {
+      isa = XCBuildConfiguration;
+      buildSettings = {
+        IPHONEOS_DEPLOYMENT_TARGET = 18.0;
+        SDKROOT = iphoneos;
+        SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+        SWIFT_VERSION = 6.0;
+        ENABLE_USER_SCRIPT_SANDBOXING = YES;
+        CLANG_ENABLE_MODULES = YES;
+        SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+        ENABLE_TESTABILITY = YES;
+        DEBUG_INFORMATION_FORMAT = dwarf;
+        ONLY_ACTIVE_ARCH = YES;
+      };
+      name = "PendantKeeper-iCloud";
+    };
+    000000000000000000000C20 = {
+      isa = PBXFileReference;
+      lastKnownFileType = sourcecode.swift;
+      path = "ICloudRecordingStore.swift";
+      sourceTree = "<group>";
+    };
+    000000000000000000000C21 = {
+      isa = PBXBuildFile;
+      fileRef = 000000000000000000000C20;
+    };
+    000000000000000000000C22 = {
+      isa = PBXFileReference;
+      lastKnownFileType = sourcecode.swift;
+      path = "StorageOffload.swift";
+      sourceTree = "<group>";
+    };
+    000000000000000000000C23 = {
+      isa = PBXBuildFile;
+      fileRef = 000000000000000000000C22;
+    };
+    000000000000000000000C24 = {
+      isa = PBXFileReference;
+      lastKnownFileType = sourcecode.swift;
+      path = "StorageOffloadViews.swift";
+      sourceTree = "<group>";
+    };
+    000000000000000000000C25 = {
+      isa = PBXBuildFile;
+      fileRef = 000000000000000000000C24;
+    };
+    000000000000000000000C26 = {
+      isa = PBXFileReference;
+      lastKnownFileType = text.plist.entitlements;
+      path = "PendantKeeper-iCloud.entitlements";
+      sourceTree = "<group>";
+    };
+    000000000000000000000C28 = {
+      isa = PBXFileReference;
+      lastKnownFileType = text.plist.xml;
+      path = "Info-iCloud.plist";
+      sourceTree = "<group>";
+    };
+    000000000000000000000C2A = {
+      isa = PBXFileReference;
+      lastKnownFileType = sourcecode.swift;
+      path = "StorageOffloadTests.swift";
+      sourceTree = "<group>";
+    };
+    000000000000000000000C2B = {
+      isa = PBXBuildFile;
+      fileRef = 000000000000000000000C2A;
+    };
     000000000000000000000048 = {
       isa = PBXFileReference;
       lastKnownFileType = sourcecode.swift;
@@ -188,6 +289,11 @@
         000000000000000000000038,
         00000000000000000000003C,
         000000000000000000000048,
+        000000000000000000000C28,
+        000000000000000000000C26,
+        000000000000000000000C24,
+        000000000000000000000C22,
+        000000000000000000000C20,
       );
       path = App;
       sourceTree = "<group>";
@@ -197,6 +303,7 @@
       children = (
         000000000000000000000005,
         00000000000000000000003A,
+        000000000000000000000C2A,
       );
       path = Tests;
       sourceTree = "<group>";
@@ -272,6 +379,9 @@
         000000000000000000000039,
         00000000000000000000003D,
         000000000000000000000049,
+        000000000000000000000C25,
+        000000000000000000000C23,
+        000000000000000000000C21,
       );
       runOnlyForDeploymentPostprocessing = 0;
     };
@@ -285,6 +395,7 @@
       files = (
         000000000000000000000016,
         00000000000000000000003B,
+        000000000000000000000C2B,
       );
       runOnlyForDeploymentPostprocessing = 0;
     };
@@ -398,6 +509,7 @@
       isa = XCConfigurationList;
       buildConfigurations = (
         000000000000000000000020,
+        000000000000000000000C10,
         000000000000000000000021,
         000000000000000000000022,
       );
@@ -470,6 +582,7 @@
       isa = XCConfigurationList;
       buildConfigurations = (
         000000000000000000000024,
+        000000000000000000000C11,
         000000000000000000000025,
         000000000000000000000026,
       );
@@ -542,6 +655,7 @@
       isa = XCConfigurationList;
       buildConfigurations = (
         000000000000000000000029,
+        000000000000000000000C12,
         00000000000000000000002A,
         00000000000000000000002B,
       );

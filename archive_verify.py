@@ -403,7 +403,7 @@ def warning_kind(text: str) -> str:
 
 
 def write_report(out: Path, root: Path, entries: list[dict],
-                 opts: argparse.Namespace, ignored: list[str]) -> int:
+                 opts: argparse.Namespace, ignored: list[str], cloud: list[dict]) -> int:
     days = build_days(entries)
     bad = [e for e in entries if e["errors"]]
     warn = [e for e in entries if e["warnings"]]
@@ -413,7 +413,7 @@ def write_report(out: Path, root: Path, entries: list[dict],
         "created": dt.datetime.now().astimezone().isoformat(timespec="seconds"),
         "export_root": str(root),
         "options": {"ffmpeg_decode": bool(opts.ffmpeg), "python_crc": opts.python_crc},
-        "files": entries, "days": days, "ignored": ignored,
+        "files": entries, "days": days, "ignored": ignored, "inICloudDrive": cloud,
     }
     (out / "manifest.json").write_text(json.dumps(manifest, indent=1), encoding="utf-8")
 
@@ -439,6 +439,10 @@ def write_report(out: Path, root: Path, entries: list[dict],
         "FAIL: integrity errors found. Do not treat this export as a verified copy.",
         "",
     ]
+    if cloud:
+        lines += ["## Originals in iCloud Drive", "",
+                  "These pages are indexed here. Their bytes were omitted from the export and could not be checked.", ""]
+        lines += [f"- `{item['path']}` — SHA-256 `{item['sha256']}`" for item in cloud] + [""]
     if ignored:
         lines += ["## Ignored OS metadata", ""] + [f"- `{rel}`" for rel in ignored] + [""]
     if bad:
@@ -515,6 +519,37 @@ def prepare_scratch(out: Path) -> Path | None:
     return scratch
 
 
+def cloud_listing(manifest: dict, root: Path) -> list[dict]:
+    """Cloud entries are separate from the verified physical inventory and must match the ledger."""
+    cloud = manifest.get("inICloudDrive", [])
+    if not isinstance(cloud, list):
+        raise ValueError("invalid iCloud Drive listing")
+    if not cloud:
+        return []
+    records = {item["path"]: item["sha256"] for item in cloud}
+    included = {item["path"]: item["sha256"] for item in manifest["files"]}
+    if len(records) != len(cloud) or records.keys() & included.keys():
+        raise ValueError("overlapping or duplicate iCloud Drive listing")
+    with (root / "ledger/ledger.jsonl").open(encoding="utf-8") as ledger_file:
+        entries = [json.loads(line) for line in ledger_file]
+    ledger = {row["rawPath"]: row["sha256"] for row in entries if row["verified"] is True}
+    for path, digest in records.items():
+        if (not re.fullmatch(r"raw/[0-9]{4}-[0-9]{2}-[0-9]{2}/[A-Za-z0-9-]+/[0-9]+\.page", path)
+                or not re.fullmatch(r"[a-f0-9]{64}", digest) or ledger.get(path) != digest):
+            raise ValueError("iCloud Drive entry differs from the verified ledger")
+    if ledger != records | {p: h for p, h in included.items() if p.startswith("raw/")}:
+        raise ValueError("raw inventory differs from the ledger")
+    raw = json.loads((root / "raw-manifest.json").read_bytes())["inICloudDrive"]
+    if len(raw) != len(cloud) or {"raw/" + r["path"]: r["sha256"] for r in raw} != records:
+        raise ValueError("iCloud Drive listing differs from the raw manifest")
+    return cloud
+
+
+def print_cloud_listing(cloud: list[dict]) -> None:
+    for item in cloud:
+        print(f"  IN ICLOUD DRIVE (bytes not in export): {item['path']}  {item['sha256']}")
+
+
 def cmd_scan(opts: argparse.Namespace) -> int:
     root = Path(opts.export_dir).resolve()
     out = Path(opts.out).resolve()
@@ -563,10 +598,13 @@ def cmd_scan(opts: argparse.Namespace) -> int:
     for rel in ignored:
         print(f"  IGNORED: {rel}")
     keeper_manifest = root / "export-manifest.json"
+    cloud = []
     if keeper_manifest.is_file():
         manifest_entry = next(e for e in entries if e["path"] == keeper_manifest.name)
         try:
-            records = json.loads(keeper_manifest.read_bytes())["files"]
+            keeper = json.loads(keeper_manifest.read_bytes())
+            cloud = cloud_listing(keeper, root)
+            records = keeper["files"]
             records = [record for record in records if not is_os_metadata(record["path"])]
             expected = {record["path"]: record["sha256"] for record in records}
             present = {e["path"]: e.get("sha256") for e in entries
@@ -575,7 +613,8 @@ def cmd_scan(opts: argparse.Namespace) -> int:
                 manifest_entry["errors"].append("export manifest differs from the complete file inventory")
         except (KeyError, TypeError, ValueError, OSError) as exc:
             manifest_entry["errors"].append(f"unreadable export manifest: {exc}")
-    status = write_report(out, root, entries, opts, ignored)
+    print_cloud_listing(cloud)
+    status = write_report(out, root, entries, opts, ignored, cloud)
     print(f"{'PASS' if status == 0 else 'FAIL'}: report written to {out / 'report.md'}")
     return status
 
@@ -584,6 +623,12 @@ def cmd_check_copy(opts: argparse.Namespace) -> int:
     keeper = Path(opts.manifest).name == "export-manifest.json"
     manifest = json.loads(Path(opts.manifest).read_text(encoding="utf-8"))
     copy_root = Path(opts.copy_dir).resolve()
+    try:
+        cloud = cloud_listing(manifest, copy_root) if keeper else manifest.get("inICloudDrive", [])
+        print_cloud_listing(cloud)
+    except (KeyError, TypeError, ValueError, OSError) as exc:
+        print(f"FAIL: invalid iCloud Drive listing ({exc})")
+        return 1
     inventory = {e["path"]: e for e in manifest["files"] if "member_of" not in e}
     ignored = {rel for rel in inventory if is_os_metadata(rel)}
     expected = {rel: e for rel, e in inventory.items() if rel not in ignored}
