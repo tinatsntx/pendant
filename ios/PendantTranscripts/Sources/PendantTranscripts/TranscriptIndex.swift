@@ -31,6 +31,7 @@ struct TranscriptIndex {
             """)
         try db.execute("CREATE INDEX days_by_date ON transcript_days (day)")
         try db.execute("CREATE VIRTUAL TABLE transcript_fts USING fts5(body, anchors UNINDEXED, tokenize='unicode61')")
+        try db.execute("CREATE VIRTUAL TABLE summary_fts USING fts5(day UNINDEXED, body, tokenize='unicode61')")
     }
 
     func beginUpdates() throws { try db.execute("BEGIN IMMEDIATE") }
@@ -99,6 +100,35 @@ struct TranscriptIndex {
             result.append(SQLiteDatabase.text($0, 0))
         }
         return result
+    }
+
+    func replaceSummary(_ summary: DailySummary?, for day: String) throws {
+        try db.execute("DELETE FROM summary_fts WHERE day = ?", [day])
+        if let summary {
+            try db.execute("INSERT INTO summary_fts (day, body) VALUES (?, ?)", [day, summary.text])
+        }
+    }
+
+    func days(summarized: Bool) throws -> [String] {
+        let sql = summarized ? "SELECT day FROM summary_fts ORDER BY day DESC" : """
+            SELECT DISTINCT day FROM transcript_days
+            EXCEPT SELECT day FROM summary_fts ORDER BY day
+            """
+        var days: [String] = []
+        try db.query(sql) { days.append(SQLiteDatabase.text($0, 0)) }
+        return days
+    }
+
+    func searchSummaries(_ query: String, limit: Int) throws -> [DailySummaryMatch] {
+        let phrase = "\"" + query.replacingOccurrences(of: "\"", with: "\"\"") + "\""
+        var matches: [DailySummaryMatch] = []
+        try db.query("""
+            SELECT day, snippet(summary_fts, 1, '', '', '…', 20) FROM summary_fts
+            WHERE summary_fts MATCH ? ORDER BY rank, day DESC LIMIT ?
+            """, [phrase, String(limit)]) {
+            matches.append(DailySummaryMatch(day: SQLiteDatabase.text($0, 0), snippet: SQLiteDatabase.text($0, 1)))
+        }
+        return matches
     }
 
     func search(_ query: String, limit: Int) throws -> [TranscriptSearchHit] {

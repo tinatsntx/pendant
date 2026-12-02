@@ -6,25 +6,29 @@ import Foundation
 public actor TranscriptStore {
     private let records: URL
     private let markdown: URL
+    private let summaries: URL
     private let database: URL
     private let projectionStamp: URL
     private let stampContents: Data
     private let queueStatusFile: URL
     private let dayFormat: DateFormatter
     private let timeFormat: DateFormatter
+    private var observers: [UUID: AsyncStream<Void>.Continuation] = [:]
 
     public init(directory: URL, timeZone: TimeZone = .current) throws {
         guard directory.isFileURL else { throw CocoaError(.fileWriteUnsupportedScheme) }
         records = directory.appending(path: "recordings", directoryHint: .isDirectory)
         markdown = directory.appending(path: "transcripts", directoryHint: .isDirectory)
+        summaries = directory.appending(path: "summaries", directoryHint: .isDirectory)
         database = directory.appending(path: "transcript-search.sqlite3")
         projectionStamp = directory.appending(path: ".transcript-projections")
-        stampContents = Data(("2 " + timeZone.identifier).utf8)
+        stampContents = Data(("3 " + timeZone.identifier).utf8)
         queueStatusFile = directory.appending(path: "auto-transcription.json")
         dayFormat = Self.formatter("yyyy-MM-dd", timeZone: timeZone)
         timeFormat = Self.formatter("HH:mm:ss", timeZone: timeZone)
         try FileManager.default.createDirectory(at: records, withIntermediateDirectories: true)
         try FileManager.default.createDirectory(at: markdown, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: summaries, withIntermediateDirectories: true)
     }
 
     /// Replace the transcript for this recording ID and refresh the affected days and index.
@@ -65,6 +69,7 @@ public actor TranscriptStore {
             try writeMarkdown(for: day, using: index)
         }
         try stampContents.write(to: projectionStamp, options: .atomic)
+        notifyObservers()
         return transcript
     }
 
@@ -102,7 +107,21 @@ public actor TranscriptStore {
 
     func saveStatus(_ status: AutoTranscriptionStatus) throws {
         try JSONEncoder().encode(status).write(to: queueStatusFile, options: .atomic)
+        notifyObservers()
     }
+
+    /// Yields immediately and after each committed change, coalescing slow consumers.
+    public func updates() -> AsyncStream<Void> {
+        let id = UUID()
+        let (stream, continuation) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        continuation.onTermination = { [weak self] _ in Task { await self?.stopObserving(id) } }
+        observers[id] = continuation
+        continuation.yield(())
+        return stream
+    }
+
+    private func stopObserving(_ id: UUID) { observers.removeValue(forKey: id) }
+    private func notifyObservers() { for observer in observers.values { observer.yield(()) } }
 
     func updateQueuedCount(_ count: Int) throws {
         var status = try autoTranscriptionStatus()
@@ -118,6 +137,48 @@ public actor TranscriptStore {
         try Task.checkCancellation()
         try ensureProjections()
         return try TranscriptIndex(url: database).search(query, limit: limit)
+    }
+
+    public func searchSummaries(_ phrase: String, limit: Int = 50) throws -> [DailySummaryMatch] {
+        let query = phrase.replacingOccurrences(of: "\0", with: " ").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard limit > 0, query.contains(where: { $0.isLetter || $0.isNumber }) else { return [] }
+        try ensureProjections()
+        return try TranscriptIndex(url: database).searchSummaries(query, limit: limit)
+    }
+
+    public func daysWithSummaries() throws -> [String] {
+        try ensureProjections()
+        return try TranscriptIndex(url: database).days(summarized: true)
+    }
+
+    public func daysNeedingSummary() throws -> [String] {
+        try ensureProjections()
+        return try TranscriptIndex(url: database).days(summarized: false)
+    }
+
+    public func transcriptDay(_ day: String) throws -> TranscriptDay {
+        guard day.wholeMatch(of: /[0-9]{4}-[0-9]{2}-[0-9]{2}/) != nil else {
+            throw CocoaError(.fileReadInvalidFileName)
+        }
+        try ensureProjections()
+        return try snapshot(day, using: TranscriptIndex(url: database))
+    }
+
+    /// A recording can grow while the model is generating. Commit only against the
+    /// same passages, then project the atomic summary JSON into Markdown and SQLite.
+    @discardableResult
+    func saveSummary(_ summary: DailySummary, for original: TranscriptDay) throws -> Bool {
+        let current = try transcriptDay(original.day)
+        guard current.fingerprint == original.fingerprint, !current.passages.isEmpty else { return false }
+        try Task.checkCancellation()
+        try invalidateProjections()
+        let saved = SavedDailySummary(fingerprint: current.fingerprint, summary: summary)
+        try JSONEncoder().encode(saved).write(to: summaryFile(current.day), options: .atomic)
+        let index = try TranscriptIndex(url: database)
+        try writeMarkdown(for: current.day, using: index)
+        try stampContents.write(to: projectionStamp, options: .atomic)
+        notifyObservers()
+        return true
     }
 
     /// Recreate the SQLite database and the daily Markdown projections from the saved JSON.
@@ -152,6 +213,7 @@ public actor TranscriptStore {
             }
         }
         try stampContents.write(to: projectionStamp, options: .atomic)
+        notifyObservers()
     }
 
     private func ensureProjections() throws {
@@ -180,32 +242,54 @@ public actor TranscriptStore {
     }
 
     private func days(in transcript: Transcript) -> Set<String> {
-        let dates = transcript.segments.map { transcript.startDate(for: $0) }
+        let dates = transcript.segments.compactMap { segment in
+            segment.text.contains(where: { !$0.isWhitespace }) ? transcript.startDate(for: segment) : nil
+        }
         return Set(dates.map { dayFormat.string(from: $0) })
     }
 
-    private func writeMarkdown(for day: String, using index: TranscriptIndex) throws {
-        let destination = markdown.appending(path: day + ".md")
-        let ids = try index.recordings(for: day)
-        if ids.isEmpty {
-            try removeIfExists(destination)
-            return
-        }
+    private func summaryFile(_ day: String) -> URL { summaries.appending(path: day + ".json") }
 
-        var paragraphs: [(date: Date, text: String)] = []
-        for id in ids.sorted() {
+    private func snapshot(_ day: String, using index: TranscriptIndex) throws -> TranscriptDay {
+        var passages: [DailyPassage] = []
+        for id in try index.recordings(for: day) {
+            try Task.checkCancellation()
             let transcript = try decode(file(for: id))
             for segment in transcript.segments {
                 let date = transcript.startDate(for: segment)
                 let text = segment.text.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
                 if dayFormat.string(from: date) == day, !text.isEmpty {
-                    paragraphs.append((date, text))
+                    passages.append(DailyPassage(recordingID: id, offset: segment.startOffset, date: date, text: text))
                 }
             }
         }
-        paragraphs.sort { $0.date < $1.date }
+        passages.sort { ($0.date, $0.recordingID, $0.offset, $0.text) < ($1.date, $1.recordingID, $1.offset, $1.text) }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        let digest = SHA256.hash(data: try encoder.encode(passages))
+        let fingerprint = Data(digest).base64EncodedString()
+        let saved: SavedDailySummary?
+        do {
+            saved = try JSONDecoder().decode(SavedDailySummary.self, from: Data(contentsOf: summaryFile(day)))
+        } catch let error as CocoaError where error.code == .fileReadNoSuchFile { saved = nil }
+        return TranscriptDay(day: day, passages: passages, summary: saved?.fingerprint == fingerprint ? saved?.summary : nil,
+                             fingerprint: fingerprint)
+    }
+
+    private func writeMarkdown(for day: String, using index: TranscriptIndex) throws {
+        let destination = markdown.appending(path: day + ".md")
+        let current = try snapshot(day, using: index)
+        try index.replaceSummary(current.summary, for: day)
+        if current.summary == nil { try removeIfExists(summaryFile(day)) }
+        guard !current.passages.isEmpty else {
+            try removeIfExists(destination)
+            return
+        }
         var document = "# \(day)\n"
-        for paragraph in paragraphs {
+        if let summary = current.summary {
+            document += "\n## Summary\n\n_\(summary.engine.rawValue)_\n\n\(summary.text)\n\n## Passages\n"
+        }
+        for paragraph in current.passages {
             document += "\n**\(timeFormat.string(from: paragraph.date))** \(paragraph.text)\n"
         }
         try Data(document.utf8).write(to: destination, options: .atomic)
