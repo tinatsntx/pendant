@@ -21,7 +21,7 @@ struct TranscriptIndex {
     }
 
     func createSchema() throws {
-        try db.execute("CREATE TABLE recordings (id TEXT NOT NULL UNIQUE)")
+        try db.execute("CREATE TABLE recordings (id TEXT NOT NULL UNIQUE, revision TEXT)")
         try db.execute("""
             CREATE TABLE transcript_days (
                 recording_id TEXT NOT NULL,
@@ -31,6 +31,7 @@ struct TranscriptIndex {
             """)
         try db.execute("CREATE INDEX days_by_date ON transcript_days (day)")
         try db.execute("CREATE VIRTUAL TABLE transcript_fts USING fts5(body, anchors UNINDEXED, tokenize='unicode61')")
+        try db.execute("CREATE VIRTUAL TABLE summary_fts USING fts5(day UNINDEXED, body, tokenize='unicode61')")
     }
 
     func beginUpdates() throws { try db.execute("BEGIN IMMEDIATE") }
@@ -39,6 +40,12 @@ struct TranscriptIndex {
     func update(_ transcript: Transcript, days: Set<String>) throws {
         let key = [transcript.recordingID]
         try db.execute("INSERT OR IGNORE INTO recordings (id) VALUES (?)", key)
+        if let revision = transcript.sourceRevision {
+            let json = String(decoding: try JSONEncoder().encode(revision), as: UTF8.self)
+            try db.execute("UPDATE recordings SET revision = ? WHERE id = ?", [json] + key)
+        } else {
+            try db.execute("UPDATE recordings SET revision = NULL WHERE id = ?", key)
+        }
         try db.execute("DELETE FROM transcript_fts WHERE rowid = (SELECT rowid FROM recordings WHERE id = ?)", key)
         try db.execute("DELETE FROM transcript_days WHERE recording_id = ?", key)
         for day in days {
@@ -77,12 +84,51 @@ struct TranscriptIndex {
         return result
     }
 
+    func revisions() throws -> [String: RecordingRevision] {
+        var revisions: [String: RecordingRevision] = [:]
+        try db.query("SELECT id, revision FROM recordings WHERE revision IS NOT NULL") { row in
+            try Task.checkCancellation()
+            let json = Data(SQLiteDatabase.text(row, 1).utf8)
+            revisions[SQLiteDatabase.text(row, 0)] = try JSONDecoder().decode(RecordingRevision.self, from: json)
+        }
+        return revisions
+    }
+
     func recordings(for day: String) throws -> [String] {
         var result: [String] = []
         try db.query("SELECT recording_id FROM transcript_days WHERE day = ?", [day]) {
             result.append(SQLiteDatabase.text($0, 0))
         }
         return result
+    }
+
+    func replaceSummary(_ summary: DailySummary?, for day: String) throws {
+        try db.execute("DELETE FROM summary_fts WHERE day = ?", [day])
+        if let summary {
+            try db.execute("INSERT INTO summary_fts (day, body) VALUES (?, ?)", [day, summary.text])
+        }
+    }
+
+    func days(summarized: Bool) throws -> [String] {
+        let sql = summarized ? "SELECT day FROM summary_fts ORDER BY day DESC" : """
+            SELECT DISTINCT day FROM transcript_days
+            EXCEPT SELECT day FROM summary_fts ORDER BY day
+            """
+        var days: [String] = []
+        try db.query(sql) { days.append(SQLiteDatabase.text($0, 0)) }
+        return days
+    }
+
+    func searchSummaries(_ query: String, limit: Int) throws -> [DailySummaryMatch] {
+        let phrase = "\"" + query.replacingOccurrences(of: "\"", with: "\"\"") + "\""
+        var matches: [DailySummaryMatch] = []
+        try db.query("""
+            SELECT day, snippet(summary_fts, 1, '', '', '…', 20) FROM summary_fts
+            WHERE summary_fts MATCH ? ORDER BY rank, day DESC LIMIT ?
+            """, [phrase, String(limit)]) {
+            matches.append(DailySummaryMatch(day: SQLiteDatabase.text($0, 0), snippet: SQLiteDatabase.text($0, 1)))
+        }
+        return matches
     }
 
     func search(_ query: String, limit: Int) throws -> [TranscriptSearchHit] {
