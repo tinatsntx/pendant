@@ -119,9 +119,13 @@ cannot produce an eligible audio token. A readable backup folder is supported
 for tests and desktop callers. A second folder on the phone does not establish
 an independent copy.
 
-The receipt format is version 1. The PC verifier must compute it from pages
-read back from the independent destination. Begin with SHA-256 of the following
-UTF-8 text, including its final newline:
+The [M4 PC receipt procedure](../../docs/m4-gated-ack-plan.md#pc-receipt-for-the-trial)
+produces an authenticated version 4 receipt. The PC verifier reads and flushes
+each covered page on the independent destination, flushes the directories and
+records the hashes, UUID, path, OS volume identity and UTC timestamp. It
+authenticates the receipt with the paired PC key and the current trial
+challenge. For `rangeHash`, begin with SHA-256 of the
+following UTF-8 text, including its final newline.
 
 ```text
 pendant-raw-receipt-v1
@@ -132,16 +136,23 @@ pendant-raw-receipt-v1
 
 For each index in ascending order, hash the previous lowercase hex hash, the
 decimal index, and the page's lowercase hex SHA-256, each followed by a newline.
-Import the final hash with the scope and inclusive range. The phone checks the
-entire range against its ledger and raw files. The PC-side receipt generator
-belongs to M4. The receipt relies on the owner importing it from the trusted PC
-verifier.
+Import the receipt within five minutes using a synchronized clock. If the
+independent destination is readable through `backupRoot` or the receipt path,
+the coordinator checks its volume and marker and rereads every covered page
+before submission. A PC-only destination also requires the owner to attest that
+the exact snapshot is intact and will be kept through reconciliation. The
+pending journal records that attestation. Trial authorization requires version
+4. Version 2 imports support legacy read-back. Existing version 3 journals
+can only be reconciled with live read-back or abandoned.
+During raw-layout repair, the archive checks any per-page hashes left by a
+version 1 import against the ledger. A mismatch keeps the archive faulted.
+These legacy hashes cannot authorize an ACK.
 
 ```text
 raw/YYYY-MM-DD/d<length>-<device>-s<session>-e<epoch>/<index>.page
 ledger/<launch>.jsonl
 ledger/index/<scope>/<index>.json
-receipts/<range-hash>.json
+receipts/<receipt-hash>.json
 audio/YYYY-MM-DD/HHMMSS-<scope>-<first>-<last>.ogg
 quarantine/<unique-id>.page
 conflicts/<index>-<sha256>.page

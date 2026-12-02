@@ -52,10 +52,13 @@ final class LocalFiles: DurableFiles {
     }
 
     let protection: ArchiveProtection
+    private let beforePublish: (URL) -> Void
     private let stage: (Stage) -> Void
 
-    init(protection: ArchiveProtection = .completeUntilFirstUserAuthentication, stage: @escaping (Stage) -> Void = { _ in }) {
+    init(protection: ArchiveProtection = .completeUntilFirstUserAuthentication,
+         beforePublish: @escaping (URL) -> Void = { _ in }, stage: @escaping (Stage) -> Void = { _ in }) {
         self.protection = protection
+        self.beforePublish = beforePublish
         self.stage = stage
     }
 
@@ -139,6 +142,7 @@ final class LocalFiles: DurableFiles {
         try handle.seek(toOffset: 0)
         guard try handle.read(upToCount: bytes.count + 1) ?? Data() == bytes else { throw CoreError.storageFailure }
         try handle.close()
+        beforePublish(url)
         try FileManager.default.moveItem(at: temporary, to: url)
         if url.pathExtension == "page" { stage(.pageRenamed) }
         try Self.syncDirectory(parent)
