@@ -28,6 +28,17 @@ public struct TranscriptionRecording: Sendable {
 }
 
 public struct AutoTranscriptionStatus: Codable, Equatable, Sendable {
+    struct Cursor: Codable, Equatable, Sendable {
+        let start: Date
+        let id: String
+    }
+    struct Attempts: Codable, Equatable, Sendable {
+        let revision: RecordingRevision
+        let count: Int
+    }
+    // Optional so existing status files decode without a migration.
+    var cursor: Cursor?
+    var attempts: [String: Attempts]?
     public internal(set) var queuedCount = 0
     public internal(set) var lastRun: Date?
     public internal(set) var engineUnavailableReason: String?
@@ -56,6 +67,7 @@ public func withTranscriptionDeadline<T: Sendable>(
 }
 
 public actor AutoTranscriptionQueue {
+    private static let attemptLimit = 3
     private let store: TranscriptStore
     private let transcriber: any Transcriber
     private let unavailableReason: @Sendable () async throws -> String?
@@ -71,8 +83,16 @@ public actor AutoTranscriptionQueue {
     /// Each entry describes one distinct recording in the same immutable index snapshot.
     public func pending(in recordings: [TranscriptionRecording]) async throws -> [TranscriptionRecording] {
         let saved = try await store.indexedRevisions()
-        return recordings.filter { !$0.inICloudDrive && saved[$0.id] != $0.source }
-            .sorted { ($0.source.start, $0.id) < ($1.source.start, $1.id) }
+        let status = try await store.autoTranscriptionStatus()
+        let eligible = recordings.filter { recording in
+            guard !recording.inICloudDrive, saved[recording.id] != recording.source else { return false }
+            let prior = status.attempts?[recording.id]
+            return prior?.revision != recording.source || (prior?.count ?? 0) < Self.attemptLimit
+        }.sorted { ($0.source.start, $0.id) < ($1.source.start, $1.id) }
+        guard let cursor = status.cursor,
+              let split = eligible.firstIndex(where: { ($0.source.start, $0.id) > (cursor.start, cursor.id) })
+        else { return eligible }
+        return Array(eligible[split...] + eligible[..<split])
     }
 
     /// Refresh the displayed backlog after a sync, without starting recognition.
@@ -101,9 +121,11 @@ public actor AutoTranscriptionQueue {
     private func process(_ recordings: [TranscriptionRecording],
                          exportWAV: @Sendable (String) async throws -> URL) async throws {
         let work = try await pending(in: recordings)
-        var status = AutoTranscriptionStatus()
+        var status = try await store.autoTranscriptionStatus()
         status.queuedCount = work.count
         status.lastRun = Date()
+        status.engineUnavailableReason = nil
+        if !work.isEmpty { status.lastFailure = nil }
         try await store.saveStatus(status)
         guard !work.isEmpty else { return }
         if let reason = try await unavailableReason() {
@@ -114,37 +136,48 @@ public actor AutoTranscriptionQueue {
 
         for recording in work {
             try Task.checkCancellation()
-            let previous = try await store.transcript(for: recording.id)
-            if previous?.sourceRevision == recording.source {
-                status.queuedCount -= 1
-                try await store.saveStatus(status)
-                continue
-            }
-            let result: TranscriptionResult
+            let prior = status.attempts?[recording.id]
+            let count = (prior?.revision == recording.source ? prior?.count ?? 0 : 0) + 1
+            status.cursor = .init(start: recording.source.start, id: recording.id)
+            if status.attempts == nil { status.attempts = [:] }
+            status.attempts?[recording.id] = .init(revision: recording.source, count: count)
+            let lastAttempt = count >= Self.attemptLimit
+            if lastAttempt { status.queuedCount -= 1 }
+            // Persist rotation and charge the attempt before any slow call. Expiration
+            // or process death can otherwise restart the same recording indefinitely.
+            try await store.saveStatus(status)
             do {
+                let previous = try await store.transcript(for: recording.id)
+                if previous?.sourceRevision == recording.source {
+                    status.attempts?[recording.id] = nil
+                    if !lastAttempt { status.queuedCount -= 1 }
+                    try await store.saveStatus(status)
+                    continue
+                }
                 let url = try await exportWAV(recording.id)
                 try Task.checkCancellation()
-                result = try await transcriber.transcribe(audioURL: url, recordingID: recording.id,
-                                                          recordingStart: recording.source.start) { _ in }
+                let result = try await transcriber.transcribe(audioURL: url, recordingID: recording.id,
+                                                              recordingStart: recording.source.start) { _ in }
+                try Task.checkCancellation()
+                switch result {
+                case .transcribed(let transcript):
+                    guard transcript.recordingID == recording.id, transcript.recordingStart == recording.source.start else {
+                        throw CocoaError(.coderInvalidValue)
+                    }
+                    let saved = try await store.saveAutomatically(transcript, recording: recording, replacing: previous)
+                    status.attempts?[recording.id] = nil
+                    if saved && !lastAttempt { status.queuedCount -= 1 }
+                    if !saved && lastAttempt { status.queuedCount += 1 }
+                case .unavailable(let reason):
+                    status.engineUnavailableReason = reason
+                    status.attempts?[recording.id] = prior
+                    if lastAttempt { status.queuedCount += 1 }
+                }
             } catch is CancellationError {
                 throw CancellationError()
             } catch {
                 try Task.checkCancellation()
                 status.lastFailure = "\(recording.id): \(error.localizedDescription)"
-                try await store.saveStatus(status)
-                continue
-            }
-            try Task.checkCancellation()
-            switch result {
-            case .transcribed(let transcript):
-                guard transcript.recordingID == recording.id, transcript.recordingStart == recording.source.start else {
-                    throw CocoaError(.coderInvalidValue)
-                }
-                if try await store.saveAutomatically(transcript, recording: recording, replacing: previous) {
-                    status.queuedCount -= 1
-                }
-            case .unavailable(let reason):
-                status.engineUnavailableReason = reason
             }
             try await store.saveStatus(status)
             if status.engineUnavailableReason != nil { return }

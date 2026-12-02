@@ -39,8 +39,11 @@ final class KeeperAutoTranscription {
                 try await self.process(deadline: deadline)
             }
         } catch {
-            // An expired or locked run still needs another charging opportunity.
-            try requestCharging()
+            // An inaccessible backlog can be retried. An exhausted one needs a new revision.
+            if (try? await queue.needsCharging()) != false {
+                do { try requestCharging() }
+                catch { NSLog("Keeper could not reschedule transcription: %@", error.localizedDescription) }
+            }
             throw error
         }
     }

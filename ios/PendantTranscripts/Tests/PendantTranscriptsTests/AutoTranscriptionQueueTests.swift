@@ -87,6 +87,47 @@ private let wave: @Sendable (String) async throws -> URL = { _ in URL(fileURLWit
     #expect(status.queuedCount == 1)
 }
 
+@Test func expiredOldestRecordingRotatesBehindNewWorkAcrossRelaunch() async throws {
+    let root = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let work = [recording("old", 1), recording("new", 2)]
+    let speech = QueueSpeech()
+    await speech.delay("old")
+    let first = AutoTranscriptionQueue(store: try TranscriptStore(directory: root), transcriber: speech) { nil }
+    await #expect(throws: TranscriptionWorkError.deadlineReached) {
+        try await first.run(work, deadline: .now + 1, exportWAV: wave)
+    }
+    let retry = AutoTranscriptionQueue(store: try TranscriptStore(directory: root), transcriber: speech) { nil }
+    #expect(try await retry.pending(in: work).map(\.id) == ["new", "old"])
+    try await retry.run(work, deadline: .now + 30, exportWAV: wave)
+    #expect(await speech.calls == ["old", "new", "old"])
+}
+
+@Test func threeFailedAttemptsExhaustOnlyThatRevisionAndStopChargingRequests() async throws {
+    let root = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: root) }
+    try Data(#"{"queuedCount":1}"#.utf8).write(to: root.appending(path: "auto-transcription.json"))
+    let speech = QueueSpeech()
+    let work = [recording("bad", 1)]
+    for attempt in 1...3 {
+        let store = try TranscriptStore(directory: root)
+        let queue = AutoTranscriptionQueue(store: store, transcriber: speech) { nil }
+        await speech.fail("bad")
+        try await queue.run(work, deadline: .now + 30, exportWAV: wave)
+        #expect(try await queue.needsCharging() == (attempt < 3))
+    }
+    let retry = AutoTranscriptionQueue(store: try TranscriptStore(directory: root), transcriber: speech) { nil }
+    #expect(try await retry.refresh(work) == 0)
+    try await retry.run(work, deadline: .now + 30, exportWAV: wave)
+    #expect(await speech.calls.count == 3)
+    let revised = [recording("bad", 1, 1, "b")]
+    #expect(try await retry.refresh(revised) == 1)
+    #expect(try await retry.needsCharging())
+    try await retry.run(revised, deadline: .now + 30, exportWAV: wave)
+    #expect(await speech.calls.count == 4)
+    #expect(try await retry.pending(in: revised).isEmpty)
+}
+
 @Test func automaticSavePreservesConcurrentManualTranscription() async throws {
     let root = try temporaryDirectory()
     defer { try? FileManager.default.removeItem(at: root) }
