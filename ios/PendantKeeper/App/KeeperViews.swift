@@ -178,10 +178,10 @@ struct ArchiveTab: View {
                     Section("Speech model") { SpeechModelStatusView() }
                 }
                 Section("Export") {
-                    Button(engine.summary.pages == 0 && engine.summary.hasEvidence ? "Export evidence only" : "Export archive") {
+                    Button(exportLabel) {
                         engine.exportArchive(documents: .documentsDirectory)
                     }
-                        .disabled(engine.exporting || engine.phase != .idle || (engine.summary.pages == 0 && !engine.summary.hasEvidence))
+                        .disabled(engine.exporting || engine.phase != .idle || !engine.summary.canExport)
                     if let message = engine.exportMessage {
                         Text(message).font(.footnote)
                     }
@@ -196,6 +196,11 @@ struct ArchiveTab: View {
             .refreshable { engine.refreshSummary() }
             .onAppear { engine.refreshSummary() }
         }
+    }
+
+    private var exportLabel: String {
+        if engine.summary.hasOnlyReceipts { return "Export receipt report" }
+        return engine.summary.pages == 0 && engine.summary.hasEvidence ? "Export evidence only" : "Export archive"
     }
 }
 

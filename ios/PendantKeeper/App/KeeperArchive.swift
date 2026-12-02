@@ -21,8 +21,10 @@ struct ArchiveSummary: Equatable {
     var conflictFiles = 0
     var quarantinedFiles = 0
     var recoveredPendingFiles = 0
+    var hasOnlyReceipts = false
     var state = "ready"
     var hasEvidence: Bool { unverifiedFiles + conflictFiles + quarantinedFiles + recoveredPendingFiles > 0 }
+    var canExport: Bool { pages > 0 || hasEvidence || hasOnlyReceipts }
 }
 
 enum IngestResult: Equatable {
@@ -288,6 +290,11 @@ public final class KeeperArchive: @unchecked Sendable {
         } catch { result.state = "unreadable (\(error))" }
         result.sessions = sessions.count
         result.days = days.keys.sorted().map { .init(day: $0, pages: days[$0] ?? 0) }
+        if result.pages == 0 && !result.hasEvidence {
+            result.hasOnlyReceipts = ["unverified", "conflicts"].contains { folder in
+                (try? contents(root.appending(path: "evidence-inventory/" + folder)).isEmpty) == false
+            }
+        }
         return result
     }
 

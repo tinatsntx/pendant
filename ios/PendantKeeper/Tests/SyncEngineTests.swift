@@ -742,6 +742,21 @@ final class SyncEngineTests: XCTestCase, @unchecked Sendable {
         XCTAssertTrue(FileManager.default.fileExists(atPath: inventory.appending(path: name).path))
     }
 
+    func testLegacyReceiptWithoutAnyPagesStillOffersAnExport() async throws {
+        let h = try Harness()
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        XCTAssertFalse(h.engine.summary.canExport)
+        let name = "0-" + KeeperArchive.hash(Data([0])) + ".page"
+        let folder = h.archiveRoot.appending(path: "evidence-inventory/unverified")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        try Data(name.utf8).write(to: folder.appending(path: name))
+        h.engine.refreshSummary()
+        XCTAssertTrue(h.engine.summary.hasOnlyReceipts)
+        XCTAssertTrue(h.engine.summary.canExport)
+        h.engine.exportArchive(documents: h.documents)
+        XCTAssertTrue(h.engine.exportMessage?.hasPrefix("Exported") == true)
+    }
+
     func testMalformedOnePageWindowNeedsAValidReplay() async throws {
         for bad in [scalar(5, 100), scalar(2, 3) + scalar(5, 100)] {
             let h = try Harness()
@@ -1195,6 +1210,32 @@ final class SyncEngineTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(h.engine.lastOutcome?.result, .complete)
         XCTAssertEqual(h.engine.lastOutcome?.conflicts, 1)
         XCTAssertNil(h.engine.journal.active)
+    }
+
+    func testLateDisconnectAfterCleanupTimeoutCannotStartAQueuedSync() async throws {
+        var h = try Harness()
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        startSync(h, oldest: 1, newest: 2)
+        h.close()
+        h = try Harness(root: h.root)
+        h.engine.syncNow() // Stop the old batch before the requested new transfer.
+        h.radio.send(.found(device, "Original"))
+        h.radio.ready()
+        h.radio.delaysDisconnect = true
+        let closing = try XCTUnwrap(h.radio.event)
+        confirmStop(h)
+        h.scheduler.fire()
+        closing(.ready)
+        closing(.disconnected(nil))
+        XCTAssertTrue(h.engine.canSync)
+        XCTAssertFalse(h.engine.recoveryNeeded)
+        XCTAssertEqual(h.radio.connects, [device])
+        XCTAssertEqual(h.radio.commands, [.stopBatch, .status])
+        h.radio.delaysDisconnect = false
+        startSync(h, oldest: 1, newest: 2)
+        closing(.disconnected(nil))
+        XCTAssertEqual(h.engine.phase, .receiving)
+        XCTAssertEqual(h.radio.commands, [.stopBatch, .status, .status, .startBatch])
     }
 
     func testStopWhileArchiveIsLockedDefersCoverageUntilUnlock() async throws {
