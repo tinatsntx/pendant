@@ -1,7 +1,6 @@
 #if os(iOS)
 import Foundation
 import PendantCore
-import Synchronization
 
 /// One pair of immutable documents per ledger route. iOS handles all transfers.
 struct ICloudRecordingStore: ArchiveCloudStore {
@@ -100,20 +99,35 @@ struct ICloudRecordingStore: ArchiveCloudStore {
         let raw = NSFileAccessIntent.readingIntent(with: page, options: [])
         let sidecar = NSFileAccessIntent.readingIntent(with: manifest, options: [])
         let coordinator = NSFileCoordinator(filePresenter: nil)
-        let granted = DispatchSemaphore(value: 0)
-        let released = DispatchSemaphore(value: 0)
-        let failure = Mutex<Error?>(nil)
+        let claims = ReadClaims()
         coordinator.coordinate(with: [raw, sidecar], queue: OperationQueue()) { error in
-            failure.withLock { $0 = error }
-            granted.signal()
-            if error == nil { released.wait() }
+            claims.hold(unless: error)
         }
         // The archive worker owns a recursive lock. Keep verification, receipt fsync
         // and unlink on that thread, inside the lifetime of both coordinated claims.
-        granted.wait()
-        if let error = failure.withLock({ $0 }) { throw error }
-        defer { released.signal() }
+        try claims.waitForGrant()
+        defer { claims.release() }
         try body(raw.url, sidecar.url)
+    }
+
+    private final class ReadClaims: @unchecked Sendable {
+        private let granted = DispatchSemaphore(value: 0)
+        private let released = DispatchSemaphore(value: 0)
+        // The coordinator publishes once before signaling; the worker reads only after waiting.
+        private var failure: Error?
+
+        func hold(unless error: Error?) {
+            failure = error
+            granted.signal()
+            if error == nil { released.wait() }
+        }
+
+        func waitForGrant() throws {
+            granted.wait()
+            if let failure { throw failure }
+        }
+
+        func release() { released.signal() }
     }
 
     private func documentBytes(_ url: URL, limit: Int) throws -> Data {
