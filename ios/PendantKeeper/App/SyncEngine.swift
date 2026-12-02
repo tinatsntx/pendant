@@ -592,8 +592,13 @@ final class SyncEngine {
     }
 
     private func startDueMaintenance() {
-        guard maintenanceDue, archiveReady, !maintainingStorage, canMaintainStorage else { return }
-        startMaintenance(until: Date(timeIntervalSinceNow: 5), progress: Foundation.Progress(totalUnitCount: 1))
+        guard phase == .idle, !maintainingStorage, activeFreeingJobs == 0 else { return }
+        if maintenanceDue, archiveReady, canMaintainStorage {
+            startMaintenance(until: Date(timeIntervalSinceNow: 5), progress: Foundation.Progress(totalUnitCount: 1))
+        } else if archiveChanged {
+            archiveChanged = false
+            library?.notifyConsumers()
+        }
     }
 
     /// A charging wake and post-sync work can join the same transaction. Ownership lasts
@@ -616,6 +621,8 @@ final class SyncEngine {
         guard let storage, let library else { return }
         maintenanceDue = false
         maintenanceProgress = progress
+        // Publish the committed sync and its maintenance in a single consumer update.
+        archiveChanged = false
         work.submit({
             try storage.runMaintenance(deadline: deadline, shouldContinue: { !progress.isCancelled })
         }) { result in
@@ -625,12 +632,13 @@ final class SyncEngine {
             case .success:
                 success = !progress.isCancelled
                 self.maintenanceProblem = nil
-                self.storageRevision += 1
-                library.notifyConsumers()
             case .failure(let error):
                 success = false
                 self.maintenanceProblem = error.localizedDescription
             }
+            // An earlier page may already have committed even when a later page failed.
+            self.storageRevision += 1
+            library.notifyConsumers()
             let waiters = self.maintenanceWaiters
             self.maintenanceWaiters.removeAll()
             for waiter in waiters { waiter.resume(returning: success) }
@@ -1380,11 +1388,8 @@ final class SyncEngine {
         radio.event = nil
         phase = .idle
         configureAutomation()
+        startDueMaintenance()
         refreshSummary()
-        if archiveChanged {
-            archiveChanged = false
-            library?.notifyConsumers()
-        }
     }
 
     // MARK: Timers
