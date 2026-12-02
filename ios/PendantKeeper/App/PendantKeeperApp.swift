@@ -10,14 +10,17 @@ struct PendantKeeperApp: App {
     var body: some Scene {
         WindowGroup {
             TabView {
+                KeeperLibraryTab(section: .today)
+                    .tabItem { Label("Today", systemImage: "calendar") }
+                KeeperLibraryTab(section: .recordings)
+                    .tabItem { Label("Recordings", systemImage: "waveform") }
                 SyncTab()
                     .tabItem { Label("Sync", systemImage: "arrow.triangle.2.circlepath") }
-                RecordingsTab()
-                    .tabItem { Label("Recordings", systemImage: "waveform") }
                 ArchiveTab()
                     .tabItem { Label("Archive", systemImage: "archivebox") }
             }
             .environment(engine)
+            .environment(delegate.automation)
             .onChange(of: engine.phase) { _, phase in UIApplication.shared.isIdleTimerDisabled = phase != .idle }
             .onChange(of: scenePhase) { _, next in
                 engine.sceneBackgroundTimeChanged(remaining: next == .background ? UIApplication.shared.backgroundTimeRemaining : nil)
@@ -35,12 +38,14 @@ struct PendantKeeperApp: App {
 final class KeeperAppDelegate: NSObject, UIApplicationDelegate {
     private let radio = KeeperBluetooth()
     private let services = IPhoneAutomation()
+    lazy var automation = KeeperAutomation(requestCharging: services.submitChargingRequest)
     lazy var engine = SyncEngine.live(protectedDataAvailable: UIApplication.shared.isProtectedDataAvailable,
                                       radio: radio, services: services)
 
     func application(_ application: UIApplication,
                      didFinishLaunchingWithOptions options: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
-        services.register(engine: engine)
+        engine.onArchiveNeedsScheduling = automation.schedule(in:)
+        services.register(engine: engine, automation: automation)
         if options?[.bluetoothCentrals] != nil { radio.openForRestoration() }
         engine.launch()
         return true

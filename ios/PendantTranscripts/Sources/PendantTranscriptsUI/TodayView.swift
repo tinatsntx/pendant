@@ -2,6 +2,7 @@ import PendantTranscripts
 import SwiftUI
 
 public struct TodayView: View {
+    private struct DaySelection: Hashable { let day: String }
     private let store: TranscriptStore
     private let onSelectPassage: (String, TimeInterval) -> Void
     @State private var query = ""
@@ -21,9 +22,7 @@ public struct TodayView: View {
                                        description: Text(problem))
             } else if let days, !days.isEmpty {
                 List(days, id: \.self) { day in
-                    NavigationLink(day) {
-                        DailySummaryView(day: day, store: store, onSelectPassage: onSelectPassage)
-                    }
+                    NavigationLink(day, value: DaySelection(day: day))
                 }
             } else if days == nil {
                 ProgressView("Loading daily notes")
@@ -35,6 +34,9 @@ public struct TodayView: View {
             }
         }
         .navigationTitle("Daily Notes")
+        .navigationDestination(for: DaySelection.self) { selection in
+            DailySummaryView(day: selection.day, store: store, onSelectPassage: onSelectPassage)
+        }
         .searchable(text: $query, prompt: "Search summaries")
         .task(id: query) {
             let phrase = query.trimmingCharacters(in: .whitespacesAndNewlines)

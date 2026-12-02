@@ -161,6 +161,7 @@ private struct ProgressRows: View {
 
 struct ArchiveTab: View {
     @Environment(SyncEngine.self) private var engine
+    @Environment(KeeperAutomation.self) private var automation
 
     var body: some View {
         NavigationStack {
@@ -194,6 +195,20 @@ struct ArchiveTab: View {
                         ForEach(engine.summary.days.reversed()) { day in
                             LabeledContent(day.day, value: "\(day.pages.formatted()) pages")
                         }
+                    }
+                }
+                Section("Automatic transcription") {
+                    if let store = automation.media?.transcripts {
+                        AutoTranscriptionStatusView(store: store)
+                    }
+                    if let problem = automation.problem ?? engine.libraryProblem {
+                        Text(problem).font(.footnote)
+                        Button("Retry") {
+                            if let library = engine.library { automation.schedule(in: library) }
+                            else { engine.launch() }
+                        }
+                    } else if automation.media?.transcripts == nil {
+                        ProgressView("Opening transcript library")
                     }
                 }
                 if #available(iOS 26, *) {

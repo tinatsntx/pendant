@@ -11,6 +11,8 @@ public struct TranscribeButton: View {
     private let sourceRevision: RecordingRevision?
     private let wallClockAt: (@Sendable (TimeInterval) -> Date)?
     private let onSaved: (Transcript) -> Void
+    // Archive follow-up still runs when the view disappears during the atomic save.
+    private let onCommitted: @MainActor () -> Void
 
     @State private var task: Task<Void, Never>?
     @State private var operation: UUID?
@@ -27,9 +29,11 @@ public struct TranscribeButton: View {
         store: TranscriptStore,
         sourceRevision: RecordingRevision? = nil,
         wallClockAt: (@Sendable (TimeInterval) -> Date)? = nil,
+        onCommitted: @escaping @MainActor () -> Void = {},
         onSaved: @escaping (Transcript) -> Void
     ) {
         self.audioURL = audioURL
+        self.onCommitted = onCommitted
         self.prepareAudio = { audioURL }
         self.recordingID = recordingID
         self.recordingStart = recordingStart
@@ -46,9 +50,11 @@ public struct TranscribeButton: View {
         transcriber: any Transcriber = OnDeviceTranscriber(), store: TranscriptStore,
         sourceRevision: RecordingRevision? = nil,
         wallClockAt: (@Sendable (TimeInterval) -> Date)? = nil,
+        onCommitted: @escaping @MainActor () -> Void = {},
         prepareAudio: @escaping () async throws -> URL, onSaved: @escaping (Transcript) -> Void
     ) {
         self.audioURL = nil
+        self.onCommitted = onCommitted
         self.prepareAudio = prepareAudio
         self.recordingID = recordingID
         self.recordingStart = recordingStart
@@ -130,6 +136,7 @@ public struct TranscribeButton: View {
                 switch result {
                 case .transcribed(let transcript):
                     let saved = try await store.save(transcript, sourceRevision: sourceRevision, wallClockAt: wallClockAt)
+                    onCommitted()
                     if operation == id { onSaved(saved) }
                 case .unavailable(let reason):
                     message = reason

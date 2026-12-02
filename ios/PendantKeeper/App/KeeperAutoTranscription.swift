@@ -2,6 +2,7 @@
 import Foundation
 import PendantAudio
 import PendantTranscripts
+import UIKit
 
 /// Own one instance alongside the shared KeeperMedia for the current archive.
 @MainActor
@@ -13,7 +14,7 @@ final class KeeperAutoTranscription {
     private var running = false
 
     init(media: KeeperMedia, requestCharging: @escaping @MainActor () throws -> Void) throws {
-        let store = try media.transcripts.get()
+        let store = try media.openTranscriptStore()
         self.media = media
         self.store = store
         self.queue = OnDeviceTranscriber.automaticQueue(store: store)
@@ -25,6 +26,7 @@ final class KeeperAutoTranscription {
         let snapshot = try await refresh()
         let pending = try await queue.refresh(snapshot.recordings.map(Self.input))
         let dirty = try await store.daysNeedingSummary()
+        try Task.checkCancellation()
         if pending > 0 || !dirty.isEmpty { try requestCharging() }
     }
 
@@ -66,6 +68,11 @@ final class KeeperAutoTranscription {
         let index = media.index
         let snapshot = try await Self.background { try index.refresh() }
         try Task.checkCancellation()
+        // Closed, protected pages can look like a shorter recording while locked.
+        if !UIApplication.shared.isProtectedDataAvailable,
+           snapshot.issues.contains(where: { $0.reason == .unreadablePage }) {
+            throw CocoaError(.fileReadNoPermission)
+        }
         media.update(snapshot)
         return snapshot
     }

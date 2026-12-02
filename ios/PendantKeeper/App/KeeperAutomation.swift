@@ -1,12 +1,75 @@
 @preconcurrency import BackgroundTasks
 import Foundation
+import Observation
+import PendantTranscripts
 import UIKit
 @preconcurrency import UserNotifications
 
 @MainActor
-enum KeeperAutomation {
-    /// The recordings pipeline may install cancellable on-device work here.
-    static var onChargingProcessing: @MainActor () async throws -> Void = {}
+@Observable
+final class KeeperAutomation {
+    private(set) var media: KeeperMedia?
+    private(set) var problem: String?
+    private var archive: KeeperArchive?
+    private var auto: KeeperAutoTranscription?
+    private var scheduling: Task<Void, Never>?
+    private let requestCharging: @MainActor () throws -> Void
+
+    init(requestCharging: @escaping @MainActor () throws -> Void) {
+        self.requestCharging = requestCharging
+    }
+
+    private func coordinator(for library: KeeperArchive) throws -> KeeperAutoTranscription {
+        if archive !== library {
+            scheduling?.cancel()
+            archive = library
+            media = nil
+            auto = nil
+            problem = nil
+        }
+        if let auto { return auto }
+        let shared: KeeperMedia
+        if let media { shared = media }
+        else {
+            shared = try KeeperMedia(library: library)
+            media = shared
+        }
+        let coordinator = try KeeperAutoTranscription(media: shared, requestCharging: requestCharging)
+        auto = coordinator
+        return coordinator
+    }
+
+    func schedule(in library: KeeperArchive) {
+        scheduling?.cancel()
+        do {
+            let auto = try coordinator(for: library)
+            scheduling = Task {
+                do {
+                    try await auto.scheduleIfNeeded()
+                    if !Task.isCancelled { problem = nil }
+                } catch {
+                    if !Task.isCancelled { problem = error.localizedDescription }
+                }
+            }
+        } catch { problem = error.localizedDescription }
+    }
+
+    func manualTranscriptSaved() {
+        if let archive { schedule(in: archive) }
+    }
+
+    func onChargingProcessing(engine: SyncEngine, deadline: Date) async throws {
+        let coordinator: KeeperAutoTranscription
+        do {
+            let library = try await withTranscriptionDeadline(deadline) { try await engine.archiveForProcessing() }
+            try Task.checkCancellation()
+            coordinator = try self.coordinator(for: library)
+        } catch {
+            try requestCharging()
+            throw error
+        }
+        try await coordinator.runCharging(deadline: deadline)
+    }
 }
 
 @MainActor
@@ -30,6 +93,7 @@ final class IPhoneAutomation: KeeperAutomationServices {
     private let defaultsKey = "keeper.automatic-sync.v1"
     private let notifications = UNUserNotificationCenter.current()
     private var refreshQueued = false
+    private var processingQueued = false
     private var permission: Task<Bool, Never>?
 
     func load() -> AutoSyncScheduler.State {
@@ -42,7 +106,7 @@ final class IPhoneAutomation: KeeperAutomationServices {
         if let data = try? JSONEncoder().encode(state) { UserDefaults.standard.set(data, forKey: defaultsKey) }
     }
 
-    func register(engine: SyncEngine) {
+    func register(engine: SyncEngine, automation: KeeperAutomation) {
         let scheduler = BGTaskScheduler.shared
         scheduler.register(forTaskWithIdentifier: refreshID, using: .main) { task in
             MainActor.assumeIsolated {
@@ -63,18 +127,16 @@ final class IPhoneAutomation: KeeperAutomationServices {
         scheduler.register(forTaskWithIdentifier: processingID, using: .main) { task in
             MainActor.assumeIsolated {
                 guard let task = task as? BGProcessingTask else { task.setTaskCompleted(success: false); return }
+                self.processingQueued = false
                 let completion = TaskCompletion(task)
+                let deadline = Date(timeIntervalSinceNow: 5 * 60)
                 let job = Task { @MainActor in
                     do {
-                        try Task.checkCancellation()
-                        try await KeeperAutomation.onChargingProcessing()
+                        try await automation.onChargingProcessing(engine: engine, deadline: deadline)
                         completion.finish(!Task.isCancelled)
                     } catch { completion.finish(false) }
                 }
-                task.expirationHandler = {
-                    job.cancel()
-                    Task { @MainActor in completion.finish(false) }
-                }
+                task.expirationHandler = { job.cancel() }
             }
         }
     }
@@ -94,10 +156,17 @@ final class IPhoneAutomation: KeeperAutomationServices {
     }
 
     func scheduleProcessing() {
+        do { try submitChargingRequest() }
+        catch { NSLog("Keeper charging processing unavailable: %@", error.localizedDescription) }
+    }
+
+    func submitChargingRequest() throws {
+        guard !processingQueued else { return }
         let request = BGProcessingTaskRequest(identifier: processingID)
         request.requiresExternalPower = true
-        do { try BGTaskScheduler.shared.submit(request) }
-        catch { NSLog("Keeper charging processing unavailable: %@", error.localizedDescription) }
+        request.requiresNetworkConnectivity = false
+        try BGTaskScheduler.shared.submit(request)
+        processingQueued = true
     }
 
     func requestNotifications() {

@@ -1542,10 +1542,17 @@ final class AutoSyncTests: XCTestCase, @unchecked Sendable {
         let h = try Harness(services: services)
         defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
         h.engine.launch()
+        var scheduledCommits: [UUID] = []
+        h.engine.onArchiveNeedsScheduling = { [weak engine = h.engine] archive in
+            XCTAssertTrue(archive === engine?.library)
+            XCTAssertNil(engine?.journal.active)
+            if let id = engine?.journal.history.last?.id { scheduledCommits.append(id) }
+        }
         XCTAssertNil(h.radio.standing)
         XCTAssertEqual(services.permissionRequests, 0)
         startSync(h, oldest: 1, newest: 1)
         deliver(h, [1])
+        XCTAssertTrue(scheduledCommits.isEmpty)
         XCTAssertFalse(services.state.enabled)
         confirmStop(h)
         XCTAssertTrue(services.state.enabled)
@@ -1574,6 +1581,8 @@ final class AutoSyncTests: XCTestCase, @unchecked Sendable {
         confirmStop(h)
         XCTAssertEqual(services.state.lastAutomatic, h.clock.date)
         XCTAssertEqual(h.engine.lastOutcome?.newPages, 1)
+        XCTAssertEqual(scheduledCommits, h.engine.journal.history.map(\.id))
+        XCTAssertEqual(scheduledCommits.count, 2)
         h.engine.setAutomaticEnabled(false)
         XCTAssertNil(h.radio.standing)
         XCTAssertFalse(services.refreshEnabled)
@@ -1660,6 +1669,34 @@ final class AutoSyncTests: XCTestCase, @unchecked Sendable {
         work.drain()
         XCTAssertEqual(h.engine.lastOutcome?.result, .incomplete)
         XCTAssertEqual(h.engine.lastOutcome?.received, 1)
+    }
+
+    func testChargingExpirationWhileOpeningKeepsArchiveAvailableForNextWake() async throws {
+        let h = try Harness()
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        let library = try XCTUnwrap(h.engine.library)
+        let work = BufferedWork()
+        work.hold = true
+        let store = SyncJournalStore(directory: h.archiveRoot.deletingLastPathComponent(), policy: TestFilePolicy())
+        let engine = SyncEngine(radio: FakeRadio(), store: store, library: nil, work: work, openArchive: { _ in library })
+        var opens = 0
+        engine.onArchiveNeedsScheduling = { _ in opens += 1 }
+        let (entered, signal) = AsyncStream<Void>.makeStream()
+        let expired = Task {
+            signal.finish()
+            return try await engine.archiveForProcessing()
+        }
+        for await _ in entered {}
+        expired.cancel()
+        do {
+            _ = try await expired.value
+            XCTFail("An expired charging wake must stop waiting for the archive")
+        } catch is CancellationError {}
+        XCTAssertNil(engine.library)
+        work.drain()
+        let reopened = try await engine.archiveForProcessing()
+        XCTAssertTrue(reopened === library)
+        XCTAssertEqual(opens, 1)
     }
 
     func testColdLockedArchiveWaitsForUnlockAndCoalescesPendingWake() async throws {

@@ -100,6 +100,8 @@ final class SyncEngine {
     private var lockedCaptureReady = false
     private var waitForUnlock = false
     private var archiveOpening = false
+    private var archiveWaiters: [AsyncStream<Result<KeeperArchive, Error>>.Continuation] = []
+    var onArchiveNeedsScheduling: (@MainActor (KeeperArchive) -> Void)?
     let automation: AutoSyncScheduler?
     private enum Attempt { case manual, automatic }
     private var attempt: Attempt?
@@ -172,8 +174,8 @@ final class SyncEngine {
             var journal = try store.load()
             // Killed after a correlated OFF but before completion: the batch is known to be stopped.
             if let record = journal.active, !record.batchMayBeActive {
-                try store.complete(outcome(for: record, result: .interrupted,
-                                           note: "The app stopped after the Pendant confirmed downloads were off."))
+                try commit(outcome(for: record, result: .interrupted,
+                                   note: "The app stopped after the Pendant confirmed downloads were off."))
                 journal = store.journal
             }
             journalProblem = nil
@@ -212,16 +214,45 @@ final class SyncEngine {
         let available = protectedDataAvailable
         work.submit({ try openArchive(available) }) { [weak self] result in
             guard let self else { return }
-            self.archiveOpening = false
-            do {
-                self.library = try result.get()
+            switch result {
+            case .success(let library):
+                self.library = library
                 self.libraryProblem = nil
-                self.setProtectedDataAvailable(self.protectedDataAvailable)
-            } catch {
+                self.setProtectedDataAvailable(self.protectedDataAvailable) { state in
+                    if case .success = state { self.onArchiveNeedsScheduling?(library) }
+                    self.finishOpening(state.map { _ in library })
+                }
+            case .failure(let error):
                 self.libraryProblem = "The archive could not be opened (\(error))."
                 self.completeRefresh(false)
+                self.finishOpening(result)
             }
         }
+    }
+
+    private func finishOpening(_ result: Result<KeeperArchive, Error>) {
+        archiveOpening = false
+        for waiter in archiveWaiters {
+            waiter.yield(result)
+            waiter.finish()
+        }
+        archiveWaiters.removeAll()
+    }
+
+    /// A charging wake can arrive during a cold launch. Expiration cancels the wait
+    /// without cancelling the archive open that sync and the foreground UI share.
+    func archiveForProcessing() async throws -> KeeperArchive {
+        try Task.checkCancellation()
+        if let library, !archiveOpening { return library }
+        guard openArchive != nil else { throw KeeperArchiveError.notIndexed }
+        let (stream, waiter) = AsyncStream<Result<KeeperArchive, Error>>.makeStream()
+        archiveWaiters.append(waiter)
+        launch()
+        for await result in stream {
+            try Task.checkCancellation()
+            return try result.get()
+        }
+        throw CancellationError()
     }
 
     func syncNow() {
@@ -379,7 +410,8 @@ final class SyncEngine {
         }
     }
 
-    func setProtectedDataAvailable(_ available: Bool) {
+    func setProtectedDataAvailable(_ available: Bool,
+                                   afterUpdate: (@MainActor (Result<ArchiveState, Error>) -> Void)? = nil) {
         let unlocked = available && !protectedDataAvailable
         protectedDataAvailable = available
         if unlocked {
@@ -402,6 +434,8 @@ final class SyncEngine {
             guard let self else { return }
             if case let .failure(error) = result { self.libraryProblem = error.localizedDescription }
             if available { library.notifyConsumers() }
+            if unlocked, case .success = result { self.onArchiveNeedsScheduling?(library) }
+            afterUpdate?(result)
             self.refreshSummary()
         }
     }
@@ -797,8 +831,8 @@ final class SyncEngine {
             return
         }
         // An interrupted batch is now confirmed off. Retire it; its saved pages stay in the archive.
-        try store.complete(outcome(for: journal.active ?? record, result: .interrupted,
-                                   note: "Stopped on a later connection."))
+        try commit(outcome(for: journal.active ?? record, result: .interrupted,
+                           note: "Stopped on a later connection."))
         lastOutcome = journal.history.last
         outstanding = journal.outstanding ?? []
         if archiveReady { reconcileHistory() }
@@ -830,7 +864,7 @@ final class SyncEngine {
         result.missing = missing
         let covered = receivedIndices.sorted()
         result.missingRanges = PageGap(first: current.window.oldest, last: current.window.newest).removing(covered)
-        do { try store.complete(result, covered: covered) }
+        do { try commit(result, covered: covered) }
         catch { end("The sync stopped cleanly but its record could not be saved (\(error))."); return }
         verified = complete
         lastOutcome = result
@@ -842,6 +876,11 @@ final class SyncEngine {
             text += " \(current.conflicts) page(s) differed from the archived copy and were kept separately for review."
         }
         end(text)
+    }
+
+    private func commit(_ outcome: SyncOutcome, covered: [UInt32] = []) throws {
+        try store.complete(outcome, covered: covered)
+        if let library { onArchiveNeedsScheduling?(library) }
     }
 
     private func outcome(for record: SyncRecord, result: SyncOutcome.Result, note: String) -> SyncOutcome {
