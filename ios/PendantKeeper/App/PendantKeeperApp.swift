@@ -4,59 +4,50 @@ import UIKit
 
 @main
 struct PendantKeeperApp: App {
-    var body: some Scene {
-        WindowGroup { TrialView() }
-    }
-}
-
-@MainActor
-private struct TrialView: View {
+    @StateObject private var engine = SyncEngine.live(protectedDataAvailable: UIApplication.shared.isProtectedDataAvailable)
     @Environment(\.scenePhase) private var scenePhase
-    @AppStorage("m1-storage-profile") private var profile = StorageProfile.afterFirstUnlock
-    @State private var trial = StorageTrial()
+    @State private var backgroundTask = UIBackgroundTaskIdentifier.invalid
 
-    var body: some View {
-        NavigationStack {
-            Form {
-                Section("Synthetic storage test") {
-                    Picker("File protection", selection: $profile) {
-                        ForEach(StorageProfile.allCases) { option in
-                            Text(option.label).tag(option)
-                        }
-                    }
-                    .disabled(trial.running)
-                    LabeledContent("Archive", value: trial.status)
-                    LabeledContent("Committed pages", value: trial.snapshot.committedPages.formatted())
-                    if !trial.snapshot.observedFileProtections.isEmpty {
-                        LabeledContent("Observed protection", value: trial.snapshot.observedFileProtections.joined(separator: ", "))
-                    }
-                    if trial.running {
-                        Button("Stop test") { trial.stop() }
-                    } else {
-                        Button("Start synthetic capture") { trial.start() }
-                            .disabled(!trial.canCapture || !trial.protectedDataAvailable)
-                    }
-                    Button("Prepare USB export") { trial.export() }
-                        .disabled(!trial.canExport)
-                    if let message = trial.message {
-                        Text(message).foregroundStyle(.secondary)
-                    }
-                }
-                Section("Device") {
-                    LabeledContent("Bluetooth", value: "Inactive")
+    var body: some Scene {
+        WindowGroup {
+            TabView {
+                SyncTab()
+                    .tabItem { Label("Sync", systemImage: "arrow.triangle.2.circlepath") }
+                ArchiveTab()
+                    .tabItem { Label("Archive", systemImage: "archivebox") }
+                // A Recordings tab (playback, transcripts) is added here by the integrator via ArchiveConsumer.
+            }
+            .environmentObject(engine)
+            .onAppear { engine.launch() }
+            .onChange(of: engine.phase) { _, phase in updateActivity(busy: phase != .idle) }
+            .onChange(of: scenePhase) { _, next in
+                if next == .active {
+                    engine.setProtectedDataAvailable(UIApplication.shared.isProtectedDataAvailable)
+                    engine.launch()
                 }
             }
-            .navigationTitle("Pendant Keeper")
+            .onReceive(NotificationCenter.default.publisher(for: UIApplication.protectedDataWillBecomeUnavailableNotification)) { _ in
+                engine.setProtectedDataAvailable(false)
+            }
+            .onReceive(NotificationCenter.default.publisher(for: UIApplication.protectedDataDidBecomeAvailableNotification)) { _ in
+                engine.setProtectedDataAvailable(true)
+            }
         }
-        .task(id: profile) { trial.open(profile) }
-        .onChange(of: scenePhase) { _, phase in
-            if phase == .active { trial.availabilityChanged(UIApplication.shared.isProtectedDataAvailable) }
-        }
-        .onReceive(NotificationCenter.default.publisher(for: UIApplication.protectedDataWillBecomeUnavailableNotification)) { _ in
-            trial.availabilityChanged(false)
-        }
-        .onReceive(NotificationCenter.default.publisher(for: UIApplication.protectedDataDidBecomeAvailableNotification)) { _ in
-            trial.availabilityChanged(true)
+    }
+
+    /// Keep the screen awake during a sync and ask for extra background time so stall and stop
+    /// timers can still run. With `bluetooth-central`, iOS also wakes the app for Pendant notifications.
+    private func updateActivity(busy: Bool) {
+        UIApplication.shared.isIdleTimerDisabled = busy
+        if busy, backgroundTask == .invalid {
+            backgroundTask = UIApplication.shared.beginBackgroundTask(withName: "Pendant sync") {
+                let task = backgroundTask
+                backgroundTask = .invalid
+                if task != .invalid { UIApplication.shared.endBackgroundTask(task) }
+            }
+        } else if !busy, backgroundTask != .invalid {
+            UIApplication.shared.endBackgroundTask(backgroundTask)
+            backgroundTask = .invalid
         }
     }
 }

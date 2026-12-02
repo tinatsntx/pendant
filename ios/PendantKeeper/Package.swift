@@ -10,7 +10,8 @@ let package = Package(
             name: "PendantKeeper",
             dependencies: [.product(name: "PendantCore", package: "PendantCore")],
             path: "App",
-            exclude: ["InactiveBluetooth.swift", "Info.plist", "Info-Provisioning.plist", "PendantKeeperApp.swift", "StorageTrial.swift"]
+            exclude: ["DiagnosticsView.swift", "Info.plist", "Info-Provisioning.plist", "KeeperViews.swift",
+                      "PendantKeeperApp.swift", "StorageTrial.swift"]
         ),
         .testTarget(
             name: "PendantKeeperTests",

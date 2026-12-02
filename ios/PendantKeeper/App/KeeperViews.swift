@@ -1,0 +1,185 @@
+import SwiftUI
+
+struct SyncTab: View {
+    @EnvironmentObject private var engine: SyncEngine
+
+    var body: some View {
+        NavigationStack {
+            List {
+                if engine.recoveryNeeded || engine.journalProblem != nil {
+                    Section {
+                        Label(engine.journalProblem ?? "The last sync was interrupted. The Pendant may still be sending pages. Stop it before syncing again.",
+                              systemImage: "exclamationmark.triangle.fill")
+                            .foregroundStyle(.orange)
+                        if engine.phase == .idle {
+                            if engine.journalProblem != nil {
+                                Button("Retry") { engine.reloadJournal() }
+                            } else {
+                                Button("Stop interrupted sync") { engine.stopInterruptedSync() }
+                                Button("Check on a fresh connection") { engine.checkOnFreshConnection() }
+                            }
+                        }
+                    }
+                }
+
+                Section("Pendant") {
+                    if let pendant = engine.pendant {
+                        LabeledContent(pendant.name, value: "…" + pendant.id.uuidString.suffix(6))
+                    } else {
+                        Text("No Pendant chosen yet.").foregroundStyle(.secondary)
+                    }
+                    if engine.phase == .choosing {
+                        if engine.candidates.isEmpty {
+                            HStack { ProgressView(); Text("Searching…") }
+                        }
+                        ForEach(engine.candidates.keys.sorted(by: { $0.uuidString < $1.uuidString }), id: \.self) { id in
+                            Button("\(engine.candidates[id] ?? "Pendant") · …\(id.uuidString.suffix(6))") { engine.choose(id) }
+                        }
+                    } else if engine.phase == .idle, engine.pendant != nil {
+                        Button("Choose a different Pendant") { engine.chooseDifferentPendant() }
+                            .disabled(engine.recoveryNeeded || engine.journalProblem != nil)
+                    }
+                }
+
+                Section("Sync") {
+                    Text(engine.message).font(.callout)
+                    if let progress = engine.progress, engine.phase != .idle || progress.received > 0 {
+                        ProgressRows(progress: progress, running: engine.phase != .idle)
+                    }
+                    if engine.phase == .idle {
+                        Button {
+                            engine.syncNow()
+                        } label: {
+                            Label("Sync now", systemImage: "arrow.down.circle.fill").font(.headline)
+                        }
+                        .disabled(!engine.canSync)
+                    } else if [.choosing, .finding, .connecting, .checkingStatus, .receiving].contains(engine.phase) {
+                        Button("Stop", role: .destructive) { engine.cancel() }
+                    } else {
+                        HStack { ProgressView(); Text("Finishing safely…").foregroundStyle(.secondary) }
+                    }
+                    if let problem = engine.libraryProblem {
+                        Text(problem).foregroundStyle(.red)
+                    }
+                }
+
+                if let last = engine.lastOutcome {
+                    Section("Last sync") {
+                        LabeledContent("Finished", value: last.finished.formatted(date: .abbreviated, time: .shortened))
+                        LabeledContent("Result", value: last.result.label)
+                        if let window = last.window {
+                            LabeledContent("Pendant pages", value: "\(window.oldest)–\(window.newest)")
+                        }
+                        if last.result != .interrupted {
+                            LabeledContent("New pages", value: last.newPages.formatted())
+                            LabeledContent("Already archived", value: last.replayed.formatted())
+                            if last.missing > 0 { LabeledContent("Still to download", value: last.missing.formatted()) }
+                            if last.conflicts > 0 { LabeledContent("Kept for review", value: last.conflicts.formatted()) }
+                            if last.unverified > 0 { LabeledContent("Unverified", value: last.unverified.formatted()) }
+                        }
+                        if !last.note.isEmpty { Text(last.note).font(.footnote).foregroundStyle(.secondary) }
+                    }
+                }
+
+                Section {
+                    Text("Syncing only copies recordings. Pendant Keeper never deletes anything from the Pendant.")
+                        .font(.footnote).foregroundStyle(.secondary)
+                }
+            }
+            .navigationTitle("Pendant Keeper")
+        }
+    }
+}
+
+private struct ProgressRows: View {
+    let progress: SyncEngine.Progress
+    let running: Bool
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            ProgressView(value: progress.fraction)
+            Text("\(progress.received.formatted()) of \(progress.window.count.formatted()) pages")
+                .font(.subheadline.monospacedDigit())
+            HStack {
+                if let rate = progress.rate {
+                    Text(String(format: "%.1f pages/s", rate))
+                }
+                if running, let remaining = progress.remainingSeconds {
+                    Text("· about \(Duration.seconds(remaining).formatted(.units(allowed: [.hours, .minutes, .seconds], width: .abbreviated, maximumUnitCount: 2))) left")
+                }
+            }
+            .font(.caption.monospacedDigit())
+            .foregroundStyle(.secondary)
+            Text("\(progress.newPages.formatted()) new · \(progress.replayed.formatted()) already archived"
+                 + (progress.conflicts > 0 ? " · \(progress.conflicts) kept for review" : "")
+                 + (progress.unverified > 0 ? " · \(progress.unverified) unverified" : ""))
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+        .padding(.vertical, 4)
+    }
+}
+
+struct ArchiveTab: View {
+    @EnvironmentObject private var engine: SyncEngine
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section("On this iPhone") {
+                    LabeledContent("Pages archived", value: engine.summary.pages.formatted())
+                    LabeledContent("Days covered", value: engine.summary.days.count.formatted())
+                    LabeledContent("Hours (approx.)", value: String(format: "%.1f", Double(engine.summary.pages) * 1.4 / 3600))
+                    LabeledContent("Archive", value: engine.summary.state)
+                }
+                if engine.summary.hasEvidence {
+                    Section("Needs review") {
+                        if engine.summary.conflictFiles > 0 {
+                            LabeledContent("Differing replays", value: engine.summary.conflictFiles.formatted())
+                        }
+                        if engine.summary.unverifiedFiles > 0 {
+                            LabeledContent("Unverified pages", value: engine.summary.unverifiedFiles.formatted())
+                        }
+                        if engine.summary.quarantinedFiles > 0 {
+                            LabeledContent("Quarantined", value: engine.summary.quarantinedFiles.formatted())
+                        }
+                        Text("These bytes are kept separately and never replace a verified page. They are included in exports under evidence/.")
+                            .font(.footnote).foregroundStyle(.secondary)
+                    }
+                }
+                if !engine.summary.days.isEmpty {
+                    Section("Days") {
+                        ForEach(engine.summary.days.reversed()) { day in
+                            LabeledContent(day.day, value: "\(day.pages.formatted()) pages")
+                        }
+                    }
+                }
+                Section("Export") {
+                    Button("Export archive") { engine.exportArchive() }
+                        .disabled(engine.phase != .idle || engine.summary.pages == 0)
+                    if let message = engine.exportMessage {
+                        Text(message).font(.footnote)
+                    }
+                    Text("Copies raw pages, the ledger and manifests to Files › On My iPhone › Pendant Keeper › Exports. Verify on a computer with archive_verify.py.")
+                        .font(.footnote).foregroundStyle(.secondary)
+                }
+                Section {
+                    NavigationLink("Diagnostics") { DiagnosticsView() }
+                }
+            }
+            .navigationTitle("Archive")
+            .refreshable { engine.refreshSummary() }
+            .onAppear { engine.refreshSummary() }
+        }
+    }
+}
+
+extension SyncOutcome.Result {
+    var label: String {
+        switch self {
+        case .complete: "Complete"
+        case .incomplete: "Partial — sync again to continue"
+        case .interrupted: "Interrupted, then stopped safely"
+        }
+    }
+}
