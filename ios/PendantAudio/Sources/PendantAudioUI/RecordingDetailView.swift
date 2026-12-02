@@ -80,6 +80,9 @@ private struct RecordingDetail: View {
                 } else {
                     ProgressView("Preparing audio…")
                 }
+                if let message = playback.message {
+                    Label(message, systemImage: "exclamationmark.triangle")
+                }
             } header: {
                 Text(recording.start, format: .dateTime.month().day().hour().minute().second())
             }
@@ -139,10 +142,7 @@ private struct RecordingDetail: View {
             }
             HStack {
                 Button {
-                    if !playback.toggle() {
-                        playbackError = "Audio playback could not start."
-                        playback.stop()
-                    }
+                    playback.toggle()
                 } label: {
                     Label(playback.isPlaying ? "Pause" : "Play",
                           systemImage: playback.isPlaying ? "pause.fill" : "play.fill")
@@ -200,6 +200,10 @@ final class RecordingPlayback {
     private var requestedOffset: TimeInterval?
     private(set) var isPlaying = false
     private(set) var position: TimeInterval = 0
+    private(set) var message: String?
+    #if os(iOS)
+    private(set) var sessionActive = false
+    #endif
     var duration: TimeInterval { player?.duration ?? 0 }
     var isReady: Bool { player != nil }
 
@@ -225,17 +229,32 @@ final class RecordingPlayback {
 
     func setRate(_ rate: Float) { player?.rate = rate }
 
-    func toggle() -> Bool {
-        guard let player else { return false }
+    func toggle() {
+        guard let player else { return }
+        message = nil
         if player.isPlaying {
             player.pause()
+            deactivateSession()
         } else {
+            #if os(iOS)
+            do {
+                let session = AVAudioSession.sharedInstance()
+                try session.setCategory(.playback, mode: .spokenAudio)
+                try session.setActive(true)
+                sessionActive = true
+            } catch {
+                message = "Could not start the audio session: \(error.localizedDescription)"
+                return
+            }
+            #endif
             if player.currentTime >= player.duration { seek(to: 0) }
-            guard player.play() else { return false }
+            if !player.play() {
+                message = "Audio playback could not start."
+                deactivateSession()
+            }
         }
         isPlaying = player.isPlaying
         position = player.currentTime
-        return true
     }
 
     func trackPosition() async {
@@ -244,6 +263,7 @@ final class RecordingPlayback {
             guard !Task.isCancelled, let player else { return }
             position = player.currentTime
             isPlaying = player.isPlaying
+            if !isPlaying { deactivateSession() }
         }
     }
 
@@ -252,5 +272,18 @@ final class RecordingPlayback {
         player = nil
         isPlaying = false
         position = 0
+        deactivateSession()
+    }
+
+    private func deactivateSession() {
+        #if os(iOS)
+        guard sessionActive else { return }
+        do {
+            try AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+            sessionActive = false
+        } catch {
+            message = "Could not release the audio session: \(error.localizedDescription)"
+        }
+        #endif
     }
 }

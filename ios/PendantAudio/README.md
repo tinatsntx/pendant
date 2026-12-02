@@ -28,7 +28,7 @@ struct KeeperRecordingsScreen: View {
 }
 ```
 
-The list indexes on first appearance and supports pull to refresh. It groups recordings by local day and displays archive issues. The detail view prepares an M4A for playback and sharing and can prepare an Ogg Opus file on request. Playback uses the app's audio-session settings. The package takes an open `Archive` because opening a new one can create ledger files and requires a writer lock.
+The list indexes on first appearance and supports pull to refresh. It groups recordings by local day and displays archive issues. The detail view prepares an M4A for playback and sharing and can prepare an Ogg Opus file on request. On iPhone, pressing Play activates a spoken-audio playback session so recordings are audible in Silent mode. Pausing, reaching the end, or leaving the detail view releases the session and lets other audio resume. The package takes an open `Archive` because opening a new one can create ledger files and requires a writer lock.
 
 ## Index and export API
 

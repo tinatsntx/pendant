@@ -260,6 +260,41 @@ private func confirmStop(_ h: Harness, file: StaticString = #filePath, line: UIn
 
 @MainActor
 final class SyncEngineTests: XCTestCase, @unchecked Sendable {
+    #if os(iOS) && !SWIFT_PACKAGE
+    func testTranscriptSearchNeedsFirstIndexEvenForAnEmptyLibrary() throws {
+        let h = try Harness()
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        let media = try KeeperMedia(library: XCTUnwrap(h.engine.library))
+        XCTAssertFalse(media.hasIndexed)
+        let snapshot = try media.index.refresh()
+        XCTAssertTrue(snapshot.recordings.isEmpty)
+        media.update(snapshot)
+        XCTAssertTrue(media.hasIndexed)
+    }
+
+    func testTranscriptOffsetsClampToPageClockAcrossRecordingGap() throws {
+        let h = try Harness()
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        let library = try XCTUnwrap(h.engine.library)
+        // Same synthetic single-packet envelope as PendantAudioTests/SyntheticArchive.
+        let packet = Data([0xb8]) + Data(repeating: 1, count: 39)
+        let audio = message(3, message(2, message(4, packet) + scalar(11, 1)))
+        for index: UInt64 in 1...2 {
+            let flash = scalar(1, 1_750_000_000_000 + (index - 1) * 30_000) + audio
+            _ = try library.ingest(scalar(2, 3) + scalar(5, index) + message(6, flash), device: device)
+        }
+        let media = try KeeperMedia(library: library)
+        let snapshot = try media.index.refresh()
+        media.update(snapshot)
+        let recording = try XCTUnwrap(snapshot.recordings.first)
+        XCTAssertEqual(media.recording(id: recording.id)?.id, recording.id)
+        XCTAssertEqual(recording.pageCount, 2)
+        XCTAssertEqual(recording.transcriptDate(at: -0.01), recording.start)
+        XCTAssertEqual(recording.transcriptDate(at: 0.02), recording.start.addingTimeInterval(30))
+        XCTAssertEqual(recording.transcriptDate(at: recording.duration + 0.01), recording.start.addingTimeInterval(30.02))
+    }
+    #endif
+
     @MainActor
     func testFullWindowIsCapturedThenStoppedWithCorrelatedOff() async throws {
         let h = try Harness()

@@ -4,10 +4,8 @@ import Foundation
 import XCTest
 
 final class RecordingPlaybackTests: XCTestCase {
-    @MainActor
-    func testHostCanSeekDuringPreparationAndWhilePaused() async throws {
+    private func syntheticAudio() throws -> URL {
         let url = FileManager.default.temporaryDirectory.appending(path: "\(UUID()).wav")
-        defer { try? FileManager.default.removeItem(at: url) }
         let format = try XCTUnwrap(AVAudioFormat(standardFormatWithSampleRate: 16_000, channels: 1))
         let buffer = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 16_000))
         buffer.frameLength = buffer.frameCapacity
@@ -16,7 +14,13 @@ final class RecordingPlaybackTests: XCTestCase {
         let file = try AVAudioFile(forWriting: url, settings: format.settings)
         try file.write(from: buffer)
         file.close()
+        return url
+    }
 
+    @MainActor
+    func testHostCanSeekDuringPreparationAndWhilePaused() async throws {
+        let url = try syntheticAudio()
+        defer { try? FileManager.default.removeItem(at: url) }
         let playback = RecordingPlayback()
         playback.requestOffset(0.1)
         playback.requestOffset(0.75)
@@ -37,4 +41,30 @@ final class RecordingPlaybackTests: XCTestCase {
         XCTAssertEqual(playback.duration, 0)
         XCTAssertEqual(playback.position, 0)
     }
+
+    #if os(iOS)
+    @MainActor
+    func testSpokenPlaybackSessionActivatesOnPlayAndReleasesOnPauseAndTeardown() throws {
+        let url = try syntheticAudio()
+        defer { try? FileManager.default.removeItem(at: url) }
+        let playback = RecordingPlayback()
+        defer { playback.stop() }
+        try playback.load(url, rate: 1)
+        XCTAssertFalse(playback.sessionActive)
+        playback.toggle()
+        XCTAssertNil(playback.message)
+        XCTAssertTrue(playback.isPlaying)
+        XCTAssertTrue(playback.sessionActive)
+        XCTAssertEqual(AVAudioSession.sharedInstance().category, .playback)
+        XCTAssertEqual(AVAudioSession.sharedInstance().mode, .spokenAudio)
+        playback.toggle()
+        XCTAssertFalse(playback.isPlaying)
+        XCTAssertFalse(playback.sessionActive)
+        playback.toggle()
+        XCTAssertTrue(playback.sessionActive)
+        playback.stop()
+        XCTAssertNil(playback.message)
+        XCTAssertFalse(playback.sessionActive)
+    }
+    #endif
 }

@@ -8,10 +8,11 @@ import SwiftUI
 
 @MainActor
 @Observable
-private final class KeeperMedia: ArchiveConsumer {
+final class KeeperMedia: ArchiveConsumer {
     let index: RecordingIndex
     let transcripts: Result<TranscriptStore, any Error>
     private(set) var refreshID = 0
+    private(set) var hasIndexed = false
     private var recordings: [String: Recording] = [:]
 
     init(library: KeeperArchive) throws {
@@ -39,6 +40,7 @@ private final class KeeperMedia: ArchiveConsumer {
 
     func update(_ snapshot: RecordingIndex.Snapshot) {
         recordings = Dictionary(uniqueKeysWithValues: snapshot.recordings.map { ($0.id, $0) })
+        hasIndexed = true
     }
 
     func recording(id: String) -> Recording? { recordings[id] }
@@ -62,6 +64,7 @@ struct RecordingsTab: View {
                         } label: {
                             Label("Search", systemImage: "magnifyingglass")
                         }
+                        .disabled(!media.hasIndexed)
                     }
                 }
             } else if let problem = problem ?? engine.libraryProblem {
@@ -171,7 +174,7 @@ private struct KeeperTranscript: View {
 
     var body: some View {
         TranscribeButton(recordingID: recording.id, recordingStart: recording.start, store: store, wallClockAt: { offset in
-            recording.wallClockDate(atAudioOffset: offset) ?? recording.start.addingTimeInterval(offset)
+            recording.transcriptDate(at: offset)
         }) {
             let export = Task.detached(priority: .userInitiated) { [index, recording] in
                 try index.exportWAV(recording, sampleRate: 16_000)
@@ -201,5 +204,11 @@ private struct KeeperTranscript: View {
         if let transcript {
             TranscriptView(recordingID: recording.id, transcript: transcript, embeddedInList: true, seek: seek)
         }
+    }
+}
+
+extension Recording {
+    func transcriptDate(at offset: TimeInterval) -> Date {
+        wallClockDate(atAudioOffset: min(max(0, offset), duration)) ?? start.addingTimeInterval(offset)
     }
 }
