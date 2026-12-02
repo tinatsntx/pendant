@@ -4,6 +4,23 @@ import PendantCore
 @testable import PendantKeeper
 
 final class StorageOffloadTests: XCTestCase {
+    #if os(iOS)
+    func testReadClaimsCoverBothSyntheticFilesAndReleaseAfterAnError() throws {
+        let root = try sandbox()
+        let page = root.appending(path: "page")
+        let manifest = root.appending(path: "manifest")
+        try Data([1]).write(to: page)
+        try Data([2]).write(to: manifest)
+        let caller = Thread.current
+        XCTAssertThrowsError(try ICloudRecordingStore.withReadClaims(page: page, manifest: manifest) { raw, sidecar in
+            XCTAssertTrue(Thread.current === caller)
+            XCTAssertEqual(try Data(contentsOf: raw), Data([1]))
+            XCTAssertEqual(try Data(contentsOf: sidecar), Data([2]))
+            throw ArchiveOffloadError.changedCopy
+        })
+        try ICloudRecordingStore.withReadClaims(page: page, manifest: manifest) { _, _ in }
+    }
+    #endif
     private struct Policy: KeeperFilePolicy {
         var journalProtection: Data.WritingOptions { [] }
         func excludeFromBackup(_ directory: URL) throws {}

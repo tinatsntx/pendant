@@ -1,6 +1,7 @@
 #if os(iOS)
 import Foundation
 import PendantCore
+import Synchronization
 
 /// One pair of immutable documents per ledger route. iOS handles all transfers.
 struct ICloudRecordingStore: ArchiveCloudStore {
@@ -26,8 +27,8 @@ struct ICloudRecordingStore: ArchiveCloudStore {
         return page
     }
 
-    private func coordinate<T>(_ url: URL, write: Bool, using coordinator: NSFileCoordinator = NSFileCoordinator(filePresenter: nil),
-                               _ operation: (URL) throws -> T) throws -> T {
+    private func coordinate<T>(_ url: URL, write: Bool, _ operation: (URL) throws -> T) throws -> T {
+        let coordinator = NSFileCoordinator(filePresenter: nil)
         var failure: NSError?
         var result: Result<T, Error>?
         withoutActuallyEscaping(operation) { operation in
@@ -86,26 +87,33 @@ struct ICloudRecordingStore: ArchiveCloudStore {
         let page = try pageURL(entry)
         let manifest = page.appendingPathExtension("manifest.json")
         guard let account = manager.ubiquityIdentityToken else { throw ArchiveOffloadError.unavailable }
-        let coordinator = NSFileCoordinator(filePresenter: nil)
-        var error: NSError?
-        var result: Result<Void, Error>?
-        coordinator.prepare(forReadingItemsAt: [page.deletingLastPathComponent()], options: [], writingItemsAt: [], options: [], error: &error) { finish in
-            defer { finish() }
-            result = Result {
-                try coordinate(page, write: false, using: coordinator) { raw in
-                    try coordinate(manifest, write: false, using: coordinator) { sidecar in
-                        guard raw == page, sidecar == manifest else { throw ArchiveOffloadError.changedCopy }
-                        try body(documentBytes(raw, limit: 4_194_304), documentBytes(sidecar, limit: 16_384)) {
-                            try account.isEqual(self.manager.ubiquityIdentityToken) && self.pageURL(entry) == raw
-                                && self.isUploaded(raw) && self.isUploaded(sidecar)
-                        }
-                    }
-                }
+        try Self.withReadClaims(page: page, manifest: manifest) { raw, sidecar in
+            guard raw == page, sidecar == manifest else { throw ArchiveOffloadError.changedCopy }
+            try body(documentBytes(raw, limit: 4_194_304), documentBytes(sidecar, limit: 16_384)) {
+                try account.isEqual(self.manager.ubiquityIdentityToken) && self.pageURL(entry) == raw
+                    && self.isUploaded(raw) && self.isUploaded(sidecar)
             }
         }
-        if let error { throw error }
-        guard let result else { throw ArchiveOffloadError.inaccessible }
-        try result.get()
+    }
+
+    static func withReadClaims(page: URL, manifest: URL, _ body: (URL, URL) throws -> Void) throws {
+        let raw = NSFileAccessIntent.readingIntent(with: page, options: [])
+        let sidecar = NSFileAccessIntent.readingIntent(with: manifest, options: [])
+        let coordinator = NSFileCoordinator(filePresenter: nil)
+        let granted = DispatchSemaphore(value: 0)
+        let released = DispatchSemaphore(value: 0)
+        let failure = Mutex<Error?>(nil)
+        coordinator.coordinate(with: [raw, sidecar], queue: OperationQueue()) { error in
+            failure.withLock { $0 = error }
+            granted.signal()
+            if error == nil { released.wait() }
+        }
+        // The archive worker owns a recursive lock. Keep verification, receipt fsync
+        // and unlink on that thread, inside the lifetime of both coordinated claims.
+        granted.wait()
+        if let error = failure.withLock({ $0 }) { throw error }
+        defer { released.signal() }
+        try body(raw.url, sidecar.url)
     }
 
     private func documentBytes(_ url: URL, limit: Int) throws -> Data {
