@@ -247,15 +247,23 @@ public final class StorageFreeingCoordinator {
             throw anomaly
         }
         guard offered == plan.id else { throw StorageFreeingError.unavailable } // owner cancelled while awaiting RX
+        let expires = plan.status.received.advanced(by: AckPlanner.authorizationLifetime)
         do {
             try latest.requireFresh(since: start)
-            let expires = plan.status.received.advanced(by: AckPlanner.authorizationLifetime)
             guard ContinuousClock.now < expires else { throw StorageFreeingError.staleStatus }
             guard latest.scope == plan.status.scope, latest.connection == plan.status.connection,
-                  latest.requestID != plan.status.requestID, latest.state == plan.status.state,
+                  latest.requestID != plan.status.requestID,
                   latest.state.oldest <= plan.upTo, plan.upTo < latest.state.newest else {
                 throw StorageFreeingError.changedWindow
             }
+        } catch {
+            try lockForReview(error)
+            throw error
+        }
+        // No intent or token exists yet. Take a new batch on the next sync.
+        if latest.state.isRecordingGrowth(since: plan.status.state) { throw StorageFreeingError.recordingGrew }
+        do {
+            guard latest.state == plan.status.state else { throw StorageFreeingError.changedWindow }
             guard plan.trial || (automaticEnabled && qualified(for: latest.scope)) else {
                 throw StorageFreeingError.needsTrial
             }

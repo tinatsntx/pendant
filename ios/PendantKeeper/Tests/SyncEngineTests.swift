@@ -1955,10 +1955,11 @@ private final class StorageSyncFixture {
         }
     }
 
-    func reply(oldest: UInt32, request: UInt32? = nil) {
+    func reply(oldest: UInt32, newest: UInt32? = nil, request: UInt32? = nil) {
         let id = request ?? UInt32(h.radio.commands.count)
-        h.radio.send(.payload(status(oldest: oldest, newest: high, request: id,
-                                     free: 1024 - UInt64(high - oldest + 1), total: 1024)))
+        let upper = newest ?? high
+        h.radio.send(.payload(status(oldest: oldest, newest: upper, request: id,
+                                     free: 1024 - UInt64(upper - oldest + 1), total: 1024)))
     }
 
     func connect() {
@@ -1972,9 +1973,9 @@ private final class StorageSyncFixture {
         h.radio.ready()
     }
 
-    func deliverAndStop(oldest: UInt32) {
+    func deliverAndStop(oldest: UInt32, deliveredThrough: UInt32? = nil, stopNewest: UInt32? = nil) {
         XCTAssertEqual(h.engine.phase, .receiving)
-        let pages = (oldest...high).map { index in
+        let pages = (oldest...(deliveredThrough ?? high)).map { index in
             let packet = Data([0xb8]) + Data(repeating: UInt8(index), count: 39)
             let audio = message(3, scalar(1, 0) + message(2, message(4, packet) + scalar(11, 1)))
             return scalar(2, 3) + scalar(4, UInt64(index)) + scalar(5, UInt64(index))
@@ -1983,7 +1984,7 @@ private final class StorageSyncFixture {
         h.radio.send(.payload(notification(pages)))
         XCTAssertEqual(h.engine.phase, .stopping)
         h.radio.send(.wrote(.stopBatch))
-        reply(oldest: oldest)
+        reply(oldest: oldest, newest: stopNewest)
     }
 
     func initialSync() async throws {
@@ -2014,6 +2015,52 @@ private final class StorageSyncFixture {
 
 @MainActor
 final class StorageSyncIntegrationTests: XCTestCase {
+    func testRecordingGrowthDuringSyncDefersFreeingButUnexplainedDeliveryLocksIt() async throws {
+        let f = try StorageSyncFixture()
+        defer { f.h.close(); try? FileManager.default.removeItem(at: f.h.root) }
+        let engine = f.h.engine
+        try await f.initialSync()
+        let pre = try await f.reachPrewrite(oldest: 1, trial: true)
+        f.h.radio.send(.statusWritten(pre))
+        f.reply(oldest: 1)
+        try await f.until("trial submission") { f.writes == [32] }
+        f.h.radio.send(.storageFreeWritten)
+        let post = try await f.waitForGET(after: Int(pre))
+        f.h.radio.send(.statusWritten(post))
+        f.reply(oldest: 33)
+        try await f.until("trial observation") { engine.phase == .receiving }
+        f.deliverAndStop(oldest: 33)
+        try await f.until("qualified") { engine.phase == .idle && engine.storageTrialPassed }
+
+        f.h.clock.date += 601
+        let prior = engine.automation?.state.lastVerified
+        let priorAlert = engine.storageFreeingAlert
+        engine.wakeAutomatic(.foreground)
+        f.connect()
+        f.reply(oldest: 33)
+        f.deliverAndStop(oldest: 33, deliveredThrough: 101, stopNewest: 101)
+        XCTAssertEqual(engine.phase, .idle)
+        XCTAssertEqual(engine.storageFreeingAlert, priorAlert)
+        XCTAssertTrue(engine.storageTrialPassed)
+        XCTAssertFalse(engine.storagePending)
+        XCTAssertEqual(f.writes, [32])
+        XCTAssertEqual(engine.lastOutcome?.outsideWindow, 1)
+        XCTAssertEqual(engine.automation?.state.lastVerified, prior)
+        XCTAssertEqual(engine.automation?.state.lastCheck, f.h.clock.date)
+        XCTAssertEqual(engine.automation?.state.failures, 0)
+
+        engine.wakeAutomatic(.foreground)
+        f.connect()
+        f.reply(oldest: 33, newest: 101)
+        XCTAssertEqual(engine.phase, .receiving)
+        // Page 103 cannot be explained by the STOP status, even with growth to 102.
+        f.deliverAndStop(oldest: 33, deliveredThrough: 103, stopNewest: 102)
+        XCTAssertTrue(engine.storageFreeingAlert?.contains("locked") == true)
+        XCTAssertFalse(engine.storageTrialPassed)
+        XCTAssertFalse(engine.storagePending)
+        XCTAssertEqual(f.writes, [32])
+    }
+
     func testDisconnectDefersSyncAndReconciliationUntilFreeingJobUnwinds() async throws {
         for submitted in [false, true] {
             let f = try StorageSyncFixture()

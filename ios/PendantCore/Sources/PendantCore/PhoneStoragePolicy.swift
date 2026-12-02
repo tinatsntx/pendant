@@ -18,7 +18,16 @@ public struct PhoneStoragePolicy {
 public enum StorageFreeingError: Error, Equatable {
     case staleStatus, unexpectedStatus, wrongConnection, unavailable, needsTrial, busy
     case interruptedObservation, unexpectedBatch, changedWindow, missingPage(UInt32), unsafePage(UInt32), evidence
-    case noLongerEligible, damagedJournal, priorBoundary(UInt32), unexpectedDelivery(String)
+    case noLongerEligible, damagedJournal, priorBoundary(UInt32), unexpectedDelivery(String), recordingGrew
+}
+
+extension StorageState {
+    // Same one-slot-per-index assumption checked by AckPlanner.Intent.hasConsistentCount.
+    func isRecordingGrowth(since prior: Self) -> Bool {
+        oldest == prior.oldest && session == prior.session && totalPages == prior.totalPages &&
+            newest > prior.newest && freePages < prior.freePages &&
+            prior.freePages - freePages == UInt64(newest - prior.newest)
+    }
 }
 
 /// Construct this in the matching RX callback, using the request ID returned by the
@@ -82,10 +91,12 @@ public struct StorageFreeingBatch: Sendable {
     public private(set) var rejection: String?
     var rejected: Bool { rejection != nil }
     private(set) var stopped: StorageFreeingStatus?
+    private let initial: StorageState?
 
-    public init(scope: PageScope, connection: UUID) {
+    public init(scope: PageScope, connection: UUID, startingAt initial: StorageState? = nil) {
         self.scope = scope
         self.connection = connection
+        self.initial = initial
         started = .now
     }
 
@@ -117,6 +128,14 @@ public struct StorageFreeingBatch: Sendable {
     public mutating func finish(_ status: StorageFreeingStatus) throws {
         guard stopped == nil, !rejected, status.scope == scope, status.connection == connection,
               started <= status.received else { throw StorageFreeingError.unexpectedBatch }
+        if let initial {
+            let final = status.state
+            guard hashes.keys.allSatisfy({ (final.oldest...final.newest).contains($0) }) else {
+                throw StorageFreeingError.unexpectedBatch
+            }
+            if final.isRecordingGrowth(since: initial) { throw StorageFreeingError.recordingGrew }
+            guard final == initial else { throw StorageFreeingError.changedWindow }
+        }
         stopped = status
     }
 }

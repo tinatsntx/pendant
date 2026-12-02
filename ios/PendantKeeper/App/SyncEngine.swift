@@ -54,6 +54,7 @@ final class SyncEngine {
         var conflicts = 0
         var unverified = 0
         var outsideWindow = 0
+        var confirmedRecordingGrowth = false
         var malformedNotifications = 0
 
         var fraction: Double { window.count == 0 ? 1 : min(1, Double(received) / Double(window.count)) }
@@ -138,6 +139,7 @@ final class SyncEngine {
     private var checkedSnapshot: TrialStorageSnapshot?
     private var verified = false
     private var skippedRecent = false
+    private var deferredForNewPages = false
     private var requestedCharging = false
     private var autoTimer: (any SyncTimer)?
     private var pendingWake: AutoSyncScheduler.Trigger?
@@ -762,6 +764,10 @@ final class SyncEngine {
             do {
                 try self.checkReservation(link)
                 try await operation()
+            } catch StorageFreeingError.recordingGrew {
+                if self.reserved === link, self.storageFreeingNotice == priorNotice {
+                    self.storageFreeingNotice = "The Pendant recorded new pages. Storage freeing will wait for the next sync."
+                }
             } catch {
                 if self.reserved === link, self.storageFreeingNotice == priorNotice {
                     self.storageFreeingNotice = "Storage freeing deferred: \(error.localizedDescription)"
@@ -782,8 +788,7 @@ final class SyncEngine {
               after.connection == connection, after.scope == link.scope else { throw StorageFreeingError.wrongConnection }
         let s = after.state
         return try await link.observe {
-            try startBatch(window: SyncWindow(oldest: s.oldest, newest: s.newest, session: s.session,
-                                              freePages: s.freePages, totalPages: s.totalPages), target: target)
+            try startBatch(state: s, target: target)
         }
     }
 
@@ -909,7 +914,7 @@ final class SyncEngine {
                 }
                 if !suppressStorageWork, let window = progress?.window,
                    let outside = FlashPage.storageBufferPrefix(in: data).buffers.lazy.compactMap({ try? FlashPage.trialIndex(of: $0) })
-                       .first(where: { !window.contains($0) }) {
+                       .first(where: { $0 < window.oldest || (reserved?.observing == true && $0 > window.newest) }) {
                     let reason = "Page \(outside) outside \(window.oldest)–\(window.newest), session \(window.session), on \(target?.uuidString ?? "?")."
                     storageAnomaly(reason)
                     if freeing == nil, makeFreeing != nil { preserveUnexpected(data, index: outside, detail: reason) }
@@ -1020,13 +1025,12 @@ final class SyncEngine {
             end("Checked the Pendant. Its recently synced page range is unchanged.")
             return
         }
-        guard !snapshot.isEmpty, let newest = UInt32(exactly: snapshot.newest) else {
+        guard !snapshot.isEmpty else {
             verified = true
             end("The Pendant has no stored pages to sync.")
             return
         }
-        let window = SyncWindow(oldest: snapshot.oldest, newest: newest, session: snapshot.session,
-                                freePages: snapshot.freePages, totalPages: snapshot.totalPages)
+        let state = try StorageState(snapshot: snapshot)
         guard canStartArchive, let library else { end("The archive is unavailable."); return }
         let generation = connection
         let allowOpenFiles = attempt == .automatic
@@ -1038,7 +1042,7 @@ final class SyncEngine {
             do {
                 try result.get()
                 guard self.canStartArchive else { throw KeeperArchiveError.notIndexed }
-                try self.startBatch(window: window, target: target)
+                try self.startBatch(state: state, target: target)
             } catch {
                 if !self.protectedDataAvailable { self.waitForUnlock = true }
                 self.fail("Could not start the sync (\(error)).")
@@ -1046,13 +1050,15 @@ final class SyncEngine {
         }
     }
 
-    private func startBatch(window: SyncWindow, target: UUID) throws {
+    private func startBatch(state: StorageState, target: UUID) throws {
+        let window = SyncWindow(oldest: state.oldest, newest: state.newest, session: state.session,
+                                freePages: state.freePages, totalPages: state.totalPages)
         let record = SyncRecord(id: UUID(), peripheral: target, window: window, started: now(), batchMayBeActive: true)
         // The journal entry is durable before the batch request is written.
         let scope = try PageScope(device: target.uuidString, session: window.session, epoch: KeeperArchive.epoch)
         try store.begin(record)
         batchProblem = nil
-        batch = StorageFreeingBatch(scope: scope, connection: connection)
+        batch = StorageFreeingBatch(scope: scope, connection: connection, startingAt: state)
         recoveryNeeded = true
         receivedIndices = []
         stopReason = nil
@@ -1191,12 +1197,11 @@ final class SyncEngine {
                 do {
                     let stop = try StorageFreeingStatus(payload: data, scope: witness.scope, connection: connection, requestID: request)
                     try batch?.finish(stop)
-                    guard let window = record.window, stop.state.oldest == window.oldest, stop.state.newest == window.newest,
-                          stop.state.freePages == window.freePages, stop.state.totalPages == window.totalPages else {
-                        throw StorageFreeingError.changedWindow
-                    }
                     if reserved == nil { _ = reserve(witness.scope) }
                     stoppedWitness = batch
+                } catch StorageFreeingError.recordingGrew where reserved?.observing != true {
+                    progress?.confirmedRecordingGrowth = true
+                    storageFreeingNotice = "The Pendant recorded new pages. Storage freeing will wait for the next sync."
                 } catch {
                     if witness.rejection == nil { storageAnomaly("Invalid batch observation on \(target): \(error)") }
                 }
@@ -1252,6 +1257,7 @@ final class SyncEngine {
         do { try commit(result, covered: covered) }
         catch { end("The sync stopped cleanly but its record could not be saved (\(error))."); return }
         verified = result.isClean
+        deferredForNewPages = current.confirmedRecordingGrowth && result.hasVerifiedCoverage && !verified
         if verified { maintenanceDue = true }
         lastOutcome = result
         outstanding = journal.outstanding ?? []
@@ -1382,13 +1388,15 @@ final class SyncEngine {
                 automation.succeeded(automatic: attempt == .automatic, snapshot: snapshot,
                                      recorder: target, now: now(), skipped: skippedRecent)
             } else if attempt == .automatic && !waitForUnlock && automation.state.enabled {
-                automation.failed(now: now())
+                if !gate && deferredForNewPages { automation.deferredForNewPages(now: now()) }
+                else { automation.failed(now: now()) }
             }
         }
         attempt = nil
         checkedSnapshot = nil
         verified = false
         skippedRecent = false
+        deferredForNewPages = false
         requestedCharging = false
         completeRefresh(success || (purpose == .reconcile && !storagePending && !gate))
         connection = UUID()

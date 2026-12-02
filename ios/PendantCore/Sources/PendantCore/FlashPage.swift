@@ -194,7 +194,10 @@ public struct StorageState: Equatable, Sendable {
     public let totalPages: UInt64
 
     public init(payload: Data) throws {
-        let snapshot = try TrialStorageSnapshot(payload: payload)
+        try self.init(snapshot: TrialStorageSnapshot(payload: payload))
+    }
+
+    public init(snapshot: TrialStorageSnapshot) throws {
         guard let upper = UInt32(exactly: snapshot.newest) else { throw CoreError.malformed }
         oldest = snapshot.oldest
         newest = upper

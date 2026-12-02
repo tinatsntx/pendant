@@ -242,6 +242,36 @@ final class PhoneStorageTests: XCTestCase {
         }
     }
 
+    func testOnlyConsistentPrewriteGrowthPreservesTheQualifiedPermit() async throws {
+        for change in ["growth", "oldest", "decrease", "free", "connection", "epoch"] {
+            let r = try PhoneRig(newest: 46)
+            let trial = try await r.plan()
+            try await r.finish(trial)
+            let oldest = trial.upTo + 1
+            let plan = try requiredPlan(try await r.coordinator.planAfterSync(r.batch(oldest: oldest)))
+            do {
+                try await r.coordinator.perform(plan, readStatus: {
+                    switch change {
+                    case "oldest": return try r.status(oldest: oldest + 1, newest: 47)
+                    case "decrease": return try r.status(oldest: oldest, newest: 45)
+                    case "free": return try r.status(oldest: oldest, newest: 47, freeDelta: 1)
+                    case "connection": return try r.status(oldest: oldest, newest: 47, connection: UUID())
+                    case "epoch": return try r.status(oldest: oldest, newest: 47,
+                        scope: PageScope(device: r.scope.device, session: r.scope.session, epoch: "other"))
+                    default: return try r.status(oldest: oldest, newest: 47)
+                    }
+                }, write: { _, _ in XCTFail("Changed status reached submission") },
+                   observeBatch: { _ in throw StorageFreeingError.unexpectedBatch })
+                XCTFail("Changed status was accepted")
+            } catch let error as StorageFreeingError {
+                XCTAssertEqual(error == .recordingGrew, change == "growth", change)
+            }
+            XCTAssertEqual(r.coordinator.automaticEnabled, change == "growth", change)
+            XCTAssertFalse(r.coordinator.needsReconciliation)
+            XCTAssertEqual(r.writes, 1)
+        }
+    }
+
     func testTokenOneUseScopedRevokedAndExpired() async throws {
         let r = try PhoneRig()
         let plan = try await r.plan()

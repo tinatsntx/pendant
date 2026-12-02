@@ -166,6 +166,13 @@ final class AutoSyncScheduler {
         alert(.failures, active: next.failures > 3)
     }
 
+    func deferredForNewPages(now: Date) {
+        var next = state
+        next.lastCheck = now
+        if let retry = next.retryAt, retry <= now { next.retryAt = nil }
+        state = next
+    }
+
     func addedAudio(seconds: Double, now: Date, firstInBatch: Bool = true) {
         guard seconds > 0 else { return }
         let day = Calendar.current.startOfDay(for: now)
