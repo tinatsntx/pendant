@@ -81,6 +81,8 @@ extension RecordingIndex {
            attributes.isRegularFile == true, attributes.isSymbolicLink == false, (attributes.fileSize ?? 0) > 0,
            getxattr(final.path, attribute, &storedCount, countSize, 0, XATTR_NOFOLLOW) == countSize,
            Int(UInt32(littleEndian: storedCount)) <= recording.packetCount {
+            // Opening the URL for sharing does not reliably advance the filesystem access time.
+            try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: final.path)
             return AudioExportResult(url: final, concealedPackets: Int(UInt32(littleEndian: storedCount)))
         }
 
@@ -121,11 +123,11 @@ private struct PacketReader {
         nextSlice += 1
         let page: FlashPage
         do {
-            page = try pages.withPage(slice.entry) { handle, stamp in
-                try pages.verifiedPage(slice.entry, handle: handle, stamp: stamp)
-            }
+            page = try pages.resolvedPage(slice.entry)
         } catch let failure as ArchivePages.ReadFailure {
             throw AudioError.pageUnavailable(slice.entry.index, failure.reason)
+        } catch let error as ArchiveOffloadError {
+            throw error
         } catch {
             throw AudioError.pageUnavailable(slice.entry.index, .unreadablePage)
         }

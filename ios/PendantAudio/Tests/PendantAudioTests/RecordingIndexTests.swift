@@ -4,6 +4,43 @@ import PendantCore
 import XCTest
 
 final class RecordingIndexTests: XCTestCase {
+    func testOffloadPreservesRecordingAndTranscriptIdentityAfterIndexCacheRemoval() throws {
+        final class Drive: ArchiveCloudStore, @unchecked Sendable {
+            var available = true
+            var data = Data()
+            var manifest = Data()
+            var downloaded = false
+            var requests = 0
+            func stage(_ bytes: Data, manifest: Data, for entry: LedgerEntry) { data = bytes; self.manifest = manifest }
+            func withSnapshot(for entry: LedgerEntry, _ body: (Data, Data, () throws -> Bool) throws -> Void) throws {
+                try body(data, manifest, { true })
+            }
+            func contentsOrRequestDownload(for entry: LedgerEntry) -> Data? { requests += 1; return downloaded ? data : nil }
+            func evictCachedPage(for entry: LedgerEntry) {}
+        }
+        let rig = try SyntheticArchive()
+        defer { rig.close() }
+        try rig.capture(1)
+        let index = try RecordingIndex(archive: rig.archive, derivedRoot: rig.derivedRoot)
+        let first = try XCTUnwrap(index.refresh().recordings.first)
+        let drive = Drive()
+        rig.archive.setOffloadStore(drive)
+        let entry = try XCTUnwrap(rig.archive.entries.first)
+        XCTAssertEqual(try rig.archive.offload(entry, now: Date(timeIntervalSince1970: 1_800_000_000)) { true }, .offloaded)
+        try FileManager.default.removeItem(at: try index.workingDirectory().appending(path: "index.json"))
+        let remote = try XCTUnwrap(index.refresh().recordings.first)
+        XCTAssertEqual(first.id, remote.id)
+        XCTAssertEqual(first.duration, remote.duration)
+        XCTAssertTrue(remote.inICloudDrive)
+        XCTAssertEqual(drive.requests, 0)
+        XCTAssertFalse(try index.prepareDownload(remote, page: 0))
+        drive.downloaded = true
+        XCTAssertTrue(try index.prepareDownload(remote, page: 0))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: try index.exportOgg(remote).path))
+        drive.data = Data([9])
+        XCTAssertThrowsError(try index.prepareDownload(remote, page: 0))
+    }
+
     func testGroupsPagesAndReportsIssues() throws {
         let rig = try SyntheticArchive()
         defer { rig.close() }

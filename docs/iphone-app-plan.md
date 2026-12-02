@@ -50,6 +50,7 @@ All of it is tested on synthetic data **without a Mac or a Pendant**, so this wo
    - No runtime model downloads: WhisperKit must be configured with `download: false`, a bundled `modelFolder` and a local tokenizer [E WhisperKit downloads from Hugging Face by default].
    - A test fails the build if `URLSession`, `Network.framework` or any HTTP client is linked into the app target.
    - 2026-12-02 — Tina approved a user-initiated download of Apple's on-device speech model via AssetInventory (performed by iOS). The app itself still contains no network code; WhisperKit, if ever used, keeps download: false.
+   - 2026-12-02 — Tina selected “Offload to iCloud Drive” for older original recordings. Only Apple's ubiquity container file APIs may transfer these originals and their per-page manifests. iOS performs the transfer. Transcripts, summaries and search remain on the phone.
 5. **Allowed dependencies:**
    - Apple frameworks;
    - WhisperKit (MIT);
@@ -240,7 +241,8 @@ The physical M3 results cover repeat downloads, playback and recovery after proc
 | Approve the M2 probe | M2 |
 | Transition decision if M2 fails: reset or not, and before or after Dec 1 | M3 |
 | 2026-12-02, Tina approved Keeper’s Phone copy + iCloud Backup policy under rule 3. Automatic freeing defaults on after the supervised trial passes. | M4, decided |
-| 2026-12-02, Tina approved inclusion of the raw archive and ledger in encrypted iCloud device backup. The retention period for raw audio is still open. | Backup decided, retention by M6 |
+| 2026-12-02, Tina approved inclusion of the raw archive and ledger in encrypted iCloud device backup. | Backup decided |
+| 2026-12-02 — Tina selected iCloud Drive for recordings older than 30 days (adjustable from 7 to 365). After verified upload and a durable receipt, the phone releases the raw page. The Drive document then holds the original and device backups no longer contain that local raw file. | M6 |
 | Codex's access: allowed to push branches and open PRs in `tinatsntx/pendant`? | M0 |
 
 ---

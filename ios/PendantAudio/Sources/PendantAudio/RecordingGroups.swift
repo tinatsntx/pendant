@@ -27,7 +27,7 @@ struct RecordingGroups {
         self.maximumGap = maximumGap
     }
 
-    mutating func add(_ entry: LedgerEntry, result: PageOutcome) {
+    mutating func add(_ entry: LedgerEntry, result: PageOutcome, inCloud: Bool = false) {
         if scope != entry.scope {
             endRecording()
             attachIssuesToPrevious()
@@ -48,11 +48,11 @@ struct RecordingGroups {
             endRecording()
             addIssue(reason, indices: entry.index...entry.index, scope: entry.scope)
         case let .audio(timestamp, packets):
-            appendAudio(entry, timestamp: timestamp, count: packets)
+            appendAudio(entry, timestamp: timestamp, count: packets, inCloud: inCloud)
         }
     }
 
-    private mutating func appendAudio(_ entry: LedgerEntry, timestamp: UInt64, count: Int) {
+    private mutating func appendAudio(_ entry: LedgerEntry, timestamp: UInt64, count: Int, inCloud: Bool) {
         // Omi's pinned LimitlessProtocol.swift:245-270 reads the page timestamp in epoch milliseconds.
         let pageStart = Date(timeIntervalSince1970: Double(timestamp) / 1_000)
         if let previousTime,
@@ -70,7 +70,7 @@ struct RecordingGroups {
         while offset < count {
             let length = min(maximumPackets - clock.packetCount, count - offset)
             let packets = offset..<(offset + length)
-            slices.append(PageSlice(entry: entry, packets: packets))
+            slices.append(PageSlice(entry: entry, packets: packets, inCloud: inCloud))
             clock.append(pageStart: pageStart, packets: packets)
             offset += length
             previousTime = timestamp

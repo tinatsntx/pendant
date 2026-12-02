@@ -63,6 +63,34 @@ class OggCrcTest(unittest.TestCase):
         self.assertEqual(av.ogg_crc(b"123456789"), 0x89A1897F)
 
 
+def test_keeper_cloud_listing_is_reported_and_validated_against_ledger(tmp_path):
+    export = tmp_path / "export"
+    (export / "ledger").mkdir(parents=True)
+    path = "raw/2026-01-02/d1-a-s7-etest/1.page"
+    digest = hashlib.sha256(b"synthetic original").hexdigest()
+    listing = {"path": path, "sha256": digest}
+    ledger = export / "ledger/ledger.jsonl"
+    ledger.write_text(json.dumps({"rawPath": path, "sha256": digest, "verified": True}) + "\n")
+    raw = export / "raw-manifest.json"
+    raw.write_text(json.dumps({"files": [], "inICloudDrive": [dict(listing, path=path[4:])]}))
+    inventory = [{"path": f.relative_to(export).as_posix(), "sha256": hashlib.sha256(f.read_bytes()).hexdigest()}
+                 for f in [ledger, raw]]
+    manifest = export / "export-manifest.json"
+    def write(cloud):
+        manifest.write_text(json.dumps({"files": inventory, "inICloudDrive": cloud}))
+    write([listing])
+    report = tmp_path / "report"
+    for cmd in [["scan", export, "--out", report, "--no-decode"], ["check-copy", manifest, export]]:
+        status, output = run(*cmd)
+        assert status == 0 and "IN ICLOUD DRIVE" in output and digest in output
+        assert "MISSING:" not in output
+    assert path in (report / "report.md").read_text()
+    for cloud in [[], [dict(listing, sha256="0" * 64)], [dict(listing, path="evidence/1.page")], [listing, listing]]:
+        write(cloud)
+        assert run("scan", export, "--out", report, "--no-decode")[0] == 1
+        assert run("check-copy", manifest, export)[0] == 1
+
+
 def test_keeper_rejects_tampered_evidence_even_with_matching_export_manifest(tmp_path):
     export = tmp_path / "export"
     folder = export / "evidence" / "unverified"

@@ -16,14 +16,16 @@ public final class Archive {
     public let root: URL
     public let backupRoot: URL?
     private let protection: ArchiveProtection
-    private let local: LocalFiles
+    let local: LocalFiles
     private let files: any DurableFiles
     private let decodeVerified: (LedgerEntry, FlashPage) -> Bool
     private let ackNow: () -> ContinuousClock.Instant
     private let receiptKeyStore: (any ReceiptKeyStore)?
     private let trialConfiguration: AckPlanner.TrialConfiguration
     private let volumeIdentity: (URL) throws -> String
-    private let lock = NSRecursiveLock()
+    // Storage offload shares capture's writer lock, path validation and durable file policy.
+    let lock = NSRecursiveLock()
+    var offloadStore: (any ArchiveCloudStore)?
     private var writer: ArchiveWriterLock?
     private var ledger: Ledger?
     private var closed = false
@@ -328,6 +330,13 @@ public final class Archive {
                 enumerator.skipDescendants()
             } else if item.lastPathComponent.hasPrefix(".pending-") {
                 let parts = item.pathComponents.suffix(enumerator.level)
+                if parts.starts(with: ["offload-index", "raw"]), parts.count == 5,
+                   UUID(uuidString: String(item.lastPathComponent.dropFirst(".pending-".count))) != nil,
+                   try fileType(item) == .typeRegular {
+                    // An interrupted metadata receipt never authorized removal. Preserve it away from live routes.
+                    try preserveRecoveryFile(item, in: root.appendingPathComponent("offload-index/interrupted"))
+                    return
+                }
                 if parts.starts(with: ["ledger", "locations"]) {
                     // Only a route write's temporary file belongs in pending recovery.
                     guard parts.count == 4, PageScope.isDirectoryName(item.deletingLastPathComponent().lastPathComponent),
@@ -382,7 +391,9 @@ public final class Archive {
             }
         }
         try ledger.forEachEntry { entry in
-            _ = try self.readVerified(entry, in: self.root)
+            if try verifySecondCopies || self.offloadedPage(entry) == nil {
+                _ = try self.readVerified(entry, in: self.root)
+            }
             if verifySecondCopies {
                 _ = try self.secondCopyVerified(entry)
                 // M3 persisted these per-page hashes. Check their integrity during repair only.
@@ -453,6 +464,7 @@ public final class Archive {
             let relative = String(decoding: try files.read(item), as: UTF8.self)
             let entry = try ledger.entry(scopeDirectory: scope, index: index)
             guard let candidate = try recoveryRawPage(relative, scopeDirectory: scope, index: index) else {
+                if let entry, relative == entry.rawPath, try uploadedReceipt(entry) != nil { return }
                 guard entry == nil else { throw CoreError.corruptLedger }
                 // Capture publishes the route before the page and commits the ledger last.
                 try preserveRecoveryFile(item, in: root.appendingPathComponent("recovery/interrupted-routes"))
@@ -847,6 +859,18 @@ public final class Archive {
             let result = try AckBoundary.evaluate(scope: scope, oldest: oldest, newest: newest, checkpoint: start,
                                                   issueToken: full) { index in
                 guard let entry = try ledger.entry(scope, index) else { return .missing(index) }
+                // Coverage can reuse historical verification. Issuing a token still runs every live check below.
+                if let page = try offloadedPage(entry) {
+                    guard !full else { return .missing(index) }
+                    guard page.strictClassification == entry.classification, entry.classification == .audio else {
+                        return .unsafePage(index, entry.classification)
+                    }
+                    guard let backupRoot else { return .backupUnavailable(index) }
+                    let path = try rawURL(entry.rawPath, in: backupRoot, scope: entry.scope, index: index)
+                    guard try LocalFiles.exists(path) else { return .backupUnavailable(index) }
+                    _ = try readVerified(entry, in: backupRoot)
+                    return page.decodeVerified ? nil : .decodeUnverified(index)
+                }
                 let raw = try readVerified(entry, in: root)
                 let page = FlashPage(storageBuffer: raw)
                 guard page.index == index, page.session == scope.session, page.classification == entry.classification,
@@ -864,6 +888,8 @@ public final class Archive {
             return result
         } catch AckPlanner.Refusal.boundary(let block) {
             return .blocked(block)
+        } catch is ArchiveOffloadError {
+            return .blocked(.storageFailure)
         } catch {
             handleFailure(error)
             return .blocked(currentState == .paused ? .protectedData : .storageFailure)
@@ -904,7 +930,10 @@ public final class Archive {
         guard !closed, let ledger, try ledger.entry(entry.scope, entry.index) == entry else {
             throw CoreError.storageFailure
         }
-        do { return try readVerified(entry, in: root) }
+        do {
+            if try offloadedPage(entry) != nil { return try resolveCloudPage(entry) }
+            return try readVerified(entry, in: root)
+        }
         catch CoreError.corruptLedger { recordFault(.integrity); throw CoreError.corruptLedger }
     }
 
@@ -1123,6 +1152,8 @@ public final class Archive {
         } catch CoreError.malformed {
             // A gap or mismatched range digest means the incoming receipt is invalid.
             throw CoreError.malformed
+        } catch let error as ArchiveOffloadError {
+            throw error
         } catch {
             handleFailure(error)
             throw error
@@ -1156,8 +1187,13 @@ public final class Archive {
         return formatter.string(from: date) == day
     }
 
-    private func rawURL(_ path: String, in root: URL, scope: PageScope, index: UInt32) throws -> URL {
+    func rawURL(_ path: String, in root: URL, scope: PageScope, index: UInt32) throws -> URL {
         try rawURL(path, in: root, scopeDirectory: scope.directoryName, index: index)
+    }
+
+    func verifiedDecodeBeforeOffload(_ entry: LedgerEntry, page: FlashPage) -> Bool {
+        entry.classification == .audio && page.index == entry.index && page.session == entry.scope.session
+            && page.classification == .audio && decodeVerified(entry, page)
     }
 
     private func rawURL(_ path: String, in root: URL, scopeDirectory: String, index: UInt32) throws -> URL {
