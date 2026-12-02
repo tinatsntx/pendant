@@ -186,7 +186,7 @@ public struct FlashPage {
     }
 }
 
-public struct StorageState: Equatable {
+public struct StorageState: Equatable, Sendable {
     public let oldest: UInt32
     public let newest: UInt32
     public let session: UInt32

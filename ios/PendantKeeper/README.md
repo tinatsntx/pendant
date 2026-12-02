@@ -1,13 +1,13 @@
 # Pendant Keeper
 
-Pendant Keeper copies recordings from an already-paired Limitless Pendant to the iPhone. It saves the original page bytes, verifies their hashes and tracks gaps in the page range the Pendant reported. A matching replay counts as already archived. Differing or unverified bytes are kept for review. Keeper can request status and start or stop a batch download. Deletion acknowledgements are compiled out, so syncing leaves the Pendant’s copy in place.
+Pendant Keeper copies recordings from an already-paired Limitless Pendant to the iPhone. It saves the original page bytes, verifies their hashes and tracks gaps in the page range the Pendant reported. A matching replay counts as already archived. Differing or unverified bytes are kept for review. Keeper copies the pages with status, batch start and batch stop. Automatic storage freeing stays locked until the owner completes the supervised trial in Archive.
 
 - **Today** lists daily notes. Open a day for its summary and passages. Tap a passage to open its recording at the matching playback offset.
 - **Recordings** groups playable audio by day. Open a recording to play, seek, change speed, share audio or transcribe. Search a transcript to jump to a passage.
 - **Sync** shows automatic sync settings, transfer progress, the last result and outstanding page ranges.
 - **Archive** shows saved pages, evidence needing review, the transcription queue, speech model status on iOS 26, and the export to Files. **Diagnostics** shows recent journal events and the synthetic storage test.
 
-The archive, derived audio and transcripts stay in Application Support and are excluded from iCloud backup. Recognition runs on the iPhone. On iOS 26, tapping **Download speech model** asks Apple’s system service to install the language model. Viewing model status does not start the download.
+The raw archive and ledger in Application Support are eligible for iCloud device backup. Derived audio, transcripts, exports and the storage-freeing journal are excluded. Recognition runs on the iPhone. On iOS 26, tapping **Download speech model** asks Apple’s system service to install the language model. Viewing model status does not start the download.
 
 ## Install from Xcode
 
@@ -40,9 +40,17 @@ Complete **Sync now** once with the paired Pendant. Keeper then turns **Automati
 
 Keeper remembers the selected recorder and asks iOS to reconnect when it comes back into range. Launching Keeper, returning to the foreground, unlocking after a storage pause, and an iOS background refresh can also start a check. While iOS gives it execution time, Keeper aims to check every 20 minutes. It also requests an opportunistic refresh roughly every 30 minutes. **Next expected** shows the policy time. iOS may wake Keeper later.
 
-Each attempt checks the recorder’s status. If the same recorder reports the same session and page range within ten minutes of a verified sync, Keeper skips the transfer. A changed range can sync immediately. At 75% full the interval drops to ten minutes, and at 90% it drops to five. Local alerts mark threshold crossings. Copying pages preserves the originals, so the Pendant’s used percentage can stay high after a complete sync.
+Each attempt checks the recorder’s status. If the same recorder reports the same session and page range within ten minutes of a verified sync, Keeper skips the transfer. A changed range can sync immediately. At 75% full the interval drops to ten minutes, and at 90% it drops to five. Local alerts mark threshold crossings. The Pendant’s used percentage can stay high until a storage-free request is eligible and confirmed.
 
 Keeper allows one transfer at a time. It writes the journal before starting a batch, stops on a stall or expiration, and requires the original recorder’s matching downloads-off reply. After an interruption it attempts cleanup on a fresh link. An unresolved gate or a full iPhone archive needs attention in **Sync**. Automatic failures retry after 5, 10, 20, 40, 80, then 120 minutes, with a local alert after the fourth consecutive failure. **Daily audio summary** is optional and defaults to off. It schedules a local 9 p.m. notification with the number of minutes newly archived that day.
+
+## Freeing Pendant storage
+
+In **Archive → Pendant storage**, check that iCloud Backup is on for this iPhone, that Keeper is included, and that the device backup has completed. Keeper verifies file eligibility. iOS manages backup completion.
+
+Complete a sync and allow 24 hours for the verified copies to age. **First storage-free trial** asks for confirmation before permanently freeing up to 32 eligible pages. Keep Keeper open for the trial. It retains the newest 64 pages, reads fresh recorder status, and downloads the remaining window to verify the result. With the default preference, passing the trial turns on **Automatic storage freeing**. It can free up to 128 eligible pages after a complete sync. Turn the toggle off to stop future automatic submissions.
+
+A pending request is checked against the original recorder after any interrupted batch has stopped. Keeper does not resend that request. If Keeper reports an anomaly, read its notice in Archive before considering another supervised trial.
 
 ## Automatic transcription and daily notes
 

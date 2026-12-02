@@ -160,6 +160,56 @@
       isa = PBXBuildFile;
       fileRef = 000000000000000000000054;
     };
+    000000000000000000000056 = {
+      isa = PBXFileReference;
+      lastKnownFileType = sourcecode.swift;
+      path = StorageFreeing.swift;
+      sourceTree = "<group>";
+    };
+    000000000000000000000057 = {
+      isa = PBXBuildFile;
+      fileRef = 000000000000000000000056;
+    };
+    000000000000000000000058 = {
+      isa = PBXFileReference;
+      lastKnownFileType = sourcecode.swift;
+      path = StorageFreeingDecoder.swift;
+      sourceTree = "<group>";
+    };
+    000000000000000000000059 = {
+      isa = PBXBuildFile;
+      fileRef = 000000000000000000000058;
+    };
+    00000000000000000000005A = {
+      isa = PBXFileReference;
+      lastKnownFileType = sourcecode.swift;
+      path = StorageFreeingRadio.swift;
+      sourceTree = "<group>";
+    };
+    00000000000000000000005B = {
+      isa = PBXBuildFile;
+      fileRef = 00000000000000000000005A;
+    };
+    00000000000000000000005C = {
+      isa = PBXFileReference;
+      lastKnownFileType = sourcecode.swift;
+      path = StorageFreeingViews.swift;
+      sourceTree = "<group>";
+    };
+    00000000000000000000005D = {
+      isa = PBXBuildFile;
+      fileRef = 00000000000000000000005C;
+    };
+    00000000000000000000005E = {
+      isa = PBXFileReference;
+      lastKnownFileType = sourcecode.swift;
+      path = StorageFreeingFilePolicyTests.swift;
+      sourceTree = "<group>";
+    };
+    00000000000000000000005F = {
+      isa = PBXBuildFile;
+      fileRef = 00000000000000000000005E;
+    };
     000000000000000000000001 = {
       isa = PBXFileReference;
       lastKnownFileType = sourcecode.swift;
@@ -220,6 +270,10 @@
         000000000000000000000048,
         000000000000000000000052,
         000000000000000000000054,
+        00000000000000000000005C,
+        00000000000000000000005A,
+        000000000000000000000058,
+        000000000000000000000056,
         000000000000000000000050,
       );
       path = App;
@@ -230,6 +284,7 @@
       children = (
         000000000000000000000005,
         00000000000000000000003A,
+        00000000000000000000005E,
       );
       path = Tests;
       sourceTree = "<group>";
@@ -307,6 +362,10 @@
         000000000000000000000049,
         000000000000000000000053,
         000000000000000000000055,
+        00000000000000000000005D,
+        00000000000000000000005B,
+        000000000000000000000059,
+        000000000000000000000057,
         000000000000000000000051,
       );
       runOnlyForDeploymentPostprocessing = 0;
@@ -321,6 +380,7 @@
       files = (
         000000000000000000000016,
         00000000000000000000003B,
+        00000000000000000000005F,
       );
       runOnlyForDeploymentPostprocessing = 0;
     };

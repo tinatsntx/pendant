@@ -68,6 +68,7 @@ public final class KeeperArchive: @unchecked Sendable {
     public let root: URL
     let archive: Archive
     private var known: [Key: LedgerEntry] = [:]
+    private var backupMigrated = false
     private(set) var indexed = false
     @MainActor private var consumers: [Weak] = []
     private let now: @Sendable () -> Date
@@ -108,6 +109,10 @@ public final class KeeperArchive: @unchecked Sendable {
     func setProtectedDataAvailable(_ available: Bool) throws {
         try archive.setProtectedDataAvailable(available)
         if available && !indexed { try buildIndex() }
+        if available, indexed, !backupMigrated, let backup = policy as? KeeperArchiveBackupPolicy {
+            try backup.migrateExistingArchive()
+            backupMigrated = true
+        }
     }
 
     private func buildIndex() throws {

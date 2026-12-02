@@ -63,6 +63,10 @@ fi
 grep -q 'inaccessible' "$scratch/grant.log"
 
 echo 'PASS: typed synchronous submission compiles; raw encoding, token construction and grants are inaccessible'
+# Check the actual app sources as well as an ordinary client compiled against the module.
+swift test --skip-build --filter 'FormatAndSafetyTests.test(ProbeSourcesAreReadOnlyAndOffline|SourcesHaveNoForbiddenCommandsNetworkingOrDependencies)' > "$scratch/app-boundary.log"
+grep -q 'Executed 2 tests, with 0 failures' "$scratch/app-boundary.log"
+echo 'PASS: Probe and Trial sources cannot import the privileged SPI, reference the encoder, or add a GATT sink'
 # Reference tokens can be aliased. Actual consumption, revocation and expiry require runtime checks.
 swift test --skip-build --filter PhoneStorageTests.testToken
 

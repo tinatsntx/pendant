@@ -1,7 +1,54 @@
 import Foundation
 @_spi(KeeperStorageFreeing) import PendantCore
 
-typealias KeeperFreeing = StorageFreeingCoordinator
+/// Keep all privileged Core access in this file. A typealias does not export SPI members.
+@MainActor
+final class KeeperFreeing {
+    private let core: StorageFreeingCoordinator
+    var hasPassedTrial: Bool { core.hasPassedTrial }
+    var ownerWantsAutomatic: Bool { core.ownerWantsAutomatic }
+    var pendingScope: PageScope? { core.pendingScope }
+    var needsReconciliation: Bool { core.needsReconciliation }
+    var notice: String? { core.notice }
+
+    init(archive: Archive, verifyAudio: @escaping (FlashPage) -> Bool,
+         prepareBackup: @escaping () throws -> Void, notify: @escaping (String) -> Void) throws {
+        core = try StorageFreeingCoordinator(archive: archive, verifyAudio: verifyAudio,
+                                             prepareBackup: prepareBackup, notify: notify)
+    }
+
+    #if SWIFT_PACKAGE
+    // The package test fixture drives Core's internal synthetic clock.
+    init(testCoordinator: StorageFreeingCoordinator) { core = testCoordinator }
+    #endif
+
+    func setAutomatic(_ enabled: Bool) throws { try core.setAutomatic(enabled) }
+    func reportAnomaly(_ detail: String) throws { try core.reportAnomaly(detail) }
+
+    /// Even before qualification, a clean window starts the age of each verified phone copy.
+    func afterSync(_ batch: StorageFreeingBatch, supervised: Bool, on link: KeeperFreeingConnection,
+                   validate: () throws -> Void, submitted: () -> Void,
+                   observe: @MainActor (StorageFreeingStatus) async throws -> StorageFreeingBatch) async throws -> Bool {
+        guard let plan = try await core.planAfterSync(batch, supervisedTrial: supervised) else { return false }
+        try validate()
+        guard supervised || core.automaticEnabled else { throw CancellationError() }
+        try await core.perform(plan, readStatus: link.readStatus, write: { token, status in
+            try validate()
+            guard status.connection == link.generation, status.scope == link.scope,
+                  supervised || (core.hasPassedTrial && core.ownerWantsAutomatic) else {
+                throw StorageFreeingError.unavailable
+            }
+            try link.write(token)
+            submitted()
+        }, observeBatch: observe)
+        return true
+    }
+
+    func reconcile(on link: KeeperFreeingConnection,
+                   observe: @MainActor (StorageFreeingStatus) async throws -> StorageFreeingBatch) async throws {
+        try await core.reconcile(readStatus: link.readStatus, observeBatch: observe)
+    }
+}
 
 /// The general packet allowlist stays closed to operation 7. This overload accepts
 /// only the scoped capability during the coordinator's synchronous write callback.
@@ -96,6 +143,8 @@ struct KeeperArchiveBackupPolicy: KeeperFilePolicy {
             guard archive.standardizedFileURL.path == archive.resolvingSymlinksInPath().path else {
                 throw CoreError.unsafePath
             }
+            let journal = archive.appending(path: "storage-freeing")
+            try files.createDirectory(at: journal, withIntermediateDirectories: true)
             for child in try children(archive) {
                 guard try child.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink != true else {
                     throw CoreError.unsafePath
@@ -119,5 +168,131 @@ extension KeeperFilePolicy {
     func writeSyncMetadata(_ bytes: Data, to url: URL) throws {
         try DurableReplacement.writePrepared(bytes, to: url, protection: journalProtection,
                                              prepareTemporary: { try excludeFromBackup($0) })
+    }
+}
+
+private enum StorageTransportError: LocalizedError {
+    case timedOut
+    var errorDescription: String? { "The recorder did not complete the requested write or status check in time." }
+}
+
+/// Exclusive ownership of a single physical connection. A GET completes only after
+/// both its own ATT callback and its matching status. The RX timestamp stays intact.
+@MainActor
+final class KeeperFreeingConnection {
+    let scope: PageScope
+    let generation: UUID
+    private let radio: any KeeperRadio
+    private let scheduler: any SyncScheduler
+    private let timeout: TimeInterval
+    private(set) var failure: Error?
+    private var timer: (any SyncTimer)?
+    private var awaitingWrite = false
+    private var writeWaiter: CheckedContinuation<Void, Error>?
+    private var statusWaiter: CheckedContinuation<StorageFreeingStatus, Error>?
+    private var request: UInt32?
+    private var reply: StorageFreeingStatus?
+    private var wroteStatus = false
+    private var batchWaiter: CheckedContinuation<StorageFreeingBatch, Error>?
+    var observing: Bool { batchWaiter != nil }
+
+    init(scope: PageScope, generation: UUID, radio: any KeeperRadio, scheduler: any SyncScheduler, timeout: TimeInterval) {
+        self.scope = scope
+        self.generation = generation
+        self.radio = radio
+        self.scheduler = scheduler
+        self.timeout = timeout
+    }
+
+    private func armTimeout() {
+        timer?.cancel()
+        timer = scheduler.after(timeout) { [weak self] in self?.invalidate(StorageTransportError.timedOut) }
+    }
+
+    func invalidate(_ error: Error) {
+        failure = failure ?? error
+        timer?.cancel()
+        writeWaiter?.resume(throwing: error)
+        writeWaiter = nil
+        statusWaiter?.resume(throwing: error)
+        statusWaiter = nil
+        batchWaiter?.resume(throwing: error)
+        batchWaiter = nil
+        request = nil
+        reply = nil
+    }
+
+    func write(_ token: AckBoundary.Token) throws {
+        try Task.checkCancellation()
+        if let failure { throw failure }
+        try radio.writeStorageFree(token)
+        awaitingWrite = true
+    }
+
+    func didWriteStorageFree() {
+        awaitingWrite = false
+        writeWaiter?.resume()
+        writeWaiter = nil
+    }
+
+    func readStatus() async throws -> StorageFreeingStatus {
+        if let failure { throw failure }
+        try Task.checkCancellation()
+        armTimeout()
+        defer { timer?.cancel() }
+        if awaitingWrite {
+            try await withCheckedThrowingContinuation { writeWaiter = $0 }
+        }
+        if let failure { throw failure }
+        try Task.checkCancellation()
+        return try await withCheckedThrowingContinuation { continuation in
+            statusWaiter = continuation
+            wroteStatus = false
+            do { request = try radio.write(.status) }
+            catch { invalidate(error) }
+        }
+    }
+
+    func didWriteStatus(_ id: UInt32) {
+        guard request == id else { return }
+        wroteStatus = true
+        completeStatus()
+    }
+
+    func receive(_ payload: Data) throws {
+        guard let request else { return }
+        do {
+            guard try StorageFreeingStatus.matchesResponse(payload, requestID: request) else { return }
+            guard reply == nil else { throw StorageFreeingError.unexpectedStatus }
+            reply = try StorageFreeingStatus(payload: payload, scope: scope, connection: generation, requestID: request)
+            completeStatus()
+        } catch {
+            invalidate(StorageFreeingError.unexpectedStatus)
+            throw StorageFreeingError.unexpectedStatus
+        }
+    }
+
+    private func completeStatus() {
+        guard wroteStatus, let reply, let waiter = statusWaiter else { return }
+        statusWaiter = nil
+        request = nil
+        self.reply = nil
+        waiter.resume(returning: reply)
+    }
+
+    func observe(start: () throws -> Void) async throws -> StorageFreeingBatch {
+        if let failure { throw failure }
+        try Task.checkCancellation()
+        return try await withCheckedThrowingContinuation { continuation in
+            batchWaiter = continuation
+            do { try start() }
+            catch { invalidate(error) }
+        }
+    }
+
+    func finishObservation(_ batch: StorageFreeingBatch) {
+        let waiter = batchWaiter
+        batchWaiter = nil
+        waiter?.resume(returning: batch)
     }
 }

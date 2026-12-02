@@ -29,7 +29,17 @@ final class KeeperBluetooth: NSObject, KeeperRadio, @preconcurrency CBCentralMan
     // pendant-cli@5e0eace94042096a74944861cc4d60060cd3aa8f proto/server.proto:140-150.
     // Seed the request IDs to reduce reuse across relaunches. UNVERIFIED across firmware.
     private var index = UInt32.random(in: 1...(UInt32.max / 2))
-    private var pending: [KeeperCommand] = []
+    private enum Pending { case command(KeeperCommand, UInt32), storageFree }
+    private var pending: [Pending] = []
+    private var generation: UUID?
+    private var liveScope: PageScope?
+    private var statusRequest: UInt32?
+
+    func beginGeneration(_ generation: UUID) {
+        self.generation = generation
+        liveScope = nil
+        statusRequest = nil
+    }
     private var inboundBytes = 0
     private var closing = false
     private var resumeID: UUID?
@@ -103,7 +113,7 @@ final class KeeperBluetooth: NSObject, KeeperRadio, @preconcurrency CBCentralMan
                 clear()
             } else if !closing && event != nil {
                 disconnect(reason: central.state == .unauthorized
-                    ? "Bluetooth permission is off for Pendant Keeper. Turn it on in Settings › Pendant Keeper."
+                    ? "Bluetooth permission is off for Pendant Keeper. Turn it on in Settings â€º Pendant Keeper."
                     : "Bluetooth is off or unavailable.")
             }
             return
@@ -227,15 +237,33 @@ final class KeeperBluetooth: NSObject, KeeperRadio, @preconcurrency CBCentralMan
         guard data.count <= p.maximumWriteValueLength(for: .withResponse) else { throw CoreError.limit }
         try KeeperWriteBoundary.send(data, index: requestID, peripheral: p, characteristic: tx)
         index += 1
-        pending.append(command)
+        pending.append(.command(command, requestID))
+        liveScope = nil
+        statusRequest = command == .status ? requestID : nil
         return requestID
+    }
+
+    func writeStorageFree(_ token: AckBoundary.Token) throws {
+        guard !closing, let p = target, p.state == .connected, let tx, rx?.isNotifying == true,
+              let scope = liveScope, let generation, pending.isEmpty, index < UInt32.max else {
+            throw StorageFreeingError.wrongConnection
+        }
+        try KeeperWriteBoundary.send(token, scope: scope, connection: generation, index: index,
+                                     peripheral: p, characteristic: tx)
+        index += 1
+        liveScope = nil
+        pending.append(.storageFree)
     }
 
     func peripheral(_ p: CBPeripheral, didWriteValueFor c: CBCharacteristic, error: Error?) {
         guard !closing, target === p, c === tx, !pending.isEmpty else { return }
-        let command = pending.removeFirst()
-        if let error { event?(.failed("Command \(command.rawValue) failed: \(error.localizedDescription)")); return }
-        event?(.wrote(command))
+        let completed = pending.removeFirst()
+        if let error { event?(.failed("Pendant write failed: \(error.localizedDescription)")); return }
+        switch completed {
+        case .command(.status, let id): event?(.statusWritten(id))
+        case .command(let command, _): event?(.wrote(command))
+        case .storageFree: event?(.storageFreeWritten)
+        }
     }
 
     func peripheral(_ p: CBPeripheral, didUpdateValueFor c: CBCharacteristic, error: Error?) {
@@ -243,8 +271,21 @@ final class KeeperBluetooth: NSObject, KeeperRadio, @preconcurrency CBCentralMan
         guard error == nil, let bytes = c.value else { event?(.failed("Pendant notification failed.")); return }
         inboundBytes += bytes.count
         guard inboundBytes <= receiveLimit else { event?(.failed("Receive limit reached for this connection.")); return }
-        do { if let message = try assembler.receive(bytes) { event?(.payload(message)) } }
-        catch { event?(.failed("Invalid Pendant fragment (\(error)). \(Fragment.headerDescription(bytes))")) }
+        do {
+            guard let message = try assembler.receive(bytes) else { return }
+            if let id = statusRequest, let generation,
+               (try? StorageFreeingStatus.matchesResponse(message, requestID: id)) == true {
+                statusRequest = nil
+                liveScope = nil
+                if let storage = try? StorageState(payload: message),
+                   let scope = try? PageScope(device: p.identifier.uuidString, session: storage.session, epoch: KeeperArchive.epoch),
+                   (try? StorageFreeingStatus(payload: message, scope: scope, connection: generation, requestID: id)) != nil {
+                    liveScope = scope
+                }
+            }
+            event?(.payload(message))
+        }
+        catch { event?(.invalidPayload(bytes, "Invalid Pendant fragment (\(error)). \(Fragment.headerDescription(bytes))")) }
     }
 
     func disconnect() {
@@ -252,6 +293,9 @@ final class KeeperBluetooth: NSObject, KeeperRadio, @preconcurrency CBCentralMan
     }
 
     private func disconnect(reason: String?) {
+        generation = nil
+        liveScope = nil
+        statusRequest = nil
         closing = true
         let poweredOn = central?.state == .poweredOn
         if poweredOn { central?.stopScan() }
@@ -278,6 +322,9 @@ final class KeeperBluetooth: NSObject, KeeperRadio, @preconcurrency CBCentralMan
     }
 
     private func clear() {
+        generation = nil
+        liveScope = nil
+        statusRequest = nil
         target?.delegate = nil
         target = nil
         tx = nil

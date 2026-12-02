@@ -1,8 +1,7 @@
 import Foundation
 import PendantCore
 
-/// The only commands Pendant Keeper can express. There is no deletion command:
-/// `CommandPolicy.ack` stays compile-time unavailable and nothing here can reach it.
+/// Ordinary sync commands. Storage freeing uses a separate typed sink.
 enum KeeperCommand: String, CaseIterable, Codable {
     case status, startBatch, stopBatch
 
@@ -36,7 +35,7 @@ extension KeeperWriteBoundary {
 }
 
 enum KeeperRadioEvent {
-    case found(UUID, String), ready, payload(Data), wrote(KeeperCommand), disconnected(String?), failed(String)
+    case found(UUID, String), ready, payload(Data), invalidPayload(Data, String), wrote(KeeperCommand), statusWritten(UInt32), storageFreeWritten, disconnected(String?), failed(String)
 }
 
 /// A restored connection can already be connected or still be awaiting range.
@@ -62,7 +61,9 @@ protocol KeeperRadio: AnyObject {
     func standby(_ id: UUID?, connected: @escaping (UUID, Bool) -> Void)
     func find(previous: UUID?, fresh: Bool)
     func connect(_ id: UUID)
+    func beginGeneration(_ generation: UUID)
     func write(_ command: KeeperCommand) throws -> UInt32
+    func writeStorageFree(_ token: AckBoundary.Token) throws
     func disconnect()
     /// Detach a closing central and its peripheral callbacks before starting a new search.
     func retire()

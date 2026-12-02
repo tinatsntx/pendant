@@ -21,8 +21,16 @@ struct PendantKeeperApp: App {
             }
             .environment(engine)
             .environment(delegate.automation)
+            .onAppear { engine.setStorageForeground(scenePhase == .active) }
+            .alert("Pendant storage", isPresented: Binding(
+                get: { scenePhase == .active && engine.storageFreeingAlert != nil },
+                set: { if !$0 { engine.storageFreeingAlert = nil } }
+            )) {
+                Button("OK") { engine.storageFreeingAlert = nil }
+            } message: { Text(engine.storageFreeingAlert ?? "") }
             .onChange(of: engine.phase) { _, phase in UIApplication.shared.isIdleTimerDisabled = phase != .idle }
             .onChange(of: scenePhase) { _, next in
+                engine.setStorageForeground(next == .active)
                 engine.sceneBackgroundTimeChanged(remaining: next == .background ? UIApplication.shared.backgroundTimeRemaining : nil)
                 if next == .active {
                     engine.setProtectedDataAvailable(UIApplication.shared.isProtectedDataAvailable)
@@ -100,10 +108,17 @@ extension SyncEngine {
     static func live(protectedDataAvailable available: Bool, radio: KeeperBluetooth, services: IPhoneAutomation) -> SyncEngine {
         let directory = (try? SyncJournalStore.defaultDirectory())
             ?? URL.applicationSupportDirectory.appending(path: "Pendant Keeper", directoryHint: .isDirectory)
-        let policy = IPhoneFilePolicy()
-        return SyncEngine(radio: radio, store: SyncJournalStore(directory: directory, policy: policy),
+        let policy = KeeperArchiveBackupPolicy(support: directory.resolvingSymlinksInPath(),
+                                               documents: URL.documentsDirectory.resolvingSymlinksInPath(),
+                                               flags: DeviceBackupFlags())
+        let engine = SyncEngine(radio: radio, store: SyncJournalStore(directory: directory, policy: policy),
                           library: nil, protectedDataAvailable: available, openArchive: { unlocked in
             try KeeperArchive(root: directory.appending(path: "Archive"), protectedDataAvailable: unlocked, policy: policy)
         }, background: IPhoneBackgroundTask(), automation: AutoSyncScheduler(services: services))
+        engine.makeFreeing = { library, notify in
+            try KeeperFreeing(archive: library.archive, verifyAudio: KeeperPageDecoder.verifies,
+                              prepareBackup: policy.apply, notify: notify)
+        }
+        return engine
     }
 }

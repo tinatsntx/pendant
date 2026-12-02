@@ -1,5 +1,9 @@
 import Foundation
+#if SWIFT_PACKAGE
+@_spi(KeeperStorageFreeing) @testable import PendantCore
+#else
 import PendantCore
+#endif
 import XCTest
 @testable import PendantKeeper
 
@@ -8,6 +12,13 @@ import XCTest
 @MainActor
 private final class FakeRadio: KeeperRadio {
     var event: ((KeeperRadioEvent) -> Void)?
+    private(set) var generation: UUID?
+    func beginGeneration(_ generation: UUID) { self.generation = generation }
+    var storageWriter: ((AckBoundary.Token) throws -> Void)?
+    func writeStorageFree(_ token: AckBoundary.Token) throws {
+        guard connected, let storageWriter else { throw StorageFreeingError.wrongConnection }
+        try storageWriter(token)
+    }
     private(set) var commands: [KeeperCommand] = []
     private(set) var lookups: [UUID?] = []
     private(set) var connects: [UUID] = []
@@ -1830,3 +1841,243 @@ final class KeeperWriteBoundaryTests: XCTestCase {
         }
     }
 }
+
+#if SWIFT_PACKAGE
+@MainActor
+private final class StorageSyncFixture {
+    let h: Harness
+    var writes: [UInt32] = []
+    let high: UInt32 = 100
+
+    init(root: URL? = nil) throws {
+        h = try Harness(root: root, services: AutomationSpy())
+        let clock = h.clock
+        h.engine.makeFreeing = { library, notify in
+            KeeperFreeing(testCoordinator: try StorageFreeingCoordinator(
+                archive: library.archive, policy: PhoneStoragePolicy(), verifyAudio: { $0.classification == .audio },
+                prepareBackup: {}, notify: notify, date: { clock.date }, uptime: { clock.date.timeIntervalSince1970 }))
+        }
+        h.radio.storageWriter = { [weak self] token in
+            guard let self, let generation = h.radio.generation else { throw StorageFreeingError.wrongConnection }
+            let scope = try PageScope(device: device.uuidString, session: 3, epoch: KeeperArchive.epoch)
+            try KeeperWriteBoundary.send(token, scope: scope, connection: generation, index: 123) { packet in
+                XCTAssertThrowsError(try KeeperWriteBoundary.send(packet, index: 123) { _ in XCTFail("Raw ACK escaped") })
+                writes.append(token.upTo)
+            }
+            XCTAssertThrowsError(try KeeperWriteBoundary.send(token, scope: scope, connection: generation, index: 124) { _ in
+                XCTFail("The token was spent twice")
+            })
+        }
+        h.engine.setStorageForeground(true)
+        h.engine.setProtectedDataAvailable(true)
+        h.engine.launch()
+    }
+
+    func until(_ message: String, _ predicate: () -> Bool) async throws {
+        let deadline = ContinuousClock.now.advanced(by: .seconds(6))
+        while !predicate() {
+            guard ContinuousClock.now < deadline else {
+                XCTFail("\(message): phase \(h.engine.phase), \(h.engine.message), \(h.engine.storageFreeingNotice ?? "")")
+                throw CocoaError(.userCancelled)
+            }
+            try await Task.sleep(for: .milliseconds(2))
+        }
+    }
+
+    func reply(oldest: UInt32, request: UInt32? = nil) {
+        let id = request ?? UInt32(h.radio.commands.count)
+        h.radio.send(.payload(status(oldest: oldest, newest: high, request: id,
+                                     free: 1024 - UInt64(high - oldest + 1), total: 1024)))
+    }
+
+    func connect() {
+        if h.engine.phase == .choosing {
+            h.radio.send(.found(device, "Synthetic"))
+            h.engine.choose(device)
+        } else {
+            XCTAssertEqual(h.radio.lookups.last, device)
+            h.radio.send(.found(device, "Synthetic"))
+        }
+        h.radio.ready()
+    }
+
+    func deliverAndStop(oldest: UInt32) {
+        XCTAssertEqual(h.engine.phase, .receiving)
+        let pages = (oldest...high).map { index in
+            let packet = Data([0xb8]) + Data(repeating: UInt8(index), count: 39)
+            let audio = message(3, scalar(1, 0) + message(2, message(4, packet) + scalar(11, 1)))
+            return scalar(2, 3) + scalar(4, UInt64(index)) + scalar(5, UInt64(index))
+                + message(6, scalar(1, 1_750_000_000_000) + audio)
+        }
+        h.radio.send(.payload(notification(pages)))
+        XCTAssertEqual(h.engine.phase, .stopping)
+        h.radio.send(.wrote(.stopBatch))
+        reply(oldest: oldest)
+    }
+
+    func initialSync() async throws {
+        h.engine.syncNow()
+        connect()
+        reply(oldest: 1)
+        deliverAndStop(oldest: 1)
+        try await until("age verification") { self.h.engine.phase == .idle }
+        XCTAssertTrue(writes.isEmpty)
+        XCTAssertFalse(h.engine.storageTrialPassed)
+        h.clock.date += 86401
+    }
+
+    func waitForGET(after count: Int) async throws -> UInt32 {
+        try await until("fresh GET") { self.h.radio.commands.count > count && self.h.radio.commands.last == .status }
+        return UInt32(h.radio.commands.count)
+    }
+
+    func reachPrewrite(oldest: UInt32, trial: Bool) async throws -> UInt32 {
+        if trial { h.engine.startStorageTrial() } else { h.engine.wakeAutomatic(.foreground) }
+        connect()
+        reply(oldest: oldest)
+        deliverAndStop(oldest: oldest)
+        let n = h.radio.commands.count
+        return try await waitForGET(after: n)
+    }
+}
+
+@MainActor
+final class StorageSyncIntegrationTests: XCTestCase {
+    func testTrialAndAutomaticSyncUseLiveTokensAndReconcileWithoutResending() async throws {
+        var fixture: StorageSyncFixture? = try StorageSyncFixture()
+        let root = fixture!.h.root
+        defer { try? FileManager.default.removeItem(at: root) }
+        do {
+            let f = try XCTUnwrap(fixture)
+            try await f.initialSync()
+            // Even a mature, complete ordinary sync cannot write before the supervised trial.
+            f.h.engine.syncNow()
+            f.connect()
+            f.reply(oldest: 1)
+            f.deliverAndStop(oldest: 1)
+            try await f.until("locked sync") { f.h.engine.phase == .idle }
+            XCTAssertTrue(f.writes.isEmpty)
+            let request = try await f.reachPrewrite(oldest: 1, trial: true)
+            let generation = f.h.radio.generation
+            f.reply(oldest: 1, request: request - 1)
+            f.reply(oldest: 1)
+            XCTAssertTrue(f.writes.isEmpty)
+            f.h.radio.send(.statusWritten(request))
+            try await f.until("trial submission") { f.writes == [32] }
+            XCTAssertFalse(f.h.engine.storageTrialPassed)
+            XCTAssertTrue(f.h.engine.storagePending)
+            XCTAssertEqual(f.h.radio.commands.count, Int(request))
+            f.h.radio.send(.storageFreeWritten)
+            let post = try await f.waitForGET(after: Int(request))
+            f.h.radio.send(.statusWritten(post))
+            f.reply(oldest: 33)
+            try await f.until("suffix observation") { f.h.engine.phase == .receiving }
+            XCTAssertNotNil(f.h.engine.journal.active)
+            f.deliverAndStop(oldest: 33)
+            try await f.until("supervised confirmation") { f.h.engine.phase == .idle }
+            XCTAssertEqual(generation, f.h.radio.generation)
+            XCTAssertTrue(f.h.engine.storageTrialPassed)
+            XCTAssertFalse(f.h.engine.storagePending)
+            let cancelled = try await f.reachPrewrite(oldest: 33, trial: false)
+            f.h.engine.setAutomaticStorageFreeing(false)
+            f.h.radio.send(.statusWritten(cancelled))
+            f.reply(oldest: 33)
+            try await f.until("kill switch") { f.h.engine.phase == .idle }
+            XCTAssertEqual(f.writes, [32])
+            XCTAssertFalse(f.h.engine.ownerWantsStorageFreeing)
+            XCTAssertFalse(f.h.engine.storagePending)
+            f.h.engine.setAutomaticStorageFreeing(true)
+            f.h.clock.date += 601
+            let next = try await f.reachPrewrite(oldest: 33, trial: false)
+            f.h.radio.send(.statusWritten(next))
+            f.reply(oldest: 33)
+            try await f.until("automatic submission") { f.writes == [32, 36] }
+            f.h.radio.drop()
+            try await f.until("disconnected") { f.h.engine.phase == .idle }
+            XCTAssertTrue(f.h.engine.storagePending)
+            f.h.close()
+        }
+        fixture = nil
+        await Task.yield()
+        let resumed = try StorageSyncFixture(root: root)
+        defer { resumed.h.close() }
+        XCTAssertTrue(resumed.h.engine.storagePending)
+        XCTAssertEqual(resumed.h.engine.phase, .finding)
+        resumed.connect()
+        let request = try await resumed.waitForGET(after: 0)
+        resumed.h.radio.send(.statusWritten(request))
+        resumed.reply(oldest: 37)
+        try await resumed.until("relaunch reconciliation") { !resumed.h.engine.storagePending }
+        XCTAssertTrue(resumed.writes.isEmpty)
+        XCTAssertEqual(resumed.h.radio.commands, [.status])
+    }
+
+    func testRelaunchStopsInterruptedTrialObservationBeforeCheckingPendingIntent() async throws {
+        let f = try StorageSyncFixture()
+        defer { f.h.close(); try? FileManager.default.removeItem(at: f.h.root) }
+        try await f.initialSync()
+        let pre = try await f.reachPrewrite(oldest: 1, trial: true)
+        f.h.radio.send(.statusWritten(pre))
+        f.reply(oldest: 1)
+        try await f.until("submission") { !f.writes.isEmpty }
+        f.h.radio.send(.storageFreeWritten)
+        let post = try await f.waitForGET(after: Int(pre))
+        f.h.radio.send(.statusWritten(post))
+        f.reply(oldest: 33)
+        try await f.until("observation journaled") { f.h.engine.phase == .receiving }
+        XCTAssertEqual(f.h.engine.journal.active?.batchMayBeActive, true)
+        // Snapshot the durable files at the instant both journals are pending.
+        let copy = f.h.root.deletingLastPathComponent().appending(path: UUID().uuidString)
+        try FileManager.default.copyItem(at: f.h.root, to: copy)
+        defer { try? FileManager.default.removeItem(at: copy) }
+        f.h.radio.drop()
+        let reopened = try StorageSyncFixture(root: copy)
+        defer { reopened.h.close() }
+        reopened.connect()
+        XCTAssertEqual(reopened.h.radio.commands, [.stopBatch])
+        reopened.h.radio.send(.wrote(.stopBatch))
+        reopened.reply(oldest: 33)
+        try await reopened.until("cleanup then reconciliation") { reopened.h.engine.phase == .finding }
+        reopened.connect()
+        let id = try await reopened.waitForGET(after: 2)
+        reopened.h.radio.send(.statusWritten(id))
+        reopened.reply(oldest: 33)
+        try await reopened.until("interrupted observation locked") { reopened.h.engine.phase == .idle }
+        XCTAssertEqual(reopened.h.radio.commands, [.stopBatch, .status, .status])
+        XCTAssertFalse(reopened.h.engine.storageTrialPassed)
+        XCTAssertFalse(reopened.h.engine.storagePending)
+        XCTAssertTrue(reopened.writes.isEmpty)
+    }
+
+    func testMalformedMatchingStatusAbortsBeforeSubmission() async throws {
+        let f = try StorageSyncFixture()
+        defer { f.h.close(); try? FileManager.default.removeItem(at: f.h.root) }
+        try await f.initialSync()
+        let request = try await f.reachPrewrite(oldest: 1, trial: true)
+        f.h.radio.send(.statusWritten(request))
+        f.h.radio.send(.payload(offStatus(request: request))) // Correlated OFF, missing the required storage state.
+        try await f.until("invalid status locked") { f.h.engine.phase == .idle && f.h.engine.storageFreeingAlert != nil }
+        XCTAssertTrue(f.writes.isEmpty)
+        XCTAssertFalse(f.h.engine.storageTrialPassed)
+        XCTAssertFalse(f.h.engine.storagePending)
+    }
+
+    func testUnsolicitedPageOnReservedConnectionLocksAndPreservesBytes() async throws {
+        let f = try StorageSyncFixture()
+        defer { f.h.close(); try? FileManager.default.removeItem(at: f.h.root) }
+        try await f.initialSync()
+        let request = try await f.reachPrewrite(oldest: 1, trial: true)
+        let unexpected = notification([page(101)])
+        f.h.radio.send(.payload(unexpected))
+        f.h.radio.send(.statusWritten(request))
+        f.reply(oldest: 1)
+        try await f.until("anomaly stopped trial") { f.h.engine.phase == .idle }
+        XCTAssertTrue(f.writes.isEmpty)
+        XCTAssertFalse(f.h.engine.storageTrialPassed)
+        XCTAssertTrue(f.h.engine.storageFreeingAlert?.contains("101") == true)
+        let evidence = try FileManager.default.contentsOfDirectory(at: f.h.archiveRoot.appending(path: "unverified"),
+                                                                   includingPropertiesForKeys: nil)
+        XCTAssertTrue(try evidence.contains { try Data(contentsOf: $0) == unexpected })
+    }
+}
+#endif

@@ -158,6 +158,14 @@ final class PhoneStorageTests: XCTestCase {
         XCTAssertEqual(copy.archive.state, .faulted(.integrity))
     }
 
+    func testReservedConnectionAcceptsOnlyControlEnvelopes() async {
+        XCTAssertTrue(StorageFreeingStatus.isControlEnvelope(Wire.bytes(6, Wire.integer(1, 20))))
+        XCTAssertFalse(StorageFreeingStatus.isControlEnvelope(Data()))
+        XCTAssertFalse(StorageFreeingStatus.isControlEnvelope(Wire.integer(5, 1)))
+        XCTAssertFalse(StorageFreeingStatus.isControlEnvelope(Wire.bytes(6, Data([0xff]))))
+        XCTAssertFalse(StorageFreeingStatus.isControlEnvelope(Wire.bytes(2, synthetic(1))))
+    }
+
     func testPoisonedOrIncompleteBatchCannotEstablishEligibility() async throws {
         let r = try PhoneRig()
         let encrypted = Wire.bytes(13, Data(repeating: 0xa1, count: 100))

@@ -121,7 +121,7 @@ struct SyncTab: View {
                 }
 
                 Section {
-                    Text("Syncing only copies recordings. Pendant Keeper never deletes anything from the Pendant.")
+                    Text("Sync copies recordings to this iPhone. Archive shows whether storage freeing is enabled.")
                         .font(.footnote).foregroundStyle(.secondary)
                 }
             }
@@ -197,6 +197,10 @@ struct ArchiveTab: View {
                         }
                     }
                 }
+                StorageFreeingSettings(hasPassedTrial: engine.storageTrialPassed, pending: engine.storagePending,
+                                       ownerWantsAutomatic: engine.ownerWantsStorageFreeing,
+                                       canStartTrial: engine.canStartStorageTrial, notice: engine.storageFreeingNotice,
+                                       setAutomatic: engine.setAutomaticStorageFreeing, startTrial: engine.startStorageTrial)
                 Section("Automatic transcription") {
                     if let store = automation.media?.transcripts {
                         AutoTranscriptionStatusView(store: store)

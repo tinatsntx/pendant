@@ -18,12 +18,12 @@ public struct PhoneStoragePolicy {
 public enum StorageFreeingError: Error, Equatable {
     case staleStatus, unexpectedStatus, wrongConnection, unavailable, needsTrial, busy
     case interruptedObservation, unexpectedBatch, changedWindow, missingPage(UInt32), unsafePage(UInt32), evidence
-    case noLongerEligible, damagedJournal, priorBoundary(UInt32)
+    case noLongerEligible, damagedJournal, priorBoundary(UInt32), unexpectedDelivery(String)
 }
 
 /// Construct this in the matching RX callback, using the request ID returned by the
 /// radio, the physical peripheral identity, and this connection's unique generation.
-public struct StorageFreeingStatus {
+public struct StorageFreeingStatus: Sendable {
     public let scope: PageScope
     public let connection: UUID
     public let requestID: UInt32
@@ -47,6 +47,23 @@ public struct StorageFreeingStatus {
         self.requestID = requestID
     }
 
+    /// Identify the response separately from validating its complete OFF status.
+    /// pendant-cli@5e0eace94042096a74944861cc4d60060cd3aa8f proto/server.proto:117-130,148-151.
+    public static func matchesResponse(_ payload: Data, requestID: UInt32) throws -> Bool {
+        guard requestID != 0, let response = try Wire.message(Wire.fields(payload), 6) else { return false }
+        return try Wire.scalar(Wire.fields(response), 1, default: 0) == UInt64(requestID)
+    }
+
+    /// Only well-formed status and response messages may arrive between STOP and a write.
+    public static func isControlEnvelope(_ payload: Data) -> Bool {
+        guard let fields = try? Wire.fields(payload), !fields.isEmpty else { return false }
+        return fields.allSatisfy { field in
+            guard field.number == 5 || field.number == 6, let bytes = field.bytes,
+                  field.type == 2 else { return false }
+            return (try? Wire.fields(bytes)) != nil
+        }
+    }
+
     func requireFresh(since start: ContinuousClock.Instant) throws {
         let now = ContinuousClock.now
         guard received >= start, received <= now, now < received.advanced(by: AckPlanner.statusLifetime) else {
@@ -57,12 +74,13 @@ public struct StorageFreeingStatus {
 
 /// Feed every reassembled notification, before Keeper filters by index or session.
 /// Retains only hashes. A malformed envelope or conflicting delivery poisons the batch.
-public struct StorageFreeingBatch {
+public struct StorageFreeingBatch: Sendable {
     public let connection: UUID
     public let scope: PageScope
     let started: ContinuousClock.Instant
     private(set) var hashes: [UInt32: String] = [:]
-    private(set) var rejected = false
+    public private(set) var rejection: String?
+    var rejected: Bool { rejection != nil }
     private(set) var stopped: StorageFreeingStatus?
 
     public init(scope: PageScope, connection: UUID) {
@@ -75,21 +93,22 @@ public struct StorageFreeingBatch {
         // pendant-cli@5e0eace94042096a74944861cc4d60060cd3aa8f
         // proto/server.proto:117-130. Only storage, status and response envelopes
         // are understood during this batch. A wrong wire type must not hide a delivery.
-        guard !rejected, stopped == nil, let fields = try? Wire.fields(payload), !fields.isEmpty,
+        guard !rejected else { return }
+        guard stopped == nil, let fields = try? Wire.fields(payload), !fields.isEmpty,
               fields.allSatisfy({ [2, 5, 6].contains($0.number) && $0.type == 2 }) else {
-            rejected = true
+            rejection = "Malformed or unexpected batch envelope for \(scope.device), session \(scope.session)."
             return
         }
         for field in fields where field.number == 2 {
-            guard let bytes = field.bytes else { rejected = true; return }
+            guard let bytes = field.bytes else { rejection = "Storage field missing bytes."; return }
             let page = FlashPage(storageBuffer: bytes)
             guard page.classification == .audio, page.session == scope.session, let index = page.index else {
-                rejected = true
+                rejection = "Unexpected page \(page.index.map(String.init) ?? "?"), session \(page.session.map(String.init) ?? "?") on \(scope.device)."
                 return
             }
             let digest = SHA256.hex(bytes)
             if let previous = hashes.updateValue(digest, forKey: index), previous != digest {
-                rejected = true
+                rejection = "Differing bytes for page \(index), session \(scope.session) on \(scope.device)."
                 return
             }
         }
