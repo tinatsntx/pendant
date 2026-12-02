@@ -2,7 +2,7 @@ import Foundation
 import XCTest
 @testable import PendantCore
 
-private func hex(_ string: String) -> Data {
+func hex(_ string: String) -> Data {
     var data = Data()
     var cursor = string.startIndex
     while cursor < string.endIndex {
@@ -20,7 +20,7 @@ func synthetic(_ index: UInt32, session: UInt32 = 7, packet: Data? = nil) -> Dat
     return Wire.integer(2, UInt64(session)) + Wire.integer(4, UInt64(index)) + Wire.integer(5, UInt64(index)) + Wire.bytes(6, page)
 }
 
-private func fixture(_ name: String) throws -> [String: Any] {
+func fixture(_ name: String) throws -> [String: Any] {
     let url = Bundle.module.url(forResource: name, withExtension: "json", subdirectory: "Fixtures")!
     return try JSONSerialization.jsonObject(with: Data(contentsOf: url)) as! [String: Any]
 }
@@ -63,6 +63,56 @@ private final class Rig {
 }
 
 final class WireTests: XCTestCase {
+    func testCorrelatedStopStatusAcceptsOmittedOffModeAfterFragmentReassembly() throws {
+        let status = Wire.bytes(5, Wire.bytes(5, Wire.integer(5, 20)) + Wire.integer(8, 1))
+        let response = Wire.bytes(6, Wire.integer(1, 42))
+        func fragment(_ sequence: UInt64, _ payload: Data) -> Data {
+            Wire.integer(1, 7) + Wire.integer(2, sequence) + Wire.integer(3, 2) + Wire.bytes(4, payload)
+        }
+        var assembler = FragmentReassembler(allowUnindexedSingle: true)
+        XCTAssertNil(try assembler.receive(fragment(0, status)))
+        let reply = try XCTUnwrap(assembler.receive(fragment(1, response)))
+        XCTAssertTrue(try TrialStorageSnapshot.confirmsBatchStopped(reply, requestID: 42))
+        for uncorrelated in [status, response, reply + Wire.bytes(4, Data()), reply + Wire.bytes(2, Data())] {
+            XCTAssertFalse(try TrialStorageSnapshot.confirmsBatchStopped(uncorrelated, requestID: 42))
+        }
+        XCTAssertFalse(try TrialStorageSnapshot.confirmsBatchStopped(reply, requestID: 43))
+        XCTAssertFalse(try TrialStorageSnapshot.confirmsBatchStopped(Wire.bytes(5, Wire.integer(6, 1)) + response, requestID: 42))
+        XCTAssertThrowsError(try TrialStorageSnapshot.confirmsBatchStopped(Wire.bytes(5, Wire.bytes(6, Data())) + response, requestID: 42))
+        XCTAssertThrowsError(try TrialStorageSnapshot.confirmsBatchStopped(Wire.bytes(5, Wire.integer(6, 0) + Wire.integer(6, 0)) + response, requestID: 42))
+    }
+
+    func testImplicitOffRequiresFullStatusWithValidStorage() throws {
+        let response = Wire.bytes(6, Wire.integer(1, 42))
+        let storage = Wire.bytes(5, Wire.integer(5, 20))
+        for hasAllFields in [Data(), Wire.integer(8, 0)] {
+            let partial = storage + hasAllFields
+            XCTAssertFalse(try TrialStorageSnapshot.confirmsBatchStopped(Wire.bytes(5, partial) + response, requestID: 42))
+            XCTAssertTrue(try TrialStorageSnapshot.confirmsBatchStopped(Wire.bytes(5, partial + Wire.integer(6, 0)) + response, requestID: 42))
+        }
+        XCTAssertTrue(try TrialStorageSnapshot.confirmsBatchStopped(Wire.bytes(5, storage + Wire.integer(8, 1)) + response, requestID: 42))
+        XCTAssertFalse(try TrialStorageSnapshot.confirmsBatchStopped(Wire.bytes(5, Wire.integer(8, 1)) + response, requestID: 42))
+    }
+
+    func testStopStatusRejectsEmptyOrWrongDeviceStatusInsideValidEnvelope() throws {
+        let response = Wire.bytes(6, Wire.integer(1, 42))
+        XCTAssertFalse(try TrialStorageSnapshot.confirmsBatchStopped(Wire.bytes(5, Data()) + response, requestID: 42))
+        XCTAssertFalse(try TrialStorageSnapshot.confirmsBatchStopped(Wire.bytes(5, Wire.bytes(5, Data())) + response, requestID: 42))
+        for malformed in [Wire.integer(5, 1), Wire.integer(10, 1), Wire.integer(8, 2), Wire.bytes(9, Wire.bytes(5, Data()))] {
+            XCTAssertThrowsError(try TrialStorageSnapshot.confirmsBatchStopped(Wire.bytes(5, malformed) + response, requestID: 42))
+        }
+    }
+
+    func testMatchingRequestCannotAuthorizeMalformedNestedStorageState() throws {
+        let response = Wire.bytes(6, Wire.integer(1, 42))
+        let malformed = Wire.bytes(5, Wire.bytes(1, Data()) + Wire.integer(5, 20))
+        for mode in [Data(), Wire.integer(6, 0)] {
+            let reply = Wire.bytes(5, malformed + mode) + response
+            XCTAssertFalse(try TrialStorageSnapshot.confirmsBatchStopped(reply, requestID: 43))
+            XCTAssertThrowsError(try TrialStorageSnapshot.confirmsBatchStopped(reply, requestID: 42))
+        }
+    }
+
     func testVarintRoundTripIncludingMaximumAndDataSlices() throws {
         for value: UInt64 in [0, 1, 127, 128, 16384, UInt64(UInt32.max), UInt64.max] {
             let encoded = Wire.varint(value)
@@ -119,6 +169,18 @@ final class WireTests: XCTestCase {
         XCTAssertThrowsError(try Fragment(packet: first + Wire.integer(2, 0) + Wire.integer(2, 0)))
         XCTAssertThrowsError(try Fragment(packet: Wire.integer(3, 1) + Wire.bytes(4, Data([1]))))
         XCTAssertThrowsError(try Fragment(packet: Wire.integer(1, 20) + Wire.bytes(4, Data([1]))))
+    }
+
+    func testDefaultIndexForStandaloneTrialRepliesDoesNotDisturbMultipartGroups() throws {
+        var decoder = FragmentReassembler(allowUnindexedSingle: true)
+        let first = Wire.integer(1, 0) + Wire.integer(3, 2) + Wire.bytes(4, Data([1]))
+        let last = Wire.integer(1, 0) + Wire.integer(2, 1) + Wire.integer(3, 2) + Wire.bytes(4, Data([2]))
+        let standalone = Wire.integer(3, 1) + Wire.bytes(4, Data([42]))
+        XCTAssertNil(try decoder.receive(first))
+        XCTAssertEqual(try decoder.receive(standalone), Data([42]))
+        XCTAssertEqual(try decoder.receive(last), Data([1, 2]))
+        XCTAssertThrowsError(try decoder.receive(Wire.bytes(1, Data()) + standalone))
+        XCTAssertThrowsError(try decoder.receive(Wire.integer(3, 2) + Wire.bytes(4, Data([1]))))
     }
 
     func testStorageStatusDefaultsAndRejectsConflictingEnvelopes() throws {
@@ -283,6 +345,21 @@ final class ArchiveTests: XCTestCase {
         try r.reopen()
         XCTAssertNil(r.boundary(0).token)
         XCTAssertEqual(try Data(contentsOf: r.root.appendingPathComponent("raw/2026-10-30/\(r.scope.directoryName)/0.page")), synthetic(0))
+    }
+
+    func testPreservedEvidenceAllowsLaterCapturesButBlocksAckAfterReopen() throws {
+        for conflictingReplay in [true, false] {
+            let r = try Rig()
+            try r.capture(0)
+            XCTAssertNotNil(r.boundary(0).token)
+            try r.archive.preserveUnverifiedCapture(Data([0xff]), index: 0, conflictingReplay: conflictingReplay)
+            try r.capture(1)
+            XCTAssertEqual(r.archive.entries.count, 2)
+            XCTAssertNil(r.boundary(1).token)
+            try r.reopen()
+            XCTAssertEqual(r.archive.entries.count, 2)
+            XCTAssertNil(r.boundary(1).token)
+        }
     }
 
     func testSessionEpochAndDeviceIsolationAndWrapFailClosed() throws {
@@ -537,6 +614,9 @@ final class FormatAndSafetyTests: XCTestCase {
     func testSourcesHaveNoForbiddenCommandsNetworkingOrDependencies() throws {
         let sources = packageRoot.appendingPathComponent("Sources")
         try assertSafeSources(at: sources, imports: ["Foundation", "Darwin", "Glibc", "PendantFileProtection"], probe: false)
+        let trial = packageRoot.deletingLastPathComponent().appendingPathComponent("PendantTrial/App")
+        try assertSafeSources(at: trial, imports: ["Foundation", "CoreBluetooth", "Combine", "CryptoKit",
+                                                  "SwiftUI", "UIKit", "PendantCore"], probe: false, trial: true)
         let manifest = try String(contentsOf: packageRoot.appendingPathComponent("Package.swift"), encoding: .utf8)
         XCTAssertFalse(manifest.contains(".package("))
         let command = try String(contentsOf: sources.appendingPathComponent("PendantCore/CommandPolicy.swift"), encoding: .utf8)
@@ -556,12 +636,23 @@ final class FormatAndSafetyTests: XCTestCase {
         XCTAssertNil(forbiddenSource(in: "try report.write(to: destination, options: .atomic)", probe: true))
     }
 
+    func testTrialSourceScanRejectsDirectGATTWriteOutsideBoundary() {
+        let fixture = "peripheral . writeValue(packet, for: characteristic, type: .withResponse)"
+        XCTAssertNotNil(forbiddenSource(in: fixture, probe: false, trialFile: "Other.swift"))
+        XCTAssertNotNil(forbiddenSource(in: fixture, probe: false, trialFile: "TrialBluetooth.swift"))
+        XCTAssertNil(forbiddenSource(in: Self.trialGATTBoundary, probe: false, trialFile: "TrialBluetooth.swift"))
+        XCTAssertNotNil(forbiddenSource(in: Self.trialGATTBoundary + "\n" + fixture, probe: false,
+                                        trialFile: "TrialBluetooth.swift"))
+        let alias = "let write = peripheral.writeValue"
+        XCTAssertNotNil(forbiddenSource(in: alias, probe: false, trialFile: "Other.swift"))
+    }
+
     func testProbeSourcesAreReadOnlyAndOffline() throws {
         let app = packageRoot.deletingLastPathComponent().appendingPathComponent("PendantProbe/App")
         try assertSafeSources(at: app, imports: ["Foundation", "SwiftUI", "Observation", "CoreBluetooth"], probe: true)
     }
 
-    private func assertSafeSources(at directory: URL, imports: [String], probe: Bool) throws {
+    private func assertSafeSources(at directory: URL, imports: [String], probe: Bool, trial: Bool = false) throws {
         var traversalError: Error?
         let enumerator = try XCTUnwrap(FileManager.default.enumerator(at: directory, includingPropertiesForKeys: nil,
                                                                     errorHandler: { _, error in
@@ -571,7 +662,13 @@ final class FormatAndSafetyTests: XCTestCase {
         var scanned = 0
         for case let file as URL in enumerator where file.pathExtension == "swift" {
             let source = try String(contentsOf: file, encoding: .utf8)
-            if let match = forbiddenSource(in: source, probe: probe) { XCTFail("\(file.path): \(match)") }
+            let trialFile = trial ? file.lastPathComponent : nil
+            if let match = forbiddenSource(in: source, probe: probe, trialFile: trialFile) {
+                XCTFail("\(file.path): \(match)")
+            }
+            if !imports.contains("CoreBluetooth") {
+                XCTAssertFalse(source.contains("CoreBluetooth"), file.path)
+            }
             for line in source.split(whereSeparator: \.isNewline) where line.hasPrefix("import ") {
                 XCTAssertTrue(imports.contains(String(line.dropFirst("import ".count))), "\(file.path): \(line)")
             }
@@ -581,10 +678,22 @@ final class FormatAndSafetyTests: XCTestCase {
         XCTAssertGreaterThan(scanned, 0, directory.path)
     }
 
-    private func forbiddenSource(in source: String, probe: Bool) -> String? {
+    // The only GATT sink must take its bytes directly from the packet allowlist's closure.
+    private static let trialGATTBoundary = """
+        enum TrialWriteBoundary {
+            @MainActor
+            static func send(_ packet: Data, index: UInt32, peripheral: CBPeripheral, characteristic: CBCharacteristic) throws {
+                try send(packet, index: index) { allowedPacket in
+                    peripheral.writeValue(allowedPacket, for: characteristic, type: .withResponse)
+                }
+            }
+        """
+
+    private func forbiddenSource(in source: String, probe: Bool, trialFile: String? = nil) -> String? {
         let forbidden = ["UnpairBluetooth", "FactoryReset", "ClearPendantStorage", "ResetDevice", "SetServerPublicKey",
-                         "PerformFirmwareUpdate", "URLSession", "FoundationNetworking", "Network.framework", "import Network",
-                         "AccessorySetupKit", "http://", "https://"]
+                         "PerformFirmwareUpdate", "PrepareForFirmwareUpdate", "SyncFirmwareUpdateState", "SetLed", "SetLEDBrightness",
+                         "AcknowledgeProcessedData", "DeleteFlashPage", "URLSession", "FoundationNetworking",
+                         "Network.framework", "import Network", "AccessorySetupKit", "http://", "https://"]
         if let term = forbidden.first(where: source.contains) { return term }
 
         if probe {
@@ -593,8 +702,14 @@ final class FormatAndSafetyTests: XCTestCase {
             if let match = source.range(of: writePath, options: [.regularExpression, .caseInsensitive]) {
                 return String(source[match])
             }
-        } else if source.contains("CoreBluetooth") {
-            return "CoreBluetooth"
+        }
+
+        let write = #"\bwriteValue\b"#
+        if let trialFile, let first = source.range(of: write, options: .regularExpression) {
+            guard trialFile == "TrialBluetooth.swift",
+                  let boundary = source.range(of: Self.trialGATTBoundary), boundary.contains(first.lowerBound),
+                  source[first.upperBound...].range(of: write, options: .regularExpression) == nil
+            else { return "writeValue outside the validated TrialWriteBoundary sink" }
         }
 
         let opcode = #"(?:Wire\.(?:integer|bytes)\s*\(\s*(?:15|0x0[fF])\s*[,)]|case\s+\w+\s*=\s*(?:15|0x0[fF])\b)"#

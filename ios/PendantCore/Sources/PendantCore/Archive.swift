@@ -57,6 +57,8 @@ public final class Archive {
 
     private var faultURL: URL { root.appendingPathComponent(".fault") }
     private var quarantine: URL { root.appendingPathComponent("quarantine") }
+    private var conflicts: URL { root.appendingPathComponent("conflicts") }
+    private var unverified: URL { root.appendingPathComponent("unverified") }
     private var reserve: URL { root.appendingPathComponent(".fault-reserve") }
     private var rawLayoutMarker: URL { root.appendingPathComponent("ledger/.raw-layout-v2") }
     private static let rawLayoutVersion = Data("2".utf8)
@@ -506,6 +508,17 @@ public final class Archive {
         }
     }
 
+    /// Keeps bytes that cannot enter the verified ledger. A conflict does not prevent
+    /// this caller from preserving other envelopes in the current notification.
+    public func preserveUnverifiedCapture(_ bytes: Data, index: UInt32, conflictingReplay: Bool) throws {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !closed, writer != nil, bytes.count <= 4 * 1024 * 1024 else { throw CoreError.storageFailure }
+        let folder = conflictingReplay ? conflicts : unverified
+        let path = "\(index)-\(SHA256.hex(bytes)).page"
+        try files.writeOnce(bytes, to: folder.appendingPathComponent(path))
+    }
+
     public func boundary(scope: PageScope, oldest: UInt32, newest: UInt32) -> AckBoundary {
         evaluate(scope: scope, oldest: oldest, newest: newest, full: false)
     }
@@ -520,6 +533,9 @@ public final class Archive {
         if currentState == .paused { return .blocked(.protectedData) }
         guard !closed, currentState == .ready, let ledger else { return .blocked(.storageFailure) }
         do {
+            guard try !LocalFiles.exists(conflicts), try !LocalFiles.exists(unverified) else {
+                return .blocked(.storageFailure)
+            }
             _ = try PageScope(device: scope.device, session: scope.session, epoch: scope.epoch)
             try ledger.validateSegmentLengths()
             let start = checkpoint.flatMap { $0.scope == scope && $0.oldest == oldest && !full ? $0.index : nil }

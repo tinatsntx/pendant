@@ -143,6 +143,8 @@ Each milestone ends with a PR that Claude reviews.
 | **M5** | All-day reliability | M4 | Iris's matrix: 1 h, then 8 h locked-phone runs; 5 range-loss and reconnect cycles; force-quit, reboot, Control Center and Airplane Mode cases under AccessorySetupKit (TN3115); full disk; low battery. Every gap is accounted for. Battery is measured and reported, **not promised** | Silent loss, or unexplained gaps |
 | **M6** | Transcribe, search, export | M5 | WhisperKit with a bundled model, run while charging. Word error rate on the synthetic script is reported. Search returns a known phrase and jumps to within ±2 s of it. A day exported to the PC passes `archive_verify.py scan` | Thermal or battery cost is unacceptable, or any network access is detected |
 
+The physical M3 results cover repeat downloads, playback and recovery after process termination. [M3 iPhone trial](m3-iphone-trial.md)
+
 **Daily-use claim:** only after N consecutive days with page continuity of at least 99.9%, zero unverified ACKs, and a nightly export to the PC passing the verifier. Tina chooses N.
 
 ---

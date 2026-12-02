@@ -15,6 +15,14 @@ The Linux CI workflow uses the same pinned official Swift 6.0.3 container image
 tested locally. The pull request shows the hosted CI results. Claude's review
 is required before merge. Both commands run entirely on synthetic data.
 
+Run `swift test --filter DownloadReplayTests` for the M3 offline rehearsal.
+It receives three pinned fixture pages into separate archives, interrupts the
+second pass in the middle of a fragmented page, and replays the packets after
+reopening the archive. It checks the page indices and SHA-256 hashes from the
+files on disk. The November 20, 2026 iPhone trial confirmed on one physical
+Pendant that pages survive for a second download; see
+[docs/m3-iphone-trial.md](../../docs/m3-iphone-trial.md).
+
 ## Boundaries
 
 - `CommandPolicy` encodes only clock time, storage status and download-mode
@@ -136,8 +144,16 @@ ledger/index/<scope>/<index>.json
 receipts/<range-hash>.json
 audio/YYYY-MM-DD/HHMMSS-<scope>-<first>-<last>.ogg
 quarantine/<unique-id>.page
+conflicts/<index>-<sha256>.page
+unverified/<index>-<sha256>.page
 recovery/
 ```
+
+`conflicts/` keeps replayed bytes that differ from the committed page, and
+`unverified/` keeps in-window envelopes that could not be verified. Both are
+write-once evidence. While either directory exists, `boundary` and
+`reverifyBoundary` report `storageFailure`, so no ACK can cover the archive
+until the owner reviews the evidence.
 
 Linux tests cover process termination, a torn append, and file-access simulation.
 M1 covers actual iOS file protection and app lifecycle. Process kills exercise

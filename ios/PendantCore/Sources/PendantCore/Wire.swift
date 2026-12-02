@@ -115,18 +115,39 @@ public struct Fragment: Equatable {
 
     // pendant-cli@5e0eace94042096a74944861cc4d60060cd3aa8f
     // src/pendant_client/ble.py:14-25 (uint32 index; fields 1,2,3,4; zero-based sequence).
+    /// Structural diagnostics only. Never include payload bytes or unknown scalar values.
+    public static func headerDescription(_ packet: Data) -> String {
+        let parsed = Wire.prefix(packet)
+        let fields = parsed.fields.prefix(12).map { field in
+            if (1...3).contains(field.number), let value = field.value { return "\(field.number)=\(value)" }
+            return "\(field.number)/wire\(field.type)/len\(field.bytes?.count ?? 0)"
+        }
+        return "\(packet.count) bytes, complete=\(parsed.complete), header [\(fields.joined(separator: ","))]"
+    }
+
     public init(packet: Data) throws {
+        try self.init(packet: packet, allowUnindexedSingle: false)
+    }
+
+    fileprivate init(packet: Data, allowUnindexedSingle: Bool) throws {
         let fields = try Wire.fields(packet)
         // Both pinned readers default an absent sequence to zero (Omi:135-156,
         // pendant-cli:190-204). An explicit field still needs a varint.
         let sequence = try Wire.scalar(fields, 2, default: 0)
         guard fields.allSatisfy({ [1, 2, 3, 4].contains($0.number) }),
-              let index = try Wire.unique(fields, 1)?.value, index <= UInt32.max,
               let count = try Wire.unique(fields, 3)?.value, count > 0, count <= 256,
               sequence < count,
               let payloadField = try Wire.unique(fields, 4), payloadField.type == 2,
               let payload = payloadField.bytes, payload.count <= 65_536 else { throw CoreError.malformed }
-        self.index = UInt32(index)
+        // The physical Pendant also sends stand-alone proto3 envelopes with the
+        // default message index omitted. They require no fragment-group identity.
+        let index = try Wire.unique(fields, 1)
+        if let index, let number = index.value, number <= UInt32.max {
+            self.index = UInt32(number)
+        } else if index == nil, allowUnindexedSingle, count == 1 {
+            // UNVERIFIED across firmware. M3 observed omitted zero IDs only on standalone replies.
+            self.index = 0
+        } else { throw CoreError.malformed }
         self.sequence = Int(sequence)
         self.count = Int(count)
         self.payload = payload
@@ -138,10 +159,13 @@ public struct FragmentReassembler {
     private struct Group { let count: Int; var pieces: [Int: Data] = [:]; var size = 0 }
     private var groups: [UInt32: Group] = [:]
     private var poisoned: Set<UInt32> = []
-    public init() {}
+    private let allowUnindexedSingle: Bool
+    public init(allowUnindexedSingle: Bool = false) { self.allowUnindexedSingle = allowUnindexedSingle }
 
     public mutating func receive(_ packet: Data) throws -> Data? {
-        let fragment = try Fragment(packet: packet)
+        let fragment = try Fragment(packet: packet, allowUnindexedSingle: allowUnindexedSingle)
+        // A standalone packet with the default ID is independent of multipart groups.
+        if allowUnindexedSingle, fragment.index == 0, fragment.count == 1 { return fragment.payload }
         guard !poisoned.contains(fragment.index) else { throw CoreError.conflict }
         if groups[fragment.index] == nil {
             guard groups.count < 64 else { throw CoreError.limit }

@@ -8,6 +8,7 @@ public enum PageClassification: String, Codable, Sendable {
 /// Frames can be salvaged from an unsafe page; classification alone controls eligibility.
 public struct FlashPage {
     public let raw: Data
+    public private(set) var flashPageBytes: Data?
     public private(set) var index: UInt32?
     public private(set) var session: UInt32?
     public private(set) var timestampMilliseconds: UInt64?
@@ -15,25 +16,32 @@ public struct FlashPage {
     public private(set) var classification: PageClassification = .malformed
 
     public init(storageBuffer raw: Data) {
+        self.init(storageBuffer: raw, allowImplicitZeroIndex: false)
+    }
+
+    /// Trial playback accepts proto3's omitted index zero. The archive's ACK checks use the strict initializer.
+    public static func trialPage(storageBuffer raw: Data) -> FlashPage {
+        FlashPage(storageBuffer: raw, allowImplicitZeroIndex: true)
+    }
+
+    private init(storageBuffer raw: Data, allowImplicitZeroIndex: Bool) {
         self.raw = raw
         do {
             let fields = try Wire.fields(raw)
             // omi@fab07e226686d94f8ae506f5f83c64de947f53b6
             // app/ios/Runner/Limitless/LimitlessProtocol.swift:212-270.
-            // pendant-cli@5e0eace94042096a74944861cc4d60060cd3aa8f proto/server.proto:281-288.
-            // StorageBuffer session and index are signed int32 in the pinned schema.
-            // Require explicit, nonnegative identity for routing and eligibility.
-            guard let i = try Wire.unique(fields, 5)?.value, i <= UInt64(Int32.max),
-                  let s = try Wire.unique(fields, 2)?.value, s <= UInt64(Int32.max) else { return }
-            index = UInt32(i)
-            session = UInt32(s)
+            // pendant-cli@5e0eace94042096a74944861cc4d60060cd3aa8f proto/server.proto:268-276.
+            // StorageBuffer session and index are signed int32. Both must be nonnegative.
+            let i = try Self.trialIndex(in: fields, allowImplicitZero: allowImplicitZeroIndex)
+            let s = try Self.trialIdentifier(2, in: fields)
+            index = i
+            session = s
             guard let pageField = try Wire.unique(fields, 6), pageField.type == 2,
                   let page = pageField.bytes, !page.isEmpty else { return }
+            flashPageBytes = page
             let result = Wire.prefix(page)
             timestampMilliseconds = try Wire.unique(result.fields, 1)?.value
-            var unknown = !result.complete || fields.contains {
-                !(1...7).contains($0.number) || ($0.number == 6 ? $0.type != 2 : $0.type != 0)
-            } || Set(fields.map(\.number)).count != fields.count
+            var unknown = !result.complete || !Self.hasKnownEnvelopeShape(fields)
             if result.fields.filter({ $0.number == 2 }).count > 1 { unknown = true }
             if let error = try Wire.unique(fields, 7), error.value != 0 { unknown = true }
             var encrypted = false
@@ -86,7 +94,56 @@ public struct FlashPage {
     // omi@fab07e226686d94f8ae506f5f83c64de947f53b6
     // app/ios/Runner/Limitless/LimitlessProtocol.swift:183-210.
     public static func storageBuffers(in payload: Data) throws -> [Data] {
-        try Wire.fields(payload).filter { $0.number == 2 && $0.type == 2 }.compactMap(\.bytes)
+        let parsed = storageBufferPrefix(in: payload)
+        guard parsed.complete else { throw CoreError.malformed }
+        return parsed.buffers
+    }
+
+    /// Complete envelopes before a malformed outer field are still available for capture.
+    public static func storageBufferPrefix(in payload: Data) -> (buffers: [Data], complete: Bool) {
+        let parsed = Wire.prefix(payload)
+        return (parsed.fields.filter { $0.number == 2 && $0.type == 2 }.compactMap(\.bytes), parsed.complete)
+    }
+
+    /// Inspect only the envelope identity before routing a batch frame. Do not parse historical flash content.
+    public static func trialIndex(of buffer: Data) throws -> UInt32 {
+        // Use the parsed prefix only for evidence routing. Verification requires the full envelope.
+        let parsed = Wire.prefix(buffer)
+        return try trialIndex(in: parsed.fields, allowImplicitZero: parsed.complete)
+    }
+
+    /// Candidates from the same parsed prefix, solely for routing unverified evidence.
+    public static func trialIndexCandidates(of buffer: Data) -> [UInt32] {
+        Wire.prefix(buffer).fields.compactMap { field in
+            guard field.number == 5, let value = field.value, value <= UInt64(Int32.max) else { return nil }
+            return UInt32(value)
+        }
+    }
+
+    public static func trialSession(of buffer: Data) throws -> UInt32 {
+        try trialIdentifier(2, in: Wire.fields(buffer))
+    }
+
+    private static func trialIndex(in fields: [Wire.Field], allowImplicitZero: Bool) throws -> UInt32 {
+        // pendant-cli@5e0eace94042096a74944861cc4d60060cd3aa8f proto/server.proto:268-276.
+        // Proto3 omits a default int32 index. Require a recognizable, complete buffer to infer zero.
+        if allowImplicitZero, try Wire.unique(fields, 5) == nil, hasKnownEnvelopeShape(fields),
+           try Wire.message(fields, 6)?.isEmpty == false {
+            _ = try trialIdentifier(2, in: fields)
+            return 0
+        }
+        return try trialIdentifier(5, in: fields)
+    }
+
+    private static func hasKnownEnvelopeShape(_ fields: [Wire.Field]) -> Bool {
+        Set(fields.map(\.number)).count == fields.count && fields.allSatisfy {
+            (1...7).contains($0.number) && $0.type == ($0.number == 6 ? 2 : 0)
+        }
+    }
+
+    private static func trialIdentifier(_ field: UInt64, in fields: [Wire.Field]) throws -> UInt32 {
+        guard let value = try Wire.unique(fields, field)?.value, value <= UInt64(Int32.max) else { throw CoreError.malformed }
+        return UInt32(value)
     }
 
     private static func extract(_ data: Data, depth: Int) -> (frames: [Data], complete: Bool) {
@@ -137,6 +194,94 @@ public struct StorageState: Equatable {
     public let totalPages: UInt64
 
     public init(payload: Data) throws {
+        let snapshot = try TrialStorageSnapshot(payload: payload)
+        guard let upper = UInt32(exactly: snapshot.newest) else { throw CoreError.malformed }
+        oldest = snapshot.oldest
+        newest = upper
+        session = snapshot.session
+        freePages = snapshot.freePages
+        totalPages = snapshot.totalPages
+    }
+}
+
+/// The signed newest index can be -1 before a first page exists.
+public struct TrialStorageSnapshot: Codable, Equatable {
+    public let oldest: UInt32
+    public let newest: Int64
+    public let session: UInt32
+    public let freePages: UInt64
+    public let totalPages: UInt64
+    public var isEmpty: Bool { newest < Int64(oldest) }
+
+    public static func fieldNumbers(in payload: Data) throws -> [UInt64] {
+        try Wire.fields(payload).map(\.number)
+    }
+
+    public static func confirmsBatchStopped(_ payload: Data, requestID: UInt32) throws -> Bool {
+        // pendant-cli@5e0eace94042096a74944861cc4d60060cd3aa8f proto/server.proto:8-13,
+        // 90-100 (sync mode 6; OFF = 0), 117-130 (status 5, response 6), 148-151 (ID and error).
+        // Proto3 omits default-valued enums with implicit presence (protobuf.dev/programming-guides/field_presence/).
+        // UNVERIFIED: whether firmware echoes the request ID and omits OFF in this status layout.
+        // Require both fields in the same reassembled reply. Separate messages cannot establish correlation.
+        let top = try Wire.fields(payload)
+        guard requestID != 0, top.allSatisfy({ $0.number == 5 || $0.number == 6 }),
+              let status = try Wire.message(top, 5), let response = try Wire.message(top, 6) else { return false }
+        let fields = try Wire.fields(response)
+        guard fields.allSatisfy({ $0.number == 1 }),
+              try Wire.scalar(fields, 1, default: 0) == UInt64(requestID) else { return false }
+        let content = try Wire.fields(status)
+        guard try Wire.scalar(content, 6, default: 0) == 0 else { return false }
+        try validateDeviceStatus(content)
+        if try Wire.unique(content, 6) != nil { return true }
+        // UNVERIFIED: use has_all_fields (field 8) and valid storage to distinguish
+        // omitted default OFF from an omitted mode in a partial firmware update.
+        guard try Wire.scalar(content, 8, default: 0) == 1,
+              let storage = try Wire.message(content, 5) else { return false }
+        return (try? Self(storage: storage)) != nil
+    }
+
+    private enum StatusField {
+        case unsigned(UInt64), signed32, string
+
+        func accepts(_ field: Wire.Field) -> Bool {
+            switch self {
+            case .unsigned(let maximum): return field.value.map { $0 <= maximum } == true
+            case .signed32: return field.value.map { Int32(exactly: Int64(bitPattern: $0)) != nil } == true
+            case .string: return field.type == 2 && field.bytes.flatMap { String(data: $0, encoding: .utf8) } != nil
+            }
+        }
+    }
+
+    private static func validateDeviceStatus(_ fields: [Wire.Field]) throws {
+        // Same pinned revision, proto/server.proto:90-100, 250-259, 278-284;
+        // proto/shared.proto:5-13, 24-32, 59-74, 87-91, 107-112.
+        let u32 = StatusField.unsigned(UInt64(UInt32.max))
+        let bool = StatusField.unsigned(1)
+        let nested: [UInt64: [StatusField]] = [
+            1: [.unsigned(3), .signed32, .signed32, .string],
+            2: [.string, .string],
+            3: [u32],
+            5: [u32, .signed32, u32, u32, u32],
+            7: [.unsigned(2), .unsigned(1), u32],
+            9: [.unsigned(2), .signed32, .signed32, .signed32, .signed32, .signed32, bool, bool, .unsigned(1)]
+        ]
+        guard Set(fields.map(\.number)).count == fields.count else { throw CoreError.conflict }
+        for field in fields {
+            switch field.number {
+            case 4 where u32.accepts(field), 6 where StatusField.unsigned(3).accepts(field), 8 where bool.accepts(field):
+                continue
+            default:
+                guard let schema = nested[field.number], field.type == 2, let bytes = field.bytes else { throw CoreError.malformed }
+                let members = try Wire.fields(bytes)
+                guard Set(members.map(\.number)).count == members.count,
+                      members.allSatisfy({ $0.number <= schema.count && schema[Int($0.number) - 1].accepts($0) }) else {
+                    throw CoreError.malformed
+                }
+            }
+        }
+    }
+
+    public init(payload: Data) throws {
         // Omi's fixture nests fields 4/5/5 (LimitlessProtocol.swift:429-502 at
         // fab07e226686d94f8ae506f5f83c64de947f53b6). pendant-cli's schema has
         // top-level field 5 (proto/server.proto:124-136 at 5e0eace94042096a74944861cc4d60060cd3aa8f).
@@ -153,8 +298,12 @@ public struct StorageState: Equatable {
             status = inner
         } else { throw CoreError.malformed }
         guard let bytes = try Wire.message(Wire.fields(status), 5) else { throw CoreError.malformed }
-        let fields = try Wire.fields(bytes)
-        // pendant-cli server.proto:291-297. The proto3 scalars default to zero.
+        try self.init(storage: bytes)
+    }
+
+    private init(storage: Data) throws {
+        let fields = try Wire.fields(storage)
+        // pendant-cli server.proto:278-284. The proto3 scalars default to zero.
         // Keep the unknown-field and duplicate-field rejection used by the probe.
         guard fields.allSatisfy({ (1...5).contains($0.number) }) else { throw CoreError.malformed }
         let oldestValue = try Wire.scalar(fields, 1, default: 0)
@@ -162,10 +311,11 @@ public struct StorageState: Equatable {
         let sessionValue = try Wire.scalar(fields, 3, default: 0)
         let free = try Wire.scalar(fields, 4, default: 0)
         let total = try Wire.scalar(fields, 5, default: 0)
-        guard oldestValue <= UInt32.max, newestValue <= UInt64(Int32.max),
+        let signedNewest = Int64(bitPattern: newestValue)
+        guard oldestValue <= UInt32.max, (-1...Int64(Int32.max)).contains(signedNewest),
               sessionValue <= UInt32.max, total > 0, total <= UInt32.max,
               free <= total else { throw CoreError.malformed }
-        oldest = UInt32(oldestValue); newest = UInt32(newestValue); session = UInt32(sessionValue)
+        oldest = UInt32(oldestValue); newest = signedNewest; session = UInt32(sessionValue)
         freePages = free; totalPages = total
     }
 }
