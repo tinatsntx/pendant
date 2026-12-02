@@ -14,6 +14,32 @@ public enum ArchiveProtection: Sendable {
 
 }
 
+/// Replaces one metadata file with a synced temporary file in the same directory.
+public enum DurableReplacement {
+    public enum Stage { case written, fileSynced, renamed, directorySynced }
+
+    public static func syncDirectory(_ path: URL) throws {
+        try LocalFiles.syncDirectory(path)
+    }
+
+    public static func write(_ bytes: Data, to path: URL, protection: Data.WritingOptions,
+                             checkpoint: (Stage) throws -> Void = { _ in }) throws {
+        let root = path.deletingLastPathComponent()
+        let temporary = root.appending(path: ".pending-" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: temporary) }
+        try bytes.write(to: temporary, options: [.withoutOverwriting, protection])
+        try checkpoint(.written)
+        let handle = try FileHandle(forUpdating: temporary)
+        defer { try? handle.close() }
+        try LocalFiles.sync(handle)
+        try checkpoint(.fileSynced)
+        guard rename(temporary.path, path.path) == 0 else { throw LocalFiles.posixError() }
+        try checkpoint(.renamed)
+        try syncDirectory(root)
+        try checkpoint(.directorySynced)
+    }
+}
+
 protocol DurableFiles: AnyObject {
     func read(_ url: URL) throws -> Data
     func writeOnce(_ bytes: Data, to url: URL) throws

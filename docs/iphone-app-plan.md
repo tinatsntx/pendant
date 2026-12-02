@@ -249,6 +249,8 @@ Each milestone ends with a PR that Claude reviews.
 | **M5** | All-day reliability | M4 and separate approval for AccessorySetupKit migration | Verify the existing bond still works after migration. Run 1 h then 8 h locked, five range-loss and reconnect cycles, force-quit, restart, Control Center and Airplane Mode cases, full disk, low battery, storage alerts and signing interruption. Capture pauses and resumes across lock and unlock when required, without a fault. Measure launch time, memory and boundary latency with 30 days of synthetic pages. Account for every gap and report measured battery life | Silent loss, unexplained gaps, or a pairing request during migration |
 | **M6** | Transcribe, search, export | M5 | Bundle WhisperKit's model and tokenizer. Process while charging, and only when unlocked if the stricter protection class is used. Report word error rate on the synthetic script. Search jumps to within ±2 s of a known phrase. Verify a day's PC export with `archive_verify.py scan` | Unacceptable thermal or battery cost, or any network access |
 
+The physical M3 results cover repeat downloads, playback and recovery after process termination. [M3 iPhone trial](m3-iphone-trial.md)
+
 ### 4.1 M4 needs a clean cumulative window
 
 [E] The final M3 trial reported oldest page **2610595** and captured synthetic test pages **2610599–2610611**. M3 discarded **2610595–2610598** in memory. A cumulative ACK through 2610611 would also cover those four unverified pages. The M3 window cannot serve as a synthetic-only deletion trial. See the [M3 trial report](https://github.com/tinatsntx/pendant/blob/aabc2def32603e2e0faa49894c2f19653dc3b3e1/docs/m3-iphone-trial.md#implication-for-m4).
