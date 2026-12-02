@@ -33,7 +33,7 @@ public struct RecordingIndex: Sendable {
             throw CocoaError(.fileWriteInvalidFileName)
         }
         self.source = source
-        self.pages = ArchivePages(root: source.root.resolvingSymlinksInPath().standardizedFileURL)
+        self.pages = ArchivePages(root: source.root.resolvingSymlinksInPath().standardizedFileURL, source: source)
         self.derivedRoot = derivedRoot.standardizedFileURL
         self.maximumGap = maximumGap
         _ = try workingDirectory()
@@ -62,6 +62,11 @@ public struct RecordingIndex: Sendable {
             try Task.checkCancellation()
             let result: CachedPage
             do {
+                if let remote = try source.archive.offloadedPage(entry) {
+                    grouping.add(entry, result: remote.audioOutcome, inCloud: true)
+                    progress?(offset + 1)
+                    continue
+                }
                 result = try pages.withPage(entry) { handle, stamp in
                     if let hit = previous?.pages[entry.rawPath], hit.sha256 == entry.sha256, hit.stamp == stamp { return hit }
                     let page = try pages.verifiedPage(entry, handle: handle, stamp: stamp)
@@ -96,6 +101,15 @@ public struct RecordingIndex: Sendable {
         return cache
     }
 
+    /// Reads and rehashes the requested cloud document, or starts its asynchronous download.
+    public func prepareDownload(_ recording: Recording, page: Int) throws -> Bool {
+        guard recording.archiveRoot == pages.root, recording.slices.indices.contains(page) else { throw AudioError.incompatibleRecording }
+        let entry = recording.slices[page].entry
+        guard try source.archive.offloadedPage(entry) != nil else { return true }
+        do { _ = try source.archive.verifiedPrimary(entry); return true }
+        catch ArchiveOffloadError.downloading { return false }
+    }
+
     func workingDirectory() throws -> URL {
         let root = try resolvedDestination(derivedRoot)
         let key = hexDigest(Data(pages.root.path.utf8))
@@ -125,14 +139,24 @@ public struct RecordingIndex: Sendable {
 
 // This bridge calls only Archive's locked forEachEntry and immutable root API.
 // The archive owner controls the lifetime of the open ledger.
-private final class LedgerReader: @unchecked Sendable {
-    private let archive: Archive
+final class LedgerReader: @unchecked Sendable {
+    let archive: Archive
     var root: URL { archive.root }
 
     init(_ archive: Archive) { self.archive = archive }
 
     func forEachEntry(_ body: (LedgerEntry) throws -> Void) throws {
         try archive.forEachEntry(body)
+    }
+}
+
+private extension OffloadedPage {
+    var audioOutcome: PageOutcome {
+        if classification == .suspectedEncrypted { return .issue(.encryptedPage) }
+        guard classification == .audio || classification == .unverified, packetCount > 0 else { return .skipped }
+        guard packetTOCs.allSatisfy({ PendantOpus.supports(Data([$0])) }) else { return .issue(.unsupportedPackets) }
+        guard let timestampMilliseconds else { return .issue(.malformedPage) }
+        return .audio(timestamp: timestampMilliseconds, packets: packetCount)
     }
 }
 
