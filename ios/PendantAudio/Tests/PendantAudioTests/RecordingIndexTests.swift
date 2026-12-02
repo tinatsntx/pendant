@@ -4,18 +4,24 @@ import PendantCore
 import XCTest
 
 final class RecordingIndexTests: XCTestCase {
-    func testOffloadPreservesRecordingAndTranscriptIdentityAfterIndexCacheRemoval() throws {
+    @MainActor
+    func testOffloadPreservesRecordingAndTranscriptIdentityAfterIndexCacheRemoval() async throws {
         final class Drive: ArchiveCloudStore, @unchecked Sendable {
             var available = true
             var data = Data()
             var manifest = Data()
             var downloaded = false
+            var pendingReads = 0
             var requests = 0
             func stage(_ bytes: Data, manifest: Data, for entry: LedgerEntry) { data = bytes; self.manifest = manifest }
             func withSnapshot(for entry: LedgerEntry, _ body: (Data, Data, () throws -> Bool) throws -> Void) throws {
                 try body(data, manifest, { true })
             }
-            func contentsOrRequestDownload(for entry: LedgerEntry) -> Data? { requests += 1; return downloaded ? data : nil }
+            func contentsOrRequestDownload(for entry: LedgerEntry) -> Data? {
+                requests += 1
+                if pendingReads > 0 { pendingReads -= 1; return nil }
+                return downloaded ? data : nil
+            }
             func evictCachedPage(for entry: LedgerEntry) {}
         }
         let rig = try SyntheticArchive()
@@ -38,6 +44,12 @@ final class RecordingIndexTests: XCTestCase {
         XCTAssertFalse(try index.prepareDownload(remote, page: 0))
         drive.downloaded = true
         XCTAssertTrue(try index.prepareDownload(remote, page: 0))
+        drive.pendingReads = 1
+        let before = drive.requests
+        var progress: [Int] = []
+        try await index.prepareDownload(remote) { progress.append($0) }
+        XCTAssertEqual(drive.requests, before + 2)
+        XCTAssertEqual(progress, [1])
         XCTAssertTrue(FileManager.default.fileExists(atPath: try index.exportOgg(remote).path))
         drive.data = Data([9])
         XCTAssertThrowsError(try index.prepareDownload(remote, page: 0))

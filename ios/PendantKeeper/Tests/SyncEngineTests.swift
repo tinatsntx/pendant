@@ -339,8 +339,8 @@ final class SyncEngineTests: XCTestCase, @unchecked Sendable {
         library.archive.setOffloadStore(StorageOffloadTests.Drive())
         let later = h.clock.date + 366 * 86_400
         work.hold = true
-        work.submit({ try library.archive.offload(entry, now: later) { true } }) { result in
-            XCTAssertEqual(try? result.get(), .offloaded)
+        work.submit({ try library.archive.offload(entry, now: later) { true } == .offloaded }) { result in
+            XCTAssertEqual(try? result.get(), true)
         }
         let reading = Task { try await h.engine.storageUsage() }
         for _ in 0..<1000 where work.pendingCount < 2 { await Task.yield() }
@@ -1500,6 +1500,33 @@ final class SyncEngineTests: XCTestCase, @unchecked Sendable {
         h.engine.chooseDifferentPendant()
         XCTAssertEqual(h.engine.phase, .idle)
         XCTAssertEqual(h.radio.lookups.count, lookups)
+    }
+}
+
+@MainActor
+final class KeeperAutoTranscriptionTests: XCTestCase, @unchecked Sendable {
+    func testOnlyRemainingWorkRequestsAnotherWakeAndSubmissionCannotMaskAWorkError() async throws {
+        enum Failure: Error { case work, submission }
+        for remaining in [false, true] {
+            var requests = 0
+            try await KeeperChargingRun.perform(work: {}, needsCharging: { remaining }, request: { requests += 1 })
+            XCTAssertEqual(requests, remaining ? 1 : 0)
+            do {
+                try await KeeperChargingRun.perform(work: { throw Failure.work }, needsCharging: { remaining }) {
+                    requests += 1
+                    throw Failure.submission
+                }
+                XCTFail("Work failure was lost")
+            } catch Failure.work {}
+            XCTAssertEqual(requests, remaining ? 2 : 0)
+        }
+        var requests = 0
+        do {
+            try await KeeperChargingRun.perform(work: { throw Failure.work }, needsCharging: { throw Failure.work },
+                                                request: { requests += 1 })
+            XCTFail("Work failure was lost")
+        } catch Failure.work {}
+        XCTAssertEqual(requests, 1)
     }
 }
 

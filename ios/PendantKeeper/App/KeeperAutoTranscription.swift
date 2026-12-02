@@ -1,5 +1,23 @@
-#if !SWIFT_PACKAGE
 import Foundation
+
+@MainActor
+enum KeeperChargingRun {
+    static func perform(work: () async throws -> Void, needsCharging: () async throws -> Bool,
+                        request: () throws -> Void) async throws {
+        do { try await work() }
+        catch {
+            // Retry an inaccessible backlog. Keep the work error if rescheduling also fails.
+            if (try? await needsCharging()) != false {
+                do { try request() }
+                catch { NSLog("Keeper could not reschedule transcription: %@", error.localizedDescription) }
+            }
+            throw error
+        }
+        if try await needsCharging() { try request() }
+    }
+}
+
+#if !SWIFT_PACKAGE
 import PendantAudio
 import PendantTranscripts
 import UIKit
@@ -34,20 +52,12 @@ final class KeeperAutoTranscription {
         guard !running else { throw TranscriptionWorkError.alreadyRunning }
         running = true
         defer { running = false }
-        do {
+        try await KeeperChargingRun.perform(work: {
+            defer { expiration.finishedReadingArchive() }
             try await withTranscriptionDeadline(deadline) {
                 try await self.process(deadline: deadline, expiration: expiration)
             }
-        } catch {
-            // The deadline group joins its children, including an in-flight index read.
-            expiration.finishedReadingArchive()
-            // An inaccessible backlog can be retried. An exhausted one needs a new revision.
-            if (try? await queue.needsCharging()) != false {
-                do { try requestCharging() }
-                catch { NSLog("Keeper could not reschedule transcription: %@", error.localizedDescription) }
-            }
-            throw error
-        }
+        }, needsCharging: { try await queue.needsCharging() }, request: requestCharging)
     }
 
     private func process(deadline: Date, expiration: ChargingExpiration) async throws {
@@ -66,7 +76,6 @@ final class KeeperAutoTranscription {
             return try await Self.background { try index.exportLocalWAV(recording) }
         }
         try await summarizer.regenerateChangedDays(in: store)
-        if try await queue.needsCharging() { try requestCharging() }
     }
 
     private func refresh() async throws -> RecordingIndex.Snapshot {
