@@ -2,7 +2,7 @@ name: PendantCore
 on:
   pull_request:
     branches: [main]
-    paths: ['ios/**', '.github/workflows/pendant-core.yml']
+    paths: ['ios/**', 'archive_verify.py', 'tests/test_pendant_usb_export.py', '.github/workflows/pendant-core.yml']
   workflow_dispatch:
 
 permissions:
@@ -18,16 +18,29 @@ jobs:
     timeout-minutes: 15
     container:
       image: swift:6.0-noble@sha256:1a1c10372d9c6c0ba9b6151085e0a26ee83a79968b3c738a47a70eac1a70bba4
+      # Synthetic process-death tests keep thousands of small files in TMPDIR.
+      options: --tmpfs /tmp:rw,exec,size=512m
     defaults:
       run:
         working-directory: ios/PendantCore
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Install Python for offline USB verification
+        run: |
+          apt-get update
+          apt-get install --yes --no-install-recommends python3 python3-pytest
       - name: Build and test offline package (synthetic data only)
         env:
           PENDANT_CRASH_ITERATIONS: "1000"
-        run: swift test
+        run: swift test --skip SyncEverythingReplayTests
       - name: Prove ACK and token creation are unavailable to clients
         run: bash Scripts/check-api.sh
-      - name: Test Keeper sync, archive and USB export with synthetic data
-        run: swift test --package-path ../PendantKeeper
+      - name: Verify fresh Swift replay and Keeper exports with Python
+        run: |
+          scratch=$(mktemp -d)
+          trap 'rm -rf -- "$scratch"' EXIT
+          export PENDANT_REPLAY_EXPORT="$scratch/session.tar"
+          export PENDANT_USB_TEST_EXPORT="$scratch/keeper"
+          swift test --filter SyncEverythingReplayTests
+          swift test --package-path ../PendantKeeper
+          python3 -m pytest -v ../../tests/test_pendant_usb_export.py
