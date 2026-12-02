@@ -3,10 +3,24 @@ import Foundation
 import Speech
 
 public struct OnDeviceTranscriber: Transcriber {
-    private let locale: Locale
+    package let locale: Locale
 
     public init(locale: Locale = .current) {
         self.locale = locale
+    }
+
+    package var fallbackAvailable: Bool {
+        legacyRecognizer()?.isAvailable == true
+    }
+
+    private func legacyRecognizer() -> SFSpeechRecognizer? {
+        let candidates = SpeechRecognitionRoute.legacyLocales(for: locale, supported: SFSpeechRecognizer.supportedLocales())
+        for candidate in candidates {
+            if let recognizer = SFSpeechRecognizer(locale: candidate), recognizer.supportsOnDeviceRecognition {
+                return recognizer
+            }
+        }
+        return nil
     }
 
     public func transcribe(
@@ -18,51 +32,34 @@ public struct OnDeviceTranscriber: Transcriber {
         try Task.checkCancellation()
         guard audioURL.isFileURL else { throw AudioInputError.invalidFileURL }
 
-        let analyzerLocale: Locale?
-        if #available(iOS 26, macOS 26, *) {
-            analyzerLocale = await AnalyzerSpeech.installedLocale(for: locale)
-        } else {
-            analyzerLocale = nil
-        }
-        let legacy = SFSpeechRecognizer(locale: locale)
-        guard analyzerLocale != nil || legacy?.supportsOnDeviceRecognition == true else {
-            try Task.checkCancellation()
-            return .unavailable(reason: "No installed on-device speech engine is available for \(locale.identifier).")
-        }
-
-        if let reason = try await authorizationIssue() {
-            return .unavailable(reason: reason)
+        func transcript(_ segments: [TranscriptSegment], engine: Transcript.Engine, locale: Locale) -> Transcript {
+            Transcript(recordingID: recordingID, recordingStart: recordingStart, segments: segments,
+                       engine: engine, localeIdentifier: locale.identifier)
         }
 
         progress(0)
-        let engine: Transcript.Engine
-        let engineLocale: Locale
-        let segments: [TranscriptSegment]
-        if #available(iOS 26, macOS 26, *), let analyzerLocale,
-           let result = try await AnalyzerSpeech.transcribe(
-               open(audioURL), locale: analyzerLocale, progress: progress
-           ) {
-            engine = .speechAnalyzer
-            engineLocale = analyzerLocale
-            segments = result
-        } else {
-            try Task.checkCancellation()
-            guard let legacy, legacy.supportsOnDeviceRecognition, legacy.isAvailable else {
-                return .unavailable(reason: "On-device speech recognition is currently unavailable for \(locale.identifier).")
+        let result = try await SpeechRecognitionRoute.transcribe(
+            analyze: {
+                guard #available(iOS 26, macOS 26, *) else { return nil }
+                let model = await SpeechAssetInstaller(locale: locale).status()
+                guard case .analyzer(let selected) = model.preferredEngine(legacyAvailable: false),
+                      let segments = try await AnalyzerSpeech.transcribe(open(audioURL), locale: selected, progress: progress)
+                else { return nil }
+                return transcript(segments, engine: .speechAnalyzer, locale: selected)
+            },
+            legacyRecognizer: legacyRecognizer,
+            unavailableReason: "No installed on-device speech engine is available for \(locale.identifier).",
+            authorizationIssue: authorizationIssue
+        ) { recognizer in
+            guard recognizer.isAvailable else {
+                return .unavailable(reason: "On-device speech recognition is currently unavailable for \(recognizer.locale.identifier).")
             }
-            engine = .speechRecognizer
-            engineLocale = legacy.locale
-            segments = try await LegacySpeech.transcribe(open(audioURL), recognizer: legacy, progress: progress)
+            let segments = try await LegacySpeech.transcribe(open(audioURL), recognizer: recognizer, progress: progress)
+            return .transcribed(transcript(segments, engine: .speechRecognizer, locale: recognizer.locale))
         }
         try Task.checkCancellation()
-        progress(1)
-        return .transcribed(Transcript(
-            recordingID: recordingID,
-            recordingStart: recordingStart,
-            segments: segments,
-            engine: engine,
-            localeIdentifier: engineLocale.identifier
-        ))
+        if case .transcribed = result { progress(1) }
+        return result
     }
 
     private func open(_ url: URL) throws -> AVAudioFile {

@@ -8,6 +8,7 @@ public struct TranscribeButton: View {
     private let recordingStart: Date
     private let transcriber: any Transcriber
     private let store: TranscriptStore
+    private let wallClockAt: (@Sendable (TimeInterval) -> Date)?
     private let onSaved: (Transcript) -> Void
 
     @State private var task: Task<Void, Never>?
@@ -23,6 +24,7 @@ public struct TranscribeButton: View {
         recordingStart: Date,
         transcriber: any Transcriber = OnDeviceTranscriber(),
         store: TranscriptStore,
+        wallClockAt: (@Sendable (TimeInterval) -> Date)? = nil,
         onSaved: @escaping (Transcript) -> Void
     ) {
         self.audioURL = audioURL
@@ -46,6 +48,7 @@ public struct TranscribeButton: View {
         self.recordingStart = recordingStart
         self.transcriber = transcriber
         self.store = store
+        self.wallClockAt = wallClockAt
         self.onSaved = onSaved
     }
 
@@ -63,7 +66,7 @@ public struct TranscribeButton: View {
                 }
                 .disabled(cancelling)
             } else {
-                Button("Transcribe", systemImage: "waveform", action: start)
+                transcriptionAction
             }
             if let message {
                 Text(message)
@@ -74,6 +77,18 @@ public struct TranscribeButton: View {
         .onDisappear(perform: abandon)
         .onChange(of: recordingID) { abandon() }
         .onChange(of: audioURL) { abandon() }
+    }
+
+    @ViewBuilder private var transcriptionAction: some View {
+        #if PENDANT_ALLOW_SPEECH_ASSET_INSTALL
+        if #available(iOS 26, macOS 26, *), let local = transcriber as? OnDeviceTranscriber {
+            SpeechModelStatusView(locale: local.locale, transcribe: start)
+        } else {
+            Button("Transcribe", systemImage: "waveform", action: start)
+        }
+        #else
+        Button("Transcribe", systemImage: "waveform", action: start)
+        #endif
     }
 
     private func start() {
@@ -106,8 +121,8 @@ public struct TranscribeButton: View {
                 try Task.checkCancellation()
                 switch result {
                 case .transcribed(let transcript):
-                    try await store.save(transcript)
-                    if operation == id { onSaved(transcript) }
+                    let saved = try await store.save(transcript, wallClockAt: wallClockAt)
+                    if operation == id { onSaved(saved) }
                 case .unavailable(let reason):
                     message = reason
                 }

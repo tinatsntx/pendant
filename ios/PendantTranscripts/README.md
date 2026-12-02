@@ -1,6 +1,6 @@
 # PendantTranscripts
 
-Local transcription, playback seek points, and search for Pendant Keeper. Both library products deploy to iOS 18 and macOS 15 or later and build with the OS 26 SDKs in Xcode 26. The package accepts a local audio file URL, including 16 kHz mono WAV and other PCM-decodable formats that AVAudioFile can read.
+Local transcription, playback seek points, and search for Pendant Keeper. Both library products deploy to iOS 18 and macOS 15 or later and build with the OS 26 SDKs in Xcode 26. Use a local 16 kHz mono PCM WAV for predictable frame counts and seek times. Other files, including AAC in M4A, depend on AVAudioFile decoder support. An empty read within one source packet of the reported file end counts as EOF. An earlier empty read raises an error.
 
 ## Add to Pendant Keeper
 
@@ -13,7 +13,7 @@ Add the following entry to the **host app's** Info.plist.
 <string>Transcribe your Pendant recordings on this device so you can search and replay them.</string>
 ```
 
-The package reads existing files and needs only the speech-recognition usage description. It requests speech authorization when the user taps **Transcribe** or calls `transcribe` from another user-initiated action.
+The package reads existing files. The on-device analyzer on OS 26 transcribes them without a speech-recognition permission prompt. If transcription uses the legacy recognizer, the package checks its authorization and requests permission when needed. The legacy path selects an on-device-capable locale from Apple's supported list, preferring the requested locale, then a same-language equivalent, then US English.
 
 Create one shared `TranscriptStore` for a writable directory under the app's private storage. Choose the time zone for daily exports when creating the store. The default is the app's current time zone at initialization.
 
@@ -96,11 +96,19 @@ For a host-managed action, call `OnDeviceTranscriber(locale:).transcribe(audioUR
 - The fallback is `SFSpeechRecognizer` with on-device capability checked and on-device recognition required on every request. It processes 55-second windows with two seconds of overlap and stitches matching boundary words. Progress advances as windows complete.
 - If neither local engine can run, the result is `.unavailable(reason:)`. Permission denial also returns a reason. Audio and recognition failures throw.
 
-`PENDANT_ALLOW_SPEECH_ASSET_INSTALL` is reserved for an explicit owner decision about any future asset installation path. The flag is off by default and this package contains no asset installation code.
+2026-12-02 — Tina approved a user-initiated download of Apple's on-device speech model via AssetInventory (performed by iOS). The app itself still contains no network code; WhisperKit, if ever used, keeps download: false.
+
+On OS 26, **Download speech model** requests the model for the current or specified locale, falling back to US English if that locale is unsupported. The button shows Apple's installation progress and provides a cancel action. If the on-device recognizer is available, the user can transcribe without downloading. After installation, the next transcription uses the analyzer. Opening a recording or checking model status only reads the inventory.
+
+The package cancels its installation task when the controls disappear or the scene enters the background. After a user requests a model, the operating system manages the transfer and may retry a failed attempt. [Apple's installation behavior](https://developer.apple.com/documentation/speech/assetinstallationrequest/downloadandinstall()).
+
+Embed `SpeechModelStatusView()` in Archive or Settings inside an `if #available(iOS 26, macOS 26, *)` check. To disable installation in both package products, set `speechAssetSettings` to `[]` in `Package.swift`. This removes `PENDANT_ALLOW_SPEECH_ASSET_INSTALL` while retaining recognition with installed engines.
 
 ## Storage and search
 
 `TranscriptStore` writes one atomic JSON file per recording ID under `recordings/`. It generates the daily `transcripts/YYYY-MM-DD.md` files in the configured time zone, using the absolute start time of each passage. Passages that begin after midnight appear on the next day. The SQLite FTS5 index returns literal phrase matches with a snippet and the offset of the passage where each match starts. Recognition timestamps set the seek precision.
+
+For recordings that omit silent gaps from the audio, pass the recording's offset-to-date mapping to `try await store.save(transcript, wallClockAt: dateAtAudioOffset)`. The optional `wallClockAt` argument on `TranscribeButton` accepts the same closure. The store saves the mapped start date of each passage in JSON and uses it for its Markdown timestamp and calendar day, including after a rebuild. Playback and search continue to use audio offsets. A passage without a mapped date uses `recordingStart + startOffset`, including in older saved transcripts.
 
 Use the generated Markdown files as exports. The store rewrites them from JSON on updates and rebuilds. `try await store.rebuild()` recreates both projections, including after manually restoring JSON. A save interrupted after JSON commits is replayed on the next search or save. Retrying a save for the same ID replaces the previous transcript. Store files contain the text of recordings, so the host's archive protection and backup settings should cover the entire directory.
 

@@ -166,3 +166,51 @@ func temporaryDirectory() throws -> URL {
     #expect(try await store.transcript(for: "cancelled") == nil)
     #expect(try await store.search("synthetic").isEmpty)
 }
+
+@Test func wallClockGapCrossesMidnightAndSurvivesReopenAndRebuild() async throws {
+    let directory = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let store = try TranscriptStore(directory: directory, timeZone: .gmt)
+    let start = try #require(ISO8601DateFormatter().date(from: "2026-12-01T23:58:00Z"))
+    let transcript = Transcript(recordingID: "gap", recordingStart: start, segments: [
+        .init(startOffset: 2, endOffset: 3, text: "Before silence."),
+        .init(startOffset: 5, endOffset: 6, text: "After silence.")
+    ], engine: .speechAnalyzer, localeIdentifier: "en_US")
+    let firstDay = directory.appending(path: "transcripts/2026-12-01.md")
+    let secondDay = directory.appending(path: "transcripts/2026-12-02.md")
+
+    try await store.save(transcript)
+    #expect(try String(contentsOf: firstDay, encoding: .utf8).contains("**23:58:05** After silence."))
+    let saved = try await store.save(transcript) { offset in
+        start.addingTimeInterval(offset + (offset >= 5 ? 180 : 0))
+    }
+    #expect(saved.segments.map(\.wallClockStart) == [start.addingTimeInterval(2), start.addingTimeInterval(185)])
+    #expect(try !String(contentsOf: firstDay, encoding: .utf8).contains("After silence."))
+    #expect(try String(contentsOf: secondDay, encoding: .utf8).contains("**00:01:05** After silence."))
+
+    try FileManager.default.removeItem(at: secondDay)
+    let reopened = try TranscriptStore(directory: directory, timeZone: .gmt)
+    try await reopened.rebuild()
+    #expect(try await reopened.transcript(for: "gap") == saved)
+    #expect(try String(contentsOf: firstDay, encoding: .utf8).contains("**23:58:02** Before silence."))
+    #expect(try String(contentsOf: secondDay, encoding: .utf8).contains("**00:01:05** After silence."))
+    #expect(try await reopened.search("after silence").first?.offsetSeconds == 5)
+
+    await #expect(throws: CocoaError.self) {
+        try await reopened.save(transcript) { _ in Date(timeIntervalSinceReferenceDate: .infinity) }
+    }
+    #expect(try await reopened.transcript(for: "gap") == saved)
+    try await reopened.save(transcript)
+    #expect(!FileManager.default.fileExists(atPath: secondDay.path))
+}
+
+@Test func olderJSONUsesRecordingStartPlusAudioOffset() throws {
+    let old = """
+        {"recordingID":"old","recordingStart":100,"engine":"speechRecognizer","localeIdentifier":"en_US",
+         "segments":[{"startOffset":7,"endOffset":8,"text":"Existing transcript"}]}
+        """
+    let decoded = try JSONDecoder().decode(Transcript.self, from: Data(old.utf8))
+    let segment = try #require(decoded.segments.first)
+    #expect(segment.wallClockStart == nil)
+    #expect(decoded.startDate(for: segment) == Date(timeIntervalSinceReferenceDate: 107))
+}

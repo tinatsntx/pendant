@@ -8,7 +8,7 @@ public struct Transcript: Codable, Equatable, Sendable {
 
     public let recordingID: String
     public let recordingStart: Date
-    public let segments: [TranscriptSegment]
+    public private(set) var segments: [TranscriptSegment]
     public let engine: Engine
     public let localeIdentifier: String
 
@@ -25,6 +25,22 @@ public struct Transcript: Codable, Equatable, Sendable {
         self.engine = engine
         self.localeIdentifier = localeIdentifier
     }
+
+    func mappingWallClock(_ dateAtOffset: @Sendable (TimeInterval) -> Date) throws -> Self {
+        var mapped = self
+        for index in segments.indices {
+            let date = dateAtOffset(segments[index].startOffset)
+            guard date.timeIntervalSinceReferenceDate.isFinite else {
+                throw CocoaError(.fileWriteInapplicableStringEncoding)
+            }
+            mapped.segments[index].wallClockStart = date
+        }
+        return mapped
+    }
+
+    func startDate(for segment: TranscriptSegment) -> Date {
+        segment.wallClockStart ?? recordingStart.addingTimeInterval(segment.startOffset)
+    }
 }
 
 public struct TranscriptSegment: Codable, Equatable, Sendable {
@@ -32,6 +48,8 @@ public struct TranscriptSegment: Codable, Equatable, Sendable {
     public let endOffset: TimeInterval
     public let text: String
     public let confidence: Double?
+    /// Absolute start supplied by the recording's wall-clock mapping, when available.
+    public fileprivate(set) var wallClockStart: Date?
 
     public init(startOffset: TimeInterval, endOffset: TimeInterval, text: String, confidence: Double? = nil) {
         self.startOffset = startOffset
