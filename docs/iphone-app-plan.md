@@ -168,7 +168,7 @@ archive/
   raw/YYYY-MM-DD/d<len>-<device>-s<session>-e<epoch>/<index>.page   original page bytes
   audio/YYYY-MM-DD/HHMMSS-<scope>-<firstIndex>-<lastIndex>.ogg      playable audio
   ledger/<segment>.jsonl          append-only; a new segment per launch
-  receipts/<range>.json           second-copy evidence imported from the PC (§3.3)
+  receipts/<range>.json           receipt-mode evidence imported from the PC (§3.3)
   quarantine/                     conflicting replays; blocks the boundary
   recovery/<launch>/              anything set aside during recovery; never deleted
   transcripts/YYYY-MM-DD.md       daily Markdown (works with Obsidian)
@@ -212,20 +212,28 @@ Recovery rules:
 
 ### 3.3 What counts as the second copy
 
-The agreed rule is that a page can be ACKed only when it is verified on two copies (round-2 response, §2.1). With no network (rule 4), the only second copy that survives losing the phone is one that has left the phone by cable.
+The agreed rule is that a page can be ACKed only when it is verified on two copies (round-2 response, §2.1). The app has no network code of its own (rule 4), so the original design took the second copy off the phone by cable and proved it with a receipt. On 2026-12-02 Tina approved a different policy for Keeper (rule 3). Both modes are described here, and each requirement below belongs to one of them.
+
+**Keeper's approved policy: Phone copy + iCloud Backup.** This is the mode the app runs in. It needs no cable receipt.
+
+- **The off-phone copy.** The raw pages and their ledger are included in the encrypted iCloud device backup. A verified copy on the phone must age for 24 hours (configurable floor 6 hours) before it counts, which gives iOS a backup opportunity. Keeper can check that a file is eligible for backup, but only iOS knows whether a particular backup finished, so for a time the phone can hold the only copy.
+- **The boundary** is the highest contiguous index whose page is verified on the phone and has aged as required. The newest 64 verified pages are held back by default. If the archive has a second copy configured, that copy is verified as well.
+- **The first deletion** is a supervised trial that Tina starts, covering at most 32 eligible pages. Automatic freeing stays locked until reclamation and the following complete batch have been checked, and an anomaly locks it again. The contract is in [Keeper integration](keeper-storage-freeing.md).
+
+**PC-receipt mode.** It remains available in `PendantCore`. The requirements in this list apply only in this mode.
 
 - **Export receipt.** Tina exports a range to the PC over the cable, one file per day. `archive_verify.py` scans it with a full decode, copies it to the second drive, checks the copy, and writes a small receipt: the scope, the first and last index, and one hash computed over the per-page hashes. Tina copies the receipt back to the phone. The app recomputes that hash from its own ledger, and if it matches, those pages have second-copy evidence.
-- **The boundary** is the highest contiguous index that is verified on the phone **and** covered by a receipt.
+- **The boundary** is the highest contiguous index that is verified on the phone **and** covered by a receipt. If a receipt is unavailable, the boundary stays blocked.
 - **The Pendant is the slack.** It holds about 35 hours of speech [E help page], so an export is needed every few days, not every day. The app shows how full the Pendant is and how long since the last receipt, and alerts below a free-page threshold. It never ACKs without a receipt by itself.
 
-The two-copy rule is already agreed. [E] M0.1 validates a scoped receipt against every original raw page. The [receipt format](../ios/PendantCore/README.md#preservation-and-recovery) is documented. [U] Tina's approval of the cable-receipt workflow and exact off-phone destination (§9). The PC-side generator and end-to-end receipt round trip are due before the M4 trial. If a receipt is unavailable, the boundary stays blocked.
+[E] M0.1 validates a scoped receipt against every original raw page. The [receipt format](../ios/PendantCore/README.md#preservation-and-recovery) is documented. [U] Tina's approval of the cable-receipt workflow and exact off-phone destination (§9), the PC-side generator and an end-to-end receipt round trip. Those are needed before receipt mode is used for a deletion. They do not gate Keeper's approved policy.
 
 ### 3.4 Pages that are not audio
 
 M0 passes only pages classed as audio. The agreed rule let other pages pass once they were preserved and classified. Without that, one odd page stops ACK forever (finding 6).
 
 - The M3 report covers one bounded recording. The complete census of observed page classes, with counts and examples from synthetic recordings, is still due before an M4 deletion trial [U].
-- A class joins the pass list only through a reviewed code change that names the class, cites the M3 evidence and records Tina's approval. A pass-listed page still needs its raw bytes verified on both copies.
+- A class joins the pass list only through a reviewed code change that names the class, cites the M3 evidence and records Tina's approval. A pass-listed page still needs its raw bytes verified, and must meet the same second-copy condition as any other page (§3.3).
 - Never on the pass list: a page that looks encrypted, a malformed page, or a gap.
 - If such a page turns up in daily use, the app stops ACKing, says which page and why, and keeps downloading and archiving the pages above it.
 
@@ -249,7 +257,7 @@ Each milestone ends with a PR that Claude reviews.
 | **M1** ✔ | Offline iPhone shell and synthetic storage trials | Merged | [E] PR #4, `14bfe49`. Both file-protection trials, all ten interruptions, the signed Provisioning launch and four verified USB exports are recorded. [U] The signing team and renewal behavior | The app needs a device and signing path that can reproduce the run |
 | **M2** | **Read-only probe (T-C)** | Before a repeat: verified Phase 0, protocol citation review (§5), preserved pairing and Tina's explicit approval | [E] Tested on Nov 20, PR #6 open. The separate build used classic CoreBluetooth and an already-connected route in both completed trials. Both were partial. Characteristic writes, proprietary status, download and ACK were absent. [U] The first prompt and the 77% versus 100% battery discrepancy in the charger trial | Unexpected prompt, changed pairing or disruption to the official connection. Stop and report |
 | **M3** | **Non-deleting download (T-D)** | M2 review and merge. Tina approves each further hardware run and how Limitless is kept closed for it | [E] PR #5 records two identical downloads and offline playback, plus two qualifying interruption trials. The first run needed a second relaunch after timeout. The recovery build fetched all 13 pages twice in nine seconds on the first relaunch. [U] Five mid-download kills on the candidate build, full exported Ogg and per-page libopus evidence, full page-class and framing census, sustained download and page rates, and session/index behavior beyond the recorded reconnects | Missing pages on repeat, encrypted pages, unknown framing, or an unconfirmed stop that does not preserve recovery state |
-| **M4** | **Gated ACK (T-E)** | M3 gates closed, a clean oldest-to-boundary range, two verified copies, positive decode evidence and Tina's explicit approval (§4.1) | Synthetic pages only, phone unlocked. Re-verify the whole range before the first short ACK. The free-page change matches the expected count, pages above the boundary are still delivered, and ACKed pages do not return. Five cycles, including one with the receipt withheld and no boundary movement | Any unverified predecessor, missing receipt, uncertain range, unexpected free-page change or lost item above the boundary |
+| **M4** | **Gated ACK (T-E)** | M3 gates closed, a clean oldest-to-boundary range, the second-copy condition for the mode in use (§3.3), positive decode evidence and Tina's explicit approval (§4.1) | Synthetic pages only, phone unlocked. Re-verify the whole range before the first short ACK. The free-page change matches the expected count, pages above the boundary are still delivered, and ACKed pages do not return. In receipt mode: five cycles, including one with the receipt withheld and no boundary movement. Under Keeper's approved policy: the supervised first trial and the follow-up batch that rule 3 requires, with automatic freeing locked until they pass | Any unverified predecessor, a missing receipt in receipt mode, uncertain range, unexpected free-page change or lost item above the boundary |
 | **M5** | All-day reliability | M4 and separate approval for AccessorySetupKit migration | Verify the existing bond still works after migration. Run 1 h then 8 h locked, five range-loss and reconnect cycles, force-quit, restart, Control Center and Airplane Mode cases, full disk, low battery, storage alerts and signing interruption. Capture pauses and resumes across lock and unlock when required, without a fault. Measure launch time, memory and boundary latency with 30 days of synthetic pages. Account for every gap and report measured battery life | Silent loss, unexplained gaps, or a pairing request during migration |
 | **M6** | Transcribe, search, export | M5 | Bundle WhisperKit's model and tokenizer. Process while charging, and only when unlocked if the stricter protection class is used. Report word error rate on the synthetic script. Search jumps to within ±2 s of a known phrase. Verify a day's PC export with `archive_verify.py scan` | Unacceptable thermal or battery cost, or any network access |
 
@@ -261,17 +269,17 @@ The physical M3 results cover repeat downloads, playback and recovery after proc
 
 Before Tina approves an M4 test, review a procedure to establish a fresh window whose device-reported oldest page is the first verified synthetic page. While the official sync still works, it can preserve older recordings. [U] Whether it clears all predecessors or enables a clean window. Verify the actual oldest page and the scope of the contiguous range at the trial. If predecessors remain unverified, keep ACK compiled out and continue with non-deleting capture or synthetic replay. Preserve the existing pairing throughout.
 
-The receipt must cover the full candidate range from the oldest page. Positively decode each audio page with libopus, and require separate approval for any verified non-audio class. The approved pass list stays empty until that approval. Refresh status and re-verify the original raw bytes, the held copy and the evidence immediately before any approved send. A gap, prior page, unknown epoch, missing receipt or failed decode blocks the trial.
+The second-copy condition must hold for the full candidate range from the oldest page. In receipt mode that is a receipt covering the range. Under Keeper's approved policy it is a verified phone copy of every page, aged as rule 3 requires. Positively decode each audio page with libopus, and require separate approval for any verified non-audio class. The approved pass list stays empty until that approval. Refresh status and re-verify the original raw bytes, the held copy and the evidence immediately before any approved send. A gap, prior page, unknown epoch or failed decode blocks the trial, and so does a missing receipt in receipt mode.
 
 ### 4.2 Next steps for M4–M6
 
-1. **M4, start offline in December.** Prepare the PC receipt generator, USB export/import round trip, synthetic replay and fault tests for the four-page predecessor case, and Tina's trial script. Close the remaining M3 evidence items and obtain Tina's clean-window and ACK approvals before the physical trial. If the clean window is still unproven when official service ends, continue non-deleting work offline.
-2. **M5, after M4.** Confirm which app identity will migrate and how the existing pairing will be preserved. Get Tina's approval for migration and the reliability runs. Use the matrix above and decide daily file packing, alerts and signing renewal from those measurements. An absent receipt blocks ACK. The 30-day storage load is synthetic and the reliability work can extend into 2027.
+1. **M4, start offline in December.** Prepare synthetic replay and fault tests for the four-page predecessor case, and Tina's trial script. The PC receipt generator and the USB export/import round trip are receipt-mode work and do not gate Keeper's supervised trial. Close the remaining M3 evidence items and obtain Tina's clean-window approval before the physical trial, which she starts herself (rule 3). If the clean window is still unproven when official service ends, continue non-deleting work offline.
+2. **M5, after M4.** Confirm which app identity will migrate and how the existing pairing will be preserved. Get Tina's approval for migration and the reliability runs. Use the matrix above and decide daily file packing, alerts and signing renewal from those measurements. In receipt mode an absent receipt blocks ACK. The 30-day storage load is synthetic and the reliability work can extend into 2027.
 3. **M6, after M5.** Confirm Tina's transcription schedule, retention and backup choice. Benchmark bundled offline transcription, time-linked search and a full export/restore. Local processing of preserved recordings and app exports can continue after the service horizon.
 
 **If encrypted pages appear.** Preserve the raw bytes and block the boundary. Use official sync for recovery while it remains available. [U] Later recovery without Limitless. Any change to the pairing, firmware or key would require a separate written proposal and Tina's explicit decision outside this plan.
 
-**Daily-use claim:** only after N consecutive days with page continuity of at least 99.9%, zero unverified ACKs, and every receipt passing the verifier. Tina chooses N.
+**Daily-use claim:** only after N consecutive days with page continuity of at least 99.9%, zero unverified ACKs, and in receipt mode every receipt passing the verifier. Tina chooses N.
 
 ---
 
@@ -323,7 +331,7 @@ The receipt must cover the full candidate range from the oldest page. Positively
 
 - [ ] No destructive opcode or command is present (the source-scan test passes).
 - [ ] An ACK can be sent only through `AckBoundary`, and in this milestone it is compiled out or enabled as the plan says.
-- [ ] The boundary requires second-copy evidence and, from M4, a libopus decode. The pass list is unchanged, or each change cites M3 evidence and Tina's approval.
+- [ ] The boundary requires the second-copy condition of rule 3 (a receipt in receipt mode, or an aged verified phone copy under Keeper's approved policy) and, from M4, a libopus decode. The pass list is unchanged, or each change cites M3 evidence and Tina's approval.
 - [ ] Raw page bytes are archived before any decode-dependent step.
 - [ ] No network APIs are linked; no runtime model download; no analytics or crash SDK.
 - [ ] Every new dependency is listed with its license in `NOTICE`, and Tina has approved it.
@@ -352,7 +360,7 @@ The receipt must cover the full candidate range from the oldest page. Positively
    - bundled model files hashed and pinned.
 4. **Behaviour on synthetic data:** replay the synthetic BLE page stream through the capture pipeline, with kills at every stage. The app must always reopen unaided, and the boundary must never pass an unverified page.
 5. **On-device steps:** only those Tina approved for the current milestone, run by Tina from the written script. Claude reads the logs.
-6. **Round trip:** export a synthetic day from the phone, run `archive_verify.py scan` on the PC, and import the receipt. The scan must pass and the boundary must move only as far as the receipt covers.
+6. **Round trip:** export a synthetic day from the phone and run `archive_verify.py scan` on the PC. The scan must pass. In receipt mode, also import the receipt and confirm the boundary moves only as far as the receipt covers.
 7. **Report:** a written verdict per milestone gate, each item pass / fail / unknown, with evidence. A failed safety gate can't be outweighed by other scores.
 
 ---
@@ -375,12 +383,12 @@ The receipt must cover the full candidate range from the oldest page. Positively
 | [U] Approve the reviewed M2 and M3 merges, and each additional physical run | Before the relevant merge or run |
 | [U] How to keep Limitless from connecting during later trials, using a reversible step | Before the next paired trial |
 | [U] What action to take if encrypted pages appear (§4) | If observed, while official recovery remains available |
-| [U] Approve the cable receipt workflow and its independent destination (§3.3) | Before M4 |
+| [U] Approve the cable receipt workflow and its independent destination (§3.3) | Before receipt mode is used. Not needed for Keeper's approved policy |
 | [U] Which verified non-audio page classes may pass (§3.4) | Before any such class is used in M4 |
 | [U] Approve the clean-window procedure | Before the M4 trial |
 | 2026-12-02, Tina approved Keeper’s Phone copy + iCloud Backup policy under rule 3. Automatic freeing defaults on after the supervised trial passes. | M4, decided |
 | [U] Approve AccessorySetupKit migration on the existing bond | M5 |
-| [U] When to warn about storage pressure, and how to handle a missing receipt while ACK is blocked | M5 |
+| [U] When to warn about storage pressure, and how to handle a missing receipt in receipt mode while ACK is blocked | M5 |
 | [U] Daily continuity trial length, same-day versus overnight transcripts, and daily audio volume | M5–M6 scope |
 | 2026-12-02, Tina approved inclusion of the raw archive and ledger in encrypted iCloud device backup. | Backup decided |
 | 2026-12-02 — Tina selected iCloud Drive for recordings older than 30 days (adjustable from 7 to 365). After verified upload and a durable receipt, the phone releases the raw page. The Drive document then holds the original and device backups no longer contain that local raw file. | M6 |
@@ -400,8 +408,8 @@ The receipt must cover the full candidate range from the oldest page. Positively
 | Safe-on-a-PC design that cannot run on a phone, as in M0 | Rules 11 and 12; M1's on-device storage tests come before any Pendant contact |
 | The iPhone loses its half of the bond, forcing a factory reset | Rule 10; classic CoreBluetooth first, AccessorySetupKit only by migration (§3.5); Tina never taps "Forget This Device" |
 | The Limitless app drains the Pendant after the cutoff | Behavior is [U]. Keep the existing pairing and use a reversible isolation step Tina approves (§9) |
-| Cumulative ACK includes older unverified pages | Require a clean oldest-to-boundary window and a receipt for that whole range (§4.1) |
-| Exports lapse, the Pendant fills and stops recording | Keep ACK blocked. Use fullness and receipt-age alerts; Tina decides thresholds and response (§9) |
+| Cumulative ACK includes older unverified pages | Require a clean oldest-to-boundary window and the second-copy condition for that whole range (§3.3, §4.1) |
+| In receipt mode, exports lapse, the Pendant fills and stops recording | Keep ACK blocked. Use fullness and receipt-age alerts; Tina decides thresholds and response (§9) |
 | Page length turns out short, so a day makes far more files than assumed | Measure sustained page rates before deciding file packing for daily use in M5 |
 | Scope creep: features before reliability | Strict milestone order; later milestones are not implemented early |
 | Signing lapses and the app stops launching | M1 proved a signed trial build. M5 checks the chosen signing route, renewal and recovery after interruption |
@@ -410,6 +418,10 @@ The receipt must cover the full candidate range from the oldest page. Positively
 ---
 
 ## 11. What changed in revision 2
+
+### December 2 update
+
+1. Scoped every cable-receipt requirement to PC-receipt mode (§3.3, §3.4, §4, §7 to §10), following Codex's review of this PR. Keeper runs under the Phone copy + iCloud Backup policy Tina approved on 2026-12-02 (rule 3), which needs no receipt. For Keeper this supersedes the receipt requirement in item 4 of the December 1 refresh.
 
 ### December 1 refresh
 
