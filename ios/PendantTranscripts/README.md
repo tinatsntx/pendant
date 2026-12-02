@@ -1,0 +1,118 @@
+# PendantTranscripts
+
+Local transcription, playback seek points, and search for Pendant Keeper. Both library products deploy to iOS 18 and macOS 15 or later and build with the OS 26 SDKs in Xcode 26. The package accepts a local audio file URL, including 16 kHz mono WAV and other PCM-decodable formats that AVAudioFile can read.
+
+## Add to Pendant Keeper
+
+Add `ios/PendantTranscripts` as a local Swift package in Xcode and link `PendantTranscripts` and `PendantTranscriptsUI` to the app target. In a Swift package manifest under `ios/PendantKeeper`, declare `.package(path: "../PendantTranscripts")` and add both products to the app target's dependencies.
+
+Add the following entry to the **host app's** Info.plist.
+
+```xml
+<key>NSSpeechRecognitionUsageDescription</key>
+<string>Transcribe your Pendant recordings on this device so you can search and replay them.</string>
+```
+
+The package reads existing files and needs only the speech-recognition usage description. It requests speech authorization when the user taps **Transcribe** or calls `transcribe` from another user-initiated action.
+
+Create one shared `TranscriptStore` for a writable directory under the app's private storage. Choose the time zone for daily exports when creating the store. The default is the app's current time zone at initialization.
+
+```swift
+import Foundation
+import PendantTranscripts
+
+func makeTranscriptStore() throws -> TranscriptStore {
+    let support = try FileManager.default.url(
+        for: .applicationSupportDirectory, in: .userDomainMask,
+        appropriateFor: nil, create: true
+    )
+    return try TranscriptStore(directory: support.appending(path: "PendantTranscripts"))
+}
+```
+
+Pass a stable recording ID shared by the audio library, transcript store, and playback routes. Pass the recording's original start date and keep the audio URL readable through transcription. A detail view can load the saved transcript, then replace it when a new transcription is saved. The host owns playback and error presentation for its initial load.
+
+```swift
+import PendantTranscripts
+import PendantTranscriptsUI
+import SwiftUI
+
+struct RecordingTranscriptPanel: View {
+    let recordingID: String
+    let recordingStart: Date
+    let audioURL: URL
+    let store: TranscriptStore
+    let seek: (TimeInterval) -> Void
+
+    @State private var transcript: Transcript?
+    @State private var loadError: String?
+
+    var body: some View {
+        VStack {
+            TranscribeButton(
+                audioURL: audioURL, recordingID: recordingID,
+                recordingStart: recordingStart, store: store
+            ) { saved in
+                transcript = saved
+                loadError = nil
+            }
+            if let loadError {
+                Text(loadError)
+            }
+            TranscriptView(recordingID: recordingID, transcript: transcript, seek: seek)
+        }
+        .task(id: recordingID) {
+            loadError = nil
+            do {
+                let saved = try await store.transcript(for: recordingID)
+                try Task.checkCancellation()
+                transcript = saved
+            } catch is CancellationError {
+                return
+            } catch {
+                if !Task.isCancelled { loadError = error.localizedDescription }
+            }
+        }
+    }
+}
+```
+
+Embed `TranscriptSearchView` in the host's navigation stack. Its callback gives the recording ID and the offset in seconds from the beginning of the audio. Route to that recording, load its player item, and seek once playback is ready.
+
+```swift
+NavigationStack {
+    TranscriptSearchView(store: store) { recordingID, offsetSeconds in
+        openRecording(recordingID, at: offsetSeconds)
+    }
+    .navigationTitle("Transcript Search")
+}
+```
+
+For a host-managed action, call `OnDeviceTranscriber(locale:).transcribe(audioURL:recordingID:recordingStart:progress:)` in a task. Save the `.transcribed(transcript)` case with `try await store.save(transcript)` and display the reason from `.unavailable(reason:)`. The progress callback can arrive off the main actor. Cancel the task to stop recognition. The built-in button manages the task, cancellation, save, and status display. It cancels when the view disappears or the recording changes. The system permission prompt may stay open until the user responds.
+
+## Speech engines
+
+- On iOS and macOS 26 or later, `SpeechAnalyzer` streams audio to `SpeechTranscriber` after an installed-asset check for the requested locale. Progress follows streamed audio, with completion reported once results are final.
+- The fallback is `SFSpeechRecognizer` with on-device capability checked and on-device recognition required on every request. It processes 55-second windows with two seconds of overlap and stitches matching boundary words. Progress advances as windows complete.
+- If neither local engine can run, the result is `.unavailable(reason:)`. Permission denial also returns a reason. Audio and recognition failures throw.
+
+`PENDANT_ALLOW_SPEECH_ASSET_INSTALL` is reserved for an explicit owner decision about any future asset installation path. The flag is off by default and this package contains no asset installation code.
+
+## Storage and search
+
+`TranscriptStore` writes one atomic JSON file per recording ID under `recordings/`. It generates the daily `transcripts/YYYY-MM-DD.md` files in the configured time zone, using the absolute start time of each passage. Passages that begin after midnight appear on the next day. The SQLite FTS5 index returns literal phrase matches with a snippet and the offset of the passage where each match starts. Recognition timestamps set the seek precision.
+
+Use the generated Markdown files as exports. The store rewrites them from JSON on updates and rebuilds. `try await store.rebuild()` recreates both projections, including after manually restoring JSON. A save interrupted after JSON commits is replayed on the next search or save. Retrying a save for the same ID replaces the previous transcript. Store files contain the text of recordings, so the host's archive protection and backup settings should cover the entire directory.
+
+## Verification
+
+Run the following from `ios/PendantTranscripts`.
+
+```sh
+swift build && swift test
+xcodebuild -scheme PendantTranscripts-Package \
+  -destination 'platform=iOS Simulator,name=iPhone 17e' \
+  -derivedDataPath build/DerivedData -parallel-testing-enabled NO test
+```
+
+The suite uses a fake transcriber and synthetic data to verify round-tripping, daily ordering, recovery, search and seek offsets, overlap stitching, conversion, and cancellation. The macOS capability probe checks the `en_US` engine and asset status without prompting for authorization.
