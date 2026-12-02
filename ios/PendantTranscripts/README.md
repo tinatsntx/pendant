@@ -96,7 +96,13 @@ For a host-managed action, call `OnDeviceTranscriber(locale:).transcribe(audioUR
 - The fallback is `SFSpeechRecognizer` with on-device capability checked and on-device recognition required on every request. It processes 55-second windows with two seconds of overlap and stitches matching boundary words. Progress advances as windows complete.
 - If neither local engine can run, the result is `.unavailable(reason:)`. Permission denial also returns a reason. Audio and recognition failures throw.
 
-`PENDANT_ALLOW_SPEECH_ASSET_INSTALL` is reserved for an explicit owner decision about any future asset installation path. The flag is off by default and this package contains no asset installation code.
+2026-12-02 — Tina approved a user-initiated download of Apple's on-device speech model via AssetInventory (performed by iOS). The app itself still contains no network code; WhisperKit, if ever used, keeps download: false.
+
+On OS 26, **Download speech model** requests the model for the current or specified locale, falling back to US English if that locale is unsupported. The button shows Apple's installation progress and provides a cancel action. If the on-device recognizer is available, the user can transcribe without downloading. After installation, the next transcription uses the analyzer. Opening a recording or checking model status only reads the inventory.
+
+The package cancels its installation task when the controls disappear or the scene enters the background. After a user requests a model, the operating system manages the transfer and may retry a failed attempt. [Apple's installation behavior](https://developer.apple.com/documentation/speech/assetinstallationrequest/downloadandinstall()).
+
+Embed `SpeechModelStatusView()` in Archive or Settings inside an `if #available(iOS 26, macOS 26, *)` check. To disable installation in both package products, set `speechAssetSettings` to `[]` in `Package.swift`. This removes `PENDANT_ALLOW_SPEECH_ASSET_INSTALL` while retaining recognition with installed engines.
 
 ## Storage and search
 

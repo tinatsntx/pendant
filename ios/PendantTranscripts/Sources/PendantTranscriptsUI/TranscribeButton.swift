@@ -41,7 +41,7 @@ public struct TranscribeButton: View {
                 }
                 .disabled(cancelling)
             } else {
-                Button("Transcribe", systemImage: "waveform", action: start)
+                transcriptionAction
             }
             if let message {
                 Text(message)
@@ -52,6 +52,18 @@ public struct TranscribeButton: View {
         .onDisappear(perform: abandon)
         .onChange(of: recordingID) { abandon() }
         .onChange(of: audioURL) { abandon() }
+    }
+
+    @ViewBuilder private var transcriptionAction: some View {
+        #if PENDANT_ALLOW_SPEECH_ASSET_INSTALL
+        if #available(iOS 26, macOS 26, *), let local = transcriber as? OnDeviceTranscriber {
+            SpeechModelStatusView(locale: local.locale, transcribe: start)
+        } else {
+            Button("Transcribe", systemImage: "waveform", action: start)
+        }
+        #else
+        Button("Transcribe", systemImage: "waveform", action: start)
+        #endif
     }
 
     private func start() {

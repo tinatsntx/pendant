@@ -47,6 +47,7 @@ All of it is tested on synthetic data **without a Mac or a Pendant**, so this wo
    - No analytics, crash reporting, telemetry, accounts or cloud speech-to-text.
    - No runtime model downloads: WhisperKit must be configured with `download: false`, a bundled `modelFolder` and a local tokenizer [E WhisperKit downloads from Hugging Face by default].
    - A test fails the build if `URLSession`, `Network.framework` or any HTTP client is linked into the app target.
+   - 2026-12-02 — Tina approved a user-initiated download of Apple's on-device speech model via AssetInventory (performed by iOS). The app itself still contains no network code; WhisperKit, if ever used, keeps download: false.
 5. **Allowed dependencies:**
    - Apple frameworks;
    - WhisperKit (MIT);

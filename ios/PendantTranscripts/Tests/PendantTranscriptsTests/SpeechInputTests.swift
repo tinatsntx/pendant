@@ -65,8 +65,8 @@ import Testing
 @Test func reportMacSpeechAvailability() async {
     let locale = Locale(identifier: "en_US")
     if #available(macOS 26, *) {
-        let installed = await AnalyzerSpeech.installedLocale(for: locale) != nil
-        print("Mac speech capability (en_US): analyzer device supported=\(SpeechTranscriber.isAvailable), assets usable=\(installed)")
+        let model = await SpeechAssetInstaller(locale: locale).status()
+        print("Mac speech capability (en_US): analyzer device supported=\(SpeechTranscriber.isAvailable), assets=\(model)")
     }
     let legacy = SFSpeechRecognizer(locale: locale)
     print(

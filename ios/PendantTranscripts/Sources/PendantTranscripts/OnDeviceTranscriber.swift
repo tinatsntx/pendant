@@ -3,10 +3,15 @@ import Foundation
 import Speech
 
 public struct OnDeviceTranscriber: Transcriber {
-    private let locale: Locale
+    package let locale: Locale
 
     public init(locale: Locale = .current) {
         self.locale = locale
+    }
+
+    package var fallbackAvailable: Bool {
+        guard let recognizer = SFSpeechRecognizer(locale: locale) else { return false }
+        return recognizer.supportsOnDeviceRecognition && recognizer.isAvailable
     }
 
     public func transcribe(
@@ -18,14 +23,14 @@ public struct OnDeviceTranscriber: Transcriber {
         try Task.checkCancellation()
         guard audioURL.isFileURL else { throw AudioInputError.invalidFileURL }
 
-        let analyzerLocale: Locale?
+        let model: SpeechModelStatus
         if #available(iOS 26, macOS 26, *) {
-            analyzerLocale = await AnalyzerSpeech.installedLocale(for: locale)
+            model = await SpeechAssetInstaller(locale: locale).status()
         } else {
-            analyzerLocale = nil
+            model = .unsupported
         }
         let legacy = SFSpeechRecognizer(locale: locale)
-        guard analyzerLocale != nil || legacy?.supportsOnDeviceRecognition == true else {
+        guard let preferred = model.preferredEngine(legacyAvailable: legacy?.supportsOnDeviceRecognition == true) else {
             try Task.checkCancellation()
             return .unavailable(reason: "No installed on-device speech engine is available for \(locale.identifier).")
         }
@@ -38,7 +43,7 @@ public struct OnDeviceTranscriber: Transcriber {
         let engine: Transcript.Engine
         let engineLocale: Locale
         let segments: [TranscriptSegment]
-        if #available(iOS 26, macOS 26, *), let analyzerLocale,
+        if #available(iOS 26, macOS 26, *), case .analyzer(let analyzerLocale) = preferred,
            let result = try await AnalyzerSpeech.transcribe(
                open(audioURL), locale: analyzerLocale, progress: progress
            ) {

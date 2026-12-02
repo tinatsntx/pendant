@@ -5,13 +5,6 @@ import Speech
 
 @available(iOS 26, macOS 26, *)
 enum AnalyzerSpeech {
-    static func installedLocale(for requested: Locale) async -> Locale? {
-        guard SpeechTranscriber.isAvailable,
-              let locale = await SpeechTranscriber.supportedLocale(equivalentTo: requested),
-              await AssetInventory.status(forModules: [module(for: locale)]) == .installed else { return nil }
-        return locale
-    }
-
     static func transcribe(
         _ file: sending AVAudioFile,
         locale: Locale,
@@ -66,7 +59,7 @@ enum AnalyzerSpeech {
         }
     }
 
-    private static func module(for locale: Locale) -> SpeechTranscriber {
+    static func module(for locale: Locale) -> SpeechTranscriber {
         SpeechTranscriber(
             locale: locale,
             transcriptionOptions: [],
