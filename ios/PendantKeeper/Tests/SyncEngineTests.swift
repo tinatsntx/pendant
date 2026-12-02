@@ -1,0 +1,1440 @@
+import Foundation
+import PendantCore
+import XCTest
+@testable import PendantKeeper
+
+// Synthetic protobuf shapes only. No recordings: page payloads carry a timestamp and nothing else.
+
+@MainActor
+private final class FakeRadio: KeeperRadio {
+    var event: ((KeeperRadioEvent) -> Void)?
+    private(set) var commands: [KeeperCommand] = []
+    private(set) var lookups: [UUID?] = []
+    private(set) var connects: [UUID] = []
+    private(set) var connected = false
+    private(set) var connecting = false
+    private(set) var cancellations = 0
+    private(set) var retirements = 0
+    var poweredOn = true
+    var delaysDisconnect = false
+    var beforeWrite: ((KeeperCommand) -> Void)?
+
+    func find(previous: UUID?) { lookups.append(previous) }
+    func connect(_ id: UUID) { connects.append(id); connecting = true }
+    func write(_ command: KeeperCommand) throws -> UInt32 {
+        guard connected else { throw CoreError.conflict }
+        beforeWrite?(command)
+        commands.append(command)
+        return UInt32(commands.count)
+    }
+    func disconnect() {
+        closeLink(poweredOn: poweredOn, connecting: connecting, connected: connected,
+                  reason: poweredOn ? nil : "Bluetooth is off.", cancelRequest: {
+            cancellations += 1
+        }, clear: clear)
+        if poweredOn && connected && !delaysDisconnect { drop() }
+    }
+    func retire() {
+        retirements += 1
+        clear()
+    }
+    private func clear() {
+        connecting = false
+        connected = false
+    }
+    func ready() {
+        connecting = false
+        connected = true
+        event?(.ready)
+    }
+    func send(_ e: KeeperRadioEvent) { event?(e) }
+    /// Simulates the link dropping without a disconnect request from the app.
+    func drop() {
+        clear()
+        event?(.disconnected(nil))
+    }
+}
+
+@MainActor
+private final class ManualScheduler: SyncScheduler {
+    let clock = Clock()
+    var now: Date { clock.date }
+    final class Timer: SyncTimer {
+        let seconds: Double
+        let action: @MainActor () -> Void
+        var cancelled = false
+        init(seconds: Double, action: @escaping @MainActor () -> Void) { self.seconds = seconds; self.action = action }
+        func cancel() { cancelled = true }
+    }
+    private(set) var timers: [Timer] = []
+    var live: Timer? { timers.last(where: { !$0.cancelled }) }
+
+    func after(_ seconds: Double, _ action: @escaping @MainActor () -> Void) -> any SyncTimer {
+        let timer = Timer(seconds: seconds, action: action)
+        timers.append(timer)
+        return timer
+    }
+
+    func fire(file: StaticString = #filePath, line: UInt = #line) {
+        guard let timer = live else { return XCTFail("No timer armed", file: file, line: line) }
+        timer.cancelled = true
+        timer.action()
+    }
+}
+
+private final class Clock: @unchecked Sendable {
+    var date = Date(timeIntervalSince1970: 1_796_083_200) // 2026-12-01
+}
+
+@MainActor
+private final class Consumer: ArchiveConsumer {
+    var calls = 0
+    func archiveDidChange(archive: KeeperArchive) { calls += 1 }
+}
+
+private struct TestFilePolicy: KeeperFilePolicy {
+    var journalProtection: Data.WritingOptions { [] }
+    func excludeFromBackup(_ directory: URL) throws {}
+}
+
+private struct LockedEvidencePolicy: KeeperFilePolicy {
+    let writing: XCTestExpectation
+    let resume: DispatchSemaphore
+    var journalProtection: Data.WritingOptions { [] }
+    func excludeFromBackup(_ directory: URL) throws {
+        guard directory.lastPathComponent == "unverified" else { return }
+        writing.fulfill()
+        _ = resume.wait(timeout: .now() + 10)
+        throw CocoaError(.fileWriteNoPermission)
+    }
+}
+
+@MainActor private func drain(_ work: SerialArchiveWork) async {
+    await withCheckedContinuation { continuation in
+        work.submit({}) { _ in continuation.resume() }
+    }
+}
+
+private final class RecordingFilePolicy: KeeperFilePolicy, @unchecked Sendable {
+    private let lock = NSLock()
+    private var paths = Set<String>()
+    var excluded: Set<String> { lock.withLock { paths } }
+    var journalProtection: Data.WritingOptions { [] }
+    func excludeFromBackup(_ directory: URL) throws {
+        _ = lock.withLock { paths.insert(directory.standardizedFileURL.path) }
+    }
+}
+
+@MainActor private final class BufferedWork: ArchiveWork {
+    var hold = false
+    private var pending: [() -> Void] = []
+    func submit<T: Sendable>(_ operation: @escaping @Sendable () throws -> T,
+                             then: @escaping @MainActor @Sendable (Result<T, Error>) -> Void) {
+        let run = { then(Result(catching: operation)) }
+        if hold { pending.append(run) } else { run() }
+    }
+    func drain() {
+        while !pending.isEmpty { pending.removeFirst()() }
+        hold = false
+    }
+}
+
+private struct ImmediateWork: ArchiveWork {
+    @MainActor func submit<T: Sendable>(_ operation: @escaping @Sendable () throws -> T,
+                                        then: @escaping @MainActor @Sendable (Result<T, Error>) -> Void) {
+        then(Result(catching: operation))
+    }
+}
+
+@MainActor private final class FakeBackground: KeeperBackgroundTask {
+    var remainingBackgroundTime: TimeInterval?
+    var expiration: (@MainActor () -> Void)?
+    func begin(expiration: @escaping @MainActor () -> Void) { self.expiration = expiration }
+    func end() { expiration = nil }
+}
+
+@MainActor
+private struct Harness {
+    let root: URL
+    let radio = FakeRadio()
+    let scheduler = ManualScheduler()
+    var clock: Clock { scheduler.clock }
+    let background = FakeBackground()
+    let engine: SyncEngine
+
+    init(root: URL? = nil, policy: any KeeperFilePolicy = TestFilePolicy(), work: any ArchiveWork = ImmediateWork()) throws {
+        let base = root ?? FileManager.default.temporaryDirectory.resolvingSymlinksInPath()
+            .appending(path: "PendantKeeper-" + UUID().uuidString)
+        self.root = base
+        let clock = scheduler.clock
+        let library = try KeeperArchive(root: base.appending(path: "Support/Archive"), protectedDataAvailable: true, policy: policy,
+                                        now: { clock.date })
+        engine = SyncEngine(radio: self.radio, store: SyncJournalStore(directory: base.appending(path: "Support"), policy: policy, now: { clock.date }),
+                            library: library, work: work, background: self.background, scheduler: scheduler)
+    }
+
+    var documents: URL { root.appending(path: "Documents") }
+    var archiveRoot: URL { root.appending(path: "Support/Archive") }
+
+    func close() { engine.library?.archive.close() }
+}
+
+private let device = UUID(uuidString: "6F1C2A90-1D7B-4C1E-9E55-3B7A2C9D0E11")!
+
+// MARK: - Protobuf builders (pendant-cli server.proto shapes, synthetic values)
+
+private func varint(_ value: UInt64) -> Data {
+    var v = value
+    var out = Data()
+    repeat {
+        let byte = UInt8(v & 0x7f)
+        v >>= 7
+        out.append(byte | (v == 0 ? 0 : 0x80))
+    } while v != 0
+    return out
+}
+private func scalar(_ field: UInt64, _ value: UInt64) -> Data { varint(field << 3) + varint(value) }
+private func message(_ field: UInt64, _ value: Data) -> Data { varint(field << 3 | 2) + varint(UInt64(value.count)) + value }
+
+private func status(oldest: UInt32, newest: UInt32, request: UInt32?, mode: UInt64? = 0, hasAllFields: Bool? = true) -> Data {
+    let storage = scalar(1, UInt64(oldest)) + scalar(2, UInt64(newest)) + scalar(3, 3) + scalar(4, 1_000) + scalar(5, 100_000)
+    var content = message(5, storage)
+    if let mode { content += scalar(6, mode) }
+    if let hasAllFields { content += scalar(8, hasAllFields ? 1 : 0) }
+    return message(5, content) + (request.map { message(6, scalar(1, UInt64($0))) } ?? Data())
+}
+
+private func offStatus(request: UInt32, mode: UInt64 = 0) -> Data {
+    message(5, scalar(6, mode)) + message(6, scalar(1, UInt64(request)))
+}
+
+private func page(_ index: UInt32, stamp: UInt64? = nil) -> Data {
+    scalar(2, 3) + scalar(5, UInt64(index)) + message(6, scalar(1, stamp ?? 1_767_225_600_000 + UInt64(index) * 1_400))
+}
+
+private func notification(_ pages: [Data]) -> Data {
+    pages.reduce(into: Data()) { $0 += message(2, $1) }
+}
+
+// MARK: - Flow helpers
+
+@MainActor
+private func startSync(_ h: Harness, oldest: UInt32, newest: UInt32, file: StaticString = #filePath, line: UInt = #line) {
+    h.engine.syncNow()
+    if h.engine.phase == .choosing {
+        h.radio.send(.found(device, "Test Pendant"))
+        h.engine.choose(device)
+    } else {
+        XCTAssertEqual(h.engine.phase, .finding, file: file, line: line)
+        XCTAssertEqual(h.radio.lookups.last, device, file: file, line: line)
+        h.radio.send(.found(device, "Test Pendant"))
+    }
+    XCTAssertEqual(h.engine.phase, .connecting, file: file, line: line)
+    h.radio.ready()
+    XCTAssertEqual(h.radio.commands.last, .status, file: file, line: line)
+    h.radio.send(.payload(status(oldest: oldest, newest: newest, request: UInt32(h.radio.commands.count))))
+    XCTAssertEqual(h.engine.phase, .receiving, file: file, line: line)
+    XCTAssertEqual(h.radio.commands.last, .startBatch, file: file, line: line)
+}
+
+@MainActor
+private func deliver(_ h: Harness, _ indices: [UInt32], perNotification: Int = 4, override: [UInt32: Data] = [:]) {
+    var batch: [Data] = []
+    for index in indices {
+        batch.append(override[index] ?? page(index))
+        if batch.count == perNotification {
+            h.radio.send(.payload(notification(batch)))
+            batch = []
+        }
+    }
+    if !batch.isEmpty { h.radio.send(.payload(notification(batch))) }
+}
+
+@MainActor
+private func confirmStop(_ h: Harness, file: StaticString = #filePath, line: UInt = #line) {
+    XCTAssertEqual(h.radio.commands.last, .stopBatch, file: file, line: line)
+    h.radio.send(.wrote(.stopBatch))
+    XCTAssertEqual(h.radio.commands.last, .status, file: file, line: line)
+    h.radio.send(.payload(offStatus(request: UInt32(h.radio.commands.count))))
+}
+
+@MainActor
+final class SyncEngineTests: XCTestCase, @unchecked Sendable {
+    #if os(iOS) && !SWIFT_PACKAGE
+    func testTranscriptSearchNeedsFirstIndexEvenForAnEmptyLibrary() throws {
+        let h = try Harness()
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        let media = try KeeperMedia(library: XCTUnwrap(h.engine.library))
+        XCTAssertFalse(media.hasIndexed)
+        let snapshot = try media.index.refresh()
+        XCTAssertTrue(snapshot.recordings.isEmpty)
+        media.update(snapshot)
+        XCTAssertTrue(media.hasIndexed)
+    }
+
+    func testTranscriptOffsetsClampToPageClockAcrossRecordingGap() throws {
+        let h = try Harness()
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        let library = try XCTUnwrap(h.engine.library)
+        // Same synthetic single-packet envelope as PendantAudioTests/SyntheticArchive.
+        let packet = Data([0xb8]) + Data(repeating: 1, count: 39)
+        let audio = message(3, message(2, message(4, packet) + scalar(11, 1)))
+        for index: UInt64 in 1...2 {
+            let flash = scalar(1, 1_750_000_000_000 + (index - 1) * 30_000) + audio
+            _ = try library.ingest(scalar(2, 3) + scalar(5, index) + message(6, flash), device: device)
+        }
+        let media = try KeeperMedia(library: library)
+        let snapshot = try media.index.refresh()
+        media.update(snapshot)
+        let recording = try XCTUnwrap(snapshot.recordings.first)
+        XCTAssertEqual(media.recording(id: recording.id)?.id, recording.id)
+        XCTAssertEqual(recording.pageCount, 2)
+        XCTAssertEqual(recording.transcriptDate(at: -0.01), recording.start)
+        XCTAssertEqual(recording.transcriptDate(at: 0.02), recording.start.addingTimeInterval(30))
+        XCTAssertEqual(recording.transcriptDate(at: recording.duration + 0.01), recording.start.addingTimeInterval(30.02))
+    }
+    #endif
+
+    @MainActor
+    func testFullWindowIsCapturedThenStoppedWithCorrelatedOff() async throws {
+        let h = try Harness()
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        let consumer = Consumer()
+        h.engine.library?.addConsumer(consumer)
+        h.radio.beforeWrite = { [weak engine = h.engine] command in
+            guard command == .startBatch, let engine else { return }
+            XCTAssertTrue(FileManager.default.fileExists(atPath: engine.journalURL.path))
+            let saved = try? SyncJournalStore(directory: engine.journalURL.deletingLastPathComponent(), policy: TestFilePolicy()).load()
+            XCTAssertEqual(saved?.active?.window?.oldest, 100)
+            XCTAssertEqual(saved?.active?.batchMayBeActive, true)
+        }
+        startSync(h, oldest: 100, newest: 349)
+        XCTAssertEqual(h.engine.journal.active?.window?.oldest, 100)
+        XCTAssertEqual(h.engine.journal.active?.batchMayBeActive, true)
+        deliver(h, Array(100...348))
+        XCTAssertEqual(h.engine.phase, .receiving)
+        XCTAssertEqual(h.engine.progress?.received, 249)
+        deliver(h, [349])
+        XCTAssertEqual(h.engine.phase, .stopping)
+        // An OFF reply that echoes a different request cannot clear the gate.
+        h.radio.send(.wrote(.stopBatch))
+        h.radio.send(.payload(offStatus(request: 1)))
+        XCTAssertEqual(h.engine.phase, .stopping)
+        XCTAssertEqual(h.engine.journal.active?.batchMayBeActive, true)
+        h.radio.send(.payload(offStatus(request: UInt32(h.radio.commands.count))))
+        XCTAssertEqual(h.engine.phase, .idle)
+        XCTAssertEqual(h.radio.commands, [.status, .startBatch, .stopBatch, .status])
+        XCTAssertNil(h.engine.journal.active)
+        let outcome = try XCTUnwrap(h.engine.lastOutcome)
+        XCTAssertEqual(outcome.result, .complete)
+        XCTAssertEqual(outcome.newPages, 250)
+        XCTAssertEqual(outcome.missing, 0)
+        XCTAssertFalse(h.engine.recoveryNeeded)
+        XCTAssertEqual(h.engine.summary.pages, 250)
+        XCTAssertEqual(consumer.calls, 1)
+        let entries = try XCTUnwrap(h.engine.library?.archive.entries)
+        XCTAssertEqual(Set(entries.map(\.index)), Set(100...349))
+        for entry in entries.prefix(5) {
+            XCTAssertEqual(try Data(contentsOf: h.archiveRoot.appending(path: entry.rawPath)), page(entry.index))
+        }
+    }
+
+    @MainActor
+    func testNewestPageCannotEndBatchBeforeOlderPagesArrive() async throws {
+        let h = try Harness()
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        startSync(h, oldest: 10, newest: 12)
+        let firstPageTimer = h.scheduler.live
+        let missingSession = scalar(5, 12)
+        deliver(h, [13, 12], override: [12: missingSession])
+        XCTAssertEqual(h.engine.progress?.received, 0)
+        XCTAssertTrue(h.scheduler.live === firstPageTimer)
+        deliver(h, [12])
+        XCTAssertEqual(h.engine.phase, .receiving)
+        XCTAssertEqual(h.engine.progress?.received, 1)
+        let stallTimer = h.scheduler.live
+        deliver(h, [12, 13])
+        XCTAssertTrue(h.scheduler.live === stallTimer)
+        h.clock.date += 2
+        deliver(h, [10])
+        XCTAssertEqual(h.engine.progress?.remainingSeconds, 2)
+        deliver(h, [11])
+        confirmStop(h)
+        XCTAssertEqual(h.engine.lastOutcome?.result, .complete)
+        XCTAssertEqual(h.engine.lastOutcome?.unverified, 1)
+        XCTAssertEqual(h.engine.summary.pages, 4)
+    }
+
+    @MainActor
+    func testReplayIsSkippedAndMismatchedReplayIsPreservedNotOverwritten() async throws {
+        let h = try Harness()
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        startSync(h, oldest: 0, newest: 9)
+        deliver(h, Array(0...9))
+        confirmStop(h)
+        XCTAssertEqual(h.engine.lastOutcome?.result, .complete)
+
+        let altered = page(5, stamp: 1_767_225_600_000 + 99)
+        startSync(h, oldest: 0, newest: 12)
+        deliver(h, Array(0...12), override: [5: altered])
+        confirmStop(h)
+        let outcome = try XCTUnwrap(h.engine.lastOutcome)
+        XCTAssertEqual(outcome.result, .complete)
+        XCTAssertEqual(outcome.replayed, 9)
+        XCTAssertEqual(outcome.conflicts, 1)
+        XCTAssertEqual(outcome.newPages, 3)
+        XCTAssertEqual(h.engine.library?.state, .ready)
+        let conflicts = try FileManager.default.contentsOfDirectory(at: h.archiveRoot.appending(path: "conflicts"),
+                                                                     includingPropertiesForKeys: nil)
+        XCTAssertEqual(conflicts.count, 1)
+        XCTAssertEqual(try Data(contentsOf: conflicts[0]), altered)
+        let original = try XCTUnwrap(h.engine.library?.archive.entries.first { $0.index == 5 })
+        XCTAssertEqual(try Data(contentsOf: h.archiveRoot.appending(path: original.rawPath)), page(5))
+        XCTAssertEqual(h.engine.summary.conflictFiles, 1)
+        XCTAssertEqual(h.engine.summary.pages, 13)
+    }
+
+    @MainActor
+    func testKilledMidBatchRequiresCorrelatedStopOnFreshConnectionBeforeNextSync() async throws {
+        let first = try Harness()
+        defer { try? FileManager.default.removeItem(at: first.root) }
+        startSync(first, oldest: 0, newest: 19)
+        deliver(first, Array(0...4))
+        first.close() // The process is killed: no stop, no journal update.
+
+        let h = try Harness(root: first.root)
+        defer { h.close() }
+        XCTAssertTrue(h.engine.recoveryNeeded)
+        XCTAssertTrue(h.engine.message.contains("interrupted"))
+        h.engine.syncNow()
+        XCTAssertEqual(h.radio.lookups, [device])
+        h.radio.send(.found(device, "Test Pendant"))
+        h.radio.ready()
+        XCTAssertEqual(h.radio.commands, [.stopBatch])
+        h.radio.send(.payload(offStatus(request: 99)))
+        h.radio.send(.wrote(.stopBatch))
+        XCTAssertEqual(h.radio.commands, [.stopBatch, .status])
+        h.radio.send(.payload(offStatus(request: 1)))
+        h.radio.send(.payload(offStatus(request: 2, mode: 1)))
+        h.radio.send(.payload(status(oldest: 0, newest: 19, request: 2, mode: 1)))
+        XCTAssertEqual(h.engine.journal.active?.batchMayBeActive, true)
+        XCTAssertEqual(h.engine.phase, .stoppingInterrupted)
+        h.radio.send(.payload(offStatus(request: 2)))
+        XCTAssertEqual(h.engine.journal.history.last?.result, .interrupted)
+        XCTAssertEqual(h.engine.journal.events.filter { $0.action == .correlatedStopStatus }.last?.requestID, 2)
+        XCTAssertEqual(h.engine.phase, .connecting)
+        h.radio.ready()
+        XCTAssertEqual(h.radio.commands.last, .status)
+        h.radio.send(.payload(status(oldest: 0, newest: 19, request: UInt32(h.radio.commands.count))))
+        XCTAssertEqual(h.radio.commands.last, .startBatch)
+        deliver(h, Array(0...19))
+        confirmStop(h)
+        XCTAssertEqual(h.radio.commands, [.stopBatch, .status, .status, .startBatch, .stopBatch, .status])
+        let outcome = try XCTUnwrap(h.engine.lastOutcome)
+        XCTAssertEqual(outcome.result, .complete)
+        XCTAssertEqual(outcome.replayed, 5)
+        XCTAssertEqual(outcome.newPages, 15)
+        XCTAssertFalse(h.engine.recoveryNeeded)
+    }
+
+    @MainActor
+    func testLaunchStopsInterruptedBatchAutomatically() async throws {
+        let first = try Harness()
+        defer { try? FileManager.default.removeItem(at: first.root) }
+        startSync(first, oldest: 0, newest: 19)
+        first.close()
+        let h = try Harness(root: first.root)
+        defer { h.close() }
+        h.engine.launch()
+        XCTAssertEqual(h.radio.lookups, [device])
+        h.radio.send(.found(device, "Test Pendant"))
+        h.radio.ready()
+        confirmStop(h)
+        XCTAssertEqual(h.engine.phase, .idle)
+        XCTAssertFalse(h.engine.recoveryNeeded)
+        XCTAssertNil(h.engine.journal.active)
+        XCTAssertTrue(h.engine.message.contains("You can sync now"))
+        XCTAssertEqual(h.radio.commands, [.stopBatch, .status])
+    }
+
+    @MainActor
+    func testStallStopsBatchCleanlyAndNextSyncResumes() async throws {
+        let h = try Harness()
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        startSync(h, oldest: 0, newest: 29)
+        deliver(h, Array(0...9))
+        XCTAssertEqual(h.scheduler.live?.seconds, h.engine.timing.stall)
+        h.scheduler.fire()
+        XCTAssertEqual(h.engine.phase, .stopping)
+        confirmStop(h)
+        XCTAssertEqual(h.engine.phase, .idle)
+        var outcome = try XCTUnwrap(h.engine.lastOutcome)
+        XCTAssertEqual(outcome.result, .incomplete)
+        XCTAssertEqual(outcome.missing, 20)
+        XCTAssertFalse(h.engine.recoveryNeeded)
+        XCTAssertNil(h.engine.journal.active)
+
+        startSync(h, oldest: 0, newest: 29)
+        deliver(h, Array(0...29))
+        confirmStop(h)
+        outcome = try XCTUnwrap(h.engine.lastOutcome)
+        XCTAssertEqual(outcome.result, .complete)
+        XCTAssertEqual(outcome.replayed, 10)
+        XCTAssertEqual(outcome.newPages, 20)
+        XCTAssertEqual(h.engine.summary.pages, 30)
+    }
+
+    @MainActor
+    func testNoFirstPageStopsTheBatch() async throws {
+        let h = try Harness()
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        startSync(h, oldest: 0, newest: 9)
+        XCTAssertEqual(h.scheduler.live?.seconds, h.engine.timing.firstPage)
+        h.scheduler.fire()
+        confirmStop(h)
+        XCTAssertEqual(h.engine.lastOutcome?.result, .incomplete)
+        XCTAssertEqual(h.engine.lastOutcome?.missing, 10)
+    }
+
+    @MainActor
+    func testStatusWithoutCorrelatedOffNeverStartsBatch() async throws {
+        let refused: [(String, (UInt32) -> Data)] = [
+            ("downloads on", { status(oldest: 0, newest: 9, request: $0, mode: 1) }),
+            ("wrong request", { status(oldest: 0, newest: 9, request: $0 + 7) }),
+            ("no request", { _ in status(oldest: 0, newest: 9, request: nil) }),
+            ("omitted mode, partial status", { status(oldest: 0, newest: 9, request: $0, mode: nil, hasAllFields: false) }),
+            ("omitted mode, unknown completeness", { status(oldest: 0, newest: 9, request: $0, mode: nil, hasAllFields: nil) }),
+        ]
+        for (name, reply) in refused {
+            let h = try Harness()
+            defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+            h.engine.syncNow()
+            h.radio.send(.found(device, "Test Pendant"))
+            h.engine.choose(device)
+            h.radio.ready()
+            h.radio.send(.payload(reply(UInt32(h.radio.commands.count))))
+            XCTAssertEqual(h.engine.phase, .checkingStatus, name)
+            h.scheduler.fire()
+            XCTAssertEqual(h.engine.phase, .idle, name)
+            XCTAssertEqual(h.radio.commands, [.status], name)
+            XCTAssertNil(h.engine.journal.active, name)
+            XCTAssertFalse(h.engine.recoveryNeeded, name)
+            XCTAssertTrue(h.engine.message.contains("downloads are off"), name)
+        }
+        // Omitted OFF is accepted only with has_all_fields and a valid storage status.
+        let h = try Harness()
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        h.engine.syncNow()
+        h.radio.send(.found(device, "Test Pendant"))
+        h.engine.choose(device)
+        h.radio.ready()
+        h.radio.send(.payload(status(oldest: 0, newest: 9, request: 1, mode: nil, hasAllFields: true)))
+        XCTAssertEqual(h.engine.phase, .receiving)
+        XCTAssertEqual(h.radio.commands, [.status, .startBatch])
+    }
+
+    @MainActor
+    func testDroppedConnectionMidBatchIsStoppedOnAFreshConnection() async throws {
+        let h = try Harness()
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        startSync(h, oldest: 0, newest: 19)
+        deliver(h, Array(0...7))
+        h.radio.drop()
+        // The stop could not be written on the dead link, so Keeper reconnects and stops the batch.
+        XCTAssertEqual(h.engine.phase, .finding)
+        XCTAssertEqual(h.radio.lookups.last, device)
+        XCTAssertTrue(h.engine.recoveryNeeded)
+        h.radio.send(.found(device, "Test Pendant"))
+        h.radio.ready()
+        confirmStop(h)
+        XCTAssertEqual(h.engine.phase, .idle)
+        XCTAssertFalse(h.engine.recoveryNeeded)
+        XCTAssertEqual(h.engine.journal.history.last?.result, .interrupted)
+        XCTAssertEqual(h.engine.summary.pages, 8)
+    }
+
+    @MainActor
+    func testFailedAutomaticCleanupKeepsSyncBlockedWithClearMessage() async throws {
+        let h = try Harness()
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        startSync(h, oldest: 0, newest: 19)
+        h.radio.drop()
+        XCTAssertEqual(h.engine.phase, .finding)
+        h.scheduler.fire() // The Pendant is out of range.
+        XCTAssertEqual(h.engine.phase, .idle)
+        XCTAssertTrue(h.engine.recoveryNeeded)
+        XCTAssertTrue(h.engine.message.contains("Stop interrupted sync"))
+        XCTAssertEqual(h.engine.journal.active?.batchMayBeActive, true)
+        let before = h.radio.commands.count
+        h.engine.syncNow()
+        h.radio.send(.found(device, "Test Pendant"))
+        h.radio.ready()
+        XCTAssertEqual(Array(h.radio.commands.dropFirst(before)), [.stopBatch])
+    }
+
+    @MainActor
+    func testUnreadableJournalIsPreservedAndRequiresCleanup() async throws {
+        let root = FileManager.default.temporaryDirectory.resolvingSymlinksInPath()
+            .appending(path: "PendantKeeper-" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let support = root.appending(path: "Support")
+        try FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
+        let garbage = Data("{not json".utf8)
+        try garbage.write(to: support.appending(path: "sync-journal.json"))
+        let h = try Harness(root: root)
+        defer { h.close() }
+        XCTAssertTrue(h.engine.recoveryNeeded)
+        let copies = try FileManager.default.contentsOfDirectory(atPath: support.path)
+            .filter { $0.hasPrefix("sync-journal-unreadable-") }
+        XCTAssertEqual(copies.count, 1)
+        XCTAssertEqual(try Data(contentsOf: support.appending(path: copies[0])), garbage)
+        h.engine.syncNow()
+        XCTAssertEqual(h.engine.phase, .choosing)
+        h.radio.send(.found(device, "Test Pendant"))
+        h.engine.identifyOriginalRecorder(device)
+        h.radio.ready()
+        XCTAssertEqual(h.radio.commands, [.stopBatch])
+    }
+
+    @MainActor
+    func testUserStopDuringReceivingStopsCleanly() async throws {
+        let h = try Harness()
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        startSync(h, oldest: 0, newest: 99)
+        deliver(h, Array(0...19))
+        h.engine.cancel()
+        confirmStop(h)
+        XCTAssertEqual(h.engine.lastOutcome?.result, .incomplete)
+        XCTAssertEqual(h.engine.lastOutcome?.missing, 80)
+        XCTAssertFalse(h.engine.recoveryNeeded)
+    }
+
+    private func regularFilePaths(in folder: URL) throws -> Set<String> {
+        var present = Set<String>()
+        let enumerator = try XCTUnwrap(FileManager.default.enumerator(at: folder, includingPropertiesForKeys: [.isRegularFileKey]))
+        for case let url as URL in enumerator where (try url.resourceValues(forKeys: [.isRegularFileKey])).isRegularFile == true {
+            present.insert(String(url.resolvingSymlinksInPath().path.dropFirst(folder.path.count + 1)))
+        }
+        return present
+    }
+
+    @MainActor
+    func testExportIsVerifiableByManifest() async throws {
+        let h = try Harness()
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        startSync(h, oldest: 0, newest: 9)
+        deliver(h, Array(0...9))
+        confirmStop(h)
+        startSync(h, oldest: 0, newest: 9)
+        deliver(h, Array(0...9), override: [3: page(3, stamp: 5)])
+        confirmStop(h)
+        h.engine.exportArchive(documents: h.documents)
+        XCTAssertTrue(h.engine.exportMessage?.hasPrefix("Exported") == true, h.engine.exportMessage ?? "")
+        let exports = h.documents.appending(path: "Exports")
+        let folders = try FileManager.default.contentsOfDirectory(atPath: exports.path)
+        XCTAssertEqual(folders.count, 1)
+        let folder = exports.appending(path: folders[0]).resolvingSymlinksInPath()
+        struct Manifest: Decodable { struct File: Decodable { let path: String; let sha256: String }; let files: [File] }
+        let manifest = try JSONDecoder().decode(Manifest.self, from: Data(contentsOf: folder.appending(path: "export-manifest.json")))
+        let present = try regularFilePaths(in: folder)
+        XCTAssertEqual(Set(manifest.files.map(\.path)).union(["export-manifest.json"]), present)
+        for file in manifest.files {
+            XCTAssertEqual(KeeperArchive.hash(try Data(contentsOf: folder.appending(path: file.path))), file.sha256, file.path)
+        }
+        XCTAssertEqual(manifest.files.filter { $0.path.hasPrefix("raw/") }.count, 10)
+        XCTAssertEqual(manifest.files.filter { $0.path.hasPrefix("evidence/conflicts/") }.count, 1)
+        let ledger = try String(contentsOf: folder.appending(path: "ledger/ledger.jsonl"), encoding: .utf8)
+        XCTAssertEqual(ledger.split(separator: "\n").count, 10)
+        let raw = try JSONDecoder().decode(Manifest.self, from: Data(contentsOf: folder.appending(path: "raw-manifest.json")))
+        XCTAssertEqual(raw.files.count, 10)
+        XCTAssertTrue(raw.files.allSatisfy { FileManager.default.fileExists(atPath: folder.appending(path: "raw/" + $0.path).path) })
+        XCTAssertNoThrow(try JSONSerialization.jsonObject(with: Data(contentsOf: folder.appending(path: "sync-journal.json"))))
+        let staging = h.root.appending(path: "Support/ExportStaging").path
+        XCTAssertTrue((try? FileManager.default.contentsOfDirectory(atPath: staging))?.isEmpty ?? true)
+    }
+
+    @MainActor
+    func testPendingWriteExportsOnlyAfterRecoveryAndVerifiesOnCopy() async throws {
+        var h = try Harness()
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        let bytes = Data("{partial synthetic record".utf8)
+        let pending = h.archiveRoot.appending(path: "ledger/.pending-test.json")
+        try bytes.write(to: pending)
+        h.engine.exportArchive(documents: h.documents)
+        XCTAssertTrue(h.engine.exportMessage?.contains(".pending-test.json") == true)
+        h.close()
+        h = try Harness(root: h.root)
+        XCTAssertTrue(h.engine.canSync)
+        XCTAssertTrue(h.engine.summary.hasEvidence)
+        XCTAssertEqual(h.engine.summary.recoveredPendingFiles, 1)
+        let library = try XCTUnwrap(h.engine.library)
+        let folder = try library.export(documents: h.documents, staging: h.root.appending(path: "staging"))
+        let manifestURL = folder.appending(path: "export-manifest.json")
+        let manifest = try JSONDecoder().decode(KeeperArchive.Manifest.self, from: Data(contentsOf: manifestURL))
+        let recovered = try XCTUnwrap(manifest.files.first { $0.path.hasPrefix("recovery/pending/") })
+        XCTAssertEqual(recovered.sha256, KeeperArchive.hash(bytes))
+        XCTAssertEqual(try Data(contentsOf: folder.appending(path: recovered.path)), bytes)
+        XCTAssertFalse(manifest.files.contains { $0.path.hasPrefix("evidence/") || $0.path.hasPrefix("raw/") })
+
+        #if os(macOS) || os(Linux)
+        try XCTSkipUnless(FileManager.default.isExecutableFile(atPath: "/usr/bin/python3"), "PC verifier needs Python 3")
+        let script = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .appending(path: "../../../archive_verify.py").standardizedFileURL
+        func verify(_ arguments: [String]) throws -> Int32 {
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
+            process.arguments = [script.path] + arguments
+            try process.run()
+            process.waitUntilExit()
+            return process.terminationStatus
+        }
+        let scan = ["scan", folder.path, "--out", h.root.appending(path: "report").path, "--no-decode"]
+        let copy = ["check-copy", manifestURL.path, folder.path]
+        XCTAssertEqual(try verify(scan), 0)
+        XCTAssertEqual(try verify(copy), 0)
+        try Data("tampered".utf8).write(to: folder.appending(path: recovered.path))
+        XCTAssertEqual(try verify(scan), 1)
+        XCTAssertEqual(try verify(copy), 1)
+        #endif
+    }
+
+    func testEvidenceWriteFailureLeavesNoReceiptAndReopenBackfillsMissingReceipt() async throws {
+        var h = try Harness()
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        let bytes = Data([41])
+        let name = "1-" + KeeperArchive.hash(bytes) + ".page"
+        let evidence = h.archiveRoot.appending(path: "unverified")
+        let inventory = h.archiveRoot.appending(path: "evidence-inventory")
+        let receipt = inventory.appending(path: "unverified/" + name)
+        try Data([0]).write(to: evidence)
+        let library = try XCTUnwrap(h.engine.library)
+        XCTAssertThrowsError(try library.preserve(bytes, index: 1, conflict: false))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: receipt.path))
+        try FileManager.default.removeItem(at: evidence)
+        try Data([0]).write(to: inventory)
+        XCTAssertThrowsError(try library.preserve(bytes, index: 1, conflict: false))
+        XCTAssertEqual(try Data(contentsOf: evidence.appending(path: name)), bytes)
+        try FileManager.default.removeItem(at: inventory)
+        h.close()
+        h = try Harness(root: h.root)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: receipt.path))
+        h.engine.exportArchive(documents: h.documents)
+        XCTAssertTrue(h.engine.exportMessage?.hasPrefix("Exported") == true)
+    }
+
+    func testExportReportsLegacyOrphanReceiptWithoutClaimingItsBytes() async throws {
+        let h = try Harness()
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        let library = try XCTUnwrap(h.engine.library)
+        _ = try library.ingest(page(1), device: device)
+        let name = "5-" + KeeperArchive.hash(Data([88])) + ".page"
+        let inventory = h.archiveRoot.appending(path: "evidence-inventory/conflicts")
+        try FileManager.default.createDirectory(at: inventory, withIntermediateDirectories: true)
+        try Data(name.utf8).write(to: inventory.appending(path: name))
+        let folder = try library.export(documents: h.documents, staging: h.root.appending(path: "staging"))
+        let manifest = try JSONDecoder().decode(KeeperArchive.Manifest.self,
+                                                from: Data(contentsOf: folder.appending(path: "export-manifest.json")))
+        let report = try XCTUnwrap(manifest.files.first { $0.path == "recovery/unconfirmed-evidence-receipts.json" })
+        let bytes = try Data(contentsOf: folder.appending(path: report.path))
+        XCTAssertEqual(report.sha256, KeeperArchive.hash(bytes))
+        XCTAssertEqual(try JSONDecoder().decode([String].self, from: bytes), ["evidence-inventory/conflicts/" + name])
+        XCTAssertFalse(manifest.files.contains { $0.path == "evidence/conflicts/" + name })
+        XCTAssertTrue(FileManager.default.fileExists(atPath: inventory.appending(path: name).path))
+    }
+
+    func testLegacyReceiptWithoutAnyPagesStillOffersAnExport() async throws {
+        let h = try Harness()
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        XCTAssertFalse(h.engine.summary.canExport)
+        let name = "0-" + KeeperArchive.hash(Data([0])) + ".page"
+        let folder = h.archiveRoot.appending(path: "evidence-inventory/unverified")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        try Data(name.utf8).write(to: folder.appending(path: name))
+        h.engine.refreshSummary()
+        XCTAssertTrue(h.engine.summary.hasOnlyReceipts)
+        XCTAssertTrue(h.engine.summary.canExport)
+        h.engine.exportArchive(documents: h.documents)
+        XCTAssertTrue(h.engine.exportMessage?.hasPrefix("Exported") == true)
+    }
+
+    func testMalformedOnePageWindowNeedsAValidReplay() async throws {
+        for bad in [scalar(5, 100), scalar(2, 3) + scalar(5, 100)] {
+            let h = try Harness()
+            defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+            startSync(h, oldest: 100, newest: 100)
+            h.radio.send(.payload(notification([bad])))
+            XCTAssertEqual(h.engine.phase, .receiving)
+            XCTAssertEqual(h.engine.progress?.received, 0)
+            XCTAssertEqual(h.engine.library?.archive.entries.count, 0)
+            h.scheduler.fire()
+            confirmStop(h)
+            XCTAssertEqual(h.engine.lastOutcome?.missingRanges, [PageGap(first: 100, last: 100)])
+            XCTAssertEqual(h.engine.summary.unverifiedFiles, 1)
+            startSync(h, oldest: 100, newest: 100)
+            deliver(h, [100])
+            confirmStop(h)
+            let entry = try XCTUnwrap(h.engine.library?.archive.entries.first)
+            XCTAssertEqual(entry.classification, .noAudio)
+            XCTAssertEqual(try Data(contentsOf: h.archiveRoot.appending(path: entry.rawPath)), page(100))
+            XCTAssertEqual(h.engine.summary.conflictFiles, 0)
+            XCTAssertEqual(h.engine.lastOutcome?.result, .complete)
+        }
+    }
+
+    @MainActor
+    func testMatchingReplayRestoresMissingRawAndFaultsOnChangedRawAcrossRelaunch() async throws {
+        for relaunch in [false, true] {
+            for damaged in [false, true] {
+                var h = try Harness()
+                defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+                startSync(h, oldest: 100, newest: 100)
+                deliver(h, [100])
+                confirmStop(h)
+                let entry = try XCTUnwrap(h.engine.library?.archive.entries.first)
+                let raw = h.archiveRoot.appending(path: entry.rawPath)
+                let changed = Data("damaged synthetic raw".utf8)
+                if damaged { try changed.write(to: raw) } else { try FileManager.default.removeItem(at: raw) }
+                if relaunch { h.close(); h = try Harness(root: h.root) }
+                startSync(h, oldest: 100, newest: 100)
+                deliver(h, [100])
+                confirmStop(h)
+                if damaged {
+                    XCTAssertEqual(h.engine.library?.state, .faulted(.integrity))
+                    XCTAssertEqual(h.engine.lastOutcome?.result, .incomplete)
+                    XCTAssertEqual(h.engine.lastOutcome?.missing, 1)
+                    XCTAssertEqual(try Data(contentsOf: raw), changed)
+                    let evidence = try FileManager.default.contentsOfDirectory(at: h.archiveRoot.appending(path: "quarantine"),
+                                                                                includingPropertiesForKeys: nil)
+                    XCTAssertEqual(try evidence.map { try Data(contentsOf: $0) }, [page(100)])
+                } else {
+                    XCTAssertEqual(try Data(contentsOf: raw), page(100))
+                    XCTAssertEqual(h.engine.lastOutcome?.replayed, 1)
+                    XCTAssertEqual(h.engine.lastOutcome?.missing, 0)
+                }
+            }
+        }
+    }
+
+    func testRetiredArchiveCannotFaultTheCurrentWriterOnReplay() async throws {
+        var h = try Harness()
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        startSync(h, oldest: 100, newest: 100)
+        deliver(h, [100])
+        confirmStop(h)
+        let retired = try XCTUnwrap(h.engine.library?.archive)
+        let entry = try XCTUnwrap(retired.entries.first)
+        h.close()
+        h = try Harness(root: h.root)
+        XCTAssertThrowsError(try retired.verifyOrRestorePrimary(page(100), for: entry))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: h.archiveRoot.appending(path: ".fault").path))
+        XCTAssertTrue(h.engine.canSync)
+    }
+
+    @MainActor
+    func testNewestFirstDuplicatesAndMalformedTrafficLeaveHoleOnStall() async throws {
+        let h = try Harness()
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        startSync(h, oldest: 100, newest: 102)
+        deliver(h, [102, 100])
+        let deadline = h.scheduler.live
+        deliver(h, [102, 100, 102])
+        h.radio.send(.payload(notification([scalar(5, 101)]) + Data([0x80])))
+        XCTAssertTrue(h.scheduler.live === deadline)
+        XCTAssertEqual(h.radio.commands, [.status, .startBatch])
+        h.scheduler.fire()
+        confirmStop(h)
+        XCTAssertEqual(h.engine.lastOutcome?.result, .incomplete)
+        XCTAssertEqual(h.engine.lastOutcome?.missingRanges, [.init(first: 101, last: 101)])
+    }
+
+    @MainActor
+    func testTrailingConflictWriteFailureLatchesThroughCorrelatedOff() async throws {
+        let h = try Harness()
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        startSync(h, oldest: 100, newest: 100)
+        deliver(h, [100])
+        XCTAssertEqual(h.engine.phase, .stopping)
+        try Data([0]).write(to: h.archiveRoot.appending(path: "conflicts"))
+        deliver(h, [100], override: [100: page(100, stamp: 11)])
+        confirmStop(h)
+        XCTAssertFalse(h.engine.recoveryNeeded)
+        XCTAssertEqual(h.engine.lastOutcome?.missing, 0)
+        XCTAssertEqual(h.engine.lastOutcome?.result, .incomplete)
+        XCTAssertTrue(h.engine.lastOutcome?.note.contains("save pages") == true)
+    }
+
+    func testTrailingReplayRevokesCoverageWhenPrimaryHasChanged() async throws {
+        let h = try Harness()
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        startSync(h, oldest: 100, newest: 100)
+        deliver(h, [100])
+        let entry = try XCTUnwrap(h.engine.library?.archive.entries.first)
+        try Data("damaged after receipt".utf8).write(to: h.archiveRoot.appending(path: entry.rawPath))
+        deliver(h, [100])
+        confirmStop(h)
+        XCTAssertEqual(h.engine.lastOutcome?.result, .incomplete)
+        XCTAssertEqual(h.engine.lastOutcome?.missingRanges, [.init(first: 100, last: 100)])
+        XCTAssertEqual(h.engine.progress?.received, 0)
+    }
+
+    @MainActor
+    func testCorruptJournalUsesIndependentOriginalRecorderAndRejectsOtherOff() async throws {
+        let h = try Harness()
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        startSync(h, oldest: 100, newest: 102)
+        h.close()
+        try Data("broken".utf8).write(to: h.engine.journalURL)
+        let resumed = try Harness(root: h.root)
+        defer { resumed.close() }
+        let other = UUID()
+        let store = SyncJournalStore(directory: resumed.engine.journalURL.deletingLastPathComponent(), policy: TestFilePolicy())
+        _ = try store.load()
+        XCTAssertEqual(store.journal.active?.peripheral, device)
+        XCTAssertThrowsError(try store.clearGate(peripheral: other, requestID: 1, fresh: true))
+        resumed.engine.checkOnFreshConnection()
+        resumed.radio.send(.found(other, "Different Pendant"))
+        XCTAssertTrue(resumed.radio.connects.isEmpty)
+        resumed.radio.send(.found(device, "Original"))
+        resumed.radio.ready()
+        resumed.radio.send(.payload(offStatus(request: 1)))
+        XCTAssertFalse(resumed.engine.recoveryNeeded)
+        XCTAssertEqual(resumed.radio.commands, [.status])
+    }
+
+    @MainActor
+    func testUnknownRecorderMustBeExplicitlyIdentifiedAndPersisted() async throws {
+        let h = try Harness()
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        try Data("broken".utf8).write(to: h.engine.journalURL)
+        h.engine.reloadJournal()
+        let store = SyncJournalStore(directory: h.engine.journalURL.deletingLastPathComponent(), policy: TestFilePolicy())
+        _ = try store.load()
+        XCTAssertThrowsError(try store.clearGate(peripheral: device, requestID: 1, fresh: true))
+        h.engine.checkOnFreshConnection()
+        h.radio.send(.found(device, "Original"))
+        h.radio.send(.found(UUID(), "Other"))
+        XCTAssertTrue(h.engine.message.contains("Identify the original"))
+        XCTAssertTrue(h.radio.commands.isEmpty)
+        h.engine.choose(device)
+        XCTAssertTrue(h.radio.connects.isEmpty)
+        h.engine.identifyOriginalRecorder(device)
+        XCTAssertEqual(try store.load().active?.peripheral, device)
+        XCTAssertThrowsError(try store.clearGate(peripheral: UUID(), requestID: 1, fresh: true))
+    }
+
+    @MainActor
+    func testExpirationSendsStopBeforeReturningAndSilentRecorderKeepsGate() async throws {
+        let h = try Harness()
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        startSync(h, oldest: 1, newest: 3)
+        try XCTUnwrap(h.background.expiration)()
+        XCTAssertEqual(h.radio.commands, [.status, .startBatch, .stopBatch])
+        h.scheduler.fire()
+        XCTAssertTrue(h.engine.recoveryNeeded)
+        let store = SyncJournalStore(directory: h.engine.journalURL.deletingLastPathComponent(), policy: TestFilePolicy())
+        XCTAssertEqual(try store.load().active?.batchMayBeActive, true)
+    }
+
+    func testBackgroundBudgetAndBackgroundStallEachIssueStopWithTimeToConfirm() async throws {
+        for stalls in [false, true] {
+            let h = try Harness()
+            defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+            startSync(h, oldest: 1, newest: 3)
+            h.engine.sceneBackgroundTimeChanged(remaining: stalls ? 90 : 25)
+            if stalls { deliver(h, [1]) }
+            let expected = stalls ? h.engine.timing.stall : 25 - h.engine.timing.stop - 1
+            XCTAssertEqual(h.scheduler.live?.seconds, expected)
+            h.scheduler.fire()
+            XCTAssertEqual(h.radio.commands.last, .stopBatch)
+            XCTAssertTrue(h.engine.recoveryNeeded)
+            confirmStop(h)
+            XCTAssertEqual(h.engine.lastOutcome?.result, .incomplete)
+        }
+    }
+
+    func testExhaustedBackgroundBudgetCannotStartAfterStop() async throws {
+        let h = try Harness()
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        h.background.remainingBackgroundTime = 2
+        h.engine.syncNow()
+        h.radio.send(.found(device, "Original"))
+        h.engine.choose(device)
+        h.radio.ready()
+        h.radio.send(.payload(status(oldest: 1, newest: 2, request: 1)))
+        XCTAssertEqual(h.radio.commands, [.status, .stopBatch])
+        confirmStop(h)
+        XCTAssertEqual(h.engine.lastOutcome?.missing, 2)
+        XCTAssertEqual(h.engine.lastOutcome?.result, .incomplete)
+    }
+
+    @MainActor
+    func testProtectedStorageUnavailableWhileWritePendingStopsBeforeProgress() async throws {
+        let work = BufferedWork()
+        let h = try Harness(work: work)
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        startSync(h, oldest: 1, newest: 3)
+        work.hold = true
+        deliver(h, [1])
+        XCTAssertEqual(h.engine.progress?.received, 0)
+        h.engine.setProtectedDataAvailable(false)
+        XCTAssertEqual(h.radio.commands.last, .stopBatch)
+        confirmStop(h)
+        XCTAssertFalse(h.engine.recoveryNeeded)
+        XCTAssertNil(h.engine.lastOutcome)
+        work.drain()
+        XCTAssertEqual(h.engine.lastOutcome?.received, 1)
+        XCTAssertEqual(h.engine.lastOutcome?.result, .incomplete)
+        XCTAssertFalse(h.engine.canSync)
+    }
+
+    func testProtectedWriteFailureOnRealQueueCannotDelayStopOrPublishSuccess() async throws {
+        let work = SerialArchiveWork()
+        let writing = expectation(description: "evidence write entered")
+        let resume = DispatchSemaphore(value: 0)
+        let h = try Harness(policy: LockedEvidencePolicy(writing: writing, resume: resume), work: work)
+        defer { resume.signal(); h.close(); try? FileManager.default.removeItem(at: h.root) }
+        await drain(work)
+        h.engine.syncNow()
+        h.radio.send(.found(device, "Original"))
+        h.engine.choose(device)
+        h.radio.ready()
+        h.radio.send(.payload(status(oldest: 1, newest: 1, request: 1)))
+        await drain(work)
+        XCTAssertEqual(h.engine.phase, .receiving)
+        h.radio.send(.payload(notification([scalar(5, 1)])))
+        await fulfillment(of: [writing], timeout: 5)
+        h.engine.setProtectedDataAvailable(false)
+        confirmStop(h)
+        XCTAssertFalse(h.engine.recoveryNeeded)
+        XCTAssertNil(h.engine.lastOutcome)
+        resume.signal()
+        await drain(work)
+        await drain(work)
+        XCTAssertEqual(h.engine.lastOutcome?.result, .incomplete)
+        XCTAssertEqual(h.engine.lastOutcome?.missingRanges, [.init(first: 1, last: 1)])
+        XCTAssertTrue(h.engine.lastOutcome?.note.contains("save pages") == true)
+    }
+
+    @MainActor
+    func testDiskFullRetryRebuildsIndexAndChooserRechecksBeforeStart() async throws {
+        var h = try Harness()
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        startSync(h, oldest: 1, newest: 1)
+        deliver(h, [1])
+        confirmStop(h)
+        h.close()
+        try Data("diskFull".utf8).write(to: h.archiveRoot.appending(path: ".fault"))
+        h = try Harness(root: h.root)
+        XCTAssertTrue(h.engine.diskFull)
+        h.engine.chooseDifferentPendant()
+        XCTAssertEqual(h.engine.phase, .idle)
+        h.engine.retryAfterFreeingSpace()
+        XCTAssertTrue(h.engine.canSync)
+        startSync(h, oldest: 1, newest: 1)
+        deliver(h, [1])
+        confirmStop(h)
+        XCTAssertEqual(h.engine.lastOutcome?.replayed, 1)
+        h.engine.chooseDifferentPendant()
+        h.radio.send(.found(device, "Chosen"))
+        h.engine.choose(device)
+        h.radio.ready()
+        h.engine.setProtectedDataAvailable(false)
+        h.radio.send(.payload(status(oldest: 1, newest: 1, request: UInt32(h.radio.commands.count))))
+        XCTAssertEqual(h.radio.commands.last, .status)
+        XCTAssertNil(h.engine.journal.active)
+    }
+
+    @MainActor
+    func testConnectedLinkWaitsForCallbackAndFreshProbeNeverSendsStop() async throws {
+        let first = try Harness()
+        defer { try? FileManager.default.removeItem(at: first.root) }
+        startSync(first, oldest: 1, newest: 2)
+        first.close()
+        let h = try Harness(root: first.root)
+        defer { h.close() }
+        h.engine.checkOnFreshConnection()
+        h.radio.send(.found(device, "Original"))
+        h.radio.ready()
+        h.scheduler.fire()
+        XCTAssertEqual(h.radio.commands, [.status])
+        XCTAssertTrue(h.engine.recoveryNeeded)
+        XCTAssertEqual(h.engine.phase, .idle)
+        h.engine.syncNow()
+        h.radio.send(.found(device, "Original"))
+        h.radio.ready()
+        h.radio.delaysDisconnect = true
+        confirmStop(h)
+        let connections = h.radio.connects
+        XCTAssertEqual(h.scheduler.live?.seconds, h.engine.timing.disconnect)
+        XCTAssertEqual(h.engine.phase, .disconnecting)
+        XCTAssertEqual(h.radio.connects, connections)
+        h.radio.ready() // A stale callback from the closing connection.
+        XCTAssertEqual(h.radio.commands, [.status, .stopBatch, .status])
+        h.radio.delaysDisconnect = false
+        h.radio.drop()
+        XCTAssertEqual(h.engine.phase, .connecting)
+    }
+
+    func testBluetoothPowerLossClearsLinkWithoutCancellingOrClearingBatchGate() async throws {
+        let h = try Harness()
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        startSync(h, oldest: 2, newest: 4)
+        let id = h.engine.journal.active?.id
+        h.radio.poweredOn = false
+        h.radio.disconnect() // CoreBluetooth's power-state callback; no didDisconnect follows.
+        XCTAssertFalse(h.radio.connected)
+        XCTAssertEqual(h.radio.cancellations, 0)
+        XCTAssertEqual(h.radio.commands, [.status, .startBatch])
+        XCTAssertEqual(h.engine.phase, .idle)
+        XCTAssertTrue(h.engine.message.contains("Bluetooth is off"))
+        XCTAssertTrue(h.engine.recoveryNeeded)
+        XCTAssertEqual(h.engine.journal.active?.id, id)
+        XCTAssertEqual(h.engine.journal.active?.batchMayBeActive, true)
+        h.radio.poweredOn = true
+        h.engine.stopInterruptedSync()
+        h.radio.send(.found(device, "Original"))
+        h.radio.ready()
+        confirmStop(h)
+        XCTAssertFalse(h.engine.recoveryNeeded)
+    }
+
+    func testCancellingOrTimingOutPendingConnectionDoesNotNeedDisconnectCallback() async throws {
+        for timeout in [false, true] {
+            let h = try Harness()
+            defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+            h.engine.syncNow()
+            h.radio.send(.found(device, "Original"))
+            h.engine.choose(device)
+            h.radio.delaysDisconnect = true
+            let old = try XCTUnwrap(h.radio.event)
+            XCTAssertTrue(h.radio.connecting)
+            if timeout { h.scheduler.fire() } else { h.engine.cancel() }
+            XCTAssertEqual(h.radio.cancellations, 1)
+            XCTAssertFalse(h.radio.connecting)
+            XCTAssertEqual(h.engine.phase, .idle)
+            XCTAssertTrue(h.engine.canSync)
+            h.engine.syncNow()
+            h.radio.send(.found(device, "Original"))
+            old(.ready)
+            old(.disconnected(nil))
+            XCTAssertEqual(h.engine.phase, .connecting)
+            XCTAssertTrue(h.radio.commands.isEmpty)
+        }
+    }
+
+    func testMissingDisconnectRetiresCallbacksAndKeepsGateUntilFreshCorrelatedOff() async throws {
+        let h = try Harness()
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        startSync(h, oldest: 8, newest: 9)
+        let old = try XCTUnwrap(h.radio.event)
+        let original = try XCTUnwrap(h.engine.journal.active)
+        h.radio.delaysDisconnect = true
+        h.engine.cancel()
+        h.scheduler.fire() // No correlated OFF.
+        XCTAssertEqual(h.engine.phase, .disconnecting)
+        let lookups = h.radio.lookups
+        old(.failed("late"))
+        XCTAssertEqual(h.scheduler.live?.seconds, h.engine.timing.disconnect)
+        h.scheduler.fire() // No didDisconnect.
+        XCTAssertEqual(h.radio.retirements, 1)
+        XCTAssertEqual(h.engine.phase, .idle)
+        XCTAssertTrue(h.engine.recoveryNeeded)
+        XCTAssertEqual(h.engine.journal.active?.id, original.id)
+        XCTAssertEqual(h.engine.journal.active?.batchMayBeActive, true)
+        XCTAssertEqual(h.radio.lookups, lookups)
+        XCTAssertTrue(h.engine.message.contains("Stop interrupted sync"))
+        h.engine.checkOnFreshConnection()
+        h.radio.send(.found(device, "Original"))
+        h.radio.ready()
+        let request = UInt32(h.radio.commands.count)
+        old(.disconnected(nil))
+        old(.payload(offStatus(request: request)))
+        h.radio.send(.payload(offStatus(request: request - 1)))
+        XCTAssertTrue(h.engine.recoveryNeeded)
+        XCTAssertEqual(h.engine.phase, .stoppingInterrupted)
+        h.radio.delaysDisconnect = false
+        h.radio.send(.payload(offStatus(request: request)))
+        XCTAssertEqual(h.engine.phase, .idle)
+        XCTAssertFalse(h.engine.recoveryNeeded)
+        XCTAssertEqual(h.radio.commands, [.status, .startBatch, .stopBatch, .status])
+    }
+
+    func testLateRadioFailureDuringArchiveDrainCannotEndTheNextSync() async throws {
+        let work = BufferedWork()
+        let h = try Harness(work: work)
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        startSync(h, oldest: 1, newest: 1)
+        let first = try XCTUnwrap(h.engine.journal.active?.id)
+        deliver(h, [1])
+        work.hold = true
+        deliver(h, [1], override: [1: page(1, stamp: 55)])
+        confirmStop(h)
+        let old = try XCTUnwrap(h.radio.event)
+        old(.failed("late radio failure"))
+        old(.payload(notification([page(9)])))
+        h.engine.syncNow()
+        XCTAssertEqual(h.engine.phase, .disconnecting)
+        XCTAssertNil(h.engine.lastOutcome)
+        XCTAssertEqual(h.engine.journal.active?.id, first)
+        work.drain()
+        XCTAssertEqual(h.engine.journal.history.map(\.id), [first])
+        XCTAssertEqual(h.engine.lastOutcome?.conflicts, 1)
+        XCTAssertEqual(h.engine.lastOutcome?.outsideWindow, 0)
+        startSync(h, oldest: 2, newest: 2)
+        let second = try XCTUnwrap(h.engine.journal.active?.id)
+        XCTAssertNotEqual(second, first)
+        old(.failed("retired connection"))
+        XCTAssertEqual(h.engine.phase, .receiving)
+        deliver(h, [2])
+        confirmStop(h)
+        XCTAssertEqual(h.engine.journal.history.map(\.id), [first, second])
+        XCTAssertEqual(h.engine.lastOutcome?.result, .complete)
+    }
+
+    func testMissingDisconnectAfterConfirmedOffFinishesAcceptedWrites() async throws {
+        let work = BufferedWork()
+        let h = try Harness(work: work)
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        startSync(h, oldest: 7, newest: 7)
+        deliver(h, [7])
+        work.hold = true
+        deliver(h, [7], override: [7: page(7, stamp: 42)])
+        h.radio.delaysDisconnect = true
+        confirmStop(h)
+        XCTAssertEqual(h.engine.journal.active?.batchMayBeActive, false)
+        h.scheduler.fire()
+        XCTAssertEqual(h.radio.retirements, 1)
+        XCTAssertNil(h.engine.lastOutcome)
+        work.drain()
+        XCTAssertTrue(h.engine.canSync)
+        XCTAssertEqual(h.engine.lastOutcome?.result, .complete)
+        XCTAssertEqual(h.engine.lastOutcome?.conflicts, 1)
+        XCTAssertNil(h.engine.journal.active)
+    }
+
+    func testLateDisconnectAfterCleanupTimeoutCannotStartAQueuedSync() async throws {
+        var h = try Harness()
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        startSync(h, oldest: 1, newest: 2)
+        h.close()
+        h = try Harness(root: h.root)
+        h.engine.syncNow() // Stop the old batch before the requested new transfer.
+        h.radio.send(.found(device, "Original"))
+        h.radio.ready()
+        h.radio.delaysDisconnect = true
+        let closing = try XCTUnwrap(h.radio.event)
+        confirmStop(h)
+        h.scheduler.fire()
+        closing(.ready)
+        closing(.disconnected(nil))
+        XCTAssertTrue(h.engine.canSync)
+        XCTAssertFalse(h.engine.recoveryNeeded)
+        XCTAssertEqual(h.radio.connects, [device])
+        XCTAssertEqual(h.radio.commands, [.stopBatch, .status])
+        h.radio.delaysDisconnect = false
+        startSync(h, oldest: 1, newest: 2)
+        closing(.disconnected(nil))
+        XCTAssertEqual(h.engine.phase, .receiving)
+        XCTAssertEqual(h.radio.commands, [.stopBatch, .status, .status, .startBatch])
+    }
+
+    func testStopWhileArchiveIsLockedDefersCoverageUntilUnlock() async throws {
+        var h = try Harness()
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        startSync(h, oldest: 40, newest: 41)
+        deliver(h, [40])
+        h.close()
+        h = try Harness(root: h.root)
+        h.engine.setProtectedDataAvailable(false)
+        h.engine.stopInterruptedSync()
+        h.radio.send(.found(device, "Original"))
+        h.radio.ready()
+        h.radio.delaysDisconnect = true
+        confirmStop(h)
+        XCTAssertFalse(h.engine.recoveryNeeded)
+        XCTAssertEqual(h.engine.lastOutcome?.needsCoverageReconciliation, true)
+        XCTAssertFalse(h.engine.message.contains("could not be verified"))
+        h.radio.drop()
+        h.engine.setProtectedDataAvailable(true)
+        XCTAssertEqual(h.engine.lastOutcome?.needsCoverageReconciliation, false)
+        XCTAssertEqual(h.engine.lastOutcome?.missingRanges, [.init(first: 41, last: 41)])
+    }
+
+    @MainActor
+    func testChangedWindowCarriesPreviouslyOfferedHolesThroughNextSyncAndRelaunch() async throws {
+        var h = try Harness()
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        startSync(h, oldest: 100, newest: 109)
+        deliver(h, [100])
+        h.close()
+        h = try Harness(root: h.root)
+        h.engine.launch()
+        h.radio.send(.found(device, "Original"))
+        h.radio.ready()
+        confirmStop(h)
+        XCTAssertEqual(h.engine.lastOutcome?.missingRanges, [.init(first: 101, last: 109)])
+        startSync(h, oldest: 105, newest: 109)
+        deliver(h, Array(105...109))
+        confirmStop(h)
+        XCTAssertEqual(h.engine.lastOutcome?.result, .complete)
+        XCTAssertEqual(h.engine.outstanding.first?.gaps, [.init(first: 101, last: 104)])
+        h.close()
+        h = try Harness(root: h.root)
+        XCTAssertEqual(h.engine.outstanding.first?.gaps, [.init(first: 101, last: 104)])
+        XCTAssertEqual(h.engine.journal.history.first?.missingRanges, [.init(first: 101, last: 109)])
+    }
+
+    func testOlderSessionPageIsBoundToItsInterruptedWindow() async throws {
+        var h = try Harness()
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        startSync(h, oldest: 100, newest: 102)
+        let oldSession = scalar(2, 2) + scalar(5, 100) + message(6, scalar(1, 10))
+        h.radio.send(.payload(notification([oldSession])))
+        XCTAssertEqual(h.engine.progress?.received, 1)
+        h.close()
+        h = try Harness(root: h.root)
+        h.engine.launch()
+        h.radio.send(.found(device, "Original"))
+        h.radio.ready()
+        confirmStop(h)
+        XCTAssertEqual(h.engine.lastOutcome?.missingRanges, [.init(first: 101, last: 102)])
+    }
+
+    func testValidCopyRepairsLegacyMalformedPrimaryWithoutOverwritingIt() async throws {
+        var h = try Harness()
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        let archive = try XCTUnwrap(h.engine.library?.archive)
+        let scope = try PageScope(device: device.uuidString, session: 3, epoch: KeeperArchive.epoch)
+        let bad = scalar(2, 3) + scalar(5, 100)
+        try archive.capture(storageBuffer: bad, scope: scope, index: 100, day: "2026-11-20")
+        h.close()
+        h = try Harness(root: h.root)
+        startSync(h, oldest: 100, newest: 100)
+        deliver(h, [100])
+        confirmStop(h)
+        XCTAssertEqual(h.engine.lastOutcome?.result, .complete)
+        XCTAssertEqual(h.engine.summary.unverifiedFiles, 1)
+        XCTAssertEqual(h.engine.summary.conflictFiles, 0)
+        let entries = try XCTUnwrap(h.engine.library?.archive.entries)
+        let copies = try entries.map { try Data(contentsOf: h.archiveRoot.appending(path: $0.rawPath)) }
+        XCTAssertEqual(Set(copies), [bad, page(100)])
+        h.close()
+        h = try Harness(root: h.root)
+        startSync(h, oldest: 100, newest: 100)
+        deliver(h, [100])
+        confirmStop(h)
+        XCTAssertEqual(h.engine.lastOutcome?.replayed, 1)
+    }
+
+    @MainActor
+    func testStartupCleanupAndCorrelatedOffProceedWithArchiveOpeningHeld() async throws {
+        let h = try Harness()
+        defer { try? FileManager.default.removeItem(at: h.root) }
+        startSync(h, oldest: 1, newest: 9)
+        h.close()
+        let radio = FakeRadio()
+        let work = BufferedWork()
+        work.hold = true
+        let policy = TestFilePolicy()
+        let archiveRoot = h.archiveRoot
+        let engine = SyncEngine(radio: radio, store: SyncJournalStore(directory: archiveRoot.deletingLastPathComponent(), policy: policy),
+                                library: nil, work: work, openArchive: { _ in
+            try KeeperArchive(root: archiveRoot, protectedDataAvailable: true, policy: policy)
+        })
+        engine.launch()
+        radio.send(.found(device, "Original"))
+        radio.ready()
+        XCTAssertEqual(radio.commands, [.stopBatch])
+        radio.send(.wrote(.stopBatch))
+        radio.send(.payload(offStatus(request: 2)))
+        XCTAssertFalse(engine.recoveryNeeded)
+        XCTAssertNil(engine.library)
+        work.drain()
+        XCTAssertTrue(engine.canSync)
+        engine.library?.archive.close()
+        let offMain = await withCheckedContinuation { continuation in
+            SerialArchiveWork().submit({ !Thread.isMainThread }) { result in
+                continuation.resume(returning: (try? result.get()) == true)
+            }
+        }
+        XCTAssertTrue(offMain)
+    }
+
+    @MainActor
+    func testEvidenceOnlyExportVerifiesInventoryDigestsAndDestinationExclusion() async throws {
+        let policy = RecordingFilePolicy()
+        let h = try Harness(policy: policy)
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        startSync(h, oldest: 1, newest: 1)
+        let bad = scalar(5, 1)
+        h.radio.send(.payload(notification([bad])))
+        h.scheduler.fire()
+        confirmStop(h)
+        h.engine.exportArchive(documents: h.documents)
+        let exports = h.documents.appending(path: "Exports")
+        let folders = try FileManager.default.contentsOfDirectory(at: exports, includingPropertiesForKeys: nil)
+        let folder = try XCTUnwrap(folders.first)
+        XCTAssertTrue(policy.excluded.contains(folder.standardizedFileURL.path))
+        let manifest = try JSONSerialization.jsonObject(with: Data(contentsOf: folder.appending(path: "export-manifest.json"))) as? [String: Any]
+        XCTAssertEqual(manifest?["evidenceOnly"] as? Bool, true)
+        let evidence = h.archiveRoot.appending(path: "unverified/1-" + KeeperArchive.hash(bad) + ".page")
+        try Data([99]).write(to: evidence)
+        h.engine.exportArchive(documents: h.documents)
+        XCTAssertTrue(h.engine.exportMessage?.hasPrefix("Export failed") == true)
+        try FileManager.default.removeItem(at: evidence)
+        h.engine.exportArchive(documents: h.documents)
+        XCTAssertTrue(h.engine.exportMessage?.contains("missing unverified evidence") == true)
+        try FileManager.default.removeItem(at: evidence.deletingLastPathComponent())
+        try Data([22]).write(to: evidence.deletingLastPathComponent())
+        h.engine.exportArchive(documents: h.documents)
+        XCTAssertTrue(h.engine.exportMessage?.hasPrefix("Export failed") == true)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: exports.path).count, 1)
+    }
+
+    @MainActor
+    func testChooseDifferentPendantIsBlockedWhileRecoveryIsPending() async throws {
+        let h = try Harness()
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        startSync(h, oldest: 0, newest: 9)
+        h.radio.drop()
+        h.scheduler.fire()
+        XCTAssertTrue(h.engine.recoveryNeeded)
+        let lookups = h.radio.lookups.count
+        h.engine.chooseDifferentPendant()
+        XCTAssertEqual(h.engine.phase, .idle)
+        XCTAssertEqual(h.radio.lookups.count, lookups)
+    }
+}
+
+final class KeeperWriteBoundaryTests: XCTestCase {
+    func testOnlyStatusAndNonRealtimeBatchStartStopAreTransmitted() throws {
+        for index: UInt32 in [1, 77, 4_000_000] {
+            for command in KeeperCommand.allCases {
+                var sent: [Data] = []
+                let packet = try command.packet(index: index)
+                try KeeperWriteBoundary.send(packet, index: index) { sent.append($0) }
+                XCTAssertEqual(sent, [packet])
+            }
+        }
+        let index: UInt32 = 77
+        let status = try KeeperCommand.status.packet(index: index)
+        // A hand-built envelope carrying a field-7 command, the shape of the deletion message.
+        let deletionShaped = scalar(1, 77) + scalar(2, 0) + scalar(3, 1)
+            + message(4, message(7, scalar(1, 12)) + message(30, scalar(1, 77) + scalar(2, 0)))
+        let refused: [Data] = [
+            try CommandPolicy.setTime(milliseconds: 1_767_225_600_000).encode(messageIndex: index, requestID: UInt64(index)),
+            try CommandPolicy.downloadPages(batch: false, realtime: true).encode(messageIndex: index, requestID: UInt64(index)),
+            try KeeperCommand.status.packet(index: index + 1),
+            status + Data([0]),
+            status.dropLast(),
+            deletionShaped,
+            Data(),
+            Data([0x08, 0x0f]),
+        ]
+        for packet in refused {
+            var transmitted = false
+            XCTAssertThrowsError(try KeeperWriteBoundary.send(packet, index: index) { _ in transmitted = true })
+            XCTAssertFalse(transmitted)
+        }
+    }
+}

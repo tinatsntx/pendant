@@ -57,6 +57,54 @@ class OggCrcTest(unittest.TestCase):
         self.assertEqual(av.ogg_crc(b"123456789"), 0x89A1897F)
 
 
+def test_keeper_rejects_tampered_evidence_even_with_matching_export_manifest(tmp_path):
+    export = tmp_path / "export"
+    folder = export / "evidence" / "unverified"
+    folder.mkdir(parents=True)
+    original = b"synthetic capture"
+    path = folder / f"12-{hashlib.sha256(original).hexdigest()}.page"
+    path.write_bytes(b"altered synthetic capture")
+    manifest = export / "export-manifest.json"
+    manifest.write_text(json.dumps({"files": [{"path": path.relative_to(export).as_posix(),
+                                               "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}]}))
+    for args in (["scan", export, "--out", tmp_path / "report", "--no-decode"],
+                 ["check-copy", manifest, export]):
+        run = subprocess.run([sys.executable, av.__file__, *args], capture_output=True, text=True)
+        assert run.returncode == 1, run.stderr
+        assert "FAIL" in run.stdout
+
+
+def test_keeper_ignores_only_finder_metadata(tmp_path):
+    export = tmp_path / "export"
+    pending = export / "recovery" / "pending"
+    pending.mkdir(parents=True)
+    original = pending / "interrupted.json"
+    original.write_bytes(b"{unfinished")
+    manifest = export / "export-manifest.json"
+    manifest.write_text(json.dumps({"files": [{"path": "recovery/pending/interrupted.json",
+                                               "sha256": hashlib.sha256(original.read_bytes()).hexdigest()}]}))
+    for path in (export / ".DS_Store", pending / "._interrupted.json"):
+        path.write_bytes(b"metadata")
+    report = tmp_path / "report"
+    commands = [["scan", export, "--out", report, "--no-decode"], ["check-copy", manifest, export]]
+    for command in commands:
+        status, output = run(*command)
+        assert status == 0, output
+        assert "IGNORED: .DS_Store" in output
+        assert "IGNORED: recovery/pending/._interrupted.json" in output
+    assert json.loads((report / "manifest.json").read_text())["ignored"] == [
+        ".DS_Store", "recovery/pending/._interrupted.json"]
+    for name in (".DS_Store.bak", ".hidden"):
+        path = pending / name
+        path.write_bytes(b"extra")
+        for command in commands:
+            assert run(*command)[0] == 1
+        path.unlink()
+    original.write_bytes(b"tampered")
+    for command in commands:
+        assert run(*command)[0] == 1
+
+
 class JsonTest(unittest.TestCase):
     def test_records_by_day(self):
         result = av.check_json(json.dumps(LIFELOGS).encode())

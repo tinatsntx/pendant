@@ -1,106 +1,42 @@
-# Pendant Keeper M1
+# Pendant Keeper
 
-M1 exercises storage on an iPhone with deterministic diagnostic pages. The
-Bluetooth section stays inactive. The project uses the local PendantCore
-package, targets iOS 18 and has no signing team configured.
+Pendant Keeper copies recordings from an already-paired Limitless Pendant to the iPhone. It saves the original page bytes, verifies their hashes and tracks gaps in the page range the Pendant reported. A matching replay counts as already archived. Differing or unverified bytes are kept for review. Keeper can request status and start or stop a batch download. Deletion acknowledgements are compiled out, so syncing leaves the Pendant’s copy in place.
 
-## Build and test on a Mac
+- **Sync** shows transfer progress, the last result and outstanding page ranges.
+- **Recordings** groups playable audio by day. Open a recording to play, seek, change speed, share audio or transcribe. Search a transcript to jump to a passage.
+- **Archive** shows saved pages, evidence needing review, speech model status on iOS 26, and the export to Files. **Diagnostics** shows recent journal events and the synthetic storage test.
 
-Open `PendantKeeper.xcodeproj` in Xcode. Run the `PendantKeeper` scheme's tests
-on an iOS 18 or newer simulator. The app build runs the networking linkage
-check against its executable. The tests check the fixture format and verify
-that restarting and exporting preserves the committed pages.
+The archive, derived audio and transcripts stay in Application Support and are excluded from iCloud backup. Recognition runs on the iPhone. On iOS 26, tapping **Download speech model** asks Apple’s system service to install the language model. Viewing model status does not start the download.
 
-From the repository root, find a simulator ID with
-`xcodebuild -project ios/PendantKeeper/PendantKeeper.xcodeproj -scheme PendantKeeper -showdestinations`.
-Then run the test action for that simulator:
+## Install from Xcode
 
-```sh
-xcodebuild -project ios/PendantKeeper/PendantKeeper.xcodeproj \
-  -scheme PendantKeeper -destination 'platform=iOS Simulator,id=SIMULATOR_ID' \
-  -resultBundlePath /tmp/PendantKeeper-M1.xcresult test
-```
+1. On the Mac, open `ios/PendantKeeper/PendantKeeper.xcodeproj` from the `ios/keeper-app` checkout in Xcode 26. The iPhone must run iOS 18 or later.
+2. In **Xcode → Settings → Accounts**, sign in with your Apple Account. Select the **PendantKeeper** app target, open **Signing & Capabilities**, enable **Automatically manage signing** and select your team. A free **Personal Team** works for development installs and its profile expires after seven days.
+3. Use `com.tinatsntx.pendantkeeper` as the bundle identifier. If Xcode says it is unavailable, choose a unique identifier under your team. Set the same team and identifier across configurations and keep them for future updates so the iPhone opens the same archive.
+4. Connect and unlock the iPhone, select the **PendantKeeper** scheme and the iPhone as the run destination, then choose **Product → Run**. Follow Xcode’s trust or Developer Mode prompts if shown. **PendantKeeper-Provisioning** builds the same app with the Provisioning configuration.
 
-Choose a fresh result-bundle path for each run. Simulator tests use ordinary
-filesystem operations. The phone runs provide the file-protection evidence.
+## First iPhone check
 
-## Signing and installation
+1. **Sync.** Close Limitless and keep the already-paired Pendant near the unlocked iPhone. Open Keeper, go to **Sync → Sync now**, allow Bluetooth access if prompted, and select your Pendant. Keep Keeper in the foreground.
+2. **Check coverage.** Watch the received page count, rate and estimated time. In **Last sync**, look for **Complete** or **Partial — sync again to continue**. For a partial result, check **Still to download**, **Outstanding pages from saved windows**, and the counts kept for review. In **Archive**, outstanding evidence appears under **Needs review**.
+3. **Play.** Open **Recordings**, choose a recording with a recognizable spoken passage, and tap **Play**. Check that the displayed day and the sound match the recording.
+4. **Transcribe and search.** On iOS 26, open **Archive → Speech model**. If offered, tap **Download speech model** once and keep the view open until it reports installation. An already-installed model is ready. Return to the recording, tap **Transcribe** and wait for the transcript. If the analyzer is unavailable, use the on-device recognition button when offered and allow speech recognition if prompted. Tap a segment and press **Play**. Then use **Recordings → Search**, enter a word you heard, tap the result and press **Play**. Both jumps should begin at the selected passage.
+5. **Export to the PC.** Open **Archive → Export archive** and wait for the destination folder to appear. An archive containing only evidence offers **Export evidence only**. In **Files → On My iPhone → Pendant Keeper → Exports**, copy the entire dated folder to external storage for the PC. Alternatively, connect the iPhone to the Mac, open **Finder → iPhone → Files → Pendant Keeper**, copy **Exports**, and transfer the dated folder to the PC.
+6. From the repository on the PC, run the verifier against the dated folder that contains `export-manifest.json`. Replace the example paths below. Keep the report directory outside the copy.
 
-Record the Mac model, macOS and Xcode versions, and the iPhone model and iOS
-version. Check [Apple's Xcode compatibility table](https://developer.apple.com/xcode/system-requirements/)
-for device support. Use a passcode for the locked-phone trials.
-
-In **Xcode → Settings → Accounts**, sign in with the Apple Account that owns
-the testing team. In the **PendantKeeper** app target under **Signing &
-Capabilities**, enable **Automatically manage signing** and select your
-**Personal Team** or your existing paid team for Debug and Provisioning. Keep
-the team selection local. The bundle ID is `com.tinatsntx.pendantkeeper`. If
-Xcode reports that it is unavailable, choose a unique ID before the first run
-and use that same ID for both schemes.
-
-Connect the iPhone, select it as the destination, and complete Xcode's device
-registration and the phone's trust and Developer Mode prompts if required.
-Start with the normal `PendantKeeper` scheme. Record which team type you used.
-Personal Team provisioning expires after seven days. Report the exact Xcode
-message if a signing or provisioning step fails.
-
-## Locked-phone storage
-
-1. Launch the installed app from its icon for this test. Select **After first
-   unlock**, start a capture and wait for at least one page to commit. Lock the
-   phone while the capture is active. Leave it locked for about 20 seconds,
-   then unlock it. Stop the trial if it is still running.
-2. Tap **Prepare USB export**. Repeat with **Unless open**, which has its own
-   archive and report.
-3. Copy both export folders over USB from Finder's **Files** tab or Apple
-   Devices' file-sharing area. Open each `report.json`. Use the latest
-   `started` event's `runID` to find its lock and commit events. After unlock,
-   check that the archive is ready and that `observedFileProtections` contains
-   just the selected class. Expect
-   `NSFileProtectionCompleteUntilFirstUserAuthentication` or
-   `NSFileProtectionCompleteUnlessOpen`.
-4. For each profile, require a `committed` event after the
-   `protected-data-unavailable` notification with
-   `systemProtectedDataAvailable` false. In that event, `closedPageRead`
-   should be `readable` for **After first unlock** or `accessDenied` for
-   **Unless open**. With **Unless open**, the archive also reports the paused
-   boundary at lock. A notification alone is insufficient. If there is no
-   qualifying commit before the background assertion expires, record the run
-   as inconclusive and repeat.
-
-## Interrupted capture
-
-1. Note the committed count, start capture and wait for at least one more
-   committed page. Stop the process mid-capture with Xcode Stop or by
-   force-quitting the app. Relaunch and wait for the archive to reopen.
-2. Confirm the committed page count did not fall below the count observed
-   before stopping. The app re-reads each committed page and checks its
-   deterministic bytes and contiguous index on open. A final page may have
-   committed before its event was written.
-3. Complete ten interruptions total, using both force-quit and Xcode Stop.
-   Use Xcode Run to attach before testing Xcode Stop. Record the method and
-   counts before and after each interruption. Prepare a USB export.
-   From the repository root, run
-   `python archive_verify.py scan "path/to/copied-export" --out "path/to/verification-report"`.
-   Choose a report directory outside the export. Check `snapshot.committedPages`
-   against the exact number of `.page` files in the export. Also verify the
-   raw bytes against the manifest generated on the phone:
-
-   ```sh
-   python archive_verify.py check-copy "path/to/copied-export/raw-manifest.json" "path/to/copied-export/raw"
+   ```powershell
+   python archive_verify.py scan "D:\Keeper\copied-export" --out "D:\Keeper\verification-report"
+   python archive_verify.py check-copy "D:\Keeper\copied-export\export-manifest.json" "D:\Keeper\copied-export"
    ```
 
-   Use full verification and require the expected page count, zero missing,
-   changed or extra files, and a passing scan. Keep the resulting reports and
-   manifests with the test evidence. Apply the same verification to the
-   locked-phone exports.
+   Look for **PASS**. Keep the export and report together for reference. The archive export includes raw pages, ledger, journal, manifests and any review evidence. Use the recording’s share controls for playable audio.
 
-## Provisioning
+   Interrupted writes are copied byte for byte under `recovery/pending/` and checked against the export manifest. If an older Keeper recorded a receipt without a corresponding evidence file, `recovery/unconfirmed-evidence-receipts.json` lists it. The verifier reports Finder’s `.DS_Store` and `._*` files as ignored during scan and copy checks.
 
-Select `PendantKeeper-Provisioning`. Its app manifest includes the
-`bluetooth-central` background mode. With the chosen signing team and explicit
-installation approval, attempt to install and open the build. Record either
-success or the exact signing or installation error. If installed, commit at
-least one synthetic page, stop capture, and prepare a USB export. Confirm its
-report lists `bluetooth-central`. Opening the app still runs the synthetic
-storage screen.
+## If sync stops midway
+
+Relaunch Keeper with the original Pendant nearby and the iPhone unlocked. Keeper reads its journal and attempts to stop a possibly active batch on a fresh connection. If the warning persists, tap **Stop interrupted sync**. **Check on a fresh connection** requests the recorder’s status. If asked to identify the original recorder, select it only if you recognize it. Once Keeper confirms downloads are off, tap **Sync now** again. It verifies pages already saved and shows any ranges still outstanding. After a storage error, free space and use **Retry after freeing space**.
+
+## Verification limits
+
+The simulator exercises sync, interruption, storage faults and export with synthetic data. An unsigned generic iOS build checks device compilation and networking linkage. A signed install with your team, actual Pendant transfer and recovery, real audio playback, speech model installation and recognition, search alignment by ear, locked or background operation, and the phone-to-PC export round trip still need an owner-run check.

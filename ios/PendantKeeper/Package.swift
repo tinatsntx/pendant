@@ -3,14 +3,15 @@ import PackageDescription
 
 let package = Package(
     name: "PendantKeeper",
-    platforms: [.macOS(.v13)],
+    platforms: [.macOS(.v14)],
     dependencies: [.package(path: "../PendantCore")],
     targets: [
         .target(
             name: "PendantKeeper",
             dependencies: [.product(name: "PendantCore", package: "PendantCore")],
             path: "App",
-            exclude: ["InactiveBluetooth.swift", "Info.plist", "Info-Provisioning.plist", "PendantKeeperApp.swift", "StorageTrial.swift"]
+            exclude: ["DiagnosticsView.swift", "Info.plist", "Info-Provisioning.plist", "KeeperViews.swift", "KeeperBluetooth.swift",
+                      "PendantKeeperApp.swift", "RecordingsTab.swift", "StorageTrial.swift"]
         ),
         .testTarget(
             name: "PendantKeeperTests",

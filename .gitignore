@@ -8,3 +8,4 @@ reports/
 __pycache__/
 .build/
 .swiftpm/
+/build/

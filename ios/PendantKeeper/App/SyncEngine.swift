@@ -1,0 +1,775 @@
+import Observation
+import Foundation
+import PendantCore
+
+@MainActor
+protocol SyncTimer: AnyObject { func cancel() }
+
+@MainActor
+protocol SyncScheduler: AnyObject {
+    var now: Date { get }
+    func after(_ seconds: Double, _ action: @escaping @MainActor () -> Void) -> any SyncTimer
+}
+
+@MainActor
+final class TaskScheduler: SyncScheduler {
+    var now: Date { Date() }
+    private final class Handle: SyncTimer {
+        var task: Task<Void, Never>?
+        func cancel() { task?.cancel() }
+    }
+
+    func after(_ seconds: Double, _ action: @escaping @MainActor () -> Void) -> any SyncTimer {
+        let handle = Handle()
+        handle.task = Task { @MainActor in
+            do { try await Task.sleep(for: .seconds(seconds)) } catch { return }
+            guard !Task.isCancelled else { return }
+            action()
+        }
+        return handle
+    }
+}
+
+/// Pendant Keeper's sync state machine. It keeps Pendant Trial's hardware-validated rules:
+/// a correlated status reply with downloads OFF before any batch, a durable journal entry before
+/// the batch request, and a correlated OFF reply before the batch gate is cleared.
+@MainActor
+@Observable
+final class SyncEngine {
+    enum Phase: Equatable {
+        case idle, choosing, finding, connecting, checkingStatus, receiving, stopping
+        case stoppingInterrupted, disconnecting
+    }
+
+    enum Purpose: Equatable { case sync, cleanup(thenSync: Bool), freshStatus }
+
+    struct Progress: Equatable {
+        let window: SyncWindow
+        let started: Date
+        var firstPage: Date?
+        var lastPage: Date?
+        var received = 0
+        var newPages = 0
+        var replayed = 0
+        var conflicts = 0
+        var unverified = 0
+        var outsideWindow = 0
+        var malformedNotifications = 0
+
+        var fraction: Double { window.count == 0 ? 1 : min(1, Double(received) / Double(window.count)) }
+        var rate: Double? {
+            guard let firstPage, let lastPage, received > 1 else { return nil }
+            let elapsed = lastPage.timeIntervalSince(firstPage)
+            return elapsed > 0 ? Double(received - 1) / elapsed : nil
+        }
+        var remainingSeconds: Double? {
+            guard let rate, rate > 0 else { return nil }
+            return Double(max(0, window.count - received)) / rate
+        }
+    }
+
+    struct Timing {
+        var find: Double = 30
+        var choose: Double = 120
+        var connect: Double = 25
+        var status: Double = 15
+        var firstPage: Double = 30
+        var stall: Double = 20
+        var stop: Double = 10
+        var disconnect: Double = 8
+    }
+
+    private(set) var phase = Phase.idle
+    private(set) var message = ""
+    private(set) var progress: Progress?
+    private(set) var candidates: [UUID: String] = [:]
+    private(set) var pendant: RememberedPendant?
+    private(set) var recoveryNeeded = false
+    private(set) var journalProblem: String?
+    private(set) var lastOutcome: SyncOutcome?
+    private(set) var summary = ArchiveSummary()
+    private(set) var exportMessage: String?
+
+    private(set) var library: KeeperArchive?
+    private(set) var libraryProblem: String?
+    private(set) var diskFull = false
+    private(set) var outstanding: [OutstandingWindow] = []
+    private(set) var exporting = false
+    private var archiveReady = false
+    private var protectedDataAvailable: Bool
+    private var archiveOpening = false
+    private let openArchive: (@Sendable (Bool) throws -> KeeperArchive)?
+    private let work: any ArchiveWork
+    private let background: (any KeeperBackgroundTask)?
+    private var connection = UUID()
+    private let radio: any KeeperRadio
+    private let store: SyncJournalStore
+    private let scheduler: any SyncScheduler
+    private func now() -> Date { scheduler.now }
+    let timing: Timing
+
+    private var purpose = Purpose.sync
+    private var target: UUID?
+    private var timer: (any SyncTimer)?
+    private var backgroundDeadline: (any SyncTimer)?
+    private var radioClosed = true
+    private var preflightRequest: UInt32?
+    private var stopStatusRequest: UInt32?
+    private var statusRejection = ""
+    private var stopReason: String?
+    private var receivedIndices = Set<UInt32>()
+    private var afterDisconnect: (() -> Void)?
+    private var automaticCleanupUsed = false
+    private var launched = false
+    private var archiveChanged = false
+    private var endingBatch: UUID?
+
+    static let idleHint = "Close the Limitless app, keep the Pendant near this iPhone, then tap Sync now."
+
+    init(radio: any KeeperRadio, store: SyncJournalStore, library: KeeperArchive?, libraryProblem: String? = nil,
+         work: any ArchiveWork = SerialArchiveWork(), protectedDataAvailable: Bool = true,
+         openArchive: (@Sendable (Bool) throws -> KeeperArchive)? = nil, background: (any KeeperBackgroundTask)? = nil,
+         scheduler: any SyncScheduler = TaskScheduler(), timing: Timing = Timing()) {
+        self.work = work
+        self.protectedDataAvailable = protectedDataAvailable
+        self.openArchive = openArchive
+        self.background = background
+        self.radio = radio
+        self.store = store
+        self.library = library
+        self.libraryProblem = libraryProblem
+        self.scheduler = scheduler
+        self.timing = timing
+        reloadJournal()
+        refreshSummary()
+    }
+
+    var journal: SyncJournal { store.journal }
+    var journalURL: URL { store.file }
+    var isBusy: Bool { phase != .idle }
+    var canSync: Bool {
+        phase == .idle && journalProblem == nil && (recoveryNeeded || (archiveReady && protectedDataAvailable))
+    }
+
+    // MARK: Journal
+
+    func reloadJournal() {
+        guard phase == .idle else { return }
+        do {
+            var journal = try store.load()
+            // Killed after a correlated OFF but before completion: the batch is known to be stopped.
+            if let record = journal.active, !record.batchMayBeActive {
+                try store.complete(outcome(for: record, result: .interrupted,
+                                           note: "The app stopped after the Pendant confirmed downloads were off."))
+                journal = store.journal
+            }
+            journalProblem = nil
+            pendant = journal.pendant
+            lastOutcome = journal.history.last
+            outstanding = journal.outstanding ?? []
+            recoveryNeeded = journal.active?.batchMayBeActive == true
+            message = recoveryNeeded
+                ? "The last sync was interrupted. Pendant Keeper must first stop the Pendant’s download on a fresh connection."
+                : Self.idleHint
+        } catch {
+            journalProblem = "The sync journal could not be read. Unlock the iPhone and tap Retry. Syncing is blocked until then."
+            message = journalProblem ?? ""
+        }
+    }
+
+    // MARK: Actions
+
+    /// Called at launch. An interrupted batch is stopped before anything else.
+    func launch() {
+        if !launched, journalProblem == nil {
+            launched = true
+            if recoveryNeeded, phase == .idle { stopInterruptedSync() }
+        }
+        guard library == nil, !archiveOpening, let openArchive else { return }
+        archiveOpening = true
+        let available = protectedDataAvailable
+        work.submit({ try openArchive(available) }) { [weak self] result in
+            guard let self else { return }
+            self.archiveOpening = false
+            do {
+                self.library = try result.get()
+                self.libraryProblem = nil
+                self.setProtectedDataAvailable(self.protectedDataAvailable)
+            } catch { self.libraryProblem = "The archive could not be opened (\(error))." }
+        }
+    }
+
+    func syncNow() {
+        guard phase == .idle else { return }
+        reloadJournal()
+        guard journalProblem == nil else { return }
+        guard canSync else {
+            message = libraryProblem ?? KeeperArchiveError.notIndexed.errorDescription ?? ""
+            return
+        }
+        automaticCleanupUsed = false
+        if recoveryNeeded { begin(.cleanup(thenSync: true)) } else { begin(.sync) }
+    }
+
+    func stopInterruptedSync() {
+        guard phase == .idle, recoveryNeeded else { return }
+        automaticCleanupUsed = false
+        begin(.cleanup(thenSync: false))
+    }
+
+    /// Status only, no stop command: for when a stop write could not be confirmed.
+    func checkOnFreshConnection() {
+        guard phase == .idle, recoveryNeeded else { return }
+        automaticCleanupUsed = false
+        begin(.freshStatus)
+    }
+
+    func chooseDifferentPendant() {
+        guard canSync, !recoveryNeeded else { return }
+        purpose = .sync
+        startChoosing()
+    }
+
+    func choose(_ id: UUID) {
+        guard phase == .choosing, !recoveryNeeded, let name = candidates[id] else { return }
+        guard canStartArchive else { end("The archive is unavailable."); return }
+        do { try store.remember(.init(id: id, name: name)) }
+        catch { end("Could not save the chosen Pendant (\(error))."); return }
+        pendant = journal.pendant
+        target = id
+        connect()
+    }
+
+    func identifyOriginalRecorder(_ id: UUID) {
+        guard phase == .choosing, recoveryNeeded, journal.active?.peripheral == nil,
+              let name = candidates[id] else { return }
+        do { try store.identifyOriginal(.init(id: id, name: name)) }
+        catch { message = "Could not save the original recorder identity (\(error))."; return }
+        pendant = journal.pendant
+        target = id
+        connect()
+    }
+
+    /// The user's Stop button. A running batch is stopped cleanly and stays resumable.
+    func cancel() {
+        switch phase {
+        case .receiving: stopBatch(reason: "Stopped. Tap Sync now to continue; pages already saved are kept.")
+        case .choosing, .finding, .connecting, .checkingStatus:
+            automaticCleanupUsed = true
+            end("Cancelled.")
+        default: break
+        }
+    }
+
+    private var canStartArchive: Bool { archiveReady && protectedDataAvailable && journalProblem == nil && !recoveryNeeded }
+
+    func setProtectedDataAvailable(_ available: Bool) {
+        protectedDataAvailable = available
+        if !available {
+            archiveReady = false
+            if phase == .receiving { stopBatch(reason: "Protected storage became unavailable. Unlock the iPhone to resume.") }
+        }
+        if available && phase == .idle && journalProblem != nil { reloadJournal(); launch() }
+        guard let library else { return }
+        work.submit({
+            try library.setProtectedDataAvailable(available)
+            return library.state
+        }) { [weak self] result in
+            guard let self else { return }
+            if case let .failure(error) = result { self.libraryProblem = error.localizedDescription }
+            if available { library.notifyConsumers() }
+            self.refreshSummary()
+        }
+    }
+
+    func retryAfterFreeingSpace() {
+        guard phase == .idle, let library else { return }
+        archiveReady = false
+        work.submit({ try library.retryAfterFreeingSpace() }) { [weak self] result in
+            if case let .failure(error) = result { self?.message = error.localizedDescription }
+            self?.refreshSummary()
+        }
+    }
+
+    func refreshSummary() {
+        guard let library else { return }
+        work.submit({ (library.summary(), library.state, library.indexed) }) { [weak self] result in
+            guard let self, case let .success((summary, state, indexed)) = result else { return }
+            self.summary = summary
+            self.archiveReady = state == .ready && indexed && self.protectedDataAvailable
+            self.diskFull = state == .faulted(.diskFull)
+            if self.archiveReady, !self.outstanding.isEmpty { self.reconcileHistory() }
+        }
+    }
+
+    private func reconcileHistory() {
+        guard let library else { return }
+        for saved in outstanding {
+            work.submit({ try library.remaining(in: saved) }) { [weak self] result in
+                guard let self else { return }
+                do {
+                    let gaps = try result.get()
+                    let pending = self.journal.history.contains { $0.id == saved.id && $0.needsCoverageReconciliation == true }
+                    if pending || gaps != saved.gaps { try self.store.reconcile(saved, remaining: gaps) }
+                    self.outstanding = self.journal.outstanding ?? []
+                    self.lastOutcome = self.journal.history.last
+                } catch { self.message = "Saved window coverage could not be verified (\(error))." }
+            }
+        }
+    }
+
+    func exportArchive(documents: URL) {
+        guard phase == .idle, !exporting, let library else { return }
+        let staging = store.directory.appending(path: "ExportStaging", directoryHint: .isDirectory)
+        do {
+            let extra = ["sync-journal.json": try JSONEncoder.keeper.encode(store.journal)]
+            exporting = true
+            work.submit({ try library.export(documents: documents, staging: staging, extra: extra) }) { [weak self] result in
+                guard let self else { return }
+                self.exporting = false
+                do {
+                    let folder = try result.get()
+                    self.exportMessage = "Exported to Files › On My iPhone › Pendant Keeper › Exports › \(folder.lastPathComponent)."
+                } catch { self.exportMessage = "Export failed: \(error.localizedDescription)" }
+            }
+        } catch { exportMessage = "Export failed: \(error.localizedDescription)" }
+    }
+
+    func backgroundTimeExpiring() {
+        if phase == .receiving {
+            stopBatch(reason: "Background time expired. Tap Sync now to resume.")
+        } else if purpose == .sync && [.finding, .choosing, .connecting, .checkingStatus].contains(phase) {
+            cancel()
+        }
+    }
+
+    func sceneBackgroundTimeChanged(remaining: TimeInterval?) {
+        backgroundDeadline?.cancel()
+        backgroundDeadline = nil
+        guard let remaining, remaining.isFinite, remaining < 86_400,
+              phase == .receiving || phase == .checkingStatus || phase == .connecting else { return }
+        // Reserve the normal handshake timeout while iOS still grants execution time.
+        let delay = remaining - timing.stop - 1
+        if delay <= 0 { backgroundTimeExpiring() }
+        else {
+            backgroundDeadline = scheduler.after(delay) { [weak self] in self?.backgroundTimeExpiring() }
+        }
+    }
+
+    // MARK: Connection flow
+
+    private func begin(_ next: Purpose) {
+        purpose = next
+        progress = next == .sync ? nil : progress
+        let wanted: UUID?
+        switch next {
+        case .sync: wanted = pendant?.id
+        case .cleanup, .freshStatus: wanted = journal.active?.peripheral
+        }
+        guard let wanted else { startChoosing(); return }
+        target = wanted
+        phase = .finding
+        switch next {
+        case .sync: message = "Looking for your Pendant…"
+        case .cleanup: message = "Reconnecting to stop the interrupted download…"
+        case .freshStatus: message = "Opening a fresh connection to check the original recorder’s status…"
+        }
+        arm(timing.find) { [weak self] in
+            self?.fail("Couldn’t find the Pendant. Keep it close to the iPhone and make sure the Limitless app is closed.")
+        }
+        find(previous: wanted)
+    }
+
+    private func startChoosing() {
+        candidates = [:]
+        phase = .choosing
+        message = recoveryNeeded
+            ? "Identify the original recorder used for the interrupted download. Select it only if you recognize it."
+            : "Choose your Pendant. It appears here when this iPhone is already paired with it. Pendant Keeper syncs it right away."
+        arm(timing.choose) { [weak self] in self?.end("No Pendant was chosen.") }
+        find(previous: nil)
+    }
+
+    private func find(previous: UUID?) {
+        let generation = UUID()
+        connection = generation
+        radioClosed = false
+        radio.event = { [weak self] event in
+            guard let self, self.connection == generation else { return }
+            self.receive(event)
+        }
+        radio.find(previous: previous)
+    }
+
+    private func connect() {
+        guard let target else { return }
+        radioClosed = false
+        preflightRequest = nil
+        stopStatusRequest = nil
+        statusRejection = ""
+        phase = .connecting
+        message = "Connecting…"
+        arm(timing.connect) { [weak self] in self?.fail("The Pendant didn’t finish connecting.") }
+        radio.connect(target)
+    }
+
+    private func receive(_ event: KeeperRadioEvent) {
+        guard phase != .idle, endingBatch == nil else { return }
+        if phase == .disconnecting {
+            guard case .disconnected = event else { return }
+            radioClosed = true
+            runAfterDisconnect()
+            return
+        }
+        do {
+            switch event {
+            case let .found(id, name):
+                if phase == .choosing { candidates[id] = name }
+                else if phase == .finding, id == target { connect() }
+            case .ready:
+                guard phase == .connecting else { return }
+                switch purpose {
+                case .sync:
+                    phase = .checkingStatus
+                    message = "Checking the Pendant’s storage and that downloads are off…"
+                    arm(timing.status) { [weak self] in
+                        guard let self else { return }
+                        self.fail("The Pendant didn’t confirm that downloads are off." + self.statusRejection)
+                    }
+                    preflightRequest = try send(.status)
+                case .cleanup:
+                    phase = .stoppingInterrupted
+                    message = "Stopping the interrupted download…"
+                    arm(timing.stop) { [weak self] in self?.fail("The Pendant didn’t confirm that the interrupted download stopped.") }
+                    try send(.stopBatch)
+                case .freshStatus:
+                    phase = .stoppingInterrupted
+                    message = "Checking whether downloads are off on this fresh connection…"
+                    arm(timing.stop) { [weak self] in self?.fail("The Pendant didn’t confirm that downloads are off.") }
+                    stopStatusRequest = try send(.status)
+                }
+            case let .payload(data):
+                switch phase {
+                case .checkingStatus: try preflight(data)
+                case .receiving: capture(data)
+                case .stopping:
+                    capture(data)
+                    try confirmStop(data)
+                case .stoppingInterrupted: try confirmStop(data)
+                default: break
+                }
+            case let .wrote(command):
+                if (phase == .stopping || phase == .stoppingInterrupted), purpose != .freshStatus, command == .stopBatch, stopStatusRequest == nil {
+                    stopStatusRequest = try send(.status)
+                }
+            case let .disconnected(reason):
+                radioClosed = true
+                if reason != nil { automaticCleanupUsed = true }
+                end(reason ?? "The Pendant disconnected.")
+            case let .failed(reason):
+                fail(reason)
+            }
+        } catch {
+            fail("Sync stopped: \(error)")
+        }
+    }
+
+    @discardableResult
+    private func send(_ command: KeeperCommand) throws -> UInt32 {
+        try radio.write(command)
+    }
+
+    private func preflight(_ data: Data) throws {
+        let fields = (try? TrialStorageSnapshot.fieldNumbers(in: data)) ?? []
+        guard fields.contains(5) else { return }
+        guard let request = preflightRequest,
+              (try? TrialStorageSnapshot.confirmsBatchStopped(data, requestID: request)) == true else {
+            statusRejection = " A matching reply with downloads off is required before a sync can start."
+            return
+        }
+        let snapshot: TrialStorageSnapshot
+        do { snapshot = try TrialStorageSnapshot(payload: data) }
+        catch { statusRejection = " The storage status could not be read (\(error))."; return }
+        preflightRequest = nil
+        guard !snapshot.isEmpty, let newest = UInt32(exactly: snapshot.newest) else {
+            disconnect(then: { [weak self] in self?.end("The Pendant has no stored pages to sync.") })
+            return
+        }
+        let window = SyncWindow(oldest: snapshot.oldest, newest: newest, session: snapshot.session,
+                                freePages: snapshot.freePages, totalPages: snapshot.totalPages)
+        guard let target else { throw JournalError.wrongRecorder }
+        guard canStartArchive, let library else { end("The archive is unavailable."); return }
+        let generation = connection
+        work.submit({ try library.checkReady() }) { [weak self] result in
+            guard let self, self.phase == .checkingStatus, self.connection == generation else { return }
+            do {
+                try result.get()
+                guard self.canStartArchive else { throw KeeperArchiveError.notIndexed }
+                try self.startBatch(window: window, target: target)
+            } catch { self.fail("Could not start the sync (\(error)).") }
+        }
+    }
+
+    private func startBatch(window: SyncWindow, target: UUID) throws {
+        let record = SyncRecord(id: UUID(), peripheral: target, window: window, started: now(), batchMayBeActive: true)
+        // The journal entry is durable before the batch request is written.
+        try store.begin(record)
+        recoveryNeeded = true
+        receivedIndices = []
+        stopReason = nil
+        progress = Progress(window: window, started: now())
+        phase = .receiving
+        message = "Downloading \(window.count.formatted()) pages…"
+        arm(timing.firstPage) { [weak self] in
+            self?.stopBatch(reason: "The Pendant didn’t start sending pages. Tap Sync now to try again.")
+        }
+        background?.begin { [weak self] in self?.backgroundTimeExpiring() }
+        if let remaining = background?.remainingBackgroundTime { sceneBackgroundTimeChanged(remaining: remaining) }
+        guard phase == .receiving else { return }
+        try send(.startBatch)
+    }
+
+    private func capture(_ data: Data) {
+        guard let library, let record = journal.active, progress != nil else { return }
+        let parsed = FlashPage.storageBufferPrefix(in: data)
+        guard !parsed.buffers.isEmpty || !parsed.complete else { return }
+        work.submit({
+            var results: [IngestResult] = []
+            do {
+                if !parsed.complete { try library.preserve(data, index: 0, conflict: false) }
+                for buffer in parsed.buffers { results.append(try library.ingest(buffer, during: record)) }
+                return (results, nil as String?, nil as UInt32?)
+            } catch let error as KeeperArchiveError {
+                if case let .unreadablePrimary(index, _) = error { return (results, error.localizedDescription, index) }
+                return (results, error.localizedDescription, nil)
+            } catch { return (results, error.localizedDescription, nil) }
+        }) { [weak self] response in
+            guard let self, self.journal.active?.id == record.id else { return }
+            switch response {
+            case let .success((results, error, invalidated)):
+                self.didCapture(results, malformed: !parsed.complete, failure: error, invalidated: invalidated)
+            case let .failure(error): self.didCapture([], malformed: !parsed.complete, failure: error.localizedDescription)
+            }
+        }
+    }
+
+    private func didCapture(_ results: [IngestResult], malformed: Bool, failure: String?, invalidated: UInt32? = nil) {
+        guard var current = progress else { return }
+        let time = now()
+        let previousCount = current.received
+        if malformed { current.malformedNotifications += 1 }
+        for result in results {
+            if result.changesArchive { archiveChanged = true }
+            switch result {
+            case .stored: current.newPages += 1
+            case .replay, .restored: current.replayed += 1
+            case .conflict: current.conflicts += 1
+            case .unverified: current.unverified += 1
+            }
+            if let index = result.index {
+                if current.window.contains(index) {
+                    if case .unverified = result { continue }
+                    if receivedIndices.insert(index).inserted {
+                        current.received += 1
+                        if current.firstPage == nil { current.firstPage = time }
+                        current.lastPage = time
+                    }
+                } else {
+                    current.outsideWindow += 1
+                }
+            }
+        }
+        if let invalidated, receivedIndices.remove(invalidated) != nil { current.received -= 1 }
+        progress = current
+        if let failure {
+            let reason = "The archive couldn’t save pages (\(failure)). Nothing on the Pendant was removed."
+            if phase == .receiving {
+                stopBatch(reason: reason)
+            } else {
+                stopReason = reason
+            }
+            return
+        }
+        guard phase == .receiving else { return }
+        if current.received == current.window.count {
+            stopBatch(reason: nil)
+        } else if current.received > previousCount {
+            arm(timing.stall) { [weak self] in
+                self?.stopBatch(reason: "The Pendant stopped sending pages. Tap Sync now to continue; saved pages are kept.")
+            }
+        }
+    }
+
+    private func stopBatch(reason: String?) {
+        guard phase == .receiving else { return }
+        stopReason = reason
+        stopStatusRequest = nil
+        phase = .stopping
+        message = "Stopping the download and confirming the Pendant is idle…"
+        arm(timing.stop) { [weak self] in self?.fail("The Pendant didn’t confirm that the download stopped.") }
+        do { try send(.stopBatch) }
+        catch { fail("Could not send the stop command (\(error)).") }
+    }
+
+    private func confirmStop(_ data: Data) throws {
+        guard let request = stopStatusRequest, let target,
+              (try? TrialStorageSnapshot.confirmsBatchStopped(data, requestID: request)) == true,
+              let record = journal.active, record.batchMayBeActive else { return }
+        try store.clearGate(peripheral: target, requestID: request, fresh: purpose == .freshStatus)
+        stopStatusRequest = nil
+        recoveryNeeded = false
+        if phase == .stopping {
+            // The OFF gate can be cleared immediately. Finish only after every earlier
+            // notification has delivered its durable result, including trailing evidence.
+            let drain = { [weak self] in
+                guard let self else { return }
+                self.endingBatch = record.id
+                self.work.submit({}) { [weak self] _ in
+                    self?.finishSync(for: record.id)
+                }
+            }
+            disconnect(then: drain, onTimeout: drain)
+            return
+        }
+        // An interrupted batch is now confirmed off. Retire it; its saved pages stay in the archive.
+        try store.complete(outcome(for: journal.active ?? record, result: .interrupted,
+                                   note: "Stopped on a later connection."))
+        lastOutcome = journal.history.last
+        outstanding = journal.outstanding ?? []
+        if archiveReady { reconcileHistory() }
+        if purpose == .cleanup(thenSync: true) {
+            disconnect(then: { [weak self] in
+                guard let self else { return }
+                self.purpose = .sync
+                self.progress = nil
+                self.connect()
+            })
+        } else {
+            disconnect(then: { [weak self] in
+                self?.end("The interrupted download is stopped. You can sync now.")
+            })
+        }
+    }
+
+    private func finishSync(for id: UUID) {
+        guard endingBatch == id, let record = journal.active, record.id == id, let current = progress else { return }
+        let missing = max(0, current.window.count - current.received)
+        let complete = stopReason == nil && missing == 0
+        var result = outcome(for: record, result: complete ? .complete : .incomplete, note: stopReason ?? "")
+        result.received = current.received
+        result.newPages = current.newPages
+        result.replayed = current.replayed
+        result.conflicts = current.conflicts
+        result.unverified = current.unverified + current.malformedNotifications
+        result.outsideWindow = current.outsideWindow
+        result.missing = missing
+        let covered = receivedIndices.sorted()
+        result.missingRanges = PageGap(first: current.window.oldest, last: current.window.newest).removing(covered)
+        do { try store.complete(result, covered: covered) }
+        catch { end("The sync stopped cleanly but its record could not be saved (\(error))."); return }
+        lastOutcome = result
+        outstanding = journal.outstanding ?? []
+        var text = complete
+            ? "Synced. \(current.newPages.formatted()) new pages saved; \(current.replayed.formatted()) were already archived."
+            : (stopReason ?? "The sync ended early.") + " \(missing.formatted()) of \(current.window.count.formatted()) pages still to download."
+        if current.conflicts > 0 {
+            text += " \(current.conflicts) page(s) differed from the archived copy and were kept separately for review."
+        }
+        end(text)
+    }
+
+    private func outcome(for record: SyncRecord, result: SyncOutcome.Result, note: String) -> SyncOutcome {
+        var outcome = SyncOutcome(id: record.id, peripheral: record.peripheral, window: record.window, started: record.started,
+                                  finished: now(), result: result, note: note)
+        if let window = record.window {
+            outcome.needsCoverageReconciliation = result == .interrupted
+            outcome.missing = window.count
+            outcome.missingRanges = [PageGap(first: window.oldest, last: window.newest)]
+        }
+        return outcome
+    }
+
+    private func disconnect(then next: @escaping () -> Void, onTimeout: (() -> Void)? = nil) {
+        if radioClosed { next(); return }
+        phase = .disconnecting
+        afterDisconnect = next
+        arm(timing.disconnect) { [weak self] in
+            guard let self, self.phase == .disconnecting, self.afterDisconnect != nil else { return }
+            self.connection = UUID()
+            self.radio.event = nil
+            self.radio.retire()
+            self.radioClosed = true
+            self.afterDisconnect = nil
+            self.automaticCleanupUsed = true
+            if let onTimeout { onTimeout() }
+            else {
+                let message = self.journal.active?.batchMayBeActive == true
+                    ? "Disconnect timed out." : "Disconnect timed out. Tap Sync now to try again."
+                self.end(message)
+            }
+        }
+        radio.disconnect()
+    }
+
+    private func runAfterDisconnect() {
+        guard phase == .disconnecting, let next = afterDisconnect else { return }
+        afterDisconnect = nil
+        cancelTimer()
+        next()
+    }
+
+    /// A timeout, radio failure or unexpected disconnect.
+    private func fail(_ reason: String) {
+        guard phase != .idle else { return }
+        if phase == .receiving {
+            stopBatch(reason: reason)
+            return
+        }
+        end(reason)
+    }
+
+    private func end(_ text: String) {
+        cancelTimer()
+        endingBatch = nil
+        let gate = journal.active?.batchMayBeActive == true
+        recoveryNeeded = gate
+        candidates = [:]
+        preflightRequest = nil
+        stopStatusRequest = nil
+        if gate && purpose != .freshStatus && !automaticCleanupUsed {
+            automaticCleanupUsed = true
+            message = text + " Reconnecting to make sure the Pendant stopped sending…"
+            disconnect(then: { [weak self] in self?.begin(.cleanup(thenSync: false)) })
+            return
+        }
+        if !radioClosed {
+            disconnect(then: { [weak self] in self?.end(text) })
+            return
+        }
+        message = gate
+            ? text + " The Pendant may still be sending. Tap “Stop interrupted sync” with the Pendant nearby."
+            : text
+        afterDisconnect = nil
+        backgroundDeadline?.cancel()
+        backgroundDeadline = nil
+        background?.end()
+        phase = .idle
+        refreshSummary()
+        if archiveChanged {
+            archiveChanged = false
+            library?.notifyConsumers()
+        }
+    }
+
+    // MARK: Timers
+
+    private func arm(_ seconds: Double, _ action: @escaping @MainActor () -> Void) {
+        timer?.cancel()
+        timer = scheduler.after(seconds, action)
+    }
+
+    private func cancelTimer() {
+        timer?.cancel()
+        timer = nil
+    }
+}

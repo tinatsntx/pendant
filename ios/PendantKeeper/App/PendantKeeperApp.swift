@@ -4,59 +4,83 @@ import UIKit
 
 @main
 struct PendantKeeperApp: App {
+    @State private var engine = SyncEngine.live(protectedDataAvailable: UIApplication.shared.isProtectedDataAvailable)
+    @Environment(\.scenePhase) private var scenePhase
+
     var body: some Scene {
-        WindowGroup { TrialView() }
+        WindowGroup {
+            TabView {
+                SyncTab()
+                    .tabItem { Label("Sync", systemImage: "arrow.triangle.2.circlepath") }
+                RecordingsTab()
+                    .tabItem { Label("Recordings", systemImage: "waveform") }
+                ArchiveTab()
+                    .tabItem { Label("Archive", systemImage: "archivebox") }
+            }
+            .environment(engine)
+            .onAppear { engine.launch() }
+            .onChange(of: engine.phase) { _, phase in UIApplication.shared.isIdleTimerDisabled = phase != .idle }
+            .onChange(of: scenePhase) { _, next in
+                engine.sceneBackgroundTimeChanged(remaining: next == .background ? UIApplication.shared.backgroundTimeRemaining : nil)
+                if next == .active {
+                    engine.setProtectedDataAvailable(UIApplication.shared.isProtectedDataAvailable)
+                    engine.launch()
+                }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: UIApplication.protectedDataWillBecomeUnavailableNotification)) { _ in
+                engine.setProtectedDataAvailable(false)
+            }
+            .onReceive(NotificationCenter.default.publisher(for: UIApplication.protectedDataDidBecomeAvailableNotification)) { _ in
+                engine.setProtectedDataAvailable(true)
+            }
+        }
+    }
+}
+
+struct IPhoneFilePolicy: KeeperFilePolicy {
+    let journalProtection: Data.WritingOptions = .completeFileProtectionUntilFirstUserAuthentication
+
+    func excludeFromBackup(_ directory: URL) throws {
+        var folder = directory
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        try folder.setResourceValues(values)
     }
 }
 
 @MainActor
-private struct TrialView: View {
-    @Environment(\.scenePhase) private var scenePhase
-    @AppStorage("m1-storage-profile") private var profile = StorageProfile.afterFirstUnlock
-    @State private var trial = StorageTrial()
+private final class IPhoneBackgroundTask: KeeperBackgroundTask {
+    private var task = UIBackgroundTaskIdentifier.invalid
+    var remainingBackgroundTime: TimeInterval? {
+        UIApplication.shared.applicationState == .background ? UIApplication.shared.backgroundTimeRemaining : nil
+    }
 
-    var body: some View {
-        NavigationStack {
-            Form {
-                Section("Synthetic storage test") {
-                    Picker("File protection", selection: $profile) {
-                        ForEach(StorageProfile.allCases) { option in
-                            Text(option.label).tag(option)
-                        }
-                    }
-                    .disabled(trial.running)
-                    LabeledContent("Archive", value: trial.status)
-                    LabeledContent("Committed pages", value: trial.snapshot.committedPages.formatted())
-                    if !trial.snapshot.observedFileProtections.isEmpty {
-                        LabeledContent("Observed protection", value: trial.snapshot.observedFileProtections.joined(separator: ", "))
-                    }
-                    if trial.running {
-                        Button("Stop test") { trial.stop() }
-                    } else {
-                        Button("Start synthetic capture") { trial.start() }
-                            .disabled(!trial.canCapture || !trial.protectedDataAvailable)
-                    }
-                    Button("Prepare USB export") { trial.export() }
-                        .disabled(!trial.canExport)
-                    if let message = trial.message {
-                        Text(message).foregroundStyle(.secondary)
-                    }
-                }
-                Section("Device") {
-                    LabeledContent("Bluetooth", value: "Inactive")
-                }
+    func begin(expiration: @escaping @MainActor () -> Void) {
+        guard task == .invalid else { return }
+        task = UIApplication.shared.beginBackgroundTask(withName: "Pendant sync") { [weak self] in
+            // UIKit calls its expiration handler on the main thread. Issue STOP before yielding the assertion.
+            MainActor.assumeIsolated {
+                expiration()
+                self?.end()
             }
-            .navigationTitle("Pendant Keeper")
         }
-        .task(id: profile) { trial.open(profile) }
-        .onChange(of: scenePhase) { _, phase in
-            if phase == .active { trial.availabilityChanged(UIApplication.shared.isProtectedDataAvailable) }
-        }
-        .onReceive(NotificationCenter.default.publisher(for: UIApplication.protectedDataWillBecomeUnavailableNotification)) { _ in
-            trial.availabilityChanged(false)
-        }
-        .onReceive(NotificationCenter.default.publisher(for: UIApplication.protectedDataDidBecomeAvailableNotification)) { _ in
-            trial.availabilityChanged(true)
-        }
+    }
+
+    func end() {
+        let prior = task
+        task = .invalid
+        if prior != .invalid { UIApplication.shared.endBackgroundTask(prior) }
+    }
+}
+
+extension SyncEngine {
+    static func live(protectedDataAvailable available: Bool) -> SyncEngine {
+        let directory = (try? SyncJournalStore.defaultDirectory())
+            ?? URL.applicationSupportDirectory.appending(path: "Pendant Keeper", directoryHint: .isDirectory)
+        let policy = IPhoneFilePolicy()
+        return SyncEngine(radio: KeeperBluetooth(), store: SyncJournalStore(directory: directory, policy: policy),
+                          library: nil, protectedDataAvailable: available, openArchive: { unlocked in
+            try KeeperArchive(root: directory.appending(path: "Archive"), protectedDataAvailable: unlocked, policy: policy)
+        }, background: IPhoneBackgroundTask())
     }
 }

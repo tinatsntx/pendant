@@ -6,6 +6,130 @@
   };
   objectVersion = 56;
   objects = {
+    000000000000000000000048 = {
+      isa = PBXFileReference;
+      lastKnownFileType = sourcecode.swift;
+      path = KeeperRuntime.swift;
+      sourceTree = "<group>";
+    };
+    000000000000000000000049 = {
+      isa = PBXBuildFile;
+      fileRef = 000000000000000000000048;
+    };
+    00000000000000000000003C = {
+      isa = PBXFileReference;
+      lastKnownFileType = sourcecode.swift;
+      path = RecordingsTab.swift;
+      sourceTree = "<group>";
+    };
+    00000000000000000000003D = {
+      isa = PBXBuildFile;
+      fileRef = 00000000000000000000003C;
+    };
+    00000000000000000000003E = {
+      isa = XCLocalSwiftPackageReference;
+      relativePath = "../PendantAudio";
+    };
+    00000000000000000000003F = {
+      isa = XCLocalSwiftPackageReference;
+      relativePath = "../PendantTranscripts";
+    };
+    000000000000000000000040 = {
+      isa = XCSwiftPackageProductDependency;
+      package = 00000000000000000000003E;
+      productName = PendantAudio;
+    };
+    000000000000000000000041 = {
+      isa = XCSwiftPackageProductDependency;
+      package = 00000000000000000000003E;
+      productName = PendantAudioUI;
+    };
+    000000000000000000000042 = {
+      isa = XCSwiftPackageProductDependency;
+      package = 00000000000000000000003F;
+      productName = PendantTranscripts;
+    };
+    000000000000000000000043 = {
+      isa = XCSwiftPackageProductDependency;
+      package = 00000000000000000000003F;
+      productName = PendantTranscriptsUI;
+    };
+    000000000000000000000044 = {
+      isa = PBXBuildFile;
+      productRef = 000000000000000000000040;
+    };
+    000000000000000000000045 = {
+      isa = PBXBuildFile;
+      productRef = 000000000000000000000041;
+    };
+    000000000000000000000046 = {
+      isa = PBXBuildFile;
+      productRef = 000000000000000000000042;
+    };
+    000000000000000000000047 = {
+      isa = PBXBuildFile;
+      productRef = 000000000000000000000043;
+    };
+    000000000000000000000030 = {
+      isa = PBXFileReference;
+      lastKnownFileType = sourcecode.swift;
+      path = SyncJournal.swift;
+      sourceTree = "<group>";
+    };
+    000000000000000000000031 = {
+      isa = PBXBuildFile;
+      fileRef = 000000000000000000000030;
+    };
+    000000000000000000000032 = {
+      isa = PBXFileReference;
+      lastKnownFileType = sourcecode.swift;
+      path = KeeperArchive.swift;
+      sourceTree = "<group>";
+    };
+    000000000000000000000033 = {
+      isa = PBXBuildFile;
+      fileRef = 000000000000000000000032;
+    };
+    000000000000000000000034 = {
+      isa = PBXFileReference;
+      lastKnownFileType = sourcecode.swift;
+      path = SyncEngine.swift;
+      sourceTree = "<group>";
+    };
+    000000000000000000000035 = {
+      isa = PBXBuildFile;
+      fileRef = 000000000000000000000034;
+    };
+    000000000000000000000036 = {
+      isa = PBXFileReference;
+      lastKnownFileType = sourcecode.swift;
+      path = KeeperViews.swift;
+      sourceTree = "<group>";
+    };
+    000000000000000000000037 = {
+      isa = PBXBuildFile;
+      fileRef = 000000000000000000000036;
+    };
+    000000000000000000000038 = {
+      isa = PBXFileReference;
+      lastKnownFileType = sourcecode.swift;
+      path = DiagnosticsView.swift;
+      sourceTree = "<group>";
+    };
+    000000000000000000000039 = {
+      isa = PBXBuildFile;
+      fileRef = 000000000000000000000038;
+    };
+    00000000000000000000003A = {
+      isa = PBXFileReference;
+      lastKnownFileType = sourcecode.swift;
+      path = SyncEngineTests.swift;
+      sourceTree = "<group>";
+    };
+    00000000000000000000003B = {
+      isa = PBXBuildFile;
+      fileRef = 00000000000000000000003A;
+    };
     000000000000000000000001 = {
       isa = PBXFileReference;
       lastKnownFileType = sourcecode.swift;
@@ -27,7 +151,7 @@
     000000000000000000000004 = {
       isa = PBXFileReference;
       lastKnownFileType = sourcecode.swift;
-      path = InactiveBluetooth.swift;
+      path = KeeperBluetooth.swift;
       sourceTree = "<group>";
     };
     000000000000000000000005 = {
@@ -57,6 +181,13 @@
         000000000000000000000002,
         000000000000000000000003,
         000000000000000000000004,
+        000000000000000000000030,
+        000000000000000000000032,
+        000000000000000000000034,
+        000000000000000000000036,
+        000000000000000000000038,
+        00000000000000000000003C,
+        000000000000000000000048,
       );
       path = App;
       sourceTree = "<group>";
@@ -65,6 +196,7 @@
       isa = PBXGroup;
       children = (
         000000000000000000000005,
+        00000000000000000000003A,
       );
       path = Tests;
       sourceTree = "<group>";
@@ -133,6 +265,13 @@
         000000000000000000000012,
         000000000000000000000013,
         000000000000000000000014,
+        000000000000000000000031,
+        000000000000000000000033,
+        000000000000000000000035,
+        000000000000000000000037,
+        000000000000000000000039,
+        00000000000000000000003D,
+        000000000000000000000049,
       );
       runOnlyForDeploymentPostprocessing = 0;
     };
@@ -145,6 +284,7 @@
       buildActionMask = 2147483647;
       files = (
         000000000000000000000016,
+        00000000000000000000003B,
       );
       runOnlyForDeploymentPostprocessing = 0;
     };
@@ -153,6 +293,10 @@
       buildActionMask = 2147483647;
       files = (
         00000000000000000000000E,
+        000000000000000000000044,
+        000000000000000000000045,
+        000000000000000000000046,
+        000000000000000000000047,
       );
       runOnlyForDeploymentPostprocessing = 0;
     };
@@ -207,7 +351,7 @@
         PRODUCT_NAME = "$(TARGET_NAME)";
         PRODUCT_BUNDLE_IDENTIFIER = com.tinatsntx.pendantkeeper;
         CURRENT_PROJECT_VERSION = 1;
-        MARKETING_VERSION = 0.1.0;
+        MARKETING_VERSION = 0.2.0;
         ENABLE_DEBUG_DYLIB = NO;
         CODE_SIGN_STYLE = Automatic;
         TARGETED_DEVICE_FAMILY = 1;
@@ -225,7 +369,7 @@
         PRODUCT_NAME = "$(TARGET_NAME)";
         PRODUCT_BUNDLE_IDENTIFIER = com.tinatsntx.pendantkeeper;
         CURRENT_PROJECT_VERSION = 1;
-        MARKETING_VERSION = 0.1.0;
+        MARKETING_VERSION = 0.2.0;
         ENABLE_DEBUG_DYLIB = NO;
         CODE_SIGN_STYLE = Automatic;
         TARGETED_DEVICE_FAMILY = 1;
@@ -243,7 +387,7 @@
         PRODUCT_NAME = "$(TARGET_NAME)";
         PRODUCT_BUNDLE_IDENTIFIER = com.tinatsntx.pendantkeeper;
         CURRENT_PROJECT_VERSION = 1;
-        MARKETING_VERSION = 0.1.0;
+        MARKETING_VERSION = 0.2.0;
         ENABLE_DEBUG_DYLIB = NO;
         CODE_SIGN_STYLE = Automatic;
         TARGETED_DEVICE_FAMILY = 1;
@@ -274,6 +418,10 @@
       name = PendantKeeper;
       packageProductDependencies = (
         00000000000000000000000D,
+        000000000000000000000040,
+        000000000000000000000041,
+        000000000000000000000042,
+        000000000000000000000043,
       );
       productName = PendantKeeper;
       productReference = 000000000000000000000006;
@@ -426,6 +574,8 @@
       mainGroup = 00000000000000000000000B;
       packageReferences = (
         00000000000000000000000C,
+        00000000000000000000003E,
+        00000000000000000000003F,
       );
       productRefGroup = 00000000000000000000000A;
       projectDirPath = "";

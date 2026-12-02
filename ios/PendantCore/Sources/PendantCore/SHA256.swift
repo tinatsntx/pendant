@@ -45,3 +45,6 @@ enum SHA256 {
         return state.map { String(format: "%08x", $0) }.joined()
     }
 }
+
+/// The hexadecimal digest used in archive ledgers and evidence filenames.
+public func archiveSHA256(_ data: Data) -> String { SHA256.hex(data) }

@@ -4,7 +4,15 @@
 <dict>
   <key>UIFileSharingEnabled</key>
   <true/>
+  <key>LSSupportsOpeningDocumentsInPlace</key>
+  <true/>
   <key>NSBluetoothAlwaysUsageDescription</key>
-  <string>Pendant Keeper uses Bluetooth to access the Pendant in a later milestone.</string>
+  <string>Pendant Keeper uses Bluetooth to copy recordings from your paired Pendant to this iPhone. It never deletes anything from the Pendant.</string>
+  <key>NSSpeechRecognitionUsageDescription</key>
+  <string>Transcripts are made on this iPhone and never leave it.</string>
+  <key>UIBackgroundModes</key>
+  <array>
+    <string>bluetooth-central</string>
+  </array>
 </dict>
 </plist>

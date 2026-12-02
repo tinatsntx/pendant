@@ -1,0 +1,178 @@
+import Foundation
+import PendantCore
+
+/// Builds a recording list and exports playable audio from an open PendantCore archive.
+public struct RecordingIndex: Sendable {
+    /// Results of a completed refresh, newest recordings first.
+    public struct Snapshot: Sendable {
+        public let recordings: [Recording]
+        /// Includes issues in scopes with no playable recordings.
+        public let issues: [RecordingIssue]
+    }
+
+    private let source: LedgerReader
+    let pages: ArchivePages
+    private let derivedRoot: URL
+    private let maximumGap: TimeInterval
+
+    /// Uses the caller's open archive. The derived directory is created on demand.
+    /// The maximum gap is measured between consecutive page timestamps in seconds.
+    public init(archive: Archive, derivedRoot: URL, maximumGap: TimeInterval = 30) throws {
+        try self.init(source: LedgerReader(archive), derivedRoot: derivedRoot, maximumGap: maximumGap)
+    }
+
+    // Capture only the archive's read-only bridge for the UI's background indexing task.
+    package static func loader(archive: Archive, derivedRoot: URL,
+                               maximumGap: TimeInterval) -> @Sendable () throws -> RecordingIndex {
+        let source = LedgerReader(archive)
+        return { try RecordingIndex(source: source, derivedRoot: derivedRoot, maximumGap: maximumGap) }
+    }
+
+    private init(source: LedgerReader, derivedRoot: URL, maximumGap: TimeInterval) throws {
+        guard source.root.isFileURL, derivedRoot.isFileURL, maximumGap.isFinite, maximumGap >= 0 else {
+            throw CocoaError(.fileWriteInvalidFileName)
+        }
+        self.source = source
+        self.pages = ArchivePages(root: source.root.resolvingSymlinksInPath().standardizedFileURL)
+        self.derivedRoot = derivedRoot.standardizedFileURL
+        self.maximumGap = maximumGap
+        _ = try workingDirectory()
+    }
+
+    /// Scan verified ledger entries. This call performs blocking file I/O.
+    /// The optional callback reports the number of verified entries examined.
+    public func refresh(progress: ((Int) -> Void)? = nil) throws -> Snapshot {
+        let directory = try workingDirectory()
+        let cacheURL = directory.appending(path: "index.json")
+        let previous = readCache(at: cacheURL)
+        var entries: [LedgerEntry] = []
+        try source.forEachEntry {
+            try Task.checkCancellation()
+            if $0.verified { entries.append($0) }
+        }
+        entries.sort { lhs, rhs in
+            (lhs.scope.device, lhs.scope.session, lhs.scope.epoch, lhs.index) <
+                (rhs.scope.device, rhs.scope.session, rhs.scope.epoch, rhs.index)
+        }
+
+        var cache = Cache(version: Cache.current, pages: [:])
+        cache.pages.reserveCapacity(entries.count)
+        var grouping = RecordingGroups(root: pages.root, maximumGap: maximumGap)
+        for (offset, entry) in entries.enumerated() {
+            try Task.checkCancellation()
+            let result: CachedPage
+            do {
+                result = try pages.withPage(entry) { handle, stamp in
+                    if let hit = previous?.pages[entry.rawPath], hit.sha256 == entry.sha256, hit.stamp == stamp { return hit }
+                    let page = try pages.verifiedPage(entry, handle: handle, stamp: stamp)
+                    return CachedPage(sha256: entry.sha256, stamp: stamp, page: page)
+                }
+                cache.pages[entry.rawPath] = result
+                grouping.add(entry, result: result.outcome(for: entry))
+            } catch let failure as ArchivePages.ReadFailure {
+                grouping.add(entry, result: .issue(failure.reason))
+            } catch {
+                grouping.add(entry, result: .issue(.unreadablePage))
+            }
+            if offset == 0 || (offset + 1).isMultiple(of: 64) || offset + 1 == entries.count {
+                progress?(offset + 1)
+            }
+        }
+        try Task.checkCancellation()
+        if previous?.pages != cache.pages {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            try JSONEncoder().encode(cache).write(to: cacheURL, options: .atomic)
+        }
+        return grouping.finish()
+    }
+
+    private func readCache(at url: URL) -> Cache? {
+        guard let attributes = try? url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey]),
+              attributes.isRegularFile == true, attributes.isSymbolicLink == false,
+              let data = try? Data(contentsOf: url),
+              let cache = try? JSONDecoder().decode(Cache.self, from: data), cache.version == Cache.current else {
+            return nil
+        }
+        return cache
+    }
+
+    func workingDirectory() throws -> URL {
+        let root = try resolvedDestination(derivedRoot)
+        let key = hexDigest(Data(pages.root.path.utf8))
+        let directory = try resolvedDestination(root.appending(path: "PendantAudio-\(key)"))
+        let path = directory.path
+        let archivePath = pages.root.path
+        guard archivePath != "/", root.path != archivePath, !root.path.hasPrefix(archivePath + "/"),
+              path != archivePath, !path.hasPrefix(archivePath + "/") else {
+            throw AudioError.unsafeLocation
+        }
+        return directory
+    }
+
+    // Resolve existing ancestors even when the caller's cache directory does not exist yet.
+    private func resolvedDestination(_ url: URL) throws -> URL {
+        if FileManager.default.fileExists(atPath: url.path) {
+            return url.resolvingSymlinksInPath().standardizedFileURL
+        }
+        if (try? FileManager.default.destinationOfSymbolicLink(atPath: url.path)) != nil {
+            throw AudioError.unsafeLocation
+        }
+        let parent = url.deletingLastPathComponent()
+        guard parent.path != url.path else { throw AudioError.unsafeLocation }
+        return try resolvedDestination(parent).appending(path: url.lastPathComponent)
+    }
+}
+
+// This bridge calls only Archive's locked forEachEntry and immutable root API.
+// The archive owner controls the lifetime of the open ledger.
+private final class LedgerReader: @unchecked Sendable {
+    private let archive: Archive
+    var root: URL { archive.root }
+
+    init(_ archive: Archive) { self.archive = archive }
+
+    func forEachEntry(_ body: (LedgerEntry) throws -> Void) throws {
+        try archive.forEachEntry(body)
+    }
+}
+
+private struct Cache: Codable {
+    static let current = 1
+
+    let version: Int
+    var pages: [String: CachedPage]
+}
+
+private struct CachedPage: Codable, Equatable {
+    let sha256: String
+    let stamp: ArchivePages.FileStamp
+    let classification: PageClassification
+    let index: UInt32?
+    let session: UInt32?
+    let timestampMilliseconds: UInt64?
+    let packetCount: Int
+    let supportedPackets: Bool
+
+    init(sha256: String, stamp: ArchivePages.FileStamp, page: FlashPage) {
+        self.sha256 = sha256
+        self.stamp = stamp
+        classification = page.classification
+        index = page.index
+        session = page.session
+        timestampMilliseconds = page.timestampMilliseconds
+        packetCount = page.frames.count
+        supportedPackets = page.frames.allSatisfy(PendantOpus.supports)
+    }
+
+    func outcome(for entry: LedgerEntry) -> PageOutcome {
+        if classification == .malformed { return .issue(.malformedPage) }
+        guard index == entry.index, session == entry.scope.session else { return .issue(.identityMismatch) }
+        if classification == .suspectedEncrypted { return .issue(.encryptedPage) }
+        guard (classification == .audio || classification == .unverified), packetCount > 0 else { return .skipped }
+        guard supportedPackets else { return .issue(.unsupportedPackets) }
+        guard let timestampMilliseconds, packetCount <= stamp.size else {
+            return .issue(.malformedPage)
+        }
+        return .audio(timestamp: timestampMilliseconds, packets: packetCount)
+    }
+}
