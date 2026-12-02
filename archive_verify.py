@@ -15,7 +15,8 @@ Commands
       Re-hash a backup copy against a manifest and list missing, changed and
       extra files. Use it for the two-copy and restore checks.
 
-Exit status: 0 = no integrity errors, 1 = integrity errors found, 2 = usage error.
+Exit status: 0 = clean scan or matching copy, 1 = integrity errors, 2 = usage
+error, 3 = intact Keeper export with unresolved capture evidence (scan only).
 
 Standard library only (Python 3.11+). ffmpeg is optional and used only for
 the full decode check.
@@ -33,6 +34,7 @@ import os
 import random
 import re
 import shutil
+import stat
 import struct
 import subprocess
 import sys
@@ -40,9 +42,11 @@ import tempfile
 import zipfile
 from pathlib import Path
 
-TOOL_VERSION = "0.3.0"
+TOOL_VERSION = "0.4.0"
 CHUNK = 1024 * 1024
 RAW_MANIFEST = "raw-manifest.json"
+KEEPER_MANIFEST = "export-manifest.json"
+EVIDENCE_KINDS = ("unverified", "quarantine", "conflicts")
 RAW_PAGE_PATH = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}/[A-Za-z0-9-]+/[0-9]+\.page")
 SCRATCH_NAME = ".archive_verify-scratch"
 SCRATCH_MARKER = "CREATED_BY_ARCHIVE_VERIFY"
@@ -295,13 +299,33 @@ def keeper_evidence_error(rel: str, digest: str) -> str | None:
     return None
 
 
+def is_link(path: Path) -> bool:
+    # Directory junctions can redirect a Windows USB scan just like symbolic links.
+    info = path.lstat()
+    return stat.S_ISLNK(info.st_mode) or (
+        os.name == "nt" and info.st_reparse_tag == stat.IO_REPARSE_TAG_MOUNT_POINT)
+
+
+def export_files(root: Path):
+    for folder, subdirs, names in os.walk(root):
+        directory = Path(folder)
+        for name in subdirs.copy():
+            path = directory / name
+            if is_link(path):
+                subdirs.remove(name)
+                yield path
+        for name in names:
+            path = directory / name
+            if is_link(path) or path.is_file():
+                yield path
+
+
 def scan_file(root: Path, path: Path, opts: argparse.Namespace,
               scratch: Path) -> list[dict]:
     rel = path.relative_to(root).as_posix()
     entry = _new_entry(rel, kind_of(path.name))
-    is_raw_page = rel.startswith("raw/") and rel.endswith(".page")
-    if (rel == RAW_MANIFEST or is_raw_page) and path.is_symlink():
-        entry["errors"].append("symbolic link in raw-page export")
+    if is_link(path):
+        entry["errors"].append("symbolic link in export")
         return [entry]
     digest = hashlib.sha256()
     size = 0
@@ -367,12 +391,12 @@ def scan_file(root: Path, path: Path, opts: argparse.Namespace,
     return entries
 
 
-def verify_raw_manifest(root: Path, entries: list[dict]) -> None:
+def verify_raw_manifest(root: Path, entries: list[dict], *, evidence_only: bool = False) -> None:
     top_level = {entry["path"]: entry for entry in entries if "member_of" not in entry}
     raw = {path: entry for path, entry in top_level.items() if path.startswith("raw/")}
     manifest = top_level.get(RAW_MANIFEST)
     if manifest is None:
-        first_page = min((path for path in raw if path.endswith(".page")), default=None)
+        first_page = min(raw, default=None)
         if first_page is not None:
             raw[first_page]["errors"].append("raw-page export is missing raw-manifest.json")
         return
@@ -389,7 +413,7 @@ def verify_raw_manifest(root: Path, entries: list[dict]) -> None:
         errors.append(f"unreadable raw manifest: {exc}")
         return
     rows = document.get("files") if isinstance(document, dict) else None
-    if not isinstance(rows, list) or not rows:
+    if not isinstance(rows, list) or (not rows and not evidence_only):
         errors.append("expected a nonempty files array in the raw manifest")
         return
 
@@ -413,6 +437,98 @@ def verify_raw_manifest(root: Path, entries: list[dict]) -> None:
             raw[rel]["errors"].append("SHA-256 mismatch against raw-manifest.json")
     for rel in raw.keys() - listed:
         raw[rel]["errors"].append("raw file not listed in raw-manifest.json")
+
+
+def keeper_inventory(root: Path, files: dict, raw: dict, evidence: set[str]) -> bool:
+    """Check the complete Keeper inventory and identify a valid evidence-only export."""
+    manifest = json.loads((root / KEEPER_MANIFEST).read_bytes())
+    records = manifest["files"]
+    expected = {record["path"]: record["sha256"] for record in records}
+    present = {p: e.get("sha256") for p, e in files.items() if p != KEEPER_MANIFEST}
+    if not isinstance(records, list) or len(expected) != len(records) or expected != present:
+        raise ValueError("export manifest differs from the complete file inventory")
+    evidence_only = bool(evidence) and not raw
+    if "evidenceOnly" in manifest and manifest["evidenceOnly"] is not evidence_only:
+        raise ValueError("evidenceOnly disagrees with the raw inventory")
+    ledger_path = "ledger/ledger.jsonl"
+    if RAW_MANIFEST not in files or ledger_path not in files:
+        raise ValueError("missing Keeper raw manifest or consolidated ledger")
+    if not files[ledger_path]["errors"]:
+        ledger = {}
+        with (root / ledger_path).open("rb") as stream:
+            for line in stream:
+                row = json.loads(line)
+                if row["rawPath"] in ledger:
+                    raise ValueError("duplicate raw page in ledger")
+                ledger[row["rawPath"]] = row["sha256"]
+        if ledger != raw:
+            raise ValueError("ledger differs from raw pages")
+    return evidence_only and manifest.get("evidenceOnly") is True
+
+
+def check_capture_report(document: dict, raw: dict, evidence: set[str]) -> None:
+    if not isinstance(document, dict) or not document:
+        raise ValueError("empty or invalid capture report")
+    if "snapshot" in document:
+        if document["snapshot"]["committedPages"] != len(raw) or evidence:
+            raise ValueError("snapshot differs from raw pages or evidence inventory")
+        return
+    if sorted(document["evidencePaths"]) != sorted(evidence):
+        raise ValueError("capture evidence inventory differs from report")
+    if document["conflictEvidence"] not in evidence or document["conflictOriginal"] not in raw:
+        raise ValueError("missing reported conflict or original page")
+    count = document["pagesPerSession"]
+    scopes = set(document["scopeDirectories"])
+    if type(count) is not int or count <= 0 or not scopes or len(scopes) != len(document["scopeDirectories"]):
+        raise ValueError("invalid session ranges in report")
+    missing = document["missing"]
+    lost = {row["rawPath"] for row in missing}
+    if len(lost) != len(missing) or raw.keys() & lost:
+        raise ValueError("reported missing pages are duplicated or present")
+    if any(row["evidencePath"] not in evidence for row in missing if "evidencePath" in row):
+        raise ValueError("reported missing page evidence is absent")
+    # Account for every (scope, index) once, including routes on different days.
+    identities = set()
+    for path in raw.keys() | lost:
+        if not isinstance(path, str) or not path.startswith("raw/") or not RAW_PAGE_PATH.fullmatch(path[4:]):
+            raise ValueError(f"invalid reported page path: {path}")
+        _, _, scope, filename = path.split("/")
+        index = int(filename[:-5])
+        if scope not in scopes or index >= count or (scope, index) in identities:
+            raise ValueError(f"page outside the reported session range or duplicated: {path}")
+        identities.add((scope, index))
+    if len(identities) != count * len(scopes):
+        raise ValueError("reported session ranges have unaccounted pages")
+
+
+def verify_keeper_export(root: Path, entries: list[dict]) -> None:
+    files = {e["path"]: e for e in entries if "member_of" not in e}
+    evidence = {p for p in files if p.startswith("evidence/")}
+    raw = {p: e.get("sha256") for p, e in files.items() if p.startswith("raw/")}
+    inventory = files.get(KEEPER_MANIFEST)
+    legacy = {p for p in files if p.partition("/")[0] in EVIDENCE_KINDS}
+    if legacy and (raw or RAW_MANIFEST in files or inventory):
+        files[min(legacy)]["errors"].append("capture evidence outside the Keeper evidence inventory")
+    evidence_only = False
+    if inventory is None:
+        capture_folders = tuple(f"evidence/{kind}/" for kind in EVIDENCE_KINDS)
+        captures = sorted(p for p in evidence if p.startswith(capture_folders))
+        if captures or "ledger/ledger.jsonl" in files:
+            path = captures[0] if captures else "ledger/ledger.jsonl"
+            files[path]["errors"].append("missing Keeper export-manifest.json")
+    elif not inventory["errors"]:
+        try:
+            evidence_only = keeper_inventory(root, files, raw, evidence)
+        except (KeyError, TypeError, ValueError, OSError) as exc:
+            inventory["errors"].append(f"invalid Keeper inventory: {exc}")
+    verify_raw_manifest(root, entries, evidence_only=evidence_only)
+    report = files.get("report.json")
+    if report is not None and not report["errors"] and (inventory or RAW_MANIFEST in files):
+        try:
+            document = json.loads((root / "report.json").read_bytes())
+            check_capture_report(document, raw, evidence)
+        except (KeyError, TypeError, ValueError, OSError) as exc:
+            report["errors"].append(f"inconsistent report.json: {exc}")
 
 
 # --------------------------------------------------------------------------
@@ -448,6 +564,12 @@ def write_report(out: Path, root: Path, entries: list[dict],
                  opts: argparse.Namespace) -> int:
     days = build_days(entries)
     bad = [e for e in entries if e["errors"]]
+    paths = {e["path"] for e in entries if "member_of" not in e}
+    evidence = KEEPER_MANIFEST in paths and any(path.startswith("evidence/") for path in paths)
+    status = 1 if bad else 3 if evidence else 0
+    result = {0: "PASS: no integrity errors found.",
+              1: "FAIL: integrity errors found. Do not treat this export as a verified copy.",
+              3: "NOT CLEAN: file integrity verified; unresolved capture evidence is present."}[status]
     warn = [e for e in entries if e["warnings"]]
     audio = [e for e in entries if e["kind"] == "audio"]
     manifest = {
@@ -455,7 +577,7 @@ def write_report(out: Path, root: Path, entries: list[dict],
         "created": dt.datetime.now().astimezone().isoformat(timespec="seconds"),
         "export_root": str(root),
         "options": {"ffmpeg_decode": bool(opts.ffmpeg), "python_crc": opts.python_crc},
-        "files": entries, "days": days,
+        "files": entries, "days": days, "result": result,
     }
     (out / "manifest.json").write_text(json.dumps(manifest, indent=1), encoding="utf-8")
 
@@ -477,8 +599,7 @@ def write_report(out: Path, root: Path, entries: list[dict],
         f"- **Files with integrity errors: {len(bad)}**",
         f"- Files with warnings: {len(warn)}", "",
         "## Result", "",
-        "PASS: no integrity errors found." if not bad else
-        "FAIL: integrity errors found. Do not treat this export as a verified copy.",
+        result,
         "",
     ]
     if bad:
@@ -521,7 +642,7 @@ def write_report(out: Path, root: Path, entries: list[dict],
               f"- Audio files with no date in their name: {days.get('undated', {}).get('audio_files', 0)}",
               "", CANNOT_PROVE]
     (out / "report.md").write_text("\n".join(lines), encoding="utf-8")
-    return 1 if bad else 0
+    return status
 
 
 # --------------------------------------------------------------------------
@@ -581,7 +702,7 @@ def cmd_scan(opts: argparse.Namespace) -> int:
         print(f"note: {old} looks like temporary files left by archive_verify 0.1.0 "
               "(copies of audio from the export). It was not touched; it is safe to delete.",
               file=sys.stderr)
-    files = sorted(p for p in root.rglob("*") if p.is_file())
+    files = sorted(export_files(root))
     entries: list[dict] = []
     try:
         with concurrent.futures.ThreadPoolExecutor(max_workers=opts.jobs) as pool:
@@ -597,22 +718,11 @@ def cmd_scan(opts: argparse.Namespace) -> int:
                 print(f"[{n}/{len(files)}] {path.relative_to(root)}", file=sys.stderr)
     finally:
         shutil.rmtree(scratch, ignore_errors=True)
-    verify_raw_manifest(root, entries)
+    verify_keeper_export(root, entries)
     entries.sort(key=lambda e: e["path"])
-    keeper_manifest = root / "export-manifest.json"
-    if keeper_manifest.is_file():
-        manifest_entry = next(e for e in entries if e["path"] == keeper_manifest.name)
-        try:
-            records = json.loads(keeper_manifest.read_bytes())["files"]
-            expected = {record["path"]: record["sha256"] for record in records}
-            present = {e["path"]: e.get("sha256") for e in entries
-                       if "member_of" not in e and e["path"] != keeper_manifest.name}
-            if len(expected) != len(records) or expected != present:
-                manifest_entry["errors"].append("export manifest differs from the complete file inventory")
-        except (KeyError, TypeError, ValueError, OSError) as exc:
-            manifest_entry["errors"].append(f"unreadable export manifest: {exc}")
     status = write_report(out, root, entries, opts)
-    print(f"{'PASS' if status == 0 else 'FAIL'}: report written to {out / 'report.md'}")
+    label = {0: "PASS", 1: "FAIL", 3: "NOT CLEAN"}[status]
+    print(f"{label}: report written to {out / 'report.md'}")
     return status
 
 
@@ -649,7 +759,12 @@ def cmd_check_copy(opts: argparse.Namespace) -> int:
         for rel in items:
             print(f"  {label}: {rel}")
     failed = bool(missing or changed or (keeper and set(extra) - {"export-manifest.json"}))
-    print("PASS: copy matches the manifest" if not failed else "FAIL: copy does not match")
+    if failed:
+        print("FAIL: copy does not match")
+    elif keeper and any(path.startswith("evidence/") for path in expected):
+        print("MATCH: copy matches the manifest and contains unresolved capture evidence")
+    else:
+        print("PASS: copy matches the manifest")
     return 1 if failed else 0
 
 

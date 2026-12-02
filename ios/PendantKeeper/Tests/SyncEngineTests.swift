@@ -245,6 +245,25 @@ private func confirmStop(_ h: Harness, file: StaticString = #filePath, line: UIn
 
 @MainActor
 final class SyncEngineTests: XCTestCase, @unchecked Sendable {
+    func testThreePageKeeperExportForOfflineVerifier() async throws {
+        let sandbox = FileManager.default.temporaryDirectory.resolvingSymlinksInPath().appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: sandbox) }
+        let noon = try XCTUnwrap(Calendar(identifier: .gregorian).date(from: DateComponents(year: 2026, month: 1, day: 1, hour: 12)))
+        let keeper = try KeeperArchive(root: sandbox.appending(path: "archive"), protectedDataAvailable: true,
+                                       policy: TestFilePolicy(), now: { noon })
+        defer { keeper.archive.close() }
+        for index in UInt32(0)..<3 {
+            let bytes = page(index, stamp: UInt64(noon.timeIntervalSince1970 * 1000) + UInt64(index))
+            XCTAssertEqual(try keeper.ingest(bytes, device: device), .stored(index))
+        }
+        let report = try JSONEncoder().encode(["snapshot": ["committedPages": keeper.summary().pages]])
+        let export = try keeper.export(documents: sandbox, staging: sandbox.appending(path: "staging"), extra: ["report.json": report])
+        XCTAssertTrue(FileManager.default.fileExists(atPath: export.appending(path: "export-manifest.json").path))
+        if let path = ProcessInfo.processInfo.environment["PENDANT_USB_TEST_EXPORT"] {
+            try FileManager.default.copyItem(at: export, to: URL(fileURLWithPath: path))
+        }
+    }
+
     @MainActor
     func testFullWindowIsCapturedThenStoppedWithCorrelatedOff() async throws {
         let h = try Harness()
