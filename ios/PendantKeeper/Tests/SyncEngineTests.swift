@@ -169,6 +169,7 @@ private final class RecordingFilePolicy: KeeperFilePolicy, @unchecked Sendable {
 @MainActor private final class BufferedWork: ArchiveWork {
     var hold = false
     private var pending: [() -> Void] = []
+    var pendingCount: Int { pending.count }
     func submit<T: Sendable>(_ operation: @escaping @Sendable () throws -> T,
                              then: @escaping @MainActor @Sendable (Result<T, Error>) -> Void) {
         let run = { then(Result(catching: operation)) }
@@ -322,6 +323,34 @@ private func confirmStop(_ h: Harness, file: StaticString = #filePath, line: UIn
 
 @MainActor
 final class SyncEngineTests: XCTestCase, @unchecked Sendable {
+    func testUsageWaitsForOffloadAndCompleteExportReportsBusySync() async throws {
+        let work = BufferedWork()
+        let h = try Harness(work: work)
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        startSync(h, oldest: 1, newest: 1)
+        h.engine.exportArchive(documents: h.documents, complete: true)
+        XCTAssertFalse(h.engine.exporting)
+        XCTAssertTrue(h.engine.exportMessage?.contains("could not start") == true)
+        deliver(h, [1])
+        confirmStop(h)
+        let library = try XCTUnwrap(h.engine.library)
+        let entry = try XCTUnwrap(library.storageEntries.first)
+        let size = page(1).count
+        library.archive.setOffloadStore(StorageOffloadTests.Drive())
+        let later = h.clock.date + 366 * 86_400
+        work.hold = true
+        work.submit({ try library.archive.offload(entry, now: later) { true } }) { result in
+            XCTAssertEqual(try? result.get(), .offloaded)
+        }
+        let reading = Task { try await h.engine.storageUsage() }
+        for _ in 0..<1000 where work.pendingCount < 2 { await Task.yield() }
+        XCTAssertEqual(work.pendingCount, 2)
+        work.drain()
+        let usage = try await reading.value
+        XCTAssertEqual(usage.phoneBytes, 0)
+        XCTAssertEqual(usage.cloudBytes, size)
+    }
+
     #if os(iOS) && !SWIFT_PACKAGE
     func testTranscriptSearchNeedsFirstIndexEvenForAnEmptyLibrary() throws {
         let h = try Harness()

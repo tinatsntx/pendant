@@ -110,6 +110,23 @@ public struct RecordingIndex: Sendable {
         catch ArchiveOffloadError.downloading { return false }
     }
 
+    /// Explicit playback, transcription and sharing wait for verified cloud pages.
+    public func prepareDownload(_ recording: Recording, progress: @MainActor @Sendable (Int) -> Void = { _ in }) async throws {
+        guard recording.inICloudDrive else { return }
+        for page in 0..<recording.pageCount {
+            while true {
+                try Task.checkCancellation()
+                let ready = try await Task.detached(priority: .userInitiated) {
+                    try self.prepareDownload(recording, page: page)
+                }.value
+                if ready { break }
+                try await Task.sleep(for: .seconds(1))
+            }
+            try Task.checkCancellation()
+            await progress(page + 1)
+        }
+    }
+
     func workingDirectory() throws -> URL {
         let root = try resolvedDestination(derivedRoot)
         let key = hexDigest(Data(pages.root.path.utf8))

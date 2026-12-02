@@ -173,6 +173,7 @@ private struct KeeperTranscript: View {
                          sourceRevision: KeeperAutoTranscription.input(recording).source,
                          wallClockAt: { [recording] in recording.transcriptDate(at: $0) },
                          onCommitted: automation.manualTranscriptSaved) {
+            try await index.prepareDownload(recording)
             let export = Task.detached(priority: .userInitiated) { [index, recording] in
                 try index.exportWAV(recording, sampleRate: 16_000)
             }

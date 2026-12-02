@@ -26,7 +26,7 @@ final class StorageOffloadTests: XCTestCase {
         func excludeFromBackup(_ directory: URL) throws {}
     }
 
-    private final class Drive: ArchiveCloudStore, @unchecked Sendable {
+    final class Drive: ArchiveCloudStore, @unchecked Sendable {
         var available = true
         var data = Data()
         var manifest = Data()

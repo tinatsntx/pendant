@@ -3,6 +3,7 @@ import SwiftUI
 import PendantCore
 
 struct StorageOffloadSection: View {
+    @Environment(SyncEngine.self) private var engine
     let storage: KeeperStorageOffload
     let revision: Int
     let startCompleteExport: () -> Void
@@ -15,6 +16,7 @@ struct StorageOffloadSection: View {
     @State private var progress = 0
     @State private var total = 0
     @State private var problem: String?
+    private var busy: Bool { engine.exporting || engine.isBusy || engine.maintainingStorage }
 
     var body: some View {
         Section("Recording storage") {
@@ -23,13 +25,10 @@ struct StorageOffloadSection: View {
                 LabeledContent("Original audio in iCloud Drive", value: bytes(usage.cloudBytes))
                 if usage.available {
                     Stepper("Offload recordings older than \(days) days", value: $days, in: 7...365)
-                    if usage.cloudBytes > 0 {
-                        if downloading {
-                            ProgressView("Downloading from iCloud", value: Double(progress), total: Double(max(1, total)))
-                            Button("Cancel download preparation") { downloading = false }
-                        } else {
-                            Button("Complete export with iCloud audio") { downloading = true }
-                        }
+                        .disabled(busy)
+                    if usage.cloudBytes > 0 && !downloading {
+                        Button("Complete export with iCloud audio") { downloading = true }
+                            .disabled(busy)
                     }
                 } else {
                     Text("iCloud offload needs the Apple Developer Program build — recordings stay on this iPhone")
@@ -38,13 +37,19 @@ struct StorageOffloadSection: View {
                     Text("After upload and verification, iCloud Drive holds the original. That audio is no longer included in iPhone backups. Transcripts, summaries and search stay on this iPhone.")
                 }
             }
+            if downloading {
+                ProgressView("Downloading from iCloud", value: Double(progress), total: Double(max(1, total)))
+                Button("Cancel download preparation") { downloading = false }
+            }
             if !exports.isEmpty {
                 Menu("Delete a saved export…") {
                     ForEach(exports, id: \.self) { folder in
                         Button(folder.lastPathComponent, role: .destructive) { selected = folder; confirming = true }
                     }
                 }
+                .disabled(busy)
             }
+            if let problem = engine.maintenanceProblem { Text(problem).foregroundStyle(.secondary) }
             if let problem { Text(problem).foregroundStyle(.secondary) }
         }
         .task(id: revision) { await refresh() }
@@ -88,10 +93,12 @@ struct StorageOffloadSection: View {
     private func refresh() async {
         let storage = storage
         do {
-            (usage, exports) = try await Task.detached {
-                (try storage.usage(), try storage.exports(in: .documentsDirectory))
-            }.value
-        } catch { problem = error.localizedDescription }
+            let current = try await engine.storageUsage()
+            let folders = try await Task.detached { try storage.exports(in: .documentsDirectory) }.value
+            try Task.checkCancellation()
+            usage = current
+            exports = folders
+        } catch { if !Task.isCancelled { problem = error.localizedDescription } }
     }
 
     private func bytes(_ count: Int) -> String {

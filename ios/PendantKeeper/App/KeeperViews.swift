@@ -176,10 +176,6 @@ struct ArchiveTab: View {
                     StorageOffloadSection(storage: storage, revision: engine.storageRevision) {
                         engine.exportArchive(documents: .documentsDirectory, complete: true)
                     }
-                    .disabled(engine.exporting || engine.phase != .idle || engine.maintainingStorage)
-                    if let problem = engine.maintenanceProblem {
-                        Text("Recording storage: \(problem)").foregroundStyle(.secondary)
-                    }
                 }
                 if engine.summary.hasEvidence {
                     Section("Needs review") {

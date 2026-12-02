@@ -561,7 +561,10 @@ final class SyncEngine {
     }
 
     func exportArchive(documents: URL, complete: Bool = false) {
-        guard phase == .idle, !maintainingStorage, !exporting, let library else { return }
+        guard phase == .idle, activeFreeingJobs == 0, !maintainingStorage, !exporting, let library else {
+            exportMessage = "Export could not start. Wait for the archive to be ready and other work to finish, then retry."
+            return
+        }
         let staging = store.directory.appending(path: "ExportStaging", directoryHint: .isDirectory)
         do {
             let extra = ["sync-journal.json": try JSONEncoder.keeper.encode(store.journal)]
@@ -603,6 +606,14 @@ final class SyncEngine {
     }
 
     // MARK: Phone storage
+
+    func storageUsage() async throws -> KeeperStorageUsage {
+        guard let storage else { throw KeeperArchiveError.notIndexed }
+        // A usage read must see the receipt and local unlink on the same side of an offload.
+        return try await withCheckedThrowingContinuation { waiter in
+            work.submit({ try storage.usage() }) { waiter.resume(with: $0) }
+        }
+    }
 
     private var canMaintainStorage: Bool {
         phase == .idle && protectedDataAvailable && journalProblem == nil && !recoveryNeeded &&

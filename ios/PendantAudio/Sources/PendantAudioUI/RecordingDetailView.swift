@@ -177,12 +177,7 @@ private struct RecordingDetail: View {
         do {
             if recording.inICloudDrive {
                 guard requestedDownload else { return }
-                for page in 0..<recording.pageCount {
-                    while try await !performAudioWork({ try index.prepareDownload(recording, page: page) }) {
-                        try await Task.sleep(for: .seconds(1))
-                    }
-                    downloadedPages = page + 1
-                }
+                try await index.prepareDownload(recording) { downloadedPages = $0 }
             }
             let result = try await performAudioWork { try index.exportM4AResult(recording) }
             try Task.checkCancellation()
@@ -202,6 +197,7 @@ private struct RecordingDetail: View {
         defer { exportingOgg = false }
         let (index, recording) = (self.index, self.recording)
         do {
+            try await index.prepareDownload(recording)
             let url = try await performAudioWork { try index.exportOgg(recording) }
             try Task.checkCancellation()
             ogg = url
