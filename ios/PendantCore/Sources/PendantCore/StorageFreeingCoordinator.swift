@@ -77,8 +77,11 @@ public final class StorageFreeingCoordinator {
     private var offered: UUID?
     private var busy = false
     private var journalFault = false
+    private var armed = false
+    private static let armBytes = Data("owner-trial-v1".utf8)
+    private var armFile: URL { directory.appending(path: "owner-trial.permit") }
 
-    public var hasPassedTrial: Bool { !journalFault && state.qualified != nil }
+    public var hasPassedTrial: Bool { !journalFault && armed && state.qualified != nil }
     // A normal recording-session change starts a new ledger scope. Qualification
     // belongs to this recorder and sequence epoch. Each individual write still
     // requires an exact session match from capture through confirmation.
@@ -116,6 +119,19 @@ public final class StorageFreeingCoordinator {
         let path = directory.appending(path: "state.json")
         state = try LocalFiles.exists(path)
             ? JSONDecoder().decode(Record.self, from: local.read(path)).read(State.self) : State()
+        armed = try LocalFiles.exists(armFile) && local.read(armFile) == Self.armBytes
+        if !armed, state.qualified != nil {
+            state.qualified = nil
+            state.message = "Storage freeing is locked. Run the first storage-free trial again."
+        }
+    }
+
+    /// Unlinking the previously synced permit needs no new data blocks. Even if
+    /// replacing state.json fails, an older enabled setting cannot revive a write.
+    private func revokePermit() throws {
+        armed = false
+        if try LocalFiles.exists(armFile) { try FileManager.default.removeItem(at: armFile) }
+        try LocalFiles.syncDirectory(directory)
     }
 
     private func save(_ next: State) throws {
@@ -128,6 +144,7 @@ public final class StorageFreeingCoordinator {
             journalFault = true
             offered = nil
             notify("Storage freeing locked. Its journal could not be saved.")
+            try revokePermit()
             throw error
         }
     }
@@ -206,6 +223,7 @@ public final class StorageFreeingCoordinator {
 
     private func lockForReview(_ error: Error) throws {
         offered = nil
+        try revokePermit()
         var next = state
         next.qualified = nil
         next.inhibitedAttempt = state.pending?.id
@@ -250,7 +268,15 @@ public final class StorageFreeingCoordinator {
                                 trial: plan.trial, suffix: plan.trial ? plan.hashes.filter { $0.key > plan.upTo } : [:])
             var next = state
             next.pending = intent
+            if plan.trial { next.qualified = nil }
             try save(next)
+            // Only a newly supervised intent may create the permit. The pending
+            // state is durable first, so a kill here cannot revive an earlier pass.
+            if plan.trial {
+                try local.writeOnce(Self.armBytes, to: armFile)
+                armed = true
+            }
+            guard armed, try local.read(armFile) == Self.armBytes else { throw StorageFreeingError.needsTrial }
             try archive.reverifyBoundary(status: latest, hashes: plan.hashes, through: plan.upTo,
                                          expires: expires, policy: policy, date: date, uptime: uptime) { token in
                 try write(token, latest)
@@ -339,7 +365,12 @@ public final class StorageFreeingCoordinator {
     }
 
     private func finish(_ outcome: Outcome, at final: URL) throws {
-        try local.writeOnce(JSONEncoder().encode(Record(outcome)), to: final)
+        if !outcome.confirmed { try revokePermit() }
+        do { try local.writeOnce(JSONEncoder().encode(Record(outcome)), to: final) }
+        catch {
+            try lockForReview(error)
+            throw error
+        }
         try apply(outcome)
     }
 
@@ -348,10 +379,11 @@ public final class StorageFreeingCoordinator {
         next.pending = nil
         if outcome.confirmed {
             next.confirmedThrough[outcome.intent.scope] = outcome.intent.upTo
-            if outcome.intent.trial && next.inhibitedAttempt != outcome.intent.id {
+            if outcome.intent.trial && next.inhibitedAttempt != outcome.intent.id && armed {
                 next.qualified = outcome.intent.scope
             }
-            next.message = outcome.detail
+            next.message = armed ? outcome.detail : outcome.detail + " Automatic freeing remains locked until another trial."
+
         } else {
             next.qualified = nil
             next.message = outcome.detail
@@ -359,6 +391,6 @@ public final class StorageFreeingCoordinator {
         next.inhibitedAttempt = nil
         next.observingTrial = nil
         try save(next)
-        notify(outcome.detail)
+        notify(next.message ?? outcome.detail)
     }
 }

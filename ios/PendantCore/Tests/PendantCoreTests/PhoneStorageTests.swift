@@ -107,8 +107,9 @@ private final class PhoneRig {
     }
 }
 
+@MainActor
 final class PhoneStorageTests: XCTestCase {
-    @MainActor func testAgeFloorMarginTrialCapAndLegacyReadback() async throws {
+    func testAgeFloorMarginTrialCapAndLegacyReadback() async throws {
         let r = try PhoneRig(newest: 109, margin: 64)
         XCTAssertEqual(PhoneStoragePolicy(minimumAge: 0).minimumAge, 21_600)
         assertNilValue(try await r.coordinator.planAfterSync(r.batch()))
@@ -135,7 +136,7 @@ final class PhoneStorageTests: XCTestCase {
         XCTAssertFalse(r.coordinator.hasPassedTrial)
     }
 
-    @MainActor func testGapsEvidenceFailedDecodeIdentityAndSecondCopyBlock() async throws {
+    func testGapsEvidenceFailedDecodeIdentityAndSecondCopyBlock() async throws {
         let gap = try PhoneRig(omit: 11)
         do { _ = try await gap.coordinator.planAfterSync(gap.batch(), supervisedTrial: true); XCTFail("Unsafe batch accepted") } catch {}
         let bad = try PhoneRig()
@@ -157,7 +158,7 @@ final class PhoneStorageTests: XCTestCase {
         XCTAssertEqual(copy.archive.state, .faulted(.integrity))
     }
 
-    @MainActor func testPoisonedOrIncompleteBatchCannotEstablishEligibility() async throws {
+    func testPoisonedOrIncompleteBatchCannotEstablishEligibility() async throws {
         let r = try PhoneRig()
         let encrypted = Wire.bytes(13, Data(repeating: 0xa1, count: 100))
         let unknown = Wire.bytes(17, Data([1]))
@@ -179,7 +180,7 @@ final class PhoneStorageTests: XCTestCase {
         XCTAssertEqual(r.writes, 0)
     }
 
-    @MainActor func testAmbiguousSubmissionAndReconciliationCannotClearAnomalyLock() async throws {
+    func testAmbiguousSubmissionAndReconciliationCannotClearAnomalyLock() async throws {
         let r = try PhoneRig()
         let plan = try await r.plan()
         do {
@@ -196,7 +197,7 @@ final class PhoneStorageTests: XCTestCase {
         XCTAssertEqual(r.writes, 1)
     }
 
-    @MainActor func testRestoredPageStartsNewAgeAndArchiveFaultBlocksIssuedPlan() async throws {
+    func testRestoredPageStartsNewAgeAndArchiveFaultBlocksIssuedPlan() async throws {
         let r = try PhoneRig()
         _ = try await r.plan()
         let entry = try XCTUnwrap(r.archive.committedEntry(scope: r.scope, index: 10))
@@ -210,7 +211,7 @@ final class PhoneStorageTests: XCTestCase {
         XCTAssertEqual(r.writes, 0)
     }
 
-    @MainActor func testFreshStatusScopeCorrelationWindowAndKillSwitch() async throws {
+    func testFreshStatusScopeCorrelationWindowAndKillSwitch() async throws {
         for kind in ["session", "epoch", "connection", "shrink", "outside", "reuse", "kill"] {
             let r = try PhoneRig()
             let plan = try await r.plan()
@@ -233,7 +234,7 @@ final class PhoneStorageTests: XCTestCase {
         }
     }
 
-    @MainActor func testTokenOneUseScopedRevokedAndExpired() async throws {
+    func testTokenOneUseScopedRevokedAndExpired() async throws {
         let r = try PhoneRig()
         let plan = try await r.plan()
         var retained: AckBoundary.Token?
@@ -262,7 +263,29 @@ final class PhoneStorageTests: XCTestCase {
         XCTAssertTrue(r.coordinator.automaticEnabled)
     }
 
-    @MainActor func testPostWriteAnomaliesPersistEvidenceAndRequireNewTrial() async throws {
+    func testFailedKillSwitchSaveRevokesOlderEnabledStateAcrossRelaunch() async throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        do {
+            let r = try PhoneRig(directory: directory)
+            try await r.finish(r.plan())
+            XCTAssertTrue(r.coordinator.automaticEnabled)
+            let state = r.root.appending(path: "storage-freeing/state.json")
+            let saved = directory.appending(path: "last-good-state")
+            try FileManager.default.moveItem(at: state, to: saved)
+            try FileManager.default.createDirectory(at: state, withIntermediateDirectories: false)
+            XCTAssertThrowsError(try r.coordinator.setAutomatic(false))
+            XCTAssertFalse(r.coordinator.automaticEnabled)
+            try FileManager.default.removeItem(at: state)
+            try FileManager.default.moveItem(at: saved, to: state)
+        }
+        let reopened = try PhoneRig(directory: directory, load: true)
+        XCTAssertFalse(reopened.coordinator.automaticEnabled)
+        XCTAssertFalse(reopened.coordinator.hasPassedTrial)
+        XCTAssertThrowsError(try reopened.coordinator.setAutomatic(true))
+    }
+
+    func testPostWriteAnomaliesPersistEvidenceAndRequireNewTrial() async throws {
         for kind in ["redelivery", "missing", "free"] {
             let r = try PhoneRig()
             let plan = try await r.plan()
@@ -295,7 +318,7 @@ final class PhoneStorageTests: XCTestCase {
     }
 
     #if os(Linux)
-    @MainActor func testSIGKILLBeforeWriteAfterWriteAndAfterConfirmation() async throws {
+    func testSIGKILLBeforeWriteAfterWriteAndAfterConfirmation() async throws {
         for stage in ["before-write", "after-write", "during-observation", "after-confirm"] {
             let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
             defer { try? FileManager.default.removeItem(at: directory) }
@@ -324,7 +347,7 @@ final class PhoneStorageTests: XCTestCase {
         }
     }
 
-    @MainActor func testCrashProcess() async throws {
+    func testCrashProcess() async throws {
         let env = ProcessInfo.processInfo.environment
         guard let path = env["PHONE_TEST_DIR"], let stage = env["PHONE_TEST_STAGE"] else {
             throw XCTSkip("Only the process-kill parent invokes the crash helper")
