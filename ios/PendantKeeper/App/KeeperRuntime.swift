@@ -39,10 +39,28 @@ enum KeeperRadioEvent {
     case found(UUID, String), ready, payload(Data), wrote(KeeperCommand), disconnected(String?), failed(String)
 }
 
+/// A restored connection can already be connected or still be awaiting range.
+enum KeeperLinkState { case disconnected, connecting, connected, disconnecting }
+enum KeeperLinkAction {
+    case ignore, drain, connect, awaitConnection, adopt
+
+    static func decide(recorder: UUID, wanted: UUID?, state: KeeperLinkState, fresh: Bool) -> Self {
+        guard wanted == nil || wanted == recorder else { return .ignore }
+        if fresh && state != .disconnected { return .drain }
+        switch state {
+        case .connected: return .adopt
+        case .connecting: return .awaitConnection
+        case .disconnected: return .connect
+        case .disconnecting: return .drain
+        }
+    }
+}
+
 @MainActor
 protocol KeeperRadio: AnyObject {
     var event: ((KeeperRadioEvent) -> Void)? { get set }
-    func find(previous: UUID?)
+    func standby(_ id: UUID?, connected: @escaping (UUID, Bool) -> Void)
+    func find(previous: UUID?, fresh: Bool)
     func connect(_ id: UUID)
     func write(_ command: KeeperCommand) throws -> UInt32
     func disconnect()

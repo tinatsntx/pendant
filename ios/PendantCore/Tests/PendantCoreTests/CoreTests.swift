@@ -688,8 +688,13 @@ final class FormatAndSafetyTests: XCTestCase {
             if !imports.contains("CoreBluetooth") {
                 XCTAssertFalse(source.contains("CoreBluetooth"), file.path)
             }
-            for line in source.split(whereSeparator: \.isNewline) where line.hasPrefix("import ") {
-                XCTAssertTrue(imports.contains(String(line.dropFirst("import ".count))), "\(file.path): \(line)")
+            let permitted = keeperFile == "KeeperAutomation.swift" ? imports + ["BackgroundTasks", "UserNotifications"] : imports
+            for line in source.components(separatedBy: .newlines) {
+                let declaration = line.trimmingCharacters(in: .whitespaces)
+                    .replacingOccurrences(of: "@preconcurrency ", with: "")
+                if declaration.hasPrefix("import ") {
+                    XCTAssertTrue(permitted.contains(String(declaration.dropFirst("import ".count))), "\(file.path): \(line)")
+                }
             }
             scanned += 1
         }

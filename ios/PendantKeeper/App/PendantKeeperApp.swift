@@ -1,10 +1,10 @@
-import Combine
 import SwiftUI
 import UIKit
 
 @main
 struct PendantKeeperApp: App {
-    @State private var engine = SyncEngine.live(protectedDataAvailable: UIApplication.shared.isProtectedDataAvailable)
+    @UIApplicationDelegateAdaptor(KeeperAppDelegate.self) private var delegate
+    private var engine: SyncEngine { delegate.engine }
     @Environment(\.scenePhase) private var scenePhase
 
     var body: some Scene {
@@ -18,22 +18,40 @@ struct PendantKeeperApp: App {
                     .tabItem { Label("Archive", systemImage: "archivebox") }
             }
             .environment(engine)
-            .onAppear { engine.launch() }
             .onChange(of: engine.phase) { _, phase in UIApplication.shared.isIdleTimerDisabled = phase != .idle }
             .onChange(of: scenePhase) { _, next in
                 engine.sceneBackgroundTimeChanged(remaining: next == .background ? UIApplication.shared.backgroundTimeRemaining : nil)
                 if next == .active {
                     engine.setProtectedDataAvailable(UIApplication.shared.isProtectedDataAvailable)
                     engine.launch()
+                    engine.wakeAutomatic(.foreground)
                 }
             }
-            .onReceive(NotificationCenter.default.publisher(for: UIApplication.protectedDataWillBecomeUnavailableNotification)) { _ in
-                engine.setProtectedDataAvailable(false)
-            }
-            .onReceive(NotificationCenter.default.publisher(for: UIApplication.protectedDataDidBecomeAvailableNotification)) { _ in
-                engine.setProtectedDataAvailable(true)
-            }
         }
+    }
+}
+
+@MainActor
+final class KeeperAppDelegate: NSObject, UIApplicationDelegate {
+    private let radio = KeeperBluetooth()
+    private let services = IPhoneAutomation()
+    lazy var engine = SyncEngine.live(protectedDataAvailable: UIApplication.shared.isProtectedDataAvailable,
+                                      radio: radio, services: services)
+
+    func application(_ application: UIApplication,
+                     didFinishLaunchingWithOptions options: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
+        services.register(engine: engine)
+        if options?[.bluetoothCentrals] != nil { radio.openForRestoration() }
+        engine.launch()
+        return true
+    }
+
+    func applicationProtectedDataWillBecomeUnavailable(_ application: UIApplication) {
+        engine.setProtectedDataAvailable(false)
+    }
+
+    func applicationProtectedDataDidBecomeAvailable(_ application: UIApplication) {
+        engine.setProtectedDataAvailable(true)
     }
 }
 
@@ -74,13 +92,13 @@ private final class IPhoneBackgroundTask: KeeperBackgroundTask {
 }
 
 extension SyncEngine {
-    static func live(protectedDataAvailable available: Bool) -> SyncEngine {
+    static func live(protectedDataAvailable available: Bool, radio: KeeperBluetooth, services: IPhoneAutomation) -> SyncEngine {
         let directory = (try? SyncJournalStore.defaultDirectory())
             ?? URL.applicationSupportDirectory.appending(path: "Pendant Keeper", directoryHint: .isDirectory)
         let policy = IPhoneFilePolicy()
-        return SyncEngine(radio: KeeperBluetooth(), store: SyncJournalStore(directory: directory, policy: policy),
+        return SyncEngine(radio: radio, store: SyncJournalStore(directory: directory, policy: policy),
                           library: nil, protectedDataAvailable: available, openArchive: { unlocked in
             try KeeperArchive(root: directory.appending(path: "Archive"), protectedDataAvailable: unlocked, policy: policy)
-        }, background: IPhoneBackgroundTask())
+        }, background: IPhoneBackgroundTask(), automation: AutoSyncScheduler(services: services))
     }
 }

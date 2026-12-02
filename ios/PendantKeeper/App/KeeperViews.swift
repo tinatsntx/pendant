@@ -47,6 +47,28 @@ struct SyncTab: View {
                     }
                 }
 
+                if let auto = engine.automation {
+                    Section {
+                        Toggle("Automatic sync: \(auto.state.enabled ? "On" : "Off")", isOn: Binding(
+                            get: { auto.state.enabled }, set: engine.setAutomaticEnabled))
+                            .disabled(!auto.state.qualified)
+                        if !auto.state.qualified {
+                            Text("Complete a manual sync to turn on automatic sync.").font(.footnote)
+                        }
+                        LabeledContent("Last automatic sync", value: auto.state.lastAutomatic?.formatted() ?? "None yet")
+                        if auto.state.enabled {
+                            LabeledContent("Next expected", value: engine.automaticExpectation)
+                        }
+                        LabeledContent("Pendant storage used", value: auto.state.storageFraction?.formatted(
+                            .percent.precision(.fractionLength(0))) ?? "Awaiting status")
+                        Toggle("Daily audio summary", isOn: Binding(get: { auto.state.dailyEnabled },
+                            set: { auto.setDailyEnabled($0, now: Date()) }))
+                            .disabled(!auto.state.qualified)
+                    } footer: {
+                        Text("Keep Keeper installed and leave Limitless closed. If you force-quit Keeper from the app switcher, open it again to resume automatic sync. iOS chooses background wake times.")
+                    }
+                }
+
                 Section("Sync") {
                     Text(engine.message).font(.callout)
                     if let progress = engine.progress, engine.phase != .idle || progress.received > 0 {

@@ -97,7 +97,19 @@ final class SyncEngine {
     private(set) var exporting = false
     private var archiveReady = false
     private var protectedDataAvailable: Bool
+    private var lockedCaptureReady = false
+    private var waitForUnlock = false
     private var archiveOpening = false
+    let automation: AutoSyncScheduler?
+    private enum Attempt { case manual, automatic }
+    private var attempt: Attempt?
+    private var checkedSnapshot: TrialStorageSnapshot?
+    private var verified = false
+    private var skippedRecent = false
+    private var requestedCharging = false
+    private var autoTimer: (any SyncTimer)?
+    private var pendingWake: AutoSyncScheduler.Trigger?
+    private var refreshCompletion: ((Bool) -> Void)?
     private let openArchive: (@Sendable (Bool) throws -> KeeperArchive)?
     private let work: any ArchiveWork
     private let background: (any KeeperBackgroundTask)?
@@ -129,7 +141,8 @@ final class SyncEngine {
     init(radio: any KeeperRadio, store: SyncJournalStore, library: KeeperArchive?, libraryProblem: String? = nil,
          work: any ArchiveWork = SerialArchiveWork(), protectedDataAvailable: Bool = true,
          openArchive: (@Sendable (Bool) throws -> KeeperArchive)? = nil, background: (any KeeperBackgroundTask)? = nil,
-         scheduler: any SyncScheduler = TaskScheduler(), timing: Timing = Timing()) {
+         scheduler: any SyncScheduler = TaskScheduler(), timing: Timing = Timing(), automation: AutoSyncScheduler? = nil) {
+        self.automation = automation
         self.work = work
         self.protectedDataAvailable = protectedDataAvailable
         self.openArchive = openArchive
@@ -164,6 +177,7 @@ final class SyncEngine {
                 journal = store.journal
             }
             journalProblem = nil
+            automation?.migrate(journal.history)
             pendant = journal.pendant
             lastOutcome = journal.history.last
             outstanding = journal.outstanding ?? []
@@ -183,7 +197,15 @@ final class SyncEngine {
     func launch() {
         if !launched, journalProblem == nil {
             launched = true
-            if recoveryNeeded, phase == .idle { stopInterruptedSync() }
+            if recoveryNeeded && phase == .idle {
+                if journal.active?.peripheral != nil { stopInterruptedSync() }
+            } else {
+                wakeAutomatic(.launch)
+            }
+            configureAutomation()
+        }
+        if journalProblem != nil && protectedDataAvailable && automation?.state.enabled == true {
+            automation?.alert(.recovery, active: true)
         }
         guard library == nil, !archiveOpening, let openArchive else { return }
         archiveOpening = true
@@ -195,7 +217,10 @@ final class SyncEngine {
                 self.library = try result.get()
                 self.libraryProblem = nil
                 self.setProtectedDataAvailable(self.protectedDataAvailable)
-            } catch { self.libraryProblem = "The archive could not be opened (\(error))." }
+            } catch {
+                self.libraryProblem = "The archive could not be opened (\(error))."
+                self.completeRefresh(false)
+            }
         }
     }
 
@@ -207,6 +232,7 @@ final class SyncEngine {
             message = libraryProblem ?? KeeperArchiveError.notIndexed.errorDescription ?? ""
             return
         }
+        attempt = .manual
         automaticCleanupUsed = false
         if recoveryNeeded { begin(.cleanup(thenSync: true)) } else { begin(.sync) }
     }
@@ -226,6 +252,7 @@ final class SyncEngine {
 
     func chooseDifferentPendant() {
         guard canSync, !recoveryNeeded else { return }
+        attempt = .manual
         purpose = .sync
         startChoosing()
     }
@@ -261,13 +288,110 @@ final class SyncEngine {
         }
     }
 
-    private var canStartArchive: Bool { archiveReady && protectedDataAvailable && journalProblem == nil && !recoveryNeeded }
+    private var automaticArchiveReady: Bool {
+        protectedDataAvailable ? archiveReady : lockedCaptureReady && !waitForUnlock
+    }
+
+    private var canStartArchive: Bool {
+        let ready = attempt == .automatic ? automaticArchiveReady : archiveReady && protectedDataAvailable
+        return ready && journalProblem == nil && !recoveryNeeded
+    }
+
+    var automaticExpectation: String {
+        if attempt == .automatic { return "In progress" }
+        if recoveryNeeded || journalProblem != nil { return "After recovery" }
+        if diskFull { return "After freeing space" }
+        if !automaticArchiveReady { return protectedDataAvailable ? "Waiting for archive" : "After unlock" }
+        if let next = automation?.nextExpected, next > now() { return next.formatted() }
+        return "Next available wake"
+    }
+
+    func setAutomaticEnabled(_ value: Bool) {
+        automation?.setEnabled(value)
+        configureAutomation()
+        if value { wakeAutomatic(.foreground) }
+        else {
+            pendingWake = nil
+            if attempt == .automatic { cancel() }
+            completeRefresh(false)
+        }
+    }
+
+    func wakeAutomatic(_ trigger: AutoSyncScheduler.Trigger) {
+        guard let automation, launched else { return }
+        let decision = automation.decision(trigger, now: now(), busy: isBusy,
+            ready: pendant != nil && automaticArchiveReady && !exporting,
+            recovery: recoveryNeeded || journalProblem != nil, diskFull: diskFull)
+        switch decision {
+        case .start:
+            pendingWake = nil
+            attempt = .automatic
+            automaticCleanupUsed = false
+            begin(.sync)
+        case .wait:
+            if automation.state.enabled && (!automaticArchiveReady || exporting) { pendingWake = trigger }
+        case .recovery: automation.alert(.recovery, active: true)
+        case .diskFull: automation.alert(.diskFull, active: true)
+        case .busy: break
+        }
+    }
+
+    func backgroundRefresh(completion: @escaping (Bool) -> Void) {
+        guard refreshCompletion == nil else { completion(false); return }
+        refreshCompletion = completion
+        launch()
+        wakeAutomatic(.refresh)
+        if attempt != .automatic && !(archiveOpening && pendingWake != nil) { completeRefresh(true) }
+    }
+
+    func expireRefresh() {
+        guard refreshCompletion != nil else { return }
+        pendingWake = nil
+        if attempt == .automatic { backgroundTimeExpiring() }
+        completeRefresh(false)
+    }
+
+    private func completeRefresh(_ success: Bool) {
+        let completion = refreshCompletion
+        refreshCompletion = nil
+        completion?(success)
+    }
+
+    private func configureAutomation() {
+        guard let automation, launched, !isBusy else { return }
+        autoTimer?.cancel()
+        autoTimer = nil
+        let enabled = automation.state.enabled
+        automation.services.setRefreshEnabled(enabled)
+        automation.alert(.recovery, active: enabled && (recoveryNeeded || journalProblem != nil))
+        automation.alert(.diskFull, active: enabled && diskFull)
+        let original = recoveryNeeded ? journal.active?.peripheral : pendant?.id
+        let id = enabled && journalProblem == nil ? original : nil
+        radio.standby(id) { [weak self] recorder, returned in
+            guard let self, recorder == id else { return }
+            self.wakeAutomatic(returned ? .reconnect : .interval)
+        }
+        guard id != nil, !isBusy, !recoveryNeeded, automaticArchiveReady, !diskFull,
+              let date = automation.nextExpected else { return }
+        // This timer only runs while iOS grants execution. BG refresh and BLE are independent wakes.
+        autoTimer = scheduler.after(max(1, date.timeIntervalSince(now()))) { [weak self] in
+            self?.wakeAutomatic(.interval)
+        }
+    }
 
     func setProtectedDataAvailable(_ available: Bool) {
+        let unlocked = available && !protectedDataAvailable
         protectedDataAvailable = available
+        if unlocked {
+            waitForUnlock = false
+            pendingWake = .unlock
+            if library == nil && journalProblem == nil { launch() }
+        }
         if !available {
             archiveReady = false
-            if phase == .receiving { stopBatch(reason: "Protected storage became unavailable. Unlock the iPhone to resume.") }
+            if phase == .receiving {
+                stopBatch(reason: "Protected storage became unavailable. Unlock the iPhone to resume.")
+            }
         }
         if available && phase == .idle && journalProblem != nil { reloadJournal(); launch() }
         guard let library else { return }
@@ -297,7 +421,16 @@ final class SyncEngine {
             guard let self, case let .success((summary, state, indexed)) = result else { return }
             self.summary = summary
             self.archiveReady = state == .ready && indexed && self.protectedDataAvailable
+            self.lockedCaptureReady = indexed && (state == .ready || state == .paused)
             self.diskFull = state == .faulted(.diskFull)
+            if self.phase == .idle {
+                if let wake = self.pendingWake, self.automaticArchiveReady {
+                    self.pendingWake = nil
+                    self.wakeAutomatic(wake)
+                }
+                self.configureAutomation()
+                if self.attempt != .automatic { self.completeRefresh(!self.diskFull && self.automaticArchiveReady) }
+            }
             if self.archiveReady, !self.outstanding.isEmpty { self.reconcileHistory() }
         }
     }
@@ -327,6 +460,7 @@ final class SyncEngine {
             work.submit({ try library.export(documents: documents, staging: staging, extra: extra) }) { [weak self] result in
                 guard let self else { return }
                 self.exporting = false
+                if let wake = self.pendingWake { self.wakeAutomatic(wake) }
                 do {
                     let folder = try result.get()
                     self.exportMessage = "Exported to Files › On My iPhone › Pendant Keeper › Exports › \(folder.lastPathComponent)."
@@ -347,7 +481,8 @@ final class SyncEngine {
         backgroundDeadline?.cancel()
         backgroundDeadline = nil
         guard let remaining, remaining.isFinite, remaining < 86_400,
-              phase == .receiving || phase == .checkingStatus || phase == .connecting else { return }
+              phase == .receiving || phase == .checkingStatus || phase == .connecting
+                || (phase == .finding && attempt == .automatic) else { return }
         // Reserve the normal handshake timeout while iOS still grants execution time.
         let delay = remaining - timing.stop - 1
         if delay <= 0 { backgroundTimeExpiring() }
@@ -377,6 +512,11 @@ final class SyncEngine {
         arm(timing.find) { [weak self] in
             self?.fail("Couldn’t find the Pendant. Keep it close to the iPhone and make sure the Limitless app is closed.")
         }
+        if attempt == .automatic {
+            background?.begin { [weak self] in self?.backgroundTimeExpiring() }
+            if let remaining = background?.remainingBackgroundTime { sceneBackgroundTimeChanged(remaining: remaining) }
+            guard phase == .finding else { return }
+        }
         find(previous: wanted)
     }
 
@@ -398,7 +538,7 @@ final class SyncEngine {
             guard let self, self.connection == generation else { return }
             self.receive(event)
         }
-        radio.find(previous: previous)
+        radio.find(previous: previous, fresh: purpose != .sync)
     }
 
     private func connect() {
@@ -491,22 +631,37 @@ final class SyncEngine {
         do { snapshot = try TrialStorageSnapshot(payload: data) }
         catch { statusRejection = " The storage status could not be read (\(error))."; return }
         preflightRequest = nil
+        guard let target else { throw JournalError.wrongRecorder }
+        checkedSnapshot = snapshot
+        automation?.observe(snapshot)
+        if attempt == .automatic, automation?.recentlyVerified(snapshot, recorder: target, now: now()) == true {
+            skippedRecent = true
+            end("Checked the Pendant. Its recently synced page range is unchanged.")
+            return
+        }
         guard !snapshot.isEmpty, let newest = UInt32(exactly: snapshot.newest) else {
-            disconnect(then: { [weak self] in self?.end("The Pendant has no stored pages to sync.") })
+            verified = true
+            end("The Pendant has no stored pages to sync.")
             return
         }
         let window = SyncWindow(oldest: snapshot.oldest, newest: newest, session: snapshot.session,
                                 freePages: snapshot.freePages, totalPages: snapshot.totalPages)
-        guard let target else { throw JournalError.wrongRecorder }
         guard canStartArchive, let library else { end("The archive is unavailable."); return }
         let generation = connection
-        work.submit({ try library.checkReady() }) { [weak self] result in
+        let allowOpenFiles = attempt == .automatic
+        work.submit({
+            if allowOpenFiles && library.canCapture { return }
+            try library.checkReady()
+        }) { [weak self] result in
             guard let self, self.phase == .checkingStatus, self.connection == generation else { return }
             do {
                 try result.get()
                 guard self.canStartArchive else { throw KeeperArchiveError.notIndexed }
                 try self.startBatch(window: window, target: target)
-            } catch { self.fail("Could not start the sync (\(error)).") }
+            } catch {
+                if !self.protectedDataAvailable { self.waitForUnlock = true }
+                self.fail("Could not start the sync (\(error)).")
+            }
         }
     }
 
@@ -523,7 +678,9 @@ final class SyncEngine {
         arm(timing.firstPage) { [weak self] in
             self?.stopBatch(reason: "The Pendant didn’t start sending pages. Tap Sync now to try again.")
         }
-        background?.begin { [weak self] in self?.backgroundTimeExpiring() }
+        if attempt != .automatic {
+            background?.begin { [weak self] in self?.backgroundTimeExpiring() }
+        }
         if let remaining = background?.remainingBackgroundTime { sceneBackgroundTimeChanged(remaining: remaining) }
         guard phase == .receiving else { return }
         try send(.startBatch)
@@ -557,11 +714,14 @@ final class SyncEngine {
         guard var current = progress else { return }
         let time = now()
         let previousCount = current.received
+        var newAudioSeconds: TimeInterval = 0
         if malformed { current.malformedNotifications += 1 }
         for result in results {
             if result.changesArchive { archiveChanged = true }
             switch result {
-            case .stored: current.newPages += 1
+            case let .stored(_, seconds):
+                current.newPages += 1
+                newAudioSeconds += seconds
             case .replay, .restored: current.replayed += 1
             case .conflict: current.conflicts += 1
             case .unverified: current.unverified += 1
@@ -579,9 +739,14 @@ final class SyncEngine {
                 }
             }
         }
+        if newAudioSeconds > 0 {
+            automation?.addedAudio(seconds: newAudioSeconds, now: time, firstInBatch: !requestedCharging)
+            requestedCharging = true
+        }
         if let invalidated, receivedIndices.remove(invalidated) != nil { current.received -= 1 }
         progress = current
         if let failure {
+            if !protectedDataAvailable { waitForUnlock = true }
             let reason = "The archive couldn’t save pages (\(failure)). Nothing on the Pendant was removed."
             if phase == .receiving {
                 stopBatch(reason: reason)
@@ -667,6 +832,7 @@ final class SyncEngine {
         result.missingRanges = PageGap(first: current.window.oldest, last: current.window.newest).removing(covered)
         do { try store.complete(result, covered: covered) }
         catch { end("The sync stopped cleanly but its record could not be saved (\(error))."); return }
+        verified = complete
         lastOutcome = result
         outstanding = journal.outstanding ?? []
         var text = complete
@@ -753,7 +919,25 @@ final class SyncEngine {
         backgroundDeadline?.cancel()
         backgroundDeadline = nil
         background?.end()
+        let success = !gate && (verified || skippedRecent)
+        if let automation, let attempt {
+            if success, let snapshot = checkedSnapshot, let target {
+                automation.succeeded(automatic: attempt == .automatic, snapshot: snapshot,
+                                     recorder: target, now: now(), skipped: skippedRecent)
+            } else if attempt == .automatic && !waitForUnlock && automation.state.enabled {
+                automation.failed(now: now())
+            }
+        }
+        attempt = nil
+        checkedSnapshot = nil
+        verified = false
+        skippedRecent = false
+        requestedCharging = false
+        completeRefresh(success)
+        connection = UUID()
+        radio.event = nil
         phase = .idle
+        configureAutomation()
         refreshSummary()
         if archiveChanged {
             archiveChanged = false

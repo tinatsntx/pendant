@@ -28,11 +28,11 @@ struct ArchiveSummary: Equatable {
 }
 
 enum IngestResult: Equatable {
-    case stored(UInt32), replay(UInt32), restored(UInt32), conflict(UInt32), unverified(UInt32?)
+    case stored(UInt32, audioSeconds: TimeInterval), replay(UInt32), restored(UInt32), conflict(UInt32), unverified(UInt32?)
 
     var index: UInt32? {
         switch self {
-        case .stored(let i), .replay(let i), .restored(let i), .conflict(let i): i
+        case .stored(let i, _), .replay(let i), .restored(let i), .conflict(let i): i
         case .unverified(let i): i
         }
     }
@@ -229,7 +229,14 @@ public final class KeeperArchive: @unchecked Sendable {
         try archive.capture(storageBuffer: bytes, scope: scope, index: index, day: day(for: bytes))
         guard let entry = try archive.committedEntry(scope: scope, index: index) else { throw CoreError.corruptLedger }
         known[key] = entry
-        return .stored(index)
+        // Omi fab07e226686d94f8ae506f5f83c64de947f53b6
+        // app/ios/Runner/Batch/LimitlessBatchAudioWriter.swift:28,91-95 (50 packets/second).
+        let playable = (page.classification == .audio || page.classification == .unverified)
+            && page.timestampMilliseconds != nil && page.frames.allSatisfy { packet in
+                guard let toc = packet.first else { return false }
+                return [0xb8, 0x78, 0xf8].contains(toc)
+            }
+        return .stored(index, audioSeconds: playable ? Double(page.frames.count) / 50 : 0)
     }
 
     private static func validPage(_ bytes: Data) -> FlashPage? {
