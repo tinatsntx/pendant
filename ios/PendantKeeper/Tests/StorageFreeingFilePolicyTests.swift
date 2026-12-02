@@ -1,0 +1,88 @@
+import Foundation
+import XCTest
+@testable import PendantKeeper
+import PendantCore
+
+private final class FlagFixture: BackupResourceFlags, @unchecked Sendable {
+    private let lock = NSLock()
+    private var values: [String: Bool] = [:]
+    var reject: URL?
+
+    func setExcluded(_ excluded: Bool, at url: URL) throws {
+        if reject?.path == url.path { throw CoreError.storageFailure }
+        lock.withLock { values[url.path] = excluded }
+    }
+
+    func value(_ url: URL) -> Bool? { lock.withLock { values[url.path] } }
+}
+
+final class StorageFreeingFilePolicyTests: XCTestCase {
+    func testJournalIsExcludedBeforeItsInodeIsPublished() throws {
+        final class InodeFlags: BackupResourceFlags, @unchecked Sendable {
+            let lock = NSLock()
+            private var excluded = Set<UInt64>()
+            func inode(_ path: URL) throws -> UInt64 {
+                let attributes = try FileManager.default.attributesOfItem(atPath: path.path)
+                return try XCTUnwrap(attributes[.systemFileNumber] as? NSNumber).uint64Value
+            }
+            func setExcluded(_ value: Bool, at url: URL) throws {
+                let id = try inode(url)
+                if value { _ = lock.withLock { excluded.insert(id) } }
+            }
+            func isExcluded(_ url: URL) throws -> Bool {
+                let id = try inode(url)
+                return lock.withLock { excluded.contains(id) }
+            }
+        }
+        let support = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: support) }
+        try FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
+        let flags = InodeFlags()
+        let policy = KeeperArchiveBackupPolicy(support: support, documents: support, flags: flags)
+        let journal = support.appending(path: "sync-journal.json")
+        for value: UInt8 in [1, 2] {
+            try policy.writeSyncMetadata(Data([value]), to: journal)
+            XCTAssertTrue(try flags.isExcluded(journal))
+            XCTAssertEqual(try Data(contentsOf: journal), Data([value]))
+        }
+    }
+
+    func testUpgradeClearsInheritedExclusionsAndKeepsDerivedCachesExportsAndTrialStateExcluded() throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let support = root.appending(path: "Support")
+        let documents = root.appending(path: "Documents")
+        let archive = support.appending(path: "Archive")
+        let flags = FlagFixture()
+        let policy = KeeperArchiveBackupPolicy(support: support, documents: documents, flags: flags)
+        for name in ["raw", "ledger", "storage-freeing", "windows", "conflicts"] {
+            let dir = archive.appending(path: name)
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            try flags.setExcluded(true, at: dir)
+        }
+        try flags.setExcluded(true, at: support)
+        try flags.setExcluded(true, at: archive)
+        let page = archive.appending(path: "raw/legacy.page")
+        let segment = archive.appending(path: "ledger/legacy.jsonl")
+        for file in [page, segment] {
+            try Data([0]).write(to: file)
+            try flags.setExcluded(true, at: file)
+        }
+        try policy.migrateExistingArchive()
+        XCTAssertEqual(flags.value(page), false)
+        XCTAssertEqual(flags.value(segment), false)
+        // The real sync journal re-prepares this exact parent after every journal commit.
+        try SyncJournalStore.prepare(support, policy: policy)
+        for path in [support, archive, archive.appending(path: "raw"), archive.appending(path: "ledger")] {
+            XCTAssertEqual(flags.value(path), false, path.path)
+        }
+        for path in [archive.appending(path: "storage-freeing"), archive.appending(path: "conflicts"),
+                     archive.appending(path: "windows"), support.appending(path: "Derived Audio"),
+                     support.appending(path: "Transcript Library"), support.appending(path: "ExportStaging"),
+                     documents.appending(path: "Exports")] {
+            XCTAssertEqual(flags.value(path), true, path.path)
+        }
+        flags.reject = archive.appending(path: "raw")
+        XCTAssertThrowsError(try policy.apply())
+    }
+}

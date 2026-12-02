@@ -24,10 +24,18 @@ public enum DurableReplacement {
 
     public static func write(_ bytes: Data, to path: URL, protection: Data.WritingOptions,
                              checkpoint: (Stage) throws -> Void = { _ in }) throws {
+        try writePrepared(bytes, to: path, protection: protection, prepareTemporary: { _ in }, checkpoint: checkpoint)
+    }
+
+    /// Apply metadata such as backup exclusion to the same inode before durable publication.
+    public static func writePrepared(_ bytes: Data, to path: URL, protection: Data.WritingOptions,
+                                     prepareTemporary: (URL) throws -> Void,
+                                     checkpoint: (Stage) throws -> Void = { _ in }) throws {
         let root = path.deletingLastPathComponent()
         let temporary = root.appending(path: ".pending-" + UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: temporary) }
         try bytes.write(to: temporary, options: [.withoutOverwriting, protection])
+        try prepareTemporary(temporary)
         try checkpoint(.written)
         let handle = try FileHandle(forUpdating: temporary)
         defer { try? handle.close() }
@@ -52,10 +60,13 @@ final class LocalFiles: DurableFiles {
     }
 
     let protection: ArchiveProtection
+    private let beforePublish: (URL) -> Void
     private let stage: (Stage) -> Void
 
-    init(protection: ArchiveProtection = .completeUntilFirstUserAuthentication, stage: @escaping (Stage) -> Void = { _ in }) {
+    init(protection: ArchiveProtection = .completeUntilFirstUserAuthentication,
+         beforePublish: @escaping (URL) -> Void = { _ in }, stage: @escaping (Stage) -> Void = { _ in }) {
         self.protection = protection
+        self.beforePublish = beforePublish
         self.stage = stage
     }
 
@@ -139,6 +150,7 @@ final class LocalFiles: DurableFiles {
         try handle.seek(toOffset: 0)
         guard try handle.read(upToCount: bytes.count + 1) ?? Data() == bytes else { throw CoreError.storageFailure }
         try handle.close()
+        beforePublish(url)
         try FileManager.default.moveItem(at: temporary, to: url)
         if url.pathExtension == "page" { stage(.pageRenamed) }
         try Self.syncDirectory(parent)

@@ -1,0 +1,369 @@
+import Foundation
+import XCTest
+@_spi(KeeperStorageFreeing) @testable import PendantCore
+#if os(Linux)
+import Glibc
+#endif
+
+private func assertNilValue<T>(_ value: T?, file: StaticString = #filePath, line: UInt = #line) {
+    XCTAssertNil(value, file: file, line: line)
+}
+
+private func requiredPlan(_ value: StorageFreeingCoordinator.Plan?, file: StaticString = #filePath,
+                          line: UInt = #line) throws -> StorageFreeingCoordinator.Plan {
+    try XCTUnwrap(value, file: file, line: line)
+}
+
+private final class PhoneRig {
+    let directory: URL
+    let archive: Archive
+    let backup: URL?
+    let scope: PageScope
+    let connection = UUID()
+    let newest: UInt32
+    let policy: PhoneStoragePolicy
+    var elapsed: TimeInterval = 0
+    var wallJump: TimeInterval = 0
+    var request: UInt32 = 100
+    var writes = 0
+    var notices: [String] = []
+    var backupAllowed = true
+    var decodeAllowed = true
+    var coordinator: StorageFreeingCoordinator!
+    var root: URL { archive.root }
+    let ownsDirectory: Bool
+
+    @MainActor init(directory explicit: URL? = nil, newest: UInt32 = 13, margin: UInt32 = 2, secondCopy: Bool = false,
+         omit: UInt32? = nil, load: Bool = false) throws {
+        directory = explicit ?? FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        ownsDirectory = explicit == nil
+        scope = try PageScope(device: "synthetic", session: 7, epoch: "keeper")
+        self.newest = newest
+        policy = PhoneStoragePolicy(margin: margin)
+        backup = secondCopy ? directory.appending(path: "backup") : nil
+        if let backup { try LocalFiles.directory(backup) }
+        archive = try Archive(root: directory.appending(path: "archive"), backupRoot: backup)
+        coordinator = try StorageFreeingCoordinator(archive: archive, policy: policy, verifyAudio: { [unowned self] _ in decodeAllowed },
+            prepareBackup: { [unowned self] in if !backupAllowed { throw CoreError.storageFailure } },
+            notify: { [unowned self] in notices.append($0) },
+            date: { [unowned self] in Date(timeIntervalSince1970: 1_700_000_000 + elapsed + wallJump) },
+            uptime: { [unowned self] in 1_000 + elapsed })
+        if !load {
+            for index in 10...newest where index != omit {
+                try archive.capture(storageBuffer: synthetic(index), scope: scope, index: index, day: "2026-12-02")
+            }
+        }
+    }
+
+    deinit {
+        archive.close()
+        if ownsDirectory { try? FileManager.default.removeItem(at: directory) }
+    }
+
+    func status(oldest: UInt32 = 10, newest upper: UInt32? = nil, scope other: PageScope? = nil,
+                connection id: UUID? = nil, freeDelta: UInt64 = 0) throws -> StorageFreeingStatus {
+        request += 1
+        let high = upper ?? newest
+        let free = 1_024 - UInt64(high - oldest + 1) + freeDelta
+        let storage = Wire.integer(1, UInt64(oldest)) + Wire.integer(2, UInt64(high)) + Wire.integer(3, 7)
+            + Wire.integer(4, free) + Wire.integer(5, 1_024)
+        let reply = Wire.bytes(5, Wire.bytes(5, storage) + Wire.integer(6, 0)) + Wire.bytes(6, Wire.integer(1, UInt64(request)))
+        return try StorageFreeingStatus(payload: reply, scope: other ?? scope, connection: id ?? connection, requestID: request)
+    }
+
+    func batch(oldest: UInt32 = 10, pages: [UInt32]? = nil) throws -> StorageFreeingBatch {
+        var batch = StorageFreeingBatch(scope: scope, connection: connection)
+        for index in pages ?? Array(oldest...newest) { batch.receive(Wire.bytes(2, synthetic(index))) }
+        try batch.finish(status(oldest: oldest))
+        return batch
+    }
+
+    @MainActor func plan() async throws -> StorageFreeingCoordinator.Plan {
+        elapsed = 0
+        assertNilValue(try await coordinator.planAfterSync(batch(), supervisedTrial: true))
+        elapsed = 86_400
+        return try requiredPlan(try await coordinator.planAfterSync(batch(), supervisedTrial: true))
+    }
+
+    @MainActor func submit(_ token: AckBoundary.Token, _ status: StorageFreeingStatus) throws {
+        try CommandPolicy.ack(token, scope: scope, connection: connection, index: 1) { bytes in
+            let command = Wire.bytes(7, Wire.integer(1, UInt64(token.upTo))) + Wire.bytes(30, Wire.integer(1, 1) + Wire.integer(2, 0))
+            let expected = Wire.integer(1, 1) + Wire.integer(2, 0) + Wire.integer(3, 1) + Wire.bytes(4, command)
+            XCTAssertEqual(bytes, expected)
+            if token.upTo == 11 { XCTAssertEqual(bytes, hex("080110001801220b3a02080bf2010408011000")) }
+            try localFloor(token.upTo + 1)
+            writes += 1
+        }
+    }
+
+    func localFloor(_ floor: UInt32) throws {
+        try LocalFiles().writeOnce(Data(String(floor).utf8), to: directory.appending(path: "flash-oldest-\(floor)"))
+    }
+
+    @MainActor func finish(_ plan: StorageFreeingCoordinator.Plan,
+                observe: StorageFreeingCoordinator.ObserveBatch? = nil) async throws {
+        try await coordinator.perform(plan, readStatus: { [self] in try status(oldest: writes == 0 ? 10 : plan.upTo + 1) },
+            write: { [self] in try submit($0, $1) }, observeBatch: observe ?? { [self] after in try batch(oldest: after.state.oldest) })
+    }
+}
+
+@MainActor
+final class PhoneStorageTests: XCTestCase {
+    func testAgeFloorMarginTrialCapAndLegacyReadback() async throws {
+        let r = try PhoneRig(newest: 109, margin: 64)
+        XCTAssertEqual(PhoneStoragePolicy(minimumAge: 0).minimumAge, 21_600)
+        assertNilValue(try await r.coordinator.planAfterSync(r.batch()))
+        r.elapsed = 86_340
+        r.wallJump = 172_800
+        assertNilValue(try await r.coordinator.planAfterSync(r.batch(), supervisedTrial: true))
+        r.wallJump = 0
+        r.elapsed = 86_400
+        assertNilValue(try await r.coordinator.planAfterSync(r.batch()))
+        let trial = try requiredPlan(try await r.coordinator.planAfterSync(r.batch(), supervisedTrial: true))
+        XCTAssertEqual(trial.upTo, 41) // exactly 32, keeping 68 newer
+        try await r.finish(trial)
+        XCTAssertTrue(r.coordinator.automaticEnabled)
+        let automatic = try requiredPlan(try await r.coordinator.planAfterSync(r.batch(oldest: 42)))
+        XCTAssertEqual(automatic.upTo, 45) // retain newest 64
+        var reads = 0
+        try await r.coordinator.perform(automatic, readStatus: {
+            reads += 1
+            return try r.status(oldest: reads == 1 ? 42 : 46)
+        }, write: { token, status in try r.submit(token, status) }, observeBatch: { _ in throw StorageFreeingError.unexpectedBatch })
+        XCTAssertEqual(r.writes, 2)
+        XCTAssertFalse(r.coordinator.needsReconciliation)
+        do { _ = try await r.coordinator.planAfterSync(r.batch(oldest: 42)); XCTFail("Unsafe batch accepted") } catch {}
+        XCTAssertFalse(r.coordinator.hasPassedTrial)
+    }
+
+    func testGapsEvidenceFailedDecodeIdentityAndSecondCopyBlock() async throws {
+        let gap = try PhoneRig(omit: 11)
+        do { _ = try await gap.coordinator.planAfterSync(gap.batch(), supervisedTrial: true); XCTFail("Unsafe batch accepted") } catch {}
+        let bad = try PhoneRig()
+        bad.decodeAllowed = false
+        do { _ = try await bad.coordinator.planAfterSync(bad.batch(), supervisedTrial: true); XCTFail("Unsafe batch accepted") } catch {}
+        for folder in ["conflicts", "unverified", "recovery/pending"] {
+            let r = try PhoneRig()
+            let plan = try await r.plan()
+            try LocalFiles().writeOnce(Data([1]), to: r.root.appending(path: folder + "/bytes"))
+            do { try await r.finish(plan); XCTFail("evidence allowed a write") } catch {}
+            XCTAssertEqual(r.writes, 0)
+        }
+        let copy = try PhoneRig(secondCopy: true)
+        let plan = try await copy.plan()
+        let file = try XCTUnwrap(copy.archive.entries.first).rawPath
+        try Data([1]).write(to: XCTUnwrap(copy.backup).appending(path: file))
+        do { try await copy.finish(plan); XCTFail("damaged copy allowed a write") } catch {}
+        XCTAssertEqual(copy.writes, 0)
+        XCTAssertEqual(copy.archive.state, .faulted(.integrity))
+    }
+
+    func testPoisonedOrIncompleteBatchCannotEstablishEligibility() async throws {
+        let r = try PhoneRig()
+        let encrypted = Wire.bytes(13, Data(repeating: 0xa1, count: 100))
+        let unknown = Wire.bytes(17, Data([1]))
+        let cases = [
+            Data([0xff]), Wire.integer(2, 7),
+            Wire.bytes(2, synthetic(10, session: 42)),
+            Wire.bytes(2, synthetic(10) + unknown),
+            Wire.bytes(2, Wire.integer(2, 7) + Wire.integer(5, 10) +
+                       Wire.bytes(6, Wire.integer(1, 100) + Wire.bytes(3, Wire.bytes(2, encrypted))))
+        ]
+        for payload in cases {
+            var batch = StorageFreeingBatch(scope: r.scope, connection: r.connection)
+            batch.receive(Wire.bytes(2, synthetic(10)))
+            batch.receive(payload)
+            XCTAssertThrowsError(try batch.finish(r.status()))
+            do { _ = try await r.coordinator.planAfterSync(batch, supervisedTrial: true); XCTFail("Unsafe batch accepted") } catch {}
+        }
+        do { _ = try await r.coordinator.planAfterSync(r.batch(pages: [10, 11, 13]), supervisedTrial: true); XCTFail("Unsafe batch accepted") } catch {}
+        XCTAssertEqual(r.writes, 0)
+    }
+
+    func testAmbiguousSubmissionAndReconciliationCannotClearAnomalyLock() async throws {
+        let r = try PhoneRig()
+        let plan = try await r.plan()
+        do {
+            try await r.coordinator.perform(plan, readStatus: { try r.status() }, write: {
+                try r.submit($0, $1)
+                throw CoreError.storageFailure
+            }, observeBatch: { _ in try r.batch() })
+            XCTFail("ambiguous submission")
+        } catch {}
+        XCTAssertTrue(r.coordinator.needsReconciliation)
+        try await r.coordinator.reconcile(readStatus: { try r.status(oldest: 12) }, observeBatch: { _ in try r.batch(oldest: 12) })
+        XCTAssertFalse(r.coordinator.hasPassedTrial)
+        XCTAssertThrowsError(try r.coordinator.setAutomatic(true))
+        XCTAssertEqual(r.writes, 1)
+    }
+
+    func testRestoredPageStartsNewAgeAndArchiveFaultBlocksIssuedPlan() async throws {
+        let r = try PhoneRig()
+        _ = try await r.plan()
+        let entry = try XCTUnwrap(r.archive.committedEntry(scope: r.scope, index: 10))
+        try FileManager.default.removeItem(at: r.root.appending(path: entry.rawPath))
+        try r.archive.verifyOrRestorePrimary(synthetic(10), for: entry)
+        assertNilValue(try await r.coordinator.planAfterSync(r.batch(), supervisedTrial: true))
+        r.elapsed += 86_400
+        let plan = try requiredPlan(try await r.coordinator.planAfterSync(r.batch(), supervisedTrial: true))
+        XCTAssertThrowsError(try r.archive.capture(storageBuffer: Data([3]), scope: r.scope, index: 10, day: "2026-12-02"))
+        do { try await r.finish(plan); XCTFail("faulted archive submitted") } catch {}
+        XCTAssertEqual(r.writes, 0)
+    }
+
+    func testFreshStatusScopeCorrelationWindowAndKillSwitch() async throws {
+        for kind in ["session", "epoch", "connection", "shrink", "outside", "reuse", "kill"] {
+            let r = try PhoneRig()
+            let plan = try await r.plan()
+            let old = try r.status()
+            do {
+                try await r.coordinator.perform(plan, readStatus: {
+                    switch kind {
+                    case "session": return try r.status(scope: PageScope(device: "synthetic", session: 8, epoch: "keeper"))
+                    case "epoch": return try r.status(scope: PageScope(device: "synthetic", session: 7, epoch: "different"))
+                    case "connection": return try r.status(connection: UUID())
+                    case "shrink": return try r.status(newest: 12)
+                    case "outside": return try r.status(oldest: 12)
+                    case "reuse": return old
+                    default: try r.coordinator.setAutomatic(false); return try r.status()
+                    }
+                }, write: { try r.submit($0, $1) }, observeBatch: { _ in throw StorageFreeingError.unexpectedBatch })
+                XCTFail(kind)
+            } catch {}
+            XCTAssertEqual(r.writes, 0, kind)
+        }
+    }
+
+    func testTokenOneUseScopedRevokedAndExpired() async throws {
+        let r = try PhoneRig()
+        let plan = try await r.plan()
+        var retained: AckBoundary.Token?
+        try await r.coordinator.perform(plan, readStatus: { try r.status(oldest: r.writes == 0 ? 10 : 12) }, write: { token, status in
+            retained = token
+            try r.submit(token, status)
+            XCTAssertThrowsError(try r.submit(token, status))
+        }, observeBatch: { after in try r.batch(oldest: after.state.oldest) })
+        XCTAssertThrowsError(try r.submit(XCTUnwrap(retained), r.status()))
+        for mode in ["expired", "wrong scope", "wrong connection", "revoked", "diagnostic"] {
+            let grant = AckBoundary.Grant(connection: r.connection, expires: .now.advanced(by: .seconds(mode == "expired" ? -1 : 5)))
+            let boundary = AckBoundary.evaluate(scope: r.scope, oldest: 10, newest: 11, checkpoint: nil, issueToken: true,
+                                                grant: mode == "diagnostic" ? nil : grant) { _ in nil }
+            let token = try XCTUnwrap(boundary.token)
+            if mode == "revoked" { token.revoke() }
+            let scope = mode == "wrong scope" ? try PageScope(device: "other", session: 7, epoch: "keeper") : r.scope
+            XCTAssertThrowsError(try CommandPolicy.ack(token, scope: scope, connection: mode == "wrong connection" ? UUID() : r.connection,
+                                                      index: 1) { _ in XCTFail(mode) })
+        }
+        try r.coordinator.setAutomatic(false)
+        XCTAssertFalse(r.coordinator.automaticEnabled)
+        r.backupAllowed = false
+        XCTAssertThrowsError(try r.coordinator.setAutomatic(true))
+        r.backupAllowed = true
+        try r.coordinator.setAutomatic(true)
+        XCTAssertTrue(r.coordinator.automaticEnabled)
+    }
+
+    func testFailedKillSwitchSaveRevokesOlderEnabledStateAcrossRelaunch() async throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        do {
+            let r = try PhoneRig(directory: directory)
+            try await r.finish(r.plan())
+            XCTAssertTrue(r.coordinator.automaticEnabled)
+            let state = r.root.appending(path: "storage-freeing/state.json")
+            let saved = directory.appending(path: "last-good-state")
+            try FileManager.default.moveItem(at: state, to: saved)
+            try FileManager.default.createDirectory(at: state, withIntermediateDirectories: false)
+            XCTAssertThrowsError(try r.coordinator.setAutomatic(false))
+            XCTAssertFalse(r.coordinator.automaticEnabled)
+            try FileManager.default.removeItem(at: state)
+            try FileManager.default.moveItem(at: saved, to: state)
+        }
+        let reopened = try PhoneRig(directory: directory, load: true)
+        XCTAssertFalse(reopened.coordinator.automaticEnabled)
+        XCTAssertFalse(reopened.coordinator.hasPassedTrial)
+        XCTAssertThrowsError(try reopened.coordinator.setAutomatic(true))
+    }
+
+    func testPostWriteAnomaliesPersistEvidenceAndRequireNewTrial() async throws {
+        for kind in ["redelivery", "missing", "free"] {
+            let r = try PhoneRig()
+            let plan = try await r.plan()
+            do {
+                try await r.coordinator.perform(plan, readStatus: {
+                    if r.writes == 0 { return try r.status() }
+                    if kind == "free" {
+                        // Counter delta disagrees with the reported storage window.
+                        return try r.status(oldest: 12, freeDelta: 1)
+                    }
+                    return try r.status(oldest: 12)
+                }, write: { try r.submit($0, $1) }, observeBatch: { _ in
+                    try r.batch(oldest: 12, pages: kind == "redelivery" ? [11, 12, 13] : [13])
+                })
+                XCTFail(kind)
+            } catch {}
+            XCTAssertFalse(r.coordinator.automaticEnabled)
+            XCTAssertFalse(r.notices.isEmpty)
+            if r.coordinator.needsReconciliation {
+                do { try await r.coordinator.reconcile(readStatus: { try r.status() }, observeBatch: { _ in try r.batch() }); XCTFail() }
+                catch {}
+            }
+            XCTAssertFalse(r.coordinator.needsReconciliation)
+            XCTAssertFalse(r.coordinator.hasPassedTrial)
+            XCTAssertThrowsError(try r.coordinator.setAutomatic(true))
+            XCTAssertEqual(r.writes, 1)
+            let evidence = try FileManager.default.contentsOfDirectory(atPath: r.root.appending(path: "storage-freeing").path)
+            XCTAssertTrue(evidence.contains { UUID(uuidString: String($0.dropLast(5))) != nil })
+        }
+    }
+
+    #if os(Linux)
+    func testSIGKILLBeforeWriteAfterWriteAndAfterConfirmation() async throws {
+        for stage in ["before-write", "after-write", "during-observation", "after-confirm"] {
+            let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+            defer { try? FileManager.default.removeItem(at: directory) }
+            let child = Process()
+            child.executableURL = URL(fileURLWithPath: CommandLine.arguments[0])
+            child.arguments = ["PendantCoreTests.PhoneStorageTests/testCrashProcess"]
+            child.environment = ["PHONE_TEST_DIR": directory.path, "PHONE_TEST_STAGE": stage]
+            try child.run()
+            child.waitUntilExit()
+            XCTAssertEqual(child.terminationReason, .uncaughtSignal)
+            XCTAssertEqual(child.terminationStatus, SIGKILL)
+            let r = try PhoneRig(directory: directory, load: true)
+            let floor: UInt32 = FileManager.default.fileExists(atPath: directory.appending(path: "flash-oldest-12").path) ? 12 : 10
+            XCTAssertEqual(floor, stage == "before-write" ? 10 : 12)
+            XCTAssertEqual(r.coordinator.needsReconciliation, stage != "after-confirm")
+            var reads = 0
+            do {
+                try await r.coordinator.reconcile(readStatus: { reads += 1; return try r.status(oldest: floor) },
+                    observeBatch: { _ in try r.batch(oldest: floor) })
+                XCTAssertFalse(["before-write", "during-observation"].contains(stage))
+            } catch { XCTAssertTrue(["before-write", "during-observation"].contains(stage)) }
+            XCTAssertEqual(reads, stage == "after-confirm" ? 0 : 1)
+            XCTAssertFalse(r.coordinator.needsReconciliation)
+            XCTAssertEqual(r.coordinator.automaticEnabled, ["after-write", "after-confirm"].contains(stage))
+            XCTAssertEqual(r.writes, 0)
+        }
+    }
+
+    func testCrashProcess() async throws {
+        let env = ProcessInfo.processInfo.environment
+        guard let path = env["PHONE_TEST_DIR"], let stage = env["PHONE_TEST_STAGE"] else {
+            throw XCTSkip("Only the process-kill parent invokes the crash helper")
+        }
+        let r = try PhoneRig(directory: URL(fileURLWithPath: path))
+        let plan = try await r.plan()
+        try await r.coordinator.perform(plan, readStatus: { try r.status(oldest: r.writes == 0 ? 10 : 12) }, write: { token, status in
+            if stage == "before-write" { _ = kill(getpid(), SIGKILL) }
+            try r.submit(token, status)
+            if stage == "after-write" { _ = kill(getpid(), SIGKILL) }
+        }, observeBatch: { _ in
+            if stage == "during-observation" { _ = kill(getpid(), SIGKILL) }
+            return try r.batch(oldest: 12)
+        })
+        if stage == "after-confirm" { _ = kill(getpid(), SIGKILL) }
+        XCTFail("Missed kill point")
+    }
+    #endif
+}
