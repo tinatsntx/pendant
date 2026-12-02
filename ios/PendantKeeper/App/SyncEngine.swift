@@ -662,9 +662,10 @@ final class SyncEngine {
             self.maintenanceProgress = nil
             let success: Bool
             switch result {
-            case .success:
+            case .success(let hold):
                 success = !progress.isCancelled
-                self.maintenanceProblem = nil
+                // A held offload is not a failure, but the owner sees why pages stay on the phone.
+                self.maintenanceProblem = hold
             case .failure(let error):
                 success = false
                 self.maintenanceProblem = error.localizedDescription

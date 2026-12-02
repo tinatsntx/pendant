@@ -15,6 +15,7 @@ public final class StorageFreeingCoordinator {
         fileprivate let id: UUID
         fileprivate let status: StorageFreeingStatus
         fileprivate let hashes: [UInt32: String]
+        fileprivate let scopes: [UInt32: PageScope]
     }
 
     struct Intent: Codable, Equatable {
@@ -30,6 +31,9 @@ public final class StorageFreeingCoordinator {
         let total: UInt64
         let trial: Bool
         let suffix: [UInt32: String]
+        /// Every recording session whose pages lie in oldest...upTo. Absent in older journals,
+        /// whose windows held only `scope.session`.
+        var sessions: [UInt32]? = nil
     }
 
     struct State: Codable {
@@ -40,6 +44,11 @@ public final class StorageFreeingCoordinator {
         var inhibitedAttempt: UUID?
         var observingTrial: UUID?
         var message: String?
+        /// Oldest index of the latest complete, correlated window from each recorder.
+        /// Lower indices are no longer on that Pendant. Optional for older journals.
+        var pendantOldest: [PendantRecorder: UInt32]? = nil
+        /// Unconfirmed outcomes settled by a later complete window from the same recorder.
+        var reconciled: [UUID]? = nil
     }
 
     struct Outcome: Codable {
@@ -197,7 +206,9 @@ public final class StorageFreeingCoordinator {
                 throw StorageFreeingError.needsTrial
             }
             try prepareBackup()
-            try archive.verifyPhoneCopiesForEnabling(confirmedThrough: state.confirmedThrough)
+            try archive.verifyPhoneCopiesForEnabling(confirmedThrough: state.confirmedThrough,
+                                                     pendantOldest: state.pendantOldest ?? [:],
+                                                     enabling: PendantRecorder(device: device, epoch: epoch))
         }
         var next = state
         next.ownerEnabled = enabled
@@ -214,15 +225,20 @@ public final class StorageFreeingCoordinator {
         defer { busy = false }
         do {
             guard !batch.rejected, let status = batch.stopped else { throw StorageFreeingError.unexpectedBatch }
-            if let prior = state.confirmedThrough[status.scope],
-               status.state.oldest <= prior || batch.hashes.keys.contains(where: { $0 <= prior }) {
-                throw StorageFreeingError.priorBoundary(prior)
+            let scopes = try batch.pageScopes()
+            // Each session scope keeps its own confirmed boundary. None may be redelivered.
+            for scope in Set(scopes.values).union([status.scope]) {
+                if let prior = state.confirmedThrough[scope],
+                   status.state.oldest <= prior || scopes.contains(where: { $0.value == scope && $0.key <= prior }) {
+                    throw StorageFreeingError.priorBoundary(prior)
+                }
             }
             try prepareBackup()
             let window = status.state
             guard UInt64(batch.hashes.count) == UInt64(window.newest - window.oldest) + 1 else {
                 throw StorageFreeingError.unexpectedBatch
             }
+            try recordWindow(status)
             var firstYoung: UInt32?
             var cursor = window.oldest
             while true {
@@ -231,7 +247,7 @@ public final class StorageFreeingCoordinator {
                 try Task.checkCancellation()
                 guard offered == ticket else { throw CancellationError() }
                 let end = cursor + min(3, window.newest - cursor)
-                let young = try archive.verifyPhoneSlice(cursor...end, status: status, hashes: batch.hashes,
+                let young = try archive.verifyPhoneSlice(cursor...end, scopes: scopes, hashes: batch.hashes,
                                                          policy: policy, date: date, uptime: uptime, decode: decode)
                 firstYoung = firstYoung ?? young
                 if end == window.newest { break }
@@ -241,7 +257,7 @@ public final class StorageFreeingCoordinator {
                   trial || automaticEnabled(for: status.scope) else { return nil }
             let matureThrough = firstYoung.map { $0 - 1 } ?? window.newest
             let through = min(matureThrough, window.newest - policy.margin, window.oldest + (trial ? 31 : 127))
-            let plan = Plan(upTo: through, trial: trial, id: ticket, status: status, hashes: batch.hashes)
+            let plan = Plan(upTo: through, trial: trial, id: ticket, status: status, hashes: batch.hashes, scopes: scopes)
             offered = plan.id
             return plan
         } catch is CancellationError {
@@ -251,6 +267,28 @@ public final class StorageFreeingCoordinator {
             try lockForReview(error)
             throw error
         }
+    }
+
+    /// A complete, gap-free window ended by a correlated OFF status is the recorder's current
+    /// storage. Record its oldest index, and settle earlier unconfirmed outcomes for that recorder:
+    /// whatever their write did, this window now shows what the Pendant holds. Settling an outcome
+    /// releases only its iCloud offload hold. Freeing stays locked until another supervised trial.
+    private func recordWindow(_ status: StorageFreeingStatus) throws {
+        let recorder = PendantRecorder(status.scope)
+        var next = state
+        var oldest = next.pendantOldest ?? [:]
+        oldest[recorder] = status.state.oldest
+        next.pendantOldest = oldest
+        var reconciled = next.reconciled ?? []
+        // A damaged or unreadable outcome stays held. Maintenance reports it.
+        if let journal = try? StorageFreeingJournalSnapshot(root: archive.root) {
+            for intent in journal.unconfirmed where PendantRecorder(intent.scope) == recorder && !reconciled.contains(intent.id) {
+                reconciled.append(intent.id)
+            }
+        }
+        next.reconciled = reconciled.isEmpty ? next.reconciled : reconciled
+        guard next.pendantOldest != state.pendantOldest || next.reconciled != state.reconciled else { return }
+        try save(next)
     }
 
     private func lockForReview(_ error: Error) throws {
@@ -302,10 +340,12 @@ public final class StorageFreeingCoordinator {
             try prepareBackup()
             try archive.requirePhoneArchiveHealthy()
             let before = latest.state
+            let freed = Set(plan.scopes.filter { $0.key <= plan.upTo }.map(\.value.session)).sorted()
             let intent = Intent(id: plan.id, scope: latest.scope, connection: latest.connection,
                                 statusRequestID: latest.requestID, time: date(), oldest: before.oldest,
                                 newest: before.newest, upTo: plan.upTo, free: before.freePages, total: before.totalPages,
-                                trial: plan.trial, suffix: plan.trial ? plan.hashes.filter { $0.key > plan.upTo } : [:])
+                                trial: plan.trial, suffix: plan.trial ? plan.hashes.filter { $0.key > plan.upTo } : [:],
+                                sessions: freed)
             var next = state
             next.pending = intent
             if plan.trial { next.qualified = nil }
@@ -317,7 +357,7 @@ public final class StorageFreeingCoordinator {
                 armed = true
             }
             guard armed, try local.read(armFile) == Self.armBytes else { throw StorageFreeingError.needsTrial }
-            try archive.reverifyBoundary(status: latest, hashes: plan.hashes, through: plan.upTo,
+            try archive.reverifyBoundary(status: latest, scopes: plan.scopes, hashes: plan.hashes, through: plan.upTo,
                                          expires: expires, policy: policy, date: date, uptime: uptime) { token in
                 try write(token, latest)
             }
@@ -419,6 +459,12 @@ public final class StorageFreeingCoordinator {
         next.pending = nil
         if outcome.confirmed {
             next.confirmedThrough[outcome.intent.scope] = outcome.intent.upTo
+            // One ACK frees the whole index prefix, including pages of earlier sessions.
+            let intent = outcome.intent
+            for session in intent.sessions ?? [] where session != intent.scope.session {
+                let freed = try PageScope(device: intent.scope.device, session: session, epoch: intent.scope.epoch)
+                next.confirmedThrough[freed] = intent.upTo
+            }
             if outcome.intent.trial && next.inhibitedAttempt != outcome.intent.id && armed {
                 next.qualified = outcome.intent.scope
             }

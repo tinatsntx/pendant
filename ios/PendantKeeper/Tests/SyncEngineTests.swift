@@ -259,8 +259,8 @@ private func scalar(_ field: UInt64, _ value: UInt64) -> Data { varint(field << 
 private func message(_ field: UInt64, _ value: Data) -> Data { varint(field << 3 | 2) + varint(UInt64(value.count)) + value }
 
 private func status(oldest: UInt32, newest: UInt32, request: UInt32?, mode: UInt64? = 0, hasAllFields: Bool? = true,
-                    free: UInt64 = 1_000, total: UInt64 = 100_000) -> Data {
-    let storage = scalar(1, UInt64(oldest)) + scalar(2, UInt64(newest)) + scalar(3, 3) + scalar(4, free) + scalar(5, total)
+                    free: UInt64 = 1_000, total: UInt64 = 100_000, session: UInt64 = 3) -> Data {
+    let storage = scalar(1, UInt64(oldest)) + scalar(2, UInt64(newest)) + scalar(3, session) + scalar(4, free) + scalar(5, total)
     var content = message(5, storage)
     if let mode { content += scalar(6, mode) }
     if let hasAllFields { content += scalar(8, hasAllFields ? 1 : 0) }
@@ -2000,6 +2000,9 @@ private final class StorageSyncFixture {
     let h: Harness
     var writes: [UInt32] = []
     let high: UInt32 = 100
+    /// The recorder's current session, and the session carried by each delivered page.
+    var session: UInt32 = 3
+    var pageSession: (UInt32) -> UInt32 = { _ in 3 }
 
     init(root: URL? = nil, work: any ArchiveWork = ImmediateWork()) throws {
         h = try Harness(root: root, work: work, services: AutomationSpy())
@@ -2013,7 +2016,7 @@ private final class StorageSyncFixture {
             guard let self, let generation = h.radio.generation, let recorder = h.radio.connects.last else {
                 throw StorageFreeingError.wrongConnection
             }
-            let scope = try PageScope(device: recorder.uuidString, session: 3, epoch: KeeperArchive.epoch)
+            let scope = try PageScope(device: recorder.uuidString, session: self.session, epoch: KeeperArchive.epoch)
             try KeeperWriteBoundary.send(token, scope: scope, connection: generation, index: 123) { packet in
                 XCTAssertThrowsError(try KeeperWriteBoundary.send(packet, index: 123) { _ in XCTFail("Raw ACK escaped") })
                 writes.append(token.upTo)
@@ -2042,7 +2045,7 @@ private final class StorageSyncFixture {
         let id = request ?? UInt32(h.radio.commands.count)
         let upper = newest ?? high
         h.radio.send(.payload(status(oldest: oldest, newest: upper, request: id,
-                                     free: 1024 - UInt64(upper - oldest + 1), total: 1024)))
+                                     free: 1024 - UInt64(upper - oldest + 1), total: 1024, session: UInt64(session))))
     }
 
     func connect(_ recorder: UUID = device) {
@@ -2061,7 +2064,7 @@ private final class StorageSyncFixture {
         let pages = (oldest...(deliveredThrough ?? high)).map { index in
             let packet = Data([0xb8]) + Data(repeating: UInt8(index), count: 39)
             let audio = message(3, scalar(1, 0) + message(2, message(4, packet) + scalar(11, 1)))
-            return scalar(2, 3) + scalar(4, UInt64(index)) + scalar(5, UInt64(index))
+            return scalar(2, UInt64(pageSession(index))) + scalar(4, UInt64(index)) + scalar(5, UInt64(index))
                 + message(6, scalar(1, 1_750_000_000_000) + audio)
         }
         h.radio.send(.payload(notification(pages)))
@@ -2149,6 +2152,34 @@ final class StorageSyncIntegrationTests: XCTestCase, @unchecked Sendable {
         XCTAssertFalse(engine.ownerWantsStorageFreeing)
         engine.setAutomaticStorageFreeing(true)
         XCTAssertTrue(engine.ownerWantsStorageFreeing)
+        XCTAssertEqual(f.writes, [32])
+    }
+
+    // Audit 62c73a2: after the recorder starts session 4, its status window still begins with
+    // session-3 pages. The supervised trial must pass and free across that boundary.
+    func testTrialPassesWhenWindowStillHoldsTheEarlierSession() async throws {
+        let f = try StorageSyncFixture()
+        defer { f.h.close(); try? FileManager.default.removeItem(at: f.h.root) }
+        let engine = f.h.engine
+        try await f.initialSync() // session-3 pages 1–100, now mature
+        f.session = 4
+        f.pageSession = { $0 <= 100 ? 3 : 4 }
+        engine.startStorageTrial()
+        f.connect()
+        f.reply(oldest: 1, newest: 110)
+        f.deliverAndStop(oldest: 1, deliveredThrough: 110, stopNewest: 110)
+        let pre = try await f.waitForGET(after: f.h.radio.commands.count)
+        f.h.radio.send(.statusWritten(pre))
+        f.reply(oldest: 1, newest: 110)
+        try await f.until("trial submission across sessions") { f.writes == [32] }
+        f.h.radio.send(.storageFreeWritten)
+        let post = try await f.waitForGET(after: Int(pre))
+        f.h.radio.send(.statusWritten(post))
+        f.reply(oldest: 33, newest: 110)
+        try await f.until("trial observation") { engine.phase == .receiving }
+        f.deliverAndStop(oldest: 33, deliveredThrough: 110, stopNewest: 110)
+        try await f.until("qualified across sessions") { engine.phase == .idle && engine.storageTrialPassed }
+        XCTAssertFalse(engine.storageFreeingNotice?.contains("locked") == true)
         XCTAssertEqual(f.writes, [32])
     }
 

@@ -235,4 +235,59 @@ final class StorageOffloadTests: XCTestCase {
         try maintenance.runMaintenance(deadline: .distantFuture)
         XCTAssertNotNil(try keeper.archive.offloadedPage(entry))
     }
+
+    private func writeJournal(_ value: [String: Any], name: String, in folder: URL) throws {
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let data = try JSONSerialization.data(withJSONObject: value)
+        let record = ["bytes": data.base64EncodedString(), "digest": archiveSHA256(data)]
+        try JSONEncoder().encode(record).write(to: folder.appending(path: name))
+    }
+
+    // Audit 62c73a2: production maintenance keeps every raw page the Pendant may still hold. The next
+    // sync would replay and restore it, restarting its verified age, so freeing could never start.
+    func testProductionOffloadWaitsUntilThePendantReleasesThePage() throws {
+        let root = try sandbox()
+        let keeper = try KeeperArchive(root: root.appending(path: "Archive"), protectedDataAvailable: true,
+                                       policy: Policy(), now: { Date(timeIntervalSince1970: 1_600_000_000) })
+        _ = try keeper.ingest(Data([16, 3, 40, 1, 50, 2, 8, 1]), device: UUID())
+        let entry = try XCTUnwrap(keeper.storageEntries.first)
+        let maintenance = KeeperStorageOffload(library: keeper, store: Drive(), requirePendantRelease: true,
+                                               journalAllowsRemoval: { _ in true })
+        try maintenance.runMaintenance(deadline: .distantFuture)
+        XCTAssertNil(try keeper.archive.offloadedPage(entry))
+        let folder = keeper.root.appending(path: "storage-freeing")
+        let recorder: [String: Any] = ["device": entry.scope.device, "epoch": entry.scope.epoch]
+        try writeJournal(["ownerEnabled": true, "pendantOldest": [recorder, entry.index]], name: "state.json", in: folder)
+        try maintenance.runMaintenance(deadline: .distantFuture)
+        XCTAssertNil(try keeper.archive.offloadedPage(entry))
+        try writeJournal(["ownerEnabled": true, "pendantOldest": [recorder, entry.index + 1]], name: "state.json", in: folder)
+        XCTAssertNil(try maintenance.runMaintenance(deadline: .distantFuture))
+        XCTAssertNotNil(try keeper.archive.offloadedPage(entry))
+    }
+
+    // Audit 62c73a2: an unconfirmed outcome is reported while it holds offload, and a later complete
+    // window from that recorder (recorded by the coordinator as reconciled) releases the hold.
+    func testReconciledUnconfirmedOutcomeReleasesTheReportedOffloadHold() throws {
+        let root = try sandbox()
+        let keeper = try KeeperArchive(root: root.appending(path: "Archive"), protectedDataAvailable: true,
+                                       policy: Policy(), now: { Date(timeIntervalSince1970: 1_600_000_000) })
+        _ = try keeper.ingest(Data([16, 3, 40, 1, 50, 2, 8, 1]), device: UUID())
+        let entry = try XCTUnwrap(keeper.storageEntries.first)
+        let maintenance = KeeperStorageOffload(library: keeper, store: Drive(), journalAllowsRemoval: { _ in true })
+        let folder = keeper.root.appending(path: "storage-freeing")
+        let id = UUID()
+        let intent: [String: Any] = ["id": id.uuidString, "oldest": 50, "newest": 90,
+                                     "scope": ["device": entry.scope.device, "session": entry.scope.session, "epoch": entry.scope.epoch]]
+        try writeJournal(["ownerEnabled": false], name: "state.json", in: folder)
+        try writeJournal(["intent": intent, "confirmed": false], name: id.uuidString + ".json", in: folder)
+        let notice = try maintenance.runMaintenance(deadline: .distantFuture)
+        XCTAssertNotNil(notice)
+        XCTAssertNil(try keeper.archive.offloadedPage(entry))
+        try writeJournal(["ownerEnabled": false, "reconciled": [UUID().uuidString]], name: "state.json", in: folder)
+        XCTAssertNotNil(try maintenance.runMaintenance(deadline: .distantFuture))
+        XCTAssertNil(try keeper.archive.offloadedPage(entry))
+        try writeJournal(["ownerEnabled": false, "reconciled": [id.uuidString]], name: "state.json", in: folder)
+        XCTAssertNil(try maintenance.runMaintenance(deadline: .distantFuture))
+        XCTAssertNotNil(try keeper.archive.offloadedPage(entry))
+    }
 }

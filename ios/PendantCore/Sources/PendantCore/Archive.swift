@@ -1277,16 +1277,25 @@ extension Archive {
         try ledger.validateSegmentLengths()
     }
 
-    func verifyPhoneCopiesForEnabling(confirmedThrough: [PageScope: UInt32]) throws {
+    /// Every page that could enter an automatic ACK for `recorder` needs its verified phone copy.
+    /// A Drive-only page with a valid uploaded receipt is omitted only when it cannot enter one:
+    /// - its exact scope and index are covered by a durably confirmed Keeper deletion,
+    /// - it lies below the oldest index of the recorder's latest complete correlated window, or
+    /// - it belongs to a different recorder or epoch than the one being enabled. A later trial
+    ///   on that recorder re-verifies every page of its own window.
+    func verifyPhoneCopiesForEnabling(confirmedThrough: [PageScope: UInt32],
+                                      pendantOldest: [PendantRecorder: UInt32] = [:],
+                                      enabling recorder: PendantRecorder? = nil) throws {
         lock.lock()
         defer { lock.unlock() }
         try requirePhoneArchiveHealthy()
         do {
             try forEachEntry { entry in
-                // Pages already confirmed removed on this exact recorder/session/epoch
-                // cannot enter another ACK. A valid Drive receipt explains their missing phone file.
-                if let prior = confirmedThrough[entry.scope], entry.index <= prior,
-                   try offloadedPage(entry) != nil { return }
+                let owner = PendantRecorder(entry.scope)
+                let offPendant = confirmedThrough[entry.scope].map { entry.index <= $0 } == true
+                    || pendantOldest[owner].map { entry.index < $0 } == true
+                    || recorder.map { $0 != owner } == true
+                if offPendant, try offloadedPage(entry) != nil { return }
                 _ = try readVerified(entry, in: root, using: local)
                 if backupRoot != nil, try !secondCopyVerified(entry, final: true) { throw CoreError.corruptLedger }
             }
@@ -1296,7 +1305,7 @@ extension Archive {
 
     /// Establishes age only on the first verified observation of these file incarnations.
     /// A restore/replacement starts a new delay, including on legacy captures without a stamp.
-    func verifyPhoneSlice(_ indices: ClosedRange<UInt32>, status: StorageFreeingStatus, hashes: [UInt32: String],
+    func verifyPhoneSlice(_ indices: ClosedRange<UInt32>, scopes: [UInt32: PageScope], hashes: [UInt32: String],
                           policy: PhoneStoragePolicy, date: () -> Date, uptime: () -> TimeInterval,
                           decode: (FlashPage) -> Bool) throws -> UInt32? {
         lock.lock()
@@ -1305,7 +1314,7 @@ extension Archive {
         var firstYoung: UInt32?
         do {
             for index in indices {
-                let mature = try checkPhoneIndex(index, scope: status.scope, hashes: hashes, policy: policy,
+                let mature = try checkPhoneIndex(index, scopes: scopes, hashes: hashes, policy: policy,
                                                  establishAge: true, date: date, uptime: uptime, decode: decode)
                 if !mature, firstYoung == nil { firstYoung = index }
             }
@@ -1315,9 +1324,11 @@ extension Archive {
         return firstYoung
     }
 
-    private func checkPhoneIndex(_ index: UInt32, scope: PageScope, hashes: [UInt32: String],
+    /// `scopes` binds each index to the session carried by its delivered bytes.
+    private func checkPhoneIndex(_ index: UInt32, scopes: [UInt32: PageScope], hashes: [UInt32: String],
                                  policy: PhoneStoragePolicy, establishAge: Bool, date: () -> Date,
                                  uptime: () -> TimeInterval, decode: (FlashPage) -> Bool) throws -> Bool {
+        guard let scope = scopes[index] else { throw StorageFreeingError.unexpectedBatch }
         guard let entry = try ledger?.entry(scope, index) else { throw StorageFreeingError.missingPage(index) }
         guard hashes[index] == entry.sha256 else { throw StorageFreeingError.unexpectedBatch }
         return try verifyPhonePage(entry, policy: policy, establishAge: establishAge,
@@ -1365,7 +1376,9 @@ extension Archive {
 
     /// Re-read the deletion prefix and retained margin under the capture writer lock. The callback
     /// must synchronously submit on its still-quiescent connection before it returns.
-    func reverifyBoundary(status: StorageFreeingStatus, hashes: [UInt32: String], through: UInt32,
+    /// The token stays bound to the live status scope that the radio owner checks. Each page
+    /// is re-read under its own session scope from the planned batch.
+    func reverifyBoundary(status: StorageFreeingStatus, scopes: [UInt32: PageScope], hashes: [UInt32: String], through: UInt32,
                           expires: ContinuousClock.Instant,
                           policy: PhoneStoragePolicy, date: () -> Date, uptime: () -> TimeInterval,
                           write: (AckBoundary.Token) throws -> Void) throws {
@@ -1376,7 +1389,10 @@ extension Archive {
         }
         try requirePhoneArchiveHealthy()
         guard status.state.newest - through >= policy.margin,
-              UInt64(hashes.count) == UInt64(status.state.newest - status.state.oldest) + 1 else {
+              UInt64(hashes.count) == UInt64(status.state.newest - status.state.oldest) + 1,
+              scopes.count == hashes.count,
+              scopes.values.allSatisfy({ PendantRecorder($0) == PendantRecorder(status.scope) && $0.session <= status.scope.session })
+        else {
             throw StorageFreeingError.changedWindow
         }
         let grant = AckBoundary.Grant(connection: status.connection, expires: min(expires, status.received.advanced(by: AckPlanner.statusLifetime)))
@@ -1384,7 +1400,7 @@ extension Archive {
         do {
             func recheck(_ index: UInt32) throws -> Bool {
                 try status.requireFresh(since: status.received)
-                return try checkPhoneIndex(index, scope: status.scope, hashes: hashes, policy: policy,
+                return try checkPhoneIndex(index, scopes: scopes, hashes: hashes, policy: policy,
                                     establishAge: false, date: date, uptime: uptime, decode: { _ in false })
             }
             // The complete batch was checked during planning. Check the retained margin

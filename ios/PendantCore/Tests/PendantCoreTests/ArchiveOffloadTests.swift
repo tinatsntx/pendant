@@ -166,4 +166,27 @@ final class ArchiveOffloadTests: XCTestCase {
         XCTAssertThrowsError(try f.archive.verifiedPrimary(f.entry)) { XCTAssertEqual($0 as? ArchiveOffloadError, .changedCopy) }
         XCTAssertEqual(f.archive.state, .ready)
     }
+
+    // Audit 62c73a2: a Drive-only page with a valid receipt may stand in for the phone copy
+    // only when it cannot enter an ACK on the recorder being enabled.
+    func testReenablingOmitsOnlyDriveOnlyPagesOffTheEnabledPendant() throws {
+        let f = try Fixture(self)
+        f.drive.uploaded = true
+        XCTAssertEqual(try f.run(), .offloaded)
+        let recorder = PendantRecorder(f.scope)
+        XCTAssertThrowsError(try f.archive.verifyPhoneCopiesForEnabling(confirmedThrough: [:], pendantOldest: [recorder: 1],
+                                                                        enabling: recorder)) {
+            XCTAssertEqual($0 as? ArchiveOffloadError, .phoneCopyRequired(1))
+        }
+        try f.archive.verifyPhoneCopiesForEnabling(confirmedThrough: [:], pendantOldest: [recorder: 2], enabling: recorder)
+        let other = PendantRecorder(device: "other", epoch: f.scope.epoch)
+        try f.archive.verifyPhoneCopiesForEnabling(confirmedThrough: [:], pendantOldest: [other: 2], enabling: other)
+        XCTAssertThrowsError(try f.archive.verifyPhoneCopiesForEnabling(confirmedThrough: [:], pendantOldest: [other: 2],
+                                                                        enabling: recorder))
+        // An unreadable receipt cannot stand in for the phone copy.
+        let receipt = f.root.appendingPathComponent("offload-index/" + f.entry.rawPath + ".json")
+        try FileManager.default.removeItem(at: receipt)
+        try Data("{}".utf8).write(to: receipt)
+        XCTAssertThrowsError(try f.archive.verifyPhoneCopiesForEnabling(confirmedThrough: [:], enabling: other))
+    }
 }
