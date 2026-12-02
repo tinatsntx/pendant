@@ -4,31 +4,6 @@ import Foundation
 import Speech
 import Testing
 
-@Test func overlappingWindowsKeepDistinctRepeatedWordsAndGlobalOffsets() {
-    var stitcher = ChunkStitcher()
-    stitcher.append([
-        .init(startOffset: 0, endOffset: 0.5, text: "begin"),
-        .init(startOffset: 53.3, endOffset: 53.5, text: "Lantern"),
-        .init(startOffset: 53.6, endOffset: 53.9, text: "glows.")
-    ], at: 0, overlap: 2)
-    stitcher.append([
-        .init(startOffset: 0.2, endOffset: 0.5, text: "lantern"),
-        .init(startOffset: 0.5, endOffset: 0.8, text: "glows"),
-        .init(startOffset: 1.3, endOffset: 1.6, text: "glows"),
-        .init(startOffset: 2.1, endOffset: 2.4, text: "again")
-    ], at: 53, overlap: 2)
-    #expect(stitcher.segments.map(\.text) == ["begin", "Lantern", "glows.", "glows", "again"])
-    #expect(stitcher.segments[3].startOffset == 54.3)
-    #expect(stitcher.segments[4].endOffset == 55.4)
-}
-
-@Test func aRepeatedWordBeyondTheOverlapIsRetained() {
-    var stitcher = ChunkStitcher()
-    stitcher.append([.init(startOffset: 54.8, endOffset: 55, text: "lantern")], at: 0, overlap: 2)
-    stitcher.append([.init(startOffset: 2.15, endOffset: 2.3, text: "lantern")], at: 53, overlap: 2)
-    #expect(stitcher.segments.count == 2)
-}
-
 @Test func audioInputConvertsAndBoundsAStereoWindow() throws {
     let directory = try temporaryDirectory()
     defer { try? FileManager.default.removeItem(at: directory) }

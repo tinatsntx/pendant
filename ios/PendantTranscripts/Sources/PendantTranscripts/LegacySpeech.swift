@@ -32,7 +32,7 @@ enum LegacySpeech {
             if end == length { break }
             start += stepFrames
         }
-        return stitched.segments.sorted { $0.startOffset < $1.startOffset }.passages(separator: " ")
+        return stitched.segments.passages(separator: " ")
     }
 
     private static func recognize(
