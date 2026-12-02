@@ -9,6 +9,7 @@ public actor TranscriptStore {
     private let database: URL
     private let projectionStamp: URL
     private let stampContents: Data
+    private let queueStatusFile: URL
     private let dayFormat: DateFormatter
     private let timeFormat: DateFormatter
 
@@ -18,7 +19,8 @@ public actor TranscriptStore {
         markdown = directory.appending(path: "transcripts", directoryHint: .isDirectory)
         database = directory.appending(path: "transcript-search.sqlite3")
         projectionStamp = directory.appending(path: ".transcript-projections")
-        stampContents = Data(("1 " + timeZone.identifier).utf8)
+        stampContents = Data(("2 " + timeZone.identifier).utf8)
+        queueStatusFile = directory.appending(path: "auto-transcription.json")
         dayFormat = Self.formatter("yyyy-MM-dd", timeZone: timeZone)
         timeFormat = Self.formatter("HH:mm:ss", timeZone: timeZone)
         try FileManager.default.createDirectory(at: records, withIntermediateDirectories: true)
@@ -34,7 +36,8 @@ public actor TranscriptStore {
     /// Resolve audio offsets through the recording's timeline and persist the resulting dates
     /// in JSON, so later saves, rebuilds and time-zone changes can regenerate daily exports.
     @discardableResult
-    public func save(_ input: Transcript, wallClockAt: (@Sendable (TimeInterval) -> Date)?) throws -> Transcript {
+    public func save(_ input: Transcript, sourceRevision: RecordingRevision? = nil,
+                     wallClockAt: (@Sendable (TimeInterval) -> Date)?) throws -> Transcript {
         try Task.checkCancellation()
         guard !input.recordingID.isEmpty, input.recordingStart.timeIntervalSinceReferenceDate.isFinite,
               input.segments.allSatisfy({
@@ -43,7 +46,8 @@ public actor TranscriptStore {
               }) else {
             throw CocoaError(.fileWriteInapplicableStringEncoding)
         }
-        let transcript = try wallClockAt.map { try input.mappingWallClock($0) } ?? input
+        var transcript = try wallClockAt.map { try input.mappingWallClock($0) } ?? input
+        if let sourceRevision { transcript.sourceRevision = sourceRevision }
         let data = try JSONEncoder().encode(transcript)
         try ensureProjections()
         let index = try TranscriptIndex(url: database)
@@ -71,6 +75,30 @@ public actor TranscriptStore {
         } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
             return nil
         }
+    }
+
+    func indexedRevisions() throws -> [String: RecordingRevision] {
+        try ensureProjections()
+        return try TranscriptIndex(url: database).revisions()
+    }
+
+    public func autoTranscriptionStatus() throws -> AutoTranscriptionStatus {
+        do {
+            return try JSONDecoder().decode(AutoTranscriptionStatus.self, from: Data(contentsOf: queueStatusFile))
+        } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
+            return AutoTranscriptionStatus()
+        }
+    }
+
+    func saveStatus(_ status: AutoTranscriptionStatus) throws {
+        try JSONEncoder().encode(status).write(to: queueStatusFile, options: .atomic)
+    }
+
+    func updateQueuedCount(_ count: Int) throws {
+        var status = try autoTranscriptionStatus()
+        guard status.queuedCount != count else { return }
+        status.queuedCount = count
+        try saveStatus(status)
     }
 
     /// Searches consecutive words as a literal phrase, case- and diacritic-insensitively.

@@ -11,6 +11,8 @@ public struct Transcript: Codable, Equatable, Sendable {
     public private(set) var segments: [TranscriptSegment]
     public let engine: Engine
     public let localeIdentifier: String
+    /// Absent from older transcripts and from saves without a source snapshot.
+    public internal(set) var sourceRevision: RecordingRevision?
 
     public init(
         recordingID: String,
@@ -65,7 +67,7 @@ public enum TranscriptionResult: Sendable {
 }
 
 public protocol Transcriber: Sendable {
-    /// Call from an explicit transcription action. Progress is a fraction in 0...1.
+    /// Progress is a fraction in 0...1.
     /// Implementations can call progress off the main actor. Cancellation throws CancellationError.
     func transcribe(
         audioURL: URL,

@@ -8,6 +8,7 @@ public struct TranscribeButton: View {
     private let recordingStart: Date
     private let transcriber: any Transcriber
     private let store: TranscriptStore
+    private let sourceRevision: RecordingRevision?
     private let wallClockAt: (@Sendable (TimeInterval) -> Date)?
     private let onSaved: (Transcript) -> Void
 
@@ -24,6 +25,7 @@ public struct TranscribeButton: View {
         recordingStart: Date,
         transcriber: any Transcriber = OnDeviceTranscriber(),
         store: TranscriptStore,
+        sourceRevision: RecordingRevision? = nil,
         wallClockAt: (@Sendable (TimeInterval) -> Date)? = nil,
         onSaved: @escaping (Transcript) -> Void
     ) {
@@ -33,6 +35,7 @@ public struct TranscribeButton: View {
         self.recordingStart = recordingStart
         self.transcriber = transcriber
         self.store = store
+        self.sourceRevision = sourceRevision
         self.wallClockAt = wallClockAt
         self.onSaved = onSaved
     }
@@ -41,6 +44,7 @@ public struct TranscribeButton: View {
     public init(
         recordingID: String, recordingStart: Date,
         transcriber: any Transcriber = OnDeviceTranscriber(), store: TranscriptStore,
+        sourceRevision: RecordingRevision? = nil,
         wallClockAt: (@Sendable (TimeInterval) -> Date)? = nil,
         prepareAudio: @escaping () async throws -> URL, onSaved: @escaping (Transcript) -> Void
     ) {
@@ -50,6 +54,7 @@ public struct TranscribeButton: View {
         self.recordingStart = recordingStart
         self.transcriber = transcriber
         self.store = store
+        self.sourceRevision = sourceRevision
         self.wallClockAt = wallClockAt
         self.onSaved = onSaved
     }
@@ -123,7 +128,7 @@ public struct TranscribeButton: View {
                 try Task.checkCancellation()
                 switch result {
                 case .transcribed(let transcript):
-                    let saved = try await store.save(transcript, wallClockAt: wallClockAt)
+                    let saved = try await store.save(transcript, sourceRevision: sourceRevision, wallClockAt: wallClockAt)
                     if operation == id { onSaved(saved) }
                 case .unavailable(let reason):
                     message = reason

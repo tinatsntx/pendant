@@ -21,7 +21,7 @@ struct TranscriptIndex {
     }
 
     func createSchema() throws {
-        try db.execute("CREATE TABLE recordings (id TEXT NOT NULL UNIQUE)")
+        try db.execute("CREATE TABLE recordings (id TEXT NOT NULL UNIQUE, revision TEXT)")
         try db.execute("""
             CREATE TABLE transcript_days (
                 recording_id TEXT NOT NULL,
@@ -39,6 +39,12 @@ struct TranscriptIndex {
     func update(_ transcript: Transcript, days: Set<String>) throws {
         let key = [transcript.recordingID]
         try db.execute("INSERT OR IGNORE INTO recordings (id) VALUES (?)", key)
+        if let revision = transcript.sourceRevision {
+            let json = String(decoding: try JSONEncoder().encode(revision), as: UTF8.self)
+            try db.execute("UPDATE recordings SET revision = ? WHERE id = ?", [json] + key)
+        } else {
+            try db.execute("UPDATE recordings SET revision = NULL WHERE id = ?", key)
+        }
         try db.execute("DELETE FROM transcript_fts WHERE rowid = (SELECT rowid FROM recordings WHERE id = ?)", key)
         try db.execute("DELETE FROM transcript_days WHERE recording_id = ?", key)
         for day in days {
@@ -75,6 +81,16 @@ struct TranscriptIndex {
             result.insert(SQLiteDatabase.text($0, 0))
         }
         return result
+    }
+
+    func revisions() throws -> [String: RecordingRevision] {
+        var revisions: [String: RecordingRevision] = [:]
+        try db.query("SELECT id, revision FROM recordings WHERE revision IS NOT NULL") { row in
+            try Task.checkCancellation()
+            let json = Data(SQLiteDatabase.text(row, 1).utf8)
+            revisions[SQLiteDatabase.text(row, 0)] = try JSONDecoder().decode(RecordingRevision.self, from: json)
+        }
+        return revisions
     }
 
     func recordings(for day: String) throws -> [String] {

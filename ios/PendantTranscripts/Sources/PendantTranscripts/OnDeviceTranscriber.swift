@@ -4,9 +4,24 @@ import Speech
 
 public struct OnDeviceTranscriber: Transcriber {
     package let locale: Locale
+    private let mayRequestAuthorization: Bool
 
-    public init(locale: Locale = .current) {
+    public init(locale: Locale = .current, mayRequestAuthorization: Bool = true) {
         self.locale = locale
+        self.mayRequestAuthorization = mayRequestAuthorization
+    }
+
+    /// The background queue checks installed assets and existing permission before exporting audio.
+    public static func automaticQueue(store: TranscriptStore, locale: Locale = .current) -> AutoTranscriptionQueue {
+        let engine = Self(locale: locale, mayRequestAuthorization: false)
+        return AutoTranscriptionQueue(store: store, transcriber: engine) {
+            if #available(iOS 26, macOS 26, *),
+               case .installed = await SpeechAssetInstaller(locale: locale).status() { return nil }
+            guard engine.fallbackAvailable else {
+                return "No installed on-device speech engine is available for \(locale.identifier)."
+            }
+            return try await engine.authorizationIssue()
+        }
     }
 
     package var fallbackAvailable: Bool {
@@ -80,7 +95,7 @@ public struct OnDeviceTranscriber: Transcriber {
         }
         let current = SFSpeechRecognizer.authorizationStatus()
         let status: SFSpeechRecognizerAuthorizationStatus
-        if current == .notDetermined {
+        if current == .notDetermined && mayRequestAuthorization {
             status = await withCheckedContinuation { continuation in
                 SFSpeechRecognizer.requestAuthorization { continuation.resume(returning: $0) }
             }
