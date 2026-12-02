@@ -1,4 +1,3 @@
-import CryptoKit
 import Foundation
 import PendantCore
 
@@ -26,11 +25,11 @@ struct ArchiveSummary: Equatable {
 }
 
 enum IngestResult: Equatable {
-    case stored(UInt32), replay(UInt32), conflict(UInt32), unverified(UInt32?)
+    case stored(UInt32), replay(UInt32), restored(UInt32), conflict(UInt32), unverified(UInt32?)
 
     var index: UInt32? {
         switch self {
-        case .stored(let i), .replay(let i), .conflict(let i): i
+        case .stored(let i), .replay(let i), .restored(let i), .conflict(let i): i
         case .unverified(let i): i
         }
     }
@@ -43,6 +42,7 @@ enum IngestResult: Equatable {
 
 enum KeeperArchiveError: LocalizedError, Equatable {
     case unavailable(String), notIndexed, emptyArchive, damagedPage(String)
+    case unreadablePrimary(UInt32, String)
 
     var errorDescription: String? {
         switch self {
@@ -50,6 +50,7 @@ enum KeeperArchiveError: LocalizedError, Equatable {
         case .notIndexed: "Unlock the iPhone so Pendant Keeper can open its archive."
         case .emptyArchive: "The archive has no pages to export yet."
         case .damagedPage(let path): "An archived page failed its hash check: \(path). Nothing was exported."
+        case let .unreadablePrimary(index, reason): "The primary copy of page \(index) could not be verified (\(reason))."
         }
     }
 }
@@ -57,27 +58,29 @@ enum KeeperArchiveError: LocalizedError, Equatable {
 /// The app's single PendantCore archive. Pages are keyed by recorder, session and index.
 /// A replay with the same bytes is skipped; a replay with different bytes is preserved in
 /// `conflicts/` and never replaces the verified copy.
-@MainActor
-public final class KeeperArchive {
+/// Mutable index state belongs to the engine's serial archive queue. Consumers belong to the main actor.
+public final class KeeperArchive: @unchecked Sendable {
     static let epoch = "keeper"
     /// Root of the verified archive: raw pages, ledger, and unverified or conflict evidence.
     public let root: URL
-    private(set) var archive: Archive
-    private var known: [Key: String] = [:]
+    let archive: Archive
+    private var known: [Key: LedgerEntry] = [:]
     private(set) var indexed = false
-    private var consumers: [Weak] = []
-    private let now: () -> Date
+    @MainActor private var consumers: [Weak] = []
+    private let now: @Sendable () -> Date
+    let policy: any KeeperFilePolicy
 
-    private struct Key: Hashable { let device: String; let session: UInt32; let index: UInt32 }
+    private struct Key: Hashable, Codable { let device: String; let session: UInt32; let index: UInt32 }
     private final class Weak { weak var value: (any ArchiveConsumer)?; init(_ v: any ArchiveConsumer) { value = v } }
 
     public static func defaultRoot() throws -> URL {
         try SyncJournalStore.defaultDirectory().appending(path: "Archive", directoryHint: .isDirectory)
     }
 
-    init(root: URL, protectedDataAvailable: Bool, now: @escaping () -> Date = Date.init) throws {
+    init(root: URL, protectedDataAvailable: Bool, policy: any KeeperFilePolicy, now: @escaping @Sendable () -> Date = Date.init) throws {
         let parent = root.deletingLastPathComponent()
-        try SyncJournalStore.prepare(parent)
+        try SyncJournalStore.prepare(parent, policy: policy)
+        self.policy = policy
         self.root = parent.resolvingSymlinksInPath().appending(path: root.lastPathComponent, directoryHint: .isDirectory)
             .standardizedFileURL
         self.now = now
@@ -89,12 +92,12 @@ public final class KeeperArchive {
 
     var state: ArchiveState { archive.state }
 
-    public func addConsumer(_ consumer: any ArchiveConsumer) {
+    @MainActor public func addConsumer(_ consumer: any ArchiveConsumer) {
         consumers.removeAll { $0.value == nil || $0.value === consumer }
         consumers.append(Weak(consumer))
     }
 
-    func notifyConsumers() {
+    @MainActor func notifyConsumers() {
         consumers.removeAll { $0.value == nil }
         for consumer in consumers { consumer.value?.archiveDidChange(archive: self) }
     }
@@ -106,13 +109,78 @@ public final class KeeperArchive {
 
     private func buildIndex() throws {
         guard archive.state == .ready else { return }
-        var map: [Key: String] = [:]
+        var map: [Key: LedgerEntry] = [:]
         try archive.forEachEntry { entry in
-            guard entry.scope.epoch == Self.epoch else { return }
-            map[Key(device: entry.scope.device, session: entry.scope.session, index: entry.index)] = entry.sha256
+            guard [Self.epoch, Self.repairEpoch].contains(entry.scope.epoch) else { return }
+            let key = Key(device: entry.scope.device, session: entry.scope.session, index: entry.index)
+            if map[key]?.scope.epoch != Self.repairEpoch { map[key] = entry }
+        }
+        for folder in ["conflicts", "unverified"] {
+            for file in try contents(root.appending(path: folder)) {
+                try requireRegular(file)
+                try recordEvidence(folder: folder, name: file.lastPathComponent)
+            }
         }
         known = map
         indexed = true
+    }
+
+    private static let repairEpoch = "keeper-repaired"
+
+    func retryAfterFreeingSpace() throws {
+        indexed = false
+        try archive.retryAfterFreeingSpace()
+        try buildIndex()
+    }
+
+    func checkReady() throws {
+        guard state == .ready, indexed else { throw KeeperArchiveError.unavailable(String(describing: state)) }
+    }
+
+    func remaining(in saved: OutstandingWindow) throws -> [PageGap] {
+        try checkReady()
+        // After a kill, only attribute ledger pages to a window with a matching recorder and session.
+        var covered: [UInt32] = []
+        let witnessRoot = witnesses(for: saved.id)
+        for witness in try contents(witnessRoot) {
+            try requireRegular(witness)
+            let key = try JSONDecoder().decode(Key.self, from: Data(contentsOf: witness))
+            guard key.device == saved.peripheral.uuidString,
+                  witness.lastPathComponent == "\(key.index)-\(key.session).json" else { throw CoreError.corruptLedger }
+            guard saved.gaps.contains(where: { ($0.first...$0.last).contains(key.index) }), let entry = known[key] else { continue }
+            if try covers(entry) { covered.append(key.index) }
+        }
+        for (key, entry) in known where key.device == saved.peripheral.uuidString && key.session == saved.window.session
+            && saved.gaps.contains(where: { ($0.first...$0.last).contains(key.index) }) {
+            if try covers(entry) { covered.append(key.index) }
+        }
+        let sorted = covered.sorted()
+        return saved.gaps.flatMap { $0.removing(sorted) }
+    }
+
+    private func covers(_ entry: LedgerEntry) throws -> Bool {
+        do { return Self.validPage(try archive.verifiedPrimary(entry)) != nil }
+        catch let error as CocoaError where error.code == .fileReadNoSuchFile { return false }
+    }
+
+    private func witnesses(for sync: UUID) -> URL { root.appending(path: "windows/" + sync.uuidString) }
+
+    func ingest(_ bytes: Data, during record: SyncRecord) throws -> IngestResult {
+        guard let device = record.peripheral, let window = record.window else { throw JournalError.wrongRecorder }
+        let result = try ingest(bytes, device: device)
+        if case .unverified = result { return result }
+        guard let index = result.index, window.contains(index) else { return result }
+        let session = try FlashPage.trialSession(of: bytes)
+        if session != window.session {
+            // Status names the current session. A notification may deliver an older session.
+            // Bind its verified primary to this window so a relaunch can establish coverage.
+            let key = Key(device: device.uuidString, session: session, index: index)
+            let folder = witnesses(for: record.id)
+            try SyncJournalStore.prepare(folder, policy: policy)
+            try DurableReplacement.write(JSONEncoder().encode(key), to: folder.appending(path: "\(index)-\(session).json"),
+                                         protection: policy.journalProtection)
+        }
+        return result
     }
 
     var canCapture: Bool {
@@ -123,30 +191,56 @@ public final class KeeperArchive {
     func ingest(_ bytes: Data, device: UUID) throws -> IngestResult {
         guard indexed else { throw KeeperArchiveError.notIndexed }
         guard canCapture else { throw KeeperArchiveError.unavailable(String(describing: archive.state)) }
-        let index: UInt32
-        do { index = try FlashPage.trialIndex(of: bytes) }
-        catch {
-            let candidate = FlashPage.trialIndexCandidates(of: bytes).first
-            try archive.preserveUnverifiedCapture(bytes, index: candidate ?? 0, conflictingReplay: false)
-            return .unverified(candidate)
-        }
-        let session: UInt32
-        do { session = try FlashPage.trialSession(of: bytes) }
-        catch {
-            try archive.preserveUnverifiedCapture(bytes, index: index, conflictingReplay: false)
-            return .unverified(index)
+        guard let page = Self.validPage(bytes), let index = page.index, let session = page.session else {
+            let hint = (try? FlashPage.trialIndex(of: bytes)) ?? FlashPage.trialIndexCandidates(of: bytes).first
+            try preserve(bytes, index: hint ?? 0, conflict: false)
+            return .unverified(hint)
         }
         let key = Key(device: device.uuidString, session: session, index: index)
         let hash = Self.hash(bytes)
+        var epoch = Self.epoch
         if let existing = known[key] {
-            if existing == hash { return .replay(index) }
-            try archive.preserveUnverifiedCapture(bytes, index: index, conflictingReplay: true)
-            return .conflict(index)
+            if existing.sha256 == hash {
+                let present = FileManager.default.fileExists(atPath: root.appending(path: existing.rawPath).path)
+                do { try archive.verifyOrRestorePrimary(bytes, for: existing) }
+                catch { throw KeeperArchiveError.unreadablePrimary(index, error.localizedDescription) }
+                return present ? .replay(index) : .restored(index)
+            }
+            let original: Data
+            do { original = try archive.verifiedPrimary(existing) }
+            catch {
+                let reason = error.localizedDescription
+                try preserve(bytes, index: index, conflict: true)
+                throw KeeperArchiveError.unreadablePrimary(index, reason)
+            }
+            if Self.validPage(original) != nil {
+                try preserve(bytes, index: index, conflict: true)
+                return .conflict(index) // Coverage rests on the reverified primary.
+            }
+            // Older Keepers could commit an empty flash payload. Keep the old immutable
+            // ledger and bytes, and give the first valid copy a distinct route.
+            try preserve(original, index: index, conflict: false)
+            epoch = Self.repairEpoch
         }
-        let scope = try PageScope(device: key.device, session: session, epoch: Self.epoch)
+        let scope = try PageScope(device: key.device, session: session, epoch: epoch)
         try archive.capture(storageBuffer: bytes, scope: scope, index: index, day: day(for: bytes))
-        known[key] = hash
+        guard let entry = try archive.committedEntry(scope: scope, index: index) else { throw CoreError.corruptLedger }
+        known[key] = entry
         return .stored(index)
+    }
+
+    private static func validPage(_ bytes: Data) -> FlashPage? {
+        // TrialFiles.fingerprint verifies the flash payload independently of audio decoding.
+        let page = FlashPage.trialPage(storageBuffer: bytes)
+        guard page.classification != .malformed, page.flashPageBytes != nil,
+              page.index != nil, page.session != nil else { return nil }
+        return page
+    }
+
+    func preserve(_ bytes: Data, index: UInt32, conflict: Bool) throws {
+        let name = "\(index)-\(Self.hash(bytes)).page"
+        try recordEvidence(folder: conflict ? "conflicts" : "unverified", name: name)
+        try archive.preserveUnverifiedCapture(bytes, index: index, conflictingReplay: conflict)
     }
 
     /// Day folder from the page's own timestamp when plausible, else today's date.
@@ -168,7 +262,7 @@ public final class KeeperArchive {
     }
 
     static func hash(_ data: Data) -> String {
-        CryptoKit.SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+        archiveSHA256(data)
     }
 
     func summary() -> ArchiveSummary {
@@ -182,6 +276,8 @@ public final class KeeperArchive {
         var sessions = Set<String>()
         do {
             try archive.forEachEntry { entry in
+                let key = Key(device: entry.scope.device, session: entry.scope.session, index: entry.index)
+                guard known[key] == entry, entry.classification != .malformed else { return }
                 result.pages += 1
                 let parts = entry.rawPath.split(separator: "/")
                 if parts.count == 4 { days[String(parts[1]), default: 0] += 1 }
@@ -197,10 +293,56 @@ public final class KeeperArchive {
         ((try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? []).filter { $0.hasSuffix(".page") }.count
     }
 
+    // Only ENOENT denotes an absent optional folder. A file, broken link or unreadable
+    // directory at the same path must fail the export.
+    private func contents(_ folder: URL) throws -> [URL] {
+        let files = FileManager.default
+        do {
+            let attributes = try files.attributesOfItem(atPath: folder.path)
+            guard attributes[.type] as? FileAttributeType == .typeDirectory else {
+                throw KeeperArchiveError.damagedPage(folder.path)
+            }
+        } catch let error as CocoaError where error.code == .fileReadNoSuchFile { return [] }
+        return try files.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)
+    }
+
+    private func requireRegular(_ file: URL) throws {
+        let type = try FileManager.default.attributesOfItem(atPath: file.path)[.type] as? FileAttributeType
+        guard type == .typeRegular, file.standardizedFileURL.path == file.resolvingSymlinksInPath().path else {
+            throw KeeperArchiveError.damagedPage(file.path)
+        }
+    }
+
+    private func recordEvidence(folder: String, name: String) throws {
+        let directory = root.appending(path: "evidence-inventory/" + folder)
+        let receipt = directory.appending(path: name)
+        let bytes = Data(name.utf8)
+        if FileManager.default.fileExists(atPath: receipt.path) {
+            try requireRegular(receipt)
+            guard try Data(contentsOf: receipt) == bytes else { throw KeeperArchiveError.damagedPage(receipt.path) }
+            return
+        }
+        try SyncJournalStore.prepare(directory, policy: policy)
+        try DurableReplacement.write(bytes, to: receipt, protection: policy.journalProtection)
+    }
+
+    private func rawFiles() throws -> Set<String> {
+        var paths = Set<String>()
+        for day in try contents(root.appending(path: "raw")) {
+            for scope in try contents(day) {
+                for file in try contents(scope) {
+                    try requireRegular(file)
+                    paths.insert("raw/\(day.lastPathComponent)/\(scope.lastPathComponent)/\(file.lastPathComponent)")
+                }
+            }
+        }
+        return paths
+    }
+
     // MARK: Export
 
     struct ManifestFile: Codable, Equatable { let path: String; let sha256: String }
-    struct Manifest: Codable { let files: [ManifestFile] }
+    struct Manifest: Codable { let files: [ManifestFile]; var evidenceOnly: Bool? }
 
     /// Copies verified raw pages, a consolidated ledger, evidence folders and manifests into
     /// Documents/Exports/<timestamp>/. The folder appears only after every page re-verifies.
@@ -219,7 +361,10 @@ public final class KeeperArchive {
         lineEncoder.outputFormatting = [.sortedKeys]
         var entries: [LedgerEntry] = []
         try archive.forEachEntry { entries.append($0) }
-        guard !entries.isEmpty else { throw KeeperArchiveError.emptyArchive }
+        guard try rawFiles() == Set(entries.map(\.rawPath)),
+              try contents(root.appending(path: "recovery/pending")).isEmpty else {
+            throw KeeperArchiveError.damagedPage("unaccounted raw or pending files")
+        }
         entries.sort { ($0.rawPath, $0.index) < ($1.rawPath, $1.index) }
         for entry in entries {
             guard entry.rawPath.hasPrefix("raw/"), !entry.rawPath.contains("..") else {
@@ -239,22 +384,48 @@ public final class KeeperArchive {
         try write(ledgerLines, "ledger/ledger.jsonl", in: work, listing: &listed)
         for folder in ["unverified", "conflicts", "quarantine"] {
             let source = root.appending(path: folder)
-            for name in ((try? files.contentsOfDirectory(atPath: source.path)) ?? []).sorted() where name.hasSuffix(".page") {
-                let bytes = try Data(contentsOf: source.appending(path: name))
+            let evidence = try contents(source)
+            let receipts = try contents(root.appending(path: "evidence-inventory/" + folder))
+            let names = Set(evidence.map(\.lastPathComponent))
+            guard Set(receipts.map(\.lastPathComponent)).isSubset(of: names) else {
+                throw KeeperArchiveError.damagedPage("missing \(folder) evidence")
+            }
+            for file in evidence {
+                try requireRegular(file)
+                let name = file.lastPathComponent
+                let bytes = try Data(contentsOf: file)
+                let parts = file.deletingPathExtension().lastPathComponent.split(separator: "-")
+                guard file.pathExtension == "page", parts.count == 2, UInt32(parts[0]) != nil,
+                      String(parts[1]) == Self.hash(bytes) else { throw KeeperArchiveError.damagedPage(name) }
                 try write(bytes, "evidence/\(folder)/\(name)", in: work, listing: &listed)
             }
+        }
+        guard !entries.isEmpty || listed.contains(where: { $0.path.hasPrefix("evidence/") }) else {
+            throw KeeperArchiveError.emptyArchive
         }
         for (name, bytes) in extra.sorted(by: { $0.key < $1.key }) {
             try write(bytes, name, in: work, listing: &listed)
         }
+        for window in try contents(root.appending(path: "windows")) {
+            guard UUID(uuidString: window.lastPathComponent) != nil else { throw KeeperArchiveError.damagedPage(window.path) }
+            for file in try contents(window) {
+                try requireRegular(file)
+                let bytes = try Data(contentsOf: file)
+                let key = try JSONDecoder().decode(Key.self, from: bytes)
+                guard file.lastPathComponent == "\(key.index)-\(key.session).json", known[key] != nil else {
+                    throw KeeperArchiveError.damagedPage(file.path)
+                }
+                try write(bytes, "windows/\(window.lastPathComponent)/\(file.lastPathComponent)", in: work, listing: &listed)
+            }
+        }
         let encoder = JSONEncoder.keeper
         try write(encoder.encode(Manifest(files: raw.sorted { $0.path < $1.path })), "raw-manifest.json",
                   in: work, listing: &listed)
-        try encoder.encode(Manifest(files: listed.sorted { $0.path < $1.path }))
+        try encoder.encode(Manifest(files: listed.sorted { $0.path < $1.path }, evidenceOnly: entries.isEmpty))
             .write(to: work.appending(path: "export-manifest.json"), options: .withoutOverwriting)
 
         let exports = documents.appending(path: "Exports", directoryHint: .isDirectory)
-        try files.createDirectory(at: exports, withIntermediateDirectories: true)
+        try SyncJournalStore.prepare(exports, policy: policy)
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.dateFormat = "yyyy-MM-dd'_'HHmmss"
@@ -265,7 +436,13 @@ public final class KeeperArchive {
             suffix += 1
         }
         let destination = exports.appending(path: name, directoryHint: .isDirectory)
+        try policy.excludeFromBackup(work)
         try files.moveItem(at: work, to: destination)
+        do { try policy.excludeFromBackup(destination) }
+        catch {
+            try files.moveItem(at: destination, to: work)
+            throw error
+        }
         return destination
     }
 

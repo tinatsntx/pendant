@@ -13,6 +13,41 @@ struct SyncWindow: Codable, Equatable {
     func contains(_ index: UInt32) -> Bool { index >= oldest && index <= newest }
 }
 
+/// Inclusive missing intervals keep sparse and very large windows bounded by actual coverage.
+struct PageGap: Codable, Equatable {
+    let first: UInt32
+    let last: UInt32
+    var count: Int { Int(last) - Int(first) + 1 }
+    var label: String { first == last ? String(first) : "\(first)–\(last)" }
+
+    /// The caller supplies sorted indices. Skip directly to this gap in a fragmented window.
+    func removing(_ covered: [UInt32]) -> [Self] {
+        var lower = 0
+        var upper = covered.count
+        while lower < upper {
+            let mid = lower + (upper - lower) / 2
+            if covered[mid] < first { lower = mid + 1 } else { upper = mid }
+        }
+        var start = UInt64(first)
+        var gaps: [Self] = []
+        for index in covered[lower...] {
+            if index > last { break }
+            if UInt64(index) < start { continue }
+            if UInt64(index) > start { gaps.append(Self(first: UInt32(start), last: index - 1)) }
+            start = UInt64(index) + 1
+        }
+        if start <= last { gaps.append(Self(first: UInt32(start), last: last)) }
+        return gaps
+    }
+}
+
+struct OutstandingWindow: Codable, Equatable, Identifiable {
+    let id: UUID
+    let peripheral: UUID
+    let window: SyncWindow
+    var gaps: [PageGap]
+}
+
 struct RememberedPendant: Codable, Equatable {
     let id: UUID
     var name: String
@@ -42,6 +77,8 @@ struct SyncOutcome: Codable, Equatable, Identifiable {
     var conflicts = 0
     var unverified = 0
     var outsideWindow = 0
+    var missingRanges: [PageGap]?
+    var needsCoverageReconciliation: Bool?
     var missing = 0
     var note = ""
 }
@@ -65,9 +102,20 @@ struct SyncJournal: Codable, Equatable {
     var active: SyncRecord?
     var history: [SyncOutcome] = []
     var events: [JournalEvent] = []
+    var outstanding: [OutstandingWindow]?
 
     static let historyLimit = 200
     static let eventLimit = 2_000
+
+    var hasValidWindows: Bool {
+        let windows = history.compactMap(\.window) + (active?.window.map { [$0] } ?? [])
+        return version == 1 && windows.allSatisfy { $0.oldest <= $0.newest }
+            && (outstanding ?? []).allSatisfy { saved in
+                saved.window.oldest <= saved.window.newest && saved.gaps.allSatisfy {
+                    $0.first <= $0.last && saved.window.contains($0.first) && saved.window.contains($0.last)
+                }
+            }
+    }
 }
 
 enum JournalError: Error, Equatable {
@@ -78,14 +126,44 @@ enum JournalError: Error, Equatable {
 /// Every transition is a synced temporary file renamed into place, then a directory sync.
 final class SyncJournalStore {
     let directory: URL
+    let policy: any KeeperFilePolicy
     private let now: () -> Date
     private(set) var journal = SyncJournal()
 
     var file: URL { directory.appending(path: "sync-journal.json") }
 
-    init(directory: URL, now: @escaping () -> Date = Date.init) {
+    init(directory: URL, policy: any KeeperFilePolicy, now: @escaping () -> Date = Date.init) {
+        self.policy = policy
         self.directory = directory
         self.now = now
+    }
+
+    private var identityFile: URL { directory.appending(path: "batch-recorder.json") }
+
+    private func savedRecorder() throws -> UUID? {
+        do { return try JSONDecoder().decode(UUID.self, from: Data(contentsOf: identityFile)) }
+        catch let error as CocoaError where error.code == .fileReadNoSuchFile { return nil }
+        catch is DecodingError { return nil } // The operator must identify the original recorder.
+    }
+
+    private func persistRecorder(_ id: UUID) throws {
+        try Self.prepare(directory, policy: policy)
+        try DurableReplacement.write(JSONEncoder().encode(id), to: identityFile, protection: policy.journalProtection)
+    }
+
+    func identifyOriginal(_ pendant: RememberedPendant) throws {
+        guard var record = journal.active, record.batchMayBeActive, record.peripheral == nil else {
+            throw JournalError.wrongRecorder
+        }
+        if let saved = try savedRecorder(), saved != pendant.id { throw JournalError.wrongRecorder }
+        try persistRecorder(pendant.id)
+        record.peripheral = pendant.id
+        var next = journal
+        next.active = record
+        next.pendant = pendant
+        next.events.append(.init(action: .rememberedPendant, sync: record.id, peripheral: pendant.id,
+                                 detail: "Owner identified the original recorder", date: now()))
+        try commit(next)
     }
 
     static func defaultDirectory() throws -> URL {
@@ -104,16 +182,49 @@ final class SyncJournalStore {
         catch let error as NSError where error.domain == NSCocoaErrorDomain &&
             [NSFileNoSuchFileError, NSFileReadNoSuchFileError].contains(error.code) {
             journal = SyncJournal()
+            let recorder = try savedRecorder()
+            if recorder != nil || FileManager.default.fileExists(atPath: identityFile.path) {
+                var next = journal
+                next.active = SyncRecord(id: UUID(), peripheral: recorder, window: nil, started: now(), batchMayBeActive: true)
+                try commit(next)
+            }
             return journal
         }
-        if let decoded = try? JSONDecoder.keeper.decode(SyncJournal.self, from: bytes) {
+        if var decoded = try? JSONDecoder.keeper.decode(SyncJournal.self, from: bytes), decoded.hasValidWindows {
+            // Older history recorded counts only. Keep every uncertain index outstanding
+            // until archive verification can replace the provisional ranges.
+            var migrated = false
+            for i in decoded.history.indices {
+                let old = decoded.history[i]
+                guard old.result != .complete, old.missingRanges == nil,
+                      let window = old.window, let peripheral = old.peripheral else { continue }
+                let gaps = [PageGap(first: window.oldest, last: window.newest)]
+                decoded.history[i].missingRanges = gaps
+                decoded.history[i].missing = window.count
+                decoded.history[i].needsCoverageReconciliation = true
+                decoded.outstanding = (decoded.outstanding ?? []) + [.init(id: old.id, peripheral: peripheral, window: window, gaps: gaps)]
+                migrated = true
+            }
+            if migrated { try commit(decoded) }
             journal = decoded
+            if var record = decoded.active, record.batchMayBeActive {
+                let saved = try savedRecorder()
+                if let id = record.peripheral {
+                    if let saved, saved != id { throw JournalError.wrongRecorder }
+                    if saved == nil { try persistRecorder(id) }
+                } else if let saved {
+                    record.peripheral = saved
+                    var next = decoded
+                    next.active = record
+                    try commit(next)
+                }
+            }
             return journal
         }
         let copy = directory.appending(path: "sync-journal-unreadable-\(UUID().uuidString).json")
-        try DurableReplacement.write(bytes, to: copy, protection: .completeFileProtectionUntilFirstUserAuthentication)
+        try DurableReplacement.write(bytes, to: copy, protection: policy.journalProtection)
         var replacement = SyncJournal()
-        let record = SyncRecord(id: UUID(), peripheral: nil, window: nil, started: now(), batchMayBeActive: true)
+        let record = SyncRecord(id: UUID(), peripheral: try savedRecorder(), window: nil, started: now(), batchMayBeActive: true)
         replacement.active = record
         replacement.events.append(.init(action: .unreadableJournalPreserved, sync: record.id, peripheral: nil,
                                         detail: copy.lastPathComponent, date: now()))
@@ -130,10 +241,11 @@ final class SyncJournalStore {
 
     /// Persists the window before the batch request is written.
     func begin(_ record: SyncRecord) throws {
-        guard journal.active == nil, record.batchMayBeActive, record.peripheral != nil, record.window != nil else {
+        guard journal.active == nil, record.batchMayBeActive, let recorder = record.peripheral, record.window != nil else {
             throw JournalError.batchAlreadyActive
         }
         var next = journal
+        try persistRecorder(recorder)
         next.active = record
         next.events.append(.init(action: .batchRequested, sync: record.id, peripheral: record.peripheral,
                                  detail: record.window.map { "\($0.oldest)-\($0.newest)" }, date: now()))
@@ -144,8 +256,7 @@ final class SyncJournalStore {
     func clearGate(peripheral: UUID, requestID: UInt32, fresh: Bool) throws {
         guard var record = journal.active, record.batchMayBeActive else { throw JournalError.gateNotPending }
         guard requestID != 0 else { throw JournalError.uncorrelated }
-        guard record.peripheral == nil || record.peripheral == peripheral else { throw JournalError.wrongRecorder }
-        record.peripheral = peripheral
+        guard record.peripheral == peripheral else { throw JournalError.wrongRecorder }
         record.batchMayBeActive = false
         var next = journal
         next.active = record
@@ -155,14 +266,39 @@ final class SyncJournalStore {
     }
 
     /// Moves a stopped sync into history. A record with a possibly active batch cannot complete.
-    func complete(_ outcome: SyncOutcome) throws {
+    func complete(_ outcome: SyncOutcome, covered: [UInt32] = []) throws {
         guard let record = journal.active, record.id == outcome.id else { throw JournalError.wrongSync }
         guard !record.batchMayBeActive else { throw JournalError.gateNotPending }
         var next = journal
         next.active = nil
         next.history.append(outcome)
+        if !covered.isEmpty, let saved = next.outstanding {
+            next.outstanding = saved.compactMap { old in
+                guard old.peripheral == outcome.peripheral, old.window.session == outcome.window?.session else { return old }
+                var updated = old
+                updated.gaps = old.gaps.flatMap { $0.removing(covered) }
+                return updated.gaps.isEmpty ? nil : updated
+            }
+        }
+        if let window = outcome.window, let device = outcome.peripheral, let gaps = outcome.missingRanges, !gaps.isEmpty {
+            next.outstanding = (next.outstanding ?? []) + [.init(id: outcome.id, peripheral: device, window: window, gaps: gaps)]
+        }
         next.events.append(.init(action: outcome.result == .interrupted ? .interruptedAfterStop : .completed,
                                  sync: outcome.id, peripheral: outcome.peripheral, detail: outcome.result.rawValue, date: now()))
+        try commit(next)
+    }
+
+    func reconcile(_ original: OutstandingWindow, remaining: [PageGap]) throws {
+        guard var windows = journal.outstanding, let i = windows.firstIndex(of: original) else { return }
+        var next = journal
+        if let h = next.history.firstIndex(where: { $0.id == original.id && $0.needsCoverageReconciliation == true }) {
+            next.history[h].missingRanges = remaining
+            next.history[h].missing = remaining.reduce(0) { $0 + $1.count }
+            next.history[h].received = original.window.count - next.history[h].missing
+            next.history[h].needsCoverageReconciliation = false
+        }
+        if remaining.isEmpty { windows.remove(at: i) } else { windows[i].gaps = remaining }
+        next.outstanding = windows
         try commit(next)
     }
 
@@ -174,23 +310,28 @@ final class SyncJournalStore {
         if trimmed.events.count > SyncJournal.eventLimit {
             trimmed.events.removeFirst(trimmed.events.count - SyncJournal.eventLimit)
         }
-        try Self.prepare(directory)
+        try Self.prepare(directory, policy: policy)
         // Until-first-unlock so a locked phone can still record a stop during a background sync.
         try DurableReplacement.write(JSONEncoder.keeper.encode(trimmed), to: file,
-                                     protection: .completeFileProtectionUntilFirstUserAuthentication)
+                                     protection: policy.journalProtection)
         journal = trimmed
     }
 
-    static func prepare(_ directory: URL) throws {
-        var path = directory
+    static func prepare(_ path: URL, policy: any KeeperFilePolicy) throws {
+        try ensureDirectory(path)
+        try policy.excludeFromBackup(path)
+    }
+
+    private static func ensureDirectory(_ path: URL) throws {
         if !FileManager.default.fileExists(atPath: path.path) {
-            try FileManager.default.createDirectory(at: path, withIntermediateDirectories: true)
-            try DurableReplacement.syncDirectory(path.deletingLastPathComponent())
+            let parent = path.deletingLastPathComponent()
+            try ensureDirectory(parent)
+            do { try FileManager.default.createDirectory(at: path, withIntermediateDirectories: false) }
+            catch let error as CocoaError where error.code == .fileWriteFileExists {
+                guard try path.resourceValues(forKeys: [.isDirectoryKey]).isDirectory == true else { throw error }
+            }
+            try DurableReplacement.syncDirectory(parent)
         }
-        // Owner decision pending (plan section 9): keep recordings out of iPhone backups by default.
-        var values = URLResourceValues()
-        values.isExcludedFromBackup = true
-        try path.setResourceValues(values)
     }
 }
 

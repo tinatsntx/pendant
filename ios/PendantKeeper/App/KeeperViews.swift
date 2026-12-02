@@ -1,7 +1,7 @@
 import SwiftUI
 
 struct SyncTab: View {
-    @EnvironmentObject private var engine: SyncEngine
+    @Environment(SyncEngine.self) private var engine
 
     var body: some View {
         NavigationStack {
@@ -27,15 +27,22 @@ struct SyncTab: View {
                         Text("No Pendant chosen yet.").foregroundStyle(.secondary)
                     }
                     if engine.phase == .choosing {
+                        if engine.recoveryNeeded { Text("Identify the original recorder").bold() }
                         if engine.candidates.isEmpty {
                             HStack { ProgressView(); Text("Searching…") }
                         }
                         ForEach(engine.candidates.keys.sorted(by: { $0.uuidString < $1.uuidString }), id: \.self) { id in
-                            Button("\(engine.candidates[id] ?? "Pendant") · …\(id.uuidString.suffix(6))") { engine.choose(id) }
+                            if engine.recoveryNeeded {
+                                Button("Identify \(engine.candidates[id] ?? "Pendant") · \(id.uuidString) as the original") {
+                                    engine.identifyOriginalRecorder(id)
+                                }
+                            } else {
+                                Button("\(engine.candidates[id] ?? "Pendant") · …\(id.uuidString.suffix(6))") { engine.choose(id) }
+                            }
                         }
                     } else if engine.phase == .idle, engine.pendant != nil {
                         Button("Choose a different Pendant") { engine.chooseDifferentPendant() }
-                            .disabled(engine.recoveryNeeded || engine.journalProblem != nil)
+                            .disabled(engine.recoveryNeeded || !engine.canSync)
                     }
                 }
 
@@ -56,11 +63,22 @@ struct SyncTab: View {
                     } else {
                         HStack { ProgressView(); Text("Finishing safely…").foregroundStyle(.secondary) }
                     }
+                    if engine.diskFull && engine.phase == .idle {
+                        Button("Retry after freeing space") { engine.retryAfterFreeingSpace() }
+                    }
                     if let problem = engine.libraryProblem {
                         Text(problem).foregroundStyle(.red)
                     }
                 }
 
+                if !engine.outstanding.isEmpty {
+                    Section("Outstanding pages from saved windows") {
+                        ForEach(engine.outstanding) { saved in
+                            Text("Recorder …\(saved.peripheral.uuidString.suffix(6)), session \(saved.window.session): "
+                                 + saved.gaps.map(\.label).joined(separator: ", "))
+                        }
+                    }
+                }
                 if let last = engine.lastOutcome {
                     Section("Last sync") {
                         LabeledContent("Finished", value: last.finished.formatted(date: .abbreviated, time: .shortened))
@@ -119,7 +137,7 @@ private struct ProgressRows: View {
 }
 
 struct ArchiveTab: View {
-    @EnvironmentObject private var engine: SyncEngine
+    @Environment(SyncEngine.self) private var engine
 
     var body: some View {
         NavigationStack {
@@ -153,8 +171,10 @@ struct ArchiveTab: View {
                     }
                 }
                 Section("Export") {
-                    Button("Export archive") { engine.exportArchive() }
-                        .disabled(engine.phase != .idle || engine.summary.pages == 0)
+                    Button(engine.summary.pages == 0 && engine.summary.hasEvidence ? "Export evidence only" : "Export archive") {
+                        engine.exportArchive(documents: .documentsDirectory)
+                    }
+                        .disabled(engine.exporting || engine.phase != .idle || (engine.summary.pages == 0 && !engine.summary.hasEvidence))
                     if let message = engine.exportMessage {
                         Text(message).font(.footnote)
                     }

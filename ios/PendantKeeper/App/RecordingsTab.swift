@@ -28,7 +28,7 @@ private final class KeeperMedia: ArchiveConsumer {
     }
 
     private static func prepare(_ directory: URL) throws {
-        try SyncJournalStore.prepare(directory)
+        try SyncJournalStore.prepare(directory, policy: IPhoneFilePolicy())
         try FileManager.default.setAttributes([.protectionKey: FileProtectionType.completeUnlessOpen],
                                               ofItemAtPath: directory.path)
     }
@@ -45,7 +45,7 @@ private final class KeeperMedia: ArchiveConsumer {
 }
 
 struct RecordingsTab: View {
-    @EnvironmentObject private var engine: SyncEngine
+    @Environment(SyncEngine.self) private var engine
     @State private var media: KeeperMedia?
     @State private var problem: String?
 
@@ -64,13 +64,16 @@ struct RecordingsTab: View {
                         }
                     }
                 }
-            } else if let problem {
+            } else if let problem = problem ?? engine.libraryProblem {
                 ContentUnavailableView {
                     Label("Recordings Unavailable", systemImage: "waveform")
                 } description: {
                     Text(problem)
                 } actions: {
-                    if engine.library != nil { Button("Retry", action: prepare) }
+                    Button("Retry") {
+                        if engine.library == nil { engine.launch() }
+                        else { prepare() }
+                    }
                 }
                 .navigationTitle("Recordings")
             } else {
@@ -78,7 +81,7 @@ struct RecordingsTab: View {
                     .navigationTitle("Recordings")
             }
         }
-        .task { if media == nil { prepare() } }
+        .task(id: engine.library?.root) { if media == nil { prepare() } }
     }
 
     private func prepare() {

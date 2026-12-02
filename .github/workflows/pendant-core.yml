@@ -29,5 +29,5 @@ jobs:
         run: swift test
       - name: Prove ACK and token creation are unavailable to clients
         run: bash Scripts/check-api.sh
-      - name: Test M1 synthetic archive and USB export
+      - name: Test Keeper sync, archive and USB export with synthetic data
         run: swift test --package-path ../PendantKeeper

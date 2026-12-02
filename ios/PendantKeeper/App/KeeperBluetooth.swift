@@ -2,24 +2,6 @@ import CoreBluetooth
 import Foundation
 import PendantCore
 
-/// The only commands Pendant Keeper can express. There is no deletion command:
-/// `CommandPolicy.ack` stays compile-time unavailable and nothing here can reach it.
-enum KeeperCommand: String, CaseIterable, Codable {
-    case status, startBatch, stopBatch
-
-    func packet(index: UInt32) throws -> Data {
-        let command: CommandPolicy
-        switch self {
-        case .status: command = .getStatus
-        case .startBatch: command = .downloadPages(batch: true, realtime: false)
-        case .stopBatch: command = .downloadPages(batch: false, realtime: false)
-        }
-        return try command.encode(messageIndex: index, requestID: UInt64(index))
-    }
-}
-
-/// Every GATT write passes through this allowlist. It is the same three-packet
-/// boundary that Pendant Trial used on hardware (status, batch start, batch stop).
 enum KeeperWriteBoundary {
     @MainActor
     static func send(_ packet: Data, index: UInt32, peripheral: CBPeripheral, characteristic: CBCharacteristic) throws {
@@ -27,28 +9,6 @@ enum KeeperWriteBoundary {
             peripheral.writeValue(allowedPacket, for: characteristic, type: .withResponse)
         }
     }
-
-    static func send(_ packet: Data, index: UInt32, transmit: (Data) -> Void) throws {
-        let allowed: [CommandPolicy] = [.getStatus, .downloadPages(batch: true, realtime: false),
-                                        .downloadPages(batch: false, realtime: false)]
-        guard try allowed.contains(where: { try $0.encode(messageIndex: index, requestID: UInt64(index)) == packet }) else {
-            throw CoreError.invalidScope
-        }
-        transmit(packet)
-    }
-}
-
-enum KeeperRadioEvent {
-    case found(UUID, String), ready, payload(Data), wrote(KeeperCommand), disconnected, failed(String)
-}
-
-@MainActor
-protocol KeeperRadio: AnyObject {
-    var event: ((KeeperRadioEvent) -> Void)? { get set }
-    func find(previous: UUID?)
-    func connect(_ id: UUID)
-    func write(_ command: KeeperCommand) throws -> UInt32
-    func disconnect()
 }
 
 /// CoreBluetooth central copied from Pendant Trial's hardware-validated radio.
@@ -196,6 +156,7 @@ final class KeeperBluetooth: NSObject, KeeperRadio, @preconcurrency CBCentralMan
     }
 
     private func clear() {
+        target?.delegate = nil
         target = nil
         tx = nil
         rx = nil

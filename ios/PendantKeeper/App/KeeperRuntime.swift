@@ -1,0 +1,78 @@
+import Foundation
+import PendantCore
+
+/// The only commands Pendant Keeper can express. There is no deletion command:
+/// `CommandPolicy.ack` stays compile-time unavailable and nothing here can reach it.
+enum KeeperCommand: String, CaseIterable, Codable {
+    case status, startBatch, stopBatch
+
+    func packet(index: UInt32) throws -> Data {
+        let command: CommandPolicy
+        switch self {
+        case .status: command = .getStatus
+        case .startBatch: command = .downloadPages(batch: true, realtime: false)
+        case .stopBatch: command = .downloadPages(batch: false, realtime: false)
+        }
+        return try command.encode(messageIndex: index, requestID: UInt64(index))
+    }
+}
+
+/// Every GATT write passes through this allowlist. It is the same three-packet
+/// boundary that Pendant Trial used on hardware (status, batch start, batch stop).
+#if SWIFT_PACKAGE
+// The app declares this type alongside its audited GATT sink in KeeperBluetooth.swift.
+enum KeeperWriteBoundary {}
+#endif
+
+extension KeeperWriteBoundary {
+    static func send(_ packet: Data, index: UInt32, transmit: (Data) -> Void) throws {
+        let allowed: [CommandPolicy] = [.getStatus, .downloadPages(batch: true, realtime: false),
+                                        .downloadPages(batch: false, realtime: false)]
+        guard try allowed.contains(where: { try $0.encode(messageIndex: index, requestID: UInt64(index)) == packet }) else {
+            throw CoreError.invalidScope
+        }
+        transmit(packet)
+    }
+}
+
+enum KeeperRadioEvent {
+    case found(UUID, String), ready, payload(Data), wrote(KeeperCommand), disconnected, failed(String)
+}
+
+@MainActor
+protocol KeeperRadio: AnyObject {
+    var event: ((KeeperRadioEvent) -> Void)? { get set }
+    func find(previous: UUID?)
+    func connect(_ id: UUID)
+    func write(_ command: KeeperCommand) throws -> UInt32
+    func disconnect()
+}
+
+/// Keeper submits archive operations in radio arrival order. Main-actor completions use the same order.
+protocol ArchiveWork: Sendable {
+    @MainActor func submit<T: Sendable>(_ operation: @escaping @Sendable () throws -> T,
+                                        then: @escaping @MainActor @Sendable (Result<T, Error>) -> Void)
+}
+
+final class SerialArchiveWork: ArchiveWork {
+    private let queue = DispatchQueue(label: "PendantKeeper.archive", qos: .userInitiated)
+
+    @MainActor func submit<T: Sendable>(_ operation: @escaping @Sendable () throws -> T,
+                                        then: @escaping @MainActor @Sendable (Result<T, Error>) -> Void) {
+        queue.async {
+            let result = Result(catching: operation)
+            DispatchQueue.main.async { then(result) }
+        }
+    }
+}
+
+protocol KeeperFilePolicy: Sendable {
+    var journalProtection: Data.WritingOptions { get }
+    func excludeFromBackup(_ directory: URL) throws
+}
+
+@MainActor protocol KeeperBackgroundTask: AnyObject {
+    var remainingBackgroundTime: TimeInterval? { get }
+    func begin(expiration: @escaping @MainActor () -> Void)
+    func end()
+}

@@ -560,6 +560,44 @@ public final class Archive {
         }
     }
 
+    public func committedEntry(scope: PageScope, index: UInt32) throws -> LedgerEntry? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !closed, let ledger else { throw CoreError.storageFailure }
+        return try ledger.entry(scope, index)
+    }
+
+    /// Use the same durable write/readback as capture at the route already committed in the ledger.
+    public func verifyOrRestorePrimary(_ bytes: Data, for entry: LedgerEntry) throws {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !closed, writer != nil, currentState == .ready || (currentState == .paused && protection == .completeUnlessOpen),
+              bytes.count <= 4 * 1024 * 1024, SHA256.hex(bytes) == entry.sha256 else { throw CoreError.storageFailure }
+        do {
+            guard try committedEntry(scope: entry.scope, index: entry.index) == entry else { throw CoreError.corruptLedger }
+            let primary = try rawURL(entry.rawPath, in: root, scope: entry.scope, index: entry.index)
+            try files.writeOnce(bytes, to: primary)
+        } catch let fault as CoreError where fault == .conflict || fault == .corruptLedger {
+            recordFault(.integrity)
+            try files.writeOnce(bytes, to: quarantine.appendingPathComponent("\(entry.index)-\(entry.sha256).page"))
+            throw CoreError.corruptLedger
+        } catch {
+            handleFailure(error)
+            throw error
+        }
+    }
+
+    /// Read the committed route under the archive lock, including path and digest checks.
+    public func verifiedPrimary(_ entry: LedgerEntry) throws -> Data {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !closed, let ledger, try ledger.entry(entry.scope, entry.index) == entry else {
+            throw CoreError.storageFailure
+        }
+        do { return try readVerified(entry, in: root) }
+        catch CoreError.corruptLedger { recordFault(.integrity); throw CoreError.corruptLedger }
+    }
+
     private func readVerified(_ entry: LedgerEntry, in directory: URL) throws -> Data {
         let bytes = try files.read(rawURL(entry.rawPath, in: directory, scope: entry.scope, index: entry.index))
         guard SHA256.hex(bytes) == entry.sha256 else { throw CoreError.corruptLedger }

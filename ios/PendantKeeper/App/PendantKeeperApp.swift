@@ -4,9 +4,8 @@ import UIKit
 
 @main
 struct PendantKeeperApp: App {
-    @StateObject private var engine = SyncEngine.live(protectedDataAvailable: UIApplication.shared.isProtectedDataAvailable)
+    @State private var engine = SyncEngine.live(protectedDataAvailable: UIApplication.shared.isProtectedDataAvailable)
     @Environment(\.scenePhase) private var scenePhase
-    @State private var backgroundTask = UIBackgroundTaskIdentifier.invalid
 
     var body: some Scene {
         WindowGroup {
@@ -18,10 +17,11 @@ struct PendantKeeperApp: App {
                 ArchiveTab()
                     .tabItem { Label("Archive", systemImage: "archivebox") }
             }
-            .environmentObject(engine)
+            .environment(engine)
             .onAppear { engine.launch() }
-            .onChange(of: engine.phase) { _, phase in updateActivity(busy: phase != .idle) }
+            .onChange(of: engine.phase) { _, phase in UIApplication.shared.isIdleTimerDisabled = phase != .idle }
             .onChange(of: scenePhase) { _, next in
+                engine.sceneBackgroundTimeChanged(remaining: next == .background ? UIApplication.shared.backgroundTimeRemaining : nil)
                 if next == .active {
                     engine.setProtectedDataAvailable(UIApplication.shared.isProtectedDataAvailable)
                     engine.launch()
@@ -35,20 +35,52 @@ struct PendantKeeperApp: App {
             }
         }
     }
+}
 
-    /// Keep the screen awake during a sync and ask for extra background time so stall and stop
-    /// timers can still run. With `bluetooth-central`, iOS also wakes the app for Pendant notifications.
-    private func updateActivity(busy: Bool) {
-        UIApplication.shared.isIdleTimerDisabled = busy
-        if busy, backgroundTask == .invalid {
-            backgroundTask = UIApplication.shared.beginBackgroundTask(withName: "Pendant sync") {
-                let task = backgroundTask
-                backgroundTask = .invalid
-                if task != .invalid { UIApplication.shared.endBackgroundTask(task) }
+struct IPhoneFilePolicy: KeeperFilePolicy {
+    let journalProtection: Data.WritingOptions = .completeFileProtectionUntilFirstUserAuthentication
+
+    func excludeFromBackup(_ directory: URL) throws {
+        var folder = directory
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        try folder.setResourceValues(values)
+    }
+}
+
+@MainActor
+private final class IPhoneBackgroundTask: KeeperBackgroundTask {
+    private var task = UIBackgroundTaskIdentifier.invalid
+    var remainingBackgroundTime: TimeInterval? {
+        UIApplication.shared.applicationState == .background ? UIApplication.shared.backgroundTimeRemaining : nil
+    }
+
+    func begin(expiration: @escaping @MainActor () -> Void) {
+        guard task == .invalid else { return }
+        task = UIApplication.shared.beginBackgroundTask(withName: "Pendant sync") { [weak self] in
+            // UIKit calls its expiration handler on the main thread. Issue STOP before yielding the assertion.
+            MainActor.assumeIsolated {
+                expiration()
+                self?.end()
             }
-        } else if !busy, backgroundTask != .invalid {
-            UIApplication.shared.endBackgroundTask(backgroundTask)
-            backgroundTask = .invalid
         }
+    }
+
+    func end() {
+        let prior = task
+        task = .invalid
+        if prior != .invalid { UIApplication.shared.endBackgroundTask(prior) }
+    }
+}
+
+extension SyncEngine {
+    static func live(protectedDataAvailable available: Bool) -> SyncEngine {
+        let directory = (try? SyncJournalStore.defaultDirectory())
+            ?? URL.applicationSupportDirectory.appending(path: "Pendant Keeper", directoryHint: .isDirectory)
+        let policy = IPhoneFilePolicy()
+        return SyncEngine(radio: KeeperBluetooth(), store: SyncJournalStore(directory: directory, policy: policy),
+                          library: nil, protectedDataAvailable: available, openArchive: { unlocked in
+            try KeeperArchive(root: directory.appending(path: "Archive"), protectedDataAvailable: unlocked, policy: policy)
+        }, background: IPhoneBackgroundTask())
     }
 }

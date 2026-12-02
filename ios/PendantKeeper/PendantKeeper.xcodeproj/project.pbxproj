@@ -6,6 +6,16 @@
   };
   objectVersion = 56;
   objects = {
+    000000000000000000000048 = {
+      isa = PBXFileReference;
+      lastKnownFileType = sourcecode.swift;
+      path = KeeperRuntime.swift;
+      sourceTree = "<group>";
+    };
+    000000000000000000000049 = {
+      isa = PBXBuildFile;
+      fileRef = 000000000000000000000048;
+    };
     00000000000000000000003C = {
       isa = PBXFileReference;
       lastKnownFileType = sourcecode.swift;
@@ -177,6 +187,7 @@
         000000000000000000000036,
         000000000000000000000038,
         00000000000000000000003C,
+        000000000000000000000048,
       );
       path = App;
       sourceTree = "<group>";
@@ -260,6 +271,7 @@
         000000000000000000000037,
         000000000000000000000039,
         00000000000000000000003D,
+        000000000000000000000049,
       );
       runOnlyForDeploymentPostprocessing = 0;
     };

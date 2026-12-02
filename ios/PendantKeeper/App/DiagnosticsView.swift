@@ -4,7 +4,7 @@ import UIKit
 /// Developer diagnostics. The M1 synthetic storage test uses its own archives under
 /// Application Support/M1 and never touches the Pendant or the sync archive.
 struct DiagnosticsView: View {
-    @EnvironmentObject private var engine: SyncEngine
+    @Environment(SyncEngine.self) private var engine
 
     var body: some View {
         Form {
