@@ -138,7 +138,7 @@ final class SyncEngine: ObservableObject {
     var journalURL: URL { store.file }
     var isBusy: Bool { phase != .idle }
     var canSync: Bool {
-        phase == .idle && journalProblem == nil && library?.canCapture == true
+        phase == .idle && journalProblem == nil && library?.state == .ready && library?.indexed == true
     }
 
     // MARK: Journal
@@ -177,7 +177,7 @@ final class SyncEngine: ObservableObject {
         guard phase == .idle else { return }
         reloadJournal()
         guard journalProblem == nil else { return }
-        guard let library, library.canCapture else {
+        guard canSync else {
             message = libraryProblem ?? KeeperArchiveError.notIndexed.errorDescription ?? ""
             return
         }
@@ -321,9 +321,9 @@ final class SyncEngine: ObservableObject {
             case let .payload(data):
                 switch phase {
                 case .checkingStatus: try preflight(data)
-                case .receiving: try capture(data)
+                case .receiving: capture(data)
                 case .stopping:
-                    try capture(data)
+                    capture(data)
                     try confirmStop(data)
                 case .stoppingInterrupted: try confirmStop(data)
                 default: break
@@ -385,11 +385,12 @@ final class SyncEngine: ObservableObject {
         try send(.startBatch)
     }
 
-    private func capture(_ data: Data) throws {
+    private func capture(_ data: Data) {
         guard var current = progress, let library, let device = journal.active?.peripheral else { return }
         let parsed = FlashPage.storageBufferPrefix(in: data)
         guard !parsed.buffers.isEmpty || !parsed.complete else { return }
         let time = now()
+        let previousCount = current.received
         if !parsed.complete { current.malformedNotifications += 1 }
         var storageFailure: Error?
         for buffer in parsed.buffers {
@@ -405,25 +406,31 @@ final class SyncEngine: ObservableObject {
             }
             if let index = result.index {
                 if current.window.contains(index) {
-                    if receivedIndices.insert(index).inserted { current.received += 1 }
+                    if case .unverified = result { continue }
+                    if receivedIndices.insert(index).inserted {
+                        current.received += 1
+                        if current.firstPage == nil { current.firstPage = time }
+                        current.lastPage = time
+                    }
                 } else {
                     current.outsideWindow += 1
                 }
             }
-            if current.firstPage == nil { current.firstPage = time }
-            current.lastPage = time
         }
         progress = current
         if let storageFailure {
+            let reason = "The archive couldn’t save pages (\(storageFailure.localizedDescription)). Nothing on the Pendant was removed."
             if phase == .receiving {
-                stopBatch(reason: "The archive couldn’t save pages (\(storageFailure.localizedDescription)). Nothing on the Pendant was removed.")
+                stopBatch(reason: reason)
+            } else {
+                stopReason = reason
             }
             return
         }
         guard phase == .receiving else { return }
-        if receivedIndices.contains(current.window.newest) {
+        if current.received == current.window.count {
             stopBatch(reason: nil)
-        } else {
+        } else if current.received > previousCount {
             arm(timing.stall) { [weak self] in
                 self?.stopBatch(reason: "The Pendant stopped sending pages. Tap Sync now to continue; saved pages are kept.")
             }
@@ -457,7 +464,9 @@ final class SyncEngine: ObservableObject {
                                    note: "Stopped on a later connection."))
         lastOutcome = journal.history.last
         if purpose == .cleanup(thenSync: true) {
-            disconnect(then: { [weak self] in
+            disconnect(onTimeout: { [weak self] in
+                self?.end("The interrupted download is stopped. Tap Sync now to reconnect.")
+            }, then: { [weak self] in
                 guard let self else { return }
                 self.purpose = .sync
                 self.progress = nil
@@ -502,10 +511,12 @@ final class SyncEngine: ObservableObject {
                     finished: now(), result: result, note: note)
     }
 
-    private func disconnect(then next: @escaping () -> Void) {
+    private func disconnect(onTimeout: (() -> Void)? = nil, then next: @escaping () -> Void) {
         phase = .disconnecting
         afterDisconnect = next
-        arm(timing.disconnect) { [weak self] in self?.runAfterDisconnect() }
+        arm(timing.disconnect) { [weak self] in
+            if let onTimeout { onTimeout() } else { self?.runAfterDisconnect() }
+        }
         radio.disconnect()
     }
 
@@ -521,10 +532,6 @@ final class SyncEngine: ObservableObject {
         guard phase != .idle else { return }
         if phase == .receiving {
             stopBatch(reason: reason)
-            return
-        }
-        if phase == .disconnecting {
-            runAfterDisconnect()
             return
         }
         end(reason)

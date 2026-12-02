@@ -12,11 +12,13 @@ private final class FakeRadio: KeeperRadio {
     private(set) var lookups: [UUID?] = []
     private(set) var connects: [UUID] = []
     private(set) var connected = false
+    var beforeWrite: ((KeeperCommand) -> Void)?
 
     func find(previous: UUID?) { lookups.append(previous) }
     func connect(_ id: UUID) { connects.append(id) }
     func write(_ command: KeeperCommand) throws -> UInt32 {
         guard connected else { throw CoreError.conflict }
+        beforeWrite?(command)
         commands.append(command)
         return UInt32(commands.count)
     }
@@ -182,6 +184,13 @@ final class SyncEngineTests: XCTestCase {
         defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
         let consumer = Consumer()
         h.engine.library?.addConsumer(consumer)
+        h.radio.beforeWrite = { [weak engine = h.engine] command in
+            guard command == .startBatch, let engine else { return }
+            XCTAssertTrue(FileManager.default.fileExists(atPath: engine.journalURL.path))
+            let saved = try? SyncJournalStore(directory: engine.journalURL.deletingLastPathComponent()).load()
+            XCTAssertEqual(saved?.active?.window?.oldest, 100)
+            XCTAssertEqual(saved?.active?.batchMayBeActive, true)
+        }
         startSync(h, oldest: 100, newest: 349)
         XCTAssertEqual(h.engine.journal.active?.window?.oldest, 100)
         XCTAssertEqual(h.engine.journal.active?.batchMayBeActive, true)
@@ -211,6 +220,32 @@ final class SyncEngineTests: XCTestCase {
         for entry in entries.prefix(5) {
             XCTAssertEqual(try Data(contentsOf: h.archiveRoot.appending(path: entry.rawPath)), page(entry.index))
         }
+    }
+
+    @MainActor
+    func testNewestPageCannotEndBatchBeforeOlderPagesArrive() throws {
+        let h = try Harness()
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        startSync(h, oldest: 10, newest: 12)
+        let firstPageTimer = h.scheduler.live
+        let missingSession = scalar(5, 12)
+        deliver(h, [13, 12], override: [12: missingSession])
+        XCTAssertEqual(h.engine.progress?.received, 0)
+        XCTAssertTrue(h.scheduler.live === firstPageTimer)
+        deliver(h, [12])
+        XCTAssertEqual(h.engine.phase, .receiving)
+        XCTAssertEqual(h.engine.progress?.received, 1)
+        let stallTimer = h.scheduler.live
+        deliver(h, [12, 13])
+        XCTAssertTrue(h.scheduler.live === stallTimer)
+        h.clock.date += 2
+        deliver(h, [10])
+        XCTAssertEqual(h.engine.progress?.remainingSeconds, 2)
+        deliver(h, [11])
+        confirmStop(h)
+        XCTAssertEqual(h.engine.lastOutcome?.result, .complete)
+        XCTAssertEqual(h.engine.lastOutcome?.unverified, 1)
+        XCTAssertEqual(h.engine.summary.pages, 4)
     }
 
     @MainActor

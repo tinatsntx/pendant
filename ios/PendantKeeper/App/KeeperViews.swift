@@ -6,18 +6,16 @@ struct SyncTab: View {
     var body: some View {
         NavigationStack {
             List {
-                if engine.recoveryNeeded || engine.journalProblem != nil {
+                if engine.phase == .idle, engine.recoveryNeeded || engine.journalProblem != nil {
                     Section {
                         Label(engine.journalProblem ?? "The last sync was interrupted. The Pendant may still be sending pages. Stop it before syncing again.",
                               systemImage: "exclamationmark.triangle.fill")
                             .foregroundStyle(.orange)
-                        if engine.phase == .idle {
-                            if engine.journalProblem != nil {
-                                Button("Retry") { engine.reloadJournal() }
-                            } else {
-                                Button("Stop interrupted sync") { engine.stopInterruptedSync() }
-                                Button("Check on a fresh connection") { engine.checkOnFreshConnection() }
-                            }
+                        if engine.journalProblem != nil {
+                            Button("Retry") { engine.reloadJournal(); engine.launch() }
+                        } else {
+                            Button("Stop interrupted sync") { engine.stopInterruptedSync() }
+                            Button("Check on a fresh connection") { engine.checkOnFreshConnection() }
                         }
                     }
                 }
