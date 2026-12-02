@@ -36,7 +36,7 @@ extension KeeperWriteBoundary {
 }
 
 enum KeeperRadioEvent {
-    case found(UUID, String), ready, payload(Data), wrote(KeeperCommand), disconnected, failed(String)
+    case found(UUID, String), ready, payload(Data), wrote(KeeperCommand), disconnected(String?), failed(String)
 }
 
 @MainActor
@@ -46,6 +46,20 @@ protocol KeeperRadio: AnyObject {
     func connect(_ id: UUID)
     func write(_ command: KeeperCommand) throws -> UInt32
     func disconnect()
+    /// Detach a closing central and its peripheral callbacks before starting a new search.
+    func retire()
+}
+
+extension KeeperRadio {
+    /// Only an established, powered link needs a didDisconnect handshake. A cancelled
+    /// connection attempt or an unavailable central may never deliver that callback.
+    func closeLink(poweredOn: Bool, connecting: Bool, connected: Bool, reason: String? = nil,
+                   cancelRequest: () -> Void, clear: () -> Void) {
+        if poweredOn && (connecting || connected) { cancelRequest() }
+        if poweredOn && connected { return }
+        clear()
+        event?(.disconnected(reason))
+    }
 }
 
 /// Keeper submits archive operations in radio arrival order. Main-actor completions use the same order.

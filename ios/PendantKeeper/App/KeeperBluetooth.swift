@@ -37,23 +37,18 @@ final class KeeperBluetooth: NSObject, KeeperRadio, @preconcurrency CBCentralMan
     private let receiveLimit = 2 * 1024 * 1024 * 1024
 
     func find(previous: UUID? = nil) {
-        // Retire a connection that has not reported its disconnect yet, so a new search is never blocked by it.
-        if let old = target, let central, old.state != .disconnected { central.cancelPeripheralConnection(old) }
-        clear()
-        central?.stopScan()
+        retire()
         resumeID = previous
         closing = false
-        candidates = [:]
         central = CBCentralManager(delegate: self, queue: .main)
     }
 
     func centralManagerDidUpdateState(_ central: CBCentralManager) {
         guard central === self.central else { return }
-        if central.state == .unknown || central.state == .resetting { return }
         guard central.state == .poweredOn else {
-            event?(.failed(central.state == .unauthorized
+            disconnect(reason: central.state == .unauthorized
                 ? "Bluetooth permission is off for Pendant Keeper. Turn it on in Settings › Pendant Keeper."
-                : "Bluetooth is off or unavailable."))
+                : "Bluetooth is off or unavailable.")
             return
         }
         guard target == nil, !closing else { return }
@@ -78,7 +73,9 @@ final class KeeperBluetooth: NSObject, KeeperRadio, @preconcurrency CBCentralMan
     }
 
     func connect(_ id: UUID) {
-        guard let p = candidates[id], let central else { event?(.failed("The selected Pendant is unavailable.")); return }
+        guard let p = candidates[id], let central, central.state == .poweredOn else {
+            event?(.failed("The selected Pendant is unavailable.")); return
+        }
         central.stopScan()
         closing = false
         pending = []
@@ -149,10 +146,25 @@ final class KeeperBluetooth: NSObject, KeeperRadio, @preconcurrency CBCentralMan
     }
 
     func disconnect() {
-        central?.stopScan()
+        disconnect(reason: nil)
+    }
+
+    private func disconnect(reason: String?) {
         closing = true
-        if let p = target, p.state != .disconnected { central?.cancelPeripheralConnection(p) }
-        else { clear(); event?(.disconnected) }
+        let poweredOn = central?.state == .poweredOn
+        if poweredOn { central?.stopScan() }
+        closeLink(poweredOn: poweredOn, connecting: target?.state == .connecting, connected: target?.state == .connected,
+                  reason: reason, cancelRequest: {
+            if let target { central?.cancelPeripheralConnection(target) }
+        }, clear: clear)
+    }
+
+    func retire() {
+        closing = true
+        central?.delegate = nil
+        clear()
+        candidates = [:]
+        central = nil
     }
 
     private func clear() {
@@ -173,6 +185,6 @@ final class KeeperBluetooth: NSObject, KeeperRadio, @preconcurrency CBCentralMan
     func centralManager(_ central: CBCentralManager, didDisconnectPeripheral p: CBPeripheral, error: Error?) {
         guard central === self.central, target === p else { return }
         clear()
-        event?(.disconnected)
+        event?(.disconnected(nil))
     }
 }

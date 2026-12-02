@@ -140,7 +140,6 @@ final class SyncEngine {
         self.libraryProblem = libraryProblem
         self.scheduler = scheduler
         self.timing = timing
-        radio.event = { [weak self] in self?.receive($0) }
         reloadJournal()
         refreshSummary()
     }
@@ -378,25 +377,33 @@ final class SyncEngine {
         arm(timing.find) { [weak self] in
             self?.fail("Couldn’t find the Pendant. Keep it close to the iPhone and make sure the Limitless app is closed.")
         }
-        radioClosed = false
-        radio.find(previous: wanted)
+        find(previous: wanted)
     }
 
     private func startChoosing() {
-        radioClosed = false
         candidates = [:]
         phase = .choosing
         message = recoveryNeeded
             ? "Identify the original recorder used for the interrupted download. Select it only if you recognize it."
             : "Choose your Pendant. It appears here when this iPhone is already paired with it. Pendant Keeper syncs it right away."
         arm(timing.choose) { [weak self] in self?.end("No Pendant was chosen.") }
-        radio.find(previous: nil)
+        find(previous: nil)
+    }
+
+    private func find(previous: UUID?) {
+        let generation = UUID()
+        connection = generation
+        radioClosed = false
+        radio.event = { [weak self] event in
+            guard let self, self.connection == generation else { return }
+            self.receive(event)
+        }
+        radio.find(previous: previous)
     }
 
     private func connect() {
         guard let target else { return }
         radioClosed = false
-        connection = UUID()
         preflightRequest = nil
         stopStatusRequest = nil
         statusRejection = ""
@@ -407,7 +414,13 @@ final class SyncEngine {
     }
 
     private func receive(_ event: KeeperRadioEvent) {
-        guard phase != .idle else { return }
+        guard phase != .idle, endingBatch == nil else { return }
+        if phase == .disconnecting {
+            guard case .disconnected = event else { return }
+            radioClosed = true
+            runAfterDisconnect()
+            return
+        }
         do {
             switch event {
             case let .found(id, name):
@@ -449,13 +462,10 @@ final class SyncEngine {
                 if (phase == .stopping || phase == .stoppingInterrupted), purpose != .freshStatus, command == .stopBatch, stopStatusRequest == nil {
                     stopStatusRequest = try send(.status)
                 }
-            case .disconnected:
+            case let .disconnected(reason):
                 radioClosed = true
-                if phase == .disconnecting {
-                    runAfterDisconnect()
-                } else {
-                    fail("The Pendant disconnected.")
-                }
+                if reason != nil { automaticCleanupUsed = true }
+                end(reason ?? "The Pendant disconnected.")
             case let .failed(reason):
                 fail(reason)
             }
@@ -611,15 +621,14 @@ final class SyncEngine {
         if phase == .stopping {
             // The OFF gate can be cleared immediately. Finish only after every earlier
             // notification has delivered its durable result, including trailing evidence.
-            disconnect(then: { [weak self] in
+            let drain = { [weak self] in
                 guard let self else { return }
                 self.endingBatch = record.id
                 self.work.submit({}) { [weak self] _ in
-                    guard let self, self.endingBatch == record.id else { return }
-                    self.endingBatch = nil
-                    self.finishSync()
+                    self?.finishSync(for: record.id)
                 }
-            })
+            }
+            disconnect(then: drain, onTimeout: drain)
             return
         }
         // An interrupted batch is now confirmed off. Retire it; its saved pages stay in the archive.
@@ -627,7 +636,7 @@ final class SyncEngine {
                                    note: "Stopped on a later connection."))
         lastOutcome = journal.history.last
         outstanding = journal.outstanding ?? []
-        reconcileHistory()
+        if archiveReady { reconcileHistory() }
         if purpose == .cleanup(thenSync: true) {
             disconnect(then: { [weak self] in
                 guard let self else { return }
@@ -642,11 +651,8 @@ final class SyncEngine {
         }
     }
 
-    private func finishSync() {
-        guard let record = journal.active, let current = progress else {
-            end("Sync finished.")
-            return
-        }
+    private func finishSync(for id: UUID) {
+        guard endingBatch == id, let record = journal.active, record.id == id, let current = progress else { return }
         let missing = max(0, current.window.count - current.received)
         let complete = stopReason == nil && missing == 0
         var result = outcome(for: record, result: complete ? .complete : .incomplete, note: stopReason ?? "")
@@ -683,12 +689,24 @@ final class SyncEngine {
         return outcome
     }
 
-    private func disconnect(then next: @escaping () -> Void) {
+    private func disconnect(then next: @escaping () -> Void, onTimeout: (() -> Void)? = nil) {
         if radioClosed { next(); return }
         phase = .disconnecting
         afterDisconnect = next
         arm(timing.disconnect) { [weak self] in
-            self?.message = "Waiting for the previous Pendant connection to disconnect."
+            guard let self, self.phase == .disconnecting, self.afterDisconnect != nil else { return }
+            self.connection = UUID()
+            self.radio.event = nil
+            self.radio.retire()
+            self.radioClosed = true
+            self.afterDisconnect = nil
+            self.automaticCleanupUsed = true
+            if let onTimeout { onTimeout() }
+            else {
+                let message = self.journal.active?.batchMayBeActive == true
+                    ? "Disconnect timed out." : "Disconnect timed out. Tap Sync now to try again."
+                self.end(message)
+            }
         }
         radio.disconnect()
     }
@@ -712,6 +730,7 @@ final class SyncEngine {
 
     private func end(_ text: String) {
         cancelTimer()
+        endingBatch = nil
         let gate = journal.active?.batchMayBeActive == true
         recoveryNeeded = gate
         candidates = [:]

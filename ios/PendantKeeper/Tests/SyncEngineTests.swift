@@ -12,11 +12,15 @@ private final class FakeRadio: KeeperRadio {
     private(set) var lookups: [UUID?] = []
     private(set) var connects: [UUID] = []
     private(set) var connected = false
+    private(set) var connecting = false
+    private(set) var cancellations = 0
+    private(set) var retirements = 0
+    var poweredOn = true
     var delaysDisconnect = false
     var beforeWrite: ((KeeperCommand) -> Void)?
 
     func find(previous: UUID?) { lookups.append(previous) }
-    func connect(_ id: UUID) { connects.append(id) }
+    func connect(_ id: UUID) { connects.append(id); connecting = true }
     func write(_ command: KeeperCommand) throws -> UInt32 {
         guard connected else { throw CoreError.conflict }
         beforeWrite?(command)
@@ -24,19 +28,30 @@ private final class FakeRadio: KeeperRadio {
         return UInt32(commands.count)
     }
     func disconnect() {
-        guard !delaysDisconnect else { return }
+        closeLink(poweredOn: poweredOn, connecting: connecting, connected: connected,
+                  reason: poweredOn ? nil : "Bluetooth is off.", cancelRequest: {
+            cancellations += 1
+        }, clear: clear)
+        if poweredOn && connected && !delaysDisconnect { drop() }
+    }
+    func retire() {
+        retirements += 1
+        clear()
+    }
+    private func clear() {
+        connecting = false
         connected = false
-        event?(.disconnected)
     }
     func ready() {
+        connecting = false
         connected = true
         event?(.ready)
     }
     func send(_ e: KeeperRadioEvent) { event?(e) }
     /// Simulates the link dropping without a disconnect request from the app.
     func drop() {
-        connected = false
-        event?(.disconnected)
+        clear()
+        event?(.disconnected(nil))
     }
 }
 
@@ -980,7 +995,7 @@ final class SyncEngineTests: XCTestCase, @unchecked Sendable {
     }
 
     @MainActor
-    func testDisconnectTimeoutWaitsForCallbackAndFreshProbeNeverSendsStop() async throws {
+    func testConnectedLinkWaitsForCallbackAndFreshProbeNeverSendsStop() async throws {
         let first = try Harness()
         defer { try? FileManager.default.removeItem(at: first.root) }
         startSync(first, oldest: 1, newest: 2)
@@ -1000,7 +1015,7 @@ final class SyncEngineTests: XCTestCase, @unchecked Sendable {
         h.radio.delaysDisconnect = true
         confirmStop(h)
         let connections = h.radio.connects
-        h.scheduler.fire()
+        XCTAssertEqual(h.scheduler.live?.seconds, h.engine.timing.disconnect)
         XCTAssertEqual(h.engine.phase, .disconnecting)
         XCTAssertEqual(h.radio.connects, connections)
         h.radio.ready() // A stale callback from the closing connection.
@@ -1008,6 +1023,165 @@ final class SyncEngineTests: XCTestCase, @unchecked Sendable {
         h.radio.delaysDisconnect = false
         h.radio.drop()
         XCTAssertEqual(h.engine.phase, .connecting)
+    }
+
+    func testBluetoothPowerLossClearsLinkWithoutCancellingOrClearingBatchGate() async throws {
+        let h = try Harness()
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        startSync(h, oldest: 2, newest: 4)
+        let id = h.engine.journal.active?.id
+        h.radio.poweredOn = false
+        h.radio.disconnect() // CoreBluetooth's power-state callback; no didDisconnect follows.
+        XCTAssertFalse(h.radio.connected)
+        XCTAssertEqual(h.radio.cancellations, 0)
+        XCTAssertEqual(h.radio.commands, [.status, .startBatch])
+        XCTAssertEqual(h.engine.phase, .idle)
+        XCTAssertTrue(h.engine.message.contains("Bluetooth is off"))
+        XCTAssertTrue(h.engine.recoveryNeeded)
+        XCTAssertEqual(h.engine.journal.active?.id, id)
+        XCTAssertEqual(h.engine.journal.active?.batchMayBeActive, true)
+        h.radio.poweredOn = true
+        h.engine.stopInterruptedSync()
+        h.radio.send(.found(device, "Original"))
+        h.radio.ready()
+        confirmStop(h)
+        XCTAssertFalse(h.engine.recoveryNeeded)
+    }
+
+    func testCancellingOrTimingOutPendingConnectionDoesNotNeedDisconnectCallback() async throws {
+        for timeout in [false, true] {
+            let h = try Harness()
+            defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+            h.engine.syncNow()
+            h.radio.send(.found(device, "Original"))
+            h.engine.choose(device)
+            h.radio.delaysDisconnect = true
+            let old = try XCTUnwrap(h.radio.event)
+            XCTAssertTrue(h.radio.connecting)
+            if timeout { h.scheduler.fire() } else { h.engine.cancel() }
+            XCTAssertEqual(h.radio.cancellations, 1)
+            XCTAssertFalse(h.radio.connecting)
+            XCTAssertEqual(h.engine.phase, .idle)
+            XCTAssertTrue(h.engine.canSync)
+            h.engine.syncNow()
+            h.radio.send(.found(device, "Original"))
+            old(.ready)
+            old(.disconnected(nil))
+            XCTAssertEqual(h.engine.phase, .connecting)
+            XCTAssertTrue(h.radio.commands.isEmpty)
+        }
+    }
+
+    func testMissingDisconnectRetiresCallbacksAndKeepsGateUntilFreshCorrelatedOff() async throws {
+        let h = try Harness()
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        startSync(h, oldest: 8, newest: 9)
+        let old = try XCTUnwrap(h.radio.event)
+        let original = try XCTUnwrap(h.engine.journal.active)
+        h.radio.delaysDisconnect = true
+        h.engine.cancel()
+        h.scheduler.fire() // No correlated OFF.
+        XCTAssertEqual(h.engine.phase, .disconnecting)
+        let lookups = h.radio.lookups
+        old(.failed("late"))
+        XCTAssertEqual(h.scheduler.live?.seconds, h.engine.timing.disconnect)
+        h.scheduler.fire() // No didDisconnect.
+        XCTAssertEqual(h.radio.retirements, 1)
+        XCTAssertEqual(h.engine.phase, .idle)
+        XCTAssertTrue(h.engine.recoveryNeeded)
+        XCTAssertEqual(h.engine.journal.active?.id, original.id)
+        XCTAssertEqual(h.engine.journal.active?.batchMayBeActive, true)
+        XCTAssertEqual(h.radio.lookups, lookups)
+        XCTAssertTrue(h.engine.message.contains("Stop interrupted sync"))
+        h.engine.checkOnFreshConnection()
+        h.radio.send(.found(device, "Original"))
+        h.radio.ready()
+        let request = UInt32(h.radio.commands.count)
+        old(.disconnected(nil))
+        old(.payload(offStatus(request: request)))
+        h.radio.send(.payload(offStatus(request: request - 1)))
+        XCTAssertTrue(h.engine.recoveryNeeded)
+        XCTAssertEqual(h.engine.phase, .stoppingInterrupted)
+        h.radio.delaysDisconnect = false
+        h.radio.send(.payload(offStatus(request: request)))
+        XCTAssertEqual(h.engine.phase, .idle)
+        XCTAssertFalse(h.engine.recoveryNeeded)
+        XCTAssertEqual(h.radio.commands, [.status, .startBatch, .stopBatch, .status])
+    }
+
+    func testLateRadioFailureDuringArchiveDrainCannotEndTheNextSync() async throws {
+        let work = BufferedWork()
+        let h = try Harness(work: work)
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        startSync(h, oldest: 1, newest: 1)
+        let first = try XCTUnwrap(h.engine.journal.active?.id)
+        deliver(h, [1])
+        work.hold = true
+        deliver(h, [1], override: [1: page(1, stamp: 55)])
+        confirmStop(h)
+        let old = try XCTUnwrap(h.radio.event)
+        old(.failed("late radio failure"))
+        old(.payload(notification([page(9)])))
+        h.engine.syncNow()
+        XCTAssertEqual(h.engine.phase, .disconnecting)
+        XCTAssertNil(h.engine.lastOutcome)
+        XCTAssertEqual(h.engine.journal.active?.id, first)
+        work.drain()
+        XCTAssertEqual(h.engine.journal.history.map(\.id), [first])
+        XCTAssertEqual(h.engine.lastOutcome?.conflicts, 1)
+        XCTAssertEqual(h.engine.lastOutcome?.outsideWindow, 0)
+        startSync(h, oldest: 2, newest: 2)
+        let second = try XCTUnwrap(h.engine.journal.active?.id)
+        XCTAssertNotEqual(second, first)
+        old(.failed("retired connection"))
+        XCTAssertEqual(h.engine.phase, .receiving)
+        deliver(h, [2])
+        confirmStop(h)
+        XCTAssertEqual(h.engine.journal.history.map(\.id), [first, second])
+        XCTAssertEqual(h.engine.lastOutcome?.result, .complete)
+    }
+
+    func testMissingDisconnectAfterConfirmedOffFinishesAcceptedWrites() async throws {
+        let work = BufferedWork()
+        let h = try Harness(work: work)
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        startSync(h, oldest: 7, newest: 7)
+        deliver(h, [7])
+        work.hold = true
+        deliver(h, [7], override: [7: page(7, stamp: 42)])
+        h.radio.delaysDisconnect = true
+        confirmStop(h)
+        XCTAssertEqual(h.engine.journal.active?.batchMayBeActive, false)
+        h.scheduler.fire()
+        XCTAssertEqual(h.radio.retirements, 1)
+        XCTAssertNil(h.engine.lastOutcome)
+        work.drain()
+        XCTAssertTrue(h.engine.canSync)
+        XCTAssertEqual(h.engine.lastOutcome?.result, .complete)
+        XCTAssertEqual(h.engine.lastOutcome?.conflicts, 1)
+        XCTAssertNil(h.engine.journal.active)
+    }
+
+    func testStopWhileArchiveIsLockedDefersCoverageUntilUnlock() async throws {
+        var h = try Harness()
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        startSync(h, oldest: 40, newest: 41)
+        deliver(h, [40])
+        h.close()
+        h = try Harness(root: h.root)
+        h.engine.setProtectedDataAvailable(false)
+        h.engine.stopInterruptedSync()
+        h.radio.send(.found(device, "Original"))
+        h.radio.ready()
+        h.radio.delaysDisconnect = true
+        confirmStop(h)
+        XCTAssertFalse(h.engine.recoveryNeeded)
+        XCTAssertEqual(h.engine.lastOutcome?.needsCoverageReconciliation, true)
+        XCTAssertFalse(h.engine.message.contains("could not be verified"))
+        h.radio.drop()
+        h.engine.setProtectedDataAvailable(true)
+        XCTAssertEqual(h.engine.lastOutcome?.needsCoverageReconciliation, false)
+        XCTAssertEqual(h.engine.lastOutcome?.missingRanges, [.init(first: 41, last: 41)])
     }
 
     @MainActor
