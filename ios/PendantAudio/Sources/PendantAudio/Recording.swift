@@ -1,0 +1,78 @@
+import Foundation
+import PendantCore
+
+/// A contiguous run of archived audio within one device, session, and sequence epoch.
+public struct Recording: Identifiable, Sendable {
+    /// Stable across refreshes and app launches while the recording's first packet remains the same.
+    public var id: String {
+        "\(scope.device):\(scope.session):\(scope.epoch):\(firstIndex):\(slices[0].packets.lowerBound)"
+    }
+
+    public let scope: PageScope
+    public var firstIndex: UInt32 { slices[0].entry.index }
+    public var lastIndex: UInt32 { slices[slices.count - 1].entry.index }
+    /// Start time of the first included page, adjusted for a split within that page.
+    public let start: Date
+    /// Encoded audio duration, in seconds.
+    public var duration: TimeInterval { Double(packetCount) * PendantOpus.packetDuration }
+    public var pageCount: Int { slices.count }
+    /// Gaps or unavailable pages bordering this recording within the same scope.
+    public internal(set) var issues: [RecordingIssue] = []
+
+    let archiveRoot: URL
+    let slices: [PageSlice]
+    let packetCount: Int
+}
+
+/// Missing or unusable source indices discovered during a refresh.
+public struct RecordingIssue: Identifiable, Hashable, Sendable {
+    public enum Reason: String, Sendable {
+        case missingPages, unreadablePage, hashMismatch, malformedPage, identityMismatch, encryptedPage, unsupportedPackets
+    }
+
+    public var id: Self { self }
+    public let scope: PageScope
+    public let indices: ClosedRange<UInt32>
+    public let reason: Reason
+}
+
+struct PageSlice: Sendable {
+    let entry: LedgerEntry
+    let packets: Range<Int>
+}
+
+enum PendantOpus {
+    // omi@fab07e226686d94f8ae506f5f83c64de947f53b6
+    // app/ios/Runner/Batch/LimitlessBatchAudioWriter.swift:28,91-95 (50 fps, 16000 Hz, mono).
+    static let sampleRate = 16_000
+    static let packetsPerSecond = 50
+    static let packetDuration = 1.0 / Double(packetsPerSecond)
+    static let maximumDuration: TimeInterval = 60 * 60
+
+    // Match PendantCore.OggOpus.mux and the 20 ms subset of FlashPage's TOC heuristic.
+    // omi at the revision above, app/ios/Runner/Limitless/LimitlessProtocol.swift:408-426.
+    static func supports(_ packet: Data) -> Bool {
+        guard let toc = packet.first else { return false }
+        return toc == 0xb8 || toc == 0x78 || toc == 0xf8
+    }
+}
+
+enum AudioError: LocalizedError {
+    case unsafeLocation
+    case incompatibleRecording
+    case pageUnavailable(UInt32, RecordingIssue.Reason)
+    case invalidSampleRate
+    case codecUnavailable
+    case decodingFailed
+
+    var errorDescription: String? {
+        switch self {
+        case .unsafeLocation: "Choose a local derived-data directory outside the archive."
+        case .incompatibleRecording: "This recording belongs to a different archive."
+        case let .pageUnavailable(index, reason): "Archived page \(index) cannot be read (\(reason.rawValue))."
+        case .invalidSampleRate: "The WAV sample rate must be between 8,000 and 192,000 Hz."
+        case .codecUnavailable: "The system audio converter is unavailable."
+        case .decodingFailed: "The Opus stream could not be decoded to its expected duration."
+        }
+    }
+}
