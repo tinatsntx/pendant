@@ -2,7 +2,7 @@ name: PendantCore
 on:
   pull_request:
     branches: [main]
-    paths: ['ios/**', '.github/workflows/pendant-core.yml']
+    paths: ['ios/**', 'archive_verify.py', '.github/workflows/pendant-core.yml']
   workflow_dispatch:
 
 permissions:
@@ -23,11 +23,17 @@ jobs:
         working-directory: ios/PendantCore
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Install Python for the receipt interoperability test
+        run: |
+          apt-get update
+          apt-get install --yes --no-install-recommends python3
       - name: Build and test offline package (synthetic data only)
         env:
           PENDANT_CRASH_ITERATIONS: "1000"
         run: swift test
       - name: Prove ACK and token creation are unavailable to clients
         run: bash Scripts/check-api.sh
+      - name: Rehearse synthetic ACK trials and process-kill recovery
+        run: swift test -Xswiftc -DPENDANT_SYNTHETIC_ACK --filter AckTrialTests
       - name: Test M1 synthetic archive and USB export
         run: swift test --package-path ../PendantKeeper

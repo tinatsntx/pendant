@@ -12,7 +12,7 @@ public struct AckBoundary {
         }
     }
 
-    public enum Block: Equatable {
+    public enum Block: Equatable, Sendable {
         case missing(UInt32), unsafePage(UInt32, PageClassification), backupUnavailable(UInt32)
         case decodeUnverified(UInt32), integrity(UInt32), wrapOrInvalidRange, storageFailure, protectedData
     }

@@ -653,6 +653,7 @@ final class FormatAndSafetyTests: XCTestCase {
     }
 
     private func assertSafeSources(at directory: URL, imports: [String], probe: Bool, trial: Bool = false) throws {
+        let receiptKeyStore = packageRoot.appendingPathComponent("Sources/PendantCore/ReceiptKeyStore.swift")
         var traversalError: Error?
         let enumerator = try XCTUnwrap(FileManager.default.enumerator(at: directory, includingPropertiesForKeys: nil,
                                                                     errorHandler: { _, error in
@@ -670,6 +671,7 @@ final class FormatAndSafetyTests: XCTestCase {
                 XCTAssertFalse(source.contains("CoreBluetooth"), file.path)
             }
             for line in source.split(whereSeparator: \.isNewline) where line.hasPrefix("import ") {
+                if file.path == receiptKeyStore.path, line == "import Security" { continue }
                 XCTAssertTrue(imports.contains(String(line.dropFirst("import ".count))), "\(file.path): \(line)")
             }
             scanned += 1

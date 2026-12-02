@@ -14,6 +14,10 @@ Commands
       Re-hash a backup copy against a manifest and list missing, changed and
       extra files. Use it for the two-copy and restore checks.
 
+  pendant-receipt COPY_DIR --device ID --session N --epoch ID --first N --last N
+      --challenge UUID --key-file FILE --source-dir DIR
+      Flush raw pages on the mounted independent copy and print an authenticated v4 receipt.
+
 Exit status: 0 = no integrity errors, 1 = integrity errors found, 2 = usage error.
 
 Standard library only (Python 3.11+). ffmpeg is optional and used only for
@@ -26,17 +30,22 @@ import argparse
 import concurrent.futures
 import datetime as dt
 import hashlib
+import hmac
 import io
 import json
 import os
+import plistlib
 import random
 import re
 import shutil
+import stat
 import struct
 import subprocess
 import sys
 import tempfile
+import uuid
 import zipfile
+from dataclasses import dataclass
 from pathlib import Path
 
 TOOL_VERSION = "0.2.0"
@@ -569,6 +578,424 @@ def cmd_check_copy(opts: argparse.Namespace) -> int:
     return 1 if failed else 0
 
 
+@dataclass(frozen=True)
+class ReceiptVolume:
+    identity: str
+    mount: Path
+    disks: frozenset[str]
+    windows_path: str | None = None
+
+
+def linux_mount(path: Path) -> tuple[Path, str, str]:
+    def unescape(value: str) -> str:
+        return re.sub(r"\\([0-7]{3})", lambda match: chr(int(match[1], 8)), value)
+
+    best = None
+    for line in Path("/proc/mounts").read_text(errors="surrogateescape").splitlines():
+        source, target, kind, *_ = line.split()
+        mount = Path(unescape(target))
+        if path.is_relative_to(mount) and (best is None or len(mount.parts) >= len(best[0].parts)):
+            best = (mount, kind, unescape(source))
+    if best is None:
+        raise ValueError("could not identify the Linux mount")
+    return best
+
+
+def linux_disks(device: int, source: str) -> frozenset[str]:
+    def backing_disks(node: Path) -> set[str]:
+        node = node.resolve(strict=True)
+        if (node / "partition").exists():
+            node = node.parent
+        slaves = node / "slaves"
+        members = list(slaves.iterdir()) if slaves.is_dir() else []
+        if members:
+            return set().union(*(backing_disks(member) for member in members))
+        return {node.name}
+
+    try:
+        if source.startswith("/dev/"):
+            info = os.stat(source)
+            if stat.S_ISBLK(info.st_mode):
+                device = info.st_rdev
+    except OSError:
+        pass  # The block-device node may be hidden in a mount namespace.
+    try:
+        return frozenset(backing_disks(Path(f"/sys/dev/block/{os.major(device)}:{os.minor(device)}")))
+    except OSError:
+        return frozenset()
+
+
+def mac_mount(path: Path) -> tuple[Path, str, str, bool]:
+    import ctypes as c
+
+    class StatFS(c.Structure):
+        _fields_ = [("bsize", c.c_uint32), ("iosize", c.c_int32), ("counts", c.c_uint64 * 5),
+                    ("fsid", c.c_int32 * 2), ("owner", c.c_uint32), ("type", c.c_uint32),
+                    ("flags", c.c_uint32), ("subtype", c.c_uint32), ("kind", c.c_char * 16),
+                    ("mount", c.c_char * 1024), ("source", c.c_char * 1024), ("reserved", c.c_uint32 * 8)]
+
+    libc = c.CDLL(None, use_errno=True)
+    statfs = getattr(libc, "statfs$INODE64", None) or libc.statfs
+    statfs.argtypes = (c.c_char_p, c.POINTER(StatFS))
+    data = StatFS()
+    if statfs(os.fsencode(path), c.byref(data)) != 0:
+        error = c.get_errno()
+        raise OSError(error, os.strerror(error), path)
+    return Path(os.fsdecode(data.mount)), os.fsdecode(data.kind), os.fsdecode(data.source), bool(data.flags & 0x1000)
+
+
+def mac_disks(source: str, kind: str) -> frozenset[str]:
+    def diskutil(*argv: str) -> dict:
+        try:
+            data = subprocess.check_output(["/usr/sbin/diskutil", *argv],
+                                           stderr=subprocess.DEVNULL, timeout=5)
+            result = plistlib.loads(data)
+        except (OSError, ValueError, subprocess.SubprocessError, plistlib.InvalidFileException):
+            return {}
+        return result if isinstance(result, dict) else {}
+
+    def info(identifier: str) -> dict:
+        if not isinstance(identifier, str) or not re.fullmatch(r"(?:/dev/)?disk[0-9]+(?:s[0-9]+)*", identifier):
+            return {}
+        return diskutil("info", "-plist", identifier)
+
+    def container_stores(container: str) -> list:
+        # An APFS volume (for example /dev/disk3s5) usually names only its
+        # synthesized container. Ask the container, then the APFS list.
+        if not isinstance(container, str) or not re.fullmatch(r"disk[0-9]+", container):
+            return []
+        stores = info(container).get("APFSPhysicalStores")
+        if isinstance(stores, list) and stores:
+            return stores
+        containers = diskutil("apfs", "list", "-plist").get("Containers")
+        for entry in containers if isinstance(containers, list) else []:
+            if isinstance(entry, dict) and entry.get("ContainerReference") == container:
+                stores = entry.get("PhysicalStores")
+                return stores if isinstance(stores, list) else []
+        return []
+
+    volume = info(source)
+    backing = [volume]
+    if kind == "apfs":
+        # The APFS container's virtual disk number is different from its physical stores.
+        stores = volume.get("APFSPhysicalStores")
+        if not isinstance(stores, list) or not stores:
+            stores = container_stores(volume.get("APFSContainerReference") or volume.get("ParentWholeDisk"))
+        # No resolvable physical store leaves `backing` empty, so the caller fails closed.
+        backing = [info(store.get("APFSPhysicalStore", store.get("DeviceIdentifier", "")))
+                   for store in stores if isinstance(store, dict)]
+    disks = set()
+    for item in backing:
+        disk = item.get("ParentWholeDisk") or (item.get("DeviceIdentifier") if item.get("WholeDisk") else None)
+        if not disk or not re.fullmatch(r"disk[0-9]+", disk):
+            return frozenset()
+        whole = info(disk)
+        if any("disk image" in str(entry.get("BusProtocol", "")).casefold() or
+               entry.get("VirtualOrPhysical") == "Virtual" for entry in (item, whole)):
+            raise ValueError("volume is backed by a virtual disk, disk image or RAM disk")
+        if not whole:
+            return frozenset()
+        disks.add(disk)
+    return frozenset(disks)
+
+
+class UnsupportedWindowsDrive(ValueError):
+    """The destination is a recognized remote, optical, or RAM drive."""
+
+
+def windows_volume(root: Path, *, destination: bool) -> ReceiptVolume:
+    import ctypes
+    from ctypes import wintypes
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    get_mount_path = kernel.GetVolumePathNameW
+    get_mount_path.argtypes = (wintypes.LPCWSTR, wintypes.LPWSTR, wintypes.DWORD)
+    get_mount_path.restype = wintypes.BOOL
+    get_volume_name = kernel.GetVolumeNameForVolumeMountPointW
+    get_volume_name.argtypes = get_mount_path.argtypes
+    get_volume_name.restype = wintypes.BOOL
+    get_drive_type = kernel.GetDriveTypeW
+    get_drive_type.argtypes = (wintypes.LPCWSTR,)
+    get_drive_type.restype = wintypes.UINT
+    mount = ctypes.create_unicode_buffer(32768)
+    volume = ctypes.create_unicode_buffer(64)
+    if not get_mount_path(str(root), mount, len(mount)):
+        raise ctypes.WinError(ctypes.get_last_error())
+    drive_type = get_drive_type(mount.value)
+    if drive_type not in (2, 3):  # DRIVE_REMOVABLE, DRIVE_FIXED
+        if destination:
+            if drive_type in (4, 5, 6):  # DRIVE_REMOTE, DRIVE_CDROM, DRIVE_RAMDISK
+                raise UnsupportedWindowsDrive("destination must be a local disk (no network or RAM drives)")
+            raise ValueError(f"could not identify the Windows drive type ({drive_type})")
+        return ReceiptVolume(mount.value.casefold(), Path(mount.value), frozenset())
+    if not get_volume_name(mount.value, volume, len(volume)):
+        raise ctypes.WinError(ctypes.get_last_error())
+    device_path = volume.value.rstrip("\\")
+    guid = re.fullmatch(r"\\\\\?\\Volume\{([0-9A-Fa-f-]{36})\}", device_path)
+    if guid is None:
+        raise ValueError("unexpected Windows volume name")
+    disks = windows_disk_extents(kernel, device_path)
+    if not disks:
+        raise ValueError("could not identify the physical disks for the Windows volume")
+    return ReceiptVolume("windows:" + str(uuid.UUID(guid[1])), Path(mount.value), disks, device_path)
+
+
+def windows_volume_handle(kernel, path: str, access: int):
+    import ctypes
+    from ctypes import wintypes
+
+    create = kernel.CreateFileW
+    create.argtypes = (wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
+                       wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE)
+    create.restype = wintypes.HANDLE
+    kernel.CloseHandle.argtypes = (wintypes.HANDLE,)
+    kernel.CloseHandle.restype = wintypes.BOOL
+    handle = create(path, access, 3, None, 3, 0, None)  # share reads/writes, OPEN_EXISTING
+    if handle == ctypes.c_void_p(-1).value:
+        raise ctypes.WinError(ctypes.get_last_error())
+    return handle
+
+
+def windows_disk_extents(kernel, path: str) -> frozenset[str]:
+    import ctypes as c
+    from ctypes import wintypes as w
+
+    class Extent(c.Structure):
+        _fields_ = [("disk", w.DWORD), ("offset", c.c_int64), ("length", c.c_int64)]
+
+    class Extents(c.Structure):
+        _fields_ = [("count", w.DWORD), ("items", Extent * 256)]
+
+    handle = windows_volume_handle(kernel, path, 0)
+    try:
+        ioctl = kernel.DeviceIoControl
+        ioctl.argtypes = (w.HANDLE, w.DWORD, w.LPVOID, w.DWORD, w.LPVOID, w.DWORD, w.LPDWORD, w.LPVOID)
+        ioctl.restype = w.BOOL
+        data, returned = Extents(), w.DWORD()
+        # IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS, synchronous (lpOverlapped is NULL).
+        if not ioctl(handle, 0x560000, None, 0, c.byref(data), c.sizeof(data), c.byref(returned), None):
+            raise c.WinError(c.get_last_error())
+        if not 0 < data.count <= len(data.items) or returned.value < Extents.items.offset + data.count * c.sizeof(Extent):
+            raise ValueError("invalid Windows disk extents response")
+        return frozenset(str(item.disk) for item in data.items[:data.count])
+    finally:
+        kernel.CloseHandle(handle)
+
+
+def receipt_volume(path: Path, device: int, *, destination: bool) -> ReceiptVolume:
+    if os.name == "nt":
+        return windows_volume(path, destination=destination)
+    if sys.platform.startswith("linux"):
+        mount, kind, source = linux_mount(path)
+        disks = linux_disks(device, source)
+        # A Btrfs mount source identifies only one member of a possible multi-disk filesystem.
+        local_disk = kind in {"ext2", "ext3", "ext4", "xfs", "f2fs", "vfat", "exfat", "ntfs3"}
+        if destination and not local_disk:
+            raise ValueError(f"unsupported destination filesystem ({kind})")
+        if any(re.fullmatch(r"(?:ram|zram|loop|nbd|rbd|drbd)[0-9]+", disk) for disk in disks):
+            raise ValueError(f"unsupported filesystem backing device ({kind})")
+        if kind == "btrfs" or (local_disk and not disks):
+            raise ValueError(f"could not identify all backing disks for the filesystem ({kind})")
+    elif sys.platform == "darwin":
+        mount, kind, source, local = mac_mount(path)
+        if destination and (not local or kind not in {"apfs", "hfs", "msdos", "exfat"} or not source.startswith("/dev/disk")):
+            raise ValueError(f"unsupported destination filesystem or backing device ({kind})")
+        disks = mac_disks(source, kind)
+        if local and source.startswith("/dev/disk") and not disks:
+            raise ValueError("could not identify the physical disks for the macOS volume")
+    else:
+        raise ValueError("cannot check local-disk backing on this OS")
+    return ReceiptVolume(f"posix:{device}", mount, disks)
+
+
+def read_receipt_key(path: Path) -> bytes:
+    known_roots = {"dropbox", "google drive", "google drive for desktop", "my drive", "onedrive", "icloud drive",
+                   "googledrive", "iclouddrive", "cloudstorage", "mobile documents", "backups.backupdb",
+                   "filehistory", "time machine", "backups"}
+    resolved = path.resolve()
+    sync_dirs = (Path(value).resolve() for name in ("OneDrive", "OneDriveConsumer", "OneDriveCommercial")
+                 if (value := os.environ.get(name)))
+    if (any(part.casefold() in known_roots or part.casefold().startswith("onedrive - ")
+            for part in (*path.absolute().parts, *resolved.parts)) or
+            any(resolved.is_relative_to(directory) for directory in sync_dirs)):
+        print("WARNING: the receipt key is under a common sync or backup path; move it to private local storage.", file=sys.stderr)
+    with open(path, "rb", opener=None if os.name == "nt" else
+              lambda name, flags: os.open(name, flags | os.O_NONBLOCK)) as stream:
+        info = os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError("the PC receipt key must be a regular file")
+        if os.name == "nt":
+            print("WARNING: Windows key ACLs were not checked; verify the key is readable only by your account and trusted system administrators.",
+                  file=sys.stderr)
+        elif info.st_uid != os.geteuid() or info.st_mode & (stat.S_IRGRP | stat.S_IROTH):
+            raise ValueError("the PC receipt key is readable by other users; use a file you own with mode 0600")
+        key = stream.read(33)
+    if len(key) != 32:
+        raise ValueError("the PC receipt key must contain exactly 32 bytes")
+    return key
+
+
+def flush_receipt_directories(directories: set[Path], volume: ReceiptVolume, device: int) -> None:
+    if volume.windows_path is not None:
+        if any(path.stat().st_dev != device for path in directories):
+            raise ValueError("destination directory is on another volume")
+        # Win32 FlushFileBuffers requires a writable volume handle and administrator access.
+        import ctypes
+        from ctypes import wintypes
+
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        handle = windows_volume_handle(kernel, volume.windows_path, 0x40000000)
+        try:
+            kernel.FlushFileBuffers.argtypes = (wintypes.HANDLE,)
+            kernel.FlushFileBuffers.restype = wintypes.BOOL
+            if not kernel.FlushFileBuffers(handle):
+                raise ctypes.WinError(ctypes.get_last_error())
+        finally:
+            kernel.CloseHandle(handle)
+    else:
+        for path in sorted(directories, key=lambda p: (-len(p.parts), p)):
+            fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                if os.fstat(fd).st_dev != device:
+                    raise ValueError("destination directory is on another volume")
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+
+
+def flush_receipt_file(fd: int) -> None:
+    os.fsync(fd)
+    if sys.platform == "darwin":
+        import fcntl
+
+        fcntl.fcntl(fd, fcntl.F_FULLFSYNC)
+
+
+def receipt_file_state(info: os.stat_result) -> tuple:
+    return (info.st_dev, info.st_ino, info.st_nlink, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
+def cmd_pendant_receipt(opts: argparse.Namespace) -> int:
+    try:
+        if not all(re.fullmatch(r"[A-Za-z0-9-]{1,80}", value) for value in (opts.device, opts.epoch)):
+            raise ValueError("invalid device or epoch")
+        if not (0 <= opts.session <= 2**32 - 1 and 0 <= opts.first <= opts.last <= 2**31 - 1):
+            raise ValueError("invalid session or index range")
+        root = Path(opts.copy_dir).absolute()
+        raw = root / "raw"
+        marker = root / ".pendant-destination-id"
+        if any(p.resolve() != p for p in (root, raw, marker)) or not marker.is_file():
+            raise ValueError("the destination and its identity must be directly readable")
+        for ancestor in (root, *root.parents):
+            if any(os.path.lexists(ancestor / name)
+                   for name in ("ledger", ".archive-writer", ".writer-lock", ".fault-reserve")) or (
+                       ancestor.name.lower().startswith("trial-") and os.path.lexists(ancestor / "report.json")
+                   ):
+                raise ValueError("copy raw pages to a separate PC destination outside the phone archive or trial export")
+        challenge = str(uuid.UUID(opts.challenge))
+        device = root.stat().st_dev
+        source = Path(opts.source_dir).resolve(strict=True)
+        if not source.is_dir():
+            raise ValueError("the source tree must be an existing directory")
+        if root.is_relative_to(source) or source.is_relative_to(root):
+            raise ValueError("the destination and source trees must be separate")
+        source_device = source.stat().st_dev
+        volume = receipt_volume(root, device, destination=True)
+        source_volume = receipt_volume(source, source_device, destination=False)
+        if source_volume.identity == volume.identity or source_volume.disks & volume.disks:
+            raise ValueError("the destination and source share a volume or physical disk")
+        key = read_receipt_key(Path(opts.key_file))
+
+        # The Windows CRT requires a writable handle for fsync. No bytes are written.
+        mode = "r+b" if os.name == "nt" else "rb"
+        snapshots = {}
+
+        def read_and_flush(path: Path, read):
+            with path.open(mode) as stream:
+                before = os.fstat(stream.fileno())
+                if not stat.S_ISREG(before.st_mode) or before.st_dev != device or before.st_nlink != 1:
+                    raise ValueError(f"destination file is linked, non-regular or on another volume: {path}")
+                result = read(stream)
+                flush_receipt_file(stream.fileno())
+                snapshots[path] = receipt_file_state(before)
+                if receipt_file_state(os.fstat(stream.fileno())) != snapshots[path]:
+                    raise ValueError(f"destination file changed during verification: {path}")
+                return result
+
+        marker_bytes = read_and_flush(marker, lambda stream: stream.read(129))
+        if len(marker_bytes) > 128:
+            raise ValueError("the destination identity marker is too long")
+        identity = str(uuid.UUID(marker_bytes.decode("utf-8").strip()))
+        scope_dir = f"d{len(opts.device)}-{opts.device}-s{opts.session}-e{opts.epoch}"
+        hashes = {}
+        started = int(dt.datetime.now(dt.timezone.utc).timestamp())
+        for day in raw.iterdir():
+            if not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", day.name):
+                continue
+            dt.date.fromisoformat(day.name)
+            scope = day / scope_dir
+            if not scope.exists():
+                continue
+            if scope.resolve() != scope:
+                raise ValueError("linked destination page directory")
+            for page in scope.glob("*.page"):
+                if not re.fullmatch(r"0|[1-9][0-9]{0,9}", page.stem):
+                    continue
+                index = int(page.stem)
+                if not opts.first <= index <= opts.last:
+                    continue
+                if index in hashes or page.resolve() != page or not page.is_file():
+                    raise ValueError(f"duplicate or linked destination page {index}")
+                hashes[index] = read_and_flush(page, lambda stream: hashlib.file_digest(stream, "sha256").hexdigest())
+        if len(hashes) != opts.last - opts.first + 1:
+            raise ValueError("destination does not contain every requested page")
+        digest = hashlib.sha256(
+            f"pendant-raw-receipt-v1\n{scope_dir}\n{opts.first}\n{opts.last}\n".encode()).hexdigest()
+        for index, page_hash in sorted(hashes.items()):
+            digest = hashlib.sha256(f"{digest}\n{index}\n{page_hash}\n".encode()).hexdigest()
+        directories = {parent for path in snapshots for parent in path.parents if parent.is_relative_to(root)}
+        # Include the parents that make COPY_DIR itself durable. On macOS a path
+        # through a firmlink need not be lexically under the reported mount point.
+        if root != volume.mount:
+            for parent in root.parents:
+                if parent.stat().st_dev != device:
+                    break
+                directories.add(parent)
+                if parent == volume.mount:
+                    break
+        flush_receipt_directories(directories, volume, device)
+        if sys.platform == "darwin":
+            # Push the hardware write cache after the directory metadata flushes.
+            with marker.open(mode) as stream:
+                flush_receipt_file(stream.fileno())
+        if root.stat().st_dev != device or receipt_volume(root, device, destination=True) != volume:
+            raise ValueError("the destination volume changed during verification")
+        if source.stat().st_dev != source_device or receipt_volume(source, source_device, destination=False) != source_volume:
+            raise ValueError("the source volume changed during verification")
+        for path, observed in snapshots.items():
+            if path.resolve() != path or receipt_file_state(path.stat()) != observed:
+                raise ValueError(f"destination file changed during verification: {path}")
+        # Keep these UTF-8 fields in sync with PendantCore's ExportReceipt.
+        proof = f"pendant-pc-receipt-v4\n{challenge}\n{identity}\n{started}\n{volume.identity}\n{digest}\n{root}\n"
+        authentication = hmac.new(key, proof.encode(), "sha256").hexdigest()
+        receipt = json.dumps({
+            "version": 4, "scope": {"device": opts.device, "session": opts.session, "epoch": opts.epoch},
+            "firstIndex": opts.first, "lastIndex": opts.last, "rangeHash": digest,
+            "challenge": challenge,
+            "authentication": authentication,
+            "destination": {"id": identity, "verifiedAt": started, "pageHashes": hashes,
+                            "volumeIdentity": volume.identity, "path": str(root)},
+        }, sort_keys=True)
+    except (OSError, ValueError) as err:
+        print(f"Cannot issue Pendant receipt: {err}", file=sys.stderr)
+        return 1
+    except Exception as err:  # noqa: BLE001 - fail closed on any unexpected platform or API error.
+        print(f"Cannot issue Pendant receipt: unexpected {type(err).__name__}: {err}", file=sys.stderr)
+        return 1
+    print(receipt)
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     sub = parser.add_subparsers(dest="command", required=True)
@@ -587,6 +1014,17 @@ def main(argv: list[str] | None = None) -> int:
     check.add_argument("--sample", type=int, default=0,
                        help="check only N randomly chosen files")
     check.set_defaults(func=cmd_check_copy)
+    pendant = sub.add_parser("pendant-receipt", help="hash raw pages on a mounted independent Pendant copy")
+    pendant.add_argument("copy_dir")
+    pendant.add_argument("--device", required=True)
+    pendant.add_argument("--session", type=int, required=True)
+    pendant.add_argument("--epoch", required=True)
+    pendant.add_argument("--first", type=int, required=True)
+    pendant.add_argument("--last", type=int, required=True)
+    pendant.add_argument("--challenge", required=True, help="the active trial's receipt challenge UUID")
+    pendant.add_argument("--key-file", required=True, help="the paired PC receipt key file (32 bytes)")
+    pendant.add_argument("--source-dir", required=True, help="the actual source tree used to make COPY_DIR")
+    pendant.set_defaults(func=cmd_pendant_receipt)
     opts = parser.parse_args(argv)
     return opts.func(opts)
 
