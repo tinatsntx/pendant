@@ -4121,4 +4121,160 @@ final class OwnerWakeConsumptionTests: XCTestCase, @unchecked Sendable {
         }
     }
 }
+
+// Owner follow-up on PR #13: a queued Sync now retries when the export that held it finishes, and turning
+// automatic sync off does not let an implicit storage check skip a saved retry.
+@MainActor
+final class AutoSyncOwnerFollowupTests: XCTestCase, @unchecked Sendable {
+    /// Leaves an owner's storage trial pending on its recorder, with no reconciliation search running.
+    private func pendingTrial(_ f: StorageSyncFixture, saving state: ((AutoSyncScheduler.State) -> Void)? = nil) async throws {
+        let h = f.h
+        let request = try await f.reachPrewrite(oldest: 1, trial: true)
+        h.radio.send(.statusWritten(request))
+        f.reply(oldest: 1)
+        try await f.until("pending request") { h.engine.storagePending }
+        if let state, let automation = h.engine.automation { state(automation.state) }
+        h.radio.drop()
+        try await f.until("storage job relinquished the connection") { h.engine.canSync || h.engine.phase == .finding }
+        if h.engine.phase == .finding { h.engine.cancel() }
+        XCTAssertEqual(h.engine.phase, .idle)
+        XCTAssertTrue(h.engine.storagePending)
+    }
+
+    /// Review finding (PR 13, P2, SyncEngine.swift:665): the owner tapped Sync now during an export, which
+    /// recorded the reconciliation request. Export completion only checked the deferred wakes, so with automatic
+    /// sync off the engine stayed idle: no lookup, no timer and no standing link to wake it later.
+    func testSyncNowQueuedDuringAnExportChecksWhenTheExportFinishesWithAutomaticSyncOff() async throws {
+        let work = BufferedWork()
+        let f = try StorageSyncFixture(work: work)
+        let h = f.h
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        try await f.initialSync()
+        try await pendingTrial(f)
+        h.engine.setAutomaticEnabled(false)
+        XCTAssertEqual(h.engine.automation?.state.enabled, false)
+        XCTAssertNil(h.radio.standing, "With automatic sync off no recorder return can wake Keeper")
+        let lookups = h.radio.lookups.count
+        let writes = f.writes
+
+        work.hold = true
+        h.engine.exportArchive(documents: h.documents)
+        XCTAssertTrue(h.engine.exporting)
+        h.engine.syncNow()
+        XCTAssertEqual(h.engine.phase, .idle, "The export holds the archive, so the owner's request is queued")
+        XCTAssertEqual(h.radio.lookups.count, lookups)
+
+        work.drain()
+        XCTAssertFalse(h.engine.exporting)
+        XCTAssertNotNil(h.engine.exportMessage)
+        XCTAssertEqual(h.engine.phase, .finding, "The queued owner request checks once the export finishes")
+        XCTAssertEqual(h.radio.lookups.count, lookups + 1)
+        XCTAssertEqual(h.radio.lookups.last, device)
+        XCTAssertEqual(h.radio.freshLookups.last, true, "A reconciliation search, not a sync")
+        XCTAssertEqual(h.engine.message, "Checking the previous storage-free request…")
+
+        // The request was spent on that one search. Ending it does not start another.
+        h.engine.cancel()
+        XCTAssertEqual(h.engine.phase, .idle)
+        h.engine.refreshSummary()
+        XCTAssertEqual(h.radio.lookups.count, lookups + 1, "One search for one request, no loop")
+        XCTAssertEqual(f.writes, writes, "Reconciliation never resends the storage request")
+        XCTAssertTrue(h.engine.storagePending)
+    }
+
+    /// Without a storage request pending, Sync now during an export is not queued: it starts at once, as before.
+    func testOrdinarySyncNowDuringAnExportIsNotQueued() async throws {
+        let work = BufferedWork()
+        let f = try StorageSyncFixture(work: work)
+        let h = f.h
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        try await f.initialSync()
+        h.engine.setAutomaticEnabled(false)
+        XCTAssertFalse(h.engine.storagePending)
+        let lookups = h.radio.lookups.count
+        work.hold = true
+        h.engine.exportArchive(documents: h.documents)
+        XCTAssertTrue(h.engine.exporting)
+        h.engine.syncNow()
+        XCTAssertEqual(h.engine.phase, .finding)
+        XCTAssertEqual(h.radio.lookups.count, lookups + 1)
+        XCTAssertEqual(h.radio.freshLookups.last, false, "An ordinary sync search")
+        h.engine.cancel()
+        work.drain()
+        XCTAssertFalse(h.engine.exporting)
+        XCTAssertEqual(h.engine.phase, .idle)
+        XCTAssertEqual(h.radio.lookups.count, lookups + 1, "Nothing was left queued to start after the export")
+    }
+
+    /// Review finding (PR 13, P2, SyncEngine.swift:531): `backoffPending` ignored a saved `retryAt` while automatic
+    /// sync was off, yet launch, foreground and refresh wakes still check a pending storage request. With 599 s left
+    /// on the persisted retry, a relaunch or foreground started a fresh radio search without the owner's Sync now.
+    /// The check still runs while automatic sync is off, because it resolves a pending deletion read-only, but only
+    /// after the retry. The owner's Sync now is exempt.
+    func testAutomaticSyncOffStillHonorsASavedRetryBeforeAnImplicitStorageCheck() async throws {
+        let root = FileManager.default.temporaryDirectory.resolvingSymlinksInPath()
+            .appending(path: "PendantKeeper-" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        var saved = AutoSyncScheduler.State()
+        var start = Date()
+        do {
+            let f = try StorageSyncFixture(root: root)
+            let h = f.h
+            defer { h.close() }
+            try await f.initialSync()
+            try await pendingTrial(f) { state in
+                saved = (try? JSONDecoder().decode(AutoSyncScheduler.State.self, from: JSONEncoder().encode(state))) ?? state
+            }
+            start = h.clock.date
+        }
+        await Task.yield()
+        XCTAssertTrue(saved.qualified)
+        // The owner turned automatic sync off after a real fault left a ten-minute retry, then iOS ended Keeper.
+        saved.enabled = false
+        saved.failures = 2
+        let retry = start + 600
+        saved.retryAt = retry
+        let services = AutomationSpy()
+        services.state = saved
+        let f = try StorageSyncFixture(root: root, services: services, date: start + 1)
+        let h = f.h
+        defer { h.close() }
+        let engine = h.engine
+
+        XCTAssertTrue(engine.storagePending)
+        XCTAssertEqual(engine.automation?.state.enabled, false)
+        XCTAssertEqual(engine.phase, .idle, "Launch and archive readiness wait for the saved retry")
+        XCTAssertTrue(h.radio.lookups.isEmpty)
+
+        // 599 s before the retry: foreground, refresh, unlock and the archive callback all wait.
+        engine.wakeAutomatic(.foreground)
+        engine.backgroundRefresh { _ in }
+        engine.wakeAutomatic(.unlock)
+        engine.refreshSummary()
+        XCTAssertEqual(engine.phase, .idle)
+        XCTAssertTrue(h.radio.lookups.isEmpty, "No radio search without the owner's Sync now")
+        XCTAssertNil(h.scheduler.live, "With automatic sync off no timer is armed")
+
+        // The owner's Sync now is not held, and does not touch the saved retry.
+        engine.syncNow()
+        XCTAssertEqual(engine.phase, .finding)
+        XCTAssertEqual(h.radio.lookups.count, 1)
+        XCTAssertEqual(h.radio.freshLookups.last, true, "A reconciliation search")
+        engine.cancel()
+        XCTAssertEqual(engine.phase, .idle)
+        XCTAssertEqual(services.state.retryAt, retry)
+
+        // After the retry and the five-minute spacing, a foreground check of the pending request runs again.
+        h.clock.date = retry - 1
+        engine.wakeAutomatic(.foreground)
+        XCTAssertEqual(h.radio.lookups.count, 1)
+        h.clock.date = retry
+        engine.wakeAutomatic(.foreground)
+        XCTAssertEqual(engine.phase, .finding)
+        XCTAssertEqual(h.radio.lookups.count, 2)
+        XCTAssertEqual(h.radio.freshLookups.last, true)
+        XCTAssertEqual(engine.message, "Checking the previous storage-free request…")
+        XCTAssertTrue(f.writes.isEmpty)
+    }
+}
 #endif
