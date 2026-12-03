@@ -369,6 +369,17 @@ final class RecordingBoundaryTests: XCTestCase {
             + Wire.bytes(1, tocPCM)).bytes)
         XCTAssertEqual(flagless.classification, .unverified)
         XCTAssertEqual(flagless.frames.suffix(2), [packet, tocPCM])
+        // Sample-field frames never stand in for a broken packet field beside them (round-4 review), with or
+        // without the record's other declared fields.
+        let brokenPacket = Data([0xb8, 0x00])
+        for extra in [Data(), Wire.integer(11, 1), Wire.bytes(6, Data([1, 2]))] {
+            for pcm in [tocPCM, Data(repeating: 0x10, count: 64)] {
+                let raw = RealPage(boundary: .stop, boundaryRecord: Wire.bytes(1, pcm) + Wire.bytes(4, brokenPacket) + extra).bytes
+                for parsed in [FlashPage(storageBuffer: raw), FlashPage.trialPage(storageBuffer: raw)] {
+                    XCTAssertEqual(parsed.classification, .malformed, "pcm \(pcm.first ?? 0), extra \(extra.count)")
+                }
+            }
+        }
         // A declared field with another wire type makes the page malformed even beside a packet that would yield.
         let wrongWire: [(String, Data)] = [
             ("PCM as a varint beside a packet", Wire.integer(1, 5) + Wire.bytes(4, packet)),

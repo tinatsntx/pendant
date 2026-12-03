@@ -143,6 +143,12 @@ public struct FlashPage {
                         failed = true
                         continue
                     }
+                    // A record that declares a packet field must yield a frame from that field itself. Frames
+                    // salvaged from Omi's sample fields never stand in for a broken packet beside them.
+                    if !candidates.isEmpty && !encryptedRecord && Self.salvage(candidates, depth: 0).frames.isEmpty {
+                        failed = true
+                        continue
+                    }
                     frames.append(contentsOf: salvaged.frames)
                     let count = try Wire.unique(content, 11)?.value
                     let known = content.allSatisfy { $0.number == 4 || $0.number == 5 || $0.number == 11 }
