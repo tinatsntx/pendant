@@ -49,6 +49,9 @@ public struct FlashPage {
             if result.fields.filter({ $0.number == 2 }).count > 1 { unknown = true }
             if let error = try Wire.unique(fields, 7), error.value != 0 { unknown = true }
             var encrypted = false
+            // A structural parse failure: truncated wire data, an invalid boundary flag, or an audio record that
+            // yields no packet and is not an encrypted record. Once recorded it decides the result; no later
+            // encryption or entropy classification can replace it.
             var failed = false
             // pendant-cli at the revision above, proto/flash_page.proto:59-64:
             // page fields 1 timestamp, 2 uptime, 3 repeated chunk.
@@ -68,48 +71,56 @@ public struct FlashPage {
                     guard member.number == 2, member.type == 2, let audio = member.bytes else { unknown = true; continue }
                     let audioFields = Wire.prefix(audio)
                     if !audioFields.complete { failed = true }
-                    // pendant-cli at the revision above, proto/flash_page.proto:32-35:
-                    // did_start_recording = 8, did_stop_recording = 9 (bool).
-                    // Boundary flags are checked before any packet salvage. A record either holds packets and
-                    // no flag, or holds only flags 8 and/or 9, each once, as varint 0 or 1. The pinned schema
-                    // does not say a flag may share a record with packets, and real pages put each flag in a
-                    // record of its own. Any other use of 8 or 9 is malformed, and the page is preserved as is.
-                    if audioFields.fields.contains(where: { $0.number == 8 || $0.number == 9 }) {
-                        guard audioFields.complete, Self.isRecordingBoundary(audioFields.fields) else {
+                    // pendant-cli@5e0eace94042096a74944861cc4d60060cd3aa8f proto/flash_page.proto:23-46.
+                    // PendantAudioData declares codec_beamforming_data (4) and the recording-boundary bools
+                    // did_start_recording (8) and did_stop_recording (9) as independent fields, so one record may
+                    // hold packets and a flag. The "at most one optional field" rule (:42) is about the enclosing
+                    // Chunk, not about PendantAudioData.
+                    // Flags are checked before any packet salvage. Each flag appears at most once, as varint 0 or 1.
+                    // A duplicate, another wire type, another value, or a truncated record makes the page
+                    // malformed, with or without packets beside it, and the record's packets are not salvaged.
+                    let flags = audioFields.fields.filter { $0.number == 8 || $0.number == 9 }
+                    if !flags.isEmpty {
+                        guard audioFields.complete, Self.areRecordingBoundaryFlags(flags) else {
                             failed = true
                             continue
                         }
-                        for flag in audioFields.fields where flag.value == 1 {
+                        for flag in flags where flag.value == 1 {
                             if flag.number == 8 { didStartRecording = true }
                             if flag.number == 9 { didStopRecording = true }
                         }
-                        // A boundary record is not a missing packet. Real pages put it beside ordinary packets
-                        // as the first or last chunk of a recording.
-                        // UNVERIFIED for ACK: the boundary keeps its page out of the narrow `.audio` schema.
+                        // A boundary is not a missing packet. Real pages put it in a record of its own beside
+                        // ordinary packets, as the first or last chunk of a recording.
+                        // UNVERIFIED for ACK: a boundary keeps its page out of the narrow `.audio` schema, whether
+                        // or not its record also holds packets.
                         unknown = true
-                        continue
+                        if flags.count == audioFields.fields.count { continue }
                     }
+                    let content = audioFields.fields.filter { $0.number != 8 && $0.number != 9 }
                     // Same proto/flash_page.proto:24-39, encrypted payload is field 13.
-                    if audioFields.fields.contains(where: { $0.number == 13 }) { encrypted = true }
+                    let encryptedRecord = content.contains(where: { $0.number == 13 })
+                    if encryptedRecord { encrypted = true }
                     let salvaged = Self.extract(audio, depth: 0)
                     frames.append(contentsOf: salvaged.frames)
                     // UNVERIFIED: Omi's recursive TOC heuristic (same pinned Swift file:396-426)
                     // disagrees with pendant-cli's field 4/5 schema. Heuristic output is salvage
                     // only. ACK eligibility requires the narrow, explicit single-packet schema.
-                    let candidates = audioFields.fields.filter { $0.number == 4 || $0.number == 5 }
-                    let count = try Wire.unique(audioFields.fields, 11)?.value
-                    let known = audioFields.fields.allSatisfy {
+                    let candidates = content.filter { $0.number == 4 || $0.number == 5 }
+                    let count = try Wire.unique(content, 11)?.value
+                    let known = content.allSatisfy {
                         (($0.number == 4 || $0.number == 5) && $0.type == 2) || ($0.number == 11 && $0.type == 0)
                     }
                     if !known || candidates.count != 1 || count != 1 || !salvaged.complete { unknown = true }
                     if let packet = candidates.first?.bytes, Self.isTwentyMillisecondPacket(packet),
                        salvaged.frames != [packet] { unknown = true }
                     else if candidates.first?.bytes.map(Self.isTwentyMillisecondPacket) != true { unknown = true }
-                    if salvaged.frames.isEmpty { failed = true }
+                    // An encrypted record is expected to yield no plaintext packet. Any other record must.
+                    if salvaged.frames.isEmpty && !encryptedRecord { failed = true }
                 }
             }
-            if encrypted || (frames.isEmpty && Self.looksEncrypted(page)) { classification = .suspectedEncrypted }
-            else if !result.complete || failed { classification = .malformed }
+            // A recorded structural failure takes precedence over the encryption and entropy heuristics below.
+            if !result.complete || failed { classification = .malformed }
+            else if encrypted || (frames.isEmpty && Self.looksEncrypted(page)) { classification = .suspectedEncrypted }
             else if frames.isEmpty { classification = unknown ? .unverified : .noAudio }
             else { classification = unknown || timestampMilliseconds == nil ? .unverified : .audio }
         } catch { classification = .malformed }
@@ -160,9 +171,9 @@ public struct FlashPage {
         return try trialIdentifier(5, in: fields)
     }
 
-    /// One or both boundary flags, each a unique bool varint, and nothing else.
-    private static func isRecordingBoundary(_ fields: [Wire.Field]) -> Bool {
-        !fields.isEmpty && Set(fields.map(\.number)).count == fields.count && fields.allSatisfy {
+    /// Fields 8 and 9 of one record: each at most once, each a bool varint (0 or 1).
+    private static func areRecordingBoundaryFlags(_ flags: [Wire.Field]) -> Bool {
+        Set(flags.map(\.number)).count == flags.count && flags.allSatisfy {
             ($0.number == 8 || $0.number == 9) && $0.type == 0 && ($0.value ?? 2) <= 1
         }
     }

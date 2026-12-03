@@ -62,6 +62,18 @@ struct SyncWindow: Codable, Equatable {
     }
 }
 
+extension TrialStorageSnapshot {
+    /// The same rule as `SyncWindow.agreesWithOccupiedSlots`, for a saved or fresh status: empty bounds with no
+    /// occupied slot, or bounds whose occupied count fits the open or the inclusive reading.
+    var agreesWithOccupiedSlots: Bool {
+        guard freePages <= totalPages else { return false }
+        let occupied = totalPages - freePages
+        guard !isEmpty else { return occupied == 0 }
+        let span = UInt64(newest - Int64(oldest))
+        return occupied == span || occupied == span + 1
+    }
+}
+
 /// Inclusive missing intervals keep sparse and very large windows bounded by actual coverage.
 struct PageGap: Codable, Equatable {
     let first: UInt32
@@ -131,8 +143,11 @@ struct SyncOutcome: Codable, Equatable, Identifiable {
     var missing = 0
     var note = ""
 
+    /// Saved outcomes are re-read under the current rules. Earlier builds could record a complete outcome for a
+    /// status whose occupied-slot count contradicts its bounds; it never counts as verified coverage.
     var hasVerifiedCoverage: Bool {
         result == .complete && missing == 0 && conflicts == 0 && unverified == 0
+            && window?.agreesWithOccupiedSlots != false
     }
 
     var isClean: Bool { hasVerifiedCoverage && outsideWindow == 0 }

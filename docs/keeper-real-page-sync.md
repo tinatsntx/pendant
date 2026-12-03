@@ -18,6 +18,8 @@ A status with occupied slots but reversed or wrapped bounds starts no batch and 
 
 Automatic sync skips a transfer when the Pendant was verified within 10 minutes and its status is unchanged. "Unchanged" now includes the free and total page counts, so a page sealed within the same bounds is still copied.
 
+Saved state from earlier builds is re-read under these rules. A saved verification whose snapshot contradicts its own occupied-slot count is never "unchanged": the attempt reports the contradiction and backs off. A saved complete outcome for a contradictory status is not clean, so it neither enables nor qualifies automatic sync. Saved state decodes as before.
+
 Older journals saved gaps that run through an open newest page. Reconciliation clips them to the stored range.
 
 ## Seven pages kept as unverified
@@ -28,11 +30,15 @@ Each failed page had one extra chunk whose audio record held only a bool varint:
 
 `FlashPage` now recognizes a record that contains only those flags as a recording boundary. It reports the boundary through `didStartRecording`/`didStopRecording`, adds no frame, and leaves the page in the same class as its neighbors (`unverified`, because of the status chunks). The pages archive as playable primaries.
 
-Flags are checked before any packet is salvaged. An audio record either holds packets and no flag, or holds only fields 8 and/or 9, each once, as varint 0 or 1. The pinned schema does not say a flag may share a record with packets, and the real pages never did, so a flag beside a packet makes the page malformed. So do an invalid flag value, a duplicate flag, a wrong wire type, other fields or truncated bytes. Malformed pages are preserved, not salvaged.
+Flags are checked before any packet is salvaged. Each of fields 8 and 9 may appear at most once in a record, as varint 0 or 1. The pinned schema declares the packet (field 4) and the flags as independent `PendantAudioData` fields ([flash_page.proto:23-46](https://github.com/MAkcanca/pendant-cli/blob/5e0eace94042096a74944861cc4d60060cd3aa8f/proto/flash_page.proto#L23-L46)); its "at most one optional field" comment is about the enclosing `Chunk`. So a record may hold packets beside a well-formed flag, as main already allowed: the packets are kept and the page archives as a playable `unverified` primary, never `.audio`. A duplicate flag, a wrong wire type, a value other than 0 or 1, or truncated bytes make the page malformed, with or without packets beside it, and that record's packets are not salvaged. Malformed pages are preserved.
+
+A recorded structural failure always wins. Before, a page with an invalid flag could still be classified as suspected encryption when it also held an encrypted record or a high-entropy payload, and Keeper archived it as a primary. Now truncated bytes, an invalid flag, or a non-encrypted audio record with no packet classify the page `malformed` before the encryption and entropy heuristics run. A page whose bytes do not parse at all is malformed too, whatever its entropy.
 
 ## Recovering the earlier evidence
 
-The three incomplete syncs left three saved windows for session 270026, each listing the seven boundary pages, and seven evidence files from sessions 270019…270025. Page indices count up across sessions on one recorder, so a verified primary from the same recorder now covers its index in any saved window, whatever session the window's status named. A page from a later session than the window's status cannot fill its gap, and another recorder's pages or unverified evidence never do. The next sync that archives those seven pages clears them from the three windows, whether or not the session changed. The seven evidence files stay in **Needs review**; evidence is never deleted.
+The three incomplete syncs left three saved windows for session 270026, each listing the seven boundary pages, and seven evidence files from sessions 270019…270025. Page indices count up across sessions on one recorder, so a verified primary from the same recorder can cover its index in a saved window whose status named a later session. A page from a later session than the window's status cannot fill its gap, and another recorder's pages or unverified evidence never do.
+
+A recorder can reuse an index, and a saved window does not say which recording supplied it. So this cross-session coverage applies only while the earlier page is the only capture at that index: no verified primary from another session of the same recorder, and no evidence whose envelope names another session or no readable session. Evidence does not record its recorder, so any evidence at that index counts. In the December 2 state each of the seven indices holds one primary and one evidence file from the same session, so the windows still clear. If session 1 archived page 100 and session 3 later delivered only a corrupt page 100, session 3's gap stays open, as on main. A primary from the window's own session always covers its index. The next sync that archives those seven pages clears them from the three windows, whether or not the session changed. The seven evidence files stay in **Needs review**; evidence is never deleted.
 
 ## Stall timer
 

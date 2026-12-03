@@ -54,7 +54,8 @@ final class AutoSyncScheduler {
     }
 
     func migrate(_ history: [SyncOutcome]) {
-        // Before automation existed, every completed transfer was owner initiated.
+        // Before automation existed, every completed transfer was owner initiated. `isClean` re-reads each saved
+        // outcome under the current rules, so a complete outcome for a contradictory status does not qualify.
         guard !state.qualified, let last = history.last(where: \.isClean) else { return }
         var next = state
         next.qualified = true
@@ -133,6 +134,10 @@ final class AutoSyncScheduler {
     func recentlyVerified(_ snapshot: TrialStorageSnapshot, recorder: UUID, now: Date) -> Bool {
         guard let verified = state.lastVerified, now >= verified, now.timeIntervalSince(verified) < 600,
               state.verifiedRecorder == recorder, let old = state.verifiedSnapshot else { return false }
+        // A snapshot saved by an earlier build is re-read under the current rules. A status whose occupied-slot
+        // count contradicts its bounds was never verified, so it is never "unchanged"; the attempt goes on to
+        // report the contradiction and back off.
+        guard old.agreesWithOccupiedSlots, snapshot.agreesWithOccupiedSlots else { return false }
         // The occupied-slot count is part of the range: the same bounds with one more occupied slot mean the
         // open newest page was sealed and still needs copying. Every saved snapshot carries free and total
         // pages (TrialStorageSnapshot has encoded them since automatic sync began), so nothing decodes without

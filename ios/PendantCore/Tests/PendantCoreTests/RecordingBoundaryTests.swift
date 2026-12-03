@@ -95,17 +95,17 @@ final class RecordingBoundaryTests: XCTestCase {
     }
 
     /// Review of 0a697b7: a valid start marker followed by a corrupt stop record that carries a packet. The packet
-    /// was salvaged and the page passed as a boundary page. Flags are now checked before any salvage.
+    /// was salvaged and the page passed as a boundary page. Flags are checked before any salvage.
     func testCorruptStopRecordBesideAPacketIsMalformedNotSalvaged() {
         let packet = Data([0xb8]) + Data(repeating: 0, count: 38)
         let corrupt: [(String, Data)] = [
             ("field 9 as bytes shaped like a packet", Wire.bytes(9, packet)),
             ("flag value 2 beside a packet", Wire.integer(9, 2) + Wire.bytes(4, packet)),
             ("duplicate flag beside a packet", Wire.integer(9, 1) + Wire.integer(9, 1) + Wire.bytes(4, packet)),
-            // pendant-cli flash_page.proto:32-35 never pairs a flag with packets; real pages keep them apart.
-            ("stop flag beside a packet", Wire.integer(9, 1) + Wire.bytes(4, packet)),
-            ("start flag beside a packet", Wire.integer(8, 1) + Wire.bytes(4, packet) + Wire.integer(11, 1)),
-            ("false flag beside a packet", Wire.integer(9, 0) + Wire.bytes(4, packet)),
+            ("duplicate false flag beside a packet", Wire.integer(8, 0) + Wire.integer(8, 0) + Wire.bytes(4, packet)),
+            ("flag as fixed32 beside a packet", Data([0x4d, 1, 0, 0, 0]) + Wire.bytes(4, packet)),
+            ("truncated record beside a packet", Wire.integer(9, 1) + Wire.bytes(4, packet).dropLast()),
+            ("truncated flag", Data([0x48])),
         ]
         for (name, record) in corrupt {
             let raw = RealPage(boundary: .stop, boundaryRecord: record, startMarker: true).bytes
@@ -122,6 +122,72 @@ final class RecordingBoundaryTests: XCTestCase {
             XCTAssertTrue(page.didStartRecording && page.didStopRecording)
             XCTAssertEqual(page.frames.count, 30)
         }
+    }
+
+    /// Round-2 review of 2cd3c62: pendant-cli@5e0eace proto/flash_page.proto:23-46 declares the packet (field 4)
+    /// and the boundary bools (8, 9) as independent PendantAudioData fields. Main played such a record; 2cd3c62
+    /// kept its page only as evidence. A well-formed flag beside packets is accepted, the packets are kept, and
+    /// the page stays out of strict `.audio`.
+    func testWellFormedFlagBesidePacketsIsPlayableButNeverStrictAudio() {
+        let packet = Data([0xb8]) + Data(repeating: 0, count: 38)
+        let accepted: [(String, Data, start: Bool, stop: Bool)] = [
+            ("stop flag beside a packet", Wire.integer(9, 1) + Wire.bytes(4, packet), false, true),
+            ("start flag beside a packet", Wire.integer(8, 1) + Wire.bytes(4, packet) + Wire.integer(11, 1), true, false),
+            ("false flag beside a packet", Wire.integer(9, 0) + Wire.bytes(4, packet), false, false),
+            ("both flags around a packet", Wire.integer(8, 1) + Wire.bytes(4, packet) + Wire.integer(9, 1), true, true),
+            ("flag beside two packets", Wire.bytes(4, packet) + Wire.integer(9, 1) + Wire.bytes(4, packet), false, true),
+        ]
+        for (name, record, start, stop) in accepted {
+            let raw = RealPage(boundary: .stop, boundaryRecord: record).bytes
+            for page in [FlashPage(storageBuffer: raw), FlashPage.trialPage(storageBuffer: raw)] {
+                XCTAssertEqual(page.classification, .unverified, name)
+                XCTAssertEqual(page.didStartRecording, start, name)
+                XCTAssertEqual(page.didStopRecording, stop, name)
+                XCTAssertEqual(page.frames.count, 30 + record.count / packet.count, name)
+            }
+            // Even a page that is otherwise strict audio is never `.audio` with a flag beside its packet.
+            var strict = RealPage(statusChunks: false, numFrames: true)
+            strict.boundary = .stop
+            strict.boundaryRecord = record
+            XCTAssertEqual(FlashPage(storageBuffer: strict.bytes).classification, .unverified, name)
+        }
+        // A flag beside a record that yields no packet is still malformed.
+        let page = FlashPage(storageBuffer: RealPage(boundary: .stop, boundaryRecord: Wire.integer(9, 1) + Wire.integer(10, 1)).bytes)
+        XCTAssertEqual(page.classification, .malformed)
+    }
+
+    /// Round-2 review of 2cd3c62: a one-page window with flag value 2 beside a packet, plus an encrypted sibling
+    /// record or a high-entropy log payload. The page reported `.suspectedEncrypted`, so Keeper archived it,
+    /// reported Complete and qualified automation with no evidence. A recorded structural failure decides.
+    func testStructuralFailureIsNeverMaskedByEncryptionOrEntropy() {
+        let packet = Data([0xb8]) + Data(repeating: 0, count: 38)
+        func page(_ records: Data...) -> Data {
+            Wire.integer(2, 3) + Wire.integer(5, 100) + Wire.bytes(6, Wire.integer(1, 1_796_000_000_000) + records.reduce(Data(), +))
+        }
+        func audio(_ record: Data) -> Data { Wire.bytes(3, Wire.bytes(2, record)) }
+        let corruptFlag = audio(Wire.integer(9, 2) + Wire.bytes(4, packet))
+        let encryptedSibling = audio(Wire.bytes(13, Wire.bytes(2, Data(repeating: 77, count: 100))))
+        let entropyLog = Wire.bytes(3, Wire.bytes(10, Data((0...255).map(UInt8.init))))
+        let noPacket = audio(Wire.integer(10, 1))
+        let cases: [(String, Data)] = [
+            ("invalid flag beside an encrypted record", page(corruptFlag, encryptedSibling)),
+            ("invalid flag beside a high-entropy log", page(corruptFlag, entropyLog)),
+            ("encrypted record before an invalid flag", page(encryptedSibling, corruptFlag)),
+            ("duplicate flag beside a high-entropy log", page(audio(Wire.integer(8, 1) + Wire.integer(8, 1)), entropyLog)),
+            ("record with no packet beside a high-entropy log", page(noPacket, entropyLog)),
+            ("truncated record beside an encrypted record", page(audio(Wire.bytes(4, packet).dropLast()), encryptedSibling)),
+            ("truncated page with high entropy",
+             Wire.integer(2, 3) + Wire.integer(5, 100) + Wire.bytes(6, Data((0..<1024).map { UInt8($0 % 256) }))),
+        ]
+        for (name, raw) in cases {
+            for parsed in [FlashPage(storageBuffer: raw), FlashPage.trialPage(storageBuffer: raw)] {
+                XCTAssertEqual(parsed.classification, .malformed, name)
+            }
+        }
+        // Without a structural failure the heuristics still apply.
+        XCTAssertEqual(FlashPage(storageBuffer: page(encryptedSibling)).classification, .suspectedEncrypted)
+        XCTAssertEqual(FlashPage(storageBuffer: page(entropyLog)).classification, .suspectedEncrypted)
+        XCTAssertEqual(FlashPage(storageBuffer: page(audio(Wire.integer(9, 1)), encryptedSibling)).classification, .suspectedEncrypted)
     }
 
     func testArchivedBoundaryPageCannotEnterAnAckBoundary() throws {
