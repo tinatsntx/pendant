@@ -5,7 +5,8 @@ public enum PageClassification: String, Codable, Sendable {
 }
 
 /// Raw is the complete StorageBuffer envelope, including every undecoded field.
-/// Frames can be salvaged from an unsafe page; classification alone controls eligibility.
+/// Frames come only from the packet fields (4, 5) of audio records that pass validation. They can be salvaged from
+/// an otherwise unsafe page; classification alone controls eligibility.
 public struct FlashPage {
     public let raw: Data
     public private(set) var flashPageBytes: Data?
@@ -49,8 +50,9 @@ public struct FlashPage {
             if result.fields.filter({ $0.number == 2 }).count > 1 { unknown = true }
             if let error = try Wire.unique(fields, 7), error.value != 0 { unknown = true }
             var encrypted = false
-            // A structural parse failure: truncated wire data, an invalid boundary flag, or an audio record that
-            // yields no packet where the schema expects one (see `carriesNoPacketByDesign`). Once recorded it decides
+            // A structural parse failure: truncated wire data, a declared audio field with another wire type, an invalid
+            // boundary flag or encrypted record, or an audio record that yields no packet from fields 4/5 where the
+            // schema expects one (see `carriesNoPacketByDesign`). Once recorded it decides
             // the result; no later encryption or entropy classification can replace it.
             var failed = false
             // pendant-cli at the revision above, proto/flash_page.proto:59-64:
@@ -70,18 +72,24 @@ public struct FlashPage {
                     if member.number == 1 && member.type == 0 { continue }
                     guard member.number == 2, member.type == 2, let audio = member.bytes else { unknown = true; continue }
                     let audioFields = Wire.prefix(audio)
-                    if !audioFields.complete { failed = true }
+                    // Every record is validated before any frame is taken from it. A truncated record, or a declared
+                    // PendantAudioData field with another wire type, makes the page malformed, and nothing in that
+                    // record is salvaged.
+                    guard audioFields.complete, audioFields.fields.allSatisfy(Self.hasDeclaredWireType) else {
+                        failed = true
+                        continue
+                    }
                     // pendant-cli@5e0eace94042096a74944861cc4d60060cd3aa8f proto/flash_page.proto:23-46.
                     // PendantAudioData declares codec_beamforming_data (4) and the recording-boundary bools
                     // did_start_recording (8) and did_stop_recording (9) as independent fields, so one record may
                     // hold packets and a flag. The "at most one optional field" rule (:42) is about the enclosing
                     // Chunk, not about PendantAudioData.
                     // Flags are checked before any packet salvage. Each flag appears at most once, as varint 0 or 1.
-                    // A duplicate, another wire type, another value, or a truncated record makes the page
-                    // malformed, with or without packets beside it, and the record's packets are not salvaged.
+                    // A duplicate or another value makes the page malformed, with or without packets beside it, and
+                    // the record's packets are not salvaged.
                     let flags = audioFields.fields.filter { $0.number == 8 || $0.number == 9 }
                     if !flags.isEmpty {
-                        guard audioFields.complete, Self.areRecordingBoundaryFlags(flags) else {
+                        guard Self.areRecordingBoundaryFlags(flags) else {
                             failed = true
                             continue
                         }
@@ -99,36 +107,40 @@ public struct FlashPage {
                     let content = audioFields.fields.filter { $0.number != 8 && $0.number != 9 }
                     // Same proto/flash_page.proto:14-20 and :38, encrypted payload is field 13, an EncryptedBytes
                     // message. Its structure is checked before the record or page can count as encrypted: a field 13
-                    // that is repeated, has another wire type or doesn't frame as EncryptedBytes makes the page
-                    // malformed, whatever its other records hold, and the record's packets are not salvaged.
+                    // that is repeated or doesn't frame as EncryptedBytes makes the page malformed, whatever its other
+                    // records hold, and the record's packets are not salvaged.
                     let encryptedFields = content.filter { $0.number == 13 }
                     let encryptedRecord = !encryptedFields.isEmpty
                     if encryptedRecord {
-                        guard audioFields.complete, encryptedFields.count == 1, encryptedFields[0].type == 2,
-                              let payload = encryptedFields[0].bytes, Self.isEncryptedBytes(payload) else {
+                        guard encryptedFields.count == 1, let payload = encryptedFields[0].bytes,
+                              Self.isEncryptedBytes(payload) else {
                             failed = true
                             continue
                         }
                         encrypted = true
                     }
-                    let salvaged = Self.extract(audio, depth: 0)
-                    frames.append(contentsOf: salvaged.frames)
-                    // UNVERIFIED: Omi's recursive TOC heuristic (same pinned Swift file:396-426)
-                    // disagrees with pendant-cli's field 4/5 schema. Heuristic output is salvage
-                    // only. ACK eligibility requires the narrow, explicit single-packet schema.
+                    // Frames are salvaged only from the packet fields 4 and 5. Other byte fields, such as the PCM
+                    // samples 1, 2, 3 and 7, never yield a frame, even when their bytes start like an Opus TOC.
+                    // UNVERIFIED: Omi's recursive TOC heuristic (same pinned Swift file:396-426), applied inside a
+                    // packet field, disagrees with pendant-cli's field 4/5 schema. Heuristic output is salvage only.
+                    // ACK eligibility requires the narrow, explicit single-packet schema.
                     let candidates = content.filter { $0.number == 4 || $0.number == 5 }
-                    let count = try Wire.unique(content, 11)?.value
-                    let known = content.allSatisfy {
-                        (($0.number == 4 || $0.number == 5) && $0.type == 2) || ($0.number == 11 && $0.type == 0)
+                    let salvaged = Self.salvage(candidates, depth: 0)
+                    // An encrypted record is expected to yield no plaintext packet, and so are the other packet-free
+                    // shapes the schema allows. Any other record must yield one from a packet field, or the page is
+                    // malformed. The decision is made before any of the record's frames are kept.
+                    if salvaged.frames.isEmpty && !encryptedRecord
+                        && !Self.carriesNoPacketByDesign(content, boundary: !flags.isEmpty) {
+                        failed = true
+                        continue
                     }
+                    frames.append(contentsOf: salvaged.frames)
+                    let count = try Wire.unique(content, 11)?.value
+                    let known = content.allSatisfy { $0.number == 4 || $0.number == 5 || $0.number == 11 }
                     if !known || candidates.count != 1 || count != 1 || !salvaged.complete { unknown = true }
                     if let packet = candidates.first?.bytes, Self.isTwentyMillisecondPacket(packet),
                        salvaged.frames != [packet] { unknown = true }
                     else if candidates.first?.bytes.map(Self.isTwentyMillisecondPacket) != true { unknown = true }
-                    // An encrypted record is expected to yield no plaintext packet, and so are the other packet-free
-                    // shapes the schema allows. Any other record must yield one.
-                    if salvaged.frames.isEmpty && !encryptedRecord
-                        && !Self.carriesNoPacketByDesign(content, boundary: !flags.isEmpty) { failed = true }
                 }
             }
             // A recorded structural failure takes precedence over the encryption and entropy heuristics below.
@@ -190,8 +202,9 @@ public struct FlashPage {
     /// packet fields 4 and 5. Two shapes qualify, each with every field at most once and of its declared wire type:
     /// - PCM samples with no boundary flag, optionally with descriptors.
     /// - A boundary record whose other content is descriptors only, such as a stop flag beside codec_type.
-    /// A record holding a packet field (4, 5), num_frames (11), reserved field 6, an unknown field or a wrong wire
-    /// type still must yield a packet, and so must a lone descriptor with no samples and no flag.
+    /// A record holding a packet field (4, 5), num_frames (11), reserved field 6 or an unknown field still must yield
+    /// a packet, and so must a lone descriptor with no samples and no flag. A declared field with another wire type
+    /// was already rejected: its record makes the page malformed before this check.
     /// A flag and PCM samples in one record: the pinned schema declares them as independent fields, but no observed
     /// page holds both. Strict reading: such a record must yield a packet, so without one the page is malformed and
     /// preserved as evidence.
@@ -255,12 +268,30 @@ public struct FlashPage {
         return UInt32(value)
     }
 
+    /// pendant-cli@5e0eace94042096a74944861cc4d60060cd3aa8f proto/flash_page.proto:23-46: the wire type of each
+    /// declared PendantAudioData field. Bytes: PCM samples 1, 2, 3 and 7, packets 4 and 5, EncryptedBytes 13.
+    /// Varints: flags 8 and 9, codec_type 10, num_frames 11, degree_of_arrival 12. Reserved field 6 and unknown
+    /// fields have no declared type; a record holding one must still yield a packet.
+    private static let declaredAudioWireTypes: [UInt64: UInt64] = [
+        1: 2, 2: 2, 3: 2, 4: 2, 5: 2, 7: 2, 13: 2, 8: 0, 9: 0, 10: 0, 11: 0, 12: 0,
+    ]
+
+    private static func hasDeclaredWireType(_ field: Wire.Field) -> Bool {
+        declaredAudioWireTypes[field.number].map { $0 == field.type } ?? true
+    }
+
     private static func extract(_ data: Data, depth: Int) -> (frames: [Data], complete: Bool) {
         guard depth < 8 else { return ([], false) }
         let parsed = Wire.prefix(data)
-        var complete = parsed.complete
+        let nested = salvage(parsed.fields, depth: depth)
+        return (nested.frames, parsed.complete && nested.complete)
+    }
+
+    /// Omi's TOC heuristic over the byte values of `fields`, recursing into larger values.
+    private static func salvage(_ fields: [Wire.Field], depth: Int) -> (frames: [Data], complete: Bool) {
+        var complete = true
         var frames: [Data] = []
-        for field in parsed.fields where field.type == 2 {
+        for field in fields where field.type == 2 {
             guard let value = field.bytes else { continue }
             // omi at the pinned revision above, LimitlessProtocol.swift:408-426.
             if (10...200).contains(value.count), let toc = value.first,

@@ -271,7 +271,12 @@ final class WireTests: XCTestCase {
                     XCTAssertEqual(page.index, (expected["index"] as! NSNumber).uint32Value, name)
                     XCTAssertEqual(page.session, (expected["session"] as! NSNumber).uint32Value, name)
                     XCTAssertEqual(page.timestampMilliseconds, (expected["timestampMs"] as! NSNumber).uint64Value, name)
-                    XCTAssertEqual(page.frames, (expected["frames"] as! [String]).map(hex), name)
+                    // Omi's vectors carry their frames in PendantAudioData field 1, which pendant-cli declares as PCM
+                    // samples (proto/flash_page.proto:24-40 at 5e0eace94042096a74944861cc4d60060cd3aa8f). Frames are
+                    // salvaged only from the packet fields 4 and 5 (PR #15 round 3), so these vectors yield none.
+                    let fieldOneFrames = (expected["frames"] as! [String]).map(hex)
+                    XCTAssertTrue(fieldOneFrames.allSatisfy { page.raw.range(of: Wire.bytes(1, $0)) != nil }, name)
+                    XCTAssertEqual(page.frames, [], name)
                 }
             } else { XCTAssertTrue(pages.allSatisfy { $0.frames.isEmpty }, name) }
             XCTAssertTrue(pages.allSatisfy { $0.classification != .audio }, "Ambiguous golden schema must block: \(name)")

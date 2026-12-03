@@ -79,15 +79,20 @@ public final class KeeperArchive: @unchecked Sendable {
     let policy: any KeeperFilePolicy
 
     private struct Key: Hashable, Codable { let device: String; let session: UInt32; let index: UInt32 }
-    /// A page that arrived during one sync and could not be verified then, written at capture time.
-    private struct Arrival: Codable { let device: String; let index: UInt32; let sha256: String }
-    /// Written at a sync's first capture: this build recorded provenance for everything that sync delivered.
-    private struct SyncMark: Codable { let device: String }
+    /// A page that arrived during one sync and could not be verified then, written at capture time. It names its sync
+    /// (the window's id), so a copy in another sync's folder binds nothing.
+    private struct Arrival: Codable { let sync: UUID; let device: String; let index: UInt32; let sha256: String }
+    /// Written when a sync's window is journaled, before its batch is requested: this build records provenance for
+    /// everything that sync delivers, so its window never takes the legacy route.
+    private struct SyncMark: Codable { let sync: UUID; let device: String }
 
     /// Per-sync provenance: `<sync id>/sync.json` and one `<index>-<sha256>.json` per unverified arrival.
     static let provenanceFolder = "window-evidence"
     /// The evidence that existed when this build first indexed the archive. Written once, never rewritten.
     static let legacyEvidenceManifest = "window-evidence/legacy-evidence.json"
+    /// Written once the legacy manifest is durable, outside its folder. If the manifest is later lost, evidence it
+    /// would have listed is not re-frozen: with this marker and no readable manifest, no evidence is legacy.
+    static let legacyMigrationMarker = "legacy-evidence-migrated.json"
     /// Archive.preserveUnverifiedCapture refuses larger captures, so a larger evidence file binds nothing.
     static let evidenceByteLimit = 4 * 1024 * 1024
     private final class Weak { weak var value: (any ArchiveConsumer)?; init(_ v: any ArchiveConsumer) { value = v } }
@@ -157,19 +162,33 @@ public final class KeeperArchive: @unchecked Sendable {
     /// Earlier builds kept evidence with no record of the recorder or sync that delivered it. The first index by this
     /// build freezes the names of that evidence; evidence captured afterwards is never legacy. A manifest that can't
     /// be read names nothing, so no evidence takes the legacy route. It is never rewritten.
+    /// Once the manifest is durable, a migration marker is written beside the window-evidence folder. If the manifest
+    /// goes missing after that, the migration is not reopened: no evidence is legacy.
     private func loadLegacyEvidence(freezing current: [String]) throws -> Set<String> {
         let file = root.appending(path: Self.legacyEvidenceManifest)
-        let exists = (try? FileManager.default.attributesOfItem(atPath: file.path)) != nil
-        if exists {
-            guard (try? requireRegular(file)) != nil, let bytes = try? Self.boundedContents(of: file, limit: 64 << 20),
-                  let names = try? JSONDecoder().decode([String].self, from: bytes) else { return [] }
-            return Set(names)
+        let marker = root.appending(path: Self.legacyMigrationMarker)
+        let present = { (url: URL) in (try? FileManager.default.attributesOfItem(atPath: url.path)) != nil }
+        let names: Set<String>
+        if present(file) {
+            if (try? requireRegular(file)) != nil, let bytes = try? Self.boundedContents(of: file, limit: 64 << 20),
+               let listed = try? JSONDecoder().decode([String].self, from: bytes) {
+                names = Set(listed)
+            } else { names = [] }
+        } else if present(marker) {
+            return []
+        } else {
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.sortedKeys]
+            try SyncJournalStore.prepare(file.deletingLastPathComponent(), policy: policy)
+            try DurableReplacement.write(encoder.encode(current.sorted()), to: file, protection: policy.journalProtection)
+            names = Set(current)
         }
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.sortedKeys]
-        try SyncJournalStore.prepare(file.deletingLastPathComponent(), policy: policy)
-        try DurableReplacement.write(encoder.encode(current.sorted()), to: file, protection: policy.journalProtection)
-        return Set(current)
+        // The marker follows the manifest, so a crash between them leaves a manifest that the next index reads.
+        if !present(marker) {
+            try DurableReplacement.write(Data("{\"legacyEvidenceManifest\":\"\(Self.legacyEvidenceManifest)\"}".utf8),
+                                         to: marker, protection: policy.journalProtection)
+        }
+        return names
     }
 
     /// Reads at most `limit` bytes. Nil when the file is larger: the size is checked before reading, and a file that
@@ -293,7 +312,8 @@ public final class KeeperArchive: @unchecked Sendable {
         var arrivals: [UInt32: Set<String>] = [:]
         for file in files where file.lastPathComponent != "sync.json" {
             guard (try? requireRegular(file)) != nil, let bytes = (try? Self.boundedContents(of: file, limit: 4_096)) ?? nil,
-                  let arrival = try? JSONDecoder().decode(Arrival.self, from: bytes), arrival.device == saved.peripheral.uuidString,
+                  let arrival = try? JSONDecoder().decode(Arrival.self, from: bytes), arrival.sync == saved.id,
+                  arrival.device == saved.peripheral.uuidString,
                   file.lastPathComponent == "\(arrival.index)-\(arrival.sha256).json" else { continue }
             arrivals[arrival.index, default: []].insert(arrival.sha256)
         }
@@ -303,15 +323,22 @@ public final class KeeperArchive: @unchecked Sendable {
     private func provenance(for sync: UUID) -> URL { root.appending(path: Self.provenanceFolder + "/" + sync.uuidString) }
 
     /// Marks `sync` as one whose deliveries this build records. Its window then never accepts legacy evidence.
-    private func markProvenance(of sync: UUID, device: UUID) throws {
-        guard !markedSyncs.contains(sync) else { return }
+    /// The sync engine writes the mark before it journals the window and requests the batch, so a sync that delivers
+    /// nothing, or is killed between a capture and a mark, is never mistaken for an earlier build's. It uses only the
+    /// archive's immutable root and policy, so the engine may call it outside the archive queue.
+    func writeProvenanceMark(of sync: UUID, device: UUID) throws {
         let folder = provenance(for: sync)
         let mark = folder.appending(path: "sync.json")
-        if (try? FileManager.default.attributesOfItem(atPath: mark.path)) == nil {
-            try SyncJournalStore.prepare(folder, policy: policy)
-            try DurableReplacement.write(JSONEncoder().encode(SyncMark(device: device.uuidString)), to: mark,
-                                         protection: policy.journalProtection)
-        }
+        guard (try? FileManager.default.attributesOfItem(atPath: mark.path)) == nil else { return }
+        try SyncJournalStore.prepare(folder, policy: policy)
+        try DurableReplacement.write(JSONEncoder().encode(SyncMark(sync: sync, device: device.uuidString)), to: mark,
+                                     protection: policy.journalProtection)
+    }
+
+    /// The archive queue's cached form of `writeProvenanceMark`, used again at capture time.
+    private func markProvenance(of sync: UUID, device: UUID) throws {
+        guard !markedSyncs.contains(sync) else { return }
+        try writeProvenanceMark(of: sync, device: device)
         markedSyncs.insert(sync)
     }
 
@@ -322,14 +349,34 @@ public final class KeeperArchive: @unchecked Sendable {
         try markProvenance(of: record.id, device: device)
         let hash = Self.hash(bytes)
         let folder = provenance(for: record.id)
-        try DurableReplacement.write(JSONEncoder().encode(Arrival(device: device.uuidString, index: index, sha256: hash)),
+        try DurableReplacement.write(JSONEncoder().encode(Arrival(sync: record.id, device: device.uuidString, index: index,
+                                                                  sha256: hash)),
                                      to: folder.appending(path: "\(index)-\(hash).json"), protection: policy.journalProtection)
     }
 
+    /// Whether `entry` is a valid page under the current rules. A primary on the phone is re-read, checked against its
+    /// ledger hash and re-validated.
+    /// An offloaded primary's receipt records the classification from the build that offloaded it, which may predate
+    /// stricter rules, so the receipt covers only when nothing can re-check it and nothing contradicts it:
+    /// - A local copy of the exact bytes (evidence named for the primary's hash whose bytes still hash to it) is
+    ///   re-validated, and that decides.
+    /// - Otherwise the iCloud Drive copy, when it is readable now and matches the hash, is re-validated, and that decides.
+    /// - Otherwise the receipt covers, unless this build kept unverified evidence at that index. That evidence shows a
+    ///   delivery at the index failed the current checks, and the receipt can't show it wasn't this page.
     private func covers(_ entry: LedgerEntry) throws -> Bool {
-        if try archive.offloadedPage(entry) != nil { return true }
-        do { return Self.validPage(try archive.verifiedPrimary(entry)) != nil }
-        catch let error as CocoaError where error.code == .fileReadNoSuchFile { return false }
+        guard try archive.offloadedPage(entry) != nil else {
+            do { return Self.validPage(try archive.verifiedPrimary(entry)) != nil }
+            catch let error as CocoaError where error.code == .fileReadNoSuchFile { return false }
+        }
+        let kept = try evidenceFiles(at: [entry.index])[entry.index, default: []]
+        for copy in kept where copy.sha256 == entry.sha256 {
+            guard let bytes = (try? Self.boundedContents(of: root.appending(path: copy.folder + "/" + copy.name),
+                                                         limit: Self.evidenceByteLimit)) ?? nil,
+                  Self.hash(bytes) == entry.sha256 else { continue }
+            return Self.validPage(bytes) != nil
+        }
+        if let bytes = try? archive.verifiedPrimary(entry) { return Self.validPage(bytes) != nil }
+        return !kept.contains { $0.folder == "unverified" && !legacyEvidence.contains("unverified/" + $0.name) }
     }
 
     private func witnesses(for sync: UUID) -> URL { root.appending(path: "windows/" + sync.uuidString) }

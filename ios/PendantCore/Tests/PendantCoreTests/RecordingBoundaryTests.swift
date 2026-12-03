@@ -320,6 +320,58 @@ final class RecordingBoundaryTests: XCTestCase {
         }
     }
 
+    /// PR #15 round-3 review, P2 at FlashPage.swift:130. A stop flag beside 64 PCM bytes starting with 0xb8 yielded one
+    /// salvaged "Opus frame" with no packet field, so the packet-free boundary record passed. On ecabcd5 the page was
+    /// `.unverified` alone and `.suspectedEncrypted` beside valid encryption: Keeper reported Complete with no evidence.
+    /// Records are validated before any frame is kept, and frames come only from the packet fields 4 and 5.
+    func testPCMBytesNeverCountAsAPacket() {
+        func page(_ records: Data...) -> Data {
+            Wire.integer(2, 3) + Wire.integer(5, 100) + Wire.bytes(6, Wire.integer(1, 1_796_000_000_000) + records.reduce(Data(), +))
+        }
+        func audio(_ record: Data) -> Data { Wire.bytes(3, Wire.integer(1, 40) + Wire.bytes(2, record)) }
+        let tocPCM = Data([0xb8]) + Data(repeating: 0x10, count: 63)
+        let packet = Data([0xb8]) + Data(repeating: 0, count: 38)
+        let encrypted = audio(Wire.bytes(13, Wire.bytes(2, Data(repeating: 77, count: 100))))
+        let mixed: [(String, Data)] = [
+            ("stop flag with TOC-like PCM", Wire.integer(9, 1) + Wire.bytes(1, tocPCM)),
+            ("start flag with TOC-like PCM in field 7", Wire.integer(8, 1) + Wire.bytes(7, tocPCM)),
+            ("stop flag with nested TOC-like PCM", Wire.integer(9, 1) + Wire.bytes(2, Wire.bytes(1, tocPCM))),
+        ]
+        for (name, record) in mixed {
+            for raw in [page(audio(record)), page(encrypted, audio(record)), page(audio(record), encrypted),
+                        RealPage(boundary: .stop, boundaryRecord: record).bytes] {
+                for parsed in [FlashPage(storageBuffer: raw), FlashPage.trialPage(storageBuffer: raw)] {
+                    XCTAssertEqual(parsed.classification, .malformed, name)
+                    XCTAssertFalse(parsed.frames.contains(tocPCM), name)
+                }
+            }
+        }
+        // A PCM-only record is schema-valid, but its samples are never a frame.
+        for raw in [page(audio(Wire.bytes(1, tocPCM))), page(encrypted, audio(Wire.bytes(1, tocPCM)))] {
+            let parsed = FlashPage(storageBuffer: raw)
+            XCTAssertNotEqual(parsed.classification, .malformed)
+            XCTAssertTrue(parsed.frames.isEmpty)
+        }
+        // Beside a real packet, PCM bytes add no frame.
+        let besidePacket = FlashPage(storageBuffer: RealPage(boundary: .stop, boundaryRecord: Wire.bytes(4, packet) + Wire.bytes(1, tocPCM)).bytes)
+        XCTAssertEqual(besidePacket.classification, .unverified)
+        XCTAssertEqual(besidePacket.frames.count, 31)
+        XCTAssertFalse(besidePacket.frames.contains(tocPCM))
+        // A declared field with another wire type makes the page malformed even beside a packet that would yield.
+        let wrongWire: [(String, Data)] = [
+            ("PCM as a varint beside a packet", Wire.integer(1, 5) + Wire.bytes(4, packet)),
+            ("codec_type as bytes beside a packet", Wire.bytes(10, Data([1])) + Wire.bytes(4, packet)),
+            ("num_frames as bytes beside a packet", Wire.bytes(4, packet) + Wire.bytes(11, Data([1]))),
+            ("field 4 as a varint beside a field 5 packet", Wire.integer(4, 1) + Wire.bytes(5, packet)),
+            ("field 5 as fixed32 beside a field 4 packet", Wire.bytes(4, packet) + Data([0x2d, 1, 0, 0, 0])),
+        ]
+        for (name, record) in wrongWire {
+            for raw in [page(audio(record)), RealPage(boundary: .stop, boundaryRecord: record).bytes] {
+                XCTAssertEqual(FlashPage(storageBuffer: raw).classification, .malformed, name)
+            }
+        }
+    }
+
     /// Round-2 review of 2cd3c62: a one-page window with flag value 2 beside a packet, plus an encrypted sibling
     /// record or a high-entropy log payload. The page reported `.suspectedEncrypted`, so Keeper archived it,
     /// reported Complete and qualified automation with no evidence. A recorded structural failure decides.

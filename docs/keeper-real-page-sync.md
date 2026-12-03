@@ -39,9 +39,13 @@ A recorded structural failure always wins. Before, a page with an invalid flag c
 - PCM samples with no boundary flag, optionally with descriptors.
 - A boundary record whose other content is descriptors only, such as a stop flag beside `codec_type`.
 
-On 9a1b198, a field-13 encrypted chunk beside either shape made the page `malformed`, so it stayed incomplete on every retry; main archived it as suspected encryption. It now archives as suspected encryption again, and beside ordinary packets the page is `unverified`, never `.audio`. A record with a packet field (4, 5) that yields no packet, `num_frames` (11), reserved field 6, an unknown field or a wrong wire type still must yield a packet. So must a lone descriptor with no samples and no flag. Invalid flags stay malformed in every combination.
+On 9a1b198, a field-13 encrypted chunk beside either shape made the page `malformed`, so it stayed incomplete on every retry; main archived it as suspected encryption. It now archives as suspected encryption again, and beside ordinary packets the page is `unverified`, never `.audio`. A record with a packet field (4, 5) that yields no packet, `num_frames` (11), reserved field 6 or an unknown field still must yield a packet. A declared field with the wrong wire type makes the page malformed, as described below. So must a lone descriptor with no samples and no flag. Invalid flags stay malformed in every combination.
 
 A boundary flag and PCM samples in one record are both declared by the schema, but no page we have seen holds them together. Keeper takes the strict reading: such a record must yield a packet, so without one the page is malformed and preserved. On af7a247, one record holding a stop flag and PCM, beside valid encryption, completed.
+
+Every audio record is validated before any frame is taken from it, and frames come only from the packet fields 4 and 5. The record must parse completely, and each declared field must have its declared wire type: bytes for 1, 2, 3, 4, 5, 7 and 13, and varint for 8 through 12. Otherwise the page is malformed and nothing in that record is salvaged. Reserved field 6 and unknown fields have no declared type; a record holding one still must yield a packet. Bytes in a PCM field never count as a packet, even when they start like an Opus TOC. On ecabcd5, a stop flag beside 64 PCM bytes starting with `0xb8` yielded one salvaged "frame". The page completed with no evidence, alone or beside valid encryption, and qualified automation. It is malformed now.
+
+Omi's golden receive vectors carry their frames in field 1, which pendant-cli declares as PCM samples. They now yield no frames, and they were never `.audio`. Real pages carry their packets in field 4.
 
 Field 13 counts as encryption only when it is well formed. The schema declares it as an `EncryptedBytes` message ([flash_page.proto:14-20, 38](https://github.com/MAkcanca/pendant-cli/blob/5e0eace94042096a74944861cc4d60060cd3aa8f/proto/flash_page.proto#L14-L20)): `nonce` 1, `ciphertext` 2 and `authentication_tag` 3 as bytes, each at most once, and `packet_offsets` 4 as repeated int32, plain or packed. Field 13 must appear once in its record, as a length-delimited field, and parse completely as that message with a non-empty ciphertext and no other fields. Otherwise the page is `malformed`, whatever its other records hold, and that record's packets are not salvaged. On af7a247, a field 13 with the wrong wire type, or with truncated nested ciphertext, beside a valid PCM record archived as suspected encryption, reported Complete and qualified automation with no evidence. This checks structure only, not whether the payload decrypts.
 
@@ -53,14 +57,14 @@ A recorder can reuse an index, and a saved window does not say which recording s
 
 An evidence file can't provide that binding. Its name is the page index and the hash of its bytes, so it says neither which recorder delivered it nor during which sync. On af7a247 any evidence at the index whose bytes hashed to the primary bound the gap. That included a conflict file left when another recorder delivered the same bytes, and evidence from this recorder's own earlier sync.
 
-Keeper now records provenance when the page arrives, under `Archive/window-evidence/<sync id>/`:
+Keeper now records provenance under `Archive/window-evidence/<sync id>/`. The sync id is also the id of the window that sync saves.
 
-- `sync.json`, written at the sync's first capture. It marks a sync whose deliveries this build recorded.
-- An arrival witness, `<index>-<sha256>.json`, holding the recorder, the index and the hash. It is written when a page at a unique index inside the window arrives during that sync and can't be verified.
+- `sync.json` marks a sync whose deliveries this build recorded. It names the sync and the recorder. Keeper writes it before it journals the window and before it requests the batch, so it is on disk even when the sync delivers no page or the app is killed after a capture. On ecabcd5 the mark came only with the first capture. A sync that delivered nothing then looked like an earlier build's, and legacy evidence cleared its gap at a reused index, also after relaunch.
+- An arrival witness, `<index>-<sha256>.json`, holding the sync, the recorder, the index and the hash. It is written when a page at a unique index inside the window arrives during that sync and can't be verified.
 
-If a later build verifies those exact bytes, the witness binds the primary to that window's gap. A witness from another sync, a witness naming another recorder, or one whose content doesn't match its name binds nothing.
+If a later build verifies those exact bytes, the witness binds the primary to that window's gap. It binds nothing if it names another sync than the folder it sits in, names another recorder, or doesn't match its own file name. On ecabcd5 a witness didn't name its sync, so a copy in another sync's folder bound that sync's window.
 
-Evidence kept before this build has no provenance, and the December 2 windows depend on it. The first time this build indexes the archive, it writes `window-evidence/legacy-evidence.json` with the names of every evidence file kept until then. It never rewrites that file, so evidence kept later is never legacy. Legacy evidence can bind a gap only when all of these hold:
+Evidence kept before this build has no provenance, and the December 2 windows depend on it. The first time this build indexes the archive, it writes `window-evidence/legacy-evidence.json` with the names of every evidence file kept until then. It never rewrites that file, so evidence kept later is never legacy. Once that file is durable, Keeper also writes `legacy-evidence-migrated.json` in the archive folder, outside `window-evidence/`. If the manifest is later lost, the migration is not reopened and no evidence is legacy. On ecabcd5 a lost manifest was frozen again at the next launch, so evidence this build had kept became legacy. Legacy evidence can bind a gap only when all of these hold:
 
 - This build never saw the window's sync. Its provenance folder is empty or missing, so the window was saved by an earlier build.
 - Every evidence file at that index is legacy, sits in `unverified/`, is within the archive's 4 MiB limit, and holds exactly the primary's bytes. Keeper hashes the file's current bytes rather than trusting its name.
@@ -75,7 +79,15 @@ In the December 2 state, all three windows were saved by the 62c73a2 build. Each
 - The same, with evidence identical to session 1's page kept during this recorder's own earlier sync. This also holds when that evidence is legacy, because this build saw session 3's sync.
 - Session 3 later delivered only a corrupt page 100, as on main.
 
-One case remains. Suppose an earlier build saved both a window and evidence identical to an earlier session's primary at a reused index, and the window's own sync never delivered that page. That evidence still binds, because nothing recorded can tell it apart from the December 2 case. Provenance closes this for windows saved from now on, with one exception: a sync that delivers no complete page leaves no mark. Its window is then treated like an earlier build's, though only legacy evidence can bind it.
+One case remains. Suppose an earlier build saved both a window and evidence identical to an earlier session's primary at a reused index, and the window's own sync never delivered that page. That evidence still binds, because nothing recorded can tell it apart from the December 2 case. Provenance closes this for every window saved from now on, including one whose sync delivered nothing.
+
+A primary offloaded to iCloud Drive has an offload receipt that records the classification from the build that offloaded it. That build may have used looser rules, so Keeper re-checks the bytes under the current rules wherever it can:
+
+- If a local evidence file holds the primary's exact bytes (named for its hash, and its current bytes still hash to it), that copy is re-validated, and the result decides.
+- Otherwise, if the iCloud copy is readable now and matches the ledger hash, it is re-validated, and the result decides.
+- Otherwise nothing can re-check the receipt. It still covers, as before, unless this build kept unverified evidence at that index. A delivery there failed the current checks, and the receipt can't show it wasn't this page.
+
+On ecabcd5 the receipt alone covered. So a page that 9a1b198 archived as suspected encryption, with field 13 as a varint, cleared a gap even after the Pendant delivered those bytes again and the current build rejected them. Offload exists only in the separate iCloud scheme.
 
 A page from a later session cannot fill an earlier window, and pages from another recorder never count. A primary from the window's own session always covers its index. The next sync that archives those seven pages clears them from the three windows, whether or not the session changed. The seven evidence files stay in **Needs review**; evidence is never deleted.
 
