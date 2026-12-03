@@ -1,0 +1,201 @@
+import Foundation
+
+/// Small files the ledger and activity log persist to. The app uses `Assistant Library`.
+public protocol UsageStorage: Sendable {
+    func load(_ name: String) throws -> Data?
+    func save(_ data: Data, name: String) throws
+}
+
+public final class InMemoryUsageStorage: UsageStorage, @unchecked Sendable {
+    private let lock = NSLock()
+    private var files: [String: Data] = [:]
+    public init() {}
+    public func load(_ name: String) throws -> Data? { lock.lock(); defer { lock.unlock() }; return files[name] }
+    public func save(_ data: Data, name: String) throws { lock.lock(); defer { lock.unlock() }; files[name] = data }
+}
+
+/// Monthly spending per provider, with worst-case reservations for requests still running (§4.6).
+///
+/// Before a request starts, `reserve` adds its worst-case cost to the provider's open reservations
+/// in one step of this actor, after checking that settled spending plus every open reservation plus
+/// this one fits the budget. Two requests started together therefore cannot both spend the last
+/// dollar. When the response reports usage, `settle` replaces the reservation with the actual cost.
+/// A request that fails or is cancelled is `release`d, keeping any usage the provider reported.
+///
+/// Reservations are written to disk. If Keeper stops while one is open, the next launch counts it
+/// as spent at its worst case, since the provider may have charged for it.
+public actor UsageLedger {
+    public struct Reservation: Sendable, Equatable {
+        public let id: UUID
+        public let provider: String
+        public let month: String
+        /// The most this request can cost. Zero for free models.
+        public let worstCaseUSD: Double
+        public let price: ModelPrice?
+    }
+
+    struct OpenEntry: Codable, Equatable {
+        var id: UUID
+        var provider: String
+        var month: String
+        var amount: Double
+    }
+
+    struct File: Codable {
+        var schema: Int
+        /// Settled spending: month ("2026-12") → provider → US dollars.
+        var settled: [String: [String: Double]]
+        var open: [OpenEntry]
+    }
+
+    public static let fileName = "usage-ledger.json"
+    static let schema = 1
+
+    private let storage: any UsageStorage
+    private let calendar: Calendar
+    private let now: @Sendable () -> Date
+    private var file: File
+    /// Set when the ledger file could not be read. Paid requests are refused until it is fixed,
+    /// since spending already made could not be counted.
+    public private(set) var loadProblem: String?
+
+    public init(storage: any UsageStorage, calendar: Calendar = .current, now: @escaping @Sendable () -> Date = { Date() }) {
+        self.storage = storage
+        self.calendar = calendar
+        self.now = now
+        var file = File(schema: Self.schema, settled: [:], open: [])
+        var problem: String?
+        do {
+            if let data = try storage.load(Self.fileName) {
+                let decoded = try JSONDecoder().decode(File.self, from: data)
+                guard decoded.schema == Self.schema else { throw CocoaError(.fileReadCorruptFile) }
+                file = decoded
+            }
+        } catch {
+            problem = "The usage ledger could not be read, so paid models are paused until the file is fixed or removed."
+            AILog.notice(.ledger, "ledger unreadable")
+        }
+        // Reservations left open by an earlier run count as spent at their worst case.
+        for entry in file.open {
+            file.settled[entry.month, default: [:]][entry.provider, default: 0] += entry.amount
+        }
+        file.open = []
+        self.file = file
+        self.loadProblem = problem
+        if problem == nil { try? storage.save(Self.encode(file), name: Self.fileName) }
+    }
+
+    public func monthKey(_ date: Date? = nil) -> String {
+        let parts = calendar.dateComponents([.year, .month], from: date ?? now())
+        return String(format: "%04d-%02d", parts.year ?? 0, parts.month ?? 0)
+    }
+
+    /// Settled spending plus open reservations this month.
+    public func spending(provider: String) -> Double {
+        let month = monthKey()
+        let open = file.open.filter { $0.provider == provider && $0.month == month }.reduce(0) { $0 + $1.amount }
+        return (file.settled[month]?[provider] ?? 0) + open
+    }
+
+    /// Spending this month for every provider, for `RoutingState.monthlySpendUSD`.
+    public func monthlySpend() -> [String: Double] {
+        let month = monthKey()
+        var totals = file.settled[month] ?? [:]
+        for entry in file.open where entry.month == month { totals[entry.provider, default: 0] += entry.amount }
+        return totals
+    }
+
+    public var openReservationCount: Int { file.open.count }
+
+    /// The worst-case cost of a request: every input token the request could hold and its full
+    /// output cap, at the rates of the tier that input reaches.
+    public static func worstCase(price: ModelPrice, inputTokens: Int, maxOutputTokens: Int) -> Double {
+        price.estimatedCost(TokenUsage(inputTokens: inputTokens, outputTokens: maxOutputTokens))
+    }
+
+    /// Reserves a request's worst-case cost, or throws `overBudget`, or `blocked(.priceUnknown)` for an
+    /// off-phone model with no price. `budget` nil means no cap; `overridden` is the owner's explicit
+    /// override for this month.
+    public func reserve(provider: String, locality: Locality, price: ModelPrice?, budget: Double?, overridden: Bool,
+                        inputTokens: Int, maxOutputTokens: Int) throws -> Reservation {
+        let month = monthKey()
+        guard locality.leavesPhone else {
+            return Reservation(id: UUID(), provider: provider, month: month, worstCaseUSD: 0, price: nil)
+        }
+        guard let price else { throw ModelError.blocked(.priceUnknown) }
+        if price.isFree {
+            return Reservation(id: UUID(), provider: provider, month: month, worstCaseUSD: 0, price: price)
+        }
+        guard loadProblem == nil else { throw ModelError.overBudget }
+        let worst = Self.worstCase(price: price, inputTokens: max(0, inputTokens), maxOutputTokens: max(0, maxOutputTokens))
+        if let budget, !overridden, spending(provider: provider) + worst > budget {
+            AILog.notice(.ledger, "reservation refused", .count(file.open.count))
+            throw ModelError.overBudget
+        }
+        let reservation = Reservation(id: UUID(), provider: provider, month: month, worstCaseUSD: worst, price: price)
+        file.open.append(OpenEntry(id: reservation.id, provider: provider, month: month, amount: worst))
+        persist()
+        return reservation
+    }
+
+    /// Replaces the reservation with the reported usage. With no usage reported, the worst case is
+    /// kept as spent, since the real cost cannot be known. Returns the amount recorded.
+    @discardableResult
+    public func settle(_ reservation: Reservation, usage: TokenUsage?) -> Double {
+        let cost = usage.flatMap { usage in reservation.price.map { $0.estimatedCost(usage) } } ?? reservation.worstCaseUSD
+        return close(reservation, charging: cost)
+    }
+
+    /// Ends a reservation for a request that failed or was cancelled, keeping any usage the provider
+    /// reported. Returns the amount recorded.
+    @discardableResult
+    public func release(_ reservation: Reservation, reportedUsage: TokenUsage?) -> Double {
+        let cost = reportedUsage.flatMap { usage in reservation.price.map { $0.estimatedCost(usage) } } ?? 0
+        return close(reservation, charging: cost)
+    }
+
+    private func close(_ reservation: Reservation, charging cost: Double) -> Double {
+        guard reservation.worstCaseUSD > 0 || cost > 0 else { return 0 }
+        file.open.removeAll { $0.id == reservation.id }
+        if cost > 0 { file.settled[reservation.month, default: [:]][reservation.provider, default: 0] += cost }
+        persist()
+        return cost
+    }
+
+    private func persist() {
+        guard loadProblem == nil else { return }
+        do {
+            try storage.save(Self.encode(file), name: Self.fileName)
+        } catch {
+            AILog.notice(.ledger, "ledger not saved")
+        }
+    }
+
+    private static func encode(_ file: File) -> Data {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        return (try? encoder.encode(file)) ?? Data()
+    }
+
+    /// An upper bound on a request's input tokens: every UTF-8 byte of its text, plus overhead per
+    /// message. A token is at least one byte in the tokenizers these providers use, so the real
+    /// count is lower; the reservation is a ceiling, not an estimate of the bill.
+    public static func inputTokenCeiling(_ request: ModelRequest) -> Int {
+        var bytes = request.system?.utf8.count ?? 0
+        for message in request.messages {
+            bytes += 16
+            for part in message.parts {
+                switch part {
+                case .text(let text): bytes += text.utf8.count
+                case .toolCall(let id, let name, let arguments): bytes += id.utf8.count + name.utf8.count + arguments.utf8.count
+                case .toolResult(let id, let content): bytes += id.utf8.count + content.utf8.count
+                }
+            }
+        }
+        if case .json(let schema?) = request.output, let data = try? JSONEncoder().encode(schema) { bytes += data.count }
+        for tool in request.tools {
+            bytes += tool.name.utf8.count + tool.description.utf8.count + ((try? JSONEncoder().encode(tool.inputSchema))?.count ?? 0)
+        }
+        return bytes + 1_024
+    }
+}

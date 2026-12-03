@@ -1,0 +1,101 @@
+import Foundation
+
+/// One server-sent event.
+public struct ServerSentEvent: Sendable, Equatable {
+    /// The `event:` field, or nil for the default "message" type.
+    public var event: String?
+    /// The `data:` lines joined with line feeds.
+    public var data: String
+
+    public init(event: String? = nil, data: String) {
+        self.event = event
+        self.data = data
+    }
+}
+
+/// A hand-written, incremental parser for `text/event-stream` (§3.2).
+///
+/// It works on bytes, not lines of text: chunks can split anywhere, including inside a CR LF pair
+/// or a multibyte character, and blank lines (event boundaries) are kept. A line is decoded as UTF-8
+/// only once all of its bytes have arrived.
+public struct ServerSentEventParser: Sendable {
+    /// A single line longer than this is treated as a broken stream.
+    public static let maximumLineBytes = 4 << 20
+
+    private var line: [UInt8] = []
+    private var afterCR = false
+    private var atStart = true
+    private var eventType: String?
+    private var dataLines: [String] = []
+    private var hasData = false
+
+    public init() {}
+
+    public enum ParseError: Error, Equatable { case lineTooLong }
+
+    /// Feeds a chunk and returns every event it completed.
+    public mutating func feed<Bytes: Sequence>(_ bytes: Bytes) throws -> [ServerSentEvent] where Bytes.Element == UInt8 {
+        var events: [ServerSentEvent] = []
+        for byte in bytes {
+            if afterCR {
+                afterCR = false
+                if byte == 0x0A { continue }   // the LF of a CR LF pair split across bytes or chunks
+            }
+            switch byte {
+            case 0x0D:
+                afterCR = true
+                if let event = endLine() { events.append(event) }
+            case 0x0A:
+                if let event = endLine() { events.append(event) }
+            default:
+                line.append(byte)
+                if line.count > Self.maximumLineBytes { throw ParseError.lineTooLong }
+            }
+        }
+        return events
+    }
+
+    /// True when bytes or fields are pending that no blank line has closed. The stream ended mid-event,
+    /// and that event is dropped, as the SSE rules say.
+    public var hasPartialEvent: Bool { !line.isEmpty || hasData || eventType != nil }
+
+    private mutating func endLine() -> ServerSentEvent? {
+        var bytes = line
+        line.removeAll(keepingCapacity: true)
+        if atStart {
+            atStart = false
+            if bytes.starts(with: [0xEF, 0xBB, 0xBF]) { bytes.removeFirst(3) }
+        }
+        guard !bytes.isEmpty else { return dispatch() }
+        let text = String(decoding: bytes, as: UTF8.self)
+        if text.hasPrefix(":") { return nil }   // a comment, such as a keep-alive
+        let field: Substring, value: Substring
+        if let colon = text.firstIndex(of: ":") {
+            field = text[..<colon]
+            var rest = text[text.index(after: colon)...]
+            if rest.hasPrefix(" ") { rest = rest.dropFirst() }
+            value = rest
+        } else {
+            field = Substring(text)
+            value = ""
+        }
+        switch field {
+        case "event": eventType = String(value)
+        case "data":
+            dataLines.append(String(value))
+            hasData = true
+        default: break   // id and retry are not used
+        }
+        return nil
+    }
+
+    private mutating func dispatch() -> ServerSentEvent? {
+        defer {
+            eventType = nil
+            dataLines.removeAll()
+            hasData = false
+        }
+        guard hasData else { return nil }
+        return ServerSentEvent(event: eventType.flatMap { $0.isEmpty ? nil : $0 }, data: dataLines.joined(separator: "\n"))
+    }
+}

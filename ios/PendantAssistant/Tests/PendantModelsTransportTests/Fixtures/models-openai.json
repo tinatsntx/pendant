@@ -1,0 +1,1 @@
+{"object":"list","data":[{"id":"chat-model","object":"model","owned_by":"synthetic"},{"id":"text-embedding-synthetic","object":"model"},{"id":"synthetic-tts-1","object":"model"},{"id":"llama-synthetic:8b","object":"model"},{"id":"chat-model","object":"model"}]}

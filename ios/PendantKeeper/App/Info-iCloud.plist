@@ -34,5 +34,12 @@
 			<string>Any</string>
 		</dict>
 	</dict>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>Keeper connects to an AI model server you set up on your home network, such as one on your Mac, only for features you turn on in AI settings. Recordings marked Private never leave this iPhone.</string>
+	<key>NSAppTransportSecurity</key>
+	<dict>
+		<key>NSAllowsLocalNetworking</key>
+		<true/>
+	</dict>
 </dict>
 </plist>

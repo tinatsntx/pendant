@@ -3,34 +3,46 @@ import Observation
 import PendantModels
 import SwiftUI
 
-/// Archive › AI settings (docs/keeper-ai-design.md §2.5). Phase 1a: models and routes come from config,
-/// choices are saved under Assistant Library, and only Apple's on-device model can run.
+/// Archive › AI settings (docs/keeper-ai-design.md §2.5). Models and routes come from config and
+/// choices are saved under Assistant Library. Phase 1b adds keys, the activity log and spending; with
+/// `KEEPER_AI_NETWORK` the Claude, OpenAI-compatible and Mac adapters can run.
 @MainActor
 @Observable
 final class AISettingsModel {
     static let features: [Feature] = [.ask, .suggestions]
 
-    private let library: AssistantLibrary?
+    private let services: AIServices?
+    private var library: AssistantLibrary? { services?.library }
     private(set) var registry: ModelRegistry?
     private(set) var policies: [Feature: FeaturePolicy] = [:]
     private(set) var settingsState: AssistantLibrary.FileState = .absent
     private(set) var foreground: [Feature: RouteDecision] = [:]
     private(set) var background: [Feature: RouteDecision] = [:]
+    private(set) var keyStatus: [String: KeyStatus] = [:]
+    private(set) var spending: [String: Double] = [:]
+    private(set) var activity: [ActivityEntry] = []
+    private(set) var monthRequests = 0
+    private(set) var monthCost = 0.0
+    private(set) var ledgerProblem: String?
+    /// The latest result of "Test key" or "Refresh models", per provider. Never contains the key.
+    private(set) var setupResult: [String: String] = [:]
+    private(set) var busy: Set<String> = []
     var problem: String?
 
-    init() {
-        library = (try? SyncJournalStore.defaultDirectory()).map { AssistantLibrary(support: $0) }
+    init(services: AIServices? = .shared) {
+        self.services = services
     }
 
     var catalog: ModelCatalog? { registry?.catalog }
+    var networkEnabled: Bool { AIServices.networkEnabled }
 
     func reload() async {
-        guard let library else {
+        guard let services, let library else {
             problem = "Keeper could not find its support folder."
             return
         }
         do {
-            registry = ModelRegistry(catalog: try library.loadCatalog())
+            registry = try services.registry()
         } catch {
             problem = "The shipped model list could not be read."
             return
@@ -39,10 +51,125 @@ final class AISettingsModel {
         policies = settings.policies
         settingsState = settings.state
         guard let registry else { return }
-        let router = ModelRouter(registry: registry, state: RoutingState(policies: policies))
+        for spec in registry.catalog.providers where spec.requiresCredential {
+            keyStatus[spec.id] = spec.host.flatMap { try? services.credentials.status(provider: spec.id, host: $0) } ?? KeyStatus.none
+        }
+        spending = await services.ledger.monthlySpend()
+        ledgerProblem = await services.ledger.loadProblem
+        activity = Array(await services.activity.entries().reversed())
+        let monthStart = Calendar.current.dateInterval(of: .month, for: Date())?.start ?? Date()
+        (monthRequests, monthCost) = await services.activity.summary(since: monthStart)
+        let state = await services.routingState(catalog: registry.catalog, policies: policies)
+        let router = ModelRouter(registry: registry, state: state)
         for feature in Self.features {
             foreground[feature] = await router.decide(RoutingContext(feature: feature))
             background[feature] = await router.decide(RoutingContext(feature: feature, background: true))
+        }
+    }
+
+    /// Saves a key for the provider's current endpoint. The text field is cleared by the view
+    /// whatever happens; the key is never shown again.
+    func saveKey(_ text: String, for spec: ProviderSpec) async {
+        guard let services else { return }
+        guard let key = APIKey(text) else {
+            setupResult[spec.id] = "That does not look like a key: it is empty, too long, or has spaces or unusual characters."
+            return
+        }
+        guard let host = spec.host else { return }
+        do {
+            try services.credentials.save(key, provider: spec.id, host: host, accessibility: services.keyAccessibility(policies: policies))
+            setupResult[spec.id] = "Key saved for \(host)."
+        } catch {
+            setupResult[spec.id] = "The key was not saved. \(error)"
+        }
+        await reload()
+    }
+
+    func removeKey(for spec: ProviderSpec) async {
+        do {
+            try services?.credentials.remove(provider: spec.id)
+            setupResult[spec.id] = "Key removed."
+        } catch {
+            setupResult[spec.id] = "The key was not removed. \(error)"
+        }
+        await reload()
+    }
+
+    #if KEEPER_AI_NETWORK
+    /// "Test key": lists the provider's models with the saved key. Sends no transcript text.
+    func testKey(_ spec: ProviderSpec) async {
+        guard let services else { return }
+        busy.insert(spec.id)
+        defer { busy.remove(spec.id) }
+        do {
+            let count = try await services.setup.testKey(spec)
+            setupResult[spec.id] = "The key works. \(spec.name) lists \(count) models."
+        } catch {
+            setupResult[spec.id] = "Test failed: \(Self.describe(error))"
+        }
+        await reload()
+    }
+
+    /// "Send test prompt": streams a fixed synthetic prompt from one model, for the owner's manual
+    /// check of each provider. The reply is shown on screen only.
+    func sendTestPrompt(_ spec: ProviderSpec, model modelID: String) async {
+        guard let services else { return }
+        busy.insert(spec.id)
+        defer { busy.remove(spec.id) }
+        var reply = ""
+        setupResult[spec.id] = "Sending the test prompt to \(modelID)…"
+        do {
+            for try await event in services.setup.testPrompt(spec, model: modelID) {
+                if case .text(let text) = event {
+                    reply += text
+                    setupResult[spec.id] = "\(modelID): \(reply)"
+                }
+            }
+            if reply.isEmpty { setupResult[spec.id] = "\(modelID) answered with no text." }
+        } catch {
+            setupResult[spec.id] = "Test prompt failed: \(Self.describe(error))"
+        }
+        await reload()
+    }
+
+    /// Fetches the live model list of a provider whose config allows it and keeps it under
+    /// Assistant Library. A listed model without a configured price is not used off the phone.
+    func refreshModels(_ spec: ProviderSpec) async {
+        guard let services, let library else { return }
+        busy.insert(spec.id)
+        defer { busy.remove(spec.id) }
+        do {
+            let models = try await services.setup.listModels(spec)
+            var lists = library.loadDiscoveredModels()
+            lists[spec.id] = models
+            try library.saveDiscoveredModels(lists)
+            setupResult[spec.id] = "\(spec.name) lists \(models.count) models."
+        } catch {
+            setupResult[spec.id] = "Models not refreshed: \(Self.describe(error))"
+        }
+        await reload()
+    }
+    #endif
+
+    static func describe(_ error: Error) -> String {
+        switch error {
+        case is CancellationError: return "Cancelled."
+        case let error as ModelError:
+            switch error {
+            case .notConfigured: return "This provider is not set up. Check its endpoint and key."
+            case .unauthorized: return "The provider did not accept the key."
+            case .rateLimited(let after):
+                return after.map { "Too many requests. Try again in \(Int($0.rounded(.up))) seconds." } ?? "Too many requests. Try again shortly."
+            case .overBudget: return "This month's budget for this provider is used up."
+            case .offline: return "The endpoint could not be reached."
+            case .contextTooLong: return "The request was too long for the model."
+            case .server(let status): return "The provider returned an error (HTTP \(status))."
+            case .invalidResponse: return "The provider sent a reply Keeper could not read."
+            case .unavailable(let reason): return reason
+            case .blocked(let refusal): return refusal.explanation + "."
+            }
+        default:
+            return "Something went wrong."
         }
     }
 
@@ -86,6 +213,14 @@ final class AISettingsModel {
             problem = "The setting was not saved. \(AssistantLibrary.describe(error))"
         }
         await reload()
+        // Background use needs keys after the first unlock; without it they go back to unlocked-only.
+        if let services, let catalog {
+            do {
+                try services.updateKeyAccessibility(catalog: catalog, policies: policies)
+            } catch {
+                problem = "Keys could not be updated for background use. \(error)"
+            }
+        }
     }
 
     func providerName(_ id: String) -> String { catalog?.provider(id)?.name ?? id }
@@ -112,20 +247,38 @@ struct AISettingsView: View {
                 } header: {
                     Text("Features")
                 } footer: {
-                    Text("Every feature starts on this iPhone. Translate, Ask and Suggestions arrive in later updates; these choices apply then.")
+                    Text("Every feature starts on this iPhone. Text leaves it only for a feature you switch to home-network or cloud models, and only to a provider set up below. Translate, Ask and Suggestions arrive in later updates; these choices apply then.")
                 }
                 Section {
                     ForEach(registry.entries) { entry in
                         NavigationLink {
-                            AIProviderView(entry: entry, budget: registry.catalog.budget(for: entry.spec))
+                            AIProviderView(model: model, entry: entry, budget: registry.catalog.budget(for: entry.spec))
                         } label: {
-                            ProviderRow(entry: entry)
+                            ProviderRow(entry: entry, keyStatus: model.keyStatus[entry.id])
                         }
                     }
                 } header: {
                     Text("Providers")
                 } footer: {
-                    Text("Keys for Claude and OpenAI are entered in a later update. This version sends nothing off the iPhone.")
+                    if model.networkEnabled {
+                        Text("Keys stay in this iPhone's Keychain, each for the endpoint it was entered for. Keeper contacts only the endpoints listed here.")
+                    } else {
+                        Text("This build has no networking. It sends nothing off the iPhone.")
+                    }
+                }
+                Section {
+                    NavigationLink {
+                        AIActivityView(model: model)
+                    } label: {
+                        LabeledContent("This month", value: "\(model.monthRequests) requests · ≈\(model.monthCost.formatted(.currency(code: "USD")))")
+                    }
+                    if let problem = model.ledgerProblem {
+                        Label(problem, systemImage: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                    }
+                } header: {
+                    Text("Activity")
+                } footer: {
+                    Text("Each request off the iPhone is listed with its time, provider, model, tokens and estimated cost. The log holds no text.")
                 }
                 ConfigStatusSection(catalog: registry.catalog, settingsState: model.settingsState)
             } else if model.problem == nil {
@@ -180,7 +333,7 @@ private struct AIFeatureRoutingView: View {
                 } header: {
                     Text("Where text may go")
                 } footer: {
-                    Text("Days and recordings marked Private never leave this iPhone.")
+                    Text("Days and recordings marked Private never leave this iPhone. Background use keeps saved keys readable after the first unlock, not only while the iPhone is unlocked.")
                 }
             }
         }
@@ -198,8 +351,11 @@ private struct AIFeatureRoutingView: View {
 }
 
 private struct AIProviderView: View {
+    let model: AISettingsModel
     let entry: ModelRegistry.Entry
     let budget: Double?
+    @State private var keyText = ""
+    @State private var testModel: String?
 
     var body: some View {
         List {
@@ -207,12 +363,44 @@ private struct AIProviderView: View {
                 LabeledContent("Runs") { Destination(name: nil, locality: entry.spec.locality) }
                 if let host = entry.spec.host { LabeledContent("Endpoint", value: host) }
                 LabeledContent("Format", value: entry.spec.kind)
-                LabeledContent("Status", value: entry.hasAdapter ? "Supported" : "Later update")
-                if entry.spec.requiresCredential { LabeledContent("Key", value: "Entered in a later update") }
-                if entry.spec.locality.leavesPhone, let budget {
-                    LabeledContent("Monthly budget", value: budget.formatted(.currency(code: "USD")))
+                LabeledContent("Status", value: entry.hasAdapter ? "Supported" : (model.networkEnabled ? "Not supported" : "Not in this build"))
+                if entry.spec.locality.leavesPhone {
+                    let spent = (model.spending[entry.id] ?? 0).formatted(.currency(code: "USD"))
+                    if let budget {
+                        LabeledContent("This month", value: "≈\(spent) of \(budget.formatted(.currency(code: "USD")))")
+                    } else {
+                        LabeledContent("This month", value: "≈\(spent), no budget")
+                    }
                 }
-                if entry.spec.discoverModels { Text("Lists its own models once it can be reached.").font(.footnote) }
+            }
+            if entry.spec.requiresCredential, model.networkEnabled {
+                keySection
+            }
+            #if KEEPER_AI_NETWORK
+            if entry.hasAdapter, entry.spec.discoverModels {
+                Section {
+                    Button("Refresh models") { Task { await model.refreshModels(entry.spec) } }
+                        .disabled(model.busy.contains(entry.id))
+                } footer: {
+                    Text("Asks \(entry.spec.host ?? "the endpoint") for its model list. Models it lists without a price set in the model list are not used.")
+                }
+            }
+            if entry.hasAdapter, !entry.spec.models.isEmpty {
+                Section {
+                    Picker("Model", selection: Binding(get: { testModel ?? entry.spec.models[0].id }, set: { testModel = $0 })) {
+                        ForEach(entry.spec.models) { Text($0.name).tag($0.id) }
+                    }
+                    Button("Send test prompt") {
+                        Task { await model.sendTestPrompt(entry.spec, model: testModel ?? entry.spec.models[0].id) }
+                    }
+                    .disabled(model.busy.contains(entry.id))
+                } footer: {
+                    Text("Sends one fixed sentence, \"\(AIServices.testPromptText)\", and shows the reply. No transcript text is sent. It counts against the budget.")
+                }
+            }
+            #endif
+            if let result = model.setupResult[entry.id] {
+                Section { Text(result).font(.footnote) }
             }
             Section("Models") {
                 if entry.spec.models.isEmpty { Text("None listed yet").foregroundStyle(.secondary) }
@@ -225,6 +413,44 @@ private struct AIProviderView: View {
             }
         }
         .navigationTitle(entry.spec.name)
+    }
+
+    @ViewBuilder private var keySection: some View {
+        let status = model.keyStatus[entry.id] ?? KeyStatus.none
+        Section {
+            switch status {
+            case .none:
+                LabeledContent("Key", value: "None saved")
+            case .saved(let accessibility):
+                LabeledContent("Key", value: accessibility == .afterFirstUnlockThisDeviceOnly ? "Saved · readable after first unlock" : "Saved · readable while unlocked")
+            case .savedForOtherHost:
+                Label("The saved key was entered for another endpoint and is never sent here. Enter it again.", systemImage: "exclamationmark.triangle.fill")
+                    .foregroundStyle(.orange)
+            }
+            SecureField(status == KeyStatus.none ? "Paste key" : "Paste a new key", text: $keyText)
+                .textContentType(.password)
+                .autocorrectionDisabled()
+                .textInputAutocapitalization(.never)
+            Button("Save key") {
+                let text = keyText
+                keyText = ""
+                Task { await model.saveKey(text, for: entry.spec) }
+            }
+            .disabled(keyText.isEmpty || entry.spec.host == nil)
+            #if KEEPER_AI_NETWORK
+            if case .saved = status {
+                Button("Test key") { Task { await model.testKey(entry.spec) } }
+                    .disabled(model.busy.contains(entry.id))
+            }
+            #endif
+            if status != KeyStatus.none {
+                Button("Remove key", role: .destructive) { Task { await model.removeKey(for: entry.spec) } }
+            }
+        } header: {
+            Text("API key")
+        } footer: {
+            Text("Kept in this iPhone's Keychain for \(entry.spec.host ?? "this endpoint") only, never synced, and never written to files, logs or exports. Test key asks for the model list and sends no transcript text.")
+        }
     }
 
     private func details(_ spec: ModelSpec) -> String {
@@ -248,6 +474,7 @@ private struct AIProviderView: View {
 
 private struct ProviderRow: View {
     let entry: ModelRegistry.Entry
+    let keyStatus: KeyStatus?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 2) {
@@ -255,7 +482,14 @@ private struct ProviderRow: View {
             HStack(spacing: 6) {
                 Destination(name: nil, locality: entry.spec.locality)
                 Text("· \(entry.spec.models.count) models")
-                if !entry.hasAdapter { Text("· later update") }
+                if !entry.hasAdapter { Text("· not in this build") }
+                if entry.hasAdapter, entry.spec.requiresCredential {
+                    switch keyStatus ?? KeyStatus.none {
+                    case .saved: Text("· key saved")
+                    case .none: Text("· no key")
+                    case .savedForOtherHost: Text("· key for another endpoint")
+                    }
+                }
             }
             .font(.caption).foregroundStyle(.secondary)
         }
@@ -282,6 +516,59 @@ private struct RouteRow: View {
             if let skip = decision.skipped.first(where: { $0.ref == ref }) {
                 Text(skip.reason.explanation).font(.caption).foregroundStyle(.secondary)
             }
+        }
+    }
+}
+
+/// The activity log: one row per request off the iPhone, with no text (§4.2).
+private struct AIActivityView: View {
+    let model: AISettingsModel
+
+    var body: some View {
+        List {
+            if model.activity.isEmpty {
+                Text("No requests yet").foregroundStyle(.secondary)
+            }
+            ForEach(model.activity) { entry in
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack {
+                        Text("\(model.providerName(entry.provider)) · \(entry.model ?? (entry.purpose == .setup ? "model list" : "—"))")
+                        Spacer()
+                        Text(entry.time.formatted(date: .abbreviated, time: .shortened)).font(.caption).foregroundStyle(.secondary)
+                    }
+                    Text(details(entry)).font(.caption).foregroundStyle(.secondary)
+                }
+            }
+        }
+        .navigationTitle("Activity")
+    }
+
+    private func details(_ entry: ActivityEntry) -> String {
+        var parts = [entry.purpose == .setup ? "Setup" : Feature(entry.feature).title]
+        if let host = entry.host { parts.append(host) }
+        if entry.background { parts.append("background") }
+        if entry.attempt > 1 { parts.append("retry \(entry.attempt - 1)") }
+        if entry.passageCount > 0 { parts.append("\(entry.passageCount) passages") }
+        if entry.inputTokens != nil || entry.outputTokens != nil {
+            parts.append("\(entry.inputTokens ?? 0) in / \(entry.outputTokens ?? 0) out tokens")
+        }
+        if let cost = entry.costUSD, cost > 0 {
+            parts.append("\(entry.costIsWorstCase ? "≤" : "≈")\(cost.formatted(.currency(code: "USD")))")
+        }
+        parts.append(outcome(entry.outcome))
+        return parts.joined(separator: " · ")
+    }
+
+    private func outcome(_ outcome: ActivityEntry.Outcome) -> String {
+        switch outcome {
+        case .completed(.complete): "Done"
+        case .completed(.length): "Stopped at the length limit"
+        case .completed(.toolUse): "Done"
+        case .completed(.refused): "The model declined"
+        case .cancelled: "Cancelled"
+        case .failed(let kind, let status): status.map { "Failed (\(kind.rawValue), HTTP \($0))" } ?? "Failed (\(kind.rawValue))"
+        case .blocked(let refusal): "Not sent: \(refusal.explanation)"
+        case .overBudget: "Not sent: over budget"
         }
     }
 }
@@ -359,7 +646,7 @@ private struct ConfigStatusSection: View {
         } header: {
             Text("Configuration")
         } footer: {
-            Text("Add endpoints and models in Assistant Library/providers.user.json. It holds no keys.")
+            Text("Add endpoints, models and prices in Assistant Library/providers.user.json. It holds no keys; enter them on each provider's page.")
         }
     }
 }

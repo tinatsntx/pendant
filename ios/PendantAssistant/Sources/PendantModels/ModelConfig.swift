@@ -5,10 +5,14 @@ import Foundation
 // discovery, then the owner's providers.user.json. A bad user file never blocks the app: the loader
 // reports it and uses the shipped defaults.
 //
-// TODO(1b): Verify every model ID, context size and price in providers.default.json against each
-// provider's current documentation, including the OpenAI model list, the Apple context size, and
-// whether OpenAI's newest models still accept Chat Completions. The values are the design doc's
-// starting points.
+// Checked 2026-12-03 against the providers' pages (phase 1b): Anthropic's pricing page
+// (platform.claude.com/docs/en/about-claude/pricing) lists Opus 5.5 at $4/$20, Sonnet 5.5 at $2/$10 and
+// Haiku 5.5 at $0.10/$0.50, rising to $0.50/$2.50 for prompts over 100,000 tokens; all three have a 1M
+// context and 128K maximum output. OpenAI's pricing page (developers.openai.com/api/docs/pricing) lists
+// gpt-6.2-sol at $2/$10, gpt-6.1-terra at $1/$5 and gpt-6-luna at $0.10/$0.50, each higher above 272K
+// input tokens, and its models page gives a 1.05M context and 128K output. gpt-6.2-sol's model page
+// lists Chat Completions as supported; terra and luna were not checked one by one.
+// TODO: Apple's on-device context size (4096) is still the design doc's starting point.
 
 /// One config file, as written. Every field except `id` is optional so a later layer can patch
 /// a single field of an earlier one.

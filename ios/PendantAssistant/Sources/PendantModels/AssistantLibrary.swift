@@ -529,3 +529,35 @@ public struct AssistantLibraryError: Error, Sendable, Equatable, CustomStringCon
     public init(_ message: String) { self.message = message }
     public var description: String { message }
 }
+
+// MARK: - Usage ledger, activity log and live model lists (phase 1b)
+
+extension AssistantLibrary: UsageStorage {
+    static let discoveredModelsName = "discovered-models.json"
+    /// The only other files the ledger, activity log and discovery may write. None holds a key or text.
+    static let storeNames: Set<String> = [UsageLedger.fileName, ActivityLog.fileName, discoveredModelsName]
+
+    public func load(_ name: String) throws -> Data? {
+        guard Self.storeNames.contains(name) else { throw AssistantLibraryError("\(name) is not a file Keeper keeps here.") }
+        return try read(name)
+    }
+
+    public func save(_ data: Data, name: String) throws {
+        guard Self.storeNames.contains(name) else { throw AssistantLibraryError("\(name) is not a file Keeper keeps here.") }
+        try Self.requireSize(data, name: name)
+        try write(data, named: name)
+    }
+
+    /// The last live model lists fetched from AI settings. A cache: a missing or bad file is an empty list.
+    public func loadDiscoveredModels() -> DiscoveredModels {
+        guard let data = try? load(Self.discoveredModelsName),
+              let lists = try? JSONDecoder().decode(DiscoveredModels.self, from: data) else { return [:] }
+        return lists
+    }
+
+    public func saveDiscoveredModels(_ lists: DiscoveredModels) throws {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        try save(try encoder.encode(lists), name: Self.discoveredModelsName)
+    }
+}

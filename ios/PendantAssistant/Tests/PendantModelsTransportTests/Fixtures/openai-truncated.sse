@@ -1,0 +1,2 @@
+data: {"id":"chatcmpl-synthetic-4","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"content":"Cut off mid"},"finish_reason":null}]}
+

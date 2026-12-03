@@ -5,7 +5,7 @@ Pendant Keeper copies recordings from an already-paired Limitless Pendant to the
 - **Today** lists daily notes. Open a day for its summary and passages. Tap a passage to open its recording at the matching playback offset.
 - **Recordings** groups playable audio by day. Open a recording to play, seek, change speed, share audio or transcribe. Search a transcript to jump to a passage.
 - **Sync** shows automatic sync settings, transfer progress, the last result and outstanding page ranges.
-- **Archive** shows saved pages, evidence needing review, the transcription queue, speech model status on iOS 26, and the export to Files. **AI settings** lists the model providers and models from config, the preferred model and fallback order for Ask and Suggestions, and where text would go. In this version only Apple's on-device model can run and nothing leaves the iPhone. **Diagnostics** shows recent journal events and the synthetic storage test.
+- **Archive** shows saved pages, evidence needing review, the transcription queue, speech model status on iOS 26, and the export to Files. **AI settings** lists the model providers and models from config, the preferred model and fallback order for Ask and Suggestions, and where text would go. Each provider's page takes an API key (kept in the iPhone Keychain for that endpoint), tests it, refreshes a discoverable model list, and shows this month's spending against the $10 budget. The activity log lists each request off the iPhone with no text. Every feature starts on the iPhone; text leaves only for a feature switched to home-network or cloud models. **Diagnostics** shows recent journal events and the synthetic storage test.
 
 Local raw pages, the ledger, the offload index and `Assistant Library` (AI settings now; chats and kept suggestions later) in Application Support are eligible for iCloud device backup. Derived audio, transcripts, exports and the storage-freeing journal are excluded. Recognition runs on the iPhone. On iOS 26, tapping **Download speech model** asks Apple’s system service to install the language model. Viewing model status does not start the download.
 
@@ -91,4 +91,20 @@ Relaunch Keeper with the original Pendant nearby and the iPhone unlocked. Keeper
 
 ## Verification limits
 
-The simulator exercises sync, interruption, storage faults and export with synthetic data. An unsigned generic iOS build checks device compilation and networking linkage. A signed install with your team, actual Pendant transfer and recovery, real audio playback, speech model installation and recognition, charging-task delivery and expiration, daily notes and passage alignment by ear, locked or background operation, and the phone-to-PC export round trip still need an owner-run check.
+The simulator exercises sync, interruption, storage faults and export with synthetic data. An unsigned generic iOS build checks device compilation and networking linkage.
+
+### Networking builds
+
+The default build has `KEEPER_AI_NETWORK = YES`: the AI networking module, `PendantModelsTransport`, is linked, and the build phase runs `Scripts/check-ai-network-linkage.sh`, which fails if any other linked object or bundled library imports a networking API. The build without AI networking compiles that module empty and runs the original `Scripts/check-network-linkage.sh`, which allows no networking at all:
+
+```sh
+xcodebuild -project PendantKeeper.xcodeproj -scheme PendantKeeper -destination 'generic/platform=iOS' CODE_SIGNING_ALLOWED=NO build
+xcodebuild -project PendantKeeper.xcodeproj -scheme PendantKeeper -destination 'generic/platform=iOS' -xcconfig Config/NoAINetwork.xcconfig CODE_SIGNING_ALLOWED=NO build
+bash Scripts/test-network-linkage-checks.sh   # both checks against synthetic executables
+```
+
+Setting `KEEPER_AI_NETWORK = NO` without the xcconfig still links the module's network code, so the original check fails the build. All three Info.plists declare `NSLocalNetworkUsageDescription` and `NSAllowsLocalNetworking`, for a model server on the owner's Mac; iOS asks for local-network permission on first use. Cloud endpoints must use https.
+
+### Owner-run AI check
+
+Not covered by tests, which never contact a provider: with a real key entered in AI settings, open each provider in AI settings and tap **Send test prompt**, which streams one fixed synthetic sentence and shows the reply. Do this for Claude, for OpenAI, and for Ollama on the Mac (`OLLAMA_HOST=0.0.0.0 ollama serve`, with the `mac` provider's `baseURL` set to the Mac's address in `providers.user.json`), allowing the local-network prompt when iOS asks. Check that "Test key" lists models, the activity log shows each request with tokens and cost, and removing a key stops the provider from being chosen. A signed install with your team, actual Pendant transfer and recovery, real audio playback, speech model installation and recognition, charging-task delivery and expiration, daily notes and passage alignment by ear, locked or background operation, and the phone-to-PC export round trip still need an owner-run check.
