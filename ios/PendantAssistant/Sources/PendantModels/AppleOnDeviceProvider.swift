@@ -102,10 +102,8 @@ public struct AppleOnDeviceProvider: ModelProvider {
             body = String(body[body.index(after: newline)..<body.index(body.endIndex, offsetBy: -3)])
                 .trimmingCharacters(in: .whitespacesAndNewlines)
         }
-        guard let data = body.data(using: .utf8),
-              (try? JSONSerialization.jsonObject(with: data)) is [String: Any] else {
-            throw ModelError.invalidResponse
-        }
+        // The same strict parser as the settings files: no trailing commas, no repeated keys.
+        guard AssistantLibrary.strictProblem(Data(body.utf8)) == nil else { throw ModelError.invalidResponse }
         return body
     }
 

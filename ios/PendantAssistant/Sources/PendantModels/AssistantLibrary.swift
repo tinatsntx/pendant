@@ -64,6 +64,13 @@ public struct AssistantLibrary: Sendable {
             catalog.userLayer = .rejected([Self.issue(Self.userConfigName, "Could not be read: \(Self.describe(error))")])
             return catalog
         }
+        // The owner's layer must be strict JSON with no repeated key. A repeated key loads as whichever
+        // value the decoder keeps, so such a file is not used at all.
+        if let user, let problem = Self.strictProblem(user) {
+            var catalog = try ModelCatalog.resolve(defaults: defaults, user: nil, discovered: discovered)
+            catalog.userLayer = .rejected([Self.issue(Self.userConfigName, "Not used: \(problem)")])
+            return catalog
+        }
         return try ModelCatalog.resolve(defaults: defaults, user: user, discovered: discovered)
     }
 
@@ -87,6 +94,8 @@ public struct AssistantLibrary: Sendable {
     /// pass the same checks as loading, and every other value must compare exactly as before.
     private func updateUserConfig(feature: Feature, route: [String]?, defaults: Data?, createIfMissing: Bool,
                                   _ change: (JSONSource) throws -> Data?) throws {
+        Self.editLock.lock()
+        defer { Self.editLock.unlock() }
         let layer = Self.userConfigName
         let defaults = try defaults ?? ShippedConfig.defaultData()
         let existing = try readUserConfig()
@@ -155,6 +164,8 @@ public struct AssistantLibrary: Sendable {
     /// Sets the listed features' switches. Other features and any key this build does not know are
     /// kept byte for byte. A file that was not used is never rewritten.
     public func savePolicies(_ policies: [Feature: FeaturePolicy]) throws {
+        Self.editLock.lock()
+        defer { Self.editLock.unlock() }
         let layer = Self.featureSettingsName
         var expected: [Feature: FeaturePolicy] = [:]
         let existing = try read(layer)
@@ -193,9 +204,8 @@ public struct AssistantLibrary: Sendable {
     }
 
     static func decodePolicies(_ data: Data) throws -> [Feature: FeaturePolicy] {
-        guard (try? JSONSerialization.jsonObject(with: data)) is [String: Any] else {
-            throw AssistantLibraryError("Not a JSON object.")
-        }
+        // Strict JSON with no repeated key: a switch written twice must not load as whichever value wins.
+        if let problem = strictProblem(data) { throw AssistantLibraryError(problem) }
         guard let schema = try? JSONDecoder().decode(SchemaOnly.self, from: data).schema else {
             throw AssistantLibraryError("Has no schema number.")
         }
@@ -210,6 +220,20 @@ public struct AssistantLibrary: Sendable {
         }
         return Dictionary(uniqueKeysWithValues: (file.features ?? [:]).map { (Feature($0.key), $0.value) })
     }
+
+    /// Why bytes are not a strict JSON object Keeper can read exactly, or nil when they are.
+    static func strictProblem(_ data: Data) -> String? {
+        let source: JSONSource
+        do { source = try JSONSource(data) } catch let error as JSONSource.ParseError {
+            return "It is not strict JSON or repeats a key: \(error.message)"
+        } catch { return "It is not strict JSON." }
+        guard case .object = source.root.value else { return "Not a JSON object." }
+        return nil
+    }
+
+    /// Edits read a file, change it and replace it. Two edits at once could each start from the same
+    /// file and one would be lost, so every edit in this process runs alone.
+    private static let editLock = NSLock()
 
     // MARK: Contained file access
 
@@ -295,7 +319,9 @@ public struct AssistantLibrary: Sendable {
             defer { close(descriptor) }
             #if os(iOS)
             // Class B, the same as `completeUnlessOpen`.
-            _ = fcntl(descriptor, F_SETPROTECTIONCLASS, 2)
+            guard fcntl(descriptor, F_SETPROTECTIONCLASS, 2) != -1 else {
+                throw AssistantLibraryError("\(name) could not be protected, so it was not written.")
+            }
             #endif
             try FileHandle(fileDescriptor: descriptor, closeOnDealloc: false).write(contentsOf: data)
             guard fsync(descriptor) == 0 else { throw AssistantLibraryError("\(name) could not be written.") }
