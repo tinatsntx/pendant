@@ -37,3 +37,5 @@ jobs:
         run: swift test -Xswiftc -DPENDANT_SYNTHETIC_ACK --filter AckTrialTests
       - name: Test Keeper sync, archive and USB export with synthetic data
         run: swift test --package-path ../PendantKeeper
+      - name: Test the offline AI model layer with synthetic text
+        run: swift test --package-path ../PendantAssistant

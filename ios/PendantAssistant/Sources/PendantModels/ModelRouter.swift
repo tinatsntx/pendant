@@ -1,0 +1,296 @@
+import Foundation
+
+/// The owner's per-feature switches (§4.3). Every feature starts on device.
+public struct FeaturePolicy: Codable, Sendable, Equatable {
+    public var allowHomeNetwork: Bool
+    public var allowCloud: Bool
+    /// "Allow cloud in background". It also covers the Mac, since both leave the phone.
+    public var allowOffDeviceInBackground: Bool
+
+    public init(allowHomeNetwork: Bool = false, allowCloud: Bool = false, allowOffDeviceInBackground: Bool = false) {
+        self.allowHomeNetwork = allowHomeNetwork
+        self.allowCloud = allowCloud
+        self.allowOffDeviceInBackground = allowOffDeviceInBackground
+    }
+
+    public static let onDeviceOnly = FeaturePolicy()
+
+    public func allows(_ locality: Locality) -> Bool {
+        switch locality {
+        case .onDevice: true
+        case .homeNetwork: allowHomeNetwork
+        case .cloud: allowCloud
+        }
+    }
+}
+
+/// Everything the router needs besides config. Keys and spending come from phase 1b's Keychain
+/// store and usage ledger; 1a callers pass what they have.
+public struct RoutingState: Sendable, Equatable {
+    public var policies: [Feature: FeaturePolicy]
+    /// Providers with a saved key. Providers with `auth: none` need none.
+    public var savedCredentials: Set<String>
+    /// Estimated spending this month, including requests still running. Phase 1b's ledger reserves
+    /// each request's worst-case cost before it starts and settles it when the response reports usage.
+    public var monthlySpendUSD: [String: Double]
+    /// Providers the owner explicitly allowed past their budget this month.
+    public var budgetOverrides: Set<String>
+
+    public init(policies: [Feature: FeaturePolicy] = [:], savedCredentials: Set<String> = [],
+                monthlySpendUSD: [String: Double] = [:], budgetOverrides: Set<String> = []) {
+        self.policies = policies
+        self.savedCredentials = savedCredentials
+        self.monthlySpendUSD = monthlySpendUSD
+        self.budgetOverrides = budgetOverrides
+    }
+
+    public func policy(for feature: Feature) -> FeaturePolicy { policies[feature] ?? .onDeviceOnly }
+}
+
+public struct ModelRequirements: Sendable, Equatable {
+    public var json: JSONSupport
+    public var tools: Bool
+    public var minContextTokens: Int
+
+    public init(json: JSONSupport = .none, tools: Bool = false, minContextTokens: Int = 0) {
+        self.json = json
+        self.tools = tools
+        self.minContextTokens = minContextTokens
+    }
+}
+
+public struct RoutingContext: Sendable, Equatable {
+    public var feature: Feature
+    public var background: Bool
+    /// True when the request carries text from a day or recording marked Private. Phase 3a's
+    /// retrieval layer enforces Private marks; the router refuses off-phone models as a second check.
+    public var includesPrivateMaterial: Bool
+    public var requirements: ModelRequirements
+    /// A one-chat choice, such as Ask's model picker. The feature's route still follows it as fallback.
+    public var override: ModelRef?
+
+    public init(feature: Feature, background: Bool = false, includesPrivateMaterial: Bool = false,
+                requirements: ModelRequirements = .init(), override: ModelRef? = nil) {
+        self.feature = feature
+        self.background = background
+        self.includesPrivateMaterial = includesPrivateMaterial
+        self.requirements = requirements
+        self.override = override
+    }
+}
+
+public enum SkipReason: Sendable, Equatable {
+    case unknownModel
+    /// Fallback only moves toward the phone. This entry is farther than one listed before it.
+    case awayFromPhone
+    case noAdapter
+    case notConfigured
+    case privateMaterial
+    case localityNotAllowed(Locality)
+    case backgroundNotAllowed
+    case notCapable(String)
+    case overBudget
+    /// An off-phone model with no price in config. Unknown prices count as paid (§4.6).
+    case priceUnknown
+    case unreachable(String)
+
+    public var explanation: String {
+        switch self {
+        case .unknownModel: "Not in the model list"
+        case .awayFromPhone: "Fallback never moves away from the phone"
+        case .noAdapter: "Not supported in this version of Keeper"
+        case .notConfigured: "No key saved"
+        case .privateMaterial: "Private recordings stay on this iPhone"
+        case .localityNotAllowed(.homeNetwork): "Mac use is off for this feature"
+        case .localityNotAllowed: "Cloud use is off for this feature"
+        case .backgroundNotAllowed: "Off-phone use in the background is off"
+        case .notCapable(let detail): detail
+        case .overBudget: "Monthly budget reached"
+        case .priceUnknown: "No price set, so its spending cannot be counted against a budget"
+        case .unreachable(let detail): detail
+        }
+    }
+}
+
+public struct RouteCandidate: Sendable {
+    public var provider: ProviderSpec
+    public var model: ModelSpec
+    public var adapter: any ModelProvider
+
+    public var ref: ModelRef { ModelRef(provider: provider.id, model: model.id) }
+    public var locality: Locality { provider.locality }
+}
+
+public struct RouteDecision: Sendable {
+    public struct Skip: Sendable, Equatable {
+        public var ref: ModelRef
+        public var reason: SkipReason
+    }
+
+    /// The route as listed, before any check.
+    public var route: [ModelRef]
+    /// Usable models in fallback order. The first one answers unless it fails before its first token.
+    public var candidates: [RouteCandidate]
+    public var skipped: [Skip]
+
+    public var selected: RouteCandidate? { candidates.first }
+}
+
+public enum RoutingError: Error, Sendable, Equatable {
+    /// No model on the route is usable. Callers fall back to their extractive path, if any.
+    case noModel([RouteDecision.Skip])
+}
+
+/// What a routed stream reports besides the model's own events.
+public enum RoutedEvent: Sendable, Equatable {
+    /// The model that answers. Sent once, before its first event.
+    case answeredBy(ModelRef, Locality)
+    /// A model failed before its first token, and the next one closer to the phone is tried.
+    case fellBack(from: ModelRef, error: ModelError)
+    case event(ModelEvent)
+}
+
+/// Picks the first usable model on a feature's route (§3.3) and falls back, toward the phone only,
+/// when a model fails before its first token.
+public struct ModelRouter: Sendable {
+    public let registry: ModelRegistry
+    public let state: RoutingState
+
+    public init(registry: ModelRegistry, state: RoutingState) {
+        self.registry = registry
+        self.state = state
+    }
+
+    public func route(for context: RoutingContext) -> [ModelRef] {
+        var route = registry.catalog.route(for: context.feature)
+        if let override = context.override {
+            route.removeAll { $0 == override }
+            route.insert(override, at: 0)
+        }
+        return route
+    }
+
+    /// Checks each model in order: configured, allowed, capable, under budget, reachable.
+    public func decide(_ context: RoutingContext) async -> RouteDecision {
+        let route = route(for: context)
+        let policy = state.policy(for: context.feature)
+        var decision = RouteDecision(route: route, candidates: [], skipped: [])
+        var ceiling = Locality.cloud
+        for ref in route {
+            func skip(_ reason: SkipReason) { decision.skipped.append(.init(ref: ref, reason: reason)) }
+            // A later entry farther from the phone than an earlier one is never used, even if the
+            // earlier one is unusable. A feature set to on device therefore never reaches the network.
+            // The ceiling comes from the provider before the model is looked up, so a model the live
+            // list has not delivered yet still holds the route at its provider's locality. A provider
+            // that is not in the catalog could have sent text anywhere, so it holds the route on the phone.
+            guard let entry = registry.entry(ref.provider) else {
+                ceiling = .onDevice
+                skip(.unknownModel)
+                continue
+            }
+            let provider = entry.spec
+            defer { ceiling = min(ceiling, provider.locality) }
+            guard provider.locality <= ceiling else { skip(.awayFromPhone); continue }
+            guard let model = provider.model(ref.model) else { skip(.unknownModel); continue }
+            guard let adapter = entry.provider else { skip(.noAdapter); continue }
+            guard !provider.requiresCredential || state.savedCredentials.contains(provider.id) else {
+                skip(.notConfigured)
+                continue
+            }
+            if provider.locality.leavesPhone {
+                guard !context.includesPrivateMaterial else { skip(.privateMaterial); continue }
+                guard policy.allows(provider.locality) else { skip(.localityNotAllowed(provider.locality)); continue }
+                guard !context.background || policy.allowOffDeviceInBackground else { skip(.backgroundNotAllowed); continue }
+            }
+            if let gap = Self.capabilityGap(model.capabilities, context.requirements) { skip(.notCapable(gap)); continue }
+            if let gap = budgetGap(provider: provider, model: model) { skip(gap); continue }
+            if case .unavailable(let reason) = await adapter.availability() { skip(.unreachable(reason)); continue }
+            decision.candidates.append(RouteCandidate(provider: provider, model: model, adapter: adapter))
+        }
+        return decision
+    }
+
+    /// Only models known to be free skip the budget: on-device ones, and ones priced at zero.
+    /// A model with no price counts as paid, and since its spending could never be counted it is
+    /// refused until a price is set, whether or not a budget is configured. A priced model stops at
+    /// the cap unless the owner overrode it. With no budget configured there is no cap.
+    func budgetGap(provider: ProviderSpec, model: ModelSpec) -> SkipReason? {
+        guard provider.locality.leavesPhone else { return nil }
+        guard let price = model.price else { return .priceUnknown }
+        if price.isFree { return nil }
+        guard let budget = registry.catalog.budget(for: provider) else { return nil }
+        if state.monthlySpendUSD[provider.id, default: 0] >= budget, !state.budgetOverrides.contains(provider.id) {
+            return .overBudget
+        }
+        return nil
+    }
+
+    static func capabilityGap(_ capabilities: ModelCapabilities, _ needs: ModelRequirements) -> String? {
+        if !capabilities.chat { return "Not a chat model" }
+        if capabilities.json < needs.json { return "No structured output" }
+        if needs.tools, !capabilities.tools { return "No tool use" }
+        if capabilities.contextTokens < needs.minContextTokens { return "Context too small" }
+        return nil
+    }
+
+    /// Sends `request` to the routed model. The router sets `model`, caps `maxOutputTokens` to the
+    /// model's limit and merges the config's parameters under the request's own.
+    public func stream(_ request: ModelRequest, context: RoutingContext) -> AsyncThrowingStream<RoutedEvent, Error> {
+        AsyncThrowingStream { continuation in
+            let task = Task {
+                do {
+                    let decision = await decide(context)
+                    try Task.checkCancellation()
+                    try await Self.run(request, feature: context.feature, decision: decision, into: continuation)
+                    continuation.finish()
+                } catch {
+                    continuation.finish(throwing: Task.isCancelled ? CancellationError() : error)
+                }
+            }
+            continuation.onTermination = { _ in task.cancel() }
+        }
+    }
+
+    private static func run(_ template: ModelRequest, feature: Feature, decision: RouteDecision,
+                            into continuation: AsyncThrowingStream<RoutedEvent, Error>.Continuation) async throws {
+        guard !decision.candidates.isEmpty else { throw RoutingError.noModel(decision.skipped) }
+        var lastError: Error = RoutingError.noModel(decision.skipped)
+        for candidate in decision.candidates {
+            try Task.checkCancellation()
+            var request = template
+            request.model = candidate.model.id
+            request.feature = feature
+            request.maxOutputTokens = max(1, min(template.maxOutputTokens, candidate.model.capabilities.maxOutputTokens))
+            request.parameters = candidate.model.parameters.merging(template.parameters) { $1 }
+            var pending: [ModelEvent] = []
+            var committed = false
+            func commit() {
+                guard !committed else { return }
+                committed = true
+                continuation.yield(.answeredBy(candidate.ref, candidate.locality))
+                for event in pending { continuation.yield(.event(event)) }
+                pending.removeAll()
+            }
+            do {
+                for try await event in candidate.adapter.send(request) {
+                    if committed {
+                        continuation.yield(.event(event))
+                    } else {
+                        pending.append(event)
+                        // Usage may arrive first. Output or a finish commits to this model.
+                        if case .usage = event { continue }
+                        commit()
+                    }
+                }
+                try Task.checkCancellation()
+                commit()
+                return
+            } catch let error as ModelError where !committed {
+                // Fallback happens before the first token only, and only to the next, closer model.
+                continuation.yield(.fellBack(from: candidate.ref, error: error))
+                lastError = error
+            }
+        }
+        throw lastError
+    }
+}
