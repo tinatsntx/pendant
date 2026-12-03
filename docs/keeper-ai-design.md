@@ -1,12 +1,13 @@
 # Keeper AI: translate, Ask, suggestions and pluggable models
 
-Status: design approved with the owner's decisions below, 2026-12-02. Phase 1a (the offline model layer) is implemented; see §9.
+Status: design approved with the owner's decisions below, 2026-12-02. Phase 1a (the offline model layer) is implemented; see §9. Revised 2026-12-03 after the PR #14 review: budget rules for unpriced models, Private marks on derived text, the phase 5 embedding rule, the Ask ChatGPT handoff (decision 7) and clean-room inputs from the Limitless app's UI (§2.6).
 
 ## 1. In plain language
 
-Keeper gains four things:
+Keeper gains five things:
 
 - **Translate.** Transcripts and daily notes can be read in your language. Translation runs on the iPhone.
+- **Ask ChatGPT.** Hand selected transcripts, with their dates and times, to the ChatGPT app, so a question runs on your ChatGPT subscription. Keeper itself makes no network call for it.
 - **Ask.** A chat that answers questions from your recordings. Every claim links to the passage it came from, and a tap plays the audio at that spot.
 - **Suggestions.** Action items, follow-ups, reminders, people, topics, and daily and weekly recaps, made while the phone charges.
 - **Your choice of model, per feature.** Apple on-device, Claude, OpenAI, or a model on your Mac. Adding a model or endpoint is a data edit, not a code change.
@@ -18,7 +19,7 @@ What stays the same:
 
 What changes: **Keeper gets network code for the first time.** Rule 4 of [iphone-app-plan.md](iphone-app-plan.md) says "No network, ever", and a linkage check enforces it. The owner approved replacing that rule with a narrower one (§4.1). The amendment and the check changes land in phase 1b.
 
-This is a clean-room design from user-visible behavior. It uses no Limitless code, assets, prompts or decompiled material.
+This is a clean-room design from user-visible behavior. It uses no Limitless code, assets, prompts or decompiled material. Ideas taken from watching the Limitless app's UI (§2.6) are design inputs only: Keeper copies no text, layouts or assets from it.
 
 ## Decisions (2026-12-02)
 
@@ -30,6 +31,7 @@ The owner answered §8:
 4. **Money.** Ask on Claude defaults to **Sonnet 5.5**. The budget cap is **$10 per month per provider**.
 5. **Languages.** The owner records in English and Spanish and reads English, so translation targets English.
 6. **Reminders.** Apple Reminders export is deferred to phase 4b and will be asked then.
+7. **Ask ChatGPT handoff (2026-12-02).** Add a handoff that sends selected transcripts to the ChatGPT app through the share sheet or App Intents and Shortcuts, so questions use the owner's ChatGPT subscription (§2.2, phase 2b). Keeper does not reuse ChatGPT or Codex login tokens.
 
 ## 2. Features
 
@@ -47,11 +49,34 @@ Translated on this iPhone by Apple · Spanish → English
 - **Detection.** `NLLanguageRecognizer` runs per passage. Short or low-confidence passages take the recording's majority language.
 - **Target language.** English (decision 5). It stays a setting, with an "Always translate Spanish" style switch per source language. Spanish is the expected source.
 - **Engine.** Apple's Translation framework. iOS asks before downloading a language pack and does the download itself, as it does for the speech model.
+- **Rule 4.** The current plan authorizes only the system speech-model download. Translation-pack downloads are a second system-service download, so phase 1b's rule 4 amendment must name them too (§4.1). Phase 2a does not ship until that amendment has landed.
 - **When it runs.** On iOS 26, already-installed language pairs translate on charge, after transcription, if the view-free session API allows it (check at implementation). On iOS 18–25, translation runs when the view opens.
 - **Cache.** The key is the hash of the source text, the language pair and the engine version. A changed passage is translated again. The cache can be deleted at any time.
 - **Limit.** Speech transcribed with the wrong recognition language stays wrong (§8, question 5).
 
-### 2.2 Ask
+### 2.2 Ask ChatGPT (handoff)
+
+*As the owner, I pick yesterday's recordings, type "What did I promise people?", and continue in the ChatGPT app on my own subscription.*
+
+```
+Share to ChatGPT                         2 recordings · Tue 1 Dec
+☑ 09:41–10:20  Recording · 1,840 words
+☑ 14:02–14:31  Recording ·   960 words
+☐ 16:10–16:12  Private · stays on this iPhone
+Question (optional): What did I promise people?
+Sends text to the ChatGPT app. Keeper sends nothing itself.  [Share…]
+```
+
+- **What it sends.** Plain text: an optional question, then each selected transcript with a header giving its date, start and end time and a recording reference (a stable Keeper ID and passage offsets, so answers can be traced back in Keeper). Optionally the day's note. No audio.
+- **How it leaves.** The share sheet, with the ChatGPT app as the expected target, or an App Intent that a Shortcut passes to ChatGPT's own Shortcuts action. The ChatGPT app makes the request under the owner's ChatGPT account and subscription. **Keeper makes no network call**, so rule 4 and the linkage check are unaffected; 2b checks that the AppIntents framework does not break `check-network-linkage.sh`.
+- **App Intents in Shortcuts.** "Get transcript for day", "Get transcript for recording", "Get today's note" and "Ask ChatGPT about day" (which builds the same text and opens the share sheet). Intents return text only, need the iPhone unlocked, and are not donated to Siri suggestions.
+- **Private marks.** Private days and recordings are never included, in the share sheet or in an intent's result, and the sheet says how many were left out. Derived text follows the §4.3 rule.
+- **Size.** The sheet shows the word count. Above a set size (default about 50,000 words) it asks the owner to narrow the selection, since the ChatGPT app may truncate long input.
+- **Activity log.** Each handoff is logged with time, target, recording count and word count, and no text.
+- **Not done.** Keeper does not read, reuse or store ChatGPT or Codex login tokens or session cookies. That is unofficial, may break at any time and risks the owner's account. Keeper does not call OpenAI on the owner's ChatGPT subscription.
+- **Later.** A ChatGPT connector (an MCP server that ChatGPT could query) could replace copy-and-share. It would need a server reachable by ChatGPT, so it needs its own design, a rule 4 change and an owner decision.
+
+### 2.3 Ask
 
 *As the owner, I ask "What did Maria say about the lease?" and get a short answer with numbered sources that play the audio.*
 
@@ -73,11 +98,14 @@ Keeper  She wants to renew for one year, not two [1], and is
 - **Multi-turn.** A follow-up's search query is built from the current and previous questions. A model with JSON output can rewrite it into search queries in one small call that sends your questions only.
 - **Citations.** Each passage goes to the model as a numbered line. The model must cite numbers with a short quote. Keeper drops numbers it never sent and checks each quote against its passage. An answer with no valid citation is labelled "Not grounded in your recordings".
 - **Tap-through.** A citation stores the recording ID and the passage's audio offset, and opens the existing `Destination.passage(recordingID:offset:)` route that Today and Search use.
-- **Streaming.** Text appears as it arrives. Stop cancels the request. A failure mid-answer shows Retry.
+- **Streaming.** Text appears as it arrives. Stop cancels the request. A failure, before or during an answer, shows an inline error under the question with Retry, which sends the same question again.
 - **Model size.** On-device answers use about six passages. Cloud answers use up to a cap you set (default 40).
+- **Starting points.** An empty chat shows starter prompt chips, such as "What did I agree to this week?". A "Summarize…" chooser offers templates: questions I was asked today, both sides of a recent decision, advice I received, my goals, my wins. A template is a saved prompt with a default scope; it runs through the same retrieval, citation and Private checks as a typed question.
+- **Composer.** The destination chip doubles as an inline model picker for this chat. Models that offer reasoning variants (for example a "thinking" setting) list them as separate choices, each with its own price. Dictation uses the system keyboard's microphone, on device where iOS supports it.
+- **Later.** A voice-conversation mode (speak a question, hear the answer) is a later phase. It needs speech output and a decision about where speech recognition runs.
 - Ask is a fifth tab. Chats are listed and can be deleted.
 
-### 2.3 Suggestions
+### 2.4 Suggestions
 
 *As the owner, I open Today and see what yesterday's recordings ask of me.*
 
@@ -93,9 +121,12 @@ Recap: Lease renewal is leaning to one year…      On device
 - **Generation.** It runs in the existing charging task, after transcription and daily notes. The model returns JSON against a fixed schema. Long days are split and merged the way `DailySummarizer` does it. The weekly recap is built from seven daily recaps.
 - **Fallback.** With no model available, the existing extractive engine supplies action items and names.
 - **Surfacing.** A Suggestions section on each day in Today, plus an inbox with a badge. Keep, Dismiss and Edit are remembered, and a dismissed item does not come back. An optional notification says "3 new suggestions" and never contains transcript text.
+- **Suggestions tab (4a).** Cards grouped by date, with a filter by list (for example Work, Home, Follow-ups). Tapping a card opens a detail sheet: Accept or Cancel, the list, a due date, Delete, and the source excerpt, which links to the passage and plays it.
+- **Cleanup and feedback (4b).** Bulk cleanup clears stale suggestions, such as ones older than two weeks that were never accepted. Thumbs up and down on a card are stored on the phone to tune prompts and thresholds; they are never sent anywhere.
+- **Apple Reminders export (4b).** An accepted reminder can be added to Apple Reminders, with its due date and list. It needs the Reminders permission prompt, so it is asked first (decision 6).
 - Daily notes stay as they are. Recaps are separate items.
 
-### 2.4 Model selection
+### 2.5 Model selection
 
 ```
 Archive › AI settings
@@ -107,6 +138,25 @@ Activity       42 requests this month · ≈$1.90 of $10.00
 ```
 
 Each feature has an ordered list of models, and the first usable one wins (§3.3). Ask's model picker overrides it for one chat.
+
+- **Custom prompt templates.** AI settings lists the "Summarize…" templates (§2.3). The owner can edit them, add their own and set each one's default scope. Templates are stored in `assistant.sqlite3` and hold no transcript text.
+
+### 2.6 More clean-room inputs
+
+These ideas come from watching the Limitless app's UI. They are design inputs only: Keeper copies no text, layouts or assets, and the wording in Keeper is its own.
+
+| Area | Idea | Phase |
+|---|---|---|
+| Ask | Starter chips, "Summarize…" templates, inline model picker with reasoning variants, dictation, inline error with Retry (§2.3) | 3b |
+| Ask | Voice-conversation mode | Later |
+| AI settings | Custom prompt templates (§2.5) | 3b |
+| Suggestions | Tab with date-grouped cards, list filter, detail sheet with source excerpt, due date and Delete (§2.4) | 4a |
+| Suggestions | Apple Reminders export (permission prompt), bulk cleanup of stale items, thumbs feedback (§2.4) | 4b |
+| Lifelog (Today) | A calendar date picker to jump to any day. Starred moments: star a passage, list stars, play from a star. Stars are owner input, stored in `assistant.sqlite3` and backed up. | 3b |
+| Transcription settings | Summary language for daily notes and recaps (default English, decision 5) | 2a |
+| Transcription settings | A custom word dictionary (names, places, jargon). It feeds speech recognition's contextual strings, as well as translation and search. | 2a |
+| Transcription settings | Saved voices and speaker identification. A large upgrade: it needs on-device speaker embeddings, enrollment and a privacy review, so it gets its own design. | Later |
+| Privacy | Audio retention setting (keep raw audio for N days after transcription), export, and delete for a day, a recording or everything. Retention must fit the archive's integrity rules: it never deletes raw pages before the archive has verified them. | Later, own design |
 
 ## 3. The model layer
 
@@ -170,24 +220,27 @@ Three adapters ship, selected by `kind`:
 { "schema": 1,
   "providers": [
     { "id": "apple", "kind": "apple-foundation-models", "name": "Apple on device",
-      "models": [{ "id": "system", "context": 4096, "json": "schema" }] },
+      "models": [{ "id": "system", "context": 4096, "json": "object" }] },
     { "id": "anthropic", "kind": "anthropic-messages", "name": "Claude",
       "baseURL": "https://api.anthropic.com", "auth": "x-api-key",
       "headers": { "anthropic-version": "2023-06-01" },
       "models": [
         { "id": "claude-opus-5-5",   "context": 1000000, "json": "schema", "price": { "in": 4.00, "out": 20.00 } },
         { "id": "claude-sonnet-5-5", "context": 1000000, "json": "schema", "price": { "in": 2.00, "out": 10.00 } },
-        { "id": "claude-haiku-5-5",  "context": 1000000, "json": "schema", "price": { "in": 0.10, "out": 0.50 } } ] },
+        { "id": "claude-haiku-5-5",  "context": 1000000, "json": "schema", "price": { "in": 0.10, "out": 0.50,
+          "tiers": [{ "aboveInputTokens": 100000, "in": 0.50, "out": 2.50 }] } } ] },
     { "id": "openai", "kind": "openai-chat-completions", "name": "OpenAI",
       "baseURL": "https://api.openai.com/v1", "auth": "bearer",
       "maxTokensField": "max_completion_tokens", "discoverModels": true, "models": [] },
     { "id": "mac", "kind": "openai-chat-completions", "name": "My Mac",
-      "baseURL": "http://my-mac.local:11434/v1", "auth": "none", "discoverModels": true, "models": [] } ],
+      "baseURL": "http://my-mac.local:11434/v1", "auth": "none", "discoverModels": true,
+      "price": { "in": 0, "out": 0 }, "models": [] } ],
   "routes": { "ask": ["anthropic/claude-sonnet-5-5", "apple/system"], "suggestions": ["apple/system"] } }
 ```
 
 - **Three layers, merged by id.** `providers.default.json` ships in the repo. `providers.user.json` holds your additions, made with an "Add endpoint" form or imported from Files. Entries with `discoverModels` add the provider's live model list.
 - **Adding a model or a compatible endpoint is data only.** A provider with a new wire format needs one new adapter file.
+- **Prices are data too,** with optional tiers for long requests and a provider-level default for models without their own (§4.6). Apple is listed as `object`, not `schema`, until guided generation enforces a schema (phase 4a).
 - **Provider quirks are data:** headers, the max-tokens field name and default `parameters`. Current Claude models reject sampling parameters such as `temperature`, so the Claude entries send none.
 - **Model IDs, context sizes and prices are data, not constants in code.** The values above are starting points. Check each against the provider's current documentation when implementing, including the OpenAI model list, the Apple context size, and whether OpenAI's newest models still accept Chat Completions.
 - **A bad user file never blocks the app.** Keeper reports it and uses the shipped defaults.
@@ -205,11 +258,16 @@ For each request the router takes the feature's ordered list and picks the first
 
 Fallback only moves **toward the phone**: cloud → Mac → on-device, for example when offline. A feature set to on-device never falls back to a network provider. Fallback happens before the first token only, and the UI shows which model answered.
 
+An entry's provider sets the limit for every later entry, even when the entry itself is unusable or its model is not listed yet (for example while the Mac's live model list is pending). A route naming a provider that is not in the config is treated as on-device from that point, since where it would have sent text is unknown.
+
 ## 4. Privacy and safety
 
 ### 4.1 The new network rule
 
 Approved replacement for rule 4 (decision 1, applied in phase 1b): *Keeper makes network requests only from the AI networking module in `PendantModels`, only to providers the owner configured, and only for features she switched on.* Still no analytics, telemetry, crash reporting or accounts.
+
+- **System downloads.** The plan currently authorizes one system-service download: the speech model. Translation language packs (§2.1) are a second one, so the 1b amendment must add them explicitly. Both are downloads by iOS, started only from a tap, never by Keeper's own code.
+- **Handoffs.** Sharing text to another app (§2.2) is not a Keeper network request, but it does send text off the phone through that app, so it follows the Private rule in §4.3.
 
 - A source test fails if `URLSession` or `Network` appears outside `PendantModels/Transport`.
 - A compile flag, `KEEPER_AI_NETWORK`, gates the network adapters. The default scheme turns it on (decision 1), and 1b replaces the linkage check with one that allows networking only from `PendantModels/Transport`. A build without the flag has Apple on-device and Translate only, and still passes the existing `check-network-linkage.sh`.
@@ -227,6 +285,7 @@ Approved replacement for rule 4 (decision 1, applied in phase 1b): *Keeper makes
 
 - Every feature starts on-device. Cloud and Mac use are separate switches per feature.
 - **Private marks.** Recordings are cloud-allowed by default (decision 3). A day or recording marked Private is never sent off the phone. The check sits in the retrieval layer, so no feature can skip it, and the router refuses off-phone models for private material as a second check.
+- **Private marks on derived text.** A request can carry text derived from recordings as well as passages: earlier chat answers and the questions around them, quotations, citations, suggestions, recaps and daily notes. Each derived item stores the recording IDs it came from (its citations and source fingerprint, §5.4). When Keeper assembles an outbound request, to a provider or a handoff, it checks the Private marks of every source behind every included item, as they stand at that moment, not when the item was made. Text derived from a recording that is now Private is left out of the request, or the request is kept on device if it cannot be left out (for example, the chat history of a follow-up). Derived text with unknown sources counts as Private. The router's `includesPrivateMaterial` flag is set from this check.
 - **Redaction for cloud requests** (optional): emails, phone numbers and long digit runs become placeholders such as `[phone 1]`, restored on the phone in the answer. Name masking is a second switch, off by default.
 - **No background cloud calls** unless you turn on "Allow cloud in background" for that feature. With it on, a separate charging task that requires network runs under the budget.
 - **Prompt injection.** Recorded speech is untrusted text. Prompts mark passages as data, as `DailySummarizer` does. Models get no tools in v1. Answers render with no remote images and no auto-opened links.
@@ -244,8 +303,10 @@ No transcript text, prompt, answer or key reaches `NSLog` or `os_log`. Errors lo
 
 ### 4.6 Cost and rate limits
 
-- Token counts come from each response. Cost is tokens × the config's price, shown as an estimate.
+- Token counts come from each response. Cost is tokens × the config's price, shown as an estimate. Prices can have tiers: a model that charges more above an input size (for example Haiku 5.5 above 100k input tokens) is priced at the higher tier for the whole request once it passes the threshold.
 - A monthly budget per provider ($10, decision 4) is a hard stop with an explicit override.
+- **Free, priced and unknown.** On-device models are free. An off-phone model is free only if its config price is zero (a server the owner runs sets `"price": { "in": 0, "out": 0 }` on the provider). A model with no price counts as paid: since its cost could never be counted, it is not used until a price is set. The shipped Mac entry is priced at zero; OpenAI's live model list arrives without prices, so 1b ships prices for the models it lists and the "Add endpoint" form asks for one.
+- **Concurrent requests.** Before a request starts, the usage ledger reserves its worst-case cost against the provider's remaining budget in one transaction: the estimated input tokens and the request's output cap, at the highest tier the input could reach. A request whose reservation does not fit is refused as over budget. When the response reports usage, the reservation is replaced by the actual cost; a request that fails or is cancelled releases it, keeping any usage the provider reported. The budget check counts settled spending plus open reservations, so two requests started together cannot both spend the last dollar.
 - Each request caps passages sent and output tokens.
 - 429 and 5xx responses honour `retry-after`, with at most two foreground retries and none in the background.
 - Rough scale at the listed prices: an Ask with 40 passages is about 12k tokens in and 500 out, near $0.06 on Opus 5.5 and $0.03 on Sonnet 5.5.
@@ -305,15 +366,16 @@ Each PR ships on its own and leaves the app working.
 | # | PR | Accepted when |
 |---|---|---|
 | 1a | Model layer, offline: package, protocol, config and merge, registry, router, Apple and fake providers, Settings → AI | Config edits add a model with no code change. Router tests pass. Without the network flag, the existing linkage check passes. `DailySummarizer` is unchanged. |
-| 1b | Network adapters: Claude, OpenAI-compatible, SSE, Keychain, local-network permission, activity log, budgets, rule 4 amendment | Fixture tests pass for both adapters. Keys work as in §4.4. Source scans pass. An owner-run manual test streams a synthetic prompt from each provider and from Ollama. |
-| 2 | Translate | Detection, target setting and cache work. Original/translated toggle on transcripts and daily notes. Passage taps still seek. Transcript JSON is byte-identical after translating. |
+| 1b | Network adapters: Claude, OpenAI-compatible, SSE, Keychain, local-network permission, activity log, budgets with reservations, rule 4 amendment (including translation-pack downloads) | Fixture tests pass for both adapters. Keys work as in §4.4. Source scans pass. Unpriced models are refused and concurrent requests cannot overspend (§4.6). An owner-run manual test streams a synthetic prompt from each provider and from Ollama. |
+| 2a | Translate, plus summary language and the custom word dictionary (§2.6) | Detection, target setting and cache work. Original/translated toggle on transcripts and daily notes. Passage taps still seek. Transcript JSON is byte-identical after translating. Dictionary words reach speech recognition's contextual strings. Needs the 1b rule 4 amendment for language packs. |
+| 2b | Ask ChatGPT handoff and App Intents (§2.2, decision 7) | Selected transcripts reach the share sheet as text with date, time and recording references. The intents work in Shortcuts with the iPhone unlocked. Private recordings and text derived from them are never included. No network symbol is linked; the linkage check passes. No ChatGPT or Codex token is read. |
 | 3a | Passage index and retrieval | The stamp bump rebuilds the index. Retrieval tests pass with date and person scopes. |
-| 3b | Ask: chat UI, streaming, citations, storage | An on-device answer cites passages that open audio at the right offset. Stop cancels. Unverifiable citations are flagged. Consent sheet and destination chip are shown. Chats survive relaunch. |
-| 4a | Suggestions, on-device, on charge | Items appear for a synthetic day with sources. Keep and Dismiss persist across regeneration. A changed day goes stale. Extractive fallback works. |
-| 4b | Recaps, optional background cloud, optional Reminders export (ask the owner first, decision 6) | The weekly recap is built from daily recaps. No background cloud call occurs unless switched on. The budget stop holds. |
-| 5 | Embeddings (optional) | Hybrid search beats FTS alone on a synthetic paraphrase set. The index rebuilds from JSON. No text leaves the phone to build it. |
+| 3b | Ask: chat UI, streaming, citations, storage, starter chips, templates, inline model picker; calendar date picker and starred moments (§2.6) | An on-device answer cites passages that open audio at the right offset. Stop cancels. Unverifiable citations are flagged. Consent sheet and destination chip are shown. Chats survive relaunch. A follow-up whose history derives from a now-Private recording stays on device. |
+| 4a | Suggestions, on-device, on charge, and the Suggestions tab | Items appear for a synthetic day with sources. Keep and Dismiss persist across regeneration. A changed day goes stale. Extractive fallback works. |
+| 4b | Recaps, optional background cloud, optional Reminders export (ask the owner first, decision 6), bulk cleanup, thumbs feedback | The weekly recap is built from daily recaps. No background cloud call occurs unless switched on. The budget stop holds. |
+| 5 | Embeddings (optional), on device only | Hybrid search beats FTS alone on a synthetic paraphrase set. The index rebuilds from JSON. Vectors are computed on the iPhone; no text leaves the phone to build them, not even to the Mac. |
 
-**Embeddings, phase 5.** On-device embedding would work and is the recommendation: `NLContextualEmbedding` is multilingual, and `NLEmbedding` sentence vectors are simpler but cover fewer languages. Vectors are stored as blobs, searched by brute force with Accelerate, and merged with FTS by rank. A year of passages is an estimated 100 MB. Provider embeddings would also work technically (OpenAI and Ollama expose `/embeddings`), but a cloud provider would receive the whole archive in the background. That breaks the rule that text leaves only when a feature is used, so only the Mac endpoint is acceptable there.
+**Embeddings, phase 5.** Embeddings are computed on the iPhone: `NLContextualEmbedding` is multilingual, and `NLEmbedding` sentence vectors are simpler but cover fewer languages. Vectors are stored as blobs, searched by brute force with Accelerate, and merged with FTS by rank. A year of passages is an estimated 100 MB. Provider embeddings would also work technically (OpenAI and Ollama expose `/embeddings`), but building the index sends the whole archive in the background, which breaks the rule that text leaves only when a feature is used. That applies to the Mac as well as the cloud: the Mac is off the phone (§4.2). Phase 5 therefore has no provider embeddings. A Mac embedding option would need its own owner decision and would be a later phase.
 
 ## 8. Questions for the owner (answered 2026-12-02, see Decisions)
 
@@ -330,11 +392,13 @@ Phase 1a ships the offline model layer. It adds no network code.
 
 - **Package.** `ios/PendantAssistant` has the `PendantModels` library and a test-only `PendantModelsTesting` library holding the scripted fake provider. The `PendantAssistant` target (retrieval, Ask, suggestions, translation cache) is added with phases 2 to 4, when it has code. The package depends on no other package; a source test enforces that it cannot import `PendantCore`, `PendantAudio` or `PendantKeeper`.
 - **Config.** `providers.default.json` is a resource of `PendantModels`. It holds the doc's model IDs and prices; checking them against provider documentation is a phase 1b TODO. Layers merge by id in this order: defaults, live model lists (only for providers with `discoverModels`), then the owner's `providers.user.json`. A layer can patch single fields and can remove a provider or model with `"enabled": false`. A route entry naming something a later layer turned off is dropped with a warning. A user file with any error is ignored as a whole and reported, and the app keeps the defaults. An unknown `kind` is a warning: the provider is listed with no adapter.
-- **Budget.** `monthlyBudgetUSD` is a top-level default with a per-provider override. Models without a price are never stopped by a budget.
+- **Budget.** `monthlyBudgetUSD` is a top-level default with a per-provider override. A provider may set a `price` that applies to its models without one, including discovered models; the shipped Mac entry sets zero. Prices may have `tiers` (`aboveInputTokens`, `in`, `out`); Haiku 5.5's 100k-token tier is in the shipped config, and verifying every price stays a 1b TODO. The router lets only known-free models (on device, or priced at zero) skip the budget; an off-phone model with no price is refused with "No price set" (§4.6). `RoutingState.monthlySpendUSD` is meant to include open reservations once 1b's ledger exists.
 - **Protocol additions.** `ModelProvider` also has `availability()`, used for router check 5 (reachable). `ModelError` adds `unavailable(reason)` for an on-device model that is not ready. The router reports what it did through `RoutedEvent`: `answeredBy`, `fellBack` and the model's own events.
-- **Routing.** The router walks the feature's route (or a one-chat override followed by the route). An entry farther from the phone than any entry before it is skipped, so fallback only moves toward the phone and an on-device route never reaches the network. Fallback to the next candidate happens only on a `ModelError` before the first text, tool call or finish.
+- **Routing.** The router walks the feature's route (or a one-chat override followed by the route). An entry farther from the phone than any entry before it is skipped, so fallback only moves toward the phone and an on-device route never reaches the network. The limit is taken from the provider before the model is looked up, so an unlisted model still holds the route at its provider's locality, and an unknown provider holds it on device. Fallback to the next candidate happens only on a `ModelError` before the first text, tool call or finish.
+- **Discovery.** Whether a provider's live list is merged is decided from the merged layers, so an endpoint the owner added with `discoverModels` gets its list, and the owner can switch discovery off for a shipped provider. The live list sits under the owner's file, so the owner's model entries still win.
 - **Background switch.** "Allow cloud in background" is stored as `allowOffDeviceInBackground` and covers the Mac too, since both leave the phone.
-- **Apple provider.** It streams text deltas from FoundationModels snapshots. JSON output is requested in the instructions and validated before it is returned; guided generation from a JSON schema is left for phase 4a. Apple's model reports no token counts.
-- **Settings storage.** Feature switches are in `Assistant Library/feature-settings.json` until `assistant.sqlite3` arrives with Ask (3b). A route chosen in Settings is written into the `routes` key of `providers.user.json`, leaving every other key as written. Keeper refuses to rewrite a user file that does not parse.
+- **Apple provider.** It streams text deltas from FoundationModels snapshots. JSON output is requested in the instructions, and the reply must be a JSON object; a schema is passed in the instructions but not enforced. The config therefore advertises `json: object` for Apple, and a config claiming `schema` for an Apple model is lowered to `object` with a warning. Guided generation from a JSON schema, which would enforce it, is left for phase 4a. Apple's model reports no token counts.
+- **Settings storage.** Feature switches are in `Assistant Library/feature-settings.json` until `assistant.sqlite3` arrives with Ask (3b). A route chosen in Settings is written into the `routes` key of `providers.user.json`, and a switch change updates only that feature's three keys; every other key, including keys this build does not know, is kept as written. Keeper never rewrites a file the catalog rejected, a newer schema, or a file it cannot rewrite with everything else unchanged, and it refuses a route that would make the file rejected. The file is kept byte for byte, and AI settings shows why.
+- **Containment.** Before any read or write, the support folder is resolved and `Assistant Library` must be a real folder directly inside it. Files are opened without following links and must be regular files with one link and under 1 MB. A symlinked folder or file, or a hard link, is reported and never read or written.
 - **Backup.** `KeeperArchiveBackupPolicy` now leaves the `Assistant Library` folder backup-eligible (decision 2). Every other child of the support folder is still excluded.
-- **Settings UI.** Archive › AI settings lists features, providers and models from config, lets the owner pick a preferred model per feature, shows the fallback order with the reason each entry is skipped, and shows where text would go now and in the background. Keys are not entered until 1b.
+- **Settings UI.** Archive › AI settings lists features, providers and models from config, lets the owner pick a preferred model per feature, shows the fallback order with the reason each entry is skipped, and shows where text would go now and in the background. It reports a rejected `providers.user.json` or `feature-settings.json` and why a change was not saved. Keys are not entered until 1b.
