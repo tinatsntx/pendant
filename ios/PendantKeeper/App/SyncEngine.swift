@@ -415,9 +415,10 @@ final class SyncEngine {
         if storagePending, !recoveryNeeded {
             // Reconciliation stays ahead of any sync. A wake with too little time to search keeps itself and the
             // reconciliation schedule, so the next wake with enough time, such as the recorder's return, checks.
-            // Like a sync, an automatic check waits out a real fault's backoff. The timer is set for the retry.
-            guard !isBusy, nextReconciliation.map({ $0 <= now() }) ?? true,
-                  !backoffPending || ownerRequestedReconciliation else { return }
+            // Like a sync, an automatic check waits out the spacing and a real fault's backoff; the timer is set
+            // for the later of the two. The owner's queued Sync now waits for neither.
+            guard !isBusy, ownerRequestedReconciliation
+                    || (nextReconciliation.map({ $0 <= now() }) ?? true) && !backoffPending else { return }
             reconciliationRequested = true
             switch beginReconciliationIfReady() {
             case .deferred: pendingWakes = wakes
@@ -847,6 +848,8 @@ final class SyncEngine {
         // The same minimum search window as an automatic sync, from a single reading. A search that expires
         // before it can find the link says nothing, and it must not push back the next reconciliation.
         guard let grant = backgroundGrant() else { return .deferred }
+        // Every path that dispatches the search spends the pending wakes on it, including the owner's.
+        pendingWakes = []
         reconciliationRequested = false
         ownerRequestedReconciliation = false
         nextReconciliation = now().addingTimeInterval(300)

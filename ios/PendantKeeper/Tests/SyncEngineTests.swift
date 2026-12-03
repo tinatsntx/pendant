@@ -3220,3 +3220,87 @@ final class StorageSyncIntegrationTests: XCTestCase, @unchecked Sendable {
     }
 }
 #endif
+
+// Review findings on PR #13 (owner paths): a queued Sync now must not wait for automatic spacing, and an
+// owner-dispatched reconciliation spends pending wakes like an automatic one.
+@MainActor
+final class OwnerSpacingReviewTests: XCTestCase, @unchecked Sendable {
+    func testDeferredForegroundOwnerRequestUsesNextReturnedLink() async throws {
+        let work = BufferedWork()
+        let f = try StorageSyncFixture(work: work)
+        let h = f.h
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        try await f.initialSync()
+        let request = try await f.reachPrewrite(oldest: 1, trial: true)
+        h.radio.send(.statusWritten(request))
+        f.reply(oldest: 1)
+        try await f.until("pending") { h.engine.storagePending }
+        h.radio.drop()
+        try await f.until("freeing relinquished") { h.engine.canSync || h.engine.phase == .finding }
+        if h.engine.phase == .finding { h.engine.cancel() }
+        // An earlier unsuccessful check sets the next automatic check five minutes away.
+        h.engine.syncNow()
+        XCTAssertEqual(h.engine.phase, .finding)
+        h.engine.cancel()
+        XCTAssertEqual(h.scheduler.live?.seconds, 300)
+        h.clock.date += 1
+        // Both UI actions are in the foreground, with an unlimited execution grant.
+        work.hold = true
+        h.engine.exportArchive(documents: h.documents)
+        XCTAssertTrue(h.engine.exporting)
+        XCTAssertTrue(h.engine.canSync)
+        h.engine.syncNow()
+        XCTAssertEqual(h.engine.phase, .idle)
+        // Archive tab's outstanding summary arrives after the owner backgrounds Keeper.
+        h.engine.refreshSummary()
+        h.engine.setStorageForeground(false)
+        h.background.remainingBackgroundTime = 12
+        work.hold = false
+        work.drain()
+        XCTAssertFalse(h.engine.exporting)
+        let prior = h.radio.lookups.count
+        h.clock.date += 1
+        h.background.remainingBackgroundTime = 30
+        h.radio.onConnection?(device, .returned)
+        XCTAssertEqual(h.engine.phase, .finding, "The queued owner request should use the next adequate BLE wake.")
+        XCTAssertEqual(h.radio.freshLookups.last, true)
+    }
+}
+
+
+@MainActor
+final class OwnerWakeConsumptionTests: XCTestCase, @unchecked Sendable {
+    func testOnlyOneSearchWhenADeferredRefreshIsResumedByArchiveReadiness() async throws {
+        do {
+            let f = try StorageSyncFixture()
+            let h = f.h
+            defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+            try await f.initialSync()
+            let pre = try await f.reachPrewrite(oldest: 1, trial: true)
+            h.radio.send(.statusWritten(pre))
+            f.reply(oldest: 1)
+            try await f.until("pending") { h.engine.storagePending }
+            h.radio.drop()
+            try await f.until("idle or finding") { h.engine.canSync || h.engine.phase == .finding }
+            if h.engine.phase == .finding { h.engine.backgroundTimeExpiring() }
+            h.clock.date += 301
+            let searches = h.radio.lookups.count
+            h.background.remainingBackgroundTime = 10
+            var outcomes: [Bool] = []
+            h.engine.backgroundRefresh { outcomes.append($0) }
+            XCTAssertEqual(outcomes.count, 1)
+            XCTAssertEqual(h.radio.lookups.count, searches)
+            h.background.remainingBackgroundTime = nil
+            h.engine.syncNow()
+            XCTAssertEqual(h.radio.lookups.count, searches + 1)
+            XCTAssertEqual(h.radio.freshLookups.last, true)
+            let n = h.radio.commands.count
+            f.connect()
+            let r = try await f.waitForGET(after: n)
+            h.radio.send(.statusWritten(r))
+            f.reply(oldest: 1)
+            try await f.until("reconciliation completed") { !h.engine.storagePending && (h.engine.canSync || h.engine.phase == .finding) }
+            XCTAssertEqual(h.radio.lookups.count, searches + 1, "The pending refresh was consumed by the fresh reconciliation search")
+        }
+    }
+}
