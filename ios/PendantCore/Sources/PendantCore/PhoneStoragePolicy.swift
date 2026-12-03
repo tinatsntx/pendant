@@ -83,7 +83,7 @@ public struct StorageFreeingStatus: Sendable {
 
 /// One physical recorder and host-assigned sequence epoch. Page indices from every
 /// recording session of a recorder share this storage index space.
-struct PendantRecorder: Codable, Hashable, Sendable {
+struct PendantRecorder: Hashable, Sendable {
     let device: String
     let epoch: String
     init(device: String, epoch: String) {

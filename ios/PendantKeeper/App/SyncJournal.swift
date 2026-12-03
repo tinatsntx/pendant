@@ -61,8 +61,6 @@ struct SyncRecord: Codable, Equatable {
     let window: SyncWindow?
     let started: Date
     var batchMayBeActive: Bool
-    /// The storage-freeing coordinator recorded this sync's starting status. Absent in older journals.
-    var freeingObserved: Bool? = nil
 }
 
 struct SyncOutcome: Codable, Equatable, Identifiable {
@@ -83,8 +81,6 @@ struct SyncOutcome: Codable, Equatable, Identifiable {
     var needsCoverageReconciliation: Bool?
     var missing = 0
     var note = ""
-    /// The storage-freeing coordinator recorded this sync's starting status. Absent in older journals.
-    var freeingObserved: Bool? = nil
 
     var hasVerifiedCoverage: Bool {
         result == .complete && missing == 0 && conflicts == 0 && unverified == 0
@@ -113,8 +109,6 @@ struct SyncJournal: Codable, Equatable {
     var history: [SyncOutcome] = []
     var events: [JournalEvent] = []
     var outstanding: [OutstandingWindow]?
-    /// Latest date of each recorder's history and events that trimming removed. Absent in older journals.
-    var recorderLastSeen: [UUID: Date]?
 
     static let historyLimit = 200
     static let eventLimit = 2_000
@@ -316,22 +310,12 @@ final class SyncJournalStore {
 
     private func commit(_ next: SyncJournal) throws {
         var trimmed = next
-        // Keep when each trimmed recorder was last seen, so offload never takes it for inactive too early.
-        var seen = trimmed.recorderLastSeen ?? [:]
-        func keep(_ recorder: UUID?, _ date: Date) {
-            if let recorder { seen[recorder] = max(seen[recorder] ?? date, date) }
-        }
         if trimmed.history.count > SyncJournal.historyLimit {
-            let dropped = trimmed.history.count - SyncJournal.historyLimit
-            for outcome in trimmed.history.prefix(dropped) { keep(outcome.peripheral, outcome.finished) }
-            trimmed.history.removeFirst(dropped)
+            trimmed.history.removeFirst(trimmed.history.count - SyncJournal.historyLimit)
         }
         if trimmed.events.count > SyncJournal.eventLimit {
-            let dropped = trimmed.events.count - SyncJournal.eventLimit
-            for event in trimmed.events.prefix(dropped) { keep(event.peripheral, event.date) }
-            trimmed.events.removeFirst(dropped)
+            trimmed.events.removeFirst(trimmed.events.count - SyncJournal.eventLimit)
         }
-        if !seen.isEmpty { trimmed.recorderLastSeen = seen }
         try Self.prepare(directory, policy: policy)
         // Until-first-unlock so a locked phone can still record a stop during a background sync.
         try policy.writeSyncMetadata(JSONEncoder.keeper.encode(trimmed), to: file)

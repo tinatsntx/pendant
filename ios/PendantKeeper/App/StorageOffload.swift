@@ -95,68 +95,6 @@ struct KeeperCacheCleanup {
     }
 }
 
-/// The latest sync window from one recorder, for maintenance to check against the deletion journal.
-struct UnobservedSyncWindow: Sendable {
-    let recorder: UUID
-    let window: SyncWindow
-}
-
-/// Which recorders this iPhone still syncs with, from the sync journal. Offload may release a page
-/// of any other recorder that has been silent for the offload age: no sync can deliver that page
-/// under its scope again, so its phone copy can't be restored and its age can't restart.
-struct RecorderActivity: Sendable, Equatable {
-    /// The remembered Pendant and the recorder of an unfinished sync. Never inactive.
-    var current: Set<UUID> = []
-    /// The latest sync-journal date for each recorder: syncs, journal events, and dates kept from trimming.
-    var lastSeen: [UUID: Date] = [:]
-
-    init(current: Set<UUID> = [], lastSeen: [UUID: Date] = [:]) {
-        self.current = current
-        self.lastSeen = lastSeen
-    }
-
-    /// Nil when the journal can't name the recorder of an unfinished sync. Then no recorder counts as inactive.
-    init?(journal: SyncJournal) {
-        if let active = journal.active {
-            guard let recorder = active.peripheral else { return nil }
-            current.insert(recorder)
-            note(recorder, active.started)
-        }
-        if let pendant = journal.pendant { current.insert(pendant.id) }
-        for (recorder, date) in journal.recorderLastSeen ?? [:] { note(recorder, date) }
-        for outcome in journal.history { if let recorder = outcome.peripheral { note(recorder, outcome.finished) } }
-        for event in journal.events { if let recorder = event.peripheral { note(recorder, event.date) } }
-    }
-
-    private mutating func note(_ recorder: UUID, _ date: Date) {
-        lastSeen[recorder] = max(lastSeen[recorder] ?? date, date)
-    }
-
-    /// Not in use, not seen since `cutoff`, and no archived page dated on or after `cutoffDay`.
-    /// A page's recording day precedes the sync that delivered it, so a recent page also proves a recent
-    /// sync. That evidence lives in the backed-up archive and survives a restore to another iPhone.
-    func inactiveDevices(in entries: [LedgerEntry], cutoff: Date, cutoffDay: String) -> Set<String> {
-        var old: Set<String> = []
-        var recent: Set<String> = []
-        for entry in entries {
-            if let day = KeeperStorageOffload.dayFolder(entry.rawPath), day < cutoffDay {
-                old.insert(entry.scope.device)
-            } else {
-                recent.insert(entry.scope.device)
-            }
-        }
-        return old.subtracting(recent).filter { device in
-            guard let recorder = UUID(uuidString: device) else { return false }
-            return !current.contains(recorder) && (lastSeen[recorder] ?? .distantPast) < cutoff
-        }
-    }
-
-    /// Recorders in use that have not synced since `cutoff`.
-    func silentCurrent(cutoff: Date) -> Set<UUID> {
-        current.filter { (lastSeen[$0] ?? .distantPast) < cutoff }
-    }
-}
-
 struct KeeperStorageUsage: Sendable {
     var phoneBytes = 0
     var cloudBytes = 0
@@ -173,7 +111,8 @@ struct KeeperStorageOffload: Sendable {
     private let journalAllowsRemoval: @Sendable (LedgerEntry) throws -> Bool
     private let requirePendantRelease: Bool
 
-    /// With `requirePendantRelease`, a raw page is offloaded only after its Pendant no longer holds it.
+    /// With `requirePendantRelease`, a raw page is offloaded only after Keeper freed it from its Pendant,
+    /// or after the owner forgot that Pendant.
     init(library: KeeperArchive, store: (any ArchiveCloudStore)?, requirePendantRelease: Bool = false,
          journalAllowsRemoval: @escaping @Sendable (LedgerEntry) throws -> Bool) {
         self.library = library
@@ -189,8 +128,9 @@ struct KeeperStorageOffload: Sendable {
         #else
         let drive: (any ArchiveCloudStore)? = nil
         #endif
-        // The next sync replays every page still on the Pendant and restores its phone copy,
-        // which restarts its verified age. Offload only pages the Pendant has released.
+        // The next sync replays every page still on the Pendant and restores its phone copy, which
+        // restarts its verified age and keeps it out of any ACK. Offload only pages Keeper itself freed
+        // from the Pendant, or pages of a Pendant the owner forgot.
         self.init(library: library, store: drive, requirePendantRelease: true) { _ in
             switch try library.archive.ackTrialDisposition() {
             case .none, .confirmed: return true
@@ -199,27 +139,27 @@ struct KeeperStorageOffload: Sendable {
         }
     }
 
-    /// Returns an owner-facing notice when the deletion journal holds raw-page offload.
-    /// `unobserved` lists each recorder's latest sync window that the storage-freeing coordinator did not
-    /// record. A window that contradicts the journal keeps that recorder's pages on the phone.
-    /// `activity` names the recorders in use. Without it, no recorder counts as inactive.
+    private enum Release { case freed, forgotten, kept(String?) }
+
+    /// Moves old raw pages to iCloud Drive (age limit, Drive re-hash, upload confirmation and durable
+    /// receipt are Archive.offload's). With `requirePendantRelease`, a page may leave the phone only when
+    /// - R1: Keeper itself confirmed its Pendant freed it (a confirmed storage-free outcome covers its exact
+    ///   scope and index) and no storage-freeing hold applies to its recorder, or
+    /// - R2: the owner forgot its recorder. Forgetting also settles that recorder's holds.
+    /// A pending storage-free request holds every page. `unsaved` lists recorders whose storage-freeing
+    /// evidence only memory holds after a failed journal save: their pages stay.
+    /// Returns an owner-facing notice when old recordings stay on this iPhone, and why.
     @discardableResult
     func runMaintenance(deadline: Date, shouldContinue: () -> Bool = { !Task.isCancelled },
-                        unobserved: [UnobservedSyncWindow] = [], activity: RecorderActivity? = nil) throws -> String? {
+                        unsaved: Set<String> = []) throws -> String? {
         try library.checkReady()
         let support = library.root.deletingLastPathComponent()
         let disk = try FileManager.default.attributesOfFileSystem(forPath: support.path)
         guard let free = disk[.systemFreeSize] as? NSNumber else { throw CoreError.storageFailure }
         try KeeperCacheCleanup(support: support).trim(freeBytes: free.intValue, deadline: deadline, shouldContinue: shouldContinue)
         guard Date() < deadline, shouldContinue(), store?.available == true else { return nil }
-        var journal = try StorageFreeingJournalSnapshot(root: library.root)
-        for latest in unobserved {
-            journal.checkUnobservedWindow(device: latest.recorder.uuidString, epoch: KeeperArchive.epoch,
-                                          oldest: latest.window.oldest, newest: latest.window.newest,
-                                          session: latest.window.session)
-        }
-        let deletion = journal
-        guard try deletion.permitsRemoval() else { return deletion.holdNotice }
+        let deletion = try StorageFreeingJournalSnapshot(root: library.root)
+        guard try deletion.permitsRemoval() else { return deletion.pendingNotice }
         // Check the manual M4 journal before starting any cloud transaction.
         switch try library.archive.ackTrialDisposition() {
         case .none, .confirmed: break
@@ -228,41 +168,75 @@ struct KeeperStorageOffload: Sendable {
         let defaults = UserDefaults.standard
         let days = defaults.object(forKey: Self.retentionKey) as? Int ?? 30
         let entries = library.storageEntries
-        let (cutoff, cutoffDay) = Self.cutoff(days: days, now: Date())
-        let inactive = activity?.inactiveDevices(in: entries, cutoff: cutoff, cutoffDay: cutoffDay) ?? []
-        func released(_ entry: LedgerEntry) throws -> Bool {
-            guard requirePendantRelease else { return true }
+        let forgotten = try library.archive.forgottenRecorders()
+        let cutoffDay = Self.cutoffDay(days: days, now: Date())
+        func release(_ entry: LedgerEntry) throws -> Release {
+            let device = entry.scope.device
+            if forgotten.contains(device) { return .forgotten }
+            if unsaved.contains(device) {
+                return .kept("Keeper couldn't save its storage-freeing records for Pendant \(device.prefix(8)), so its "
+                    + "recordings stay on this iPhone until a later save succeeds.")
+            }
+            if let reason = deletion.holdReason(device: device, epoch: KeeperArchive.epoch) { return .kept(reason) }
+            guard requirePendantRelease else { return .freed }
             // A repair-route page is the same physical page of the same recorder as its live scope.
             let scope = entry.scope.epoch == KeeperArchive.repairEpoch
-                ? try PageScope(device: entry.scope.device, session: entry.scope.session, epoch: KeeperArchive.epoch)
+                ? try PageScope(device: device, session: entry.scope.session, epoch: KeeperArchive.epoch)
                 : entry.scope
-            return deletion.releasedFromPendant(scope: scope, index: entry.index,
-                                                recorderInactive: inactive.contains(entry.scope.device))
+            return deletion.confirmedFreed(scope: scope, index: entry.index) ? .freed : .kept(nil)
         }
-        let notice = try deletion.holdNotice ?? silentRecorderNotice(entries, activity: activity, cutoff: cutoff,
-                                                                     cutoffDay: cutoffDay, days: days, released: released)
+        var reasons: [String] = []
+        var notFreed = 0
+        var evidence = false
         let cursorKey = "keeper.offload.cursor." + library.root.path
         let cursor = defaults.string(forKey: cursorKey) ?? ""
         let split = entries.firstIndex { $0.rawPath > cursor } ?? entries.endIndex
         // Resume after the last attempted page. A slow upload never starves a later ready document.
-        for slice in [entries[split...], entries[..<split]] {
+        pages: for slice in [entries[split...], entries[..<split]] {
             for entry in slice {
-                guard Date() < deadline, shouldContinue() else { return notice }
+                guard Date() < deadline, shouldContinue() else { break pages }
                 try Task.checkCancellation()
                 defer { defaults.set(entry.rawPath, forKey: cursorKey) }
-                let free = try released(entry)
+                let decision = try release(entry)
+                let old = Self.dayFolder(entry.rawPath).map { $0 < cutoffDay } ?? false
+                if case let .kept(reason) = decision {
+                    guard old, FileManager.default.fileExists(atPath: library.root.appending(path: entry.rawPath).path) else { continue }
+                    if let reason { if !reasons.contains(reason) { reasons.append(reason) } } else { notFreed += 1 }
+                    continue
+                }
+                var viaForgotten = false
+                if case .forgotten = decision { viaForgotten = true }
+                let disposition: OffloadDisposition
                 do {
-                    _ = try library.archive.offload(entry, olderThan: days) {
-                        try free && Date() < deadline && shouldContinue() && journalAllowsRemoval(entry) && deletion.permitsRemoval()
+                    disposition = try library.archive.offload(entry, olderThan: days) {
+                        // An R2 release ends the moment the recorder is tracked again.
+                        try Date() < deadline && shouldContinue() && journalAllowsRemoval(entry) && deletion.permitsRemoval()
+                            && (!viaForgotten || library.archive.isRecorderForgotten(entry.scope.device))
                     }
                 } catch ArchiveOffloadError.downloading { continue }
+                if disposition == .kept, old, !evidence,
+                   FileManager.default.fileExists(atPath: library.root.appending(path: entry.rawPath).path) {
+                    evidence = try library.archive.evidenceKeepsOnPhone(entry)
+                }
             }
         }
-        return notice
+        if evidence {
+            reasons.append("Some recordings stay on this iPhone because Keeper keeps review evidence for the same pages, "
+                + "for example the empty copy a repaired page replaced. See Needs review.")
+        }
+        if notFreed > 0 {
+            let age = min(365, max(7, days))
+            reasons.append(notFreed == 1
+                ? "1 old page stays on this iPhone until Keeper frees it from its Pendant with automatic storage freeing, "
+                    + "or until you forget that Pendant. It is older than \(age) days."
+                : "\(notFreed.formatted()) old pages stay on this iPhone until Keeper frees them from their Pendant with "
+                    + "automatic storage freeing, or until you forget that Pendant. They are older than \(age) days.")
+        }
+        return reasons.isEmpty ? nil : reasons.joined(separator: "\n")
     }
 
-    /// The age cutoff Archive.offload applies: a start-of-day date and its day folder name.
-    static func cutoff(days: Int, now: Date) -> (date: Date, day: String) {
+    /// The day folder name of the age cutoff Archive.offload applies.
+    static func cutoffDay(days: Int, now: Date) -> String {
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = .current
         let formatter = DateFormatter()
@@ -271,8 +245,7 @@ struct KeeperStorageOffload: Sendable {
         formatter.timeZone = calendar.timeZone
         formatter.dateFormat = "yyyy-MM-dd"
         let start = calendar.startOfDay(for: now)
-        let date = calendar.date(byAdding: .day, value: -min(365, max(7, days)), to: start) ?? start
-        return (date, formatter.string(from: date))
+        return formatter.string(from: calendar.date(byAdding: .day, value: -min(365, max(7, days)), to: start) ?? start)
     }
 
     /// The day folder of a ledger raw path, `raw/<yyyy-MM-dd>/<scope>/<index>.page`. Nil if it has another shape.
@@ -280,24 +253,6 @@ struct KeeperStorageOffload: Sendable {
         let parts = rawPath.split(separator: "/", omittingEmptySubsequences: false)
         guard parts.count == 4, parts[0] == "raw", parts[1].count == 10 else { return nil }
         return String(parts[1])
-    }
-
-    /// The Pendant in use has not synced for the offload age, and old pages it may still hold stay on the
-    /// phone. Without this notice a lost Pendant that is still remembered would hold them silently.
-    private func silentRecorderNotice(_ entries: [LedgerEntry], activity: RecorderActivity?, cutoff: Date,
-                                      cutoffDay: String, days: Int,
-                                      released: (LedgerEntry) throws -> Bool) throws -> String? {
-        guard requirePendantRelease, let silent = activity?.silentCurrent(cutoff: cutoff), !silent.isEmpty else { return nil }
-        for entry in entries {
-            guard let recorder = UUID(uuidString: entry.scope.device), silent.contains(recorder),
-                  let day = Self.dayFolder(entry.rawPath), day < cutoffDay, try !released(entry),
-                  FileManager.default.fileExists(atPath: library.root.appending(path: entry.rawPath).path) else { continue }
-            let age = min(365, max(7, days))
-            return "iCloud offload is waiting for your Pendant. It hasn't synced for over \(age) days and may still "
-                + "hold recordings older than that, so they stay on this iPhone. Sync it to continue. If it is lost "
-                + "or replaced, choose the new Pendant and they move to iCloud Drive."
-        }
-        return nil
     }
 
     func usage() throws -> KeeperStorageUsage {

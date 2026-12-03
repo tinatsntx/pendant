@@ -23,6 +23,12 @@ struct ArchiveSummary: Equatable {
     var recoveredPendingFiles = 0
     var hasOnlyReceipts = false
     var state = "ready"
+    /// Recorder devices with archived pages, for "Forget this Pendant".
+    var recorders: [String] = []
+    /// Recorders the owner forgot. Their recordings may move to iCloud Drive although their Pendant may still hold them.
+    var forgotten: [String] = []
+    /// Forgotten recorders that delivered pages again since launch. Keeper tracks them again.
+    var rememberedAgain: [String] = []
     var hasEvidence: Bool { unverifiedFiles + conflictFiles + quarantinedFiles + recoveredPendingFiles > 0 }
     var canExport: Bool { pages > 0 || hasEvidence || hasOnlyReceipts }
 }
@@ -68,6 +74,7 @@ public final class KeeperArchive: @unchecked Sendable {
     public let root: URL
     let archive: Archive
     private var known: [Key: LedgerEntry] = [:]
+    private var rememberedAgain: Set<String> = []
     private var backupMigrated = false
     private(set) var indexed = false
     @MainActor private var consumers: [Weak] = []
@@ -204,6 +211,13 @@ public final class KeeperArchive: @unchecked Sendable {
     func ingest(_ bytes: Data, device: UUID) throws -> IngestResult {
         guard indexed else { throw KeeperArchiveError.notIndexed }
         guard canCapture else { throw KeeperArchiveError.unavailable(String(describing: archive.state)) }
+        // Forgetting ends before this recorder's next page is archived, on the same queue as offload:
+        // a forgotten recorder that delivers again is tracked again, so none of its pages leaves the
+        // phone until Keeper frees it from that Pendant. If the marker can't be removed, nothing is archived.
+        if try archive.isRecorderForgotten(device.uuidString) {
+            try archive.rememberRecorder(device.uuidString)
+            rememberedAgain.insert(device.uuidString)
+        }
         guard let page = Self.validPage(bytes), let index = page.index, let session = page.session else {
             let hint = (try? FlashPage.trialIndex(of: bytes)) ?? FlashPage.trialIndexCandidates(of: bytes).first
             try preserve(bytes, index: hint ?? 0, conflict: false)
@@ -285,9 +299,21 @@ public final class KeeperArchive: @unchecked Sendable {
         archiveSHA256(data)
     }
 
+    /// "Forget this Pendant" (rule R2). Call on the archive queue after the host checked that this recorder
+    /// is not the selected one, has no unfinished sync and no pending storage-free request.
+    func forget(_ device: String) throws {
+        try archive.forgetRecorder(device)
+        rememberedAgain.remove(device)
+    }
+
+    func remember(_ device: String) throws { try archive.rememberRecorder(device) }
+
     func summary() -> ArchiveSummary {
         var result = ArchiveSummary()
         result.state = String(describing: archive.state)
+        result.recorders = Set(known.keys.map(\.device)).sorted()
+        result.forgotten = ((try? archive.forgottenRecorders()) ?? []).sorted()
+        result.rememberedAgain = rememberedAgain.sorted()
         result.unverifiedFiles = Self.pageCount(in: root.appending(path: "unverified"))
         result.conflictFiles = Self.pageCount(in: root.appending(path: "conflicts"))
         result.quarantinedFiles = Self.pageCount(in: root.appending(path: "quarantine"))

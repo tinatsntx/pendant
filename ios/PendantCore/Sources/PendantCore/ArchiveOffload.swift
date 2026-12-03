@@ -169,6 +169,72 @@ extension Archive {
         }
     }
 
+    /// True when recovery or review evidence keeps this page's original on the phone: an unresolved
+    /// recovery, quarantine or evidence file, or a conflicting or unverified copy with the same index or
+    /// hash. A repaired page always has one: the empty payload it replaced. The host reports it.
+    public func evidenceKeepsOnPhone(_ entry: LedgerEntry) throws -> Bool {
+        try lock.withLock { try hasOffloadHold(entry) }
+    }
+
+    // MARK: Forgotten recorders (rule R2)
+
+    /// `offload-index` is included in device backups, unlike the storage-freeing journal, so a restored
+    /// iPhone still knows which recorders the owner forgot. One marker per recorder device.
+    private func forgottenMarker(_ device: String) throws -> URL {
+        // The same character rules as a ledger scope keep the name a single safe path component.
+        _ = try PageScope(device: device, session: 0, epoch: "forgotten")
+        return root.appendingPathComponent("offload-index/forgotten/\(device).json")
+    }
+
+    /// The owner retired this recorder ("Forget this Pendant"). Its raw pages may then leave the phone
+    /// although its Pendant may still hold them. The host must call `rememberRecorder` before it archives
+    /// any later page of this recorder. Idempotent.
+    public func forgetRecorder(_ device: String) throws {
+        try lock.withLock {
+            // writeOnce creates and syncs the folder, publishes by rename and syncs the folder again.
+            try local.writeOnce(Data(device.utf8), to: forgottenMarker(device))
+        }
+    }
+
+    /// Undo `forgetRecorder`. Durable before it returns: the unlink and its directory are synced.
+    public func rememberRecorder(_ device: String) throws {
+        try lock.withLock {
+            let marker = try forgottenMarker(device)
+            guard try isForgotten(marker) else { return }
+            try FileManager.default.removeItem(at: marker)
+            try LocalFiles.syncDirectory(marker.deletingLastPathComponent())
+        }
+    }
+
+    /// Needs no file contents, so it also works while the iPhone is locked.
+    public func isRecorderForgotten(_ device: String) throws -> Bool {
+        try lock.withLock { try isForgotten(forgottenMarker(device)) }
+    }
+
+    public func forgottenRecorders() throws -> Set<String> {
+        try lock.withLock {
+            let directory = root.appendingPathComponent("offload-index/forgotten")
+            try LocalFiles.checkPath(directory)
+            guard try LocalFiles.exists(directory) else { return [] }
+            var devices: Set<String> = []
+            for name in try FileManager.default.contentsOfDirectory(atPath: directory.path) where !name.hasPrefix(".") {
+                let device = String(name.dropLast(".json".count))
+                guard name.hasSuffix(".json"), try isForgotten(forgottenMarker(device)) else { throw CoreError.corruptLedger }
+                devices.insert(device)
+            }
+            return devices
+        }
+    }
+
+    private func isForgotten(_ marker: URL) throws -> Bool {
+        try LocalFiles.checkPath(marker)
+        guard try LocalFiles.exists(marker) else { return false }
+        guard try FileManager.default.attributesOfItem(atPath: marker.path)[.type] as? FileAttributeType == .typeRegular else {
+            throw CoreError.unsafePath
+        }
+        return true
+    }
+
     private func finishEviction(_ entry: LedgerEntry, marker: URL, store: any ArchiveCloudStore) throws {
         guard try local.read(marker) == Data(entry.sha256.utf8) else { throw CoreError.corruptLedger }
         try store.evictCachedPage(for: entry)

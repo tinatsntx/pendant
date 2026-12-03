@@ -16,6 +16,7 @@ struct StorageOffloadSection: View {
     @State private var progress = 0
     @State private var total = 0
     @State private var problem: String?
+    @State private var forgetting: String?
     private var busy: Bool { engine.exporting || engine.isBusy || engine.maintainingStorage }
 
     var body: some View {
@@ -49,8 +50,39 @@ struct StorageOffloadSection: View {
                 }
                 .disabled(busy)
             }
+            if usage?.available == true || usage.map({ $0.cloudBytes > 0 }) == true {
+                Text("Recordings leave this iPhone only after Keeper has freed them from the Pendant, or after you forget an old Pendant.")
+                    .font(.footnote).foregroundStyle(.secondary)
+            }
+            let forgettable = engine.summary.recorders.filter { !engine.summary.forgotten.contains($0) && engine.canForget($0) }
+            if !forgettable.isEmpty {
+                Menu("Forget a Pendant…") {
+                    ForEach(forgettable, id: \.self) { device in
+                        Button("Pendant \(device.prefix(8))", role: .destructive) { forgetting = device }
+                    }
+                }
+                .disabled(busy)
+            }
+            ForEach(engine.summary.forgotten, id: \.self) { device in
+                LabeledContent("Forgotten: Pendant \(device.prefix(8))") {
+                    Button("Remember") { engine.rememberRecorder(device) }.disabled(busy)
+                }
+            }
+            ForEach(engine.summary.rememberedAgain, id: \.self) { device in
+                Text("Pendant \(device.prefix(8)) synced again after you forgot it. Keeper tracks it again, and its recordings stay on this iPhone until Keeper frees them from it.")
+                    .foregroundStyle(.secondary)
+            }
             if let problem = engine.maintenanceProblem { Text(problem).foregroundStyle(.secondary) }
             if let problem { Text(problem).foregroundStyle(.secondary) }
+        }
+        .confirmationDialog("Forget Pendant \(forgetting.map { String($0.prefix(8)) } ?? "")?",
+                            isPresented: Binding(get: { forgetting != nil }, set: { if !$0 { forgetting = nil } })) {
+            if let forgetting {
+                Button("Forget this Pendant", role: .destructive) { engine.forgetRecorder(forgetting) }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Use this for a Pendant you no longer use. Its old recordings can then move to iCloud Drive even though that Pendant may still hold them. If it syncs again, Keeper tracks it again.")
         }
         .task(id: revision) { await refresh() }
         .task(id: downloading) {

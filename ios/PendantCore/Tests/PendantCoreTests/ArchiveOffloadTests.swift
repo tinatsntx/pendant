@@ -167,26 +167,56 @@ final class ArchiveOffloadTests: XCTestCase {
         XCTAssertEqual(f.archive.state, .ready)
     }
 
-    // Audit 62c73a2: a Drive-only page with a valid receipt may stand in for the phone copy
-    // only when it cannot enter an ACK on the recorder being enabled.
+    // Audit 62c73a2: a Drive-only page with a valid receipt may stand in for the phone copy only when it
+    // cannot enter an ACK on the recorder being enabled: Keeper confirmed freeing it, or it belongs to
+    // another recorder (for example a Pendant the owner forgot).
     func testReenablingOmitsOnlyDriveOnlyPagesOffTheEnabledPendant() throws {
         let f = try Fixture(self)
         f.drive.uploaded = true
         XCTAssertEqual(try f.run(), .offloaded)
         let recorder = PendantRecorder(f.scope)
-        XCTAssertThrowsError(try f.archive.verifyPhoneCopiesForEnabling(confirmedThrough: [:], pendantOldest: [recorder: 1],
-                                                                        enabling: recorder)) {
+        XCTAssertThrowsError(try f.archive.verifyPhoneCopiesForEnabling(confirmedThrough: [:], enabling: recorder)) {
             XCTAssertEqual($0 as? ArchiveOffloadError, .phoneCopyRequired(1))
         }
-        try f.archive.verifyPhoneCopiesForEnabling(confirmedThrough: [:], pendantOldest: [recorder: 2], enabling: recorder)
+        try f.archive.verifyPhoneCopiesForEnabling(confirmedThrough: [f.scope: 1], enabling: recorder)
         let other = PendantRecorder(device: "other", epoch: f.scope.epoch)
-        try f.archive.verifyPhoneCopiesForEnabling(confirmedThrough: [:], pendantOldest: [other: 2], enabling: other)
-        XCTAssertThrowsError(try f.archive.verifyPhoneCopiesForEnabling(confirmedThrough: [:], pendantOldest: [other: 2],
-                                                                        enabling: recorder))
+        try f.archive.verifyPhoneCopiesForEnabling(confirmedThrough: [:], enabling: other)
         // An unreadable receipt cannot stand in for the phone copy.
         let receipt = f.root.appendingPathComponent("offload-index/" + f.entry.rawPath + ".json")
         try FileManager.default.removeItem(at: receipt)
         try Data("{}".utf8).write(to: receipt)
         XCTAssertThrowsError(try f.archive.verifyPhoneCopiesForEnabling(confirmedThrough: [:], enabling: other))
+    }
+
+    // Rule R2: "Forget this Pendant" is one marker per recorder in offload-index, which device backups
+    // include. It is idempotent, survives reopening, and an interrupted write never takes effect.
+    func testForgottenRecorderMarkersAreDurableIdempotentAndFailClosed() throws {
+        var f = try Fixture(self)
+        let folder = f.root.appendingPathComponent("offload-index/forgotten")
+        XCTAssertFalse(try f.archive.isRecorderForgotten("synthetic"))
+        XCTAssertEqual(try f.archive.forgottenRecorders(), [])
+        try f.archive.forgetRecorder("synthetic")
+        try f.archive.forgetRecorder("synthetic")
+        XCTAssertTrue(try f.archive.isRecorderForgotten("synthetic"))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: folder.appendingPathComponent("synthetic.json").path))
+        XCTAssertThrowsError(try f.archive.forgetRecorder("../escape"))
+        XCTAssertThrowsError(try f.archive.forgetRecorder(""))
+        // A crash between writing and publishing a second marker leaves only its temporary file.
+        let interrupted = folder.appendingPathComponent(".pending-" + UUID().uuidString)
+        try Data("other".utf8).write(to: interrupted)
+        XCTAssertEqual(try f.archive.forgottenRecorders(), ["synthetic"])
+        try f.reopen()
+        XCTAssertEqual(f.archive.state, .ready)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: interrupted.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: f.root.appendingPathComponent("recovery").path))
+        XCTAssertEqual(try f.archive.forgottenRecorders(), ["synthetic"])
+        try f.archive.rememberRecorder("synthetic")
+        try f.archive.rememberRecorder("synthetic")
+        XCTAssertFalse(try f.archive.isRecorderForgotten("synthetic"))
+        XCTAssertEqual(try f.archive.forgottenRecorders(), [])
+        // Anything but a regular marker fails closed.
+        try FileManager.default.createDirectory(at: folder.appendingPathComponent("odd.json"), withIntermediateDirectories: true)
+        XCTAssertThrowsError(try f.archive.isRecorderForgotten("odd"))
+        XCTAssertThrowsError(try f.archive.forgottenRecorders())
     }
 }
