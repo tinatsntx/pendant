@@ -50,8 +50,8 @@ public struct FlashPage {
             if let error = try Wire.unique(fields, 7), error.value != 0 { unknown = true }
             var encrypted = false
             // A structural parse failure: truncated wire data, an invalid boundary flag, or an audio record that
-            // yields no packet and is not an encrypted record. Once recorded it decides the result; no later
-            // encryption or entropy classification can replace it.
+            // yields no packet where the schema expects one (see `carriesNoPacketByDesign`). Once recorded it decides
+            // the result; no later encryption or entropy classification can replace it.
             var failed = false
             // pendant-cli at the revision above, proto/flash_page.proto:59-64:
             // page fields 1 timestamp, 2 uptime, 3 repeated chunk.
@@ -114,8 +114,10 @@ public struct FlashPage {
                     if let packet = candidates.first?.bytes, Self.isTwentyMillisecondPacket(packet),
                        salvaged.frames != [packet] { unknown = true }
                     else if candidates.first?.bytes.map(Self.isTwentyMillisecondPacket) != true { unknown = true }
-                    // An encrypted record is expected to yield no plaintext packet. Any other record must.
-                    if salvaged.frames.isEmpty && !encryptedRecord { failed = true }
+                    // An encrypted record is expected to yield no plaintext packet, and so are the other packet-free
+                    // shapes the schema allows. Any other record must yield one.
+                    if salvaged.frames.isEmpty && !encryptedRecord
+                        && !Self.carriesNoPacketByDesign(content, boundary: !flags.isEmpty) { failed = true }
                 }
             }
             // A recorded structural failure takes precedence over the encryption and entropy heuristics below.
@@ -169,6 +171,24 @@ public struct FlashPage {
             return 0
         }
         return try trialIdentifier(5, in: fields)
+    }
+
+    /// A PendantAudioData record whose content, once valid boundary flags are set aside, holds no Opus packet by
+    /// design. pendant-cli@5e0eace94042096a74944861cc4d60060cd3aa8f proto/flash_page.proto:24-40 declares PCM
+    /// sample fields (1, 2, 3, 7, bytes) and int32 descriptors (codec_type 10, degree_of_arrival 12) beside the
+    /// packet fields 4 and 5. Two shapes qualify, each with every field at most once and of its declared wire type:
+    /// - PCM samples, optionally with descriptors.
+    /// - A boundary record whose other content is descriptors only, such as a stop flag beside codec_type.
+    /// A record holding a packet field (4, 5), num_frames (11), reserved field 6, an unknown field or a wrong wire
+    /// type still must yield a packet, and so must a lone descriptor with no samples and no flag.
+    /// UNVERIFIED for ACK: neither shape is strict `.audio`; the record's page is at best `.unverified`.
+    private static func carriesNoPacketByDesign(_ content: [Wire.Field], boundary: Bool) -> Bool {
+        let samples: Set<UInt64> = [1, 2, 3, 7]
+        let descriptors: Set<UInt64> = [10, 12]
+        guard Set(content.map(\.number)).count == content.count, content.allSatisfy({ field in
+            (samples.contains(field.number) && field.type == 2) || (descriptors.contains(field.number) && field.type == 0)
+        }) else { return false }
+        return content.contains { samples.contains($0.number) } || (boundary && !content.isEmpty)
     }
 
     /// Fields 8 and 9 of one record: each at most once, each a bool varint (0 or 1).

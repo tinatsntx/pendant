@@ -3214,30 +3214,106 @@ final class RealPageReviewTests: XCTestCase, @unchecked Sendable {
         reopened.close()
     }
 
-    func testCrossSessionCoverageNeedsTheOnlyCaptureAtThatIndex() async throws {
+    func testCrossSessionCoverageNeedsBindingEvidenceAndTheOnlyCaptureAtThatIndex() async throws {
         let h = try Harness()
         defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
         let library = try XCTUnwrap(h.engine.library)
-        let window = SyncWindow(oldest: 100, newest: 103, session: 5, freePages: 96, totalPages: 100)
-        let saved = OutstandingWindow(id: UUID(), peripheral: device, window: window, gaps: [.init(first: 100, last: 103)])
-        // 100: the only capture, from an earlier session. It covers.
-        _ = try library.ingest(realPage(100, session: 1), device: device)
+        let window = SyncWindow(oldest: 100, newest: 105, session: 5, freePages: 94, totalPages: 100)
+        let saved = OutstandingWindow(id: UUID(), peripheral: device, window: window, gaps: [.init(first: 100, last: 105)])
+        /// An earlier session's primary whose exact bytes were kept as evidence before they could be verified.
+        func bound(_ index: UInt32, session: UInt32) throws {
+            try library.preserve(realPage(index, session: session), index: index, conflict: false)
+            _ = try library.ingest(realPage(index, session: session), device: device)
+        }
+        // 100: the only capture, from an earlier session, bound by identical evidence. It covers.
+        try bound(100, session: 1)
         // 101: verified primaries from two sessions. Neither can say which recording the window meant.
-        _ = try library.ingest(realPage(101, session: 1), device: device)
+        try bound(101, session: 1)
         _ = try library.ingest(realPage(101, session: 2), device: device)
-        // 102: an earlier primary and evidence from the same session. Its own corrupt copy is not a reuse.
-        _ = try library.ingest(realPage(102, session: 2), device: device)
+        // 102: a bound primary and a corrupt copy from the same session. Its own corrupt copy is not a reuse.
+        try bound(102, session: 2)
         try library.preserve(realPage(102, session: 2, boundary: 2), index: 102, conflict: false)
-        // 103: an earlier primary and evidence whose session can't be read.
-        _ = try library.ingest(realPage(103, session: 2), device: device)
+        // 103: a bound primary and evidence whose session can't be read.
+        try bound(103, session: 2)
         try library.preserve(scalar(5, 103) + Data([0xff]), index: 103, conflict: false)
-        XCTAssertEqual(try library.remaining(in: saved), [.init(first: 101, last: 101), .init(first: 103, last: 103)])
+        // 104: an earlier primary with no evidence. Nothing shows it is the page the window was missing.
+        _ = try library.ingest(realPage(104, session: 1), device: device)
+        // 105: an earlier primary whose only evidence is a different copy from the same session.
+        _ = try library.ingest(realPage(105, session: 2), device: device)
+        try library.preserve(realPage(105, session: 2, boundary: 2), index: 105, conflict: false)
+        let open: [PageGap] = [.init(first: 101, last: 101), .init(first: 103, last: 105)]
+        XCTAssertEqual(try library.remaining(in: saved), open)
+        // Evidence bytes are hashed, not trusted by name: a file named for 104's hash with other bytes binds nothing.
+        let primary104 = try XCTUnwrap(library.storageEntries.first { $0.index == 104 })
+        try realPage(104, session: 1, packets: 29).write(to: h.archiveRoot.appending(path: "unverified/104-\(primary104.sha256).page"))
+        XCTAssertEqual(try library.remaining(in: saved), open)
         // Another recorder's primary at 100 does not block this recorder's coverage.
         _ = try library.ingest(realPage(100, session: 4), device: UUID())
-        XCTAssertEqual(try library.remaining(in: saved), [.init(first: 101, last: 101), .init(first: 103, last: 103)])
-        // A primary from the window's own session always covers, as on main.
+        XCTAssertEqual(try library.remaining(in: saved), open)
+        // A primary from the window's own session always covers, as on main, with or without evidence.
         _ = try library.ingest(realPage(101, session: 5), device: device)
-        XCTAssertEqual(try library.remaining(in: saved), [.init(first: 103, last: 103)])
+        _ = try library.ingest(realPage(105, session: 5), device: device)
+        XCTAssertEqual(try library.remaining(in: saved), [.init(first: 103, last: 104)])
+    }
+
+    // Follow-up to PR #12, round-3 review of 7ddcbbb: session 1 archived page 100; session 3 occupies 100...101 and
+    // only 101 arrives. 9a1b198 cleared gap 100 with session 1's page, including after relaunch. A retry then
+    // stored session 3's page 100 as new, which shows the phone never had it.
+    func testEarlierPageAtAReusedIndexCannotFillALaterWindowsGap() async throws {
+        let h = try Harness()
+        defer { try? FileManager.default.removeItem(at: h.root) }
+        h.engine.launch()
+        startSync(h, oldest: 100, newest: 100, free: 99, total: 100, session: 1)
+        h.radio.send(.payload(notification([realPage(100, session: 1)])))
+        confirmStop(h)
+        XCTAssertEqual(h.engine.lastOutcome?.result, .complete)
+        startSync(h, oldest: 100, newest: 101, free: 98, total: 100, session: 3)
+        h.radio.send(.payload(notification([realPage(101, session: 3)])))
+        if h.engine.phase == .receiving { h.scheduler.fire() }
+        confirmStop(h)
+        XCTAssertEqual(h.engine.lastOutcome?.result, .incomplete)
+        XCTAssertEqual(h.engine.outstanding.map(\.gaps), [[.init(first: 100, last: 100)]])
+        h.close()
+        let reopened = try Harness(root: h.root)
+        defer { reopened.close() }
+        reopened.engine.launch()
+        XCTAssertEqual(reopened.engine.outstanding.map(\.gaps), [[.init(first: 100, last: 100)]])
+        startSync(reopened, oldest: 100, newest: 101, free: 98, total: 100, session: 3)
+        reopened.radio.send(.payload(notification([realPage(100, session: 3), realPage(101, session: 3)])))
+        confirmStop(reopened)
+        XCTAssertEqual(reopened.engine.lastOutcome?.result, .complete)
+        XCTAssertEqual(reopened.engine.lastOutcome?.newPages, 1)
+        XCTAssertEqual(reopened.engine.lastOutcome?.replayed, 1)
+        XCTAssertTrue(reopened.engine.outstanding.isEmpty, "\(reopened.engine.outstanding.map(\.gaps))")
+        XCTAssertEqual(reopened.engine.summary.pages, 3)
+    }
+
+    // Follow-up to PR #12, round-3 review of 7ddcbbb: a field-13 encrypted chunk beside a schema-valid packet-free
+    // record (a PCM chunk, or a stop flag with codec_type) was malformed on 9a1b198 and stayed incomplete on every
+    // retry. Main archived it as suspected encryption and completed.
+    func testEncryptedPageWithAPacketFreeSiblingRecordCompletes() async throws {
+        let encrypted = message(3, message(2, message(13, message(2, Data(repeating: 77, count: 100)))))
+        let records = [
+            ("PCM chunk", message(1, Data(repeating: 0x10, count: 64))),
+            ("stop flag with codec_type", scalar(9, 1) + scalar(10, 1)),
+        ]
+        for (name, record) in records {
+            let services = AutomationSpy()
+            let h = try Harness(services: services)
+            defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+            h.engine.launch()
+            let bytes = flagPage(record, sibling: encrypted)
+            XCTAssertEqual(FlashPage.trialPage(storageBuffer: bytes).classification, .suspectedEncrypted, name)
+            syncOnePage(h, bytes)
+            let outcome = try XCTUnwrap(h.engine.lastOutcome)
+            XCTAssertEqual(outcome.result, .complete, name)
+            XCTAssertTrue(outcome.isClean, name)
+            XCTAssertEqual(h.engine.summary.pages, 1, name)
+            XCTAssertEqual(h.engine.summary.unverifiedFiles, 0, name)
+            let entry = try XCTUnwrap(h.engine.library?.archive.entries.first, name)
+            XCTAssertEqual(entry.classification, .suspectedEncrypted, name)
+            XCTAssertFalse(entry.ackable, name)
+        }
     }
 
     // Finding 4a: a verification an earlier build saved for a contradictory status is never "unchanged".

@@ -166,10 +166,14 @@ public final class KeeperArchive: @unchecked Sendable {
         // session can also cover its index in a window whose status named a later session. That is how stale
         // windows from earlier builds, which kept boundary pages only as evidence, clear. A page from a later
         // session than the window's status was recorded after that window and cannot fill its gap.
-        // A recorder can reuse an index, and nothing in a saved window says which recording supplied it. So
-        // cross-session coverage applies only while the earlier page is the sole capture at that index: no
-        // primary from another session of this recorder, and no evidence whose envelope names another session
-        // or none. Evidence records no recorder, so any evidence counts. Doubt leaves the gap open.
+        // A recorder can reuse an index, and nothing in a saved window says which recording supplied it, so an
+        // earlier page at that index proves nothing by itself. Cross-session coverage needs positive binding:
+        // evidence kept at that index whose bytes hash to the verified primary's hash. Those exact bytes were
+        // delivered before and could not be verified then, so the primary is the page the window was missing.
+        // Evidence records no recorder; the primary is this recorder's, and identical bytes name its session and
+        // index. The earlier page must also still be the sole capture at that index: no primary from another
+        // session of this recorder, and no evidence whose envelope names another session or none. Doubt leaves
+        // the gap open.
         let device = saved.peripheral.uuidString
         var sessionsAt: [UInt32: Set<UInt32>] = [:]
         var candidates: [(key: Key, entry: LedgerEntry)] = []
@@ -179,11 +183,12 @@ public final class KeeperArchive: @unchecked Sendable {
             if key.session <= saved.window.session { candidates.append((key, entry)) }
         }
         let crossSession = Set(candidates.filter { $0.key.session != saved.window.session }.map(\.key.index))
-        let evidence = crossSession.isEmpty ? [:] : try evidenceSessions(at: crossSession)
+        let evidence = crossSession.isEmpty ? [:] : try evidenceFiles(at: crossSession)
         for (key, entry) in candidates {
             if key.session != saved.window.session {
-                guard sessionsAt[key.index] == [key.session],
-                      evidence[key.index, default: []].allSatisfy({ $0 == key.session }) else { continue }
+                let kept = evidence[key.index, default: []]
+                guard sessionsAt[key.index] == [key.session], kept.allSatisfy({ $0.session == key.session }),
+                      kept.contains(where: { $0.sha256 == entry.sha256 }) else { continue }
             }
             if try covers(entry) { covered.append(key.index) }
         }
@@ -191,15 +196,18 @@ public final class KeeperArchive: @unchecked Sendable {
         return saved.window.clip(saved.gaps).flatMap { $0.removing(sorted) }
     }
 
-    /// The envelope session of every evidence file kept under one of `indices`, nil where none is readable.
-    private func evidenceSessions(at indices: Set<UInt32>) throws -> [UInt32: [UInt32?]] {
-        var result: [UInt32: [UInt32?]] = [:]
+    /// Every evidence file kept under one of `indices`: its envelope session, nil where none is readable, and the
+    /// hash of the bytes it holds now, nil where the file can't be read. An unreadable file binds nothing and, with
+    /// no readable session, still blocks cross-session coverage.
+    private func evidenceFiles(at indices: Set<UInt32>) throws -> [UInt32: [(session: UInt32?, sha256: String?)]] {
+        var result: [UInt32: [(session: UInt32?, sha256: String?)]] = [:]
         for folder in ["unverified", "conflicts"] {
             for file in try contents(root.appending(path: folder)) {
                 guard let prefix = file.lastPathComponent.split(separator: "-").first, let index = UInt32(prefix),
                       indices.contains(index) else { continue }
                 try requireRegular(file)
-                result[index, default: []].append(try? FlashPage.trialSession(of: Data(contentsOf: file)))
+                let bytes = try? Data(contentsOf: file)
+                result[index, default: []].append((bytes.flatMap { try? FlashPage.trialSession(of: $0) }, bytes.map(Self.hash)))
             }
         }
         return result

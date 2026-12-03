@@ -151,9 +151,81 @@ final class RecordingBoundaryTests: XCTestCase {
             strict.boundaryRecord = record
             XCTAssertEqual(FlashPage(storageBuffer: strict.bytes).classification, .unverified, name)
         }
-        // A flag beside a record that yields no packet is still malformed.
-        let page = FlashPage(storageBuffer: RealPage(boundary: .stop, boundaryRecord: Wire.integer(9, 1) + Wire.integer(10, 1)).bytes)
+        // A flag beside a packet field that yields no packet is still malformed. (A flag beside codec_type alone
+        // is a schema-valid packet-free record: see testSchemaValidPacketFreeRecordsAreNotMalformed.)
+        let page = FlashPage(storageBuffer: RealPage(boundary: .stop, boundaryRecord: Wire.integer(9, 1) + Wire.bytes(4, Data([0, 1]))).bytes)
         XCTAssertEqual(page.classification, .malformed)
+    }
+
+    /// Follow-up to PR #12 (round-3 review of 7ddcbbb). pendant-cli@5e0eace94042096a74944861cc4d60060cd3aa8f
+    /// proto/flash_page.proto:24-40 declares PCM sample fields (1, 2, 3, 7) and int32 descriptors (10, 12) that
+    /// carry no Opus packet. A field-13 encrypted chunk beside a PCM chunk, or beside a stop flag with codec_type,
+    /// was `malformed` on 9a1b198 and stayed incomplete on every retry. Main archived both as suspected encryption.
+    func testSchemaValidPacketFreeRecordsAreNotMalformed() {
+        func page(_ records: Data...) -> Data {
+            Wire.integer(2, 3) + Wire.integer(5, 100) + Wire.bytes(6, Wire.integer(1, 1_796_000_000_000) + records.reduce(Data(), +))
+        }
+        func audio(_ record: Data) -> Data { Wire.bytes(3, Wire.integer(1, 40) + Wire.bytes(2, record)) }
+        let pcm = Data(repeating: 0x10, count: 64)
+        let encrypted = audio(Wire.bytes(13, Wire.bytes(2, Data(repeating: 77, count: 100))))
+        let packetFree: [(String, Data, stop: Bool)] = [
+            ("PCM chunk", Wire.bytes(1, pcm), false),
+            ("directional PCM with codec_type", Wire.bytes(2, pcm) + Wire.integer(10, 1), false),
+            ("stop flag with codec_type", Wire.integer(9, 1) + Wire.integer(10, 1), true),
+            ("codec_type before a start flag", Wire.integer(10, 1) + Wire.integer(8, 1), false),
+            ("stop flag with codec_type and direction", Wire.integer(9, 1) + Wire.integer(10, 1) + Wire.integer(12, 90), true),
+        ]
+        for (name, record, stop) in packetFree {
+            // Beside an encrypted chunk the page is suspected encryption, as on main, and completes.
+            for raw in [page(encrypted, audio(record)), page(audio(record), encrypted)] {
+                for parsed in [FlashPage(storageBuffer: raw), FlashPage.trialPage(storageBuffer: raw)] {
+                    XCTAssertEqual(parsed.classification, .suspectedEncrypted, name)
+                    XCTAssertEqual(parsed.didStopRecording, stop, name)
+                    XCTAssertTrue(parsed.frames.isEmpty, name)
+                }
+            }
+            // Beside ordinary packets the packets are kept and the page is never strict `.audio`.
+            let raw = RealPage(boundary: .stop, boundaryRecord: record).bytes
+            for parsed in [FlashPage(storageBuffer: raw), FlashPage.trialPage(storageBuffer: raw)] {
+                XCTAssertEqual(parsed.classification, .unverified, name)
+                XCTAssertEqual(parsed.frames.count, 30, name)
+            }
+            var strict = RealPage(statusChunks: false, numFrames: true)
+            strict.boundary = .stop
+            strict.boundaryRecord = record
+            XCTAssertEqual(FlashPage(storageBuffer: strict.bytes).classification, .unverified, name)
+        }
+
+        // Shapes the schema does not allow without a packet stay malformed, with or without encryption beside them.
+        let packet = Data([0xb8]) + Data(repeating: 0, count: 38)
+        let stillMalformed: [(String, Data)] = [
+            ("lone codec_type", Wire.integer(10, 1)),
+            ("lone direction", Wire.integer(12, 90)),
+            ("stop flag with num_frames", Wire.integer(9, 1) + Wire.integer(11, 1)),
+            ("stop flag with codec_type as bytes", Wire.integer(9, 1) + Wire.bytes(10, Data([1]))),
+            ("stop flag with codec_type twice", Wire.integer(9, 1) + Wire.integer(10, 1) + Wire.integer(10, 2)),
+            ("stop flag with reserved field 6", Wire.integer(9, 1) + Wire.bytes(6, pcm)),
+            ("stop flag with an unknown field", Wire.integer(9, 1) + Wire.integer(14, 1)),
+            ("PCM as a varint", Wire.integer(1, 5)),
+            ("PCM twice", Wire.bytes(1, pcm) + Wire.bytes(1, pcm)),
+            ("PCM with num_frames", Wire.bytes(1, pcm) + Wire.integer(11, 1)),
+            ("PCM with a packet field that yields no packet", Wire.bytes(1, pcm) + Wire.bytes(4, Data([0, 1]))),
+            ("PCM with an invalid flag", Wire.bytes(1, pcm) + Wire.integer(9, 2)),
+            ("codec_type with a duplicate flag", Wire.integer(10, 1) + Wire.integer(9, 1) + Wire.integer(9, 1)),
+            ("codec_type with a flag as fixed32", Wire.integer(10, 1) + Data([0x4d, 1, 0, 0, 0])),
+            ("truncated PCM record", (Wire.integer(9, 1) + Wire.bytes(1, pcm)).dropLast()),
+        ]
+        for (name, record) in stillMalformed {
+            for raw in [page(encrypted, audio(record)), page(audio(record)), RealPage(boundary: .stop, boundaryRecord: record).bytes,
+                        page(audio(Wire.bytes(4, packet)), audio(record), Wire.bytes(3, Wire.bytes(10, Data((0...255).map(UInt8.init)))))] {
+                for parsed in [FlashPage(storageBuffer: raw), FlashPage.trialPage(storageBuffer: raw)] {
+                    XCTAssertEqual(parsed.classification, .malformed, name)
+                }
+            }
+        }
+        // Wholly unparseable bytes stay malformed.
+        XCTAssertEqual(FlashPage(storageBuffer: Data([0xff, 0xff])).classification, .malformed)
+        XCTAssertEqual(FlashPage(storageBuffer: page(encrypted, audio(Wire.bytes(1, pcm))) + Data([0xff])).classification, .malformed)
     }
 
     /// Round-2 review of 2cd3c62: a one-page window with flag value 2 beside a packet, plus an encrypted sibling
