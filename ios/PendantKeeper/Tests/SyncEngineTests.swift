@@ -2603,6 +2603,8 @@ private func forgetLegacyMigration(_ archiveRoot: URL) {
 private final class CloudPages: ArchiveCloudStore, @unchecked Sendable {
     var available = true
     var downloaded = true
+    /// Thrown by reads, standing in for a document that can't be read or fails the store's own checks.
+    var failure: Error?
     var pages: [String: Data] = [:]
     private var manifests: [String: Data] = [:]
     func stage(_ bytes: Data, manifest: Data, for entry: LedgerEntry) {
@@ -2612,7 +2614,10 @@ private final class CloudPages: ArchiveCloudStore, @unchecked Sendable {
     func withSnapshot(for entry: LedgerEntry, _ body: (Data, Data, () throws -> Bool) throws -> Void) throws {
         try body(pages[entry.sha256] ?? Data(), manifests[entry.sha256] ?? Data(), { true })
     }
-    func contentsOrRequestDownload(for entry: LedgerEntry) -> Data? { downloaded ? pages[entry.sha256] : nil }
+    func contentsOrRequestDownload(for entry: LedgerEntry) throws -> Data? {
+        if let failure { throw failure }
+        return downloaded ? pages[entry.sha256] : nil
+    }
     func evictCachedPage(for entry: LedgerEntry) {}
 }
 
@@ -3738,6 +3743,125 @@ final class RealPageReviewTests: XCTestCase, @unchecked Sendable {
             h.close()
         }
     }
+
+    // MARK: PR #15 round-4 review of e10bb85
+
+    /// An Omi-shaped page: session 7, index 100, one record whose Opus frames sit in field 1 (repeated), as in Omi's
+    /// golden receive vectors, optionally with more nested in a field-2 container as in `nested_audio_containers`.
+    private func omiPage(frames: Int, nested: Int = 0, flag: Data = Data()) -> Data {
+        let frame = Data([0xb8]) + Data(repeating: 0x11, count: 39)
+        var record = flag
+        for _ in 0..<frames { record += message(1, frame) }
+        if nested > 0 { record += message(2, (0..<nested).reduce(Data()) { body, _ in body + message(1, frame) }) }
+        let content = scalar(1, 1_750_000_000_000) + message(3, scalar(1, 0) + message(2, record))
+        return scalar(2, 7) + scalar(5, 100) + message(6, content)
+    }
+
+    // P2 at FlashPage.swift:127. e10bb85 salvaged frames only from fields 4/5, so Omi's field-1 pages were malformed
+    // and left the sync incomplete, and `nested_audio_containers` completed with no frames. Flagless records salvage
+    // Omi's sample fields again: the page is archived as `.unverified`, playable, and never ACK-eligible.
+    func testOmiFieldOneAudioCompletesTheSyncAndNeverAcks() async throws {
+        for (name, frames, nested) in [("single fragment", 8, 0), ("nested containers", 1, 5)] {
+            let services = AutomationSpy()
+            let h = try Harness(services: services)
+            defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+            h.engine.launch()
+            let bytes = omiPage(frames: frames, nested: nested)
+            let parsed = FlashPage.trialPage(storageBuffer: bytes)
+            XCTAssertEqual(parsed.classification, .unverified, name)
+            XCTAssertEqual(parsed.frames.count, frames + nested, name)
+            startSync(h, oldest: 100, newest: 100, free: 99, total: 100, session: 7)
+            h.radio.send(.payload(notification([bytes])))
+            if h.engine.phase == .receiving { h.scheduler.fire() }
+            confirmStop(h)
+            let outcome = try XCTUnwrap(h.engine.lastOutcome)
+            XCTAssertEqual(outcome.result, .complete, name)
+            XCTAssertEqual(h.engine.summary.pages, 1, name)
+            XCTAssertEqual(h.engine.summary.unverifiedFiles, 0, name)
+            let entry = try XCTUnwrap(h.engine.library?.archive.entries.first, name)
+            XCTAssertEqual(entry.classification, .unverified, name)
+            XCTAssertFalse(entry.ackable, name)
+        }
+        // The same record behind a boundary flag is marker plus PCM: malformed, kept as evidence, the gap stays.
+        let services = AutomationSpy()
+        let h = try Harness(services: services)
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        h.engine.launch()
+        let marked = omiPage(frames: 8, flag: scalar(9, 1))
+        XCTAssertEqual(FlashPage.trialPage(storageBuffer: marked).classification, .malformed)
+        startSync(h, oldest: 100, newest: 100, free: 99, total: 100, session: 7)
+        h.radio.send(.payload(notification([marked])))
+        if h.engine.phase == .receiving { h.scheduler.fire() }
+        confirmStop(h)
+        XCTAssertEqual(h.engine.lastOutcome?.result, .incomplete)
+        XCTAssertFalse(services.state.qualified)
+        XCTAssertEqual(h.engine.summary.pages, 0)
+        XCTAssertEqual(h.engine.summary.unverifiedFiles, 1)
+    }
+
+    // P2 at FlashPage.swift:276. The wire-type table left out `bytes reserved_1 = 6`. A varint in field 6 beside a valid
+    // packet yielded one frame; on e10bb85 Keeper reported Complete, qualified automation and kept no evidence.
+    func testReservedFieldSixAsAVarintKeepsTheGapAndItsEvidence() async throws {
+        let services = AutomationSpy()
+        let h = try Harness(services: services)
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        h.engine.launch()
+        let packet = Data([0xb8]) + Data(repeating: 0, count: 39)
+        let bytes = scalar(2, 3) + scalar(5, 100)
+            + message(6, scalar(1, 1_796_000_000_000) + message(3, message(2, scalar(6, 3) + message(4, packet))))
+        XCTAssertEqual(FlashPage.trialPage(storageBuffer: bytes).classification, .malformed)
+        syncOnePage(h, bytes)
+        let outcome = try XCTUnwrap(h.engine.lastOutcome)
+        XCTAssertEqual(outcome.result, .incomplete)
+        XCTAssertEqual(outcome.missingRanges, [.init(first: 100, last: 100)])
+        XCTAssertFalse(services.state.qualified)
+        XCTAssertEqual(h.engine.summary.pages, 0)
+        XCTAssertEqual(h.engine.summary.unverifiedFiles, 1)
+    }
+
+    // P2 at KeeperArchive.swift:378. A readable iCloud copy whose bytes no longer hash to the ledger threw
+    // `changedCopy`, `covers` swallowed it, and on e10bb85 the receipt cleared the gap. A copy that fails verification
+    // never covers; only a genuinely unavailable copy falls back to the receipt rule.
+    func testAChangedICloudCopyNeverCoversItsGap() async throws {
+        let h = try Harness()
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        let library = try XCTUnwrap(h.engine.library)
+        _ = try library.ingest(realPage(100, session: 3), device: device)
+        let entry = try XCTUnwrap(library.storageEntries.first { $0.index == 100 })
+        let cloud = CloudPages()
+        library.archive.setOffloadStore(cloud)
+        XCTAssertEqual(try library.archive.offload(entry, now: h.clock.date + 366 * 86_400) { true }, .offloaded)
+        let window = SyncWindow(oldest: 100, newest: 100, session: 3, freePages: 99, totalPages: 100)
+        let saved = OutstandingWindow(id: UUID(), peripheral: device, window: window, gaps: [.init(first: 100, last: 100)])
+        // The intact copy re-validates and covers.
+        XCTAssertEqual(try library.remaining(in: saved), [])
+        // The reviewer's repro: one changed byte in the readable cloud copy.
+        cloud.pages[entry.sha256]![cloud.pages[entry.sha256]!.count - 1] ^= 1
+        XCTAssertThrowsError(try library.archive.verifiedPrimary(entry)) {
+            XCTAssertEqual($0 as? ArchiveOffloadError, .changedCopy)
+        }
+        XCTAssertEqual(try library.remaining(in: saved), saved.gaps)
+        // A readable document that fails the store's own checks is the same verdict.
+        cloud.pages[entry.sha256]![cloud.pages[entry.sha256]!.count - 1] ^= 1
+        cloud.failure = ArchiveOffloadError.changedCopy
+        XCTAssertEqual(try library.remaining(in: saved), saved.gaps)
+        // A genuinely unavailable copy falls back to the receipt: not downloaded, unreadable, missing, or no store.
+        cloud.failure = nil
+        cloud.downloaded = false
+        XCTAssertEqual(try library.remaining(in: saved), [])
+        cloud.downloaded = true
+        cloud.failure = CocoaError(.fileReadNoPermission)
+        XCTAssertEqual(try library.remaining(in: saved), [])
+        cloud.failure = CocoaError(.fileReadNoSuchFile)
+        XCTAssertEqual(try library.remaining(in: saved), [])
+        cloud.failure = nil
+        cloud.available = false
+        XCTAssertEqual(try library.remaining(in: saved), [])
+        // A changed copy that is later restored covers again.
+        cloud.available = true
+        XCTAssertEqual(try library.remaining(in: saved), [])
+    }
+
 }
 
 #if SWIFT_PACKAGE

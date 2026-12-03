@@ -5,9 +5,17 @@ public enum PageClassification: String, Codable, Sendable {
 }
 
 /// Raw is the complete StorageBuffer envelope, including every undecoded field.
-/// Frames come only from the packet fields (4, 5) of audio records that pass validation. They can be salvaged from
-/// an otherwise unsafe page; classification alone controls eligibility.
+/// Frames come only from audio records that pass validation: from the packet fields (4, 5), and, in a record with no
+/// recording-boundary flag, also from the sample fields Omi reads (see `salvageSources`). They can be salvaged from an
+/// otherwise unsafe page; classification alone controls eligibility.
 public struct FlashPage {
+    /// Bump whenever a change to this parser can change a page's classification, frames, index, session or timestamp.
+    /// Derived caches built from parsed pages (such as PendantAudio's recording index) key on it and rebuild.
+    /// 1: every earlier parser, including 1e49a56 and e10bb85 (caches from before the revision was recorded).
+    /// 2: PR #15 round 4. Wire types (now including reserved field 6) are validated before salvage, boundary records
+    ///    salvage only fields 4/5, and flagless records keep Omi's sample-field salvage.
+    public static let interpretationRevision = 2
+
     public let raw: Data
     public private(set) var flashPageBytes: Data?
     public private(set) var index: UInt32?
@@ -119,13 +127,14 @@ public struct FlashPage {
                         }
                         encrypted = true
                     }
-                    // Frames are salvaged only from the packet fields 4 and 5. Other byte fields, such as the PCM
-                    // samples 1, 2, 3 and 7, never yield a frame, even when their bytes start like an Opus TOC.
-                    // UNVERIFIED: Omi's recursive TOC heuristic (same pinned Swift file:396-426), applied inside a
-                    // packet field, disagrees with pendant-cli's field 4/5 schema. Heuristic output is salvage only.
+                    // Frames are salvaged from the packet fields 4 and 5, and in a record with no boundary flag also
+                    // from Omi's sample fields (see `salvageSources`). A boundary record's PCM never yields a frame,
+                    // even when its bytes start like an Opus TOC.
+                    // UNVERIFIED: Omi's recursive TOC heuristic (same pinned Swift file:396-426) disagrees with
+                    // pendant-cli's field 4/5 schema. Heuristic output is salvage only.
                     // ACK eligibility requires the narrow, explicit single-packet schema.
                     let candidates = content.filter { $0.number == 4 || $0.number == 5 }
-                    let salvaged = Self.salvage(candidates, depth: 0)
+                    let salvaged = Self.salvage(Self.salvageSources(content, boundary: !flags.isEmpty), depth: 0)
                     // An encrypted record is expected to yield no plaintext packet, and so are the other packet-free
                     // shapes the schema allows. Any other record must yield one from a packet field, or the page is
                     // malformed. The decision is made before any of the record's frames are kept.
@@ -268,12 +277,34 @@ public struct FlashPage {
         return UInt32(value)
     }
 
-    /// pendant-cli@5e0eace94042096a74944861cc4d60060cd3aa8f proto/flash_page.proto:23-46: the wire type of each
-    /// declared PendantAudioData field. Bytes: PCM samples 1, 2, 3 and 7, packets 4 and 5, EncryptedBytes 13.
-    /// Varints: flags 8 and 9, codec_type 10, num_frames 11, degree_of_arrival 12. Reserved field 6 and unknown
-    /// fields have no declared type; a record holding one must still yield a packet.
+    /// The fields of a validated record that frames may be salvaged from, in record order.
+    /// - Packet fields 4 and 5, always.
+    /// - In a record with no boundary flag, also the sample fields 1, 2, 3 and 7. Omi's golden receive vectors
+    ///   (omi@fab07e226686d94f8ae506f5f83c64de947f53b6 app/test/fixtures/limitless_golden) carry their Opus frames in
+    ///   field 1, repeated, and `nested_audio_containers` nests more in field 2; Omi's recursive heuristic reads
+    ///   every byte field of the record. This keeps that path for unverified playback and Ogg export.
+    ///   UNVERIFIED for ACK: such a record is never strict `.audio` (its fields are not the narrow packet schema), so
+    ///   its page is at best `.unverified` and never ACK-eligible.
+    /// - A boundary record (field 8 or 9 present) salvages fields 4 and 5 only. A flag beside PCM samples and no
+    ///   packet stays malformed (see `carriesNoPacketByDesign`).
+    /// Reserved field 6, EncryptedBytes 13 and unknown fields are never salvaged.
+    private static func salvageSources(_ content: [Wire.Field], boundary: Bool) -> [Wire.Field] {
+        let packets: Set<UInt64> = [4, 5]
+        let omi: Set<UInt64> = [1, 2, 3, 4, 5, 7]
+        return content.filter { (boundary ? packets : omi).contains($0.number) }
+    }
+
+    /// pendant-cli@5e0eace94042096a74944861cc4d60060cd3aa8f proto/flash_page.proto:23-38: the wire type of every
+    /// declared PendantAudioData field.
+    /// - Bytes (2): pcm_omni_mic_data 1, pcm_directional_mic_data 2, pcm_beamforming_data 3,
+    ///   codec_beamforming_data 4, codec_manual_beamforming_data 5, reserved_1 6, pcm_manual_beamforming_data 7,
+    ///   encrypted_codec_beamforming_data 13 (an EncryptedBytes message).
+    /// - Varint (0): did_start_recording 8, did_stop_recording 9 (bool), codec_type 10, num_frames 11,
+    ///   degree_of_arrival 12 (int32).
+    /// Unknown fields have no declared type; a record holding one must still yield a packet, and so must one holding
+    /// reserved field 6.
     private static let declaredAudioWireTypes: [UInt64: UInt64] = [
-        1: 2, 2: 2, 3: 2, 4: 2, 5: 2, 7: 2, 13: 2, 8: 0, 9: 0, 10: 0, 11: 0, 12: 0,
+        1: 2, 2: 2, 3: 2, 4: 2, 5: 2, 6: 2, 7: 2, 13: 2, 8: 0, 9: 0, 10: 0, 11: 0, 12: 0,
     ]
 
     private static func hasDeclaredWireType(_ field: Wire.Field) -> Bool {

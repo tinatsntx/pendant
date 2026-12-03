@@ -360,9 +360,14 @@ public final class KeeperArchive: @unchecked Sendable {
     /// stricter rules, so the receipt covers only when nothing can re-check it and nothing contradicts it:
     /// - A local copy of the exact bytes (evidence named for the primary's hash whose bytes still hash to it) is
     ///   re-validated, and that decides.
-    /// - Otherwise the iCloud Drive copy, when it is readable now and matches the hash, is re-validated, and that decides.
-    /// - Otherwise the receipt covers, unless this build kept unverified evidence at that index. That evidence shows a
-    ///   delivery at the index failed the current checks, and the receipt can't show it wasn't this page.
+    /// - Otherwise the iCloud Drive copy is read. When it is readable and matches the hash it is re-validated, and that
+    ///   decides. When it is readable but fails verification (`changedCopy`: its bytes don't hash to the ledger, or the
+    ///   document is not the regular, conflict-free, size-bounded file that was uploaded), it never covers: the one
+    ///   copy that could re-check the receipt contradicts it.
+    /// - Only when the copy is genuinely unavailable (no iCloud store, still downloading, unreadable or missing) does
+    ///   the receipt cover, and then not where this build kept unverified evidence at that index. That evidence shows
+    ///   a delivery at the index failed the current checks, and the receipt can't show it wasn't this page.
+    /// Any other failure is the archive's, not the copy's, and is thrown.
     private func covers(_ entry: LedgerEntry) throws -> Bool {
         guard try archive.offloadedPage(entry) != nil else {
             do { return Self.validPage(try archive.verifiedPrimary(entry)) != nil }
@@ -375,7 +380,9 @@ public final class KeeperArchive: @unchecked Sendable {
                   Self.hash(bytes) == entry.sha256 else { continue }
             return Self.validPage(bytes) != nil
         }
-        if let bytes = try? archive.verifiedPrimary(entry) { return Self.validPage(bytes) != nil }
+        do { return Self.validPage(try archive.verifiedPrimary(entry)) != nil }
+        catch ArchiveOffloadError.changedCopy { return false }
+        catch ArchiveOffloadError.unavailable, ArchiveOffloadError.downloading, ArchiveOffloadError.inaccessible {}
         return !kept.contains { $0.folder == "unverified" && !legacyEvidence.contains("unverified/" + $0.name) }
     }
 

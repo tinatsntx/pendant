@@ -55,7 +55,7 @@ public struct RecordingIndex: Sendable {
                 (rhs.scope.device, rhs.scope.session, rhs.scope.epoch, rhs.index)
         }
 
-        var cache = Cache(version: Cache.current, pages: [:])
+        var cache = Cache(version: Cache.current, interpretation: FlashPage.interpretationRevision, pages: [:])
         cache.pages.reserveCapacity(entries.count)
         var grouping = RecordingGroups(root: pages.root, maximumGap: maximumGap)
         for (offset, entry) in entries.enumerated() {
@@ -84,7 +84,7 @@ public struct RecordingIndex: Sendable {
             }
         }
         try Task.checkCancellation()
-        if previous?.pages != cache.pages {
+        if previous?.pages != cache.pages || previous == nil {
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
             try JSONEncoder().encode(cache).write(to: cacheURL, options: .atomic)
         }
@@ -95,7 +95,8 @@ public struct RecordingIndex: Sendable {
         guard let attributes = try? url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey]),
               attributes.isRegularFile == true, attributes.isSymbolicLink == false,
               let data = try? Data(contentsOf: url),
-              let cache = try? JSONDecoder().decode(Cache.self, from: data), cache.version == Cache.current else {
+              let cache = try? JSONDecoder().decode(Cache.self, from: data), cache.version == Cache.current,
+              cache.interpretation == FlashPage.interpretationRevision else {
             return nil
         }
         return cache
@@ -177,10 +178,16 @@ private extension OffloadedPage {
     }
 }
 
+/// Each cached page holds what the parser said about it, so a cache is valid only for the parser revision that built it.
+/// A cache from another revision (or from before the revision was recorded, version 1) is ignored and the next refresh
+/// re-parses every local page once, through the same hash-checked read a cache miss already takes. Offloaded pages are
+/// listed from their receipts and are not downloaded. The derived cache is replaced atomically; the archive is only read.
 private struct Cache: Codable {
-    static let current = 1
+    static let current = 2
 
     let version: Int
+    /// `FlashPage.interpretationRevision` when the cache was built.
+    let interpretation: Int
     var pages: [String: CachedPage]
 }
 
