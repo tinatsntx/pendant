@@ -47,7 +47,7 @@ final class KeeperBluetooth: NSObject, KeeperRadio, @preconcurrency CBCentralMan
     private let receiveLimit = 2 * 1024 * 1024 * 1024
 
     private var watching: UUID?
-    private var onConnection: ((UUID, Bool) -> Void)?
+    private var onConnection: ((UUID, KeeperStandbyLink) -> Void)?
     private var returnedAfterLoss = false
     private var fresh = false
     private var draining: CBPeripheral?
@@ -63,7 +63,9 @@ final class KeeperBluetooth: NSObject, KeeperRadio, @preconcurrency CBCentralMan
         }
     }
 
-    func standby(_ id: UUID?, connected: @escaping (UUID, Bool) -> Void) {
+    var unavailable: String? { central.flatMap { KeeperRadioPower($0.state).problem } }
+
+    func standby(_ id: UUID?, connected: @escaping (UUID, KeeperStandbyLink) -> Void) {
         guard let id else {
             if watching != nil || (event == nil && central != nil) { retire() }
             return
@@ -113,9 +115,7 @@ final class KeeperBluetooth: NSObject, KeeperRadio, @preconcurrency CBCentralMan
                 returnedAfterLoss = true
                 clear()
             } else if !closing && event != nil {
-                disconnect(reason: central.state == .unauthorized
-                    ? "Bluetooth permission is off for Pendant Keeper. Turn it on in Settings â€º Pendant Keeper."
-                    : "Bluetooth is off or unavailable.")
+                disconnect(reason: central.state == .unauthorized ? KeeperRadioPower.permissionOff : KeeperRadioPower.off)
             }
             return
         }
@@ -179,7 +179,7 @@ final class KeeperBluetooth: NSObject, KeeperRadio, @preconcurrency CBCentralMan
             if action == .restartPending { action = .connect }
         }
         switch action {
-        case .adopt: linkConnected(p)
+        case .adopt: linkConnected(p, adopted: true)
         case .awaitConnection: break // The restored/standing connect is already pending.
         case .connect:
             let options = watching == p.identifier ? [CBConnectPeripheralOptionEnableAutoReconnect: true] : nil
@@ -203,15 +203,19 @@ final class KeeperBluetooth: NSObject, KeeperRadio, @preconcurrency CBCentralMan
 
     func centralManager(_ central: CBCentralManager, didConnect p: CBPeripheral) {
         guard central === self.central, !closing, draining == nil, target === p else { return }
-        linkConnected(p)
+        linkConnected(p, adopted: false)
     }
 
-    private func linkConnected(_ p: CBPeripheral) {
+    /// `adopted` is a link that was already connected when Keeper asked for it.
+    private func linkConnected(_ p: CBPeripheral, adopted: Bool) {
         if watching == p.identifier {
             let returned = returnedAfterLoss
             returnedAfterLoss = false
-            onConnection?(p.identifier, returned)
+            onConnection?(p.identifier, returned ? .returned : adopted ? .adopted : .connected)
         } else {
+            // The physical link is up. Missing GATT readiness from here on is a real failure.
+            event?(.linked)
+            guard !closing, target === p else { return }
             p.discoverServices([Self.service])
         }
     }
@@ -393,6 +397,20 @@ final class KeeperBluetooth: NSObject, KeeperRadio, @preconcurrency CBCentralMan
             event?(.failed("Could not connect to the Pendant."))
         } else {
             event?(.disconnected(nil))
+        }
+    }
+}
+
+extension KeeperRadioPower {
+    init(_ state: CBManagerState) {
+        switch state {
+        case .poweredOn: self = .poweredOn
+        case .poweredOff: self = .poweredOff
+        case .unauthorized: self = .unauthorized
+        case .unsupported: self = .unsupported
+        case .resetting: self = .resetting
+        case .unknown: self = .unknown
+        @unknown default: self = .unknown
         }
     }
 }

@@ -35,7 +35,35 @@ extension KeeperWriteBoundary {
 }
 
 enum KeeperRadioEvent {
-    case found(UUID, String), ready, payload(Data), invalidPayload(Data, String), wrote(KeeperCommand), statusWritten(UInt32), storageFreeWritten, disconnected(String?), failed(String)
+    /// `linked` is the physical connection. `ready` follows once service discovery and notifications succeed.
+    case found(UUID, String), linked, ready, payload(Data), invalidPayload(Data, String), wrote(KeeperCommand), statusWritten(UInt32), storageFreeWritten, disconnected(String?), failed(String)
+}
+
+/// How the standing connection to the saved recorder became ready.
+enum KeeperStandbyLink: Equatable {
+    /// The link was already connected when standby was armed. Nothing changed in range.
+    case adopted
+    /// A pending standby connect completed.
+    case connected
+    /// A pending standby connect completed after this standby lost the link.
+    case returned
+}
+
+/// The central's power state, as far as automatic sync needs it.
+enum KeeperRadioPower: Equatable {
+    case unknown, resetting, unsupported, unauthorized, poweredOff, poweredOn
+
+    static let permissionOff = "Bluetooth permission is off for Pendant Keeper. Turn it on in Settings › Pendant Keeper."
+    static let off = "Bluetooth is off or unavailable."
+
+    /// A settled state that no range change can fix. Unknown and resetting are transient.
+    var problem: String? {
+        switch self {
+        case .unauthorized: return Self.permissionOff
+        case .unsupported, .poweredOff: return Self.off
+        case .unknown, .resetting, .poweredOn: return nil
+        }
+    }
 }
 
 /// A restored connection can already be connected or still be awaiting range.
@@ -57,7 +85,9 @@ enum KeeperLinkAction {
 @MainActor
 protocol KeeperRadio: AnyObject {
     var event: ((KeeperRadioEvent) -> Void)? { get set }
-    func standby(_ id: UUID?, connected: @escaping (UUID, Bool) -> Void)
+    /// Bluetooth is off, unauthorized or unsupported. A silent search then is not a recorder out of range.
+    var unavailable: String? { get }
+    func standby(_ id: UUID?, connected: @escaping (UUID, KeeperStandbyLink) -> Void)
     func find(previous: UUID?, fresh: Bool)
     func connect(_ id: UUID)
     func beginGeneration(_ generation: UUID)

@@ -46,9 +46,6 @@ final class AutoSyncScheduler {
     }
     let services: any KeeperAutomationServices
     let interval: TimeInterval
-    /// A standing connection that completes at least this long after an unreachable attempt
-    /// is the recorder's return. One completed while re-arming must not restart the attempt.
-    static let returnSpacing: TimeInterval = 60
 
     init(services: any KeeperAutomationServices, interval: TimeInterval = 20 * 60) {
         self.services = services
@@ -187,15 +184,9 @@ final class AutoSyncScheduler {
         var next = state
         next.lastCheck = now
         if let retry = next.retryAt, retry <= now { next.retryAt = nil }
+        // While this is set, the standing connect completing is the recorder's return.
         next.lastUnreachable = now
         state = next
-    }
-
-    /// After an unreachable attempt, the standing connect completing is the only wake the
-    /// recorder gives, so it counts as a return even if the radio re-armed its loss flag.
-    func returnedAfterUnreachable(now: Date) -> Bool {
-        guard let last = state.lastUnreachable else { return false }
-        return now >= last.addingTimeInterval(Self.returnSpacing)
     }
 
     func addedAudio(seconds: Double, now: Date, firstInBatch: Bool = true) {

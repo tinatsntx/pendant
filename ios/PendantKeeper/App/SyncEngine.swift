@@ -144,8 +144,11 @@ final class SyncEngine {
     private var verified = false
     private var skippedRecent = false
     private var deferredForNewPages = false
-    /// This attempt gave up before the recorder's link became ready: out of range, not a failure.
-    private var unreachable = false
+    /// This attempt gave up before the recorder's physical link: out of range, not a failure.
+    private enum OutOfRange { case timedOut, expired }
+    private var outOfRange: OutOfRange?
+    /// The radio confirmed the physical connection. A later timeout is a real failure.
+    private var linked = false
     private var requestedCharging = false
     private var autoTimer: (any SyncTimer)?
     private var pendingWake: AutoSyncScheduler.Trigger?
@@ -392,7 +395,10 @@ final class SyncEngine {
         }
     }
 
-    func wakeAutomatic(_ trigger: AutoSyncScheduler.Trigger) {
+    func wakeAutomatic(_ requested: AutoSyncScheduler.Trigger) {
+        // A deferred wake is honored by the next one. Only `.interval` waits for spacing, so it never replaces
+        // another, and nothing replaces the recorder's return: no other wake would bring it back.
+        let trigger = pendingWake.map { $0 == .reconnect || requested == .interval ? $0 : requested } ?? requested
         if activeFreeingJobs > 0 || maintainingStorage { pendingWake = trigger; return }
         if storagePending, !recoveryNeeded {
             if !isBusy, nextReconciliation.map({ $0 <= now() }) ?? true { _ = requestReconciliation() }
@@ -404,6 +410,7 @@ final class SyncEngine {
             recovery: recoveryNeeded || journalProblem != nil, diskFull: diskFull)
         switch decision {
         case .start:
+            guard backgroundAllowsSearch() else { pendingWake = trigger; return }
             pendingWake = nil
             attempt = .automatic
             automaticCleanupUsed = false
@@ -428,7 +435,8 @@ final class SyncEngine {
     func expireRefresh() {
         guard let completion = refreshCompletion else { return }
         refreshCompletion = nil
-        pendingWake = nil
+        // The recorder's return is its only wake. It waits for the next execution instead of being dropped.
+        if pendingWake != .reconnect { pendingWake = nil }
         if attempt == .automatic || purpose == .reconcile { backgroundTimeExpiring() }
         completion(false)
     }
@@ -450,11 +458,12 @@ final class SyncEngine {
         let pendingRecorder = freeing?.pendingScope.flatMap { UUID(uuidString: $0.device) }
         let original = recoveryNeeded ? journal.active?.peripheral : (pendingRecorder ?? pendant?.id)
         let id = enabled && journalProblem == nil ? original : nil
-        radio.standby(id) { [weak self] recorder, returned in
+        radio.standby(id) { [weak self] recorder, link in
             guard let self, recorder == id else { return }
-            // Re-arming after an unreachable attempt clears the radio's loss flag. The completed
-            // standing connect is still the recorder's return, and the idle link gives no later wake.
-            let back = returned || automation.returnedAfterUnreachable(now: self.now())
+            // Re-arming after an unreachable attempt clears the radio's loss flag. A pending connect that then
+            // completes is still the recorder's return, however soon, and the idle link gives no later wake.
+            // A link that was already up when re-armed is not a return, so it cannot restart the attempt.
+            let back = link == .returned || (link == .connected && automation.state.lastUnreachable != nil)
             self.wakeAutomatic(back ? .reconnect : .interval)
         }
         guard id != nil, !isBusy, !recoveryNeeded, automaticArchiveReady, !diskFull,
@@ -597,19 +606,34 @@ final class SyncEngine {
         if phase == .receiving {
             stopBatch(reason: "Background time expired. Tap Sync now to resume.")
         } else if (purpose == .sync || purpose == .reconcile) && [.finding, .choosing, .connecting, .checkingStatus].contains(phase) {
-            if phase == .finding || phase == .connecting { unreachable = true }
+            if (phase == .finding || (phase == .connecting && !linked)) && radio.unavailable == nil { outOfRange = .expired }
             cancel()
         }
+    }
+
+    /// The time left before `backgroundTimeExpiring` must stop the attempt, if iOS limits it.
+    private func searchTime(_ remaining: TimeInterval?) -> TimeInterval? {
+        guard let remaining, remaining.isFinite, remaining < 86_400 else { return nil }
+        // Reserve the normal handshake timeout while iOS still grants execution time.
+        return remaining - timing.stop - 1
+    }
+
+    /// iOS can wake Keeper with too little time left to search. Spending that wake would say nothing about
+    /// range and would consume the recorder's return, so the wake stays pending for the next execution.
+    private func backgroundAllowsSearch() -> Bool {
+        guard let background else { return true }
+        background.begin { [weak self] in self?.backgroundTimeExpiring() }
+        guard let time = searchTime(background.remainingBackgroundTime), time <= 0 else { return true }
+        background.end()
+        return false
     }
 
     func sceneBackgroundTimeChanged(remaining: TimeInterval?) {
         backgroundDeadline?.cancel()
         backgroundDeadline = nil
-        guard let remaining, remaining.isFinite, remaining < 86_400,
+        guard let delay = searchTime(remaining),
               phase == .receiving || phase == .checkingStatus || phase == .connecting
                 || phase == .freeing || (phase == .finding && (attempt == .automatic || purpose == .reconcile)) else { return }
-        // Reserve the normal handshake timeout while iOS still grants execution time.
-        let delay = remaining - timing.stop - 1
         if delay <= 0 { backgroundTimeExpiring() }
         else {
             backgroundDeadline = scheduler.after(delay) { [weak self] in self?.backgroundTimeExpiring() }
@@ -881,16 +905,18 @@ final class SyncEngine {
         case .reconcile: message = "Checking the previous storage-free request…"
         case .freshStatus: message = "Opening a fresh connection to check the original recorder’s status…"
         }
-        unreachable = false
+        outOfRange = nil
+        linked = false
         arm(timing.find) { [weak self] in
-            self?.unreachable = true
-            self?.fail("Couldn’t find the Pendant. Keep it close to the iPhone and make sure the Limitless app is closed.")
+            self?.giveUp("Couldn’t find the Pendant. Keep it close to the iPhone and make sure the Limitless app is closed.")
         }
         if attempt == .automatic || next == .reconcile {
             background?.begin { [weak self] in self?.backgroundTimeExpiring() }
             if let remaining = background?.remainingBackgroundTime { sceneBackgroundTimeChanged(remaining: remaining) }
             guard phase == .finding else { return }
         }
+        // Bluetooth that is already off or unauthorized is the owner's problem, not the recorder's range.
+        if let problem = radio.unavailable { fail(problem); return }
         find(previous: wanted)
     }
 
@@ -927,11 +953,16 @@ final class SyncEngine {
         statusRejection = ""
         phase = .connecting
         message = "Connecting…"
-        arm(timing.connect) { [weak self] in
-            self?.unreachable = true
-            self?.fail("The Pendant didn’t finish connecting.")
-        }
+        linked = false
+        arm(timing.connect) { [weak self] in self?.giveUp("The Pendant didn’t finish connecting.") }
         radio.connect(target)
+    }
+
+    /// A find or connect timeout. Only an attempt that never reached the physical link is out of range.
+    private func giveUp(_ reason: String) {
+        if let problem = radio.unavailable { fail(problem); return }
+        if !linked { outOfRange = .timedOut }
+        fail(reason)
     }
 
     private func receive(_ event: KeeperRadioEvent) {
@@ -977,8 +1008,11 @@ final class SyncEngine {
             case let .found(id, name):
                 if phase == .choosing { candidates[id] = name }
                 else if phase == .finding, id == target { connect() }
+            case .linked:
+                if phase == .connecting { linked = true }
             case .ready:
                 guard phase == .connecting else { return }
+                linked = true
                 radio.beginGeneration(connection)
                 switch purpose {
                 case .reconcile:
@@ -1422,15 +1456,20 @@ final class SyncEngine {
         backgroundDeadline = nil
         background?.end()
         let success = !gate && (verified || skippedRecent)
+        // A verified check satisfies any wake deferred while it ran or before it.
+        if success { pendingWake = nil }
+        // A completed check that found no recorder is not a failed refresh. An expired one did not complete.
+        var checkedOutOfRange = false
         if let automation, let attempt {
             if success, let snapshot = checkedSnapshot, let target {
                 automation.succeeded(automatic: attempt == .automatic, snapshot: snapshot,
                                      recorder: target, now: now(), skipped: skippedRecent)
             } else if attempt == .automatic && !waitForUnlock && automation.state.enabled {
                 if !gate && deferredForNewPages { automation.deferredForNewPages(now: now()) }
-                else if !gate && unreachable {
+                else if !gate, let outOfRange {
                     automation.unreachable(now: now())
                     message = Self.notInRange
+                    checkedOutOfRange = outOfRange == .timedOut
                 } else { automation.failed(now: now()) }
             }
         }
@@ -1439,9 +1478,10 @@ final class SyncEngine {
         verified = false
         skippedRecent = false
         deferredForNewPages = false
-        unreachable = false
+        outOfRange = nil
+        linked = false
         requestedCharging = false
-        completeRefresh(success || (purpose == .reconcile && !storagePending && !gate))
+        completeRefresh(success || checkedOutOfRange || (purpose == .reconcile && !storagePending && !gate))
         connection = UUID()
         radio.event = nil
         phase = .idle

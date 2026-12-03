@@ -50,9 +50,11 @@ private final class FakeRadio: KeeperRadio {
     var beforeWrite: ((KeeperCommand) -> Void)?
 
     var standing: UUID?
-    var onConnection: ((UUID, Bool) -> Void)?
+    var onConnection: ((UUID, KeeperStandbyLink) -> Void)?
+    /// A settled Bluetooth problem, as the adapter reports it.
+    var unavailable: String?
     private(set) var freshLookups: [Bool] = []
-    func standby(_ id: UUID?, connected: @escaping (UUID, Bool) -> Void) {
+    func standby(_ id: UUID?, connected: @escaping (UUID, KeeperStandbyLink) -> Void) {
         standing = id
         onConnection = connected
     }
@@ -84,9 +86,14 @@ private final class FakeRadio: KeeperRadio {
         connected = false
     }
     func ready() {
+        link()
+        event?(.ready)
+    }
+    /// The physical link without GATT readiness yet.
+    func link() {
         connecting = false
         connected = true
-        event?(.ready)
+        event?(.linked)
     }
     func send(_ e: KeeperRadioEvent) { event?(e) }
     /// Simulates the link dropping without a disconnect request from the app.
@@ -1635,7 +1642,7 @@ final class AutoSyncTests: XCTestCase, @unchecked Sendable {
         let sample = try snapshot()
         var now = Date()
         policy.succeeded(automatic: false, snapshot: sample, recorder: device, now: now, skipped: false)
-        XCTAssertFalse(policy.returnedAfterUnreachable(now: now + 3600))
+        XCTAssertNil(policy.state.lastUnreachable)
         for _ in 0..<5 {
             now += 1800
             policy.unreachable(now: now)
@@ -1643,8 +1650,6 @@ final class AutoSyncTests: XCTestCase, @unchecked Sendable {
             XCTAssertNil(policy.state.retryAt)
             XCTAssertEqual(policy.state.lastUnreachable, now)
             XCTAssertEqual(policy.nextExpected, now + policy.interval)
-            XCTAssertFalse(policy.returnedAfterUnreachable(now: now + AutoSyncScheduler.returnSpacing - 1))
-            XCTAssertTrue(policy.returnedAfterUnreachable(now: now + AutoSyncScheduler.returnSpacing))
             for trigger in AutoSyncScheduler.Trigger.allCases {
                 XCTAssertEqual(policy.decision(trigger, now: now, busy: false, ready: true, recovery: false, diskFull: false),
                                trigger == .interval ? .wait : .start)
@@ -1662,7 +1667,6 @@ final class AutoSyncTests: XCTestCase, @unchecked Sendable {
         policy.unreachable(now: now + 900)
         policy.succeeded(automatic: true, snapshot: sample, recorder: device, now: now + 1200, skipped: false)
         XCTAssertNil(policy.state.lastUnreachable)
-        XCTAssertFalse(policy.returnedAfterUnreachable(now: now + 7200))
         // Saved state from before this field existed still loads.
         let legacy = try JSONEncoder().encode(AutoSyncScheduler.State())
         XCTAssertFalse(String(decoding: legacy, as: UTF8.self).contains("lastUnreachable"))
@@ -1692,9 +1696,9 @@ final class AutoSyncTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(h.radio.standing, device)
         XCTAssertEqual(services.permissionRequests, 1)
         h.clock.date += 60
-        h.radio.onConnection?(UUID(), true)
+        h.radio.onConnection?(UUID(), .returned)
         XCTAssertEqual(h.engine.phase, .idle)
-        h.radio.onConnection?(device, true)
+        h.radio.onConnection?(device, .returned)
         XCTAssertNotNil(h.background.expiration)
         h.radio.restore(device, state: .connected)
         XCTAssertEqual(h.radio.restorationActions, [.adopt])
@@ -1703,7 +1707,7 @@ final class AutoSyncTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(h.radio.commands, [.status, .startBatch, .stopBatch, .status, .status])
         XCTAssertEqual(h.engine.phase, .idle)
         XCTAssertNil(h.background.expiration)
-        h.radio.onConnection?(device, true)
+        h.radio.onConnection?(device, .returned)
         h.radio.restore(device, state: .connecting)
         XCTAssertEqual(h.radio.restorationActions.last, .awaitConnection)
         h.radio.ready()
@@ -2008,7 +2012,8 @@ final class AutoSyncTests: XCTestCase, @unchecked Sendable {
             default: h.background.expiration?()
             }
             XCTAssertEqual(h.engine.phase, .idle, "round \(round)")
-            XCTAssertEqual(completions, [false], "round \(round)")
+            // A timed-out check completed and found no recorder. Background time that ran out did not complete.
+            XCTAssertEqual(completions, [round % 3 != 2], "round \(round)")
             XCTAssertEqual(services.state.failures, 0, "round \(round)")
             XCTAssertNil(services.state.retryAt, "round \(round)")
             XCTAssertTrue(h.engine.message.hasPrefix("Pendant not in range"), h.engine.message)
@@ -2021,17 +2026,17 @@ final class AutoSyncTests: XCTestCase, @unchecked Sendable {
         XCTAssertNil(services.state.lastAutomatic)
         XCTAssertEqual(h.radio.commands, [.status, .startBatch, .stopBatch, .status])
 
-        // A connection completed while re-arming is not a return and does not restart the attempt.
-        h.radio.onConnection?(device, false)
+        // A link that was already up when re-armed is not a return and does not restart the attempt.
+        h.radio.onConnection?(device, .adopted)
         XCTAssertEqual(h.engine.phase, .idle)
 
         // The Pendant comes back: iOS completes the standing connect without the radio's own
         // returned flag. That is the only wake the recorder gives, so it must start a sync.
         h.clock.date += 600
         let lookups = h.radio.lookups.count
-        h.radio.onConnection?(UUID(), false)
+        h.radio.onConnection?(UUID(), .connected)
         XCTAssertEqual(h.engine.phase, .idle)
-        h.radio.onConnection?(device, false)
+        h.radio.onConnection?(device, .connected)
         XCTAssertEqual(h.engine.phase, .finding)
         XCTAssertEqual(h.radio.lookups.count, lookups + 1)
         h.radio.restore(device, state: .connected)
@@ -2045,7 +2050,7 @@ final class AutoSyncTests: XCTestCase, @unchecked Sendable {
 
         // After a verified sync, an idle link reconnecting without loss is ordinary interval work again.
         h.clock.date += 60
-        h.radio.onConnection?(device, false)
+        h.radio.onConnection?(device, .connected)
         XCTAssertEqual(h.engine.phase, .idle)
     }
 
@@ -2081,7 +2086,7 @@ final class AutoSyncTests: XCTestCase, @unchecked Sendable {
         h.engine.wakeAutomatic(.foreground)
         XCTAssertEqual(h.engine.phase, .idle)
         h.clock.date += 120
-        h.radio.onConnection?(device, false)
+        h.radio.onConnection?(device, .connected)
         XCTAssertEqual(h.engine.phase, .idle)
 
         for (round, delay) in [600.0, 1200, 2400].enumerated() {
@@ -2106,6 +2111,223 @@ final class AutoSyncTests: XCTestCase, @unchecked Sendable {
         XCTAssertNil(services.state.retryAt, "An expired retry must not re-arm an immediate timer")
         XCTAssertEqual(h.engine.automation?.nextExpected, h.clock.date + spacing)
         XCTAssertEqual(services.notifications.filter { $0 == .failures }.count, 1)
+    }
+
+    /// A qualified engine whose last automatic attempt could not find the Pendant.
+    private func unreachableHarness(_ services: AutomationSpy, file: StaticString = #filePath, line: UInt = #line) throws -> Harness {
+        let h = try Harness(services: services)
+        h.engine.launch()
+        startSync(h, oldest: 1, newest: 1)
+        deliver(h, [1])
+        confirmStop(h)
+        h.clock.date += 3600
+        h.engine.wakeAutomatic(.refresh)
+        XCTAssertEqual(h.engine.phase, .finding, file: file, line: line)
+        h.scheduler.fire()
+        XCTAssertEqual(h.engine.phase, .idle, file: file, line: line)
+        XCTAssertEqual(services.state.lastUnreachable, h.clock.date, file: file, line: line)
+        XCTAssertEqual(services.state.failures, 0, file: file, line: line)
+        XCTAssertEqual(h.radio.standing, device, file: file, line: line)
+        return h
+    }
+
+    /// Review finding: a return 10 s after an unreachable attempt was held as interval work, and the
+    /// connected idle link never woke Keeper again.
+    func testReturnSoonAfterAnUnreachableAttemptSyncsOnItsOnlyWake() async throws {
+        let services = AutomationSpy()
+        let h = try unreachableHarness(services)
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        let missed = h.clock.date
+        // Re-arming adopted a link that was already up. Nothing changed in range, so nothing restarts.
+        h.radio.onConnection?(device, .adopted)
+        XCTAssertEqual(h.engine.phase, .idle)
+        // Ten seconds later iOS completes the pending standing connect. No later callback will come.
+        h.clock.date += 10
+        let lookups = h.radio.lookups.count
+        h.radio.onConnection?(device, .connected)
+        XCTAssertEqual(h.engine.phase, .finding)
+        XCTAssertEqual(h.radio.lookups.count, lookups + 1)
+        h.radio.restore(device, state: .connected)
+        h.radio.send(.payload(status(oldest: 1, newest: 2, request: UInt32(h.radio.commands.count))))
+        XCTAssertEqual(h.engine.phase, .receiving)
+        deliver(h, [1, 2])
+        confirmStop(h)
+        XCTAssertEqual(services.state.lastAutomatic, missed + 10)
+        XCTAssertNil(services.state.lastUnreachable)
+        XCTAssertEqual(services.state.failures, 0)
+    }
+
+    /// Review finding: on a cold restore the standing link's callback replaced the pending launch wake
+    /// while the archive opened, and the launch was then held as interval work.
+    func testColdRestoreKeepsItsLaunchWakeWhenTheStandingLinkReportsDuringArchiveOpen() async throws {
+        let services = AutomationSpy()
+        let h = try unreachableHarness(services)
+        defer { try? FileManager.default.removeItem(at: h.root) }
+        h.close()
+        h.clock.date += 10
+        let store = SyncJournalStore(directory: h.archiveRoot.deletingLastPathComponent(), policy: TestFilePolicy())
+        let work = BufferedWork()
+        let radio = FakeRadio()
+        let root = h.archiveRoot
+        let engine = SyncEngine(radio: radio, store: store, library: nil, work: work, openArchive: { available in
+            try KeeperArchive(root: root, protectedDataAvailable: available, policy: TestFilePolicy())
+        }, scheduler: h.scheduler, automation: AutoSyncScheduler(services: services))
+        defer { engine.library?.archive.close() }
+        work.hold = true
+        engine.launch()
+        XCTAssertEqual(radio.standing, device)
+        // State restoration hands back the link iOS reconnected while Keeper was not running.
+        radio.onConnection?(device, .adopted)
+        XCTAssertTrue(radio.lookups.isEmpty)
+        work.drain()
+        XCTAssertEqual(radio.lookups, [device])
+        XCTAssertEqual(engine.phase, .finding)
+    }
+
+    /// A return reported while a refresh waits for the archive outlives that refresh's expiration.
+    func testReturnDuringAnExpiredRefreshRunsOnceTheArchiveOpens() async throws {
+        let services = AutomationSpy()
+        let h = try unreachableHarness(services)
+        defer { try? FileManager.default.removeItem(at: h.root) }
+        h.close()
+        h.clock.date += 10
+        let store = SyncJournalStore(directory: h.archiveRoot.deletingLastPathComponent(), policy: TestFilePolicy())
+        let work = BufferedWork()
+        let radio = FakeRadio()
+        let root = h.archiveRoot
+        let engine = SyncEngine(radio: radio, store: store, library: nil, work: work, openArchive: { available in
+            try KeeperArchive(root: root, protectedDataAvailable: available, policy: TestFilePolicy())
+        }, scheduler: h.scheduler, automation: AutoSyncScheduler(services: services))
+        defer { engine.library?.archive.close() }
+        work.hold = true
+        var completions: [Bool] = []
+        engine.backgroundRefresh { completions.append($0) }
+        XCTAssertTrue(completions.isEmpty)
+        radio.onConnection?(device, .connected)
+        engine.wakeAutomatic(.refresh)
+        engine.expireRefresh()
+        XCTAssertEqual(completions, [false])
+        XCTAssertTrue(radio.lookups.isEmpty)
+        work.drain()
+        XCTAssertEqual(radio.lookups, [device])
+        XCTAssertEqual(engine.phase, .finding)
+    }
+
+    /// Review finding: the connect timer also covers service discovery and notification setup. A physical
+    /// connection that never becomes ready was recorded as out of range, so it never backed off.
+    func testConfirmedConnectionWithoutGattReadinessIsARealFailure() async throws {
+        let services = AutomationSpy()
+        let h = try Harness(services: services)
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        h.engine.launch()
+        startSync(h, oldest: 1, newest: 1)
+        deliver(h, [1])
+        confirmStop(h)
+        h.clock.date += 3600
+        var completions: [Bool] = []
+        h.engine.backgroundRefresh { completions.append($0) }
+        h.radio.send(.found(device, "Synthetic"))
+        XCTAssertEqual(h.engine.phase, .connecting)
+        h.radio.link()
+        h.scheduler.fire()
+        XCTAssertEqual(h.engine.phase, .idle)
+        XCTAssertEqual(completions, [false])
+        XCTAssertEqual(h.engine.message, "The Pendant didn’t finish connecting.")
+        XCTAssertEqual(services.state.failures, 1)
+        XCTAssertEqual(services.state.retryAt, h.clock.date + 300)
+        XCTAssertNil(services.state.lastUnreachable)
+
+        // The same stall cut off by background time is a failure too.
+        h.clock.date = try XCTUnwrap(services.state.retryAt)
+        h.engine.wakeAutomatic(.refresh)
+        h.radio.send(.found(device, "Synthetic"))
+        h.radio.link()
+        h.background.expiration?()
+        XCTAssertEqual(h.engine.phase, .idle)
+        XCTAssertEqual(services.state.failures, 2)
+        XCTAssertEqual(services.state.retryAt, h.clock.date + 600)
+        XCTAssertNil(services.state.lastUnreachable)
+        XCTAssertEqual(h.radio.commands, [.status, .startBatch, .stopBatch, .status])
+    }
+
+    /// Review finding: with 10 s of background time left, the return callback expired before any search,
+    /// was recorded as out of range, and the connected standby link then stayed silent.
+    func testShortBackgroundBudgetKeepsTheReturnWakeInsteadOfCallingItUnreachable() async throws {
+        let services = AutomationSpy()
+        let h = try unreachableHarness(services)
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        let missed = h.clock.date
+        h.clock.date += 120
+        let lookups = h.radio.lookups.count
+        let timers = h.scheduler.timers.count
+        h.background.remainingBackgroundTime = 10
+        h.radio.onConnection?(device, .connected)
+        XCTAssertEqual(h.engine.phase, .idle)
+        XCTAssertEqual(h.radio.lookups.count, lookups)
+        XCTAssertEqual(h.scheduler.timers.count, timers, "No retry timer: the wake waits for the next execution")
+        XCTAssertNil(h.background.expiration, "The background assertion is released")
+        XCTAssertEqual(services.state.lastUnreachable, missed)
+        XCTAssertEqual(services.state.lastCheck, missed)
+        XCTAssertEqual(services.state.failures, 0)
+
+        // The next execution with time to search honors the return, here the in-process interval timer.
+        h.clock.date += 30
+        h.background.remainingBackgroundTime = 25
+        h.engine.wakeAutomatic(.interval)
+        XCTAssertEqual(h.engine.phase, .finding)
+        XCTAssertEqual(h.radio.lookups.count, lookups + 1)
+        h.radio.restore(device, state: .connected)
+        h.radio.send(.payload(status(oldest: 1, newest: 2, request: UInt32(h.radio.commands.count))))
+        XCTAssertEqual(h.engine.phase, .receiving)
+        deliver(h, [1, 2])
+        confirmStop(h)
+        XCTAssertEqual(services.state.lastAutomatic, h.clock.date)
+        XCTAssertNil(services.state.lastUnreachable)
+    }
+
+    /// Review finding: Bluetooth turned off during standby cleared the link silently, so the next
+    /// search timed out as "not in range" and never backed off.
+    func testBluetoothOffOrUnauthorizedIsARealProblemNotOutOfRange() async throws {
+        let services = AutomationSpy()
+        let h = try Harness(services: services)
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        h.engine.launch()
+        startSync(h, oldest: 1, newest: 1)
+        deliver(h, [1])
+        confirmStop(h)
+        let off = "Bluetooth is off or unavailable."
+        let permission = "Bluetooth permission is off for Pendant Keeper. Turn it on in Settings › Pendant Keeper."
+        h.radio.unavailable = off
+        h.clock.date += 3600
+        let lookups = h.radio.lookups.count
+        var completions: [Bool] = []
+        h.engine.backgroundRefresh { completions.append($0) }
+        XCTAssertEqual(h.engine.phase, .idle)
+        XCTAssertEqual(h.radio.lookups.count, lookups)
+        XCTAssertEqual(h.engine.message, off)
+        XCTAssertEqual(completions, [false])
+        XCTAssertEqual(services.state.failures, 1)
+        XCTAssertEqual(services.state.retryAt, h.clock.date + 300)
+        XCTAssertNil(services.state.lastUnreachable)
+
+        // Permission revoked while a search waits: its timeout is not out of range either.
+        h.radio.unavailable = nil
+        h.clock.date = try XCTUnwrap(services.state.retryAt)
+        h.engine.wakeAutomatic(.refresh)
+        XCTAssertEqual(h.engine.phase, .finding)
+        h.radio.unavailable = permission
+        h.scheduler.fire()
+        XCTAssertEqual(h.engine.phase, .idle)
+        XCTAssertEqual(h.engine.message, permission)
+        XCTAssertEqual(services.state.failures, 2)
+        XCTAssertNil(services.state.lastUnreachable)
+    }
+
+    func testRadioPowerProblemsAreSettledStatesOnly() async {
+        XCTAssertEqual(KeeperRadioPower.unauthorized.problem, KeeperRadioPower.permissionOff)
+        XCTAssertEqual(KeeperRadioPower.poweredOff.problem, KeeperRadioPower.off)
+        XCTAssertEqual(KeeperRadioPower.unsupported.problem, KeeperRadioPower.off)
+        for transient in [KeeperRadioPower.unknown, .resetting, .poweredOn] { XCTAssertNil(transient.problem) }
     }
 
     func testChargingAndOptionalDailyAudioSummaryCountOnlyNewAudio() async throws {
