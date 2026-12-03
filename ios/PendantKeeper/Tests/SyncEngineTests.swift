@@ -3219,7 +3219,6 @@ final class StorageSyncIntegrationTests: XCTestCase, @unchecked Sendable {
         }
     }
 }
-#endif
 
 // Review findings on PR #13 (owner paths): a queued Sync now must not wait for automatic spacing, and an
 // owner-dispatched reconciliation spends pending wakes like an automatic one.
@@ -3304,3 +3303,4 @@ final class OwnerWakeConsumptionTests: XCTestCase, @unchecked Sendable {
         }
     }
 }
+#endif
