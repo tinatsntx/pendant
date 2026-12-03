@@ -378,15 +378,25 @@ final class KeeperBluetooth: NSObject, KeeperRadio, @preconcurrency CBCentralMan
         }
         guard target === p else { return }
         clear()
+        let reason = error.map { $0 as NSError }
         if watching == p.identifier && !closing && central.state == .poweredOn {
             returnedAfterLoss = true
-            target = p
-            p.delegate = self
-            // Leave a pending connection in CoreBluetooth even when this process is suspended.
-            if !reconnecting {
+            switch KeeperStandbyLoss.decide(failed: failed, reconnecting: reconnecting, domain: reason?.domain,
+                                            code: reason?.code, detail: reason?.localizedDescription) {
+            case .awaitSystem:
+                target = p
+                p.delegate = self
+            case .reconnect(let delay):
+                target = p
+                p.delegate = self
+                // Leave a pending connection in CoreBluetooth even when this process is suspended.
                 var options: [String: Any] = [CBConnectPeripheralOptionEnableAutoReconnect: true]
-                if failed { options[CBConnectPeripheralOptionStartDelayKey] = 5 }
+                if let delay { options[CBConnectPeripheralOptionStartDelayKey] = delay }
                 central.connect(p, options: options)
+            case .report(let detail):
+                // No reissue: a pairing or encryption fault would fail again at once. `watching` stays set, so
+                // re-arming standby for this recorder changes nothing until the next attempt's search clears it.
+                onConnection?(p.identifier, .failed(detail))
             }
         } else if reconnecting {
             // A promoted standby may still have system reconnect enabled. Fence off
@@ -396,11 +406,9 @@ final class KeeperBluetooth: NSObject, KeeperRadio, @preconcurrency CBCentralMan
             event?(.disconnected(nil))
         } else if failed && !closing {
             // Keep the reason: a connection timeout means the recorder never answered, which is not a fault.
-            let reason = error.map { $0 as NSError }
             switch KeeperConnectFailure(domain: reason?.domain, code: reason?.code) {
             case .unreachable: event?(.unreachable("The Pendant didn’t answer the connection request."))
-            case .problem:
-                event?(.failed("Could not connect to the Pendant." + (reason.map { " (\($0.localizedDescription))" } ?? "")))
+            case .problem: event?(.failed(KeeperConnectFailure.message(reason?.localizedDescription)))
             }
         } else {
             event?(.disconnected(nil))

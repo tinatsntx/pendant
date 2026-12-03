@@ -61,9 +61,14 @@ enum KeeperConnectFailure: Equatable {
     init(domain: String?, code: Int?) {
         self = domain == Self.coreBluetoothDomain && code == Self.connectionTimeout ? .unreachable : .problem
     }
+
+    /// What the owner sees for a `problem`, with the system's description when there is one.
+    static func message(_ detail: String?) -> String {
+        "Could not connect to the Pendant." + (detail.map { " (\($0))" } ?? "")
+    }
 }
 
-/// How the standing connection to the saved recorder became ready.
+/// What the standing connection to the saved recorder reported.
 enum KeeperStandbyLink: Equatable {
     /// The link was already connected when standby was armed. Nothing changed in range.
     case adopted
@@ -71,6 +76,32 @@ enum KeeperStandbyLink: Equatable {
     case connected
     /// A pending standby connect completed after this standby lost the link.
     case returned
+    /// The system refused the standing connect for a reason range does not explain, such as pairing or
+    /// encryption. The radio leaves that connect down until the next attempt's search.
+    case failed(String)
+}
+
+/// What the standing connection does when CoreBluetooth drops its link or ends its pending connect.
+enum KeeperStandbyLoss: Equatable {
+    /// The system is already reconnecting. Issuing another connect would duplicate it.
+    case awaitSystem
+    /// Issue the standing connect again, starting after `delay` seconds when set.
+    case reconnect(delay: Double?)
+    /// A real fault, such as pairing or encryption. Report it and do not reissue the connect. The same fault
+    /// would fail again at once, so it waits for the next attempt, which the engine holds until its backoff ends.
+    case report(String)
+
+    /// A failed standing connect that only timed out starts its next request after this delay.
+    static let unreachableDelay: Double = 5
+
+    /// `failed` is `didFailToConnect`. Otherwise the established link disconnected.
+    static func decide(failed: Bool, reconnecting: Bool, domain: String?, code: Int?, detail: String?) -> Self {
+        guard failed else { return reconnecting ? .awaitSystem : .reconnect(delay: nil) }
+        switch KeeperConnectFailure(domain: domain, code: code) {
+        case .unreachable: return .reconnect(delay: unreachableDelay)
+        case .problem: return .report(KeeperConnectFailure.message(detail))
+        }
+    }
 }
 
 /// The central's power state, as far as automatic sync needs it.

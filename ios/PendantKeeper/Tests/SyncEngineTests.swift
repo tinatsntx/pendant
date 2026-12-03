@@ -2350,6 +2350,85 @@ final class AutoSyncTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(KeeperConnectFailure(domain: nil, code: nil), .problem)
     }
 
+    /// Review finding (PR 10 round 3, P2): after an out-of-range check, four CBErrorDomain code-14 `didFailToConnect`
+    /// callbacks on the standing reconnect each reissued the connect after 5 s and never reached the scheduler.
+    /// Only a connection timeout keeps the standing connect armed. A real fault is reported and not reissued.
+    func testStandingReconnectReissuesOnlyForATimeoutAndReportsRealFaults() async {
+        func failed(_ domain: String?, _ code: Int?, _ detail: String? = nil) -> KeeperStandbyLoss {
+            .decide(failed: true, reconnecting: false, domain: domain, code: code, detail: detail)
+        }
+        XCTAssertEqual(failed("CBErrorDomain", 6, "The connection has timed out."), .reconnect(delay: 5))
+        XCTAssertEqual(failed("CBErrorDomain", 14, "Peer removed pairing information."),
+                       .report("Could not connect to the Pendant. (Peer removed pairing information.)"))
+        for code in [0, 3, 5, 7, 10, 12, 15, 16] {
+            XCTAssertEqual(failed("CBErrorDomain", code), .report("Could not connect to the Pendant."), "CBError \(code)")
+        }
+        for code in [5, 6, 15] { XCTAssertEqual(failed("CBATTErrorDomain", code), .report(KeeperConnectFailure.message(nil))) }
+        XCTAssertEqual(failed(nil, nil), .report("Could not connect to the Pendant."))
+        // An established standing link that drops is unchanged: reconnect at once, or leave the system's reconnect.
+        XCTAssertEqual(KeeperStandbyLoss.decide(failed: false, reconnecting: false, domain: "CBErrorDomain", code: 14, detail: nil),
+                       .reconnect(delay: nil))
+        XCTAssertEqual(KeeperStandbyLoss.decide(failed: false, reconnecting: true, domain: nil, code: nil, detail: nil), .awaitSystem)
+    }
+
+    /// Review finding (PR 10 round 3, P2): pairing failures on the standing reconnect left zero failures, no retry
+    /// and the stale not-in-range marker. The engine now treats them as a real failure, once per backoff window.
+    func testPairingFaultOnTheStandingReconnectBacksOffOnceAndWaitsForTheRetry() async throws {
+        let services = AutomationSpy()
+        let h = try unreachableHarness(services)
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        XCTAssertEqual(h.engine.message, SyncEngine.notInRange)
+        let reason = KeeperConnectFailure.message("Peer removed pairing information.")
+        h.clock.date += 5
+        let lookups = h.radio.lookups.count
+        h.radio.onConnection?(device, .failed(reason))
+        XCTAssertEqual(h.engine.phase, .idle)
+        XCTAssertEqual(h.radio.lookups.count, lookups)
+        XCTAssertEqual(h.engine.message, reason)
+        XCTAssertEqual(services.state.failures, 1)
+        let retry = h.clock.date + 300
+        XCTAssertEqual(services.state.retryAt, retry)
+        XCTAssertNil(services.state.lastUnreachable)
+        XCTAssertEqual(h.radio.standing, device)
+        XCTAssertEqual(h.scheduler.live?.seconds, 300, "The next check is timed for the retry")
+
+        // The reviewer's four repeats, while that retry is pending, add no delay and start nothing.
+        for _ in 0..<4 {
+            h.clock.date += 5
+            h.radio.onConnection?(device, .failed(reason))
+        }
+        XCTAssertEqual(services.state.failures, 1)
+        XCTAssertEqual(services.state.retryAt, retry)
+        XCTAssertEqual(h.radio.lookups.count, lookups)
+        XCTAssertFalse(services.notifications.contains(.failures))
+        // A return before the retry is held by the backoff.
+        h.radio.onConnection?(device, .returned)
+        XCTAssertEqual(h.engine.phase, .idle)
+        XCTAssertEqual(h.radio.lookups.count, lookups)
+
+        // The retry starts the next attempt. Its own pairing error counts, and a standing fault during the new
+        // retry does not count again.
+        h.clock.date = retry
+        h.scheduler.fire()
+        XCTAssertEqual(h.engine.phase, .finding)
+        XCTAssertEqual(h.radio.lookups.count, lookups + 1)
+        h.radio.send(.found(device, "Synthetic"))
+        h.radio.send(.failed(reason))
+        XCTAssertEqual(h.engine.phase, .idle)
+        XCTAssertEqual(services.state.failures, 2)
+        XCTAssertEqual(services.state.retryAt, h.clock.date + 600)
+        h.clock.date += 5
+        h.radio.onConnection?(device, .failed(reason))
+        XCTAssertEqual(services.state.failures, 2)
+        XCTAssertEqual(services.state.retryAt, h.clock.date - 5 + 600)
+
+        // Once that retry has passed, a fault counts again.
+        h.clock.date += 600
+        h.radio.onConnection?(device, .failed(reason))
+        XCTAssertEqual(services.state.failures, 3)
+        XCTAssertEqual(services.state.retryAt, h.clock.date + 1200)
+    }
+
     /// Review finding (round 3): a system connection timeout before `.linked` recorded a failure, scheduled a
     /// five-minute retry, and held the recorder's return one second later.
     func testSystemConnectionTimeoutBeforeTheLinkIsOutOfRange() async throws {
@@ -2979,6 +3058,57 @@ final class StorageSyncIntegrationTests: XCTestCase, @unchecked Sendable {
         let evidence = try FileManager.default.contentsOfDirectory(at: f.h.archiveRoot.appending(path: "unverified"),
                                                                    includingPropertiesForKeys: nil)
         XCTAssertTrue(try evidence.contains { try Data(contentsOf: $0) == unexpected })
+    }
+
+    /// Review finding (PR 10 round 3, P2): with a storage request pending, a 12 s grant started a reconciliation
+    /// search with about 1 s to look, and a 10 s grant started none, yet both pushed the next reconciliation five
+    /// minutes out. The recorder's return a second later, with 30 s granted, then started nothing.
+    func testShortGrantDefersReconciliationWithoutPushingItBack() async throws {
+        for grant: Double in [12, 10, 15.9999] {
+            let f = try StorageSyncFixture()
+            defer { f.h.close(); try? FileManager.default.removeItem(at: f.h.root) }
+            let h = f.h
+            try await f.initialSync()
+            let request = try await f.reachPrewrite(oldest: 1, trial: true)
+            h.radio.send(.statusWritten(request))
+            f.reply(oldest: 1)
+            try await f.until("pending request") { h.engine.storagePending }
+            h.radio.drop()
+            try await f.until("storage job relinquished the connection") { h.engine.canSync || h.engine.phase == .finding }
+            if h.engine.phase == .finding { h.engine.backgroundTimeExpiring() }
+            XCTAssertEqual(h.engine.phase, .idle)
+            XCTAssertTrue(h.engine.storagePending)
+            XCTAssertEqual(h.radio.standing, device)
+
+            h.clock.date += 301
+            h.background.remainingBackgroundTime = grant
+            let writes = f.writes
+            let lookups = h.radio.lookups.count
+            h.engine.backgroundRefresh { _ in }
+            XCTAssertEqual(h.radio.lookups.count, lookups, "\(grant) s leaves under five seconds to search")
+            XCTAssertEqual(h.engine.phase, .idle)
+            XCTAssertNil(h.background.expiration, "The background assertion is released")
+
+            // The return a second later, with time to search, checks the original recorder before any sync.
+            h.clock.date += 1
+            h.background.remainingBackgroundTime = 30
+            h.radio.onConnection?(device, .returned)
+            XCTAssertEqual(h.radio.lookups.count, lookups + 1, "\(grant)")
+            XCTAssertEqual(h.engine.phase, .finding)
+            XCTAssertEqual(h.radio.lookups.last, device)
+            XCTAssertEqual(h.radio.freshLookups.last, true, "A reconciliation search, not a sync")
+            XCTAssertEqual(h.engine.message, "Checking the previous storage-free request…")
+            XCTAssertEqual(h.scheduler.live?.seconds, 19, "The deadline uses the same single reading")
+
+            // That search runs out of time. The five-minute spacing applies only now that one has started.
+            h.scheduler.fire()
+            XCTAssertEqual(h.engine.phase, .idle)
+            h.clock.date += 1
+            h.engine.wakeAutomatic(.reconnect)
+            XCTAssertEqual(h.radio.lookups.count, lookups + 1)
+            XCTAssertEqual(f.writes, writes)
+            XCTAssertTrue(h.engine.storagePending)
+        }
     }
 }
 #endif

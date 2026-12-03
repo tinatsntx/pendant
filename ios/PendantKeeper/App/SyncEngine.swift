@@ -411,7 +411,17 @@ final class SyncEngine {
                 ?? wakes.first else { return }
         if activeFreeingJobs > 0 || maintainingStorage { pendingWakes = wakes; return }
         if storagePending, !recoveryNeeded {
-            if !isBusy, nextReconciliation.map({ $0 <= now() }) ?? true { _ = requestReconciliation() }
+            // Reconciliation stays ahead of any sync. A wake with too little time to search keeps itself and the
+            // reconciliation schedule, so the next wake with enough time, such as the recorder's return, checks.
+            guard !isBusy, nextReconciliation.map({ $0 <= now() }) ?? true else { return }
+            reconciliationRequested = true
+            switch beginReconciliationIfReady() {
+            case .deferred: pendingWakes = wakes
+            case .started:
+                // The search is dispatched with its grant, so the wakes are spent on it.
+                pendingWakes = []
+            case .unavailable: break
+            }
             return
         }
         guard let automation, launched else { return }
@@ -472,6 +482,7 @@ final class SyncEngine {
         let id = enabled && journalProblem == nil ? original : nil
         radio.standby(id) { [weak self] recorder, link in
             guard let self, recorder == id else { return }
+            if case let .failed(reason) = link { self.standbyFailed(reason); return }
             // Re-arming after an unreachable attempt clears the radio's loss flag. A pending connect that then
             // completes is still the recorder's return, however soon, and the idle link gives no later wake.
             // A link that was already up when re-armed is not a return, so it cannot restart the attempt.
@@ -484,6 +495,18 @@ final class SyncEngine {
         autoTimer = scheduler.after(max(1, date.timeIntervalSince(now()))) { [weak self] in
             self?.wakeAutomatic(.interval)
         }
+    }
+
+    /// A pairing, encryption or other real fault on the standing connect. It is not out of range: it backs off,
+    /// says why, and clears the not-in-range marker. The radio does not reissue that connect, and re-arming
+    /// standby for the same recorder leaves it down, so only the next attempt reconnects, after the retry.
+    private func standbyFailed(_ reason: String) {
+        guard let automation, automation.state.enabled, phase == .idle else { return }
+        // Recovery instructions take precedence over a connection error.
+        if !recoveryNeeded { message = reason }
+        automation.standbyFailed(now: now())
+        // Time the next check for the retry.
+        configureAutomation()
     }
 
     func setProtectedDataAvailable(_ available: Bool,
@@ -561,7 +584,7 @@ final class SyncEngine {
             self.diskFull = state == .faulted(.diskFull)
             if self.phase == .idle {
                 guard self.activeFreeingJobs == 0 else { return }
-                if self.reconciliationRequested && self.beginReconciliationIfReady() { return }
+                if self.reconciliationRequested && self.beginReconciliationIfReady() == .started { return }
                 self.startDueMaintenance()
                 if self.maintainingStorage { return }
                 if !self.pendingWakes.isEmpty, self.automaticArchiveReady {
@@ -796,15 +819,26 @@ final class SyncEngine {
         return true
     }
 
-    private func beginReconciliationIfReady() -> Bool {
+    private enum ReconciliationStart {
+        case started
+        /// Too little background time to search. The request and the reconciliation schedule are unchanged.
+        case deferred
+        /// Not possible now, such as while the archive is unavailable. The request waits.
+        case unavailable
+    }
+
+    private func beginReconciliationIfReady() -> ReconciliationStart {
         guard phase == .idle, activeFreeingJobs == 0, !maintainingStorage, storagePending, freeingAvailable, !recoveryNeeded, journalProblem == nil, archiveReady,
               protectedDataAvailable, !exporting, let scope = freeing?.pendingScope,
-              UUID(uuidString: scope.device) != nil else { return false }
+              UUID(uuidString: scope.device) != nil else { return .unavailable }
+        // The same minimum search window as an automatic sync, from a single reading. A search that expires
+        // before it can find the link says nothing, and it must not push back the next reconciliation.
+        guard let grant = backgroundGrant() else { return .deferred }
         reconciliationRequested = false
         nextReconciliation = now().addingTimeInterval(300)
         automaticCleanupUsed = false
-        begin(.reconcile)
-        return true
+        begin(.reconcile, grant: grant)
+        return .started
     }
 
     private func reserve(_ scope: PageScope) -> KeeperFreeingConnection {

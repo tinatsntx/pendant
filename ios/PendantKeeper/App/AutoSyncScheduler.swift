@@ -170,6 +170,17 @@ final class AutoSyncScheduler {
         alert(.failures, active: next.failures > 3)
     }
 
+    /// The standing connect hit a fault that range does not explain, such as pairing. It counts as a failure, but
+    /// only once per backoff window. The radio leaves that connect down until the next attempt, and the attempt
+    /// waits for the retry. A fault after that attempt, while its retry is pending, adds no further delay.
+    func standbyFailed(now: Date) {
+        if let retry = state.retryAt, retry > now {
+            if state.lastUnreachable != nil { state.lastUnreachable = nil }
+            return
+        }
+        failed(now: now)
+    }
+
     func deferredForNewPages(now: Date) {
         var next = state
         next.lastCheck = now
