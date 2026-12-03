@@ -57,7 +57,7 @@ final class StubServer: @unchecked Sendable {
         StubURLProtocol.register(self)
     }
 
-    deinit { StubURLProtocol.unregister(host) }
+    deinit { StubURLProtocol.unregister(host, ifStill: ObjectIdentifier(self)) }
 
     var requests: [StubRequest] { locked { _requests } }
     /// Loads the client stopped before they finished, such as on cancel.
@@ -82,13 +82,27 @@ final class StubServer: @unchecked Sendable {
 /// A URL protocol that answers from `StubServer`s and never touches the network. A request for a
 /// host with no server fails, and is recorded so tests can assert that nothing reached it.
 final class StubURLProtocol: URLProtocol, @unchecked Sendable {
-    nonisolated(unsafe) private static var servers: [String: StubServer] = [:]
     nonisolated(unsafe) private static var _strayHosts: [String] = []
     private static let lock = NSLock()
 
-    static func register(_ server: StubServer) { lock.lock(); servers[server.host] = server; lock.unlock() }
-    static func unregister(_ host: String) { lock.lock(); servers[host] = nil; lock.unlock() }
-    static func server(_ host: String) -> StubServer? { lock.lock(); defer { lock.unlock() }; return servers[host] }
+    /// The table holds servers weakly: a server's own deinit removes it, and no server is ever
+    /// released while the lock is held (its deinit takes the lock again).
+    nonisolated(unsafe) private static var registered: [String: WeakServer] = [:]
+    private struct WeakServer { weak var server: StubServer? }
+
+    static func register(_ server: StubServer) { lock.lock(); registered[server.host] = WeakServer(server: server); lock.unlock() }
+    /// Removes the host only while it still names this server, so a later server for the same host stays.
+    static func unregister(_ host: String, ifStill id: ObjectIdentifier) {
+        lock.lock()
+        defer { lock.unlock() }
+        if let current = registered[host], current.server.map(ObjectIdentifier.init) ?? id == id { registered[host] = nil }
+    }
+    static func server(_ host: String) -> StubServer? {
+        lock.lock()
+        let server = registered[host]?.server
+        lock.unlock()
+        return server
+    }
     static func recordStray(_ host: String) { lock.lock(); _strayHosts.append(host); lock.unlock() }
     static func strayRequests(to host: String) -> Int { lock.lock(); defer { lock.unlock() }; return _strayHosts.filter { $0 == host }.count }
 
@@ -208,6 +222,11 @@ final class Recorder<T: Sendable>: @unchecked Sendable {
     private var _values: [T] = []
     func append(_ value: T) { lock.lock(); _values.append(value); lock.unlock() }
     var values: [T] { lock.lock(); defer { lock.unlock() }; return _values }
+}
+
+/// The origin of `https://host` (or another scheme and port), for saving a test key.
+func origin(_ host: String, scheme: String = "https", port: Int? = nil) throws -> KeyOrigin {
+    try #require(KeyOrigin("\(scheme)://\(host)\(port.map { ":\($0)" } ?? "")"))
 }
 
 /// A unique host per test.

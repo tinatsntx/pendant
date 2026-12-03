@@ -29,6 +29,7 @@ public struct ProviderSetup: Sendable {
         var status: Int?
         do {
             let response = try await transport.open(wire, purpose: .setup(background: background))
+            defer { response.cancel() }
             status = response.status
             let body = await response.collect(limit: 4 << 20)
             guard (200..<300).contains(response.status) else {
@@ -62,6 +63,8 @@ public struct ProviderSetup: Sendable {
 
     /// Streams the fixed test prompt from one model, from a tap in AI settings. It passes the gate as
     /// setup, reserves its worst-case cost under the budget like any request, and is logged as setup.
+    /// Like every setup request, each attempt and retry first checks that the app is still in the
+    /// foreground (`TransportEnvironment.inForeground`), so none starts after it moves away.
     /// The model's reply is returned for the screen; it is never logged.
     public func testPrompt(_ spec: ProviderSpec, model: String, maxOutputTokens: Int = 64) -> AsyncThrowingStream<ModelEvent, Error> {
         let wire: NetworkModelProvider.Wire

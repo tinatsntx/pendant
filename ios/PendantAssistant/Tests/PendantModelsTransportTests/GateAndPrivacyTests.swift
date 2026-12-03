@@ -7,10 +7,11 @@ import Testing
 @Suite struct OutboundGateTransportTests {
     private func refused(_ request: ModelRequest, policies: [Feature: FeaturePolicy] = [.ask: FeaturePolicy(allowCloud: true)],
                          marks: any PrivacyMarks = FixedPrivacyMarks(privateIDs: []), spec: ((String) throws -> ProviderSpec)? = nil,
-                         saveKeyFor keyHost: String? = nil, budget: Double? = 10) async throws -> (Error?, Rig) {
+                         saveKeyFor keyOrigin: String? = nil, budget: Double? = 10) async throws -> (Error?, Rig) {
         let host = uniqueHost()
         let rig = Rig(host: host, replies: [.sse(try fixture("anthropic-text.sse"))], policies: policies, marks: marks, budget: budget)
-        try rig.credentials.save(try #require(APIKey(syntheticKey)), provider: "anthropic", host: keyHost ?? host,
+        let savedFor = try #require(KeyOrigin(keyOrigin.map { $0.replacingOccurrences(of: "{host}", with: host) } ?? "https://\(host)"))
+        try rig.credentials.save(try #require(APIKey(syntheticKey)), provider: "anthropic", origin: savedFor,
                                  accessibility: .whenUnlockedThisDeviceOnly)
         let providerSpec = try spec?(host) ?? anthropicSpec(host: host)
         let (_, error) = await drain(rig.provider(providerSpec).send(request))
@@ -75,7 +76,7 @@ import Testing
     }
 
     @Test func aKeySavedForAnotherHostIsNeverSent() async throws {
-        let (error, rig) = try await refused(askRequest(), saveKeyFor: "api.anthropic.com")
+        let (error, rig) = try await refused(askRequest(), saveKeyFor: "https://api.anthropic.com")
         #expect(error as? ModelError == .blocked(.keyNotForHost))
         #expect(rig.server.requests.isEmpty)
     }
@@ -118,7 +119,7 @@ import Testing
             .json(400, #"{"type":"error","error":{"type":"invalid_request_error","message":"echo: \#(markerPrompt)"}}"#),
             .sse(try fixture("anthropic-error.sse")),
         ])
-        try rig.credentials.save(try #require(APIKey(syntheticKey)), provider: "anthropic", host: host, accessibility: .whenUnlockedThisDeviceOnly)
+        try rig.credentials.save(try #require(APIKey(syntheticKey)), provider: "anthropic", origin: try origin(host), accessibility: .whenUnlockedThisDeviceOnly)
         let provider = rig.provider(try anthropicSpec(host: host))
         _ = await drain(provider.send(askRequest()))
         _ = await drain(provider.send(askRequest()))

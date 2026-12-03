@@ -45,12 +45,15 @@ public struct WireRequest: Sendable, Equatable {
     public var path: String
     public var headers: [String: String]
     public var body: Data?
+    /// The output cap the body sends, for a model request. The ledger reserves for exactly this.
+    public var outputCap: Int?
 
-    public init(method: Method, path: String, headers: [String: String] = [:], body: Data? = nil) {
+    public init(method: Method, path: String, headers: [String: String] = [:], body: Data? = nil, outputCap: Int? = nil) {
         self.method = method
         self.path = path
         self.headers = headers
         self.body = body
+        self.outputCap = outputCap
     }
 }
 
@@ -113,14 +116,27 @@ public enum ProviderErrors {
     /// `retry-after` as seconds or an HTTP date.
     public static func retryAfter(_ header: String?, now: Date = Date()) -> TimeInterval? {
         guard let header = header?.trimmingCharacters(in: .whitespaces), !header.isEmpty else { return nil }
-        if let seconds = Double(header), seconds.isFinite, seconds >= 0 { return seconds }
+        if let seconds = Double(header), seconds.isFinite, seconds >= 0 { return min(seconds, maximumRetryAfter) }
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.timeZone = TimeZone(identifier: "GMT")
         formatter.dateFormat = "EEE, dd MMM yyyy HH:mm:ss zzz"
         guard let date = formatter.date(from: header) else { return nil }
-        return max(0, date.timeIntervalSince(now))
+        return min(max(0, date.timeIntervalSince(now)), maximumRetryAfter)
     }
+
+    /// "in 30 seconds", "in 5 minutes", "in 2 hours", for a wait of any size: never traps.
+    public static func waitDescription(_ seconds: TimeInterval) -> String {
+        let clamped = seconds.isFinite ? min(max(seconds, 0), maximumRetryAfter) : maximumRetryAfter
+        let whole = Int(clamped.rounded(.up))
+        if whole < 120 { return "in \(whole) second\(whole == 1 ? "" : "s")" }
+        if whole < 7_200 { return "in \((whole + 59) / 60) minutes" }
+        return "in \((whole + 3_599) / 3_600) hours"
+    }
+
+    /// The longest `retry-after` Keeper keeps: a day. Anything larger is clamped, so a hostile value
+    /// cannot overflow a conversion later.
+    public static let maximumRetryAfter: TimeInterval = 86_400
 }
 
 /// Model-list parsing shared by both wire formats.

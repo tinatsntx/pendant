@@ -21,12 +21,18 @@ public struct TransportEnvironment: Sendable {
     /// The longest `retry-after` Keeper waits in the foreground. A longer one fails at once with
     /// `rateLimited(retryAfter:)`, so the screen can say when to try again.
     public var maximumRetryDelay: TimeInterval
+    /// Whether the app is in the foreground right now. It is read again before every attempt,
+    /// retries included: a request that started in the foreground but whose app has since moved to
+    /// the background is checked by the gate as a background request, so setup stops and a feature
+    /// without background use is refused, and no retry starts in the background.
+    public var inForeground: @Sendable () async -> Bool
 
     public init(credentials: any CredentialStore, ledger: UsageLedger, activity: ActivityLog, gate: OutboundGate,
                 session: SessionOptions = SessionOptions(),
                 budget: @escaping @Sendable (String) async -> (limit: Double?, overridden: Bool),
-                sleep: @escaping @Sendable (TimeInterval) async throws -> Void = { try await Task.sleep(nanoseconds: UInt64(max(0, $0) * 1_000_000_000)) },
-                now: @escaping @Sendable () -> Date = { Date() }, maximumRetryDelay: TimeInterval = 20) {
+                sleep: @escaping @Sendable (TimeInterval) async throws -> Void = { try await Task.sleep(nanoseconds: UInt64(min(max(0, $0), 86_400) * 1_000_000_000)) },
+                now: @escaping @Sendable () -> Date = { Date() }, maximumRetryDelay: TimeInterval = 20,
+                inForeground: @escaping @Sendable () async -> Bool = { true }) {
         self.credentials = credentials
         self.ledger = ledger
         self.activity = activity
@@ -36,6 +42,7 @@ public struct TransportEnvironment: Sendable {
         self.sleep = sleep
         self.now = now
         self.maximumRetryDelay = maximumRetryDelay
+        self.inForeground = inForeground
     }
 }
 
@@ -112,18 +119,8 @@ public struct NetworkModelProvider: ModelProvider {
             await transport.record(log, outcome: .blocked(refusal))
             throw ModelError.blocked(refusal)
         }
-        let model = spec.model(request.model)
-        let budget = await environment.budget(spec.id)
-        let reservation: UsageLedger.Reservation
-        do {
-            reservation = try await environment.ledger.reserve(
-                provider: spec.id, locality: spec.locality, price: model?.price, budget: budget.limit, overridden: budget.overridden,
-                inputTokens: UsageLedger.inputTokenCeiling(request), maxOutputTokens: request.maxOutputTokens)
-        } catch let error as ModelError {
-            await transport.record(log, outcome: error == .overBudget ? .overBudget : .failed(AILog.ErrorKind(error), httpStatus: nil))
-            throw error
-        }
 
+        // The body is built before the reservation, which is for exactly the output cap it sends.
         let wireRequest: WireRequest
         let headers = spec.headers
         var decoder: any ModelStreamDecoder
@@ -135,6 +132,28 @@ public struct NetworkModelProvider: ModelProvider {
             wireRequest = OpenAIChatWire.chatRequest(request, headers: headers, maxTokensField: spec.maxTokensField)
             decoder = OpenAIStreamDecoder()
         }
+        guard let outputCap = wireRequest.outputCap else {
+            await transport.record(log, outcome: .failed(.notConfigured, httpStatus: nil))
+            throw ModelError.notConfigured
+        }
+
+        let model = spec.model(request.model)
+        let budget = await environment.budget(spec.id)
+        let reservation: UsageLedger.Reservation
+        do {
+            reservation = try await environment.ledger.reserve(
+                provider: spec.id, locality: spec.locality, price: model?.price, budget: budget.limit, overridden: budget.overridden,
+                inputTokens: UsageLedger.inputTokenCeiling(request), maxOutputTokens: outputCap)
+        } catch let error as ModelError {
+            let outcome: ActivityEntry.Outcome
+            switch error {
+            case .overBudget: outcome = .overBudget
+            case .blocked(let refusal): outcome = .blocked(refusal)
+            default: outcome = .failed(AILog.ErrorKind(error), httpStatus: nil)
+            }
+            await transport.record(log, outcome: outcome)
+            throw error
+        }
 
         let attempts = 1 + (request.background ? 0 : Self.foregroundRetries)
         var lastStatus: Int?
@@ -144,13 +163,17 @@ public struct NetworkModelProvider: ModelProvider {
                 log.time = environment.now()
                 try Task.checkCancellation()
                 let response = try await transport.open(wireRequest, purpose: purpose)
+                // Every way out of this attempt, error or not, stops the response.
+                defer { response.cancel() }
                 lastStatus = response.status
                 guard (200..<300).contains(response.status) else {
                     let body = await response.collect()
                     let retryAfter = ProviderErrors.retryAfter(response.header("retry-after"), now: environment.now())
                     let error = ProviderErrors.error(status: response.status, retryAfter: retryAfter, body: body)
                     let delay = retryAfter ?? Double(1 << (attempt - 1))
-                    if attempt < attempts, Self.retryableStatuses.contains(response.status), delay <= environment.maximumRetryDelay {
+                    // Retries run only while the app is in the foreground, read live each time.
+                    if attempt < attempts, Self.retryableStatuses.contains(response.status), delay <= environment.maximumRetryDelay,
+                       await environment.inForeground() {
                         await transport.record(log, outcome: .failed(AILog.ErrorKind(error), httpStatus: response.status))
                         AILog.notice(.transport, "retrying", .status(response.status), .count(attempt))
                         try await environment.sleep(delay)
@@ -180,9 +203,11 @@ public struct NetworkModelProvider: ModelProvider {
         }
     }
 
-    /// Parses the body as server-sent events and forwards model events as they arrive.
+    /// Parses the body as server-sent events and forwards model events as they arrive. The response
+    /// is stopped on every way out: the end, a parser or decoder error, or cancellation.
     private func stream(_ response: HTTPStreamResponse, decoder: inout any ModelStreamDecoder,
                         into continuation: AsyncThrowingStream<ModelEvent, Error>.Continuation) async throws -> StopReason {
+        defer { response.cancel() }
         var parser = ServerSentEventParser()
         var stop = StopReason.complete
         func forward(_ events: [ModelEvent]) {
@@ -204,7 +229,6 @@ public struct NetworkModelProvider: ModelProvider {
         } onCancel: {
             response.cancel()
         }
-        response.cancel()
         return stop
     }
 }
@@ -227,13 +251,25 @@ struct ProviderTransport: Sendable {
 
     func refusal(for model: String?, purpose: OutboundGate.Purpose) async -> OutboundRefusal? {
         guard let url = url(for: "") else { return .hostNotInConfig }
-        return await environment.gate.check(provider: spec, url: url, purpose: purpose)
+        return await environment.gate.check(provider: spec, url: url, purpose: await live(purpose))
     }
 
-    /// Checks the gate for this exact request, adds the key for this host, and opens it.
+    /// The purpose as it stands now: a request whose app has moved to the background counts as a
+    /// background request, whatever it was when it was made.
+    func live(_ purpose: OutboundGate.Purpose) async -> OutboundGate.Purpose {
+        guard await !environment.inForeground() else { return purpose }
+        switch purpose {
+        case .setup: return .setup(background: true)
+        case .feature(let feature, _, let sources): return .feature(feature, background: true, sources: sources)
+        }
+    }
+
+    /// Checks the gate for this exact request, adds the key saved for this exact origin, and opens it.
     func open(_ wire: WireRequest, purpose: OutboundGate.Purpose) async throws -> HTTPStreamResponse {
-        guard let url = url(for: wire.path), let host = HostLocality.host(of: url) else { throw ModelError.blocked(.hostNotInConfig) }
-        if let refusal = await environment.gate.check(provider: spec, url: url, purpose: purpose) { throw ModelError.blocked(refusal) }
+        guard let url = url(for: wire.path), let origin = KeyOrigin(url: url) else { throw ModelError.blocked(.hostNotInConfig) }
+        if let refusal = await environment.gate.check(provider: spec, url: url, purpose: await live(purpose)) {
+            throw ModelError.blocked(refusal)
+        }
         var request = URLRequest(url: url)
         request.httpMethod = wire.method.rawValue
         request.httpShouldHandleCookies = false
@@ -244,12 +280,14 @@ struct ProviderTransport: Sendable {
         if spec.auth != .none {
             let key: APIKey?
             do {
-                key = try environment.credentials.key(provider: spec.id, host: host)
+                // The origin of the address this request goes to, not of the config: a key entered for
+                // another scheme, host or port is never sent.
+                key = try environment.credentials.key(provider: spec.id, origin: origin)
             } catch {
                 throw ModelError.notConfigured
             }
             guard let key else {
-                if case .savedForOtherHost = (try? environment.credentials.status(provider: spec.id, host: host)) ?? .none {
+                if case .savedForOtherOrigin = (try? environment.credentials.status(provider: spec.id, origin: origin)) ?? .none {
                     throw ModelError.blocked(.keyNotForHost)
                 }
                 throw ModelError.notConfigured

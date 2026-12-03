@@ -15,24 +15,34 @@ final class KeychainCredentialTests: XCTestCase {
         let provider = "anthropic"
         defer { try? store.remove(provider: provider) }
         let key = try XCTUnwrap(APIKey(syntheticKey))
+        let home = try XCTUnwrap(KeyOrigin("https://api.example.invalid"))
+        let other = try XCTUnwrap(KeyOrigin("https://api.example.invalid:8443"))
 
-        XCTAssertEqual(try store.status(provider: provider, host: "api.example.invalid"), KeyStatus.none)
-        try store.save(key, provider: provider, host: "api.example.invalid", accessibility: .whenUnlockedThisDeviceOnly)
-        XCTAssertEqual(try store.key(provider: provider, host: "api.example.invalid"), key)
-        XCTAssertEqual(try store.status(provider: provider, host: "api.example.invalid"), .saved(accessibility: .whenUnlockedThisDeviceOnly))
+        XCTAssertEqual(try store.status(provider: provider, origin: home), KeyStatus.none)
+        try store.save(key, provider: provider, origin: home, accessibility: .whenUnlockedThisDeviceOnly)
+        XCTAssertEqual(try store.key(provider: provider, origin: home), key)
+        XCTAssertEqual(try store.status(provider: provider, origin: home), .saved(accessibility: .whenUnlockedThisDeviceOnly))
 
-        // Bound to its host.
-        XCTAssertNil(try store.key(provider: provider, host: "other.example.invalid"))
-        XCTAssertEqual(try store.status(provider: provider, host: "other.example.invalid"), .savedForOtherHost)
+        // Bound to its origin: another port gets nothing.
+        XCTAssertNil(try store.key(provider: provider, origin: other))
+        XCTAssertEqual(try store.status(provider: provider, origin: other), .savedForOtherOrigin)
 
-        // Background use re-saves it for after the first unlock, and the class is kept.
-        try store.changeAccessibility(provider: provider, host: "api.example.invalid", to: .afterFirstUnlockThisDeviceOnly)
-        XCTAssertEqual(try store.status(provider: provider, host: "api.example.invalid"), .saved(accessibility: .afterFirstUnlockThisDeviceOnly))
-        XCTAssertEqual(try store.key(provider: provider, host: "api.example.invalid"), key)
+        // Background use changes the class in place, and the key is kept.
+        try store.changeAccessibility(provider: provider, origin: home, to: .afterFirstUnlockThisDeviceOnly)
+        XCTAssertEqual(try store.status(provider: provider, origin: home), .saved(accessibility: .afterFirstUnlockThisDeviceOnly))
+        XCTAssertEqual(try store.key(provider: provider, origin: home), key)
+
+        // Replacing the key updates the item in place, keeping its class.
+        let second = try XCTUnwrap(APIKey("sk-synthetic-TEST-0001"))
+        try store.save(second, provider: provider, origin: home, accessibility: .afterFirstUnlockThisDeviceOnly)
+        XCTAssertEqual(try store.key(provider: provider, origin: home), second)
+        XCTAssertEqual(try store.status(provider: provider, origin: home), .saved(accessibility: .afterFirstUnlockThisDeviceOnly))
+        try store.changeAccessibility(provider: provider, origin: home, to: .whenUnlockedThisDeviceOnly)
+        XCTAssertEqual(try store.status(provider: provider, origin: home), .saved(accessibility: .whenUnlockedThisDeviceOnly))
 
         try store.remove(provider: provider)
-        XCTAssertNil(try store.key(provider: provider, host: "api.example.invalid"))
-        XCTAssertEqual(try store.status(provider: provider, host: "api.example.invalid"), KeyStatus.none)
+        XCTAssertNil(try store.key(provider: provider, origin: home))
+        XCTAssertEqual(try store.status(provider: provider, origin: home), KeyStatus.none)
     }
 
     func testKeysAreNeverSynchronized() throws {
@@ -40,7 +50,8 @@ final class KeychainCredentialTests: XCTestCase {
         let dataProtection = [kSecUseDataProtectionKeychain as String: KeychainCredentialStore.KeychainValue(kCFBooleanTrue)]
         let store = KeychainCredentialStore(service: service, addAttributes: dataProtection, searchAttributes: dataProtection)
         defer { try? store.remove(provider: "openai") }
-        try store.save(try XCTUnwrap(APIKey(syntheticKey)), provider: "openai", host: "api.example.invalid", accessibility: .whenUnlockedThisDeviceOnly)
+        let home = try XCTUnwrap(KeyOrigin("https://api.example.invalid"))
+        try store.save(try XCTUnwrap(APIKey(syntheticKey)), provider: "openai", origin: home, accessibility: .whenUnlockedThisDeviceOnly)
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,

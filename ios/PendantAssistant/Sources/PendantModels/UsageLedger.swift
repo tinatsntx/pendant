@@ -22,8 +22,15 @@ public final class InMemoryUsageStorage: UsageStorage, @unchecked Sendable {
 /// dollar. When the response reports usage, `settle` replaces the reservation with the actual cost.
 /// A request that fails or is cancelled is `release`d, keeping any usage the provider reported.
 ///
-/// Reservations are written to disk. If Keeper stops while one is open, the next launch counts it
-/// as spent at its worst case, since the provider may have charged for it.
+/// Reservations are written to disk before the request may start: a reservation that cannot be
+/// saved refuses the request (fail closed). If Keeper stops while one is open, the next launch counts
+/// it as spent at its worst case, since the provider may have charged for it. When a settle or
+/// release cannot be saved, the change is kept in memory and `hasUnsavedChanges` is set; every later
+/// write retries it, and the next reservation is refused until it succeeds. The file on disk then
+/// still holds the reservation at its worst case, so no spending is lost.
+///
+/// Settling or releasing is keyed by the reservation's id and happens once: a second call for the
+/// same reservation changes nothing and returns zero.
 public actor UsageLedger {
     public struct Reservation: Sendable, Equatable {
         public let id: UUID
@@ -58,6 +65,8 @@ public actor UsageLedger {
     /// Set when the ledger file could not be read. Paid requests are refused until it is fixed,
     /// since spending already made could not be counted.
     public private(set) var loadProblem: String?
+    /// Set when a change could not be written. Cleared by the next successful write.
+    public private(set) var hasUnsavedChanges = false
 
     public init(storage: any UsageStorage, calendar: Calendar = .current, now: @escaping @Sendable () -> Date = { Date() }) {
         self.storage = storage
@@ -82,7 +91,15 @@ public actor UsageLedger {
         file.open = []
         self.file = file
         self.loadProblem = problem
-        if problem == nil { try? storage.save(Self.encode(file), name: Self.fileName) }
+        if problem == nil {
+            do {
+                try storage.save(Self.encode(file), name: Self.fileName)
+            } catch {
+                // The file still holds the open entries, which the next launch counts the same way.
+                hasUnsavedChanges = true
+                AILog.notice(.ledger, "ledger not saved")
+            }
+        }
     }
 
     public func monthKey(_ date: Date? = nil) -> String {
@@ -108,14 +125,21 @@ public actor UsageLedger {
     public var openReservationCount: Int { file.open.count }
 
     /// The worst-case cost of a request: every input token the request could hold and its full
-    /// output cap, at the rates of the tier that input reaches.
+    /// output cap, at the highest rates of any tier that could apply. The real input may be smaller
+    /// than the ceiling and land in a lower tier, so each rate is the highest of the base rate and
+    /// every tier the ceiling reaches. (Config loading also refuses tiers that get cheaper.)
     public static func worstCase(price: ModelPrice, inputTokens: Int, maxOutputTokens: Int) -> Double {
-        price.estimatedCost(TokenUsage(inputTokens: inputTokens, outputTokens: maxOutputTokens))
+        var inputRate = price.input, outputRate = price.output
+        for tier in price.tiers ?? [] where inputTokens > tier.aboveInputTokens {
+            inputRate = max(inputRate, tier.input)
+            outputRate = max(outputRate, tier.output)
+        }
+        return (Double(inputTokens) * inputRate + Double(maxOutputTokens) * outputRate) / 1_000_000
     }
 
     /// Reserves a request's worst-case cost, or throws `overBudget`, or `blocked(.priceUnknown)` for an
-    /// off-phone model with no price. `budget` nil means no cap; `overridden` is the owner's explicit
-    /// override for this month.
+    /// off-phone model with no price, or `blocked(.ledgerNotSaved)` when the reservation could not be
+    /// written. `budget` nil means no cap; `overridden` is the owner's explicit override for this month.
     public func reserve(provider: String, locality: Locality, price: ModelPrice?, budget: Double?, overridden: Bool,
                         inputTokens: Int, maxOutputTokens: Int) throws -> Reservation {
         let month = monthKey()
@@ -134,12 +158,24 @@ public actor UsageLedger {
         }
         let reservation = Reservation(id: UUID(), provider: provider, month: month, worstCaseUSD: worst, price: price)
         file.open.append(OpenEntry(id: reservation.id, provider: provider, month: month, amount: worst))
-        persist()
+        guard persist() else {
+            // Unsaved, the reservation would be lost if Keeper stopped mid-request: refuse it.
+            file.open.removeAll { $0.id == reservation.id }
+            AILog.notice(.ledger, "reservation not saved")
+            throw ModelError.blocked(.ledgerNotSaved)
+        }
         return reservation
     }
 
+    /// Writes any change an earlier write failed to save. True when nothing is left unsaved.
+    @discardableResult
+    public func retrySave() -> Bool {
+        hasUnsavedChanges ? persist() : true
+    }
+
     /// Replaces the reservation with the reported usage. With no usage reported, the worst case is
-    /// kept as spent, since the real cost cannot be known. Returns the amount recorded.
+    /// kept as spent, since the real cost cannot be known. Returns the amount recorded, or zero when
+    /// this reservation was already settled or released.
     @discardableResult
     public func settle(_ reservation: Reservation, usage: TokenUsage?) -> Double {
         let cost = usage.flatMap { usage in reservation.price.map { $0.estimatedCost(usage) } } ?? reservation.worstCaseUSD
@@ -147,7 +183,8 @@ public actor UsageLedger {
     }
 
     /// Ends a reservation for a request that failed or was cancelled, keeping any usage the provider
-    /// reported. Returns the amount recorded.
+    /// reported. It always closes the open entry. Returns the amount recorded, or zero when this
+    /// reservation was already settled or released.
     @discardableResult
     public func release(_ reservation: Reservation, reportedUsage: TokenUsage?) -> Double {
         let cost = reportedUsage.flatMap { usage in reservation.price.map { $0.estimatedCost(usage) } } ?? 0
@@ -155,19 +192,28 @@ public actor UsageLedger {
     }
 
     private func close(_ reservation: Reservation, charging cost: Double) -> Double {
-        guard reservation.worstCaseUSD > 0 || cost > 0 else { return 0 }
-        file.open.removeAll { $0.id == reservation.id }
+        // Free and on-device requests never had an open entry and cost nothing. A reservation already
+        // settled or released has none either: the second transition is a no-op.
+        guard let index = file.open.firstIndex(where: { $0.id == reservation.id }) else { return 0 }
+        file.open.remove(at: index)
         if cost > 0 { file.settled[reservation.month, default: [:]][reservation.provider, default: 0] += cost }
+        // On failure the change stays in memory and is retried by the next write; the file still
+        // counts this reservation at its worst case.
         persist()
         return cost
     }
 
-    private func persist() {
-        guard loadProblem == nil else { return }
+    @discardableResult
+    private func persist() -> Bool {
+        guard loadProblem == nil else { return false }
         do {
             try storage.save(Self.encode(file), name: Self.fileName)
+            hasUnsavedChanges = false
+            return true
         } catch {
+            hasUnsavedChanges = true
             AILog.notice(.ledger, "ledger not saved")
+            return false
         }
     }
 

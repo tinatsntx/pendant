@@ -10,7 +10,9 @@ public enum OpenAIChatWire {
         // Ask for a final usage chunk. Servers that ignore it report no usage, and the ledger then
         // keeps the reservation's worst case.
         body["stream_options"] = .object(["include_usage": .bool(true)])
-        body[maxTokensField ?? "max_tokens"] = .number(Double(request.maxOutputTokens))
+        // Exactly one output cap, in a field these servers honor: the ledger reserved for this value.
+        let cap = max(1, request.maxOutputTokens)
+        body[OutputCapField.field(kind: ProviderKind.openAIChatCompletions, configured: maxTokensField)] = .number(Double(cap))
         var messages: [JSONValue] = []
         var system = request.system
         switch request.output {
@@ -37,7 +39,8 @@ public enum OpenAIChatWire {
         var allHeaders = headers
         allHeaders["content-type"] = "application/json"
         allHeaders["accept"] = "text/event-stream"
-        return WireRequest(method: .post, path: "chat/completions", headers: allHeaders, body: JSONValue.object(body).bodyData)
+        return WireRequest(method: .post, path: "chat/completions", headers: allHeaders, body: JSONValue.object(body).bodyData,
+                           outputCap: cap)
     }
 
     public static func modelsRequest(headers: [String: String]) -> WireRequest {

@@ -16,8 +16,10 @@ public enum OutboundRefusal: String, Sendable, Codable, Equatable, CaseIterable 
     case setupNotForeground
     /// An off-phone model with no price. Unknown prices count as paid and cannot be counted (§4.6).
     case priceUnknown
-    /// The provider's key was saved for a different host, or no key is saved (§4.4).
+    /// The provider's key was saved for a different origin (scheme, host or port) (§4.4).
     case keyNotForHost
+    /// The usage ledger could not save the reservation, so a paid request cannot be counted (§4.6).
+    case ledgerNotSaved
 
     public var explanation: String {
         switch self {
@@ -28,7 +30,8 @@ public enum OutboundRefusal: String, Sendable, Codable, Equatable, CaseIterable 
         case .privateMaterial: "Private recordings stay on this iPhone"
         case .setupNotForeground: "Model lists and key tests run only from AI settings"
         case .priceUnknown: "No price set, so its spending cannot be counted against a budget"
-        case .keyNotForHost: "The key was saved for a different address. Enter it again."
+        case .keyNotForHost: "The key was saved for a different address, port or scheme. Enter it again."
+        case .ledgerNotSaved: "Spending could not be saved, so paid models are paused"
         }
     }
 }

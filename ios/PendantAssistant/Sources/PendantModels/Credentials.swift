@@ -29,12 +29,142 @@ public enum KeyAccessibility: String, Sendable, Codable, Equatable {
     case afterFirstUnlockThisDeviceOnly
 }
 
+/// The origin a key was entered for: scheme, host and port, normalized (§4.4).
+///
+/// The host is lowercased, its trailing dot dropped, and each non-ASCII label written as IDNA
+/// punycode, so "Bücher.example" and "xn--bcher-kva.example" are the same origin. The port is the
+/// scheme's default when the address leaves it out, so an https address with no port and the same
+/// address with port 443 are the same origin. A change to any of the three, such as another port or plain http in place of https,
+/// is another origin, and a key saved for one is never sent to the other.
+public struct KeyOrigin: Sendable, Hashable, CustomStringConvertible {
+    public let scheme: String
+    public let host: String
+    public let port: Int
+
+    public init?(url: URL) {
+        guard let scheme = url.scheme?.lowercased(), scheme == "https" || scheme == "http",
+              let rawHost = url.host, let host = Self.normalize(host: rawHost) else { return nil }
+        let port = url.port ?? (scheme == "https" ? 443 : 80)
+        guard (1...65_535).contains(port) else { return nil }
+        self.scheme = scheme
+        self.host = host
+        self.port = port
+    }
+
+    /// Parses the text `description` gives. Anything else, such as a bare host saved by an earlier
+    /// build, is no origin at all, so the key it labels is never sent.
+    public init?(_ text: String) {
+        guard let url = URL(string: text), url.path.isEmpty || url.path == "/", url.query == nil, url.user == nil else { return nil }
+        self.init(url: url)
+    }
+
+    public var description: String {
+        "\(scheme)://\(host.contains(":") ? "[\(host)]" : host):\(port)"
+    }
+
+    static func normalize(host raw: String) -> String? {
+        var host = raw.removingPercentEncoding ?? raw
+        if host.hasPrefix("["), host.hasSuffix("]") { host = String(host.dropFirst().dropLast()) }
+        if host.hasSuffix(".") { host.removeLast() }
+        host = host.precomposedStringWithCanonicalMapping.lowercased()
+        guard !host.isEmpty, !host.contains(where: { $0.isWhitespace || $0 == "/" }) else { return nil }
+        if host.contains(":") { return host }   // an IPv6 literal
+        var labels: [String] = []
+        for label in host.split(separator: ".", omittingEmptySubsequences: false) {
+            guard !label.isEmpty else { return nil }
+            if label.unicodeScalars.allSatisfy(\.isASCII) {
+                labels.append(String(label))
+            } else {
+                guard let encoded = Punycode.encode(String(label)) else { return nil }
+                labels.append("xn--" + encoded)
+            }
+        }
+        return labels.joined(separator: ".")
+    }
+}
+
+/// RFC 3492 punycode, for the non-ASCII labels of a host name.
+enum Punycode {
+    static func encode(_ input: String) -> String? {
+        let base = 36, tMin = 1, tMax = 26, skew = 38, damp = 700
+        let scalars = input.unicodeScalars.map { Int($0.value) }
+        guard scalars.count <= 63 else { return nil }
+        var output = ""
+        output.unicodeScalars.append(contentsOf: input.unicodeScalars.filter(\.isASCII))
+        let basic = output.count
+        var handled = basic
+        if basic > 0 { output.append("-") }
+        var n = 128, delta = 0, bias = 72
+        func adapt(_ delta: Int, _ points: Int, _ first: Bool) -> Int {
+            var delta = first ? delta / damp : delta / 2
+            delta += delta / points
+            var k = 0
+            while delta > ((base - tMin) * tMax) / 2 {
+                delta /= base - tMin
+                k += base
+            }
+            return k + (base - tMin + 1) * delta / (delta + skew)
+        }
+        func digit(_ value: Int) -> Character {
+            Character(Unicode.Scalar(UInt8(value < 26 ? value + 97 : value + 22)))
+        }
+        while handled < scalars.count {
+            guard let next = scalars.filter({ $0 >= n }).min() else { return nil }
+            delta += (next - n) * (handled + 1)
+            n = next
+            for scalar in scalars {
+                if scalar < n { delta += 1 }
+                guard scalar == n else { continue }
+                var q = delta
+                var k = base
+                while true {
+                    let t = k <= bias ? tMin : (k >= bias + tMax ? tMax : k - bias)
+                    if q < t { break }
+                    output.append(digit(t + (q - t) % (base - t)))
+                    q = (q - t) / (base - t)
+                    k += base
+                }
+                output.append(digit(q))
+                bias = adapt(delta, handled + 1, handled == basic)
+                delta = 0
+                handled += 1
+            }
+            delta += 1
+            n += 1
+        }
+        return output
+    }
+}
+
+extension ModelCatalog {
+    /// Providers some feature may use off the phone in the background: the feature allows background
+    /// use, routes to the provider, and allows the provider's locality. Only their keys need to be
+    /// readable after the first unlock (§4.4).
+    public func providersUsedInBackground(policies: [Feature: FeaturePolicy]) -> Set<String> {
+        var result: Set<String> = []
+        for (feature, policy) in policies where policy.allowOffDeviceInBackground {
+            for ref in route(for: feature) {
+                guard let spec = provider(ref.provider), spec.locality.leavesPhone, policy.allows(spec.locality) else { continue }
+                result.insert(spec.id)
+            }
+        }
+        return result
+    }
+
+    /// When this provider's key should be readable: after the first unlock only while a feature may
+    /// use the provider in the background, otherwise only while the iPhone is unlocked.
+    public func keyAccessibility(for provider: String, policies: [Feature: FeaturePolicy]) -> KeyAccessibility {
+        providersUsedInBackground(policies: policies).contains(provider) ? .afterFirstUnlockThisDeviceOnly : .whenUnlockedThisDeviceOnly
+    }
+}
+
 /// What the store knows about a provider's key, without the key.
 public enum KeyStatus: Sendable, Equatable {
     case none
     case saved(accessibility: KeyAccessibility)
-    /// A key was saved for another host. It is never sent, and must be entered again (§4.4).
-    case savedForOtherHost
+    /// A key was saved for another origin: another scheme, host or port. It is never sent, and must
+    /// be entered again (§4.4).
+    case savedForOtherOrigin
 }
 
 public struct CredentialStoreError: Error, Sendable, Equatable, CustomStringConvertible {
@@ -45,59 +175,64 @@ public struct CredentialStoreError: Error, Sendable, Equatable, CustomStringConv
 
 /// Where API keys live: the iPhone Keychain in the app, memory in tests and on Linux.
 ///
-/// A key is bound to the host it was entered for. Reading it for any other host returns nothing,
-/// so a config edit that points a provider elsewhere cannot send the key there (§4.4). Keys never
-/// appear in config files, UserDefaults, logs, exports or the activity log.
+/// A key is bound to the origin (scheme, host and port) it was entered for. Reading it for any
+/// other origin returns nothing, so a config edit that points a provider at another port, another
+/// host or plain http cannot send the key there (§4.4). Keys never appear in config files,
+/// UserDefaults, logs, exports or the activity log.
 public protocol CredentialStore: Sendable {
-    func save(_ key: APIKey, provider: String, host: String, accessibility: KeyAccessibility) throws
-    /// The key, only when it was saved for exactly this host.
-    func key(provider: String, host: String) throws -> APIKey?
-    func status(provider: String, host: String) throws -> KeyStatus
+    /// Saves or replaces the provider's key. A failure leaves any earlier key as it was.
+    func save(_ key: APIKey, provider: String, origin: KeyOrigin, accessibility: KeyAccessibility) throws
+    /// The key, only when it was saved for exactly this origin.
+    func key(provider: String, origin: KeyOrigin) throws -> APIKey?
+    func status(provider: String, origin: KeyOrigin) throws -> KeyStatus
     func remove(provider: String) throws
+    /// Changes when the key saved for exactly this origin can be read. Does nothing when no key is
+    /// saved for it. A failure leaves the key as it was.
+    func changeAccessibility(provider: String, origin: KeyOrigin, to accessibility: KeyAccessibility) throws
 }
 
 extension CredentialStore {
-    /// Providers whose key matches their configured host, for `RoutingState.savedCredentials`.
+    /// Providers whose key matches their configured origin, for `RoutingState.savedCredentials`.
     public func providersWithKeys(_ providers: [ProviderSpec]) -> Set<String> {
         Set(providers.compactMap { spec in
-            guard spec.requiresCredential, let host = spec.host,
-                  case .saved = (try? status(provider: spec.id, host: host)) ?? .none else { return nil }
+            guard spec.requiresCredential, let origin = spec.keyOrigin,
+                  case .saved = (try? status(provider: spec.id, origin: origin)) ?? .none else { return nil }
             return spec.id
         })
-    }
-
-    /// Re-saves a provider's key with new accessibility, keeping its host. Used when the owner turns
-    /// background cloud use on or off.
-    public func changeAccessibility(provider: String, host: String, to accessibility: KeyAccessibility) throws {
-        guard let key = try key(provider: provider, host: host) else { return }
-        try save(key, provider: provider, host: host, accessibility: accessibility)
     }
 }
 
 /// Keys in memory, for tests and Linux.
 public final class InMemoryCredentialStore: CredentialStore, @unchecked Sendable {
-    private struct Entry { var key: APIKey; var host: String; var accessibility: KeyAccessibility }
+    private struct Entry { var key: APIKey; var origin: KeyOrigin; var accessibility: KeyAccessibility }
     private let lock = NSLock()
     private var entries: [String: Entry] = [:]
 
     public init() {}
 
-    public func save(_ key: APIKey, provider: String, host: String, accessibility: KeyAccessibility) throws {
-        locked { entries[provider] = Entry(key: key, host: host.lowercased(), accessibility: accessibility) }
+    public func save(_ key: APIKey, provider: String, origin: KeyOrigin, accessibility: KeyAccessibility) throws {
+        locked { entries[provider] = Entry(key: key, origin: origin, accessibility: accessibility) }
     }
 
-    public func key(provider: String, host: String) throws -> APIKey? {
-        locked { entries[provider].flatMap { $0.host == host.lowercased() ? $0.key : nil } }
+    public func key(provider: String, origin: KeyOrigin) throws -> APIKey? {
+        locked { entries[provider].flatMap { $0.origin == origin ? $0.key : nil } }
     }
 
-    public func status(provider: String, host: String) throws -> KeyStatus {
+    public func status(provider: String, origin: KeyOrigin) throws -> KeyStatus {
         locked {
             guard let entry = entries[provider] else { return .none }
-            return entry.host == host.lowercased() ? .saved(accessibility: entry.accessibility) : .savedForOtherHost
+            return entry.origin == origin ? .saved(accessibility: entry.accessibility) : .savedForOtherOrigin
         }
     }
 
     public func remove(provider: String) throws { locked { entries[provider] = nil } }
+
+    public func changeAccessibility(provider: String, origin: KeyOrigin, to accessibility: KeyAccessibility) throws {
+        locked {
+            guard entries[provider]?.origin == origin else { return }
+            entries[provider]?.accessibility = accessibility
+        }
+    }
 
     private func locked<T>(_ body: () -> T) -> T {
         lock.lock()
@@ -107,8 +242,34 @@ public final class InMemoryCredentialStore: CredentialStore, @unchecked Sendable
 }
 
 #if canImport(Security)
+/// The four Keychain calls the store makes. The app uses the system's; tests pass a fake to check
+/// that a failed update never loses the key.
+public struct KeychainOperations: Sendable {
+    public var add: @Sendable (CFDictionary) -> OSStatus
+    public var update: @Sendable (CFDictionary, CFDictionary) -> OSStatus
+    public var delete: @Sendable (CFDictionary) -> OSStatus
+    public var copyMatching: @Sendable (CFDictionary, UnsafeMutablePointer<CFTypeRef?>) -> OSStatus
+
+    public init(add: @escaping @Sendable (CFDictionary) -> OSStatus,
+                update: @escaping @Sendable (CFDictionary, CFDictionary) -> OSStatus,
+                delete: @escaping @Sendable (CFDictionary) -> OSStatus,
+                copyMatching: @escaping @Sendable (CFDictionary, UnsafeMutablePointer<CFTypeRef?>) -> OSStatus) {
+        self.add = add
+        self.update = update
+        self.delete = delete
+        self.copyMatching = copyMatching
+    }
+
+    public static let system = KeychainOperations(
+        add: { SecItemAdd($0, nil) }, update: { SecItemUpdate($0, $1) }, delete: { SecItemDelete($0) },
+        copyMatching: { SecItemCopyMatching($0, $1) })
+}
+
 /// Keys as Keychain generic passwords: one item per provider, never synchronized, readable only on
-/// this device. The item's generic attribute holds the host the key was entered for (§4.4).
+/// this device. The item's generic attribute holds the origin the key was entered for (§4.4).
+///
+/// Replacing a key or changing its accessibility updates the item in place, so a Keychain failure
+/// leaves the earlier key as it was; nothing is deleted first.
 public struct KeychainCredentialStore: CredentialStore {
     public static let defaultService = "com.tinatsntx.pendantkeeper.ai-keys"
 
@@ -118,6 +279,7 @@ public struct KeychainCredentialStore: CredentialStore {
     /// (`kSecUseKeychain` to add, `kSecMatchSearchList` to find) so they never touch the login keychain.
     private let addAttributes: [String: KeychainValue]
     private let searchAttributes: [String: KeychainValue]
+    private let operations: KeychainOperations
 
     /// A Sendable wrapper for the few Keychain values a query needs.
     public struct KeychainValue: @unchecked Sendable {
@@ -126,10 +288,11 @@ public struct KeychainCredentialStore: CredentialStore {
     }
 
     public init(service: String = KeychainCredentialStore.defaultService, addAttributes: [String: KeychainValue] = [:],
-                searchAttributes: [String: KeychainValue] = [:]) {
+                searchAttributes: [String: KeychainValue] = [:], operations: KeychainOperations = .system) {
         self.service = service
         self.addAttributes = addAttributes
         self.searchAttributes = searchAttributes
+        self.operations = operations
     }
 
     /// The app's store: the data-protection keychain.
@@ -149,57 +312,77 @@ public struct KeychainCredentialStore: CredentialStore {
         return query
     }
 
-    public func save(_ key: APIKey, provider: String, host: String, accessibility: KeyAccessibility) throws {
-        try remove(provider: provider)
-        var item = baseQuery(provider: provider, adding: true)
-        item[kSecValueData as String] = Data(key.secret.utf8)
-        item[kSecAttrGeneric as String] = Data(host.lowercased().utf8)
-        item[kSecAttrAccessible as String] = accessibility == .afterFirstUnlockThisDeviceOnly
+    private static func accessibleValue(_ accessibility: KeyAccessibility) -> CFString {
+        accessibility == .afterFirstUnlockThisDeviceOnly
             ? kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly : kSecAttrAccessibleWhenUnlockedThisDeviceOnly
-        item[kSecAttrLabel as String] = "Pendant Keeper AI key"
-        let status = SecItemAdd(item as CFDictionary, nil)
+    }
+
+    public func save(_ key: APIKey, provider: String, origin: KeyOrigin, accessibility: KeyAccessibility) throws {
+        let attributes: [String: Any] = [
+            kSecValueData as String: Data(key.secret.utf8),
+            kSecAttrGeneric as String: Data(origin.description.utf8),
+            kSecAttrAccessible as String: Self.accessibleValue(accessibility),
+            kSecAttrLabel as String: "Pendant Keeper AI key",
+        ]
+        // Replace in place, so a refused update keeps the earlier key.
+        var status = operations.update(baseQuery(provider: provider) as CFDictionary, attributes as CFDictionary)
+        if status == errSecItemNotFound {
+            let item = baseQuery(provider: provider, adding: true).merging(attributes) { $1 }
+            status = operations.add(item as CFDictionary)
+        }
         guard status == errSecSuccess else {
             AILog.notice(.keys, "key not saved", .status(Int(status)))
             throw CredentialStoreError("The Keychain refused the key (status \(status)).")
         }
     }
 
-    public func key(provider: String, host: String) throws -> APIKey? {
-        guard let (data, storedHost, _) = try read(provider: provider), storedHost == host.lowercased() else { return nil }
+    public func changeAccessibility(provider: String, origin: KeyOrigin, to accessibility: KeyAccessibility) throws {
+        guard case .saved(let current) = try status(provider: provider, origin: origin), current != accessibility else { return }
+        let attributes = [kSecAttrAccessible as String: Self.accessibleValue(accessibility)]
+        let status = operations.update(baseQuery(provider: provider) as CFDictionary, attributes as CFDictionary)
+        guard status == errSecSuccess else {
+            AILog.notice(.keys, "key class not changed", .status(Int(status)))
+            throw CredentialStoreError("The Keychain could not change when the key can be read (status \(status)).")
+        }
+    }
+
+    public func key(provider: String, origin: KeyOrigin) throws -> APIKey? {
+        guard let (data, storedOrigin, _) = try read(provider: provider), storedOrigin == origin else { return nil }
         return String(data: data, encoding: .utf8).flatMap(APIKey.init)
     }
 
-    public func status(provider: String, host: String) throws -> KeyStatus {
-        guard let (_, storedHost, accessibility) = try read(provider: provider) else { return .none }
-        return storedHost == host.lowercased() ? .saved(accessibility: accessibility) : .savedForOtherHost
+    public func status(provider: String, origin: KeyOrigin) throws -> KeyStatus {
+        guard let (_, storedOrigin, accessibility) = try read(provider: provider) else { return .none }
+        return storedOrigin == origin ? .saved(accessibility: accessibility) : .savedForOtherOrigin
     }
 
     public func remove(provider: String) throws {
-        let status = SecItemDelete(baseQuery(provider: provider) as CFDictionary)
+        let status = operations.delete(baseQuery(provider: provider) as CFDictionary)
         guard status == errSecSuccess || status == errSecItemNotFound else {
             AILog.notice(.keys, "key not removed", .status(Int(status)))
             throw CredentialStoreError("The Keychain could not remove the key (status \(status)).")
         }
     }
 
-    private func read(provider: String) throws -> (Data, String, KeyAccessibility)? {
+    /// The key, the origin it was saved for (nil when the label is not an origin) and its class.
+    private func read(provider: String) throws -> (Data, KeyOrigin?, KeyAccessibility)? {
         var query = baseQuery(provider: provider)
         query[kSecReturnData as String] = kCFBooleanTrue
         query[kSecReturnAttributes as String] = kCFBooleanTrue
         query[kSecMatchLimit as String] = kSecMatchLimitOne
         var result: CFTypeRef?
-        let status = SecItemCopyMatching(query as CFDictionary, &result)
+        let status = operations.copyMatching(query as CFDictionary, &result)
         if status == errSecItemNotFound { return nil }
         guard status == errSecSuccess, let attributes = result as? [String: Any],
               let data = attributes[kSecValueData as String] as? Data else {
             AILog.notice(.keys, "key not read", .status(Int(status)))
             throw CredentialStoreError("The Keychain could not read the key (status \(status)).")
         }
-        let host = (attributes[kSecAttrGeneric as String] as? Data).flatMap { String(data: $0, encoding: .utf8) } ?? ""
+        let origin = (attributes[kSecAttrGeneric as String] as? Data).flatMap { String(data: $0, encoding: .utf8) }.flatMap(KeyOrigin.init)
         let accessible = attributes[kSecAttrAccessible as String] as? String
         let accessibility: KeyAccessibility = accessible == (kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly as String)
             ? .afterFirstUnlockThisDeviceOnly : .whenUnlockedThisDeviceOnly
-        return (data, host, accessibility)
+        return (data, origin, accessibility)
     }
 }
 #endif

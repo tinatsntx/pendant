@@ -21,17 +21,21 @@ public struct ServerSentEvent: Sendable, Equatable {
 public struct ServerSentEventParser: Sendable {
     /// A single line longer than this is treated as a broken stream.
     public static let maximumLineBytes = 4 << 20
+    /// An event whose `data:` lines add up to more than this is treated as a broken stream, however
+    /// many lines it is split into.
+    public static let maximumEventBytes = 4 << 20
 
     private var line: [UInt8] = []
     private var afterCR = false
     private var atStart = true
     private var eventType: String?
     private var dataLines: [String] = []
+    private var dataBytes = 0
     private var hasData = false
 
     public init() {}
 
-    public enum ParseError: Error, Equatable { case lineTooLong }
+    public enum ParseError: Error, Equatable { case lineTooLong, eventTooLarge }
 
     /// Feeds a chunk and returns every event it completed.
     public mutating func feed<Bytes: Sequence>(_ bytes: Bytes) throws -> [ServerSentEvent] where Bytes.Element == UInt8 {
@@ -44,9 +48,9 @@ public struct ServerSentEventParser: Sendable {
             switch byte {
             case 0x0D:
                 afterCR = true
-                if let event = endLine() { events.append(event) }
+                if let event = try endLine() { events.append(event) }
             case 0x0A:
-                if let event = endLine() { events.append(event) }
+                if let event = try endLine() { events.append(event) }
             default:
                 line.append(byte)
                 if line.count > Self.maximumLineBytes { throw ParseError.lineTooLong }
@@ -59,7 +63,7 @@ public struct ServerSentEventParser: Sendable {
     /// and that event is dropped, as the SSE rules say.
     public var hasPartialEvent: Bool { !line.isEmpty || hasData || eventType != nil }
 
-    private mutating func endLine() -> ServerSentEvent? {
+    private mutating func endLine() throws -> ServerSentEvent? {
         var bytes = line
         line.removeAll(keepingCapacity: true)
         if atStart {
@@ -82,6 +86,9 @@ public struct ServerSentEventParser: Sendable {
         switch field {
         case "event": eventType = String(value)
         case "data":
+            // Each line after the first adds the line feed that joins it.
+            dataBytes += value.utf8.count + (hasData ? 1 : 0)
+            if dataBytes > Self.maximumEventBytes { throw ParseError.eventTooLarge }
             dataLines.append(String(value))
             hasData = true
         default: break   // id and retry are not used
@@ -93,6 +100,7 @@ public struct ServerSentEventParser: Sendable {
         defer {
             eventType = nil
             dataLines.removeAll()
+            dataBytes = 0
             hasData = false
         }
         guard hasData else { return nil }

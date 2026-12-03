@@ -36,7 +36,7 @@ Locality (on device, home network or cloud) is computed from the endpoint's host
 
 ## Keys, budgets and the activity log
 
-- **Keys** are Keychain generic passwords, never synced, readable only while the iPhone is unlocked unless a feature may use the cloud in the background, which re-saves them for after the first unlock. Each key is bound to the host it was entered for, so a config edit that points a provider elsewhere never sends it there. Keys never appear in config files, logs or the activity log.
+- **Keys** are Keychain generic passwords, never synced, readable only while the iPhone is unlocked unless a feature may use the cloud in the background, which makes the keys of the providers that feature routes to readable after the first unlock. Each key is bound to the origin (scheme, host and port) it was entered for, so a config edit that points a provider at another host, port or plain http never sends it there. Keys never appear in config files, logs or the activity log.
 - **Budgets.** Before a request starts, the ledger reserves its worst-case cost (input estimate plus the output cap, at the highest price tier the input could reach) against the provider's monthly budget, so concurrent requests cannot overspend. Usage reported by the provider replaces the reservation. A model with no price is refused. A ledger file that cannot be read pauses paid models.
 - **Activity log.** One entry per request: time, provider, host, model, feature, attempt, passage count, token counts, estimated cost and outcome. It holds no text.
 

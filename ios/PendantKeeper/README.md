@@ -95,12 +95,12 @@ The simulator exercises sync, interruption, storage faults and export with synth
 
 ### Networking builds
 
-The default build has `KEEPER_AI_NETWORK = YES`: the AI networking module, `PendantModelsTransport`, is linked, and the build phase runs `Scripts/check-ai-network-linkage.sh`, which fails if any other linked object or bundled library imports a networking API. The build without AI networking compiles that module empty and runs the original `Scripts/check-network-linkage.sh`, which allows no networking at all:
+The default build has `KEEPER_AI_NETWORK = YES`: the AI networking module, `PendantModelsTransport`, is linked, and the build phase runs `Scripts/check-ai-network-linkage.sh`, which fails if any other linked object or bundled library imports a networking API, if the permitted object is not `$BUILT_PRODUCTS_DIR/PendantModelsTransport.o` holding only that module's symbols, or if CFNetwork or another networking library is linked. Both builds also run `Scripts/check-network-sources.sh`, which fails runtime lookups (`NSClassFromString`, `dlsym`, `dlopen`, `objc_getClass`, `NSSelectorFromString` and similar) and networking class names in any source outside `PendantModels/Transport`. The build without AI networking compiles that module empty and runs the original `Scripts/check-network-linkage.sh`, which allows no networking at all:
 
 ```sh
 xcodebuild -project PendantKeeper.xcodeproj -scheme PendantKeeper -destination 'generic/platform=iOS' CODE_SIGNING_ALLOWED=NO build
 xcodebuild -project PendantKeeper.xcodeproj -scheme PendantKeeper -destination 'generic/platform=iOS' -xcconfig Config/NoAINetwork.xcconfig CODE_SIGNING_ALLOWED=NO build
-bash Scripts/test-network-linkage-checks.sh   # both checks against synthetic executables
+bash Scripts/test-network-linkage-checks.sh   # the linkage checks on synthetic executables, and the source scan on synthetic sources
 ```
 
 Setting `KEEPER_AI_NETWORK = NO` without the xcconfig still links the module's network code, so the original check fails the build. All three Info.plists declare `NSLocalNetworkUsageDescription` and `NSAllowsLocalNetworking`, for a model server on the owner's Mac; iOS asks for local-network permission on first use. Cloud endpoints must use https.

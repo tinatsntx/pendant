@@ -2,6 +2,9 @@ import Foundation
 import PendantModels
 #if KEEPER_AI_NETWORK
 import PendantModelsTransport
+#if canImport(UIKit)
+import UIKit
+#endif
 #endif
 
 /// Keeper's AI plumbing, one per app run (docs/keeper-ai-design.md §4): keys in the iPhone Keychain,
@@ -46,7 +49,8 @@ final class AIServices: Sendable {
                 // A model list that cannot be read allows no paid spending at all.
                 guard let catalog = try? library.loadCatalog(), let spec = catalog.provider(provider) else { return (0, false) }
                 return (catalog.budget(for: spec), false)
-            })
+            },
+            inForeground: Self.appInForeground)
         #endif
     }
 
@@ -67,24 +71,41 @@ final class AIServices: Sendable {
                      monthlySpendUSD: await ledger.monthlySpend())
     }
 
-    /// Keys are readable after the first unlock only while some feature may use the cloud in the
-    /// background; otherwise only while the iPhone is unlocked (§4.4).
-    func keyAccessibility(policies: [Feature: FeaturePolicy]) -> KeyAccessibility {
-        policies.values.contains { $0.allowOffDeviceInBackground && ($0.allowCloud || $0.allowHomeNetwork) }
-            ? .afterFirstUnlockThisDeviceOnly : .whenUnlockedThisDeviceOnly
+    /// A provider's key is readable after the first unlock only while a feature that allows background
+    /// use routes to that provider at a locality it allows; otherwise only while the iPhone is
+    /// unlocked (§4.4). Other providers' keys are never widened.
+    func keyAccessibility(for spec: ProviderSpec, catalog: ModelCatalog, policies: [Feature: FeaturePolicy]) -> KeyAccessibility {
+        catalog.keyAccessibility(for: spec.id, policies: policies)
     }
 
-    /// Re-saves every saved key with the accessibility the switches call for.
+    /// Gives every saved key the class its provider needs now, widening and narrowing both. Each key
+    /// is changed in place, so a Keychain failure keeps it as it was; the first failure is rethrown
+    /// after the other providers are done.
     func updateKeyAccessibility(catalog: ModelCatalog, policies: [Feature: FeaturePolicy]) throws {
-        let accessibility = keyAccessibility(policies: policies)
+        var firstError: Error?
         for spec in catalog.providers where spec.requiresCredential {
-            guard let host = spec.host, case .saved(let current) = try credentials.status(provider: spec.id, host: host),
-                  current != accessibility else { continue }
-            try credentials.changeAccessibility(provider: spec.id, host: host, to: accessibility)
+            guard let origin = spec.keyOrigin else { continue }
+            do {
+                try credentials.changeAccessibility(provider: spec.id, origin: origin,
+                                                    to: keyAccessibility(for: spec, catalog: catalog, policies: policies))
+            } catch {
+                if firstError == nil { firstError = error }
+            }
         }
+        if let firstError { throw firstError }
     }
 
     #if KEEPER_AI_NETWORK
+    /// The live scene state, read before every attempt and retry (§4.3): anything but the
+    /// background counts as the foreground.
+    @Sendable static func appInForeground() async -> Bool {
+        #if canImport(UIKit)
+        await MainActor.run { UIApplication.shared.applicationState != .background }
+        #else
+        true
+        #endif
+    }
+
     var setup: ProviderSetup { ProviderSetup(environment: environment) }
     static var testPromptText: String { ProviderSetup.testPromptText }
     #endif

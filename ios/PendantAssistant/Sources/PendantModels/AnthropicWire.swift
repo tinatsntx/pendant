@@ -7,7 +7,8 @@ public enum AnthropicMessagesWire {
     public static func messagesRequest(_ request: ModelRequest, headers: [String: String]) -> WireRequest {
         var body: [String: JSONValue] = request.passThroughParameters
         body["model"] = .string(request.model)
-        body["max_tokens"] = .number(Double(request.maxOutputTokens))
+        let cap = max(1, request.maxOutputTokens)
+        body["max_tokens"] = .number(Double(cap))
         body["stream"] = .bool(true)
         body["messages"] = .array(request.messages.map(message))
         var system = request.system
@@ -27,7 +28,8 @@ public enum AnthropicMessagesWire {
         var allHeaders = headers
         allHeaders["content-type"] = "application/json"
         allHeaders["accept"] = "text/event-stream"
-        return WireRequest(method: .post, path: "v1/messages", headers: allHeaders, body: JSONValue.object(body).bodyData)
+        return WireRequest(method: .post, path: "v1/messages", headers: allHeaders, body: JSONValue.object(body).bodyData,
+                           outputCap: cap)
     }
 
     public static func modelsRequest(headers: [String: String]) -> WireRequest {

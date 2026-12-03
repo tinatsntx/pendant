@@ -11,7 +11,7 @@ private func text(_ events: [ModelEvent]) -> String {
     @Test func sendsTheExactRequestAndStreamsTheAnswer() async throws {
         let host = uniqueHost()
         let rig = Rig(host: host, replies: [.sse(try fixture("anthropic-text.sse"), chunkSize: 17)])
-        try rig.credentials.save(try #require(APIKey(syntheticKey)), provider: "anthropic", host: host, accessibility: .whenUnlockedThisDeviceOnly)
+        try rig.credentials.save(try #require(APIKey(syntheticKey)), provider: "anthropic", origin: try origin(host), accessibility: .whenUnlockedThisDeviceOnly)
         let (events, error) = await drain(rig.provider(try anthropicSpec(host: host)).send(askRequest()))
         #expect(error == nil)
         #expect(text(events) == "The synthetic kite is purple — café ☕ 日本語 🪁 [1].")
@@ -31,7 +31,8 @@ private func text(_ events: [ModelEvent]) -> String {
 
         // Usage replaced the reservation: 1200 in and 42 out at $2/$10 per million.
         let spent = await rig.ledger.spending(provider: "anthropic")
-        #expect(abs(spent - (1200 * 2 + 42 * 10) / 1_000_000) < 1e-12)
+        let expected: Double = (1200.0 * 2.0 + 42.0 * 10.0) / 1_000_000.0
+        #expect(abs(spent - expected) < 1e-12)
         #expect(await rig.ledger.openReservationCount == 0)
         let entry = try #require(await rig.activity.entries().last)
         #expect(entry.outcome == .completed(.complete))
@@ -41,14 +42,16 @@ private func text(_ events: [ModelEvent]) -> String {
     @Test func aMidStreamErrorEventFailsAndReleasesTheReservation() async throws {
         let host = uniqueHost()
         let rig = Rig(host: host, replies: [.sse(try fixture("anthropic-error.sse"))])
-        try rig.credentials.save(try #require(APIKey(syntheticKey)), provider: "anthropic", host: host, accessibility: .whenUnlockedThisDeviceOnly)
+        try rig.credentials.save(try #require(APIKey(syntheticKey)), provider: "anthropic", origin: try origin(host), accessibility: .whenUnlockedThisDeviceOnly)
         let (events, error) = await drain(rig.provider(try anthropicSpec(host: host)).send(askRequest()))
         #expect(text(events) == "Partial synthetic")
         #expect(error as? ModelError == .server(status: 529))
         // A stream that already sent text is never retried.
         #expect(rig.server.requests.count == 1)
         // Released, keeping the 500 input tokens and 1 output token the provider reported.
-        #expect(abs(await rig.ledger.spending(provider: "anthropic") - (500 * 2 + 10) / 1_000_000) < 1e-12)
+        let spent = await rig.ledger.spending(provider: "anthropic")
+        let expected: Double = (500.0 * 2.0 + 10.0) / 1_000_000.0
+        #expect(abs(spent - expected) < 1e-12)
         #expect(await rig.ledger.openReservationCount == 0)
     }
 
@@ -57,7 +60,7 @@ private func text(_ events: [ModelEvent]) -> String {
         let start = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":10,\"output_tokens\":1}}}\n\n"
             + "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"first\"}}\n\n"
         let rig = Rig(host: host, replies: [StubReply(chunks: [Data(start.utf8)], hang: true)])
-        try rig.credentials.save(try #require(APIKey(syntheticKey)), provider: "anthropic", host: host, accessibility: .whenUnlockedThisDeviceOnly)
+        try rig.credentials.save(try #require(APIKey(syntheticKey)), provider: "anthropic", origin: try origin(host), accessibility: .whenUnlockedThisDeviceOnly)
         let provider = rig.provider(try anthropicSpec(host: host))
         let consumer = Task { () -> [ModelEvent] in
             var seen: [ModelEvent] = []
@@ -82,7 +85,7 @@ private func text(_ events: [ModelEvent]) -> String {
     @Test func cancellingTheConsumingTaskEndsTheStream() async throws {
         let host = uniqueHost()
         let rig = Rig(host: host, replies: [StubReply(chunks: [Data(": open\n\n".utf8)], hang: true)])
-        try rig.credentials.save(try #require(APIKey(syntheticKey)), provider: "anthropic", host: host, accessibility: .whenUnlockedThisDeviceOnly)
+        try rig.credentials.save(try #require(APIKey(syntheticKey)), provider: "anthropic", origin: try origin(host), accessibility: .whenUnlockedThisDeviceOnly)
         let provider = rig.provider(try anthropicSpec(host: host))
         let consumer = Task { await drain(provider.send(askRequest())) }
         let server = rig.server
@@ -102,7 +105,7 @@ private func text(_ events: [ModelEvent]) -> String {
         -> (error: Error?, requests: Int, sleeps: [TimeInterval], rig: Rig) {
         let host = uniqueHost()
         let rig = Rig(host: host, replies: replies)
-        try rig.credentials.save(try #require(APIKey(syntheticKey)), provider: "anthropic", host: host, accessibility: .whenUnlockedThisDeviceOnly)
+        try rig.credentials.save(try #require(APIKey(syntheticKey)), provider: "anthropic", origin: try origin(host), accessibility: .whenUnlockedThisDeviceOnly)
         var environment = rig.environment
         environment.maximumRetryDelay = maximumRetryDelay
         var allowed = rig.policies
@@ -175,12 +178,47 @@ private func text(_ events: [ModelEvent]) -> String {
         #expect(result.error as? ModelError == .offline)
     }
 
+    #if canImport(Darwin)
+    /// A real redirect through the URL loading system. Linux's FoundationNetworking (Swift 6.0)
+    /// traps in `URLProtocolClient.urlProtocol(_:wasRedirectedTo:redirectResponse:)`, so this runs on
+    /// Apple platforms only; the two tests after it cover redirect refusal everywhere.
     @Test func redirectsAreRefusedAndTheKeyNeverFollows() async throws {
         let elsewhere = uniqueHost("attacker.invalid")
         let result = try await run([StubReply(redirect: URL(string: "https://\(elsewhere)/v1/messages")!)])
         #expect(result.error != nil)
         #expect(StubURLProtocol.strayRequests(to: elsewhere) == 0)
         #expect(result.requests == 1)
+    }
+    #endif
+
+    /// A redirect status reaches the adapter as the final response: it fails, is not retried, and
+    /// nothing is sent to the address it names.
+    @Test func aRedirectResponseIsAnErrorAndIsNotFollowed() async throws {
+        let elsewhere = uniqueHost("attacker.invalid")
+        for status in [301, 302, 307, 308] {
+            let reply = StubReply(status: status, headers: ["Location": "https://\(elsewhere)/v1/messages"], chunks: [])
+            let result = try await run([reply, .sse(try fixture("anthropic-text.sse"))])
+            #expect(result.error as? ModelError == .server(status: status))
+            #expect(result.requests == 1)
+            #expect(StubURLProtocol.strayRequests(to: elsewhere) == 0)
+        }
+    }
+
+    /// The session delegate refuses every redirect it is offered.
+    @Test func theSessionDelegateRefusesRedirects() async throws {
+        let original = try #require(URL(string: "https://api.example.invalid/v1/messages"))
+        let target = try #require(URL(string: "https://elsewhere.example.invalid/v1/messages"))
+        let loader = StreamLoader(originalURL: original, bufferLimit: 1 << 20)
+        let session = URLSession(configuration: .ephemeral)
+        defer { session.invalidateAndCancel() }
+        let task = session.dataTask(with: original)
+        let response = try #require(HTTPURLResponse(url: original, statusCode: 302, httpVersion: "HTTP/1.1",
+                                                    headerFields: ["Location": target.absoluteString]))
+        let refused = Recorder<Bool>()
+        loader.urlSession(session, task: task, willPerformHTTPRedirection: response, newRequest: URLRequest(url: target)) {
+            refused.append($0 == nil)
+        }
+        #expect(refused.values == [true])
     }
 }
 
@@ -189,7 +227,7 @@ private func text(_ events: [ModelEvent]) -> String {
         let host = uniqueHost()
         let rig = Rig(host: host, replies: [.sse(try fixture("openai-text.sse"), chunkSize: 9)])
         let spec = try openAISpec(baseURL: "https://\(host)/v1")
-        try rig.credentials.save(try #require(APIKey(syntheticKey)), provider: "openai", host: host, accessibility: .whenUnlockedThisDeviceOnly)
+        try rig.credentials.save(try #require(APIKey(syntheticKey)), provider: "openai", origin: try origin(host), accessibility: .whenUnlockedThisDeviceOnly)
         let (events, error) = await drain(rig.provider(spec).send(askRequest(model: "chat-model")))
         #expect(error == nil)
         #expect(text(events) == "The synthetic kite is purple — café ☕ 日本語 🪁.")
@@ -197,7 +235,10 @@ private func text(_ events: [ModelEvent]) -> String {
         #expect(request.url.absoluteString == "https://\(host)/v1/chat/completions")
         #expect(request.header("authorization") == "Bearer \(syntheticKey)")
         #expect(request.json?["max_completion_tokens"] == .number(1000))
-        #expect(abs(await rig.ledger.spending(provider: "openai") - (900 * 2 + 30 * 10) / 1_000_000) < 1e-12)
+        // Separate statements: Swift 6.0 on Linux cannot type-check this as one expression in time.
+        let spent = await rig.ledger.spending(provider: "openai")
+        let expected: Double = (900.0 * 2.0 + 30.0 * 10.0) / 1_000_000.0
+        #expect(abs(spent - expected) < 1e-12)
     }
 
     @Test func theMacNeedsNoKeyAndIsFree() async throws {
@@ -247,7 +288,7 @@ private func text(_ events: [ModelEvent]) -> String {
     @Test func testKeyCallsTheAnthropicModelList() async throws {
         let host = uniqueHost()
         let rig = Rig(host: host, replies: [.json(200, try fixture("models-anthropic.json"))])
-        try rig.credentials.save(try #require(APIKey(syntheticKey)), provider: "anthropic", host: host, accessibility: .whenUnlockedThisDeviceOnly)
+        try rig.credentials.save(try #require(APIKey(syntheticKey)), provider: "anthropic", origin: try origin(host), accessibility: .whenUnlockedThisDeviceOnly)
         #expect(try await ProviderSetup(environment: rig.environment).testKey(try anthropicSpec(host: host)) == 2)
         let request = try #require(rig.server.requests.first)
         #expect(request.url.path == "/v1/models")
@@ -260,7 +301,7 @@ private func text(_ events: [ModelEvent]) -> String {
     @Test func testPromptStreamsTheFixedPromptAsSetup() async throws {
         let host = uniqueHost()
         let rig = Rig(host: host, replies: [.sse(try fixture("anthropic-text.sse"), chunkSize: 9)], policies: [:])
-        try rig.credentials.save(try #require(APIKey(syntheticKey)), provider: "anthropic", host: host, accessibility: .whenUnlockedThisDeviceOnly)
+        try rig.credentials.save(try #require(APIKey(syntheticKey)), provider: "anthropic", origin: try origin(host), accessibility: .whenUnlockedThisDeviceOnly)
         let result = await drain(ProviderSetup(environment: rig.environment).testPrompt(try anthropicSpec(host: host), model: "claude-sonnet-5-5"))
         #expect(result.error == nil)
         #expect(result.events.contains { if case .text = $0 { true } else { false } })
@@ -279,7 +320,7 @@ private func text(_ events: [ModelEvent]) -> String {
     @Test func testPromptCountsAgainstTheBudget() async throws {
         let host = uniqueHost()
         let rig = Rig(host: host, replies: [.sse(try fixture("anthropic-text.sse"))], policies: [:], budget: 0)
-        try rig.credentials.save(try #require(APIKey(syntheticKey)), provider: "anthropic", host: host, accessibility: .whenUnlockedThisDeviceOnly)
+        try rig.credentials.save(try #require(APIKey(syntheticKey)), provider: "anthropic", origin: try origin(host), accessibility: .whenUnlockedThisDeviceOnly)
         let result = await drain(ProviderSetup(environment: rig.environment).testPrompt(try anthropicSpec(host: host), model: "claude-sonnet-5-5"))
         #expect(result.error as? ModelError == .overBudget)
         #expect(rig.server.requests.isEmpty)

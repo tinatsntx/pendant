@@ -51,14 +51,21 @@ final class AISettingsModel {
         policies = settings.policies
         settingsState = settings.state
         guard let registry else { return }
-        for spec in registry.catalog.providers where spec.requiresCredential {
-            keyStatus[spec.id] = spec.host.flatMap { try? services.credentials.status(provider: spec.id, host: $0) } ?? KeyStatus.none
+        // Routes and switches decide which keys background use needs; a config edit can change them.
+        do {
+            try services.updateKeyAccessibility(catalog: registry.catalog, policies: policies)
+        } catch {
+            problem = "Keys could not be updated for background use. \(error)"
         }
+        for spec in registry.catalog.providers where spec.requiresCredential {
+            keyStatus[spec.id] = spec.keyOrigin.flatMap { try? services.credentials.status(provider: spec.id, origin: $0) } ?? KeyStatus.none
+        }
+        await services.ledger.retrySave()
         spending = await services.ledger.monthlySpend()
         ledgerProblem = await services.ledger.loadProblem
         activity = Array(await services.activity.entries().reversed())
-        let monthStart = Calendar.current.dateInterval(of: .month, for: Date())?.start ?? Date()
-        (monthRequests, monthCost) = await services.activity.summary(since: monthStart)
+        let month = await services.activity.summary(monthOf: Date())
+        (monthRequests, monthCost) = (month.requests, month.costUSD)
         let state = await services.routingState(catalog: registry.catalog, policies: policies)
         let router = ModelRouter(registry: registry, state: state)
         for feature in Self.features {
@@ -67,18 +74,19 @@ final class AISettingsModel {
         }
     }
 
-    /// Saves a key for the provider's current endpoint. The text field is cleared by the view
-    /// whatever happens; the key is never shown again.
+    /// Saves a key for the provider's current endpoint: its scheme, host and port. The text field is
+    /// cleared by the view whatever happens; the key is never shown again.
     func saveKey(_ text: String, for spec: ProviderSpec) async {
-        guard let services else { return }
+        guard let services, let catalog else { return }
         guard let key = APIKey(text) else {
             setupResult[spec.id] = "That does not look like a key: it is empty, too long, or has spaces or unusual characters."
             return
         }
-        guard let host = spec.host else { return }
+        guard let origin = spec.keyOrigin else { return }
         do {
-            try services.credentials.save(key, provider: spec.id, host: host, accessibility: services.keyAccessibility(policies: policies))
-            setupResult[spec.id] = "Key saved for \(host)."
+            try services.credentials.save(key, provider: spec.id, origin: origin,
+                                          accessibility: services.keyAccessibility(for: spec, catalog: catalog, policies: policies))
+            setupResult[spec.id] = "Key saved for \(origin)."
         } catch {
             setupResult[spec.id] = "The key was not saved. \(error)"
         }
@@ -93,6 +101,27 @@ final class AISettingsModel {
             setupResult[spec.id] = "The key was not removed. \(error)"
         }
         await reload()
+    }
+
+    /// Setup requests started from this screen, so they can be stopped when the app leaves the
+    /// foreground. Setup never runs in the background.
+    private var setupTasks: [UUID: Task<Void, Never>] = [:]
+
+    /// Runs one setup action from a tap, tracked so `sceneMovedToBackground` can cancel it.
+    func startSetup(_ work: @escaping @MainActor (AISettingsModel) async -> Void) {
+        let id = UUID()
+        setupTasks[id] = Task { [weak self] in
+            guard let self else { return }
+            await work(self)
+            self.setupTasks[id] = nil
+        }
+    }
+
+    /// Cancels every setup request still running or waiting to retry. The transport also refuses
+    /// each attempt once the app is in the background; this stops the waiting as well.
+    func sceneMovedToBackground() {
+        for task in setupTasks.values { task.cancel() }
+        setupTasks.removeAll()
     }
 
     #if KEEPER_AI_NETWORK
@@ -159,7 +188,7 @@ final class AISettingsModel {
             case .notConfigured: return "This provider is not set up. Check its endpoint and key."
             case .unauthorized: return "The provider did not accept the key."
             case .rateLimited(let after):
-                return after.map { "Too many requests. Try again in \(Int($0.rounded(.up))) seconds." } ?? "Too many requests. Try again shortly."
+                return after.map { "Too many requests. Try again \(ProviderErrors.waitDescription($0))." } ?? "Too many requests. Try again shortly."
             case .overBudget: return "This month's budget for this provider is used up."
             case .offline: return "The endpoint could not be reached."
             case .contextTooLong: return "The request was too long for the model."
@@ -212,15 +241,9 @@ final class AISettingsModel {
         } catch {
             problem = "The setting was not saved. \(AssistantLibrary.describe(error))"
         }
+        // Reloading gives each key the class its provider needs: after the first unlock only for
+        // providers a background-enabled feature routes to, unlocked-only for every other.
         await reload()
-        // Background use needs keys after the first unlock; without it they go back to unlocked-only.
-        if let services, let catalog {
-            do {
-                try services.updateKeyAccessibility(catalog: catalog, policies: policies)
-            } catch {
-                problem = "Keys could not be updated for background use. \(error)"
-            }
-        }
     }
 
     func providerName(_ id: String) -> String { catalog?.provider(id)?.name ?? id }
@@ -228,6 +251,7 @@ final class AISettingsModel {
 
 struct AISettingsView: View {
     @State private var model = AISettingsModel()
+    @Environment(\.scenePhase) private var scenePhase
 
     var body: some View {
         List {
@@ -287,6 +311,9 @@ struct AISettingsView: View {
         }
         .navigationTitle("AI settings")
         .task { await model.reload() }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .background { model.sceneMovedToBackground() }
+        }
     }
 }
 
@@ -352,6 +379,7 @@ private struct AIFeatureRoutingView: View {
 
 private struct AIProviderView: View {
     let model: AISettingsModel
+    @Environment(\.scenePhase) private var scenePhase
     let entry: ModelRegistry.Entry
     let budget: Double?
     @State private var keyText = ""
@@ -379,7 +407,7 @@ private struct AIProviderView: View {
             #if KEEPER_AI_NETWORK
             if entry.hasAdapter, entry.spec.discoverModels {
                 Section {
-                    Button("Refresh models") { Task { await model.refreshModels(entry.spec) } }
+                    Button("Refresh models") { model.startSetup { await $0.refreshModels(entry.spec) } }
                         .disabled(model.busy.contains(entry.id))
                 } footer: {
                     Text("Asks \(entry.spec.host ?? "the endpoint") for its model list. Models it lists without a price set in the model list are not used.")
@@ -391,7 +419,8 @@ private struct AIProviderView: View {
                         ForEach(entry.spec.models) { Text($0.name).tag($0.id) }
                     }
                     Button("Send test prompt") {
-                        Task { await model.sendTestPrompt(entry.spec, model: testModel ?? entry.spec.models[0].id) }
+                        let chosen = testModel ?? entry.spec.models[0].id
+                        model.startSetup { await $0.sendTestPrompt(entry.spec, model: chosen) }
                     }
                     .disabled(model.busy.contains(entry.id))
                 } footer: {
@@ -413,6 +442,9 @@ private struct AIProviderView: View {
             }
         }
         .navigationTitle(entry.spec.name)
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .background { model.sceneMovedToBackground() }
+        }
     }
 
     @ViewBuilder private var keySection: some View {
@@ -423,8 +455,8 @@ private struct AIProviderView: View {
                 LabeledContent("Key", value: "None saved")
             case .saved(let accessibility):
                 LabeledContent("Key", value: accessibility == .afterFirstUnlockThisDeviceOnly ? "Saved · readable after first unlock" : "Saved · readable while unlocked")
-            case .savedForOtherHost:
-                Label("The saved key was entered for another endpoint and is never sent here. Enter it again.", systemImage: "exclamationmark.triangle.fill")
+            case .savedForOtherOrigin:
+                Label("The saved key was entered for another endpoint, port or scheme and is never sent here. Enter it again.", systemImage: "exclamationmark.triangle.fill")
                     .foregroundStyle(.orange)
             }
             SecureField(status == KeyStatus.none ? "Paste key" : "Paste a new key", text: $keyText)
@@ -436,10 +468,10 @@ private struct AIProviderView: View {
                 keyText = ""
                 Task { await model.saveKey(text, for: entry.spec) }
             }
-            .disabled(keyText.isEmpty || entry.spec.host == nil)
+            .disabled(keyText.isEmpty || entry.spec.keyOrigin == nil)
             #if KEEPER_AI_NETWORK
             if case .saved = status {
-                Button("Test key") { Task { await model.testKey(entry.spec) } }
+                Button("Test key") { model.startSetup { await $0.testKey(entry.spec) } }
                     .disabled(model.busy.contains(entry.id))
             }
             #endif
@@ -487,7 +519,7 @@ private struct ProviderRow: View {
                     switch keyStatus ?? KeyStatus.none {
                     case .saved: Text("· key saved")
                     case .none: Text("· no key")
-                    case .savedForOtherHost: Text("· key for another endpoint")
+                    case .savedForOtherOrigin: Text("· key for another endpoint")
                     }
                 }
             }

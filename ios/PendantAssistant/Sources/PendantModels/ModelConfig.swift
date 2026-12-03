@@ -122,6 +122,25 @@ public enum ProviderKind {
     public static let jsonLimit: [String: JSONSupport] = [appleFoundationModels: .object]
 }
 
+/// The request field that caps a reply's output, per wire format. Every request sends exactly one,
+/// and the usage ledger reserves for exactly that cap (§4.6). A config may only choose among the
+/// fields a format's servers honor; anything else is refused at load time, since a misspelled field
+/// would leave the reply uncapped.
+public enum OutputCapField {
+    public static let allowed: [String: Set<String>] = [
+        ProviderKind.anthropicMessages: ["max_tokens"],
+        ProviderKind.openAIChatCompletions: ["max_tokens", "max_completion_tokens"],
+        ProviderKind.appleFoundationModels: [],
+    ]
+
+    /// The field a request of this kind sends: the configured one when it is allowed, otherwise the
+    /// format's default.
+    public static func field(kind: String, configured: String?) -> String {
+        if let configured, allowed[kind]?.contains(configured) == true { return configured }
+        return "max_tokens"
+    }
+}
+
 // MARK: - Resolved catalog
 
 public struct ProviderSpec: Sendable, Equatable, Identifiable {
@@ -140,6 +159,8 @@ public struct ProviderSpec: Sendable, Equatable, Identifiable {
     public var locality: Locality
 
     public var host: String? { baseURL.flatMap(HostLocality.host(of:)) }
+    /// The scheme, host and port a key for this provider is bound to (§4.4).
+    public var keyOrigin: KeyOrigin? { baseURL.flatMap(KeyOrigin.init(url:)) }
     public var requiresCredential: Bool { auth != .none }
 
     public var descriptor: ProviderDescriptor {
@@ -393,16 +414,24 @@ enum ConfigRules {
         }
     }
 
+    /// Tiers must rise: each threshold above the last, and no rate below the one before it. A tier
+    /// that got cheaper would let a request reserved at the ceiling's low rate settle at a higher one.
     static func priceProblem(_ price: ModelPrice) -> String? {
         func valid(_ rate: Double) -> Bool { rate >= 0 && rate.isFinite }
         guard valid(price.input), valid(price.output) else { return "has a negative price." }
         var threshold = 0
+        var input = price.input, output = price.output
         for tier in price.tiers ?? [] {
             guard valid(tier.input), valid(tier.output) else { return "has a negative price." }
             guard tier.aboveInputTokens > threshold else {
                 return "has price tiers that are not in ascending order of aboveInputTokens."
             }
+            guard tier.input >= input, tier.output >= output else {
+                return "has a price tier cheaper than the one before it. Tiers may only raise prices."
+            }
             threshold = tier.aboveInputTokens
+            input = tier.input
+            output = tier.output
         }
         return nil
     }
@@ -468,6 +497,11 @@ enum ConfigRules {
         if !ProviderKind.known.contains(kind) {
             issues.append(.init(severity: .warning, layer: layer,
                                 message: "Provider \"\(entry.id)\" has kind \"\(kind)\", which this build has no adapter for."))
+        }
+        if let field = entry.maxTokensField, let allowed = OutputCapField.allowed[kind], !allowed.contains(field) {
+            let names = allowed.sorted().joined(separator: " or ")
+            error("Provider \"\(entry.id)\" has maxTokensField \"\(field)\", which \(kind) does not honor as an output cap. Use \(names).")
+            return nil
         }
         let discover = entry.discoverModels ?? false
         let jsonLimit = ProviderKind.jsonLimit[kind]
