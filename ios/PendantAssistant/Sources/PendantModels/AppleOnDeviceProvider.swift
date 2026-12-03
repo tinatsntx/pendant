@@ -109,6 +109,18 @@ public struct AppleOnDeviceProvider: ModelProvider {
         return body
     }
 
+    /// The text a cumulative snapshot adds after what was already sent, or nil when it adds nothing or does
+    /// not extend it. Compared by Unicode scalar, not by character: a snapshot can extend the last character
+    /// (a combining mark or an emoji joiner) without adding a new one, and a character-level prefix check
+    /// would drop or repeat that text. Appending the returned scalars rebuilds the snapshot exactly.
+    static func streamDelta(emitted: String, snapshot: String) -> String? {
+        let sent = emitted.unicodeScalars, now = snapshot.unicodeScalars
+        guard now.count > sent.count, now.starts(with: sent) else { return nil }
+        var delta = String.UnicodeScalarView()
+        delta.append(contentsOf: now.dropFirst(sent.count))
+        return String(delta)
+    }
+
     static func mapped(_ error: Error) -> Error {
         if error is ModelError || error is CancellationError { return error }
         #if canImport(FoundationModels)
@@ -144,8 +156,8 @@ public struct AppleOnDeviceProvider: ModelProvider {
                     try Task.checkCancellation()
                     let text = snapshot.content
                     // Snapshots are cumulative. Send only what is new.
-                    guard text.count > emitted.count, text.hasPrefix(emitted) else { continue }
-                    continuation.yield(.text(String(text.dropFirst(emitted.count))))
+                    guard let delta = Self.streamDelta(emitted: emitted, snapshot: text) else { continue }
+                    continuation.yield(.text(delta))
                     emitted = text
                 }
             }

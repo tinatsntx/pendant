@@ -107,3 +107,18 @@ func waitUntil(_ condition: @Sendable () -> Bool, seconds: Double = 5) async thr
         try await Task.sleep(nanoseconds: 5_000_000)
     }
 }
+
+// Review finding (Codex bot, PR #14): a snapshot that extends the last character must still stream its text.
+@Test func streamDeltasFollowUnicodeScalarsNotCharacters() {
+    // A combining acute accent extends "e" without adding a character.
+    let accent = AppleOnDeviceProvider.streamDelta(emitted: "cafe", snapshot: "cafe\u{301}")
+    #expect(accent == "\u{301}")
+    #expect("cafe" + (accent ?? "") == "cafe\u{301}")
+    // A zero-width joiner and a second emoji extend one emoji cluster.
+    let family = AppleOnDeviceProvider.streamDelta(emitted: "hi \u{1F469}", snapshot: "hi \u{1F469}\u{200D}\u{1F467}")
+    #expect(family == "\u{200D}\u{1F467}")
+    // Plain growth, no growth, and a revision that does not extend what was sent.
+    #expect(AppleOnDeviceProvider.streamDelta(emitted: "Hel", snapshot: "Hello") == "lo")
+    #expect(AppleOnDeviceProvider.streamDelta(emitted: "Hello", snapshot: "Hello") == nil)
+    #expect(AppleOnDeviceProvider.streamDelta(emitted: "Hello", snapshot: "Help me") == nil)
+}

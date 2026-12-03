@@ -137,7 +137,7 @@ struct JSONSource {
         var gap = bytes[start..<last.range.lowerBound]
         if !gap.contains(0x0A) { gap = [0x20] }
         let at = last.range.upperBound
-        return (at..<at, [UInt8](",".utf8) + gap + Array(text.utf8))
+        return (at..<at, [UInt8](",".utf8) + Array(gap) + Array(text.utf8))
     }
 
     private func splice(_ edit: (Range<Int>, [UInt8])) -> Data {
