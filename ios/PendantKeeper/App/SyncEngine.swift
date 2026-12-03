@@ -707,15 +707,18 @@ final class SyncEngine {
         maintenanceProgress = progress
         // Publish the committed sync and its maintenance in a single consumer update.
         archiveChanged = false
+        // Evidence the coordinator observed but could not save keeps those recorders' pages on the phone.
+        let unsaved = unsavedStorageHolds
         work.submit({
-            try storage.runMaintenance(deadline: deadline, shouldContinue: { !progress.isCancelled })
+            try storage.runMaintenance(deadline: deadline, shouldContinue: { !progress.isCancelled }, unsaved: unsaved)
         }) { result in
             self.maintenanceProgress = nil
             let success: Bool
             switch result {
-            case .success:
+            case .success(let hold):
                 success = !progress.isCancelled
-                self.maintenanceProblem = nil
+                // A held offload is not a failure, but the owner sees why pages stay on the phone.
+                self.maintenanceProblem = hold
             case .failure(let error):
                 success = false
                 self.maintenanceProblem = error.localizedDescription
@@ -766,6 +769,51 @@ final class SyncEngine {
         do { try freeing.setAutomatic(enabled, for: pendant?.id) }
         catch { storageFreeingNotice = "Storage freeing setting could not be saved: \(error.localizedDescription)" }
         refreshFreeingState()
+    }
+
+    /// Recorders whose storage-freeing evidence only memory holds after a failed journal save.
+    var unsavedStorageHolds: Set<String> { freeing?.unsavedHoldDevices ?? [] }
+
+    /// "Forget this Pendant" (rule R2): its recordings may then move to iCloud Drive although that Pendant
+    /// may still hold them, and its storage-freeing holds no longer keep them. Only for a recorder that is
+    /// not the selected Pendant, has no unfinished sync and no pending storage-free request. If it ever
+    /// delivers pages again, Keeper tracks it again before archiving the first one.
+    func canForget(_ device: String) -> Bool {
+        phase == .idle && activeFreeingJobs == 0 && !maintainingStorage && !exporting && library != nil
+            && pendant?.id.uuidString != device && journal.active?.peripheral?.uuidString != device
+            && freeing?.pendingScope?.device != device
+    }
+
+    func forgetRecorder(_ device: String) {
+        guard canForget(device), let library else { return }
+        work.submit({
+            // The journal file is authoritative even when the coordinator is not loaded.
+            guard try StorageFreeingJournalSnapshot(root: library.root).pendingDevice != device else {
+                throw StorageFreeingError.busy
+            }
+            try library.forget(device)
+        }) { [weak self] result in
+            guard let self else { return }
+            if case let .failure(error) = result {
+                self.storageFreeingNotice = "Keeper could not forget that Pendant: \(error.localizedDescription)"
+            }
+            self.maintenanceDue = true
+            self.storageRevision += 1
+            self.refreshSummary()
+        }
+    }
+
+    /// Undo "Forget this Pendant". Its recordings stay on this iPhone until Keeper frees them from it.
+    func rememberRecorder(_ device: String) {
+        guard let library else { return }
+        work.submit({ try library.remember(device) }) { [weak self] result in
+            guard let self else { return }
+            if case let .failure(error) = result {
+                self.storageFreeingNotice = "Keeper could not remember that Pendant: \(error.localizedDescription)"
+            }
+            self.storageRevision += 1
+            self.refreshSummary()
+        }
     }
 
     func startStorageTrial() {
@@ -1002,6 +1050,9 @@ final class SyncEngine {
             return
         }
         if case let .payload(data) = event {
+            // A page at or below a confirmed deletion holds offload durably before it can be archived,
+            // whatever happens to this batch afterwards.
+            if let freeing, let target { freeing.observeDelivered(data, recorder: target) }
             if batch != nil {
                 let rejected = batch?.rejection
                 batch?.receive(data)
@@ -1124,6 +1175,9 @@ final class SyncEngine {
         catch { statusRejection = " The storage status could not be read (\(error))."; return }
         preflightRequest = nil
         guard let target else { throw JournalError.wrongRecorder }
+        // Before any page of this sync is archived: a status reaching a confirmed deletion holds offload,
+        // and a status past a held boundary, or a verified empty one, clears that recorder's holds.
+        observeFreeingStatus(data, recorder: target, session: snapshot.session, requestID: request)
         checkedSnapshot = snapshot
         automation?.observe(snapshot)
         if attempt == .automatic, automation?.recentlyVerified(snapshot, recorder: target, now: now()) == true {
@@ -1154,6 +1208,15 @@ final class SyncEngine {
                 self.fail("Could not start the sync (\(error)).")
             }
         }
+    }
+
+    /// Storage-freeing bookkeeping never stops copying recordings. If the journal can't be saved, the
+    /// coordinator keeps that recorder's offload held in memory, locks freeing and says so.
+    private func observeFreeingStatus(_ data: Data, recorder: UUID, session: UInt32, requestID: UInt32) {
+        guard let freeing else { return }
+        do { try freeing.observeSyncStatus(data, recorder: recorder, session: session, requestID: requestID) }
+        catch { storageFreeingNotice = "Storage freeing could not check this sync's status: \(error.localizedDescription)" }
+        refreshFreeingState()
     }
 
     private func startBatch(state: StorageState, target: UUID) throws {

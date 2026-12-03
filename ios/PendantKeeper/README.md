@@ -54,13 +54,32 @@ Complete a sync and allow 24 hours for the verified copies to age. **First stora
 
 A pending request is checked against the original recorder after any interrupted batch has stopped. Keeper does not resend that request. If Keeper reports an anomaly, read its notice in Archive before considering another supervised trial.
 
+When the Pendant starts a new recording session, the oldest pages it still holds belong to the earlier session. Keeper verifies each page against the archived copy for its own session, so trials and automatic freeing continue across a session change. The pages in one window must run from older to newer sessions, and no page may come from a session newer than the one the Pendant reports.
+
+Turning **Automatic storage freeing** back on checks that every page that could enter a storage-free request has its verified copy on this iPhone. Pages already in iCloud Drive with a valid receipt are skipped when they cannot enter one: Keeper confirmed freeing them, or they came from a different Pendant, for example one you forgot.
+
+Storage-freeing records never stop a sync. If Keeper can't save them, recordings still copy to the iPhone. Freeing stays locked until another supervised trial, and that Pendant's recordings stay on the iPhone until a later save succeeds.
+
 ## Recording storage on the iPhone
 
 Archive shows original audio on this iPhone and in iCloud Drive. Keeper trims the least recently used derived audio when its cache exceeds 1 GB or free space falls below 2 GB. The two Personal Team schemes keep raw recordings on the phone.
 
 The **PendantKeeper-iCloud** scheme requires an Apple Developer Program team, an associated iCloud Documents container, and iCloud Drive enabled on the phone. Its default offload age is 30 days. Set an age from 7 to 365 days in Archive. Keeper re-hashes the Drive page and manifest, checks that iOS has uploaded both, and syncs a local receipt before removing the phone copy. Downloading a recording verifies its hash again. The Drive document then holds its original audio.
 
-The regular export lists Drive originals by path and hash. **Complete export with iCloud audio** downloads and verifies the originals before publishing the export. Recording storage maintenance runs after sync and during a power-and-network background opportunity. A pending or unconfirmed Pendant deletion holds raw-page offload.
+Pages leave the iPhone only after Keeper has freed them from the Pendant, or after you forget an old Pendant. With automatic storage freeing on, Keeper frees the oldest pages first after each complete sync, so in normal use every page eventually qualifies. A page Keeper has not freed stays on the iPhone however old it is: the Pendant may still hold it, and the next sync would bring it back. Archive says how many old pages are waiting and why.
+
+To let the recordings of a Pendant you no longer use move to iCloud Drive, choose **Forget a Pendant…** in Archive. You can't forget the Pendant you sync with, a Pendant with an unfinished sync, or one whose storage-free request is still being checked. Keeper keeps this choice in the part of the archive that device backups include, so a restored iPhone still has it. After a restore, iOS gives your Pendant a new identity, so its old identity appears in that list. If a forgotten Pendant syncs again, Keeper starts tracking it again before it saves that Pendant's first page. Its recordings then stay on the iPhone until Keeper frees them from it, and Archive says so. **Remember** undoes a forget.
+
+Keeper also keeps a Pendant's recordings on the iPhone in these cases, and Archive shows the reason:
+
+- A storage-free request is waiting to be checked. This pauses offload for every Pendant until the check finishes.
+- A storage-free request for that Pendant was not confirmed. This lasts until Keeper next checks that Pendant's storage.
+- The Pendant sent pages again that Keeper had confirmed freeing. This lasts until a sync shows those pages are gone, or the Pendant reports that it is empty.
+- Keeper could not save its storage-freeing records. This lasts until a later save succeeds.
+
+Apart from the first case, each one affects only its own Pendant, and forgetting a Pendant ends them. A page repaired from an older Keeper's empty copy follows the same rules. Keeper keeps the empty copy as review evidence, so the repaired page stays on the iPhone, and Archive says why.
+
+The regular export lists Drive originals by path and hash. **Complete export with iCloud audio** downloads and verifies the originals before publishing the export. Recording storage maintenance runs after sync and during a power-and-network background opportunity. Automatic freeing stays locked after an unconfirmed deletion or a redelivery until another supervised trial passes.
 
 ## Automatic transcription and daily notes
 

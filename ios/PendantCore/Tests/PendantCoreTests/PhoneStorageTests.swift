@@ -107,6 +107,21 @@ private final class PhoneRig {
     }
 }
 
+/// Synthetic iCloud Drive. Every staged page is immediately current and uploaded.
+private final class PhoneDrive: ArchiveCloudStore, @unchecked Sendable {
+    var available = true
+    private var pages: [String: (Data, Data)] = [:]
+    func stage(_ bytes: Data, manifest: Data, for entry: LedgerEntry) {
+        if pages[entry.rawPath] == nil { pages[entry.rawPath] = (bytes, manifest) }
+    }
+    func withSnapshot(for entry: LedgerEntry, _ body: (Data, Data, () throws -> Bool) throws -> Void) throws {
+        let page = try XCTUnwrap(pages[entry.rawPath])
+        try body(page.0, page.1, { true })
+    }
+    func contentsOrRequestDownload(for entry: LedgerEntry) -> Data? { pages[entry.rawPath]?.0 }
+    func evictCachedPage(for entry: LedgerEntry) {}
+}
+
 @MainActor
 final class PhoneStorageTests: XCTestCase, @unchecked Sendable {
     func testQualificationFollowsRecorderAndEpochAcrossRecordingSessions() async throws {
@@ -481,6 +496,286 @@ final class PhoneStorageTests: XCTestCase, @unchecked Sendable {
             let evidence = try FileManager.default.contentsOfDirectory(atPath: r.root.appending(path: "storage-freeing").path)
             XCTAssertTrue(evidence.contains { UUID(uuidString: String($0.dropLast(5))) != nil })
         }
+    }
+
+    // Audit 62c73a2: after a normal session change, the oldest pages of the status window still
+    // carry the earlier session. Each index is verified under its own session's ledger scope,
+    // the token stays bound to the live status scope, and both sessions record the boundary.
+    func testWindowSpanningSessionChangeQualifiesAndFreesBothSessions() async throws {
+        let r = try PhoneRig(newest: 20, load: true)
+        let earlier = try PageScope(device: r.scope.device, session: 6, epoch: r.scope.epoch)
+        func scope(_ index: UInt32) -> PageScope { index <= 14 ? earlier : r.scope }
+        for index in UInt32(10)...20 {
+            try r.archive.capture(storageBuffer: synthetic(index, session: scope(index).session),
+                                  scope: scope(index), index: index, day: "2026-12-02")
+        }
+        func window(oldest: UInt32) throws -> StorageFreeingBatch {
+            var batch = StorageFreeingBatch(scope: r.scope, connection: r.connection)
+            for index in oldest...20 { batch.receive(Wire.bytes(2, synthetic(index, session: scope(index).session))) }
+            XCTAssertNil(batch.rejection)
+            try batch.finish(r.status(oldest: oldest))
+            return batch
+        }
+        assertNilValue(try await r.coordinator.planAfterSync(window(oldest: 10), supervisedTrial: true))
+        r.elapsed = 86_400
+        let plan = try requiredPlan(try await r.coordinator.planAfterSync(window(oldest: 10), supervisedTrial: true))
+        XCTAssertEqual(plan.upTo, 18) // spans session 6 (10–14) and session 7 (15–18)
+        var issued: AckBoundary.Token?
+        try await r.coordinator.perform(plan, readStatus: { try r.status(oldest: r.writes == 0 ? 10 : 19) }, write: { token, status in
+            issued = token
+            try r.submit(token, status)
+        }, observeBatch: { after in try r.batch(oldest: after.state.oldest) })
+        XCTAssertEqual(issued?.scope, r.scope)
+        XCTAssertEqual(r.writes, 1)
+        XCTAssertTrue(r.coordinator.automaticEnabled(for: r.scope))
+        let journal = try StorageFreeingJournalSnapshot(root: r.root)
+        for index in UInt32(10)...20 {
+            XCTAssertEqual(journal.confirmedFreed(scope: scope(index), index: index), index <= 18, "\(index)")
+        }
+        // Redelivery below either session's confirmed boundary remains an anomaly.
+        do { _ = try await r.coordinator.planAfterSync(window(oldest: 14)); XCTFail("Redelivery accepted") }
+        catch StorageFreeingError.priorBoundary(let prior) { XCTAssertEqual(prior, 18) }
+        XCTAssertFalse(r.coordinator.qualified(for: r.scope))
+        XCTAssertEqual(r.writes, 1)
+    }
+
+    func testWindowSessionsMustAdvanceWithIndexAndNeverExceedStatusSession() async throws {
+        let r = try PhoneRig()
+        var newer = StorageFreeingBatch(scope: r.scope, connection: r.connection)
+        newer.receive(Wire.bytes(2, synthetic(10, session: 8)))
+        XCTAssertNotNil(newer.rejection)
+        var reordered = StorageFreeingBatch(scope: r.scope, connection: r.connection)
+        for (index, session) in [(10, 6), (11, 7), (12, 6), (13, 7)] as [(UInt32, UInt32)] {
+            reordered.receive(Wire.bytes(2, synthetic(index, session: session)))
+        }
+        XCTAssertNil(reordered.rejection)
+        XCTAssertThrowsError(try reordered.finish(r.status())) {
+            XCTAssertEqual($0 as? StorageFreeingError, .unexpectedBatch)
+        }
+        // An older-session page with no ledger row under its own session cannot qualify.
+        var unarchived = StorageFreeingBatch(scope: r.scope, connection: r.connection)
+        unarchived.receive(Wire.bytes(2, synthetic(10, session: 6)))
+        for index in UInt32(11)...13 { unarchived.receive(Wire.bytes(2, synthetic(index))) }
+        try unarchived.finish(r.status())
+        do { _ = try await r.coordinator.planAfterSync(unarchived, supervisedTrial: true); XCTFail("Unarchived page accepted") }
+        catch StorageFreeingError.missingPage(let index) { XCTAssertEqual(index, 10) }
+        XCTAssertEqual(r.writes, 0)
+    }
+
+    // Audit 62c73a2: Drive-only pages that can never enter this recorder's ACK do not block turning
+    // automatic freeing back on: Keeper confirmed freeing them (one ACK frees the whole index prefix),
+    // or they belong to another recorder. Any other Drive-only page of this recorder does.
+    func testReenablingAcceptsDriveOnlyPagesThatCannotEnterAnAck() async throws {
+        let r = try PhoneRig()
+        let other = try PageScope(device: "other", session: 3, epoch: r.scope.epoch)
+        try r.archive.capture(storageBuffer: synthetic(1, session: 3), scope: other, index: 1, day: "2025-06-15")
+        try r.archive.capture(storageBuffer: synthetic(5), scope: r.scope, index: 5, day: "2025-06-15")
+        r.archive.setOffloadStore(PhoneDrive())
+        try await r.finish(r.plan()) // confirms through 11
+        let later = Date(timeIntervalSince1970: 1_900_000_000)
+        func offload(_ scope: PageScope, _ index: UInt32) throws {
+            let entry = try XCTUnwrap(r.archive.committedEntry(scope: scope, index: index))
+            XCTAssertEqual(try r.archive.offload(entry, now: later) { true }, .offloaded)
+        }
+        try offload(other, 1)    // a second Pendant
+        try offload(r.scope, 5)  // below the confirmed ACK through 11
+        try offload(r.scope, 11) // freed by Keeper
+        try r.coordinator.setAutomatic(false, for: r.scope.device, epoch: r.scope.epoch)
+        try r.coordinator.setAutomatic(true, for: r.scope.device, epoch: r.scope.epoch)
+        XCTAssertTrue(r.coordinator.automaticEnabled(for: r.scope))
+        try r.coordinator.setAutomatic(false, for: r.scope.device, epoch: r.scope.epoch)
+        try offload(r.scope, 12) // still on the Pendant as far as Keeper knows
+        XCTAssertThrowsError(try r.coordinator.setAutomatic(true, for: r.scope.device, epoch: r.scope.epoch)) {
+            XCTAssertEqual($0 as? ArchiveOffloadError, .phoneCopyRequired(12))
+        }
+        XCTAssertFalse(r.coordinator.automaticEnabled(for: r.scope))
+        XCTAssertEqual(r.writes, 1)
+    }
+
+    // MARK: Offload release (PR 9 redesign)
+
+    /// A correlated OFF status payload for `observeSyncStatus`, on the rig's recorder.
+    private func statusPayload(_ r: PhoneRig, oldest: UInt32, newest: UInt32, session: UInt32 = 7,
+                               free: UInt64? = nil, total: UInt64 = 1_024) -> (Data, UInt32) {
+        r.request += 1
+        let used = UInt64(newest) + 1 >= UInt64(oldest) ? UInt64(newest) + 1 - UInt64(oldest) : 0
+        let storage = Wire.integer(1, UInt64(oldest)) + Wire.integer(2, UInt64(newest)) + Wire.integer(3, UInt64(session))
+            + Wire.integer(4, free ?? total - used) + Wire.integer(5, total)
+        let reply = Wire.bytes(5, Wire.bytes(5, storage) + Wire.integer(6, 0)) + Wire.bytes(6, Wire.integer(1, UInt64(r.request)))
+        return (reply, r.request)
+    }
+
+    @discardableResult
+    private func observe(_ r: PhoneRig, oldest: UInt32, newest: UInt32, free: UInt64? = nil,
+                         scope: PageScope? = nil) throws -> Data? {
+        let (payload, id) = statusPayload(r, oldest: oldest, newest: newest, free: free)
+        try r.coordinator.observeSyncStatus(payload, scope: scope ?? r.scope, requestID: id)
+        return try? Data(contentsOf: r.root.appending(path: "storage-freeing/state.json"))
+    }
+
+    private func freed(_ r: PhoneRig, _ scope: PageScope, _ index: UInt32) throws -> Bool {
+        try StorageFreeingJournalSnapshot(root: r.root).confirmedFreed(scope: scope, index: index)
+    }
+
+    private func hold(_ r: PhoneRig, device: String? = nil) throws -> String? {
+        try StorageFreeingJournalSnapshot(root: r.root).holdReason(device: device ?? r.scope.device, epoch: r.scope.epoch)
+    }
+
+    // R1: only Keeper's own confirmed outcome frees a page for offload, for its exact scope. A complete
+    // window says nothing about the pages below it, and nothing carries over to another session after
+    // an index reset or to another recorder.
+    func testOnlyAConfirmedKeeperDeletionReleasesAPage() async throws {
+        let r = try PhoneRig()
+        let reset = try PageScope(device: r.scope.device, session: 8, epoch: r.scope.epoch)
+        let other = try PageScope(device: "other", session: 7, epoch: r.scope.epoch)
+        assertNilValue(try await r.coordinator.planAfterSync(r.batch(oldest: 12))) // a complete window from 12
+        for index in UInt32(10)...13 { XCTAssertFalse(try freed(r, r.scope, index), "\(index)") }
+        try await r.finish(r.plan()) // confirms through 11
+        for index in UInt32(10)...13 { XCTAssertEqual(try freed(r, r.scope, index), index <= 11, "\(index)") }
+        XCTAssertFalse(try freed(r, reset, 1))
+        XCTAssertFalse(try freed(r, other, 1))
+        XCTAssertNil(try hold(r))
+        XCTAssertTrue(try StorageFreeingJournalSnapshot(root: r.root).permitsRemoval())
+        XCTAssertEqual(r.writes, 1)
+    }
+
+    // A journal written by main 62c73a2 decodes. Fields an unmerged build of this PR wrote (a recorder's
+    // "oldest page" floor) are ignored: such a floor never releases a page, e.g. one of a reset session.
+    func testMainFormatJournalDecodesAndAnIntermediateFloorReleasesNothing() async throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let scope: [String: Any]
+        do {
+            let r = try PhoneRig(directory: directory)
+            scope = ["device": r.scope.device, "session": r.scope.session, "epoch": r.scope.epoch]
+            let recorder: [String: Any] = ["device": r.scope.device, "epoch": r.scope.epoch]
+            let state: [String: Any] = ["ownerEnabled": true, "confirmedThrough": [scope, 11], "pendantOldest": [recorder, 90]]
+            let bytes = try JSONSerialization.data(withJSONObject: state)
+            let record = try JSONSerialization.data(withJSONObject: ["bytes": bytes.base64EncodedString(), "digest": SHA256.hex(bytes)])
+            try record.write(to: r.root.appending(path: "storage-freeing/state.json"))
+        }
+        let r = try PhoneRig(directory: directory, load: true)
+        let reset = try PageScope(device: r.scope.device, session: 8, epoch: r.scope.epoch)
+        XCTAssertTrue(try freed(r, r.scope, 11))
+        XCTAssertFalse(try freed(r, r.scope, 12))
+        XCTAssertFalse(try freed(r, reset, 1))
+        XCTAssertNil(try hold(r))
+        XCTAssertTrue(r.coordinator.ownerWantsAutomatic)
+        XCTAssertFalse(r.coordinator.qualified(for: r.scope))
+        // The decoded boundary still rejects redelivery.
+        do { _ = try await r.coordinator.planAfterSync(r.batch(oldest: 10)); XCTFail("Redelivery accepted") }
+        catch StorageFreeingError.priorBoundary(let prior) { XCTAssertEqual(prior, 11) }
+        XCTAssertNotNil(try hold(r))
+    }
+
+    // An unconfirmed outcome holds only its own recorder's offload, not globally. Another recorder's
+    // status and an empty status with slots in use settle nothing. The same recorder's next verified
+    // status settles it. Freeing itself stays locked until a new trial.
+    func testUnconfirmedOutcomeHoldsOnlyItsRecorderUntilItsNextVerifiedStatus() async throws {
+        let r = try PhoneRig()
+        let plan = try await r.plan()
+        do {
+            try await r.coordinator.perform(plan, readStatus: {
+                try r.writes == 0 ? r.status() : r.status(oldest: 12, freeDelta: 1)
+            }, write: { try r.submit($0, $1) }, observeBatch: { _ in try r.batch(oldest: 12) })
+            XCTFail("Inconsistent counters were confirmed")
+        } catch {}
+        XCTAssertFalse(r.coordinator.needsReconciliation)
+        XCTAssertTrue(try StorageFreeingJournalSnapshot(root: r.root).permitsRemoval())
+        XCTAssertTrue(try hold(r)?.contains("not confirmed") == true)
+        XCTAssertNil(try hold(r, device: "other"))
+        XCTAssertFalse(try freed(r, r.scope, 10))
+        let other = try PageScope(device: "other", session: 7, epoch: r.scope.epoch)
+        try observe(r, oldest: 12, newest: 13, scope: other)
+        XCTAssertNotNil(try hold(r))
+        try observe(r, oldest: 14, newest: 13, free: 1_000)
+        XCTAssertNotNil(try hold(r))
+        try observe(r, oldest: 12, newest: 13)
+        XCTAssertNil(try hold(r))
+        XCTAssertFalse(r.coordinator.qualified(for: r.scope))
+        XCTAssertThrowsError(try r.coordinator.setAutomatic(true, for: r.scope.device, epoch: r.scope.epoch))
+        XCTAssertEqual(r.writes, 1)
+    }
+
+    // A redelivery below a confirmed boundary holds that recorder durably. A complete, verified window
+    // does not clear it. Only a later status past the held boundary, or a verified empty one, does.
+    func testRedeliveryHoldClearsOnlyOnAStatusShowingThePagesGone() async throws {
+        let r = try PhoneRig()
+        try await r.finish(r.plan()) // confirms through 11
+        do { _ = try await r.coordinator.planAfterSync(r.batch(oldest: 10)); XCTFail("Redelivery accepted") }
+        catch StorageFreeingError.priorBoundary(let prior) { XCTAssertEqual(prior, 11) }
+        XCTAssertFalse(r.coordinator.qualified(for: r.scope))
+        XCTAssertTrue(try hold(r)?.contains("10–11") == true)
+        XCTAssertNil(try hold(r, device: "other"))
+        assertNilValue(try await r.coordinator.planAfterSync(r.batch(oldest: 12)))
+        XCTAssertNotNil(try hold(r))
+        try observe(r, oldest: 11, newest: 13)
+        XCTAssertNotNil(try hold(r))
+        try observe(r, oldest: 12, newest: 13)
+        XCTAssertNil(try hold(r))
+        // A redelivery cleared by a verified empty status with every slot free.
+        try observe(r, oldest: 10, newest: 13)
+        XCTAssertNotNil(try hold(r))
+        try observe(r, oldest: 14, newest: 13, free: 1_000)
+        XCTAssertNotNil(try hold(r))
+        try observe(r, oldest: 14, newest: 13)
+        XCTAssertNil(try hold(r))
+        XCTAssertEqual(r.writes, 1)
+    }
+
+    // Every delivered page is checked before it is archived, even in a batch that is rejected or never
+    // finishes. A page at or below any confirmed boundary of its recorder holds it, whatever session its
+    // bytes carry. Pages above the boundary change nothing.
+    func testDeliveredPageBelowAConfirmedBoundaryHoldsEvenInARejectedBatch() async throws {
+        let r = try PhoneRig()
+        try await r.finish(r.plan()) // confirms through 11
+        let before = try observe(r, oldest: 12, newest: 13)
+        r.coordinator.observeDelivered(Wire.bytes(2, synthetic(12)) + Wire.bytes(2, synthetic(13)),
+                                       device: r.scope.device, epoch: r.scope.epoch)
+        XCTAssertEqual(try Data(contentsOf: r.root.appending(path: "storage-freeing/state.json")), before)
+        r.coordinator.observeDelivered(Wire.bytes(2, synthetic(11)), device: "other", epoch: r.scope.epoch)
+        XCTAssertNil(try hold(r))
+        var poisoned = StorageFreeingBatch(scope: r.scope, connection: r.connection)
+        for payload in [Wire.bytes(2, synthetic(9, session: 8)), Wire.bytes(2, synthetic(11))] {
+            poisoned.receive(payload)
+            r.coordinator.observeDelivered(payload, device: r.scope.device, epoch: r.scope.epoch)
+        }
+        XCTAssertNotNil(poisoned.rejection)
+        XCTAssertTrue(try hold(r)?.contains("9–11") == true)
+        try observe(r, oldest: 12, newest: 13)
+        XCTAssertNil(try hold(r))
+        XCTAssertEqual(r.writes, 1)
+    }
+
+    // A failed journal save never throws out of an observation, so it never stops a sync. The change
+    // stays in memory and the recorder is reported as held. No ACK runs while the journal is behind.
+    // The next save that succeeds writes what memory held and clears the fault. Freeing stays locked.
+    func testJournalFaultHoldsTheRecorderInMemoryAndClearsOnTheNextSave() async throws {
+        let r = try PhoneRig()
+        try await r.finish(r.plan()) // confirms through 11
+        let state = r.root.appending(path: "storage-freeing/state.json")
+        let saved = try Data(contentsOf: state)
+        try FileManager.default.removeItem(at: state)
+        try FileManager.default.createDirectory(at: state.appending(path: "blocked"), withIntermediateDirectories: true)
+        let (payload, id) = statusPayload(r, oldest: 10, newest: 13)
+        XCTAssertNoThrow(try r.coordinator.observeSyncStatus(payload, scope: r.scope, requestID: id))
+        r.coordinator.observeDelivered(Wire.bytes(2, synthetic(10)), device: r.scope.device, epoch: r.scope.epoch)
+        XCTAssertEqual(r.coordinator.unsavedHoldDevices, [r.scope.device])
+        XCTAssertTrue(r.notices.contains { $0.contains("could not be saved") }, "\(r.notices)")
+        XCTAssertFalse(r.coordinator.qualified(for: r.scope))
+        do { _ = try await r.coordinator.planAfterSync(r.batch(oldest: 12), supervisedTrial: true); XCTFail("Planned while faulted") }
+        catch { XCTAssertEqual(error as? StorageFreeingError, .busy) }
+        try FileManager.default.removeItem(at: state)
+        try saved.write(to: state)
+        XCTAssertNil(try hold(r)) // the file alone does not know yet
+        try r.coordinator.setAutomatic(false, for: r.scope.device, epoch: r.scope.epoch)
+        XCTAssertEqual(r.coordinator.unsavedHoldDevices, [])
+        XCTAssertTrue(try hold(r)?.contains("10–11") == true)
+        XCTAssertTrue(r.notices.last?.contains("saved again") == true, "\(r.notices)")
+        try observe(r, oldest: 12, newest: 13)
+        XCTAssertNil(try hold(r))
+        XCTAssertFalse(r.coordinator.qualified(for: r.scope))
+        XCTAssertEqual(r.writes, 1)
     }
 
     #if os(Linux)
