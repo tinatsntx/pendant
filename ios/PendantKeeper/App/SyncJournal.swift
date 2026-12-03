@@ -9,8 +9,69 @@ struct SyncWindow: Codable, Equatable {
     let freePages: UInt64
     let totalPages: UInt64
 
-    var count: Int { Int(newest) - Int(oldest) + 1 }
+    init(oldest: UInt32, newest: UInt32, session: UInt32, freePages: UInt64, totalPages: UInt64) {
+        self.oldest = oldest
+        self.newest = newest
+        self.session = session
+        self.freePages = freePages
+        self.totalPages = totalPages
+    }
+
+    init(_ state: StorageState) {
+        self.init(oldest: state.oldest, newest: state.newest, session: state.session,
+                  freePages: state.freePages, totalPages: state.totalPages)
+    }
+
+    /// Status can name the page the Pendant is still writing as `newest`. On December 2, 2026 a real Pendant
+    /// reported 2799839…2799856 with 17 occupied slots (95232 total, 95215 free) under current session 270026,
+    /// and three batches each delivered exactly 2799839…2799855. The open page is sealed and delivered later.
+    /// When the occupied-slot count matches the inclusive range, or neither reading, every reported index is
+    /// expected. A count that matches neither reading is a contradiction (`agreesWithOccupiedSlots`), and such
+    /// a sync can never be complete.
+    var newestIsOpen: Bool {
+        oldest <= newest && freePages <= totalPages && totalPages - freePages == UInt64(newest - oldest)
+    }
+
+    /// The occupied-slot count matches the bounds under the open or the inclusive reading.
+    var agreesWithOccupiedSlots: Bool {
+        guard oldest <= newest, freePages <= totalPages else { return false }
+        let occupied = totalPages - freePages, span = UInt64(newest - oldest)
+        return occupied == span || occupied == span + 1
+    }
+
+    /// Stored pages this sync must cover to be complete.
+    var count: Int { Int(newest) - Int(oldest) + (newestIsOpen ? 0 : 1) }
+
+    /// The required stored range, or nil when the Pendant holds no sealed page.
+    var stored: PageGap? {
+        count > 0 ? PageGap(first: oldest, last: oldest + UInt32(count - 1)) : nil
+    }
+
+    /// Within the reported bounds, including an open newest page that was sealed during the batch.
     func contains(_ index: UInt32) -> Bool { index >= oldest && index <= newest }
+
+    func requires(_ index: UInt32) -> Bool { stored.map { index >= $0.first && index <= $0.last } ?? false }
+
+    /// Older journals saved gaps through an open newest page. Only stored pages can be missing.
+    func clip(_ gaps: [PageGap]) -> [PageGap] {
+        guard let stored else { return [] }
+        return gaps.compactMap { gap in
+            let first = max(gap.first, stored.first), last = min(gap.last, stored.last)
+            return first <= last ? PageGap(first: first, last: last) : nil
+        }
+    }
+}
+
+extension TrialStorageSnapshot {
+    /// The same rule as `SyncWindow.agreesWithOccupiedSlots`, for a saved or fresh status: empty bounds with no
+    /// occupied slot, or bounds whose occupied count fits the open or the inclusive reading.
+    var agreesWithOccupiedSlots: Bool {
+        guard freePages <= totalPages else { return false }
+        let occupied = totalPages - freePages
+        guard !isEmpty else { return occupied == 0 }
+        let span = UInt64(newest - Int64(oldest))
+        return occupied == span || occupied == span + 1
+    }
 }
 
 /// Inclusive missing intervals keep sparse and very large windows bounded by actual coverage.
@@ -82,8 +143,11 @@ struct SyncOutcome: Codable, Equatable, Identifiable {
     var missing = 0
     var note = ""
 
+    /// Saved outcomes are re-read under the current rules. Earlier builds could record a complete outcome for a
+    /// status whose occupied-slot count contradicts its bounds; it never counts as verified coverage.
     var hasVerifiedCoverage: Bool {
         result == .complete && missing == 0 && conflicts == 0 && unverified == 0
+            && window?.agreesWithOccupiedSlots != false
     }
 
     var isClean: Bool { hasVerifiedCoverage && outsideWindow == 0 }
@@ -204,11 +268,13 @@ final class SyncJournalStore {
                 let old = decoded.history[i]
                 guard old.result != .complete, old.missingRanges == nil,
                       let window = old.window, let peripheral = old.peripheral else { continue }
-                let gaps = [PageGap(first: window.oldest, last: window.newest)]
+                let gaps = window.stored.map { [$0] } ?? []
                 decoded.history[i].missingRanges = gaps
                 decoded.history[i].missing = window.count
                 decoded.history[i].needsCoverageReconciliation = true
-                decoded.outstanding = (decoded.outstanding ?? []) + [.init(id: old.id, peripheral: peripheral, window: window, gaps: gaps)]
+                if !gaps.isEmpty {
+                    decoded.outstanding = (decoded.outstanding ?? []) + [.init(id: old.id, peripheral: peripheral, window: window, gaps: gaps)]
+                }
                 migrated = true
             }
             if migrated { try commit(decoded) }
@@ -282,7 +348,7 @@ final class SyncJournalStore {
             next.outstanding = saved.compactMap { old in
                 guard old.peripheral == outcome.peripheral, old.window.session == outcome.window?.session else { return old }
                 var updated = old
-                updated.gaps = old.gaps.flatMap { $0.removing(covered) }
+                updated.gaps = old.window.clip(old.gaps).flatMap { $0.removing(covered) }
                 return updated.gaps.isEmpty ? nil : updated
             }
         }

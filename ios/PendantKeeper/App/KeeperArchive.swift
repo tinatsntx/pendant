@@ -150,7 +150,7 @@ public final class KeeperArchive: @unchecked Sendable {
 
     func remaining(in saved: OutstandingWindow) throws -> [PageGap] {
         try checkReady()
-        // After a kill, only attribute ledger pages to a window with a matching recorder and session.
+        // Witnesses bind a page from an older session to the sync that delivered it, even across a kill.
         var covered: [UInt32] = []
         let witnessRoot = witnesses(for: saved.id)
         for witness in try contents(witnessRoot) {
@@ -161,12 +161,48 @@ public final class KeeperArchive: @unchecked Sendable {
             guard saved.gaps.contains(where: { ($0.first...$0.last).contains(key.index) }), let entry = known[key] else { continue }
             if try covers(entry) { covered.append(key.index) }
         }
-        for (key, entry) in known where key.device == saved.peripheral.uuidString && key.session == saved.window.session
+        // A verified primary from the window's own session covers its index, as before.
+        // Page indices count up across recording sessions on one recorder, so a verified primary from an earlier
+        // session can also cover its index in a window whose status named a later session. That is how stale
+        // windows from earlier builds, which kept boundary pages only as evidence, clear. A page from a later
+        // session than the window's status was recorded after that window and cannot fill its gap.
+        // A recorder can reuse an index, and nothing in a saved window says which recording supplied it. So
+        // cross-session coverage applies only while the earlier page is the sole capture at that index: no
+        // primary from another session of this recorder, and no evidence whose envelope names another session
+        // or none. Evidence records no recorder, so any evidence counts. Doubt leaves the gap open.
+        let device = saved.peripheral.uuidString
+        var sessionsAt: [UInt32: Set<UInt32>] = [:]
+        var candidates: [(key: Key, entry: LedgerEntry)] = []
+        for (key, entry) in known where key.device == device
             && saved.gaps.contains(where: { ($0.first...$0.last).contains(key.index) }) {
+            sessionsAt[key.index, default: []].insert(key.session)
+            if key.session <= saved.window.session { candidates.append((key, entry)) }
+        }
+        let crossSession = Set(candidates.filter { $0.key.session != saved.window.session }.map(\.key.index))
+        let evidence = crossSession.isEmpty ? [:] : try evidenceSessions(at: crossSession)
+        for (key, entry) in candidates {
+            if key.session != saved.window.session {
+                guard sessionsAt[key.index] == [key.session],
+                      evidence[key.index, default: []].allSatisfy({ $0 == key.session }) else { continue }
+            }
             if try covers(entry) { covered.append(key.index) }
         }
         let sorted = covered.sorted()
-        return saved.gaps.flatMap { $0.removing(sorted) }
+        return saved.window.clip(saved.gaps).flatMap { $0.removing(sorted) }
+    }
+
+    /// The envelope session of every evidence file kept under one of `indices`, nil where none is readable.
+    private func evidenceSessions(at indices: Set<UInt32>) throws -> [UInt32: [UInt32?]] {
+        var result: [UInt32: [UInt32?]] = [:]
+        for folder in ["unverified", "conflicts"] {
+            for file in try contents(root.appending(path: folder)) {
+                guard let prefix = file.lastPathComponent.split(separator: "-").first, let index = UInt32(prefix),
+                      indices.contains(index) else { continue }
+                try requireRegular(file)
+                result[index, default: []].append(try? FlashPage.trialSession(of: Data(contentsOf: file)))
+            }
+        }
+        return result
     }
 
     private func covers(_ entry: LedgerEntry) throws -> Bool {
@@ -204,9 +240,11 @@ public final class KeeperArchive: @unchecked Sendable {
         guard indexed else { throw KeeperArchiveError.notIndexed }
         guard canCapture else { throw KeeperArchiveError.unavailable(String(describing: archive.state)) }
         guard let page = Self.validPage(bytes), let index = page.index, let session = page.session else {
-            let hint = (try? FlashPage.trialIndex(of: bytes)) ?? FlashPage.trialIndexCandidates(of: bytes).first
-            try preserve(bytes, index: hint ?? 0, conflict: false)
-            return .unverified(hint)
+            // Only a unique index identifies the page for progress, early stopping and the stall timer.
+            // An envelope naming several candidates still files its evidence under the first one.
+            let unique = try? FlashPage.trialIndex(of: bytes)
+            try preserve(bytes, index: unique ?? FlashPage.trialIndexCandidates(of: bytes).first ?? 0, conflict: false)
+            return .unverified(unique)
         }
         let key = Key(device: device.uuidString, session: session, index: index)
         let hash = Self.hash(bytes)
