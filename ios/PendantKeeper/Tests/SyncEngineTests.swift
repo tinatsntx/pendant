@@ -271,9 +271,11 @@ private func varint(_ value: UInt64) -> Data {
 private func scalar(_ field: UInt64, _ value: UInt64) -> Data { varint(field << 3) + varint(value) }
 private func message(_ field: UInt64, _ value: Data) -> Data { varint(field << 3 | 2) + varint(UInt64(value.count)) + value }
 
+/// By default the free-page count agrees with the bounds: one occupied slot per reported index.
 private func status(oldest: UInt32, newest: UInt32, request: UInt32?, mode: UInt64? = 0, hasAllFields: Bool? = true,
-                    free: UInt64 = 1_000, total: UInt64 = 100_000) -> Data {
-    let storage = scalar(1, UInt64(oldest)) + scalar(2, UInt64(newest)) + scalar(3, 3) + scalar(4, free) + scalar(5, total)
+                    free: UInt64? = nil, total: UInt64 = 100_000, session: UInt32 = 3) -> Data {
+    let free = free ?? total - (newest >= oldest ? UInt64(newest - oldest) + 1 : 0)
+    let storage = scalar(1, UInt64(oldest)) + scalar(2, UInt64(newest)) + scalar(3, UInt64(session)) + scalar(4, free) + scalar(5, total)
     var content = message(5, storage)
     if let mode { content += scalar(6, mode) }
     if let hasAllFields { content += scalar(8, hasAllFields ? 1 : 0) }
@@ -295,7 +297,8 @@ private func notification(_ pages: [Data]) -> Data {
 // MARK: - Flow helpers
 
 @MainActor
-private func startSync(_ h: Harness, oldest: UInt32, newest: UInt32, file: StaticString = #filePath, line: UInt = #line) {
+private func startSync(_ h: Harness, oldest: UInt32, newest: UInt32, free: UInt64? = nil, total: UInt64 = 100_000,
+                       session: UInt32 = 3, file: StaticString = #filePath, line: UInt = #line) {
     h.engine.syncNow()
     if h.engine.phase == .choosing {
         h.radio.send(.found(device, "Test Pendant"))
@@ -308,7 +311,8 @@ private func startSync(_ h: Harness, oldest: UInt32, newest: UInt32, file: Stati
     XCTAssertEqual(h.engine.phase, .connecting, file: file, line: line)
     h.radio.ready()
     XCTAssertEqual(h.radio.commands.last, .status, file: file, line: line)
-    h.radio.send(.payload(status(oldest: oldest, newest: newest, request: UInt32(h.radio.commands.count))))
+    h.radio.send(.payload(status(oldest: oldest, newest: newest, request: UInt32(h.radio.commands.count), free: free, total: total,
+                                 session: session)))
     XCTAssertEqual(h.engine.phase, .receiving, file: file, line: line)
     XCTAssertEqual(h.radio.commands.last, .startBatch, file: file, line: line)
 }
@@ -452,7 +456,9 @@ final class SyncEngineTests: XCTestCase, @unchecked Sendable {
         let missingSession = scalar(5, 12)
         deliver(h, [13, 12], override: [12: missingSession])
         XCTAssertEqual(h.engine.progress?.received, 0)
-        XCTAssertTrue(h.scheduler.live === firstPageTimer)
+        // An identifiable page kept as evidence still shows the Pendant is sending.
+        XCTAssertFalse(h.scheduler.live === firstPageTimer)
+        XCTAssertEqual(h.engine.progress?.delivered, 1)
         deliver(h, [12])
         XCTAssertEqual(h.engine.phase, .receiving)
         XCTAssertEqual(h.engine.progress?.received, 1)
@@ -874,11 +880,13 @@ final class SyncEngineTests: XCTestCase, @unchecked Sendable {
             defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
             startSync(h, oldest: 100, newest: 100)
             h.radio.send(.payload(notification([bad])))
-            XCTAssertEqual(h.engine.phase, .receiving)
+            // Every page arrived, so the batch ends at once and says why the page is still missing.
+            XCTAssertEqual(h.engine.phase, .stopping)
             XCTAssertEqual(h.engine.progress?.received, 0)
             XCTAssertEqual(h.engine.library?.archive.entries.count, 0)
-            h.scheduler.fire()
             confirmStop(h)
+            XCTAssertEqual(h.engine.lastOutcome?.result, .incomplete)
+            XCTAssertTrue(h.engine.lastOutcome?.note.contains("1 could not be verified") == true)
             XCTAssertEqual(h.engine.lastOutcome?.missingRanges, [PageGap(first: 100, last: 100)])
             XCTAssertEqual(h.engine.summary.unverifiedFiles, 1)
             startSync(h, oldest: 100, newest: 100)
@@ -949,13 +957,17 @@ final class SyncEngineTests: XCTestCase, @unchecked Sendable {
         deliver(h, [102, 100])
         let deadline = h.scheduler.live
         deliver(h, [102, 100, 102])
-        h.radio.send(.payload(notification([scalar(5, 101)]) + Data([0x80])))
+        // Trailing bytes that name no page are evidence, not activity.
+        h.radio.send(.payload(Data([0x80])))
         XCTAssertTrue(h.scheduler.live === deadline)
         XCTAssertEqual(h.radio.commands, [.status, .startBatch])
-        h.scheduler.fire()
+        // The last required index arrives only as unverified evidence: stop now with an accurate reason.
+        h.radio.send(.payload(notification([scalar(5, 101)]) + Data([0x80])))
+        XCTAssertEqual(h.radio.commands, [.status, .startBatch, .stopBatch])
         confirmStop(h)
         XCTAssertEqual(h.engine.lastOutcome?.result, .incomplete)
         XCTAssertEqual(h.engine.lastOutcome?.missingRanges, [.init(first: 101, last: 101)])
+        XCTAssertFalse(h.engine.lastOutcome?.note.contains("stopped sending") == true)
     }
 
     @MainActor
@@ -1485,7 +1497,6 @@ final class SyncEngineTests: XCTestCase, @unchecked Sendable {
         startSync(h, oldest: 1, newest: 1)
         let bad = scalar(5, 1)
         h.radio.send(.payload(notification([bad])))
-        h.scheduler.fire()
         confirmStop(h)
         h.engine.exportArchive(documents: h.documents)
         let exports = h.documents.appending(path: "Exports")
@@ -1572,7 +1583,8 @@ final class AutoSyncTests: XCTestCase, @unchecked Sendable {
         let services = AutomationSpy()
         let policy = AutoSyncScheduler(services: services)
         let now = Date()
-        let sample = try snapshot()
+        // Two occupied slots for pages 1...2. A sample that contradicts its own bounds is never cached (round-2 review).
+        let sample = try snapshot(free: 98)
         func decide(_ trigger: AutoSyncScheduler.Trigger, at date: Date, ready: Bool = true, busy: Bool = false,
                     recovery: Bool = false, diskFull: Bool = false) -> AutoSyncScheduler.Decision {
             policy.decision(trigger, now: date, busy: busy, ready: ready, recovery: recovery, diskFull: diskFull)
@@ -1592,6 +1604,7 @@ final class AutoSyncTests: XCTestCase, @unchecked Sendable {
         XCTAssertFalse(policy.recentlyVerified(try snapshot(newest: 3), recorder: device, now: now + 1))
         XCTAssertFalse(policy.recentlyVerified(sample, recorder: UUID(), now: now + 1))
         XCTAssertFalse(policy.recentlyVerified(sample, recorder: device, now: now + 600))
+        XCTAssertFalse(policy.recentlyVerified(try snapshot(free: 100), recorder: device, now: now + 1))
         policy.setEnabled(false)
         XCTAssertEqual(decide(.refresh, at: now + 1200), .wait)
     }
@@ -1996,11 +2009,11 @@ final class AutoSyncTests: XCTestCase, @unchecked Sendable {
         let h = try Harness(services: services)
         defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
         h.engine.launch()
-        startSync(h, oldest: 1, newest: 1)
+        startSync(h, oldest: 1, newest: 1, total: 1)
         deliver(h, [1])
         confirmStop(h)
         XCTAssertEqual(h.radio.standing, device)
-        // The synthetic status is 99% full, so the policy spacing is the five-minute floor.
+        // The synthetic status is full, so the policy spacing is the five-minute floor.
         let spacing = try XCTUnwrap(h.engine.automation?.nextExpected).timeIntervalSince(h.clock.date)
         XCTAssertEqual(spacing, 300)
         for round in 0..<6 {
@@ -2551,6 +2564,735 @@ final class KeeperWriteBoundaryTests: XCTestCase {
             var transmitted = false
             XCTAssertThrowsError(try KeeperWriteBoundary.send(packet, index: index) { _ in transmitted = true })
             XCTAssertFalse(transmitted)
+        }
+    }
+}
+
+
+// MARK: - Real-page structures (December 2, 2026 hardware sync)
+
+/// Synthetic pages with the structure of the pages a real Pendant delivered on December 2, 2026: batch
+/// envelope fields 1-5, page timestamp and uptime, single-packet audio chunks (the first offset omitted, one
+/// offset of -1), IMU, log, battery and storage status chunks, and optionally a packet-less recording-boundary
+/// record (`did_start_recording` 8 or `did_stop_recording` 9). Packet bytes are filler, not audio.
+private func realPage(_ index: UInt32, session: UInt32, boundary: UInt64? = nil, packets: Int = 30) -> Data {
+    var chunks = Data()
+    func chunk(_ offset: UInt64?, _ body: Data) { chunks += message(3, (offset.map { scalar(1, $0) } ?? Data()) + body) }
+    for i in 0..<packets {
+        let packet = Data([0xb8]) + Data(repeating: UInt8(truncatingIfNeeded: index &+ UInt32(i)), count: 38 + i % 7)
+        chunk(i == 0 ? nil : (i == 1 ? UInt64.max : UInt64(i * 20)), message(2, message(4, packet)))
+        if boundary == 8, i == 3 { chunk(UInt64(i * 20 + 1), message(2, scalar(8, 1))) }
+    }
+    chunk(262, message(8, message(1, Data(repeating: 1, count: 15))))
+    chunk(295, message(10, message(1, Data(repeating: 0x41, count: 103))))
+    chunk(349, message(6, scalar(2, 4_225) + scalar(3, UInt64(bitPattern: -8)) + scalar(4, 26) + scalar(5, 100)))
+    chunk(15, message(12, scalar(1, 1)))
+    if let boundary, boundary != 8 { chunk(UInt64(packets * 20), message(2, scalar(boundary, 1))) }
+    let flash = scalar(1, 1_796_000_000_000 + UInt64(index % 1_000) * 1_400) + scalar(2, 341_914_562) + chunks
+    return scalar(1, 2) + scalar(2, UInt64(session)) + scalar(3, 17) + scalar(4, UInt64(index)) + scalar(5, UInt64(index))
+        + message(6, flash)
+}
+
+/// The observed layout: seven recordings, each ending on a stop-boundary page, three opening on a start boundary.
+private let realWindow: [(index: UInt32, session: UInt32, boundary: UInt64?)] = [
+    (2_799_839, 270_019, nil), (2_799_840, 270_019, 9), (2_799_841, 270_020, nil), (2_799_842, 270_021, 8),
+    (2_799_843, 270_021, nil), (2_799_844, 270_021, nil), (2_799_845, 270_021, 9), (2_799_846, 270_022, nil),
+    (2_799_847, 270_023, 8), (2_799_848, 270_023, nil), (2_799_849, 270_023, nil), (2_799_850, 270_023, 9),
+    (2_799_851, 270_024, nil), (2_799_852, 270_025, 8), (2_799_853, 270_025, nil), (2_799_854, 270_025, nil),
+    (2_799_855, 270_025, 9),
+]
+
+@MainActor
+private func deliverReal(_ h: Harness, _ pages: [Data]) {
+    for start in stride(from: 0, to: pages.count, by: 2) {
+        h.radio.send(.payload(notification(Array(pages[start..<min(start + 2, pages.count)]))))
+    }
+}
+
+@MainActor
+final class RealPageSyncTests: XCTestCase, @unchecked Sendable {
+    private var realPages: [Data] { realWindow.map { realPage($0.index, session: $0.session, boundary: $0.boundary) } }
+
+    func testBoundaryPagesArchiveAsPlayablePrimaries() async throws {
+        let h = try Harness()
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        let library = try XCTUnwrap(h.engine.library)
+        for entry in realWindow where entry.boundary != nil {
+            let result = try library.ingest(realPage(entry.index, session: entry.session, boundary: entry.boundary), device: device)
+            XCTAssertEqual(result, .stored(entry.index, audioSeconds: 30.0 / 50))
+        }
+        h.engine.refreshSummary()
+        XCTAssertEqual(h.engine.summary.unverifiedFiles, 0)
+        for entry in library.archive.entries {
+            // Boundary pages keep the status-chunk classification: archived and playable, never ACK-eligible.
+            XCTAssertEqual(entry.classification, .unverified)
+            XCTAssertFalse(entry.ackable)
+        }
+    }
+
+    func testSeventeenOccupiedSlotsWithOpenNewestCompleteTheSync() async throws {
+        let services = AutomationSpy()
+        let h = try Harness(services: services)
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        h.engine.launch()
+        startSync(h, oldest: 2_799_839, newest: 2_799_856, free: 95_215, total: 95_232, session: 270_026)
+        XCTAssertEqual(h.engine.progress?.window.count, 17)
+        XCTAssertTrue(h.engine.message.contains("17"))
+        deliverReal(h, realPages)
+        // The last stored page ends the batch at once. No stall, no wait for the open page.
+        XCTAssertEqual(h.radio.commands, [.status, .startBatch, .stopBatch])
+        confirmStop(h)
+        let outcome = try XCTUnwrap(h.engine.lastOutcome)
+        XCTAssertEqual(outcome.result, .complete)
+        XCTAssertEqual(outcome.received, 17)
+        XCTAssertEqual(outcome.newPages, 17)
+        XCTAssertEqual(outcome.missing, 0)
+        XCTAssertEqual(outcome.missingRanges, [])
+        XCTAssertEqual(outcome.unverified, 0)
+        XCTAssertTrue(outcome.isClean)
+        XCTAssertEqual(h.engine.summary.pages, 17)
+        XCTAssertEqual(h.engine.summary.unverifiedFiles, 0)
+        XCTAssertTrue(h.engine.outstanding.isEmpty)
+        // A completed manual sync is what qualifies automatic sync.
+        XCTAssertTrue(services.state.qualified)
+    }
+
+    func testSeventeenOccupiedSlotsWithInclusiveNewestCompleteTheSync() async throws {
+        let h = try Harness()
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        startSync(h, oldest: 2_799_839, newest: 2_799_855, free: 95_215, total: 95_232, session: 270_026)
+        XCTAssertEqual(h.engine.progress?.window.count, 17)
+        deliverReal(h, realPages)
+        confirmStop(h)
+        XCTAssertEqual(h.engine.lastOutcome?.result, .complete)
+        XCTAssertEqual(h.engine.lastOutcome?.isClean, true)
+    }
+
+    func testEighteenOccupiedSlotsStillRequireTheNewestPage() async throws {
+        let h = try Harness()
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        startSync(h, oldest: 2_799_839, newest: 2_799_856, free: 95_214, total: 95_232, session: 270_026)
+        XCTAssertEqual(h.engine.progress?.window.count, 18)
+        deliverReal(h, realPages)
+        XCTAssertEqual(h.engine.phase, .receiving)
+        h.scheduler.fire()
+        confirmStop(h)
+        XCTAssertEqual(h.engine.lastOutcome?.result, .incomplete)
+        XCTAssertEqual(h.engine.lastOutcome?.missingRanges, [.init(first: 2_799_856, last: 2_799_856)])
+        XCTAssertTrue(h.engine.lastOutcome?.note.contains("stopped sending") == true)
+    }
+
+    func testOpenPageSealedDuringTheBatchIsArchivedWithoutBlockingCompletion() async throws {
+        let h = try Harness()
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        startSync(h, oldest: 2_799_839, newest: 2_799_856, free: 95_215, total: 95_232, session: 270_026)
+        deliverReal(h, [realPage(2_799_856, session: 270_026)] + realPages)
+        confirmStop(h)
+        let outcome = try XCTUnwrap(h.engine.lastOutcome)
+        XCTAssertEqual(outcome.result, .complete)
+        XCTAssertEqual(outcome.received, 17)
+        XCTAssertEqual(outcome.outsideWindow, 0)
+        XCTAssertTrue(outcome.isClean)
+        XCTAssertEqual(h.engine.summary.pages, 18)
+    }
+
+    func testEmptyStorageWithOpenPageStartsNoBatch() async throws {
+        let h = try Harness()
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        h.engine.syncNow()
+        if h.engine.phase == .choosing { h.radio.send(.found(device, "Test Pendant")); h.engine.choose(device) }
+        else { h.radio.send(.found(device, "Test Pendant")) }
+        h.radio.ready()
+        h.radio.send(.payload(status(oldest: 500, newest: 500, request: UInt32(h.radio.commands.count),
+                                     free: 95_232, total: 95_232, session: 9)))
+        XCTAssertEqual(h.radio.commands, [.status])
+        XCTAssertNil(h.engine.journal.active)
+        if h.engine.phase == .disconnecting { h.radio.send(.disconnected(nil)) }
+        XCTAssertEqual(h.engine.phase, .idle)
+        XCTAssertTrue(h.engine.message.contains("no stored pages"))
+    }
+
+    func testUnverifiedButIdentifiablePagesKeepTheStallTimerAccurate() async throws {
+        let h = try Harness()
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        startSync(h, oldest: 100, newest: 102)
+        deliver(h, [100])
+        let afterFirst = h.scheduler.live
+        // A boundary record with an out-of-range flag value is genuinely malformed.
+        var corrupt = realPage(101, session: 3, boundary: 9)
+        corrupt[corrupt.count - 1] = 2
+        h.radio.send(.payload(notification([corrupt])))
+        XCTAssertFalse(h.scheduler.live === afterFirst)
+        XCTAssertEqual(h.engine.progress?.received, 1)
+        XCTAssertEqual(h.engine.progress?.delivered, 2)
+        XCTAssertEqual(h.engine.phase, .receiving)
+        h.scheduler.fire()
+        confirmStop(h)
+        let outcome = try XCTUnwrap(h.engine.lastOutcome)
+        XCTAssertEqual(outcome.result, .incomplete)
+        XCTAssertEqual(outcome.unverified, 1)
+        XCTAssertEqual(outcome.missingRanges, [.init(first: 101, last: 102)])
+        // The corrupt page is preserved byte for byte, never discarded.
+        let evidence = try FileManager.default.contentsOfDirectory(at: h.archiveRoot.appending(path: "unverified"),
+                                                                    includingPropertiesForKeys: nil)
+        XCTAssertEqual(try evidence.map { try Data(contentsOf: $0) }, [corrupt])
+        XCTAssertEqual(evidence.first?.lastPathComponent.hasPrefix("101-"), true)
+    }
+
+    func testLegacyJournalWithOpenNewestGapLoadsAndClearsAfterTheNextSync() async throws {
+        let root = FileManager.default.temporaryDirectory.resolvingSymlinksInPath().appending(path: "PendantKeeper-" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let window = SyncWindow(oldest: 2_799_839, newest: 2_799_856, session: 270_026, freePages: 95_215, totalPages: 95_232)
+        let old = UUID()
+        var saved = SyncJournal()
+        saved.pendant = RememberedPendant(id: device, name: "Test Pendant")
+        var outcome = SyncOutcome(id: old, peripheral: device, window: window, started: .distantPast, finished: .distantPast,
+                                  result: .incomplete, note: "The Pendant stopped sending pages.")
+        let gaps = [PageGap(first: 2_799_840, last: 2_799_840), PageGap(first: 2_799_855, last: 2_799_856)]
+        outcome.missingRanges = gaps
+        outcome.missing = 3
+        saved.history = [outcome]
+        saved.outstanding = [.init(id: old, peripheral: device, window: window, gaps: gaps)]
+        let support = root.appending(path: "Support")
+        try FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
+        try JSONEncoder.keeper.encode(saved).write(to: support.appending(path: "sync-journal.json"))
+        XCTAssertTrue(saved.hasValidWindows)
+
+        let h = try Harness(root: root)
+        defer { h.close() }
+        XCTAssertNil(h.engine.journalProblem)
+        XCTAssertNil(h.engine.journal.active)
+        // Reconciliation drops the open page from the saved gaps.
+        XCTAssertEqual(h.engine.outstanding.first?.gaps, [.init(first: 2_799_840, last: 2_799_840),
+                                                         .init(first: 2_799_855, last: 2_799_855)])
+        startSync(h, oldest: 2_799_839, newest: 2_799_856, free: 95_215, total: 95_232, session: 270_026)
+        deliverReal(h, realPages)
+        confirmStop(h)
+        XCTAssertEqual(h.engine.lastOutcome?.result, .complete)
+        XCTAssertTrue(h.engine.outstanding.isEmpty)
+    }
+
+    func testWindowReadingsFollowTheOccupiedSlotCount() async {
+        func window(_ oldest: UInt32, _ newest: UInt32, free: UInt64, total: UInt64 = 95_232) -> SyncWindow {
+            SyncWindow(oldest: oldest, newest: newest, session: 1, freePages: free, totalPages: total)
+        }
+        let open = window(2_799_839, 2_799_856, free: 95_215)
+        XCTAssertTrue(open.newestIsOpen)
+        XCTAssertEqual(open.count, 17)
+        XCTAssertEqual(open.stored, PageGap(first: 2_799_839, last: 2_799_855))
+        XCTAssertTrue(open.contains(2_799_856))
+        XCTAssertFalse(open.requires(2_799_856))
+        XCTAssertEqual(open.clip([.init(first: 2_799_855, last: 2_799_856)]), [.init(first: 2_799_855, last: 2_799_855)])
+        XCTAssertEqual(open.clip([.init(first: 2_799_856, last: 2_799_856)]), [])
+        let inclusive = window(2_799_839, 2_799_855, free: 95_215)
+        XCTAssertFalse(inclusive.newestIsOpen)
+        XCTAssertEqual(inclusive.count, 17)
+        // A count that matches neither reading expects every reported index.
+        let unexplained = window(2_799_839, 2_799_856, free: 90_000)
+        XCTAssertFalse(unexplained.newestIsOpen)
+        XCTAssertEqual(unexplained.count, 18)
+        XCTAssertFalse(unexplained.agreesWithOccupiedSlots)
+        XCTAssertTrue(open.agreesWithOccupiedSlots)
+        XCTAssertTrue(inclusive.agreesWithOccupiedSlots)
+        XCTAssertTrue(window(500, 500, free: 95_232).agreesWithOccupiedSlots)
+        XCTAssertFalse(window(500, 502, free: 95_232).agreesWithOccupiedSlots)
+        XCTAssertFalse(window(100, 98, free: 95_230).agreesWithOccupiedSlots)
+        let inconsistent = window(10, 12, free: 100, total: 50)
+        XCTAssertFalse(inconsistent.newestIsOpen)
+        XCTAssertEqual(inconsistent.count, 3)
+        let empty = window(0, 0, free: 95_232)
+        XCTAssertEqual(empty.count, 0)
+        XCTAssertNil(empty.stored)
+        XCTAssertEqual(empty.clip([.init(first: 0, last: 0)]), [])
+        XCTAssertEqual(window(0, 0, free: 95_231).count, 1)
+    }
+}
+
+/// Regressions from the review of 0a697b7. Every page and status is synthetic.
+@MainActor
+final class RealPageReviewTests: XCTestCase, @unchecked Sendable {
+    private var realPages: [Data] { realWindow.map { realPage($0.index, session: $0.session, boundary: $0.boundary) } }
+
+    /// A valid start marker followed by a corrupt stop record that carries a packet.
+    private func corruptBoundaryPage(_ index: UInt32, record: Data) -> Data {
+        let packet = Data([0xb8]) + Data(repeating: 0, count: 38)
+        let start = message(3, message(2, scalar(8, 1)))
+        let audio = message(3, scalar(1, 20) + message(2, message(4, packet)))
+        let stop = message(3, scalar(1, 40) + message(2, record))
+        return scalar(2, 3) + scalar(5, UInt64(index)) + message(6, scalar(1, 1_796_000_000_000) + start + audio + stop)
+    }
+
+    // Finding 1: corrupt boundary records cannot qualify a sync.
+    func testCorruptBoundaryRecordIsPreservedAndCannotQualifyAutomaticSync() async throws {
+        let packet = Data([0xb8]) + Data(repeating: 0, count: 38)
+        let records = [message(9, packet), scalar(9, 2) + message(4, packet), scalar(9, 1) + scalar(9, 1) + message(4, packet)]
+        for record in records {
+            let services = AutomationSpy()
+            let h = try Harness(services: services)
+            defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+            h.engine.launch()
+            let bytes = corruptBoundaryPage(10, record: record)
+            XCTAssertEqual(FlashPage(storageBuffer: bytes).classification, .malformed)
+            startSync(h, oldest: 10, newest: 10)
+            h.radio.send(.payload(notification([bytes])))
+            if h.engine.phase == .receiving { h.scheduler.fire() }
+            confirmStop(h)
+            let outcome = try XCTUnwrap(h.engine.lastOutcome)
+            XCTAssertEqual(outcome.result, .incomplete)
+            XCTAssertEqual(outcome.unverified, 1)
+            XCTAssertEqual(outcome.missingRanges, [.init(first: 10, last: 10)])
+            XCTAssertFalse(services.state.qualified)
+            XCTAssertEqual(h.engine.summary.pages, 0)
+            let evidence = try FileManager.default.contentsOfDirectory(at: h.archiveRoot.appending(path: "unverified"),
+                                                                        includingPropertiesForKeys: nil)
+            XCTAssertEqual(try evidence.map { try Data(contentsOf: $0) }, [bytes])
+        }
+    }
+
+    // Finding 2: the same bounds with one more occupied slot are a change.
+    func testAutomaticSyncCopiesANewlySealedPageWithinUnchangedBounds() async throws {
+        let services = AutomationSpy()
+        let h = try Harness(services: services)
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        h.engine.launch()
+        startSync(h, oldest: 100, newest: 101, free: 99, total: 100)
+        deliver(h, [100])
+        confirmStop(h)
+        XCTAssertEqual(h.engine.lastOutcome?.result, .complete)
+        XCTAssertTrue(services.state.qualified)
+        let policy = try XCTUnwrap(h.engine.automation)
+        let open = try TrialStorageSnapshot(payload: status(oldest: 100, newest: 101, request: 1, free: 99, total: 100))
+        let sealed = try TrialStorageSnapshot(payload: status(oldest: 100, newest: 101, request: 1, free: 98, total: 100))
+        XCTAssertTrue(policy.recentlyVerified(open, recorder: device, now: h.clock.date))
+        XCTAssertFalse(policy.recentlyVerified(sealed, recorder: device, now: h.clock.date))
+
+        h.engine.wakeAutomatic(.foreground)
+        h.radio.send(.found(device, "Synthetic"))
+        h.radio.ready()
+        h.radio.send(.payload(status(oldest: 100, newest: 101, request: UInt32(h.radio.commands.count), free: 98, total: 100)))
+        XCTAssertEqual(h.engine.phase, .receiving)
+        XCTAssertEqual(h.radio.commands.last, .startBatch)
+        deliver(h, [100, 101])
+        confirmStop(h)
+        XCTAssertEqual(h.engine.lastOutcome?.result, .complete)
+        XCTAssertEqual(h.engine.summary.pages, 2)
+    }
+
+    func testLegacySavedSnapshotDecodesAndOnlyAnIdenticalCountSkips() async throws {
+        // The automation state as builds since a716628 saved it: the snapshot always carried free and total pages.
+        let legacy = Data("""
+        {"enabled":true,"qualified":true,"requestedPermission":true,"dailyEnabled":false,"lastCheck":818000000,
+         "lastVerified":818000000,"verifiedRecorder":"\(device.uuidString)",
+         "verifiedSnapshot":{"oldest":100,"newest":101,"session":3,"freePages":99,"totalPages":100},
+         "storageFraction":0.01,"failures":0,"alerts":[],"audioSeconds":0}
+        """.utf8)
+        let services = AutomationSpy()
+        services.state = try JSONDecoder().decode(AutoSyncScheduler.State.self, from: legacy)
+        let policy = AutoSyncScheduler(services: services)
+        let now = Date(timeIntervalSinceReferenceDate: 818_000_060)
+        func snapshot(free: UInt64, total: UInt64 = 100) throws -> TrialStorageSnapshot {
+            try TrialStorageSnapshot(payload: status(oldest: 100, newest: 101, request: 1, free: free, total: total))
+        }
+        XCTAssertTrue(policy.recentlyVerified(try snapshot(free: 99), recorder: device, now: now))
+        XCTAssertFalse(policy.recentlyVerified(try snapshot(free: 98), recorder: device, now: now))
+        XCTAssertFalse(policy.recentlyVerified(try snapshot(free: 100), recorder: device, now: now))
+        XCTAssertFalse(policy.recentlyVerified(try snapshot(free: 100, total: 101), recorder: device, now: now))
+    }
+
+    // Finding 3: contradictory storage status is neither complete nor empty.
+    func testOccupiedCountMatchingNeitherReadingEndsIncomplete() async throws {
+        let services = AutomationSpy()
+        let h = try Harness(services: services)
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        h.engine.launch()
+        startSync(h, oldest: 100, newest: 101, free: 97, total: 100)
+        deliver(h, [100, 101])
+        confirmStop(h)
+        let outcome = try XCTUnwrap(h.engine.lastOutcome)
+        XCTAssertEqual(outcome.result, .incomplete)
+        XCTAssertEqual(outcome.missing, 0)
+        XCTAssertTrue(outcome.note.contains("don't agree"), outcome.note)
+        XCTAssertTrue(h.engine.message.contains("3 occupied slots"), h.engine.message)
+        XCTAssertFalse(outcome.isClean)
+        XCTAssertFalse(services.state.qualified)
+        XCTAssertTrue(h.engine.outstanding.isEmpty)
+        // The pages it sent are archived.
+        XCTAssertEqual(h.engine.summary.pages, 2)
+    }
+
+    func testReversedBoundsWithOccupiedSlotsAreAnAnomalyNotEmpty() async throws {
+        let services = AutomationSpy()
+        let h = try Harness(services: services)
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        h.engine.launch()
+        h.engine.syncNow()
+        h.radio.send(.found(device, "Test Pendant"))
+        h.engine.choose(device)
+        h.radio.ready()
+        h.radio.send(.payload(status(oldest: 100, newest: 98, request: UInt32(h.radio.commands.count), free: 98, total: 100)))
+        if h.engine.phase == .disconnecting { h.radio.send(.disconnected(nil)) }
+        XCTAssertEqual(h.engine.phase, .idle)
+        XCTAssertEqual(h.radio.commands, [.status])
+        XCTAssertNil(h.engine.journal.active)
+        XCTAssertTrue(h.engine.message.contains("don't agree"), h.engine.message)
+        XCTAssertFalse(h.engine.message.contains("no stored pages"))
+        XCTAssertFalse(services.state.qualified)
+        XCTAssertNil(services.state.lastVerified)
+
+        // A genuinely empty recorder still completes and qualifies.
+        h.engine.syncNow()
+        if h.engine.phase == .choosing { h.radio.send(.found(device, "Test Pendant")); h.engine.choose(device) }
+        else { h.radio.send(.found(device, "Test Pendant")) }
+        h.radio.ready()
+        h.radio.send(.payload(status(oldest: 100, newest: 98, request: UInt32(h.radio.commands.count), free: 100, total: 100)))
+        if h.engine.phase == .disconnecting { h.radio.send(.disconnected(nil)) }
+        XCTAssertTrue(h.engine.message.contains("no stored pages"), h.engine.message)
+        XCTAssertTrue(services.state.qualified)
+    }
+
+    func testAutomaticContradictionBacksOffWithoutAnAlertOrNewVerification() async throws {
+        let services = AutomationSpy()
+        let h = try Harness(services: services)
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        h.engine.launch()
+        startSync(h, oldest: 1, newest: 1)
+        deliver(h, [1])
+        confirmStop(h)
+        let prior = try XCTUnwrap(services.state.lastVerified)
+        h.clock.date += 1_200
+        h.engine.wakeAutomatic(.foreground)
+        h.radio.send(.found(device, "Synthetic"))
+        h.radio.ready()
+        h.radio.send(.payload(status(oldest: 5, newest: 3, request: UInt32(h.radio.commands.count), free: 99_000)))
+        if h.engine.phase == .disconnecting { h.radio.send(.disconnected(nil)) }
+        XCTAssertEqual(h.engine.phase, .idle)
+        XCTAssertEqual(services.state.lastVerified, prior)
+        XCTAssertNil(services.state.lastAutomatic)
+        XCTAssertEqual(services.state.failures, 1)
+        XCTAssertEqual(services.state.retryAt, h.clock.date + 300)
+        XCTAssertTrue(services.notifications.isEmpty)
+    }
+
+    // Finding 4: an ambiguous index neither stops the batch nor counts as delivery.
+    func testAmbiguousIndexCannotStopTheBatchEarly() async throws {
+        let h = try Harness()
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        startSync(h, oldest: 100, newest: 101)
+        deliver(h, [100])
+        let afterFirst = h.scheduler.live
+        h.radio.send(.payload(notification([scalar(5, 101) + scalar(5, 104)])))
+        XCTAssertEqual(h.engine.phase, .receiving)
+        XCTAssertEqual(h.engine.progress?.delivered, 1)
+        XCTAssertTrue(h.scheduler.live === afterFirst)
+        deliver(h, [101])
+        confirmStop(h)
+        let outcome = try XCTUnwrap(h.engine.lastOutcome)
+        XCTAssertEqual(outcome.result, .complete)
+        XCTAssertEqual(outcome.missing, 0)
+        XCTAssertEqual(outcome.unverified, 1)
+        XCTAssertFalse(outcome.isClean)
+        XCTAssertTrue(h.engine.message.hasPrefix("Synced."), h.engine.message)
+        XCTAssertFalse(h.engine.message.contains("could not be verified"))
+    }
+
+    func testValidPageBeforeOffSupersedesAnEarlierUnverifiedCopy() async throws {
+        let h = try Harness()
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        startSync(h, oldest: 100, newest: 101)
+        deliver(h, [100])
+        var corrupt = realPage(101, session: 3, boundary: 9)
+        corrupt[corrupt.count - 1] = 2
+        h.radio.send(.payload(notification([corrupt])))
+        XCTAssertEqual(h.engine.phase, .stopping)
+        // The valid copy arrives after STOP and before the correlated OFF.
+        deliver(h, [101])
+        confirmStop(h)
+        let outcome = try XCTUnwrap(h.engine.lastOutcome)
+        XCTAssertEqual(outcome.result, .complete)
+        XCTAssertEqual(outcome.missing, 0)
+        XCTAssertEqual(outcome.note, "")
+        XCTAssertTrue(h.engine.message.hasPrefix("Synced."), h.engine.message)
+        XCTAssertFalse(h.engine.message.contains("could not be verified"))
+        XCTAssertFalse(h.engine.message.contains("still to download"))
+        // The corrupt copy is still kept as evidence.
+        XCTAssertEqual(outcome.unverified, 1)
+        XCTAssertFalse(outcome.isClean)
+
+        // Two outstanding and one later superseded: the message counts only the one still unverified.
+        let h2 = try Harness()
+        defer { h2.close(); try? FileManager.default.removeItem(at: h2.root) }
+        startSync(h2, oldest: 100, newest: 102)
+        var corrupt102 = realPage(102, session: 3, boundary: 9)
+        corrupt102[corrupt102.count - 1] = 2
+        deliver(h2, [100], override: [:])
+        h2.radio.send(.payload(notification([corrupt, corrupt102])))
+        XCTAssertEqual(h2.engine.phase, .stopping)
+        deliver(h2, [101])
+        confirmStop(h2)
+        XCTAssertEqual(h2.engine.lastOutcome?.result, .incomplete)
+        XCTAssertEqual(h2.engine.lastOutcome?.missingRanges, [.init(first: 102, last: 102)])
+        XCTAssertTrue(h2.engine.message.hasPrefix("The Pendant sent every page, but 1 could not be verified."), h2.engine.message)
+    }
+
+    // Finding 5: Tina's saved state, built synthetically. Three incomplete windows under session 270026 list the
+    // seven boundary pages, which earlier builds kept only as evidence (sessions 270019...270025).
+    private func tinasState() throws -> URL {
+        let root = FileManager.default.temporaryDirectory.resolvingSymlinksInPath().appending(path: "PendantKeeper-" + UUID().uuidString)
+        let seed = try Harness(root: root)
+        let library = try XCTUnwrap(seed.engine.library)
+        for entry in realWindow {
+            let bytes = realPage(entry.index, session: entry.session, boundary: entry.boundary)
+            if entry.boundary == nil { _ = try library.ingest(bytes, device: device) }
+            else { try library.preserve(bytes, index: entry.index, conflict: false) }
+        }
+        seed.close()
+        let window = SyncWindow(oldest: 2_799_839, newest: 2_799_856, session: 270_026, freePages: 95_215, totalPages: 95_232)
+        let gaps = realWindow.filter { $0.boundary != nil }.map { PageGap(first: $0.index, last: $0.index) }.dropLast()
+            + [PageGap(first: 2_799_855, last: 2_799_856)]
+        var saved = SyncJournal()
+        saved.pendant = RememberedPendant(id: device, name: "Test Pendant")
+        for _ in 0..<3 {
+            var outcome = SyncOutcome(id: UUID(), peripheral: device, window: window, started: .distantPast,
+                                      finished: .distantPast, result: .incomplete, note: "The Pendant stopped sending pages.")
+            outcome.received = 10
+            outcome.newPages = 10
+            outcome.unverified = 7
+            outcome.missing = 8
+            outcome.missingRanges = Array(gaps)
+            saved.history.append(outcome)
+            saved.outstanding = (saved.outstanding ?? []) + [.init(id: outcome.id, peripheral: device, window: window, gaps: Array(gaps))]
+        }
+        try JSONEncoder.keeper.encode(saved).write(to: root.appending(path: "Support/sync-journal.json"))
+        return root
+    }
+
+    func testRecoveredBoundaryPagesClearTinasStaleWindowsAfterASessionChange() async throws {
+        let boundaries = realWindow.filter { $0.boundary != nil }.map { PageGap(first: $0.index, last: $0.index) }
+        for session: UInt32 in [270_026, 270_027] {
+            let root = try tinasState()
+            defer { try? FileManager.default.removeItem(at: root) }
+            var h = try Harness(root: root)
+            h.engine.launch()
+            // Her state on launch: three windows, each still missing the seven boundary pages, and seven evidence files.
+            XCTAssertEqual(h.engine.outstanding.count, 3)
+            XCTAssertTrue(h.engine.outstanding.allSatisfy { $0.gaps == boundaries }, "\(h.engine.outstanding.map(\.gaps))")
+            XCTAssertEqual(h.engine.summary.unverifiedFiles, 7)
+            XCTAssertEqual(h.engine.summary.pages, 10)
+
+            // The next sync. With a recording since, status names a later session and a longer range.
+            let newest: UInt32 = session == 270_026 ? 2_799_856 : 2_799_860
+            startSync(h, oldest: 2_799_839, newest: newest, free: 95_232 - UInt64(newest - 2_799_839),
+                      total: 95_232, session: session)
+            let later = (2_799_856..<newest).map { realPage($0, session: 270_027) }
+            deliverReal(h, realPages + later)
+            confirmStop(h)
+            let outcome = try XCTUnwrap(h.engine.lastOutcome)
+            XCTAssertEqual(outcome.result, .complete, "session \(session)")
+            XCTAssertTrue(outcome.isClean)
+            XCTAssertEqual(outcome.newPages, 7 + later.count)
+            XCTAssertEqual(outcome.replayed, 10)
+            XCTAssertTrue(h.engine.outstanding.isEmpty, "session \(session): \(h.engine.outstanding.map(\.gaps))")
+            XCTAssertEqual(h.engine.summary.pages, 17 + later.count)
+            // Evidence is never deleted.
+            XCTAssertEqual(h.engine.summary.unverifiedFiles, 7)
+            h.close()
+            h = try Harness(root: root)
+            h.engine.launch()
+            XCTAssertTrue(h.engine.outstanding.isEmpty)
+            h.close()
+        }
+    }
+
+    func testStaleWindowsReconcileOnReopenWithoutMarkingOtherRecordersOrLaterSessions() async throws {
+        let root = try tinasState()
+        defer { try? FileManager.default.removeItem(at: root) }
+        var h = try Harness(root: root)
+        let saved = try XCTUnwrap(h.engine.outstanding.first)
+        let library = try XCTUnwrap(h.engine.library)
+        // Evidence alone covers nothing.
+        XCTAssertEqual(try library.remaining(in: saved), saved.gaps)
+        // The boundary pages arrive as verified primaries outside any sync (as after a kill before the journal update).
+        for entry in realWindow where entry.boundary != nil {
+            _ = try library.ingest(realPage(entry.index, session: entry.session, boundary: entry.boundary), device: device)
+        }
+        XCTAssertEqual(try library.remaining(in: saved), [])
+        // Another recorder's window with the same gaps is not covered.
+        let other = OutstandingWindow(id: UUID(), peripheral: UUID(), window: saved.window, gaps: saved.gaps)
+        XCTAssertEqual(try library.remaining(in: other), saved.gaps)
+        // A window whose status named session 270020 cannot be filled by pages recorded in later sessions.
+        let earlier = SyncWindow(oldest: 2_799_839, newest: 2_799_856, session: 270_020, freePages: 95_215, totalPages: 95_232)
+        let early = OutstandingWindow(id: UUID(), peripheral: device, window: earlier, gaps: saved.gaps)
+        XCTAssertEqual(try library.remaining(in: early), saved.gaps.filter { $0.first != 2_799_840 })
+        h.close()
+        h = try Harness(root: root)
+        h.engine.launch()
+        XCTAssertTrue(h.engine.outstanding.isEmpty)
+        XCTAssertEqual(h.engine.journal.history.count, 3)
+        h.close()
+    }
+
+    // MARK: Round-2 review of 2cd3c62
+
+    /// A one-page sync of a page whose audio record holds a corrupt flag beside a packet.
+    private func syncOnePage(_ h: Harness, _ bytes: Data) {
+        startSync(h, oldest: 100, newest: 100, free: 99, total: 100)
+        h.radio.send(.payload(notification([bytes])))
+        if h.engine.phase == .receiving { h.scheduler.fire() }
+        confirmStop(h)
+    }
+
+    private func flagPage(_ record: Data, sibling: Data = Data()) -> Data {
+        let content = scalar(1, 1_796_000_000_000) + message(3, message(2, record)) + sibling
+        return scalar(2, 3) + scalar(5, 100) + message(6, content)
+    }
+
+    private static let packet = Data([0xb8]) + Data(repeating: 0, count: 38)
+
+    // Finding 1: an encrypted sibling or a high-entropy payload masked the invalid flag as suspected encryption.
+    func testInvalidFlagBesideEncryptedOrHighEntropyContentCannotQualify() async throws {
+        let corrupt = scalar(9, 2) + message(4, Self.packet)
+        let siblings = [
+            ("encrypted sibling", message(3, message(2, message(13, message(2, Data(repeating: 77, count: 100)))))),
+            ("high-entropy log", message(3, message(10, Data((0...255).map(UInt8.init))))),
+        ]
+        for (name, sibling) in siblings {
+            let services = AutomationSpy()
+            let h = try Harness(services: services)
+            defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+            h.engine.launch()
+            let bytes = flagPage(corrupt, sibling: sibling)
+            XCTAssertEqual(FlashPage.trialPage(storageBuffer: bytes).classification, .malformed, name)
+            syncOnePage(h, bytes)
+            let outcome = try XCTUnwrap(h.engine.lastOutcome)
+            XCTAssertEqual(outcome.result, .incomplete, name)
+            XCTAssertEqual(outcome.missingRanges, [.init(first: 100, last: 100)], name)
+            XCTAssertFalse(services.state.qualified, name)
+            XCTAssertEqual(h.engine.summary.pages, 0, name)
+            XCTAssertEqual(h.engine.summary.unverifiedFiles, 1, name)
+        }
+    }
+
+    // Finding 3: a well-formed flag beside a packet is archived and playable, as on main, and never ACK-eligible.
+    func testWellFormedFlagBesideAPacketIsArchivedNotEvidence() async throws {
+        let services = AutomationSpy()
+        let h = try Harness(services: services)
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        h.engine.launch()
+        syncOnePage(h, flagPage(scalar(9, 1) + message(4, Self.packet)))
+        let outcome = try XCTUnwrap(h.engine.lastOutcome)
+        XCTAssertEqual(outcome.result, .complete)
+        XCTAssertTrue(outcome.isClean)
+        XCTAssertEqual(h.engine.summary.pages, 1)
+        XCTAssertEqual(h.engine.summary.unverifiedFiles, 0)
+        let entry = try XCTUnwrap(h.engine.library?.archive.entries.first)
+        XCTAssertEqual(entry.classification, .unverified)
+        XCTAssertFalse(entry.ackable)
+        XCTAssertTrue(services.state.qualified)
+    }
+
+    // Finding 2: a recorder that reuses an index. Session 1's page must not erase session 3's gap at that index.
+    func testReusedIndexFromAnotherSessionKeepsTheGap() async throws {
+        let h = try Harness()
+        defer { try? FileManager.default.removeItem(at: h.root) }
+        h.engine.launch()
+        startSync(h, oldest: 100, newest: 100, free: 99, total: 100, session: 1)
+        h.radio.send(.payload(notification([realPage(100, session: 1)])))
+        confirmStop(h)
+        XCTAssertEqual(h.engine.lastOutcome?.result, .complete)
+        let broken = scalar(2, 3) + scalar(5, 100) + message(6, message(3, message(2, scalar(9, 2))))
+        startSync(h, oldest: 100, newest: 100, free: 99, total: 100, session: 3)
+        h.radio.send(.payload(notification([broken])))
+        if h.engine.phase == .receiving { h.scheduler.fire() }
+        confirmStop(h)
+        XCTAssertEqual(h.engine.lastOutcome?.missing, 1)
+        XCTAssertEqual(h.engine.outstanding.map(\.gaps), [[.init(first: 100, last: 100)]])
+        h.close()
+        let reopened = try Harness(root: h.root)
+        reopened.engine.launch()
+        XCTAssertEqual(reopened.engine.outstanding.map(\.gaps), [[.init(first: 100, last: 100)]])
+        XCTAssertEqual(reopened.engine.summary.unverifiedFiles, 1)
+        reopened.close()
+    }
+
+    func testCrossSessionCoverageNeedsTheOnlyCaptureAtThatIndex() async throws {
+        let h = try Harness()
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        let library = try XCTUnwrap(h.engine.library)
+        let window = SyncWindow(oldest: 100, newest: 103, session: 5, freePages: 96, totalPages: 100)
+        let saved = OutstandingWindow(id: UUID(), peripheral: device, window: window, gaps: [.init(first: 100, last: 103)])
+        // 100: the only capture, from an earlier session. It covers.
+        _ = try library.ingest(realPage(100, session: 1), device: device)
+        // 101: verified primaries from two sessions. Neither can say which recording the window meant.
+        _ = try library.ingest(realPage(101, session: 1), device: device)
+        _ = try library.ingest(realPage(101, session: 2), device: device)
+        // 102: an earlier primary and evidence from the same session. Its own corrupt copy is not a reuse.
+        _ = try library.ingest(realPage(102, session: 2), device: device)
+        try library.preserve(realPage(102, session: 2, boundary: 2), index: 102, conflict: false)
+        // 103: an earlier primary and evidence whose session can't be read.
+        _ = try library.ingest(realPage(103, session: 2), device: device)
+        try library.preserve(scalar(5, 103) + Data([0xff]), index: 103, conflict: false)
+        XCTAssertEqual(try library.remaining(in: saved), [.init(first: 101, last: 101), .init(first: 103, last: 103)])
+        // Another recorder's primary at 100 does not block this recorder's coverage.
+        _ = try library.ingest(realPage(100, session: 4), device: UUID())
+        XCTAssertEqual(try library.remaining(in: saved), [.init(first: 101, last: 101), .init(first: 103, last: 103)])
+        // A primary from the window's own session always covers, as on main.
+        _ = try library.ingest(realPage(101, session: 5), device: device)
+        XCTAssertEqual(try library.remaining(in: saved), [.init(first: 103, last: 103)])
+    }
+
+    // Finding 4a: a verification an earlier build saved for a contradictory status is never "unchanged".
+    func testContradictorySavedVerificationIsNeverUnchanged() async throws {
+        let services = AutomationSpy()
+        let clock = Date(timeIntervalSince1970: 1_796_083_200)
+        var old = AutoSyncScheduler.State()
+        old.enabled = true
+        old.qualified = true
+        old.lastVerified = clock.addingTimeInterval(-60)
+        old.verifiedRecorder = device
+        old.verifiedSnapshot = try TrialStorageSnapshot(payload: status(oldest: 100, newest: 98, request: 1, free: 98, total: 100))
+        old.failures = 2
+        services.state = try JSONDecoder().decode(AutoSyncScheduler.State.self, from: JSONEncoder().encode(old))
+        let root = FileManager.default.temporaryDirectory.resolvingSymlinksInPath().appending(path: "PendantKeeper-" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try SyncJournalStore(directory: root.appending(path: "Support"), policy: TestFilePolicy())
+            .remember(RememberedPendant(id: device, name: "Synthetic"))
+        let h = try Harness(root: root, services: services)
+        defer { h.close() }
+        XCTAssertEqual(h.clock.date, clock)
+        let policy = try XCTUnwrap(h.engine.automation)
+        XCTAssertFalse(policy.recentlyVerified(try XCTUnwrap(old.verifiedSnapshot), recorder: device, now: h.clock.date))
+        h.engine.launch()
+        h.engine.wakeAutomatic(.foreground)
+        h.radio.send(.found(device, "Synthetic"))
+        h.radio.ready()
+        h.radio.send(.payload(status(oldest: 100, newest: 98, request: UInt32(h.radio.commands.count), free: 98, total: 100)))
+        if h.engine.phase == .disconnecting { h.radio.send(.disconnected(nil)) }
+        XCTAssertEqual(h.engine.phase, .idle)
+        XCTAssertFalse(h.engine.message.contains("unchanged"), h.engine.message)
+        XCTAssertTrue(h.engine.message.contains("don't agree"), h.engine.message)
+        XCTAssertEqual(services.state.failures, 3)
+        XCTAssertEqual(services.state.retryAt, h.clock.date + 1_200)
+        XCTAssertEqual(services.state.lastVerified, old.lastVerified)
+    }
+
+    // Finding 4b: a clean outcome saved for a contradictory status does not enable or qualify automation.
+    func testLegacyCleanOutcomeForAContradictoryStatusDoesNotQualify() async throws {
+        for (free, qualifies) in [(UInt64(97), false), (98, true), (99, true)] {
+            let root = FileManager.default.temporaryDirectory.resolvingSymlinksInPath().appending(path: "PendantKeeper-" + UUID().uuidString)
+            defer { try? FileManager.default.removeItem(at: root) }
+            let window = SyncWindow(oldest: 100, newest: 101, session: 3, freePages: free, totalPages: 100)
+            var journal = SyncJournal()
+            journal.pendant = RememberedPendant(id: device, name: "Synthetic")
+            journal.history = [SyncOutcome(id: UUID(), peripheral: device, window: window, started: .distantPast,
+                                           finished: .distantPast, result: .complete)]
+            try FileManager.default.createDirectory(at: root.appending(path: "Support"), withIntermediateDirectories: true)
+            try JSONEncoder.keeper.encode(journal).write(to: root.appending(path: "Support/sync-journal.json"))
+            let services = AutomationSpy()
+            let h = try Harness(root: root, services: services)
+            XCTAssertEqual(services.state.qualified, qualifies, "free \(free)")
+            XCTAssertEqual(services.state.enabled, qualifies, "free \(free)")
+            XCTAssertEqual(h.engine.lastOutcome?.isClean, qualifies, "free \(free)")
+            h.close()
         }
     }
 }
