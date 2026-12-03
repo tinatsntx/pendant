@@ -527,8 +527,10 @@ final class SyncEngine {
     }
 
     /// A real fault's retry that automatic work waits for. An owner's action is not held.
+    /// Turning automatic sync off does not cancel a saved retry: a pending storage check still runs on launch,
+    /// foreground, unlock and refresh wakes while it is off, so those implicit checks wait for the retry too.
     private var backoffPending: Bool {
-        guard let automation, automation.state.enabled, let retry = automation.state.retryAt else { return false }
+        guard let retry = automation?.state.retryAt else { return false }
         return retry > now()
     }
 
@@ -662,7 +664,11 @@ final class SyncEngine {
                 guard let self else { return }
                 self.exporting = false
                 self.startDueMaintenance()
+                // The export held the archive. Deferred wakes retry through `wake`. Otherwise a storage check
+                // queued meanwhile, such as the owner's Sync now, retries once here through the same gates and
+                // grant; with automatic sync off no later wake or timer would check it.
                 if !self.pendingWakes.isEmpty { self.wake(self.pendingWakes) }
+                else if self.reconciliationRequested { _ = self.beginReconciliationIfReady() }
                 do {
                     let folder = try result.get()
                     self.exportMessage = "Exported to Files › On My iPhone › Pendant Keeper › Exports › \(folder.lastPathComponent)."
