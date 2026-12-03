@@ -34,6 +34,8 @@ final class AutoSyncScheduler {
         var storageFraction: Double?
         var failures = 0
         var retryAt: Date?
+        /// The last automatic attempt that could not reach the recorder, cleared once it is reached.
+        var lastUnreachable: Date?
         var alerts: Set<Alert> = []
         var audioDay: Date?
         var audioSeconds: Double = 0
@@ -145,6 +147,7 @@ final class AutoSyncScheduler {
         }
         next.failures = 0
         next.retryAt = nil
+        next.lastUnreachable = nil
         next.alerts.remove(.failures)
         if !automatic && !next.qualified {
             next.qualified = true
@@ -162,6 +165,7 @@ final class AutoSyncScheduler {
         next.failures = min(32, next.failures + 1)
         let delay = min(7200, 300 * pow(2, Double(next.failures - 1)))
         next.retryAt = now.addingTimeInterval(delay)
+        next.lastUnreachable = nil
         state = next
         alert(.failures, active: next.failures > 3)
     }
@@ -170,6 +174,18 @@ final class AutoSyncScheduler {
         var next = state
         next.lastCheck = now
         if let retry = next.retryAt, retry <= now { next.retryAt = nil }
+        next.lastUnreachable = nil
+        state = next
+    }
+
+    /// Out of range is not a failure: no backoff and no alert. The check counts for spacing, so
+    /// the in-process timer waits a full interval, and an expired retry cannot re-arm at once.
+    func unreachable(now: Date) {
+        var next = state
+        next.lastCheck = now
+        if let retry = next.retryAt, retry <= now { next.retryAt = nil }
+        // While this is set, the standing connect completing is the recorder's return.
+        next.lastUnreachable = now
         state = next
     }
 
