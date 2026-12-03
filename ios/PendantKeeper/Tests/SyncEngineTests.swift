@@ -2450,5 +2450,129 @@ final class StorageSyncIntegrationTests: XCTestCase, @unchecked Sendable {
                                                                    includingPropertiesForKeys: nil)
         XCTAssertTrue(try evidence.contains { try Data(contentsOf: $0) == unexpected })
     }
+
+    // MARK: PR 9 review (4fdc377)
+
+    /// Production maintenance on one archived page: whether its Pendant released it, whether it is
+    /// now Drive-only, and the hold reason maintenance reports.
+    private func maintain(_ f: StorageSyncFixture, session: UInt32, index: UInt32,
+                          unobserved: [UnobservedSyncWindow] = []) throws -> (released: Bool, driveOnly: Bool, hold: String?) {
+        let library = try XCTUnwrap(f.h.engine.library)
+        let entry = try XCTUnwrap(library.storageEntries.first { $0.index == index && $0.scope.session == session })
+        let maintenance = KeeperStorageOffload(library: library, store: StorageOffloadTests.Drive(), requirePendantRelease: true) { _ in
+            switch try library.archive.ackTrialDisposition() {
+            case .none, .confirmed: return true
+            case .pending, .abandoned: return false
+            }
+        }
+        let released = try StorageFreeingJournalSnapshot(root: library.root).releasedFromPendant(entry)
+        let hold = try maintenance.runMaintenance(deadline: .distantFuture, unobserved: unobserved)
+        return (released, try library.archive.offloadedPage(entry) != nil, hold)
+    }
+
+    // Finding 2: after a confirmed trial through 32 the Pendant sends 1–100 again. Freeing locks,
+    // and offload is held durably: page 1 stays on the phone and Archive shows why.
+    func testRedeliveryAfterConfirmedTrialHoldsOffloadOfRedeliveredPages() async throws {
+        let f = try StorageSyncFixture()
+        defer { f.h.close(); try? FileManager.default.removeItem(at: f.h.root) }
+        try await f.passFirstTrial()
+        f.h.engine.syncNow()
+        f.connect()
+        f.reply(oldest: 1)
+        f.deliverAndStop(oldest: 1)
+        try await f.until("redelivery refused") { f.h.engine.phase == .idle && !f.h.engine.storageTrialPassed }
+        XCTAssertEqual(f.writes, [32])
+        let result = try maintain(f, session: 3, index: 1)
+        XCTAssertFalse(result.released)
+        XCTAssertFalse(result.driveOnly)
+        XCTAssertTrue(result.hold?.contains("again") == true, result.hold ?? "")
+    }
+
+    // Finding 1: a complete sync recorded oldest 90. Session 4 restarts at index 1, and its sync is
+    // interrupted after page 1. Page 1 must stay on the phone.
+    func testInterruptedSyncAfterIndexResetKeepsNewSessionPagesOnThePhone() async throws {
+        let f = try StorageSyncFixture()
+        defer { f.h.close(); try? FileManager.default.removeItem(at: f.h.root) }
+        f.h.engine.syncNow()
+        f.connect()
+        f.reply(oldest: 90)
+        f.deliverAndStop(oldest: 90)
+        try await f.until("older window complete") { f.h.engine.phase == .idle }
+        XCTAssertEqual(f.h.engine.lastOutcome?.freeingObserved, true)
+        f.session = 4
+        f.pageSession = { _ in 4 }
+        f.h.engine.syncNow()
+        f.connect()
+        f.reply(oldest: 1)
+        let packet = Data([0xb8]) + Data(repeating: 1, count: 39)
+        let first = scalar(2, 4) + scalar(4, 1) + scalar(5, 1) + message(6, scalar(1, 1_750_000_000_000)
+            + message(3, scalar(1, 0) + message(2, message(4, packet) + scalar(11, 1))))
+        f.h.radio.send(.payload(notification([first])))
+        f.h.engine.cancel()
+        f.h.radio.send(.wrote(.stopBatch))
+        f.reply(oldest: 1)
+        try await f.until("partial window stopped") { f.h.engine.phase == .idle }
+        XCTAssertEqual(f.h.engine.lastOutcome?.result, .incomplete)
+        XCTAssertTrue(f.writes.isEmpty)
+        let result = try maintain(f, session: 4, index: 1)
+        XCTAssertFalse(result.released)
+        XCTAssertFalse(result.driveOnly)
+    }
+
+    // Finding 4: an unconfirmed trial outcome holds offload. The same recorder then reports an empty,
+    // correlated window with every slot free. That settles the hold without releasing any page.
+    func testVerifiedEmptyPendantSettlesUnconfirmedOffloadHold() async throws {
+        let f = try StorageSyncFixture()
+        defer { f.h.close(); try? FileManager.default.removeItem(at: f.h.root) }
+        try await f.initialSync()
+        let pre = try await f.reachPrewrite(oldest: 1, trial: true)
+        f.h.radio.send(.statusWritten(pre))
+        f.reply(oldest: 1)
+        try await f.until("trial submission") { f.writes == [32] }
+        f.h.radio.send(.storageFreeWritten)
+        let post = try await f.waitForGET(after: Int(pre))
+        f.h.radio.send(.statusWritten(post))
+        f.reply(oldest: 1)
+        try await f.until("unconfirmed outcome") { f.h.engine.phase == .idle }
+        XCTAssertNotNil(try maintain(f, session: 3, index: 1).hold)
+        f.h.engine.syncNow()
+        f.connect()
+        f.h.radio.send(.payload(status(oldest: 101, newest: 100, request: UInt32(f.h.radio.commands.count), free: 1024, total: 1024)))
+        try await f.until("empty sync finished") { f.h.engine.phase == .idle }
+        XCTAssertEqual(f.h.engine.message, "The Pendant has no stored pages to sync.")
+        let result = try maintain(f, session: 3, index: 1)
+        XCTAssertNil(result.hold)
+        // No release boundary from the empty status: page 1 was never shown below a complete window.
+        XCTAssertFalse(result.released)
+        XCTAssertFalse(result.driveOnly)
+        XCTAssertFalse(f.h.engine.storageTrialPassed)
+        XCTAssertEqual(f.writes, [32])
+    }
+
+    // A sync the coordinator did not record (the iPhone was locked) is checked by maintenance itself.
+    // Its window, below the recorded complete window, keeps that recorder's pages on the phone.
+    func testMaintenanceKeepsPagesWhenAnUnobservedSyncContradictsTheJournal() async throws {
+        let f = try StorageSyncFixture()
+        defer { f.h.close(); try? FileManager.default.removeItem(at: f.h.root) }
+        for oldest: UInt32 in [1, 90] {
+            f.h.engine.syncNow()
+            f.connect()
+            f.reply(oldest: oldest)
+            f.deliverAndStop(oldest: oldest)
+            try await f.until("window from \(oldest) complete") { f.h.engine.phase == .idle }
+        }
+        let recorder = try XCTUnwrap(f.h.radio.connects.last)
+        func window(_ oldest: UInt32) -> UnobservedSyncWindow {
+            UnobservedSyncWindow(recorder: recorder, window: SyncWindow(oldest: oldest, newest: 120, session: 3,
+                                                                       freePages: 1024 - UInt64(121 - oldest), totalPages: 1024))
+        }
+        var result = try maintain(f, session: 3, index: 1, unobserved: [window(1)])
+        XCTAssertTrue(result.released) // by the journal alone
+        XCTAssertFalse(result.driveOnly)
+        XCTAssertTrue(result.hold?.contains("latest sync") == true, result.hold ?? "")
+        result = try maintain(f, session: 3, index: 1, unobserved: [window(95)])
+        XCTAssertNil(result.hold)
+        XCTAssertTrue(result.driveOnly)
+    }
 }
 #endif

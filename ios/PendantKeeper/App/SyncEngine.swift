@@ -650,14 +650,28 @@ final class SyncEngine {
         } onCancel: { progress.cancel() }
     }
 
+    /// Each recorder's latest sync window that the storage-freeing coordinator did not record,
+    /// for example from a sync while the iPhone was locked, or from an older journal.
+    private func unobservedLatestWindows() -> [UnobservedSyncWindow] {
+        var latest: [UUID: SyncOutcome] = [:]
+        for outcome in journal.history where outcome.window != nil {
+            if let recorder = outcome.peripheral { latest[recorder] = outcome }
+        }
+        return latest.compactMap { recorder, outcome in
+            guard outcome.freeingObserved != true, let window = outcome.window else { return nil }
+            return UnobservedSyncWindow(recorder: recorder, window: window)
+        }
+    }
+
     private func startMaintenance(until deadline: Date, progress: Foundation.Progress) {
         guard let storage, let library else { return }
         maintenanceDue = false
         maintenanceProgress = progress
         // Publish the committed sync and its maintenance in a single consumer update.
         archiveChanged = false
+        let unobserved = unobservedLatestWindows()
         work.submit({
-            try storage.runMaintenance(deadline: deadline, shouldContinue: { !progress.isCancelled })
+            try storage.runMaintenance(deadline: deadline, shouldContinue: { !progress.isCancelled }, unobserved: unobserved)
         }) { result in
             self.maintenanceProgress = nil
             let success: Bool
@@ -1046,6 +1060,9 @@ final class SyncEngine {
         catch { statusRejection = " The storage status could not be read (\(error))."; return }
         preflightRequest = nil
         guard let target else { throw JournalError.wrongRecorder }
+        // Durable before any page of this sync is archived: an index reset invalidates a recorded window,
+        // a status reaching a confirmed deletion holds offload, and a verified empty status settles holds.
+        let observed = try observeFreeingStatus(data, recorder: target, session: snapshot.session, requestID: request)
         checkedSnapshot = snapshot
         automation?.observe(snapshot)
         if attempt == .automatic, automation?.recentlyVerified(snapshot, recorder: target, now: now()) == true {
@@ -1070,7 +1087,7 @@ final class SyncEngine {
             do {
                 try result.get()
                 guard self.canStartArchive else { throw KeeperArchiveError.notIndexed }
-                try self.startBatch(state: state, target: target)
+                try self.startBatch(state: state, target: target, freeingObserved: observed)
             } catch {
                 if !self.protectedDataAvailable { self.waitForUnlock = true }
                 self.fail("Could not start the sync (\(error)).")
@@ -1078,10 +1095,20 @@ final class SyncEngine {
         }
     }
 
-    private func startBatch(state: StorageState, target: UUID) throws {
+    /// Returns whether the storage-freeing coordinator recorded this status. A locked or unavailable
+    /// coordinator cannot; maintenance then checks that sync's window itself.
+    private func observeFreeingStatus(_ data: Data, recorder: UUID, session: UInt32, requestID: UInt32) throws -> Bool {
+        guard let freeing, freeingAvailable, protectedDataAvailable else { return false }
+        try freeing.observeSyncStatus(data, recorder: recorder, session: session, requestID: requestID)
+        refreshFreeingState()
+        return true
+    }
+
+    private func startBatch(state: StorageState, target: UUID, freeingObserved: Bool = false) throws {
         let window = SyncWindow(oldest: state.oldest, newest: state.newest, session: state.session,
                                 freePages: state.freePages, totalPages: state.totalPages)
-        let record = SyncRecord(id: UUID(), peripheral: target, window: window, started: now(), batchMayBeActive: true)
+        let record = SyncRecord(id: UUID(), peripheral: target, window: window, started: now(), batchMayBeActive: true,
+                                freeingObserved: freeingObserved)
         // The journal entry is durable before the batch request is written.
         let scope = try PageScope(device: target.uuidString, session: window.session, epoch: KeeperArchive.epoch)
         try store.begin(record)
@@ -1221,6 +1248,12 @@ final class SyncEngine {
                     self?.finishSync(for: record.id)
                 }
             }
+            // A redelivery of confirmed-freed pages holds offload even when this batch is rejected or
+            // incomplete and never reaches planning. The trial's follow-up observation checks its own.
+            if let witness = batch, reserved?.observing != true, let freeing, freeingAvailable, protectedDataAvailable {
+                do { try freeing.observeDeliveries(witness) }
+                catch { storageFreeingNotice = "Storage freeing could not record a redelivered page: \(error.localizedDescription)" }
+            }
             if let witness = batch, freeingAvailable, protectedDataAvailable, !suppressStorageWork {
                 do {
                     let stop = try StorageFreeingStatus(payload: data, scope: witness.scope, connection: connection, requestID: request)
@@ -1330,6 +1363,7 @@ final class SyncEngine {
     private func outcome(for record: SyncRecord, result: SyncOutcome.Result, note: String) -> SyncOutcome {
         var outcome = SyncOutcome(id: record.id, peripheral: record.peripheral, window: record.window, started: record.started,
                                   finished: now(), result: result, note: note)
+        outcome.freeingObserved = record.freeingObserved
         if let window = record.window {
             outcome.needsCoverageReconciliation = result == .interrupted
             outcome.missing = window.count

@@ -27,6 +27,15 @@ final class KeeperFreeing {
     }
     func reportAnomaly(_ detail: String) throws { try core.reportAnomaly(detail) }
 
+    /// Every sync's correlated OFF status, before any of its pages is archived. Read-only toward the Pendant.
+    func observeSyncStatus(_ payload: Data, recorder: UUID, session: UInt32, requestID: UInt32) throws {
+        let scope = try PageScope(device: recorder.uuidString, session: session, epoch: KeeperArchive.epoch)
+        try core.observeSyncStatus(payload, scope: scope, requestID: requestID)
+    }
+
+    /// Every stopped batch witness, complete or not, except a trial's own follow-up observation.
+    func observeDeliveries(_ batch: StorageFreeingBatch) throws { try core.observeDeliveries(batch) }
+
     /// Even before qualification, a clean window starts the age of each verified phone copy.
     func afterSync(_ batch: StorageFreeingBatch, supervised: Bool, on link: KeeperFreeingConnection,
                    validate: () throws -> Void, submitted: () -> Void,

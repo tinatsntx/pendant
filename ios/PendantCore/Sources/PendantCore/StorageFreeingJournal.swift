@@ -1,5 +1,30 @@
 import Foundation
 
+/// The latest complete, correlated window from one recorder, beyond its oldest index.
+/// A page below that oldest index can belong only to `floorSession` or an earlier session:
+/// sessions advance with the storage index. A later-session page at a lower index means the
+/// recorder's index space was reset, so this window does not release it.
+struct PendantWindowBounds: Codable, Equatable, Sendable {
+    /// Newest index of that window.
+    let newest: UInt32
+    /// The recorder's status session when the window was recorded.
+    let session: UInt32
+    /// Session carried by the page at the window's oldest index.
+    let floorSession: UInt32
+}
+
+/// The Pendant delivered or reported pages at or below a confirmed Keeper deletion of `scope`.
+/// That boundary no longer proves the Pendant released those pages, so raw-page offload stays
+/// held until a later complete, verified window (or a verified empty status) from the same
+/// recorder shows that no page of `scope` up to `through` remains.
+struct RedeliveryHold: Codable, Equatable, Sendable {
+    let scope: PageScope
+    /// The confirmed boundary the delivery contradicted.
+    let through: UInt32
+    /// Lowest index seen at or below `through`.
+    let lowest: UInt32
+}
+
 /// Read-only projection of StorageFreeingCoordinator's digest-wrapped journal. The deletion
 /// coordinator owns all transitions. One snapshot spans a maintenance pass on the host's
 /// exclusive lane. It carries no write capability.
@@ -15,7 +40,9 @@ public struct StorageFreeingJournalSnapshot: Sendable {
         let pending: Intent?
         let confirmedThrough: [PageScope: UInt32]?
         let pendantOldest: [PendantRecorder: UInt32]?
+        let pendantBounds: [PendantRecorder: PendantWindowBounds]?
         let reconciled: [UUID]?
+        let redelivered: [RedeliveryHold]?
     }
     private struct Outcome: Decodable { let intent: Intent; let confirmed: Bool }
     private struct Record: Decodable { let bytes: Data; let digest: String }
@@ -29,6 +56,10 @@ public struct StorageFreeingJournalSnapshot: Sendable {
     private var pendingID: UUID?
     private var confirmedThrough: [PageScope: UInt32] = [:]
     private var pendantOldest: [PendantRecorder: UInt32] = [:]
+    private var pendantBounds: [PendantRecorder: PendantWindowBounds] = [:]
+    private var redelivered: [RedeliveryHold] = []
+    /// Recorders whose latest sync, unseen by the coordinator, contradicts a recorded boundary.
+    private var suspended: Set<PendantRecorder> = []
 
     public init(root: URL) throws {
         let directory = root.appending(path: "storage-freeing")
@@ -43,6 +74,8 @@ public struct StorageFreeingJournalSnapshot: Sendable {
             }
             confirmedThrough = state.confirmedThrough ?? [:]
             pendantOldest = state.pendantOldest ?? [:]
+            pendantBounds = state.pendantBounds ?? [:]
+            redelivered = state.redelivered ?? []
             settled = Set(state.reconciled ?? [])
         }
         try LocalFiles.checkPath(directory)
@@ -79,30 +112,72 @@ public struct StorageFreeingJournalSnapshot: Sendable {
         return try JSONDecoder().decode(type, from: record.bytes)
     }
 
-    /// False while any deletion is pending or an unconfirmed outcome is unsettled.
+    /// False while any deletion is pending, an unconfirmed outcome is unsettled, or the Pendant
+    /// redelivered pages that a confirmed deletion had covered.
     public func permitsRemoval() throws -> Bool {
-        guard held.isEmpty else { return false }
+        guard held.isEmpty, redelivered.isEmpty else { return false }
         // A new intent or reconciliation after enumeration invalidates the pass, including at final unlink.
         return try Self.read(stateURL) == snapshot
     }
 
+    /// Pass the window of a recorder's latest sync when the deletion coordinator did not observe
+    /// that sync's status, for example a sync while the iPhone was locked. If the window contradicts
+    /// a recorded boundary (an index reset, a regression, or pages still at or below a confirmed
+    /// deletion), no page of that recorder counts as released during this pass.
+    public mutating func checkUnobservedWindow(device: String, epoch: String, oldest: UInt32, newest: UInt32,
+                                               session: UInt32) {
+        let recorder = PendantRecorder(device: device, epoch: epoch)
+        if Self.contradicts(oldest: oldest, newest: Int64(newest), session: session,
+                            floor: pendantOldest[recorder], bounds: pendantBounds[recorder])
+            || confirmedThrough.contains(where: { PendantRecorder($0.key) == recorder && oldest <= $0.value }) {
+            suspended.insert(recorder)
+        }
+    }
+
+    /// A recorder's storage indices and session never move backwards. A status below a recorded
+    /// window means the index space was reset or regressed.
+    static func contradicts(oldest: UInt32, newest: Int64, session: UInt32, floor: UInt32?,
+                            bounds: PendantWindowBounds?) -> Bool {
+        if let floor, oldest < floor { return true }
+        if let bounds, newest < Int64(bounds.newest) || session < bounds.session { return true }
+        return false
+    }
+
     /// The page is known to be gone from its Pendant: a confirmed Keeper deletion covers its exact
-    /// scope and index, or it lies below the oldest index of that recorder's latest complete window.
-    /// A page still in the Pendant's window would be replayed and restored by the next sync.
+    /// scope and index, or it lies below the oldest index of that recorder's latest complete window
+    /// and belongs to that window's oldest session or an earlier one. A page still in the Pendant's
+    /// window would be replayed and restored by the next sync. When in doubt it is not released.
     public func releasedFromPendant(_ entry: LedgerEntry) -> Bool {
+        let recorder = PendantRecorder(entry.scope)
+        guard !suspended.contains(recorder),
+              !redelivered.contains(where: { $0.scope == entry.scope && entry.index <= $0.through }) else { return false }
         if let prior = confirmedThrough[entry.scope], entry.index <= prior { return true }
-        if let oldest = pendantOldest[PendantRecorder(entry.scope)], entry.index < oldest { return true }
+        if let oldest = pendantOldest[recorder], entry.index < oldest {
+            // Journals written before the bounds existed carry only the oldest index.
+            guard let bounds = pendantBounds[recorder] else { return true }
+            return entry.scope.session <= bounds.floorSession
+        }
         return false
     }
 
     /// Owner-facing reason that raw-page offload is paused, if it is.
     public var holdNotice: String? {
-        guard let first = held.first else { return nil }
-        let pages = "pages \(first.oldest)–\(first.newest)"
-        if first.id == pendingID {
-            return "iCloud offload is paused while a Pendant storage-free request (\(pages)) is checked."
+        if let first = held.first {
+            let pages = "pages \(first.oldest)–\(first.newest)"
+            if first.id == pendingID {
+                return "iCloud offload is paused while a Pendant storage-free request (\(pages)) is checked."
+            }
+            return "iCloud offload is paused: a Pendant storage-free request (\(pages)) was not confirmed. "
+                + "It is reconciled on the next complete sync with that Pendant."
         }
-        return "iCloud offload is paused: a Pendant storage-free request (\(pages)) was not confirmed. "
-            + "It is reconciled on the next complete sync with that Pendant."
+        if let first = redelivered.first {
+            return "iCloud offload is paused: the Pendant sent pages \(first.lowest)–\(first.through) again after "
+                + "Keeper confirmed freeing them. Offload resumes after a complete sync shows those pages are gone from the Pendant."
+        }
+        if !suspended.isEmpty {
+            return "iCloud offload is paused for pages the Pendant may still hold: its latest sync reported storage "
+                + "that Keeper's records don't explain. Offload resumes after the next sync with the iPhone unlocked."
+        }
+        return nil
     }
 }

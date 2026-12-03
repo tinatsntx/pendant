@@ -95,6 +95,12 @@ struct KeeperCacheCleanup {
     }
 }
 
+/// The latest sync window from one recorder, for maintenance to check against the deletion journal.
+struct UnobservedSyncWindow: Sendable {
+    let recorder: UUID
+    let window: SyncWindow
+}
+
 struct KeeperStorageUsage: Sendable {
     var phoneBytes = 0
     var cloudBytes = 0
@@ -139,14 +145,23 @@ struct KeeperStorageOffload: Sendable {
 
     /// Returns an owner-facing notice when the deletion journal holds raw-page offload.
     @discardableResult
-    func runMaintenance(deadline: Date, shouldContinue: () -> Bool = { !Task.isCancelled }) throws -> String? {
+    /// `unobserved` lists each recorder's latest sync window that the storage-freeing coordinator did not
+    /// record. A window that contradicts the journal keeps that recorder's pages on the phone.
+    func runMaintenance(deadline: Date, shouldContinue: () -> Bool = { !Task.isCancelled },
+                        unobserved: [UnobservedSyncWindow] = []) throws -> String? {
         try library.checkReady()
         let support = library.root.deletingLastPathComponent()
         let disk = try FileManager.default.attributesOfFileSystem(forPath: support.path)
         guard let free = disk[.systemFreeSize] as? NSNumber else { throw CoreError.storageFailure }
         try KeeperCacheCleanup(support: support).trim(freeBytes: free.intValue, deadline: deadline, shouldContinue: shouldContinue)
         guard Date() < deadline, shouldContinue(), store?.available == true else { return nil }
-        let deletion = try StorageFreeingJournalSnapshot(root: library.root)
+        var journal = try StorageFreeingJournalSnapshot(root: library.root)
+        for latest in unobserved {
+            journal.checkUnobservedWindow(device: latest.recorder.uuidString, epoch: KeeperArchive.epoch,
+                                          oldest: latest.window.oldest, newest: latest.window.newest,
+                                          session: latest.window.session)
+        }
+        let deletion = journal
         guard try deletion.permitsRemoval() else { return deletion.holdNotice }
         // Check the manual M4 journal before starting any cloud transaction.
         switch try library.archive.ackTrialDisposition() {
@@ -162,7 +177,7 @@ struct KeeperStorageOffload: Sendable {
         // Resume after the last attempted page. A slow upload never starves a later ready document.
         for slice in [entries[split...], entries[..<split]] {
             for entry in slice {
-                guard Date() < deadline, shouldContinue() else { return nil }
+                guard Date() < deadline, shouldContinue() else { return deletion.holdNotice }
                 try Task.checkCancellation()
                 defer { defaults.set(entry.rawPath, forKey: cursorKey) }
                 let released = !requirePendantRelease || deletion.releasedFromPendant(entry)
@@ -173,7 +188,7 @@ struct KeeperStorageOffload: Sendable {
                 } catch ArchiveOffloadError.downloading { continue }
             }
         }
-        return nil
+        return deletion.holdNotice
     }
 
     func usage() throws -> KeeperStorageUsage {

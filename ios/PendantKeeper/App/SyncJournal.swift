@@ -61,6 +61,8 @@ struct SyncRecord: Codable, Equatable {
     let window: SyncWindow?
     let started: Date
     var batchMayBeActive: Bool
+    /// The storage-freeing coordinator recorded this sync's starting status. Absent in older journals.
+    var freeingObserved: Bool? = nil
 }
 
 struct SyncOutcome: Codable, Equatable, Identifiable {
@@ -81,6 +83,8 @@ struct SyncOutcome: Codable, Equatable, Identifiable {
     var needsCoverageReconciliation: Bool?
     var missing = 0
     var note = ""
+    /// The storage-freeing coordinator recorded this sync's starting status. Absent in older journals.
+    var freeingObserved: Bool? = nil
 
     var hasVerifiedCoverage: Bool {
         result == .complete && missing == 0 && conflicts == 0 && unverified == 0

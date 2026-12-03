@@ -36,7 +36,7 @@ public final class StorageFreeingCoordinator {
         var sessions: [UInt32]? = nil
     }
 
-    struct State: Codable {
+    struct State: Codable, Equatable {
         var qualified: PageScope?
         var ownerEnabled = true
         var pending: Intent?
@@ -49,6 +49,10 @@ public final class StorageFreeingCoordinator {
         var pendantOldest: [PendantRecorder: UInt32]? = nil
         /// Unconfirmed outcomes settled by a later complete window from the same recorder.
         var reconciled: [UUID]? = nil
+        /// Newest index and sessions of each `pendantOldest` window. Optional for older journals.
+        var pendantBounds: [PendantRecorder: PendantWindowBounds]? = nil
+        /// Deliveries that contradicted a confirmed boundary. Each holds raw-page offload.
+        var redelivered: [RedeliveryHold]? = nil
     }
 
     struct Outcome: Codable {
@@ -208,6 +212,7 @@ public final class StorageFreeingCoordinator {
             try prepareBackup()
             try archive.verifyPhoneCopiesForEnabling(confirmedThrough: state.confirmedThrough,
                                                      pendantOldest: state.pendantOldest ?? [:],
+                                                     pendantBounds: state.pendantBounds ?? [:],
                                                      enabling: PendantRecorder(device: device, epoch: epoch))
         }
         var next = state
@@ -227,18 +232,27 @@ public final class StorageFreeingCoordinator {
             guard !batch.rejected, let status = batch.stopped else { throw StorageFreeingError.unexpectedBatch }
             let scopes = try batch.pageScopes()
             // Each session scope keeps its own confirmed boundary. None may be redelivered.
+            // A redelivery also means that boundary no longer proves the Pendant released those
+            // pages: hold raw-page offload durably before reporting it.
+            var contradicted: [RedeliveryHold] = []
             for scope in Set(scopes.values).union([status.scope]) {
-                if let prior = state.confirmedThrough[scope],
-                   status.state.oldest <= prior || scopes.contains(where: { $0.value == scope && $0.key <= prior }) {
-                    throw StorageFreeingError.priorBoundary(prior)
+                guard let prior = state.confirmedThrough[scope] else { continue }
+                let lowest = scopes.filter { $0.value == scope && $0.key <= prior }.keys.min()
+                if status.state.oldest <= prior || lowest != nil {
+                    contradicted.append(RedeliveryHold(scope: scope, through: prior,
+                                                       lowest: min(lowest ?? status.state.oldest, status.state.oldest)))
                 }
+            }
+            if let first = contradicted.first {
+                try holdRedelivery(contradicted)
+                throw StorageFreeingError.priorBoundary(first.through)
             }
             try prepareBackup()
             let window = status.state
-            guard UInt64(batch.hashes.count) == UInt64(window.newest - window.oldest) + 1 else {
+            guard UInt64(batch.hashes.count) == UInt64(window.newest - window.oldest) + 1,
+                  batch.hashes.keys.allSatisfy({ (window.oldest...window.newest).contains($0) }) else {
                 throw StorageFreeingError.unexpectedBatch
             }
-            try recordWindow(status)
             var firstYoung: UInt32?
             var cursor = window.oldest
             while true {
@@ -253,6 +267,9 @@ public final class StorageFreeingCoordinator {
                 if end == window.newest { break }
                 cursor = end + 1
             }
+            // Publish what this window proves only after every page in it verified on the phone.
+            guard offered == ticket else { throw CancellationError() }
+            try recordWindow(status, floorSession: scopes[window.oldest]?.session ?? status.scope.session)
             guard firstYoung != window.oldest, window.newest - window.oldest >= policy.margin,
                   trial || automaticEnabled(for: status.scope) else { return nil }
             let matureThrough = firstYoung.map { $0 - 1 } ?? window.newest
@@ -269,16 +286,29 @@ public final class StorageFreeingCoordinator {
         }
     }
 
-    /// A complete, gap-free window ended by a correlated OFF status is the recorder's current
-    /// storage. Record its oldest index, and settle earlier unconfirmed outcomes for that recorder:
-    /// whatever their write did, this window now shows what the Pendant holds. Settling an outcome
-    /// releases only its iCloud offload hold. Freeing stays locked until another supervised trial.
-    private func recordWindow(_ status: StorageFreeingStatus) throws {
+    /// A complete, gap-free window ended by a correlated OFF status, with every page verified on the
+    /// phone, is the recorder's current storage. Record its oldest index with its sessions, and settle
+    /// earlier unconfirmed outcomes for that recorder: whatever their write did, this window now shows
+    /// what the Pendant holds. Settling an outcome releases only its iCloud offload hold. Freeing stays
+    /// locked until another supervised trial. The window passed the confirmed-boundary check, so no
+    /// page any confirmed deletion of this recorder covered remains: its redelivery holds clear too.
+    private func recordWindow(_ status: StorageFreeingStatus, floorSession: UInt32) throws {
         let recorder = PendantRecorder(status.scope)
         var next = state
         var oldest = next.pendantOldest ?? [:]
         oldest[recorder] = status.state.oldest
         next.pendantOldest = oldest
+        var bounds = next.pendantBounds ?? [:]
+        bounds[recorder] = PendantWindowBounds(newest: status.state.newest, session: status.scope.session,
+                                               floorSession: floorSession)
+        next.pendantBounds = bounds
+        settle(recorder, in: &next)
+        guard next != state else { return }
+        try save(next)
+    }
+
+    /// Settle unconfirmed outcomes and redelivery holds for a recorder whose current storage is known.
+    private func settle(_ recorder: PendantRecorder, in next: inout State) {
         var reconciled = next.reconciled ?? []
         // A damaged or unreadable outcome stays held. Maintenance reports it.
         if let journal = try? StorageFreeingJournalSnapshot(root: archive.root) {
@@ -287,8 +317,79 @@ public final class StorageFreeingCoordinator {
             }
         }
         next.reconciled = reconciled.isEmpty ? next.reconciled : reconciled
-        guard next.pendantOldest != state.pendantOldest || next.reconciled != state.reconciled else { return }
+        if let holds = next.redelivered {
+            let kept = holds.filter { PendantRecorder($0.scope) != recorder }
+            next.redelivered = kept.isEmpty ? nil : kept
+        }
+    }
+
+    private func holdRedelivery(_ holds: [RedeliveryHold]) throws {
+        var next = state
+        var all = next.redelivered ?? []
+        for hold in holds {
+            if let at = all.firstIndex(where: { $0.scope == hold.scope && $0.through == hold.through }) {
+                all[at] = RedeliveryHold(scope: hold.scope, through: hold.through, lowest: min(all[at].lowest, hold.lowest))
+            } else {
+                all.append(hold)
+            }
+        }
+        next.redelivered = all.isEmpty ? next.redelivered : all
+        guard next != state else { return }
         try save(next)
+    }
+
+    /// Call with the correlated OFF status that starts every sync, before any page of that sync is
+    /// archived. It has no write capability. A status that contradicts the recorder's recorded window
+    /// (an index reset or regression) invalidates that window. A status still reaching a confirmed
+    /// deletion holds raw-page offload. A verified empty status with every slot free settles the
+    /// recorder's unconfirmed outcomes and redelivery holds, but records no window: no page of a
+    /// later session can fall under it.
+    public func observeSyncStatus(_ payload: Data, scope: PageScope, requestID: UInt32) throws {
+        guard (try? TrialStorageSnapshot.confirmsBatchStopped(payload, requestID: requestID)) == true,
+              let snapshot = try? TrialStorageSnapshot(payload: payload), snapshot.session == scope.session else {
+            throw StorageFreeingError.unexpectedStatus
+        }
+        let recorder = PendantRecorder(scope)
+        var next = state
+        let regressed = StorageFreeingJournalSnapshot.contradicts(
+            oldest: snapshot.oldest, newest: snapshot.newest, session: snapshot.session,
+            floor: state.pendantOldest?[recorder], bounds: state.pendantBounds?[recorder])
+        if regressed {
+            next.pendantOldest?[recorder] = nil
+            next.pendantBounds?[recorder] = nil
+        }
+        if !snapshot.isEmpty {
+            for (confirmed, prior) in state.confirmedThrough where PendantRecorder(confirmed) == recorder && snapshot.oldest <= prior {
+                let hold = RedeliveryHold(scope: confirmed, through: prior, lowest: snapshot.oldest)
+                if !(next.redelivered ?? []).contains(where: { $0.scope == confirmed && $0.through == prior }) {
+                    next.redelivered = (next.redelivered ?? []) + [hold]
+                }
+            }
+        } else if !regressed, Int64(snapshot.oldest) == snapshot.newest + 1,
+                  snapshot.totalPages > 0, snapshot.totalPages <= UInt64(UInt32.max),
+                  snapshot.freePages == snapshot.totalPages {
+            settle(recorder, in: &next)
+        }
+        guard next != state else { return }
+        guard !busy, !journalFault else { throw StorageFreeingError.busy }
+        try save(next)
+    }
+
+    /// Call with every sync's witness after its STOP, complete or not, except the trial's own follow-up
+    /// observation. A delivered page at or below a confirmed deletion of its own scope holds raw-page
+    /// offload, even when the batch is otherwise rejected and never reaches `planAfterSync`.
+    public func observeDeliveries(_ batch: StorageFreeingBatch) throws {
+        var holds: [RedeliveryHold] = []
+        for (index, session) in batch.sessions where session <= batch.scope.session {
+            let scope = session == batch.scope.session ? batch.scope
+                : try PageScope(device: batch.scope.device, session: session, epoch: batch.scope.epoch)
+            if let prior = state.confirmedThrough[scope], index <= prior {
+                holds.append(RedeliveryHold(scope: scope, through: prior, lowest: index))
+            }
+        }
+        guard !holds.isEmpty else { return }
+        guard !busy, !journalFault else { throw StorageFreeingError.busy }
+        try holdRedelivery(holds)
     }
 
     private func lockForReview(_ error: Error) throws {

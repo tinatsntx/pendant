@@ -1280,11 +1280,14 @@ extension Archive {
     /// Every page that could enter an automatic ACK for `recorder` needs its verified phone copy.
     /// A Drive-only page with a valid uploaded receipt is omitted only when it cannot enter one:
     /// - its exact scope and index are covered by a durably confirmed Keeper deletion,
-    /// - it lies below the oldest index of the recorder's latest complete correlated window, or
+    /// - it lies below the oldest index of the recorder's latest complete correlated window and
+    ///   belongs to that window's oldest session or an earlier one (a later session at a lower
+    ///   index means the index space was reset), or
     /// - it belongs to a different recorder or epoch than the one being enabled. A later trial
     ///   on that recorder re-verifies every page of its own window.
     func verifyPhoneCopiesForEnabling(confirmedThrough: [PageScope: UInt32],
                                       pendantOldest: [PendantRecorder: UInt32] = [:],
+                                      pendantBounds: [PendantRecorder: PendantWindowBounds] = [:],
                                       enabling recorder: PendantRecorder? = nil) throws {
         lock.lock()
         defer { lock.unlock() }
@@ -1292,8 +1295,10 @@ extension Archive {
         do {
             try forEachEntry { entry in
                 let owner = PendantRecorder(entry.scope)
+                let belowWindow = pendantOldest[owner].map { entry.index < $0 } == true
+                    && pendantBounds[owner].map { entry.scope.session <= $0.floorSession } != false
                 let offPendant = confirmedThrough[entry.scope].map { entry.index <= $0 } == true
-                    || pendantOldest[owner].map { entry.index < $0 } == true
+                    || belowWindow
                     || recorder.map { $0 != owner } == true
                 if offPendant, try offloadedPage(entry) != nil { return }
                 _ = try readVerified(entry, in: root, using: local)

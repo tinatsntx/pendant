@@ -643,6 +643,240 @@ final class PhoneStorageTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(r.writes, 1)
     }
 
+    // MARK: PR 9 review (4fdc377)
+
+    /// A correlated OFF status payload for `observeSyncStatus`, on the rig's recorder.
+    private func statusPayload(_ r: PhoneRig, oldest: UInt32, newest: UInt32, session: UInt32 = 7,
+                               free: UInt64? = nil, total: UInt64 = 1_024) -> (Data, UInt32) {
+        r.request += 1
+        let used = UInt64(newest) + 1 >= UInt64(oldest) ? UInt64(newest) + 1 - UInt64(oldest) : 0
+        let storage = Wire.integer(1, UInt64(oldest)) + Wire.integer(2, UInt64(newest)) + Wire.integer(3, UInt64(session))
+            + Wire.integer(4, free ?? total - used) + Wire.integer(5, total)
+        let reply = Wire.bytes(5, Wire.bytes(5, storage) + Wire.integer(6, 0)) + Wire.bytes(6, Wire.integer(1, UInt64(r.request)))
+        return (reply, r.request)
+    }
+
+    private func released(_ r: PhoneRig, _ scope: PageScope, _ index: UInt32) throws -> Bool {
+        try StorageFreeingJournalSnapshot(root: r.root).releasedFromPendant(XCTUnwrap(r.archive.committedEntry(scope: scope, index: index)))
+    }
+
+    /// Production maintenance's gate: released from the Pendant and no journal hold.
+    private func maintenanceOffloads(_ r: PhoneRig, _ scope: PageScope, _ index: UInt32) throws -> Bool {
+        let entry = try XCTUnwrap(r.archive.committedEntry(scope: scope, index: index))
+        let journal = try StorageFreeingJournalSnapshot(root: r.root)
+        _ = try r.archive.offload(entry, now: Date(timeIntervalSince1970: 1_900_000_000)) {
+            try journal.releasedFromPendant(entry) && journal.permitsRemoval()
+        }
+        return try r.archive.offloadedPage(entry) != nil
+    }
+
+    // Finding 1: a later session reusing low indices after an index reset must not inherit the
+    // release boundary of an earlier session's complete window.
+    func testLaterSessionAfterIndexResetDoesNotInheritReleaseBoundary() async throws {
+        let r = try PhoneRig()
+        r.archive.setOffloadStore(PhoneDrive())
+        let earlier = try PageScope(device: r.scope.device, session: 6, epoch: r.scope.epoch)
+        try r.archive.capture(storageBuffer: synthetic(5, session: 6), scope: earlier, index: 5, day: "2026-12-02")
+        assertNilValue(try await r.coordinator.planAfterSync(r.batch(oldest: 12))) // complete window 12–13, session 7
+        // Session 8 restarts at index 1. Its sync is interrupted after page 1 was archived.
+        let reset = try PageScope(device: r.scope.device, session: 8, epoch: r.scope.epoch)
+        try r.archive.capture(storageBuffer: synthetic(1, session: 8), scope: reset, index: 1, day: "2026-12-02")
+        XCTAssertFalse(try released(r, reset, 1))
+        XCTAssertFalse(try maintenanceOffloads(r, reset, 1))
+        // Pages of the window's own or an earlier session below its oldest index are still released.
+        XCTAssertTrue(try released(r, r.scope, 10))
+        XCTAssertTrue(try released(r, earlier, 5))
+        XCTAssertTrue(try maintenanceOffloads(r, r.scope, 10))
+        XCTAssertEqual(r.writes, 0)
+    }
+
+    // Finding 1: a correlated status below the recorded window (an index reset, even within the same
+    // session) invalidates that window before any page of the new sync is archived.
+    func testIndexRegressionInSyncStatusInvalidatesRecordedWindow() async throws {
+        let r = try PhoneRig()
+        assertNilValue(try await r.coordinator.planAfterSync(r.batch(oldest: 12)))
+        XCTAssertTrue(try released(r, r.scope, 10))
+        let state = r.root.appending(path: "storage-freeing/state.json")
+        let before = try Data(contentsOf: state)
+        // A consistent later status changes nothing on disk.
+        var (payload, id) = statusPayload(r, oldest: 12, newest: 20)
+        try r.coordinator.observeSyncStatus(payload, scope: r.scope, requestID: id)
+        XCTAssertEqual(try Data(contentsOf: state), before)
+        // An uncorrelated reply is rejected.
+        (payload, id) = statusPayload(r, oldest: 1, newest: 20)
+        XCTAssertThrowsError(try r.coordinator.observeSyncStatus(payload, scope: r.scope, requestID: id + 1))
+        XCTAssertTrue(try released(r, r.scope, 10))
+        // Same session, indices restarted at 1.
+        try r.coordinator.observeSyncStatus(payload, scope: r.scope, requestID: id)
+        XCTAssertFalse(try released(r, r.scope, 10))
+        XCTAssertFalse(try released(r, r.scope, 11))
+        // A later complete, verified window records a new boundary.
+        assertNilValue(try await r.coordinator.planAfterSync(r.batch(oldest: 12)))
+        XCTAssertTrue(try released(r, r.scope, 10))
+        XCTAssertEqual(r.writes, 0)
+    }
+
+    // Finding 2: after a confirmed deletion through 11, the Pendant delivers 10–13 again. The
+    // redelivery locks freeing and also holds offload durably until a complete window shows 10–11 gone.
+    func testRedeliveryAfterConfirmedBoundaryHoldsOffloadUntilPagesAreGone() async throws {
+        let r = try PhoneRig()
+        r.archive.setOffloadStore(PhoneDrive())
+        try await r.finish(r.plan()) // confirms through 11
+        assertNilValue(try await r.coordinator.planAfterSync(r.batch(oldest: 12)))
+        do { _ = try await r.coordinator.planAfterSync(r.batch(oldest: 10)); XCTFail("Redelivery accepted") }
+        catch StorageFreeingError.priorBoundary(let prior) { XCTAssertEqual(prior, 11) }
+        XCTAssertFalse(r.coordinator.qualified(for: r.scope))
+        let journal = try StorageFreeingJournalSnapshot(root: r.root)
+        XCTAssertFalse(try journal.permitsRemoval())
+        XCTAssertTrue(journal.holdNotice?.contains("10–11") == true, journal.holdNotice ?? "")
+        XCTAssertFalse(try released(r, r.scope, 10))
+        XCTAssertFalse(try maintenanceOffloads(r, r.scope, 10))
+        // A complete, verified window without 10–11 clears it.
+        assertNilValue(try await r.coordinator.planAfterSync(r.batch(oldest: 12)))
+        XCTAssertTrue(try StorageFreeingJournalSnapshot(root: r.root).permitsRemoval())
+        XCTAssertNil(try StorageFreeingJournalSnapshot(root: r.root).holdNotice)
+        XCTAssertTrue(try maintenanceOffloads(r, r.scope, 10))
+        XCTAssertEqual(r.writes, 1)
+    }
+
+    // Finding 2: an incomplete or rejected sync never reaches planning. Its starting status or a
+    // delivered page at or below the confirmed boundary still holds offload; an empty Pendant clears it.
+    func testStatusOrDeliveryBelowConfirmedBoundaryHoldsOffloadWithoutPlanning() async throws {
+        let r = try PhoneRig()
+        try await r.finish(r.plan()) // confirms through 11
+        var (payload, id) = statusPayload(r, oldest: 12, newest: 13)
+        try r.coordinator.observeSyncStatus(payload, scope: r.scope, requestID: id)
+        XCTAssertTrue(try StorageFreeingJournalSnapshot(root: r.root).permitsRemoval())
+        (payload, id) = statusPayload(r, oldest: 10, newest: 13)
+        try r.coordinator.observeSyncStatus(payload, scope: r.scope, requestID: id)
+        XCTAssertFalse(try StorageFreeingJournalSnapshot(root: r.root).permitsRemoval())
+        XCTAssertFalse(try released(r, r.scope, 10))
+        // An empty Pendant with every slot free holds none of those pages.
+        (payload, id) = statusPayload(r, oldest: 14, newest: 13)
+        try r.coordinator.observeSyncStatus(payload, scope: r.scope, requestID: id)
+        XCTAssertTrue(try StorageFreeingJournalSnapshot(root: r.root).permitsRemoval())
+        XCTAssertTrue(try released(r, r.scope, 10))
+        // A rejected batch that still delivered page 11.
+        var poisoned = StorageFreeingBatch(scope: r.scope, connection: r.connection)
+        poisoned.receive(Wire.bytes(2, synthetic(11)))
+        poisoned.receive(Wire.bytes(2, synthetic(9, session: 8)))
+        XCTAssertNotNil(poisoned.rejection)
+        try r.coordinator.observeDeliveries(poisoned)
+        let journal = try StorageFreeingJournalSnapshot(root: r.root)
+        XCTAssertFalse(try journal.permitsRemoval())
+        XCTAssertTrue(journal.holdNotice?.contains("11–11") == true, journal.holdNotice ?? "")
+        // Deliveries above the boundary hold nothing new.
+        var clean = StorageFreeingBatch(scope: r.scope, connection: r.connection)
+        clean.receive(Wire.bytes(2, synthetic(12)))
+        let state = try Data(contentsOf: r.root.appending(path: "storage-freeing/state.json"))
+        try r.coordinator.observeDeliveries(clean)
+        XCTAssertEqual(try Data(contentsOf: r.root.appending(path: "storage-freeing/state.json")), state)
+        XCTAssertEqual(r.writes, 1)
+    }
+
+    // Finding 3: a batch that fails verification must not publish its window or settle holds.
+    func testRejectedBatchPublishesNoWindowAndSettlesNoHold() async throws {
+        let a = try PhoneRig()
+        let p = try await a.plan()
+        do {
+            try await a.coordinator.perform(p, readStatus: {
+                try a.writes == 0 ? a.status() : a.status(oldest: 12, freeDelta: 1)
+            }, write: { try a.submit($0, $1) }, observeBatch: { _ in try a.batch(oldest: 12) })
+            XCTFail("Inconsistent counters were confirmed")
+        } catch {}
+        XCTAssertFalse(try StorageFreeingJournalSnapshot(root: a.root).permitsRemoval())
+        XCTAssertFalse(try released(a, a.scope, 10))
+        // Equal count, but delivers 10 and omits 12 of the 12–13 window (default constructor).
+        do { _ = try await a.coordinator.planAfterSync(a.batch(oldest: 12, pages: [10, 13])); XCTFail("Gapped batch accepted") }
+        catch { XCTAssertEqual(error as? StorageFreeingError, .unexpectedBatch) }
+        XCTAssertFalse(try StorageFreeingJournalSnapshot(root: a.root).permitsRemoval())
+        XCTAssertFalse(try released(a, a.scope, 10))
+
+        // Start and stop statuses match, but phone verification of page 12 fails.
+        let q = try PhoneRig()
+        let initial = try q.status(oldest: 12)
+        var clean = StorageFreeingBatch(scope: q.scope, connection: q.connection, startingAt: initial.state)
+        for index in UInt32(12)...13 { clean.receive(Wire.bytes(2, synthetic(index))) }
+        try clean.finish(q.status(oldest: 12))
+        q.decodeAllowed = false
+        do { _ = try await q.coordinator.planAfterSync(clean); XCTFail("Undecodable page accepted") }
+        catch { XCTAssertEqual(error as? StorageFreeingError, .unsafePage(12)) }
+        XCTAssertFalse(try released(q, q.scope, 10))
+        XCTAssertEqual(a.writes + q.writes, 1)
+    }
+
+    // Finding 4: a verified empty status from the same recorder settles an unconfirmed hold, but
+    // records no window. An inconsistent or regressed empty status settles nothing.
+    func testVerifiedEmptyStatusSettlesUnconfirmedHoldWithoutReleaseBoundary() async throws {
+        let r = try PhoneRig()
+        let plan = try await r.plan() // complete window 10–13
+        do {
+            try await r.coordinator.perform(plan, readStatus: {
+                try r.writes == 0 ? r.status() : r.status(oldest: 10)
+            }, write: { try r.submit($0, $1) }, observeBatch: { _ in try r.batch() })
+            XCTFail("Unchanged storage was confirmed")
+        } catch {}
+        XCTAssertFalse(try StorageFreeingJournalSnapshot(root: r.root).permitsRemoval())
+        // Not every slot free.
+        var (payload, id) = statusPayload(r, oldest: 14, newest: 13, free: 1_000)
+        try r.coordinator.observeSyncStatus(payload, scope: r.scope, requestID: id)
+        XCTAssertFalse(try StorageFreeingJournalSnapshot(root: r.root).permitsRemoval())
+        // Another recorder's empty status.
+        let other = try PageScope(device: "other", session: 7, epoch: r.scope.epoch)
+        (payload, id) = statusPayload(r, oldest: 14, newest: 13)
+        try r.coordinator.observeSyncStatus(payload, scope: other, requestID: id)
+        XCTAssertFalse(try StorageFreeingJournalSnapshot(root: r.root).permitsRemoval())
+        // Regressed below the recorded window: anomalous, so it settles nothing.
+        (payload, id) = statusPayload(r, oldest: 6, newest: 5)
+        try r.coordinator.observeSyncStatus(payload, scope: r.scope, requestID: id)
+        XCTAssertFalse(try StorageFreeingJournalSnapshot(root: r.root).permitsRemoval())
+
+        let s = try PhoneRig()
+        let sPlan = try await s.plan()
+        do {
+            try await s.coordinator.perform(sPlan, readStatus: {
+                try s.writes == 0 ? s.status() : s.status(oldest: 10)
+            }, write: { try s.submit($0, $1) }, observeBatch: { _ in try s.batch() })
+        } catch {}
+        XCTAssertFalse(try StorageFreeingJournalSnapshot(root: s.root).permitsRemoval())
+        (payload, id) = statusPayload(s, oldest: 14, newest: 13)
+        try s.coordinator.observeSyncStatus(payload, scope: s.scope, requestID: id)
+        let journal = try StorageFreeingJournalSnapshot(root: s.root)
+        XCTAssertTrue(try journal.permitsRemoval())
+        XCTAssertNil(journal.holdNotice)
+        // No boundary from the empty status: the earlier window's pages and any later session stay put.
+        XCTAssertFalse(try released(s, s.scope, 12))
+        let later = try PageScope(device: s.scope.device, session: 8, epoch: s.scope.epoch)
+        try s.archive.capture(storageBuffer: synthetic(1, session: 8), scope: later, index: 1, day: "2026-12-02")
+        XCTAssertFalse(try released(s, later, 1))
+        XCTAssertFalse(s.coordinator.qualified(for: s.scope))
+        XCTAssertEqual(r.writes + s.writes, 2)
+    }
+
+    // A sync the coordinator never saw (the iPhone was locked) cannot be trusted to agree with the
+    // journal. Maintenance checks its window and keeps that recorder's pages if it contradicts one.
+    func testUnobservedLatestWindowSuspendsContradictedReleases() async throws {
+        let r = try PhoneRig()
+        try await r.finish(r.plan()) // confirms through 11; complete window from 10
+        assertNilValue(try await r.coordinator.planAfterSync(r.batch(oldest: 12)))
+        var journal = try StorageFreeingJournalSnapshot(root: r.root)
+        let entry = try XCTUnwrap(r.archive.committedEntry(scope: r.scope, index: 10))
+        journal.checkUnobservedWindow(device: r.scope.device, epoch: r.scope.epoch, oldest: 12, newest: 30, session: 7)
+        XCTAssertTrue(journal.releasedFromPendant(entry))
+        XCTAssertNil(journal.holdNotice)
+        journal.checkUnobservedWindow(device: "other", epoch: r.scope.epoch, oldest: 1, newest: 30, session: 7)
+        XCTAssertTrue(journal.releasedFromPendant(entry))
+        // Reaches the confirmed boundary.
+        journal.checkUnobservedWindow(device: r.scope.device, epoch: r.scope.epoch, oldest: 11, newest: 30, session: 7)
+        XCTAssertFalse(journal.releasedFromPendant(entry))
+        XCTAssertNotNil(journal.holdNotice)
+        // A lower session than the recorded window.
+        var older = try StorageFreeingJournalSnapshot(root: r.root)
+        older.checkUnobservedWindow(device: r.scope.device, epoch: r.scope.epoch, oldest: 12, newest: 30, session: 6)
+        XCTAssertFalse(older.releasedFromPendant(entry))
+        XCTAssertEqual(r.writes, 1)
+    }
+
     #if os(Linux)
     func testSIGKILLBeforeWriteAfterWriteAndAfterConfirmation() async throws {
         for stage in ["before-write", "after-write", "during-observation", "after-confirm"] {
