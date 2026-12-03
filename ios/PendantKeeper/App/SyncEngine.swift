@@ -78,6 +78,9 @@ final class SyncEngine {
         var stall: Double = 20
         var stop: Double = 10
         var disconnect: Double = 8
+        /// The shortest background search worth starting. Less than this says nothing about range and would
+        /// spend the recorder's return on a search that expires before it can find the link.
+        var minimumSearch: Double = 5
     }
 
     private(set) var phase = Phase.idle
@@ -638,7 +641,7 @@ final class SyncEngine {
         guard let background else { return BackgroundGrant(remaining: nil) }
         background.begin { [weak self] in self?.backgroundTimeExpiring() }
         let remaining = background.remainingBackgroundTime
-        if let time = searchTime(remaining), time <= 0 {
+        if let time = searchTime(remaining), time < timing.minimumSearch {
             background.end()
             return nil
         }

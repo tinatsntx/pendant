@@ -2457,30 +2457,42 @@ final class AutoSyncTests: XCTestCase, @unchecked Sendable {
         let missed = h.clock.date
         h.clock.date += 3
         let lookups = h.radio.lookups.count
+        // The reviewer's readings: the first leaves a 0.0001 s search, too short to say anything about range.
+        // The wake is kept, nothing is recorded, and only one reading is taken.
         h.background.readings = [11.0001, 10.9999]
         h.radio.onConnection?(device, .connected)
-        XCTAssertEqual(h.radio.lookups.count, lookups + 1, "The return is spent only on a dispatched search")
-        XCTAssertEqual(h.engine.phase, .finding)
+        XCTAssertEqual(h.radio.lookups.count, lookups)
+        XCTAssertEqual(h.engine.phase, .idle)
         XCTAssertEqual(h.background.readings, [10.9999], "One reading per decision")
         XCTAssertEqual(services.state.lastCheck, missed)
-        XCTAssertEqual(h.scheduler.live?.seconds ?? -1, 0.0001, accuracy: 1e-6, "The deadline uses the same reading")
-        // The search then runs out of background time before any link. That is a real out-of-range check.
+        XCTAssertEqual(services.state.lastUnreachable, missed)
+        XCTAssertNil(h.background.expiration)
+
+        // The next wake with a usable search window spends the saved return, even an interval wake before spacing.
+        // The deadline uses the same reading.
+        h.background.readings = [16.5, 4]
+        h.engine.wakeAutomatic(.interval)
+        XCTAssertEqual(h.radio.lookups.count, lookups + 1, "The return is spent only on a dispatched search")
+        XCTAssertEqual(h.engine.phase, .finding)
+        XCTAssertEqual(h.background.readings, [4], "One reading per decision")
+        XCTAssertEqual(services.state.lastCheck, missed)
+        XCTAssertEqual(h.scheduler.live?.seconds ?? -1, 5.5, accuracy: 1e-6)
+        // That search runs out of background time before any link. It searched long enough to count as a check.
         h.scheduler.fire()
         XCTAssertEqual(h.engine.phase, .idle)
         XCTAssertEqual(services.state.lastUnreachable, h.clock.date)
         XCTAssertEqual(services.state.failures, 0)
 
-        // A first reading below the reserve defers the wake without recording a check.
+        // A first reading just below the minimum window defers the wake without recording a check.
         h.clock.date += 3
         let deferred = h.radio.lookups.count
         let checked = services.state.lastCheck
-        h.background.readings = [10.9999, 11.0001]
+        h.background.readings = [15.9999, 30]
         h.radio.onConnection?(device, .connected)
         XCTAssertEqual(h.radio.lookups.count, deferred)
         XCTAssertEqual(h.engine.phase, .idle)
         XCTAssertEqual(services.state.lastCheck, checked)
         XCTAssertNil(h.background.expiration)
-        // The next wake with time to search spends the saved return, even an interval wake before spacing.
         h.engine.wakeAutomatic(.interval)
         XCTAssertEqual(h.radio.lookups.count, deferred + 1)
         XCTAssertEqual(h.engine.phase, .finding)
