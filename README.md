@@ -10,6 +10,7 @@ The plans and reviews behind it are in [`docs/`](docs/):
 - `limitless-web-app-map.md`: a map of the Limitless web app's screens, covering navigation and settings only.
 - `iphone-app-plan.md`: the plan for Codex to build the iPhone app, with gated milestones, copy-ready Codex prompts and Claude's Mac review checklist.
 - `keeper-ai-design.md`: the design for Keeper's translation, Ask chat, suggestions and pluggable model providers, with the owner's decisions. Phase 1a, the offline model layer, is in `ios/PendantAssistant`.
+- `keeper-real-page-sync.md`: why Keeper's first real-Pendant sync stayed incomplete, and how recording-boundary pages and the open newest page are now handled.
 
 ## `archive_verify.py`: check a Limitless data export before trusting it
 
