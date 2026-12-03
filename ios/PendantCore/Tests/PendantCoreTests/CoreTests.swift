@@ -291,9 +291,13 @@ final class WireTests: XCTestCase {
         XCTAssertEqual(page.raw, raw)
         XCTAssertEqual(page.classification, .audio)
         XCTAssertEqual(page.frames.count, 1)
-        let encrypted = Wire.bytes(3, Wire.bytes(2, Wire.bytes(13, Data(repeating: 0xff, count: 40))))
+        let encrypted = Wire.bytes(3, Wire.bytes(2, Wire.bytes(13, Wire.bytes(2, Data(repeating: 0xff, count: 40)))))
         let storage = Wire.integer(2, 7) + Wire.integer(5, 42) + Wire.bytes(6, encrypted)
         XCTAssertEqual(FlashPage(storageBuffer: storage).classification, .suspectedEncrypted)
+        // Field 13 is an EncryptedBytes message (pinned flash_page.proto:14-20). Opaque bytes there are malformed.
+        let opaque = Wire.bytes(3, Wire.bytes(2, Wire.bytes(13, Data(repeating: 0xff, count: 40))))
+        XCTAssertEqual(FlashPage(storageBuffer: Wire.integer(2, 7) + Wire.integer(5, 42) + Wire.bytes(6, opaque)).classification,
+                       .malformed)
         XCTAssertNotEqual(FlashPage(storageBuffer: synthetic(1, packet: Data([0xb0]) + Data(repeating: 0, count: 39))).classification, .audio)
         let unknown = raw + Wire.integer(99, 1)
         XCTAssertEqual(FlashPage(storageBuffer: unknown).classification, .unverified)

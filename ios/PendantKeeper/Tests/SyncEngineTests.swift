@@ -2593,6 +2593,34 @@ private func realPage(_ index: UInt32, session: UInt32, boundary: UInt64? = nil,
         + message(6, flash)
 }
 
+/// Removes what this build writes on its first index, so the next open sees an archive left by an earlier build.
+private func forgetLegacyMigration(_ archiveRoot: URL) {
+    try? FileManager.default.removeItem(at: archiveRoot.appending(path: KeeperArchive.legacyEvidenceManifest))
+    try? FileManager.default.removeItem(at: archiveRoot.appending(path: KeeperArchive.legacyMigrationMarker))
+}
+
+/// An iCloud Drive stand-in that keeps each offloaded page under its hash.
+private final class CloudPages: ArchiveCloudStore, @unchecked Sendable {
+    var available = true
+    var downloaded = true
+    /// Thrown by reads, standing in for a document that can't be read or fails the store's own checks.
+    var failure: Error?
+    var pages: [String: Data] = [:]
+    private var manifests: [String: Data] = [:]
+    func stage(_ bytes: Data, manifest: Data, for entry: LedgerEntry) {
+        pages[entry.sha256] = bytes
+        manifests[entry.sha256] = manifest
+    }
+    func withSnapshot(for entry: LedgerEntry, _ body: (Data, Data, () throws -> Bool) throws -> Void) throws {
+        try body(pages[entry.sha256] ?? Data(), manifests[entry.sha256] ?? Data(), { true })
+    }
+    func contentsOrRequestDownload(for entry: LedgerEntry) throws -> Data? {
+        if let failure { throw failure }
+        return downloaded ? pages[entry.sha256] : nil
+    }
+    func evictCachedPage(for entry: LedgerEntry) {}
+}
+
 /// The observed layout: seven recordings, each ending on a stop-boundary page, three opening on a start boundary.
 private let realWindow: [(index: UInt32, session: UInt32, boundary: UInt64?)] = [
     (2_799_839, 270_019, nil), (2_799_840, 270_019, 9), (2_799_841, 270_020, nil), (2_799_842, 270_021, 8),
@@ -3046,6 +3074,8 @@ final class RealPageReviewTests: XCTestCase, @unchecked Sendable {
             else { try library.preserve(bytes, index: entry.index, conflict: false) }
         }
         seed.close()
+        // The 62c73a2 build that kept these files recorded no provenance and wrote no legacy manifest.
+        forgetLegacyMigration(seed.archiveRoot)
         let window = SyncWindow(oldest: 2_799_839, newest: 2_799_856, session: 270_026, freePages: 95_215, totalPages: 95_232)
         let gaps = realWindow.filter { $0.boundary != nil }.map { PageGap(first: $0.index, last: $0.index) }.dropLast()
             + [PageGap(first: 2_799_855, last: 2_799_856)]
@@ -3214,30 +3244,448 @@ final class RealPageReviewTests: XCTestCase, @unchecked Sendable {
         reopened.close()
     }
 
-    func testCrossSessionCoverageNeedsTheOnlyCaptureAtThatIndex() async throws {
+    func testCrossSessionCoverageNeedsBindingEvidenceAndTheOnlyCaptureAtThatIndex() async throws {
         let h = try Harness()
         defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
         let library = try XCTUnwrap(h.engine.library)
-        let window = SyncWindow(oldest: 100, newest: 103, session: 5, freePages: 96, totalPages: 100)
-        let saved = OutstandingWindow(id: UUID(), peripheral: device, window: window, gaps: [.init(first: 100, last: 103)])
-        // 100: the only capture, from an earlier session. It covers.
-        _ = try library.ingest(realPage(100, session: 1), device: device)
+        let window = SyncWindow(oldest: 100, newest: 105, session: 5, freePages: 94, totalPages: 100)
+        let saved = OutstandingWindow(id: UUID(), peripheral: device, window: window, gaps: [.init(first: 100, last: 105)])
+        let record = SyncRecord(id: saved.id, peripheral: device, window: window, started: .distantPast, batchMayBeActive: false)
+        /// An earlier session's primary whose exact bytes arrived during this window's sync and could not be verified
+        /// then: the evidence, its arrival witness, and the primary a later build verified.
+        func bound(_ index: UInt32, session: UInt32) throws {
+            try library.preserve(realPage(index, session: session), index: index, conflict: false)
+            try library.recordUnverifiedArrival(realPage(index, session: session), index: index, during: record)
+            _ = try library.ingest(realPage(index, session: session), device: device)
+        }
+        // 100: the only capture, from an earlier session, bound by identical evidence. It covers.
+        try bound(100, session: 1)
         // 101: verified primaries from two sessions. Neither can say which recording the window meant.
-        _ = try library.ingest(realPage(101, session: 1), device: device)
+        try bound(101, session: 1)
         _ = try library.ingest(realPage(101, session: 2), device: device)
-        // 102: an earlier primary and evidence from the same session. Its own corrupt copy is not a reuse.
-        _ = try library.ingest(realPage(102, session: 2), device: device)
+        // 102: a bound primary and a corrupt copy from the same session. Its own corrupt copy is not a reuse.
+        try bound(102, session: 2)
         try library.preserve(realPage(102, session: 2, boundary: 2), index: 102, conflict: false)
-        // 103: an earlier primary and evidence whose session can't be read.
-        _ = try library.ingest(realPage(103, session: 2), device: device)
+        // 103: a bound primary and evidence whose session can't be read.
+        try bound(103, session: 2)
         try library.preserve(scalar(5, 103) + Data([0xff]), index: 103, conflict: false)
-        XCTAssertEqual(try library.remaining(in: saved), [.init(first: 101, last: 101), .init(first: 103, last: 103)])
+        // 104: an earlier primary with no evidence. Nothing shows it is the page the window was missing.
+        _ = try library.ingest(realPage(104, session: 1), device: device)
+        // 105: an earlier primary whose only evidence is a different copy from the same session.
+        _ = try library.ingest(realPage(105, session: 2), device: device)
+        try library.preserve(realPage(105, session: 2, boundary: 2), index: 105, conflict: false)
+        let open: [PageGap] = [.init(first: 101, last: 101), .init(first: 103, last: 105)]
+        XCTAssertEqual(try library.remaining(in: saved), open)
+        // Identical evidence alone binds nothing: it names neither the recorder nor the sync that delivered it.
+        try library.preserve(realPage(104, session: 1), index: 104, conflict: false)
+        XCTAssertEqual(try library.remaining(in: saved), open)
+        // A witness from another sync binds nothing.
+        try library.recordUnverifiedArrival(realPage(104, session: 1), index: 104, during: SyncRecord(
+            id: UUID(), peripheral: device, window: window, started: .distantPast, batchMayBeActive: false))
+        XCTAssertEqual(try library.remaining(in: saved), open)
+        // A witness of other bytes binds nothing, even renamed for the primary's hash.
+        let altered = realPage(104, session: 1, packets: 29)
+        try library.recordUnverifiedArrival(altered, index: 104, during: record)
+        XCTAssertEqual(try library.remaining(in: saved), open)
+        let primary104 = try XCTUnwrap(library.storageEntries.first { $0.index == 104 })
+        let witnesses = h.archiveRoot.appending(path: KeeperArchive.provenanceFolder + "/" + saved.id.uuidString)
+        let renamed = witnesses.appending(path: "104-\(primary104.sha256).json")
+        try FileManager.default.copyItem(at: witnesses.appending(path: "104-\(KeeperArchive.hash(altered)).json"), to: renamed)
+        XCTAssertEqual(try library.remaining(in: saved), open)
+        try FileManager.default.removeItem(at: renamed)
+        // Another recorder's witness for this sync binds nothing.
+        try library.recordUnverifiedArrival(realPage(104, session: 1), index: 104, during: SyncRecord(
+            id: saved.id, peripheral: UUID(), window: window, started: .distantPast, batchMayBeActive: false))
+        XCTAssertEqual(try library.remaining(in: saved), open)
         // Another recorder's primary at 100 does not block this recorder's coverage.
         _ = try library.ingest(realPage(100, session: 4), device: UUID())
-        XCTAssertEqual(try library.remaining(in: saved), [.init(first: 101, last: 101), .init(first: 103, last: 103)])
-        // A primary from the window's own session always covers, as on main.
+        XCTAssertEqual(try library.remaining(in: saved), open)
+        // A primary from the window's own session always covers, as on main, with or without evidence.
         _ = try library.ingest(realPage(101, session: 5), device: device)
-        XCTAssertEqual(try library.remaining(in: saved), [.init(first: 103, last: 103)])
+        _ = try library.ingest(realPage(105, session: 5), device: device)
+        XCTAssertEqual(try library.remaining(in: saved), [.init(first: 103, last: 104)])
+    }
+
+    // Follow-up to PR #12, round-3 review of 7ddcbbb: session 1 archived page 100; session 3 occupies 100...101 and
+    // only 101 arrives. 9a1b198 cleared gap 100 with session 1's page, including after relaunch. A retry then
+    // stored session 3's page 100 as new, which shows the phone never had it.
+    func testEarlierPageAtAReusedIndexCannotFillALaterWindowsGap() async throws {
+        let h = try Harness()
+        defer { try? FileManager.default.removeItem(at: h.root) }
+        h.engine.launch()
+        startSync(h, oldest: 100, newest: 100, free: 99, total: 100, session: 1)
+        h.radio.send(.payload(notification([realPage(100, session: 1)])))
+        confirmStop(h)
+        XCTAssertEqual(h.engine.lastOutcome?.result, .complete)
+        startSync(h, oldest: 100, newest: 101, free: 98, total: 100, session: 3)
+        h.radio.send(.payload(notification([realPage(101, session: 3)])))
+        if h.engine.phase == .receiving { h.scheduler.fire() }
+        confirmStop(h)
+        XCTAssertEqual(h.engine.lastOutcome?.result, .incomplete)
+        XCTAssertEqual(h.engine.outstanding.map(\.gaps), [[.init(first: 100, last: 100)]])
+        h.close()
+        let reopened = try Harness(root: h.root)
+        defer { reopened.close() }
+        reopened.engine.launch()
+        XCTAssertEqual(reopened.engine.outstanding.map(\.gaps), [[.init(first: 100, last: 100)]])
+        startSync(reopened, oldest: 100, newest: 101, free: 98, total: 100, session: 3)
+        reopened.radio.send(.payload(notification([realPage(100, session: 3), realPage(101, session: 3)])))
+        confirmStop(reopened)
+        XCTAssertEqual(reopened.engine.lastOutcome?.result, .complete)
+        XCTAssertEqual(reopened.engine.lastOutcome?.newPages, 1)
+        XCTAssertEqual(reopened.engine.lastOutcome?.replayed, 1)
+        XCTAssertTrue(reopened.engine.outstanding.isEmpty, "\(reopened.engine.outstanding.map(\.gaps))")
+        XCTAssertEqual(reopened.engine.summary.pages, 3)
+    }
+
+    // PR #15 review, P2 at KeeperArchive.swift:191. Recorder A archived session 1's page 100. Recorder B then delivered
+    // those exact bytes over a different page 100 of its own, which kept them as a conflict file. A's session 3 window
+    // (100...101) received only page 101. On af7a247 B's conflict file satisfied the hash check: gap 100 cleared,
+    // stayed cleared after relaunch, and a retry stored session 3's page 100 as new.
+    func testAnotherRecordersConflictFileCannotFillAWindowsGap() async throws {
+        let h = try Harness()
+        defer { try? FileManager.default.removeItem(at: h.root) }
+        h.engine.launch()
+        startSync(h, oldest: 100, newest: 100, free: 99, total: 100, session: 1)
+        h.radio.send(.payload(notification([realPage(100, session: 1)])))
+        confirmStop(h)
+        XCTAssertEqual(h.engine.lastOutcome?.result, .complete)
+        let library = try XCTUnwrap(h.engine.library)
+        let other = UUID()
+        _ = try library.ingest(realPage(100, session: 1, packets: 29), device: other)
+        XCTAssertEqual(try library.ingest(realPage(100, session: 1), device: other), .conflict(100))
+        startSync(h, oldest: 100, newest: 101, free: 98, total: 100, session: 3)
+        h.radio.send(.payload(notification([realPage(101, session: 3)])))
+        if h.engine.phase == .receiving { h.scheduler.fire() }
+        confirmStop(h)
+        XCTAssertEqual(h.engine.lastOutcome?.result, .incomplete)
+        XCTAssertEqual(h.engine.outstanding.map(\.gaps), [[.init(first: 100, last: 100)]])
+        h.close()
+        let reopened = try Harness(root: h.root)
+        defer { reopened.close() }
+        reopened.engine.launch()
+        XCTAssertEqual(reopened.engine.outstanding.map(\.gaps), [[.init(first: 100, last: 100)]])
+        startSync(reopened, oldest: 100, newest: 101, free: 98, total: 100, session: 3)
+        reopened.radio.send(.payload(notification([realPage(100, session: 3), realPage(101, session: 3)])))
+        confirmStop(reopened)
+        XCTAssertEqual(reopened.engine.lastOutcome?.result, .complete)
+        XCTAssertEqual(reopened.engine.lastOutcome?.newPages, 1)
+        XCTAssertTrue(reopened.engine.outstanding.isEmpty, "\(reopened.engine.outstanding.map(\.gaps))")
+    }
+
+    // PR #15 review, P2 at KeeperArchive.swift:191, second case. Evidence identical to session 1's page 100, kept by an
+    // earlier sync of the same recorder, cleared session 3's gap at 100 on af7a247: evidence names neither the sync nor
+    // the window that kept it. It binds nothing, also when it predates this build's provenance (legacy evidence),
+    // because this build saw session 3's sync.
+    func testThisRecordersEarlierEvidenceAtAReusedIndexCannotFillALaterWindowsGap() async throws {
+        for legacy in [false, true] {
+            let first = try Harness()
+            defer { try? FileManager.default.removeItem(at: first.root) }
+            first.engine.launch()
+            startSync(first, oldest: 100, newest: 100, free: 99, total: 100, session: 1)
+            first.radio.send(.payload(notification([realPage(100, session: 1)])))
+            confirmStop(first)
+            XCTAssertEqual(first.engine.lastOutcome?.result, .complete)
+            try XCTUnwrap(first.engine.library).preserve(realPage(100, session: 1), index: 100, conflict: false)
+            var h = first
+            if legacy {
+                first.close()
+                forgetLegacyMigration(first.archiveRoot)
+                h = try Harness(root: first.root)
+                h.engine.launch()
+            }
+            startSync(h, oldest: 100, newest: 101, free: 98, total: 100, session: 3)
+            h.radio.send(.payload(notification([realPage(101, session: 3)])))
+            if h.engine.phase == .receiving { h.scheduler.fire() }
+            confirmStop(h)
+            XCTAssertEqual(h.engine.outstanding.map(\.gaps), [[.init(first: 100, last: 100)]], "legacy \(legacy)")
+            h.close()
+            let reopened = try Harness(root: first.root)
+            reopened.engine.launch()
+            XCTAssertEqual(reopened.engine.outstanding.map(\.gaps), [[.init(first: 100, last: 100)]], "legacy \(legacy)")
+            startSync(reopened, oldest: 100, newest: 101, free: 98, total: 100, session: 3)
+            reopened.radio.send(.payload(notification([realPage(100, session: 3), realPage(101, session: 3)])))
+            confirmStop(reopened)
+            XCTAssertEqual(reopened.engine.lastOutcome?.newPages, 1, "legacy \(legacy)")
+            XCTAssertTrue(reopened.engine.outstanding.isEmpty, "legacy \(legacy)")
+            reopened.close()
+        }
+    }
+
+    // The legacy route serves windows earlier builds saved, whose sync this build never saw. Legacy evidence binds only
+    // where nothing else could have supplied the bytes: every evidence file at the index predates this build's
+    // provenance, sits in unverified/, holds the primary's exact bytes, and no other recorder has a primary there.
+    func testLegacyEvidenceBindsOnlyWhereNothingElseCouldHaveSuppliedTheBytes() async throws {
+        let root = FileManager.default.temporaryDirectory.resolvingSymlinksInPath().appending(path: "PendantKeeper-" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let seed = try Harness(root: root)
+        let earlier = try XCTUnwrap(seed.engine.library)
+        // An earlier build kept these before any of the pages could be verified.
+        for index: UInt32 in [100, 101, 103, 104] { try earlier.preserve(realPage(index, session: 1), index: index, conflict: false) }
+        // 101: the same bytes also sit in conflicts/, as another recorder's conflicting replay leaves them.
+        try earlier.preserve(realPage(101, session: 1), index: 101, conflict: true)
+        // 102: a file named for the primary's hash whose bytes differ.
+        try realPage(102, session: 1, packets: 29)
+            .write(to: seed.archiveRoot.appending(path: "unverified/102-\(KeeperArchive.hash(realPage(102, session: 1))).page"))
+        seed.close()
+        forgetLegacyMigration(seed.archiveRoot)
+
+        let h = try Harness(root: root)
+        defer { h.close() }
+        let library = try XCTUnwrap(h.engine.library)
+        for index: UInt32 in 100...104 { _ = try library.ingest(realPage(index, session: 1), device: device) }
+        // 103: another recorder also archived a page 103.
+        _ = try library.ingest(realPage(103, session: 2), device: UUID())
+        // 104: newer evidence, kept after this build's first index, beside the legacy file.
+        try library.preserve(realPage(104, session: 1, boundary: 2), index: 104, conflict: false)
+        let window = SyncWindow(oldest: 100, newest: 104, session: 3, freePages: 95, totalPages: 100)
+        let saved = OutstandingWindow(id: UUID(), peripheral: device, window: window, gaps: [.init(first: 100, last: 104)])
+        XCTAssertEqual(try library.remaining(in: saved), [.init(first: 101, last: 104)])
+        // A window whose sync this build saw never takes the legacy route.
+        let record = SyncRecord(id: saved.id, peripheral: device, window: window, started: .distantPast, batchMayBeActive: false)
+        _ = try library.ingest(realPage(200, session: 3), during: record)
+        XCTAssertEqual(try library.remaining(in: saved), [.init(first: 100, last: 104)])
+    }
+
+    // PR #15 review, P3 at KeeperArchive.swift:209. Reconciliation read and hashed whole evidence files, even ones over
+    // the archive's 4 MiB limit; 1 byte over took 2 s on the reviewer's Mac. The size is checked first now, so such a
+    // file is never read. It binds nothing and, with no readable session, keeps the gap open.
+    func testOversizedEvidenceIsNeverReadAndKeepsTheGapOpen() async throws {
+        let root = FileManager.default.temporaryDirectory.resolvingSymlinksInPath().appending(path: "PendantKeeper-" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let seed = try Harness(root: root)
+        try XCTUnwrap(seed.engine.library).preserve(realPage(100, session: 1), index: 100, conflict: false)
+        seed.close()
+        forgetLegacyMigration(seed.archiveRoot)
+        let h = try Harness(root: root)
+        defer { h.close() }
+        let library = try XCTUnwrap(h.engine.library)
+        _ = try library.ingest(realPage(100, session: 1), device: device)
+        let window = SyncWindow(oldest: 100, newest: 100, session: 3, freePages: 99, totalPages: 100)
+        let saved = OutstandingWindow(id: UUID(), peripheral: device, window: window, gaps: [.init(first: 100, last: 100)])
+        XCTAssertEqual(try library.remaining(in: saved), [])
+        // A sparse 256 MiB file at the same index.
+        let big = h.archiveRoot.appending(path: "unverified/100-" + String(repeating: "0", count: 64) + ".page")
+        XCTAssertTrue(FileManager.default.createFile(atPath: big.path, contents: nil))
+        let handle = try FileHandle(forWritingTo: big)
+        try handle.truncate(atOffset: 256 << 20)
+        try handle.close()
+        let start = ContinuousClock.now
+        XCTAssertEqual(try library.remaining(in: saved), saved.gaps)
+        XCTAssertLessThan(ContinuousClock.now - start, .seconds(3))
+        // One byte over the limit binds nothing either; exactly at the limit is read.
+        let limit = KeeperArchive.evidenceByteLimit
+        let edge = h.root.appending(path: "edge")
+        try Data(count: limit + 1).write(to: edge)
+        XCTAssertNil(try KeeperArchive.boundedContents(of: edge, limit: limit))
+        try Data(count: limit).write(to: edge)
+        XCTAssertEqual(try KeeperArchive.boundedContents(of: edge, limit: limit)?.count, limit)
+    }
+
+    // PR #15 review, P2 at FlashPage.swift:120 and P3 at :191, through Keeper. On af7a247 each page archived as suspected
+    // encryption, so the sync reported Complete and qualified automation with no evidence. Each is malformed now: the
+    // sync stays incomplete and the page is preserved.
+    func testMalformedEncryptedRecordOrFlagWithPCMStaysIncompleteAndPreserved() async throws {
+        let pcm = Data(repeating: 0x10, count: 64)
+        let ciphertext = Data(repeating: 77, count: 100)
+        let pcmSibling = message(3, message(2, message(1, pcm)))
+        let encrypted = message(3, message(2, message(13, message(2, ciphertext))))
+        let cases: [(String, Data, Data)] = [
+            ("field 13 as a varint beside PCM", scalar(13, 5), pcmSibling),
+            ("truncated nested ciphertext beside PCM", message(13, message(2, ciphertext).dropLast()), pcmSibling),
+            ("stop flag with PCM beside encryption", scalar(9, 1) + message(1, pcm), encrypted),
+        ]
+        for (name, record, sibling) in cases {
+            let services = AutomationSpy()
+            let h = try Harness(services: services)
+            defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+            h.engine.launch()
+            let bytes = flagPage(record, sibling: sibling)
+            XCTAssertEqual(FlashPage.trialPage(storageBuffer: bytes).classification, .malformed, name)
+            syncOnePage(h, bytes)
+            let outcome = try XCTUnwrap(h.engine.lastOutcome)
+            XCTAssertEqual(outcome.result, .incomplete, name)
+            XCTAssertEqual(outcome.missingRanges, [.init(first: 100, last: 100)], name)
+            XCTAssertFalse(services.state.qualified, name)
+            XCTAssertEqual(h.engine.summary.pages, 0, name)
+            XCTAssertEqual(h.engine.summary.unverifiedFiles, 1, name)
+        }
+    }
+
+    // MARK: PR #15 round-3 review of ecabcd5
+
+    // P2 at KeeperArchive.swift:342. Session 1 archived page 100, and an earlier build kept identical evidence. Session
+    // 3 reused index 100 and its sync delivered nothing. On ecabcd5 the sync was marked only at its first capture, so
+    // its window looked like an earlier build's: the legacy evidence cleared gap 100 at once and after relaunch.
+    func testASyncThatDeliversNothingIsNeverTreatedAsAnEarlierBuilds() async throws {
+        let first = try Harness()
+        defer { try? FileManager.default.removeItem(at: first.root) }
+        first.engine.launch()
+        startSync(first, oldest: 100, newest: 100, free: 99, total: 100, session: 1)
+        first.radio.send(.payload(notification([realPage(100, session: 1)])))
+        confirmStop(first)
+        XCTAssertEqual(first.engine.lastOutcome?.result, .complete)
+        try XCTUnwrap(first.engine.library).preserve(realPage(100, session: 1), index: 100, conflict: false)
+        first.close()
+        forgetLegacyMigration(first.archiveRoot)
+        let h = try Harness(root: first.root)
+        h.engine.launch()
+        startSync(h, oldest: 100, newest: 100, free: 99, total: 100, session: 3)
+        // The mark is on disk before the batch is requested and before any page arrives.
+        let sync = try XCTUnwrap(h.engine.journal.active?.id)
+        XCTAssertTrue(FileManager.default.fileExists(
+            atPath: h.archiveRoot.appending(path: KeeperArchive.provenanceFolder + "/\(sync.uuidString)/sync.json").path))
+        if h.engine.phase == .receiving { h.scheduler.fire() }
+        confirmStop(h)
+        XCTAssertEqual(h.engine.lastOutcome?.result, .incomplete)
+        XCTAssertEqual(h.engine.outstanding.map(\.gaps), [[.init(first: 100, last: 100)]])
+        h.close()
+        let reopened = try Harness(root: first.root)
+        defer { reopened.close() }
+        reopened.engine.launch()
+        XCTAssertEqual(reopened.engine.outstanding.map(\.gaps), [[.init(first: 100, last: 100)]])
+        startSync(reopened, oldest: 100, newest: 100, free: 99, total: 100, session: 3)
+        reopened.radio.send(.payload(notification([realPage(100, session: 3)])))
+        confirmStop(reopened)
+        XCTAssertEqual(reopened.engine.lastOutcome?.newPages, 1)
+        XCTAssertTrue(reopened.engine.outstanding.isEmpty, "\(reopened.engine.outstanding.map(\.gaps))")
+    }
+
+    // P2 at KeeperArchive.swift:330. 9a1b198 archived a page with field 13 as a varint as suspected encryption, and an
+    // offload receipt recorded that classification. The current rules call those bytes malformed, yet on ecabcd5 the
+    // receipt alone covered the gap. An offloaded primary now covers only when its bytes re-validate.
+    func testOffloadedPrimaryCoversOnlyWhenItsBytesStillValidate() async throws {
+        let root = FileManager.default.temporaryDirectory.resolvingSymlinksInPath().appending(path: "PendantKeeper-" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let stale = scalar(2, 3) + scalar(5, 100) + message(6, scalar(1, 1_796_000_000_000)
+            + message(3, message(2, scalar(13, 5))) + message(3, message(2, message(1, Data(repeating: 0x10, count: 64)))))
+        XCTAssertEqual(FlashPage(storageBuffer: stale).classification, .malformed)
+        let seed = try Harness(root: root)
+        let earlier = try XCTUnwrap(seed.engine.library)
+        // The earlier build's primary, captured without the current checks.
+        _ = try earlier.archive.capture(storageBuffer: stale, scope: PageScope(device: device.uuidString, session: 3,
+                                                                                 epoch: KeeperArchive.epoch),
+                                        index: 100, day: "2026-11-30")
+        _ = try earlier.ingest(realPage(101, session: 3), device: device)
+        seed.close()
+
+        let h = try Harness(root: root)
+        defer { h.close() }
+        let library = try XCTUnwrap(h.engine.library)
+        let cloud = CloudPages()
+        library.archive.setOffloadStore(cloud)
+        let valid = try XCTUnwrap(library.storageEntries.first { $0.index == 101 })
+        let old = try XCTUnwrap(library.storageEntries.first { $0.index == 100 })
+        XCTAssertEqual(try library.archive.offload(valid, now: h.clock.date + 366 * 86_400) { true }, .offloaded)
+        // The earlier build offloaded its page too. Its receipt carries that build's classification.
+        let index = h.archiveRoot.appending(path: "offload-index")
+        var receipt = try XCTUnwrap(JSONSerialization.jsonObject(
+            with: Data(contentsOf: index.appending(path: valid.rawPath + ".json"))) as? [String: Any])
+        receipt["entry"] = try JSONSerialization.jsonObject(with: JSONEncoder().encode(old))
+        receipt["byteCount"] = stale.count
+        receipt["classification"] = "suspectedEncrypted"
+        receipt["strictClassification"] = "suspectedEncrypted"
+        receipt["packetCount"] = 0
+        receipt["packetTOCs"] = [Int]()
+        let oldReceipt = index.appending(path: old.rawPath + ".json")
+        try FileManager.default.createDirectory(at: oldReceipt.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try JSONSerialization.data(withJSONObject: receipt).write(to: oldReceipt)
+        try FileManager.default.removeItem(at: h.archiveRoot.appending(path: old.rawPath))
+        cloud.pages[old.sha256] = stale
+        XCTAssertNotNil(try library.archive.offloadedPage(old))
+
+        let window = SyncWindow(oldest: 100, newest: 101, session: 3, freePages: 98, totalPages: 100)
+        let saved = OutstandingWindow(id: UUID(), peripheral: device, window: window, gaps: [.init(first: 100, last: 101)])
+        // The valid page re-validates from its iCloud copy and covers. The stale page does not.
+        XCTAssertEqual(try library.remaining(in: saved), [.init(first: 100, last: 100)])
+        // While the iCloud copies can't be read and nothing contradicts them, the receipts cover, as before.
+        cloud.downloaded = false
+        XCTAssertEqual(try library.remaining(in: saved), [])
+        // The Pendant delivers the stale bytes again. This build rejects them and keeps them as evidence, and that local
+        // copy of the exact bytes decides: the stale page no longer covers.
+        XCTAssertEqual(try library.ingest(stale, device: device), .unverified(100))
+        XCTAssertEqual(try library.remaining(in: saved), [.init(first: 100, last: 100)])
+        // Unverified evidence this build kept at 101, even of other bytes, means the receipt alone can't cover there.
+        var corrupt = realPage(101, session: 3)
+        corrupt[corrupt.count - 1] ^= 0xff
+        try library.preserve(corrupt, index: 101, conflict: false)
+        XCTAssertEqual(try library.remaining(in: saved), saved.gaps)
+        // Once the iCloud copy is readable, it re-validates and 101 covers again.
+        cloud.downloaded = true
+        XCTAssertEqual(try library.remaining(in: saved), [.init(first: 100, last: 100)])
+    }
+
+    // P3 at KeeperArchive.swift:162. This build froze the legacy evidence (none), then kept evidence identical to session
+    // 1's page 100. If the manifest is lost, ecabcd5 froze the archive again on the next launch, so that newer evidence
+    // became legacy and cleared a later session's gap at the reused index.
+    func testALostLegacyManifestNeverReopensTheMigration() async throws {
+        let root = FileManager.default.temporaryDirectory.resolvingSymlinksInPath().appending(path: "PendantKeeper-" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let seed = try Harness(root: root)
+        let library = try XCTUnwrap(seed.engine.library)
+        try library.preserve(realPage(100, session: 1), index: 100, conflict: false)
+        _ = try library.ingest(realPage(100, session: 1), device: device)
+        seed.close()
+        try FileManager.default.removeItem(at: seed.archiveRoot.appending(path: KeeperArchive.legacyEvidenceManifest))
+        let window = SyncWindow(oldest: 100, newest: 100, session: 3, freePages: 99, totalPages: 100)
+        let saved = OutstandingWindow(id: UUID(), peripheral: device, window: window, gaps: [.init(first: 100, last: 100)])
+        for _ in 0..<2 {
+            let h = try Harness(root: root)
+            XCTAssertEqual(try XCTUnwrap(h.engine.library).remaining(in: saved), saved.gaps)
+            h.close()
+        }
+    }
+
+    // P3 at KeeperArchive.swift:296. A witness didn't name its sync, so a copy in another sync's folder bound that
+    // sync's window on ecabcd5. It names its sync now, and must match the folder it is in.
+    func testAWitnessCopiedIntoAnotherSyncsFolderBindsNothing() async throws {
+        let h = try Harness()
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        let library = try XCTUnwrap(h.engine.library)
+        let window = SyncWindow(oldest: 100, newest: 100, session: 5, freePages: 99, totalPages: 100)
+        let delivering = SyncRecord(id: UUID(), peripheral: device, window: window, started: .distantPast, batchMayBeActive: false)
+        try library.preserve(realPage(100, session: 1), index: 100, conflict: false)
+        try library.recordUnverifiedArrival(realPage(100, session: 1), index: 100, during: delivering)
+        _ = try library.ingest(realPage(100, session: 1), device: device)
+        let own = OutstandingWindow(id: delivering.id, peripheral: device, window: window, gaps: [.init(first: 100, last: 100)])
+        XCTAssertEqual(try library.remaining(in: own), [])
+        let other = OutstandingWindow(id: UUID(), peripheral: device, window: window, gaps: own.gaps)
+        let provenance = h.archiveRoot.appending(path: KeeperArchive.provenanceFolder)
+        let name = "100-\(KeeperArchive.hash(realPage(100, session: 1))).json"
+        let target = provenance.appending(path: other.id.uuidString)
+        try FileManager.default.createDirectory(at: target, withIntermediateDirectories: true)
+        try FileManager.default.copyItem(at: provenance.appending(path: delivering.id.uuidString + "/" + name),
+                                         to: target.appending(path: name))
+        XCTAssertEqual(try library.remaining(in: other), other.gaps)
+    }
+
+
+    // Follow-up to PR #12, round-3 review of 7ddcbbb: a field-13 encrypted chunk beside a schema-valid packet-free
+    // record (a PCM chunk, or a stop flag with codec_type) was malformed on 9a1b198 and stayed incomplete on every
+    // retry. Main archived it as suspected encryption and completed.
+    func testEncryptedPageWithAPacketFreeSiblingRecordCompletes() async throws {
+        let encrypted = message(3, message(2, message(13, message(2, Data(repeating: 77, count: 100)))))
+        let records = [
+            ("PCM chunk", message(1, Data(repeating: 0x10, count: 64))),
+            ("stop flag with codec_type", scalar(9, 1) + scalar(10, 1)),
+        ]
+        for (name, record) in records {
+            let services = AutomationSpy()
+            let h = try Harness(services: services)
+            defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+            h.engine.launch()
+            let bytes = flagPage(record, sibling: encrypted)
+            XCTAssertEqual(FlashPage.trialPage(storageBuffer: bytes).classification, .suspectedEncrypted, name)
+            syncOnePage(h, bytes)
+            let outcome = try XCTUnwrap(h.engine.lastOutcome)
+            XCTAssertEqual(outcome.result, .complete, name)
+            XCTAssertTrue(outcome.isClean, name)
+            XCTAssertEqual(h.engine.summary.pages, 1, name)
+            XCTAssertEqual(h.engine.summary.unverifiedFiles, 0, name)
+            let entry = try XCTUnwrap(h.engine.library?.archive.entries.first, name)
+            XCTAssertEqual(entry.classification, .suspectedEncrypted, name)
+            XCTAssertFalse(entry.ackable, name)
+        }
     }
 
     // Finding 4a: a verification an earlier build saved for a contradictory status is never "unchanged".
@@ -3295,6 +3743,125 @@ final class RealPageReviewTests: XCTestCase, @unchecked Sendable {
             h.close()
         }
     }
+
+    // MARK: PR #15 round-4 review of e10bb85
+
+    /// An Omi-shaped page: session 7, index 100, one record whose Opus frames sit in field 1 (repeated), as in Omi's
+    /// golden receive vectors, optionally with more nested in a field-2 container as in `nested_audio_containers`.
+    private func omiPage(frames: Int, nested: Int = 0, flag: Data = Data()) -> Data {
+        let frame = Data([0xb8]) + Data(repeating: 0x11, count: 39)
+        var record = flag
+        for _ in 0..<frames { record += message(1, frame) }
+        if nested > 0 { record += message(2, (0..<nested).reduce(Data()) { body, _ in body + message(1, frame) }) }
+        let content = scalar(1, 1_750_000_000_000) + message(3, scalar(1, 0) + message(2, record))
+        return scalar(2, 7) + scalar(5, 100) + message(6, content)
+    }
+
+    // P2 at FlashPage.swift:127. e10bb85 salvaged frames only from fields 4/5, so Omi's field-1 pages were malformed
+    // and left the sync incomplete, and `nested_audio_containers` completed with no frames. Flagless records salvage
+    // Omi's sample fields again: the page is archived as `.unverified`, playable, and never ACK-eligible.
+    func testOmiFieldOneAudioCompletesTheSyncAndNeverAcks() async throws {
+        for (name, frames, nested) in [("single fragment", 8, 0), ("nested containers", 1, 5)] {
+            let services = AutomationSpy()
+            let h = try Harness(services: services)
+            defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+            h.engine.launch()
+            let bytes = omiPage(frames: frames, nested: nested)
+            let parsed = FlashPage.trialPage(storageBuffer: bytes)
+            XCTAssertEqual(parsed.classification, .unverified, name)
+            XCTAssertEqual(parsed.frames.count, frames + nested, name)
+            startSync(h, oldest: 100, newest: 100, free: 99, total: 100, session: 7)
+            h.radio.send(.payload(notification([bytes])))
+            if h.engine.phase == .receiving { h.scheduler.fire() }
+            confirmStop(h)
+            let outcome = try XCTUnwrap(h.engine.lastOutcome)
+            XCTAssertEqual(outcome.result, .complete, name)
+            XCTAssertEqual(h.engine.summary.pages, 1, name)
+            XCTAssertEqual(h.engine.summary.unverifiedFiles, 0, name)
+            let entry = try XCTUnwrap(h.engine.library?.archive.entries.first, name)
+            XCTAssertEqual(entry.classification, .unverified, name)
+            XCTAssertFalse(entry.ackable, name)
+        }
+        // The same record behind a boundary flag is marker plus PCM: malformed, kept as evidence, the gap stays.
+        let services = AutomationSpy()
+        let h = try Harness(services: services)
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        h.engine.launch()
+        let marked = omiPage(frames: 8, flag: scalar(9, 1))
+        XCTAssertEqual(FlashPage.trialPage(storageBuffer: marked).classification, .malformed)
+        startSync(h, oldest: 100, newest: 100, free: 99, total: 100, session: 7)
+        h.radio.send(.payload(notification([marked])))
+        if h.engine.phase == .receiving { h.scheduler.fire() }
+        confirmStop(h)
+        XCTAssertEqual(h.engine.lastOutcome?.result, .incomplete)
+        XCTAssertFalse(services.state.qualified)
+        XCTAssertEqual(h.engine.summary.pages, 0)
+        XCTAssertEqual(h.engine.summary.unverifiedFiles, 1)
+    }
+
+    // P2 at FlashPage.swift:276. The wire-type table left out `bytes reserved_1 = 6`. A varint in field 6 beside a valid
+    // packet yielded one frame; on e10bb85 Keeper reported Complete, qualified automation and kept no evidence.
+    func testReservedFieldSixAsAVarintKeepsTheGapAndItsEvidence() async throws {
+        let services = AutomationSpy()
+        let h = try Harness(services: services)
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        h.engine.launch()
+        let packet = Data([0xb8]) + Data(repeating: 0, count: 39)
+        let bytes = scalar(2, 3) + scalar(5, 100)
+            + message(6, scalar(1, 1_796_000_000_000) + message(3, message(2, scalar(6, 3) + message(4, packet))))
+        XCTAssertEqual(FlashPage.trialPage(storageBuffer: bytes).classification, .malformed)
+        syncOnePage(h, bytes)
+        let outcome = try XCTUnwrap(h.engine.lastOutcome)
+        XCTAssertEqual(outcome.result, .incomplete)
+        XCTAssertEqual(outcome.missingRanges, [.init(first: 100, last: 100)])
+        XCTAssertFalse(services.state.qualified)
+        XCTAssertEqual(h.engine.summary.pages, 0)
+        XCTAssertEqual(h.engine.summary.unverifiedFiles, 1)
+    }
+
+    // P2 at KeeperArchive.swift:378. A readable iCloud copy whose bytes no longer hash to the ledger threw
+    // `changedCopy`, `covers` swallowed it, and on e10bb85 the receipt cleared the gap. A copy that fails verification
+    // never covers; only a genuinely unavailable copy falls back to the receipt rule.
+    func testAChangedICloudCopyNeverCoversItsGap() async throws {
+        let h = try Harness()
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        let library = try XCTUnwrap(h.engine.library)
+        _ = try library.ingest(realPage(100, session: 3), device: device)
+        let entry = try XCTUnwrap(library.storageEntries.first { $0.index == 100 })
+        let cloud = CloudPages()
+        library.archive.setOffloadStore(cloud)
+        XCTAssertEqual(try library.archive.offload(entry, now: h.clock.date + 366 * 86_400) { true }, .offloaded)
+        let window = SyncWindow(oldest: 100, newest: 100, session: 3, freePages: 99, totalPages: 100)
+        let saved = OutstandingWindow(id: UUID(), peripheral: device, window: window, gaps: [.init(first: 100, last: 100)])
+        // The intact copy re-validates and covers.
+        XCTAssertEqual(try library.remaining(in: saved), [])
+        // The reviewer's repro: one changed byte in the readable cloud copy.
+        cloud.pages[entry.sha256]![cloud.pages[entry.sha256]!.count - 1] ^= 1
+        XCTAssertThrowsError(try library.archive.verifiedPrimary(entry)) {
+            XCTAssertEqual($0 as? ArchiveOffloadError, .changedCopy)
+        }
+        XCTAssertEqual(try library.remaining(in: saved), saved.gaps)
+        // A readable document that fails the store's own checks is the same verdict.
+        cloud.pages[entry.sha256]![cloud.pages[entry.sha256]!.count - 1] ^= 1
+        cloud.failure = ArchiveOffloadError.changedCopy
+        XCTAssertEqual(try library.remaining(in: saved), saved.gaps)
+        // A genuinely unavailable copy falls back to the receipt: not downloaded, unreadable, missing, or no store.
+        cloud.failure = nil
+        cloud.downloaded = false
+        XCTAssertEqual(try library.remaining(in: saved), [])
+        cloud.downloaded = true
+        cloud.failure = CocoaError(.fileReadNoPermission)
+        XCTAssertEqual(try library.remaining(in: saved), [])
+        cloud.failure = CocoaError(.fileReadNoSuchFile)
+        XCTAssertEqual(try library.remaining(in: saved), [])
+        cloud.failure = nil
+        cloud.available = false
+        XCTAssertEqual(try library.remaining(in: saved), [])
+        // A changed copy that is later restored covers again.
+        cloud.available = true
+        XCTAssertEqual(try library.remaining(in: saved), [])
+    }
+
 }
 
 #if SWIFT_PACKAGE

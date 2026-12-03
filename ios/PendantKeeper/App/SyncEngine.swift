@@ -1248,6 +1248,9 @@ final class SyncEngine {
         let record = SyncRecord(id: UUID(), peripheral: target, window: window, started: now(), batchMayBeActive: true)
         // The journal entry is durable before the batch request is written.
         let scope = try PageScope(device: target.uuidString, session: window.session, epoch: KeeperArchive.epoch)
+        // So is the sync's provenance mark, written first: its window is never mistaken for an earlier build's.
+        guard let library else { throw KeeperArchiveError.notIndexed }
+        try library.writeProvenanceMark(of: record.id, device: target)
         try store.begin(record)
         batchProblem = nil
         batch = StorageFreeingBatch(scope: scope, connection: connection, startingAt: state)

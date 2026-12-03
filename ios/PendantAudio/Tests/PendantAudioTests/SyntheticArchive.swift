@@ -35,7 +35,7 @@ struct SyntheticArchive {
         try archive.capture(storageBuffer: raw, scope: scope, index: index, day: "2025-06-15")
     }
 
-    private func varint(_ number: UInt64) -> Data {
+    func varint(_ number: UInt64) -> Data {
         var remaining = number
         var bytes = Data()
         while remaining >= 0x80 {
@@ -46,11 +46,11 @@ struct SyntheticArchive {
         return bytes
     }
 
-    private func integer(_ field: UInt64, _ value: UInt64) -> Data {
+    func integer(_ field: UInt64, _ value: UInt64) -> Data {
         varint(field << 3) + varint(value)
     }
 
-    private func message(_ field: UInt64, _ data: Data) -> Data {
+    func message(_ field: UInt64, _ data: Data) -> Data {
         varint(field << 3 | 2) + varint(UInt64(data.count)) + data
     }
 }

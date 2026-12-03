@@ -108,6 +108,70 @@ final class RecordingIndexTests: XCTestCase {
         XCTAssertEqual(recording.duration, 0.04, accuracy: 0.000_001)
     }
 
+    /// PR #15 round-4 review, P3 at RecordingIndex.swift:71. A stop flag beside TOC-like PCM was one salvaged frame of an
+    /// `.unverified` page under 1e49a56; the current parser calls it malformed. The index cached under 1e49a56 survived
+    /// the upgrade, so the recording was still listed and export failed with `malformedPage`. A cache records the
+    /// parser revision that built it, and a cache from another revision is rebuilt.
+    func testACacheFromAnotherParserRevisionIsRebuilt() throws {
+        let rig = try SyntheticArchive()
+        defer { rig.close() }
+        let pcm = Data([0xb8]) + Data(repeating: 0, count: 63)
+        let page = rig.integer(1, SyntheticArchive.timestamp)
+            + rig.message(3, rig.message(2, rig.integer(9, 1) + rig.message(1, pcm)))
+        let raw = rig.integer(2, 7) + rig.integer(5, 100) + rig.message(6, page)
+        XCTAssertEqual(FlashPage.trialPage(storageBuffer: raw).classification, .malformed)
+        try rig.capture(100, bytes: raw)
+        let index = try RecordingIndex(archive: rig.archive, derivedRoot: rig.derivedRoot)
+        XCTAssertEqual(try index.refresh().recordings.count, 0)
+        let cacheURL = try index.workingDirectory().appending(path: "index.json")
+        let built = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: cacheURL)) as? [String: Any])
+
+        /// The current cache, with each page as 1e49a56 parsed these bytes: one supported frame, `.unverified`.
+        func writeEarlierParse(_ header: (inout [String: Any]) -> Void) throws {
+            var json = built
+            var pages = try XCTUnwrap(json["pages"] as? [String: [String: Any]])
+            for key in pages.keys {
+                pages[key]?["classification"] = "unverified"
+                pages[key]?["packetCount"] = 1
+                pages[key]?["supportedPackets"] = true
+            }
+            json["pages"] = pages
+            header(&json)
+            try JSONSerialization.data(withJSONObject: json).write(to: cacheURL)
+        }
+
+        // Control: under the revision that built it, the cache is trusted, so the doctored page is listed.
+        try writeEarlierParse { _ in }
+        let trusted = try index.refresh()
+        XCTAssertEqual(trusted.recordings.count, 1)
+        let stale = try XCTUnwrap(trusted.recordings.first)
+        XCTAssertThrowsError(try index.exportOgg(stale))
+
+        // The upgrade: a version-1 cache, as 1e49a56 and e10bb85 wrote it, is ignored and every page is parsed again.
+        try writeEarlierParse { json in
+            json["version"] = 1
+            json.removeValue(forKey: "interpretation")
+        }
+        let rebuilt = try index.refresh()
+        XCTAssertEqual(rebuilt.recordings.count, 0)
+        XCTAssertEqual(rebuilt.issues.map(\.reason), [.malformedPage])
+        let rewritten = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: cacheURL)) as? [String: Any])
+        XCTAssertEqual(rewritten["version"] as? Int, built["version"] as? Int)
+        let pages = try XCTUnwrap(rewritten["pages"] as? [String: [String: Any]])
+        XCTAssertEqual(pages.values.map { $0["classification"] as? String }, ["malformed"])
+
+        // A cache from an earlier parser revision under the current cache format is ignored too.
+        if let revision = built["interpretation"] as? Int {
+            try writeEarlierParse { $0["interpretation"] = revision - 1 }
+            XCTAssertEqual(try index.refresh().recordings.count, 0)
+        } else {
+            XCTFail("The cache does not record the parser revision that built it")
+        }
+        // The rebuild leaves the archive untouched.
+        XCTAssertEqual(rig.archive.entries.count, 1)
+        XCTAssertEqual(try rig.archive.verifiedPrimary(try XCTUnwrap(rig.archive.entries.first)), raw)
+    }
+
     func testIncrementalRefreshInvalidatesChangedRawFiles() throws {
         let rig = try SyntheticArchive()
         defer { rig.close() }
