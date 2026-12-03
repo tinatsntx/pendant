@@ -125,6 +125,8 @@ final class SyncEngine {
     private var suppressStorageWork = false
     private var foreground = false
     private var reconciliationRequested = false
+    /// The owner asked for the pending storage request to be checked. A real fault's backoff does not hold that.
+    private var ownerRequestedReconciliation = false
     private var nextReconciliation: Date?
     private var qualifiedStorageDevice: String?
     var storageTrialPassed: Bool {
@@ -410,10 +412,14 @@ final class SyncEngine {
         guard let trigger = AutoSyncScheduler.Trigger.allCases.first(where: { $0 != .interval && wakes.contains($0) })
                 ?? wakes.first else { return }
         if activeFreeingJobs > 0 || maintainingStorage { pendingWakes = wakes; return }
+        // Before anything can defer this wake, reissue a standing connect that waited out its backoff.
+        resumeStandbyAfterBackoff()
         if storagePending, !recoveryNeeded {
             // Reconciliation stays ahead of any sync. A wake with too little time to search keeps itself and the
             // reconciliation schedule, so the next wake with enough time, such as the recorder's return, checks.
-            guard !isBusy, nextReconciliation.map({ $0 <= now() }) ?? true else { return }
+            // Like a sync, an automatic check waits out a real fault's backoff. The timer is set for the retry.
+            guard !isBusy, nextReconciliation.map({ $0 <= now() }) ?? true,
+                  !backoffPending || ownerRequestedReconciliation else { return }
             reconciliationRequested = true
             switch beginReconciliationIfReady() {
             case .deferred: pendingWakes = wakes
@@ -477,10 +483,25 @@ final class SyncEngine {
         automation.services.setRefreshEnabled(enabled)
         automation.alert(.recovery, active: enabled && (recoveryNeeded || journalProblem != nil))
         automation.alert(.diskFull, active: enabled && diskFull)
+        let id = armStandby()
+        // A pending storage check waits for both its own spacing and a real fault's retry.
+        let reconciliation = [nextReconciliation, backoffPending ? automation.state.retryAt : nil].compactMap { $0 }.max()
+        guard id != nil, !isBusy, !recoveryNeeded, automaticArchiveReady, !diskFull,
+              let date = storagePending ? reconciliation : automation.nextExpected else { return }
+        // This timer only runs while iOS grants execution. BG refresh and BLE are independent wakes.
+        autoTimer = scheduler.after(max(1, date.timeIntervalSince(now()))) { [weak self] in
+            self?.wakeAutomatic(.interval)
+        }
+    }
+
+    /// Arms or retires the standing connect and returns the recorder it watches.
+    @discardableResult
+    private func armStandby() -> UUID? {
+        guard let automation else { return nil }
         let pendingRecorder = freeing?.pendingScope.flatMap { UUID(uuidString: $0.device) }
         let original = recoveryNeeded ? journal.active?.peripheral : (pendingRecorder ?? pendant?.id)
-        let id = enabled && journalProblem == nil ? original : nil
-        radio.standby(id) { [weak self] recorder, link in
+        let id = automation.state.enabled && journalProblem == nil ? original : nil
+        radio.standby(id, backoff: { [weak self] in self?.backoffPending ?? false }) { [weak self] recorder, link in
             guard let self, recorder == id else { return }
             if case let .failed(reason) = link { self.standbyFailed(reason); return }
             // Re-arming after an unreachable attempt clears the radio's loss flag. A pending connect that then
@@ -489,17 +510,27 @@ final class SyncEngine {
             let back = link == .returned || (link == .connected && automation.state.lastUnreachable != nil)
             self.wakeAutomatic(back ? .reconnect : .interval)
         }
-        guard id != nil, !isBusy, !recoveryNeeded, automaticArchiveReady, !diskFull,
-              let date = storagePending ? nextReconciliation : automation.nextExpected else { return }
-        // This timer only runs while iOS grants execution. BG refresh and BLE are independent wakes.
-        autoTimer = scheduler.after(max(1, date.timeIntervalSince(now()))) { [weak self] in
-            self?.wakeAutomatic(.interval)
-        }
+        return id
+    }
+
+    /// A real fault's retry that automatic work waits for. An owner's action is not held.
+    private var backoffPending: Bool {
+        guard let automation, automation.state.enabled, let retry = automation.state.retryAt else { return false }
+        return retry > now()
+    }
+
+    /// The timer, a refresh, launch, the foreground or any other wake that runs after the retry re-arms a standing
+    /// connect that a real fault left down, even when it has too little time to search. That pending connect needs
+    /// no background time, and the recorder completing it is the next wake. Before the retry the radio holds it.
+    private func resumeStandbyAfterBackoff() {
+        guard launched, !isBusy, activeFreeingJobs == 0, !maintainingStorage, let automation,
+              automation.state.enabled, let retry = automation.state.retryAt, retry <= now() else { return }
+        armStandby()
     }
 
     /// A pairing, encryption or other real fault on the standing connect. It is not out of range: it backs off,
     /// says why, and clears the not-in-range marker. The radio does not reissue that connect, and re-arming
-    /// standby for the same recorder leaves it down, so only the next attempt reconnects, after the retry.
+    /// standby for the same recorder leaves it down until the retry. The first wake after that reissues it.
     private func standbyFailed(_ reason: String) {
         guard let automation, automation.state.enabled, phase == .idle else { return }
         // Recovery instructions take precedence over a connection error.
@@ -584,7 +615,11 @@ final class SyncEngine {
             self.diskFull = state == .faulted(.diskFull)
             if self.phase == .idle {
                 guard self.activeFreeingJobs == 0 else { return }
-                if self.reconciliationRequested && self.beginReconciliationIfReady() == .started { return }
+                if self.reconciliationRequested && self.beginReconciliationIfReady() == .started {
+                    // As in `wake`, the search is dispatched with its grant, so the deferred wakes are spent on it.
+                    self.pendingWakes = []
+                    return
+                }
                 self.startDueMaintenance()
                 if self.maintainingStorage { return }
                 if !self.pendingWakes.isEmpty, self.automaticArchiveReady {
@@ -776,7 +811,7 @@ final class SyncEngine {
     private func refreshFreeingState() {
         qualifiedStorageDevice = freeing?.qualifiedDevice
         storagePending = freeing?.needsReconciliation == true
-        if !storagePending { nextReconciliation = nil; reconciliationRequested = false }
+        if !storagePending { nextReconciliation = nil; reconciliationRequested = false; ownerRequestedReconciliation = false }
         ownerWantsStorageFreeing = freeing?.ownerWantsAutomatic == true
     }
 
@@ -815,6 +850,7 @@ final class SyncEngine {
     private func requestReconciliation() -> Bool {
         guard storagePending, !recoveryNeeded else { return false }
         reconciliationRequested = true
+        ownerRequestedReconciliation = true
         _ = beginReconciliationIfReady()
         return true
     }
@@ -823,7 +859,8 @@ final class SyncEngine {
         case started
         /// Too little background time to search. The request and the reconciliation schedule are unchanged.
         case deferred
-        /// Not possible now, such as while the archive is unavailable. The request waits.
+        /// Not possible now, such as while the archive is unavailable or an automatic check waits out a real
+        /// fault's backoff. The request waits.
         case unavailable
     }
 
@@ -831,10 +868,12 @@ final class SyncEngine {
         guard phase == .idle, activeFreeingJobs == 0, !maintainingStorage, storagePending, freeingAvailable, !recoveryNeeded, journalProblem == nil, archiveReady,
               protectedDataAvailable, !exporting, let scope = freeing?.pendingScope,
               UUID(uuidString: scope.device) != nil else { return .unavailable }
+        guard ownerRequestedReconciliation || !backoffPending else { return .unavailable }
         // The same minimum search window as an automatic sync, from a single reading. A search that expires
         // before it can find the link says nothing, and it must not push back the next reconciliation.
         guard let grant = backgroundGrant() else { return .deferred }
         reconciliationRequested = false
+        ownerRequestedReconciliation = false
         nextReconciliation = now().addingTimeInterval(300)
         automaticCleanupUsed = false
         begin(.reconcile, grant: grant)
@@ -1364,7 +1403,9 @@ final class SyncEngine {
             disconnect(then: { [weak self] in
                 guard let self else { return }
                 if self.storagePending {
+                    // Still the owner's Sync now, so a backoff does not hold it.
                     self.reconciliationRequested = true
+                    self.ownerRequestedReconciliation = true
                     self.end("Interrupted download stopped. Checking the pending storage request.")
                 } else {
                     self.purpose = .sync

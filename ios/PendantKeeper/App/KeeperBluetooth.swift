@@ -48,6 +48,9 @@ final class KeeperBluetooth: NSObject, KeeperRadio, @preconcurrency CBCentralMan
 
     private var watching: UUID?
     private var onConnection: ((UUID, KeeperStandbyLink) -> Void)?
+    /// A standing connect refused for a real fault stays down until `backoff` reports that its retry has passed.
+    private var hold = KeeperStandbyHold()
+    private var backoff: () -> Bool = { false }
     private var returnedAfterLoss = false
     private var fresh = false
     private var draining: CBPeripheral?
@@ -65,18 +68,25 @@ final class KeeperBluetooth: NSObject, KeeperRadio, @preconcurrency CBCentralMan
 
     var unavailable: String? { central.flatMap { KeeperRadioPower($0.state).problem } }
 
-    func standby(_ id: UUID?, connected: @escaping (UUID, KeeperStandbyLink) -> Void) {
+    func standby(_ id: UUID?, backoff: @escaping () -> Bool, connected: @escaping (UUID, KeeperStandbyLink) -> Void) {
         guard let id else {
             if watching != nil || (event == nil && central != nil) { retire() }
             return
         }
         onConnection = connected
-        if watching == id { return }
+        self.backoff = backoff
+        if watching == id {
+            // Re-arming keeps a pending request. A refused one is reissued once its backoff has ended, whichever
+            // path observes that first, and needs no background time.
+            if hold.refused { locate() }
+            return
+        }
         watching = id
         resumeID = id
         returnedAfterLoss = false
         fresh = false
         closing = false
+        hold.reset()
         openForRestoration()
         locate()
     }
@@ -88,6 +98,7 @@ final class KeeperBluetooth: NSObject, KeeperRadio, @preconcurrency CBCentralMan
         if !promote && (target != nil || closing || !candidates.isEmpty) { retire() }
         watching = nil
         onConnection = nil
+        hold.reset()
         self.fresh = fresh
         resumeID = previous
         closing = false
@@ -125,6 +136,8 @@ final class KeeperBluetooth: NSObject, KeeperRadio, @preconcurrency CBCentralMan
     private func locate() {
         guard let central, central.state == .poweredOn, target == nil, draining == nil, !closing,
               watching != nil || event != nil else { return }
+        // Power-on, restoration and re-arming all arrive here. None reissues a refused standing connect early.
+        if watching != nil, !hold.mayConnect(backoff: backoff()) { return }
         if let id = resumeID {
             if let p = restored.removeValue(forKey: id) ?? central.retrievePeripherals(withIdentifiers: [id]).first {
                 found(p)
@@ -335,6 +348,7 @@ final class KeeperBluetooth: NSObject, KeeperRadio, @preconcurrency CBCentralMan
         draining = nil
         restartingPending = nil
         restored = [:]
+        hold.reset()
         central?.delegate = nil
         clear()
         candidates = [:]
@@ -394,8 +408,9 @@ final class KeeperBluetooth: NSObject, KeeperRadio, @preconcurrency CBCentralMan
                 if let delay { options[CBConnectPeripheralOptionStartDelayKey] = delay }
                 central.connect(p, options: options)
             case .report(let detail):
-                // No reissue: a pairing or encryption fault would fail again at once. `watching` stays set, so
-                // re-arming standby for this recorder changes nothing until the next attempt's search clears it.
+                // No reissue: a pairing or encryption fault would fail again at once. The engine backs off in
+                // this callback, and the hold keeps the connect down until that retry has passed.
+                hold.refuse()
                 onConnection?(p.identifier, .failed(detail))
             }
         } else if reconnecting {
