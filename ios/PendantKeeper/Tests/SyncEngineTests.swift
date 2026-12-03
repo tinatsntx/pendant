@@ -3380,8 +3380,10 @@ private final class StorageSyncFixture {
     var writes: [UInt32] = []
     let high: UInt32 = 100
 
-    init(root: URL? = nil, work: any ArchiveWork = ImmediateWork()) throws {
-        h = try Harness(root: root, work: work, services: AutomationSpy())
+    /// `services` and `date` stand in for the scheduler state and wall clock that a relaunch finds.
+    init(root: URL? = nil, work: any ArchiveWork = ImmediateWork(), services: AutomationSpy? = nil, date: Date? = nil) throws {
+        h = try Harness(root: root, work: work, services: services ?? AutomationSpy())
+        if let date { h.clock.date = date }
         let clock = h.clock
         h.engine.makeFreeing = { library, notify in
             KeeperFreeing(testCoordinator: try StorageFreeingCoordinator(
@@ -3797,6 +3799,326 @@ final class StorageSyncIntegrationTests: XCTestCase, @unchecked Sendable {
         let evidence = try FileManager.default.contentsOfDirectory(at: f.h.archiveRoot.appending(path: "unverified"),
                                                                    includingPropertiesForKeys: nil)
         XCTAssertTrue(try evidence.contains { try Data(contentsOf: $0) == unexpected })
+    }
+
+    /// Leaves an owner's storage trial pending on its recorder, with no reconciliation search running.
+    private func pendingTrial(_ f: StorageSyncFixture) async throws {
+        let h = f.h
+        let request = try await f.reachPrewrite(oldest: 1, trial: true)
+        h.radio.send(.statusWritten(request))
+        f.reply(oldest: 1)
+        try await f.until("pending request") { h.engine.storagePending }
+        h.radio.drop()
+        try await f.until("storage job relinquished the connection") { h.engine.canSync || h.engine.phase == .finding }
+    }
+
+    /// Review finding (PR 10 round 3, P2): with a storage request pending, a 12 s grant started a reconciliation
+    /// search with about 1 s to look, and a 10 s grant started none, yet both pushed the next reconciliation five
+    /// minutes out. The recorder's return a second later, with 30 s granted, then started nothing.
+    func testShortGrantDefersReconciliationWithoutPushingItBack() async throws {
+        for grant: Double in [12, 10, 15.9999] {
+            let f = try StorageSyncFixture()
+            defer { f.h.close(); try? FileManager.default.removeItem(at: f.h.root) }
+            let h = f.h
+            try await f.initialSync()
+            try await pendingTrial(f)
+            if h.engine.phase == .finding { h.engine.backgroundTimeExpiring() }
+            XCTAssertEqual(h.engine.phase, .idle)
+            XCTAssertTrue(h.engine.storagePending)
+            XCTAssertEqual(h.radio.standing, device)
+
+            h.clock.date += 301
+            h.background.remainingBackgroundTime = grant
+            let writes = f.writes
+            let lookups = h.radio.lookups.count
+            let timers = h.scheduler.timers.count
+            h.engine.backgroundRefresh { _ in }
+            XCTAssertEqual(h.radio.lookups.count, lookups, "\(grant) s leaves under five seconds to search")
+            XCTAssertEqual(h.engine.phase, .idle)
+            XCTAssertNil(h.background.expiration, "The background assertion is released")
+            XCTAssertEqual(h.scheduler.timers.count, timers, "\(grant): the deferral arms no search or reconciliation timer")
+
+            // The return a second later, with time to search, checks the original recorder before any sync.
+            h.clock.date += 1
+            h.background.remainingBackgroundTime = 30
+            h.radio.onConnection?(device, .returned)
+            XCTAssertEqual(h.radio.lookups.count, lookups + 1, "\(grant)")
+            XCTAssertEqual(h.engine.phase, .finding)
+            XCTAssertEqual(h.radio.lookups.last, device)
+            XCTAssertEqual(h.radio.freshLookups.last, true, "A reconciliation search, not a sync")
+            XCTAssertEqual(h.engine.message, "Checking the previous storage-free request…")
+            XCTAssertEqual(h.scheduler.live?.seconds, 19, "The deadline uses the same single reading")
+
+            // That search runs out of time. The five-minute spacing applies only now that one has started.
+            h.scheduler.fire()
+            XCTAssertEqual(h.engine.phase, .idle)
+            XCTAssertEqual(h.scheduler.live?.seconds, 300, "\(grant): spaced five minutes from the search that started")
+            h.clock.date += 1
+            h.engine.wakeAutomatic(.reconnect)
+            XCTAssertEqual(h.radio.lookups.count, lookups + 1)
+            XCTAssertEqual(f.writes, writes)
+            XCTAssertTrue(h.engine.storagePending)
+        }
+    }
+
+    /// Review finding (PR 11, P2, and the Codex thread "Honor standby-failure backoff during pending
+    /// reconciliation"): with a storage request pending, a real fault's backoff did not hold the automatic check.
+    /// No timer was armed for the retry, a launch, refresh or the recorder's return during the backoff searched, and
+    /// the reconciliation timer fired at its five-minute spacing before the retry. The owner's Sync now is not held.
+    /// On main a verified attempt clears the backoff, so the two meet after a relaunch: two automatic attempts with
+    /// Bluetooth off leave a ten-minute retry, the owner's trial sends a storage request, and iOS ends Keeper
+    /// before that attempt ends. The relaunch finds the saved retry and the durable pending request.
+    func testAutomaticReconciliationWaitsOutARealFaultBackoff() async throws {
+        let root = FileManager.default.temporaryDirectory.resolvingSymlinksInPath()
+            .appending(path: "PendantKeeper-" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let off = "Bluetooth is off or unavailable."
+        var saved = AutoSyncScheduler.State()
+        var start = Date()
+        do {
+            let f = try StorageSyncFixture(root: root)
+            let h = f.h
+            defer { h.close() }
+            try await f.initialSync()
+            let automation = try XCTUnwrap(h.engine.automation)
+            XCTAssertTrue(automation.state.enabled)
+            h.radio.unavailable = off
+            h.clock.date += 3600
+            h.engine.wakeAutomatic(.refresh)
+            h.clock.date = try XCTUnwrap(automation.state.retryAt)
+            h.engine.wakeAutomatic(.refresh)
+            XCTAssertEqual(h.engine.message, off)
+            XCTAssertEqual(automation.state.failures, 2)
+            start = h.clock.date
+            XCTAssertEqual(automation.state.retryAt, start + 600)
+            h.radio.unavailable = nil
+            let request = try await f.reachPrewrite(oldest: 1, trial: true)
+            h.radio.send(.statusWritten(request))
+            f.reply(oldest: 1)
+            try await f.until("pending request") { h.engine.storagePending }
+            // iOS ends Keeper here. The state it last saved still holds the retry.
+            saved = try JSONDecoder().decode(AutoSyncScheduler.State.self, from: JSONEncoder().encode(automation.state))
+            h.radio.drop()
+            try await f.until("storage job relinquished the connection") { h.engine.canSync || h.engine.phase == .finding }
+        }
+        await Task.yield()
+        let retry = try XCTUnwrap(saved.retryAt)
+        XCTAssertEqual(retry, start + 600)
+        XCTAssertEqual(saved.failures, 2)
+        let services = AutomationSpy()
+        services.state = saved
+        let f = try StorageSyncFixture(root: root, services: services, date: start)
+        let h = f.h
+        defer { h.close() }
+
+        // The launch finds the pending request during the backoff. No check has run on it.
+        XCTAssertTrue(h.engine.storagePending)
+        XCTAssertEqual(h.engine.phase, .idle, "An automatic check waits for the retry")
+        XCTAssertEqual(services.state.retryAt, retry)
+        XCTAssertEqual(h.scheduler.live?.seconds, 600, "With no check spaced yet, the retry times the next one")
+        let writes = f.writes
+        let lookups = h.radio.lookups.count
+
+        // A refresh, the recorder's return, the archive callback and an interval wake all wait for the retry.
+        h.clock.date += 1
+        h.background.remainingBackgroundTime = 30
+        h.engine.backgroundRefresh { _ in }
+        h.engine.wakeAutomatic(.reconnect)
+        h.radio.onConnection?(device, .returned)
+        h.engine.refreshSummary()
+        h.engine.wakeAutomatic(.interval)
+        XCTAssertEqual(h.radio.lookups.count, lookups, "Automatic checks wait for the retry")
+        XCTAssertEqual(h.engine.phase, .idle)
+
+        // The owner's Sync now checks at once. The retry, 599 s out, is later than the new spacing.
+        h.engine.syncNow()
+        XCTAssertEqual(h.engine.phase, .finding)
+        XCTAssertEqual(h.radio.lookups.count, lookups + 1)
+        XCTAssertEqual(h.radio.freshLookups.last, true, "A reconciliation search")
+        XCTAssertEqual(h.engine.message, "Checking the previous storage-free request…")
+        h.engine.cancel()
+        XCTAssertEqual(h.engine.phase, .idle)
+        XCTAssertEqual(services.state.retryAt, retry, "The owner's check does not touch the backoff")
+        XCTAssertEqual(h.scheduler.live?.seconds, 599, "The later of the spacing and the retry")
+
+        // The spacing has passed but the retry has not. Automatic wakes still wait.
+        h.clock.date = start + 302
+        h.engine.wakeAutomatic(.reconnect)
+        h.engine.backgroundRefresh { _ in }
+        h.engine.refreshSummary()
+        XCTAssertEqual(h.radio.lookups.count, lookups + 1, "The due check waits for the retry")
+        XCTAssertEqual(h.engine.phase, .idle)
+
+        // The owner checks again 100 s before the retry. Now the spacing is the later one.
+        h.clock.date = retry - 100
+        h.engine.syncNow()
+        XCTAssertEqual(h.radio.lookups.count, lookups + 2)
+        h.engine.cancel()
+        XCTAssertEqual(h.scheduler.live?.seconds, 300, "The later of the spacing and the retry")
+
+        // After the retry, only the spacing holds the check. When it is due, the timer checks before any sync.
+        h.clock.date = retry
+        h.engine.wakeAutomatic(.reconnect)
+        XCTAssertEqual(h.radio.lookups.count, lookups + 2)
+        h.clock.date = retry + 200
+        h.scheduler.fire()
+        XCTAssertEqual(h.engine.phase, .finding)
+        XCTAssertEqual(h.radio.lookups.count, lookups + 3)
+        XCTAssertEqual(h.radio.freshLookups.last, true)
+        XCTAssertEqual(h.engine.message, "Checking the previous storage-free request…")
+        XCTAssertEqual(f.writes, writes)
+        XCTAssertTrue(h.engine.storagePending)
+    }
+
+    /// Reviewer probe (PR 11 round 1, P3): a refresh deferred for a short grant was spent twice when archive
+    /// readiness started the check. The reconciliation search consumed it in `wake`, but `refreshSummary` kept it,
+    /// so an ordinary sync search followed the check. Both paths now spend it on the one search.
+    func testArchiveReadinessSpendsADeferredWakeOnlyOnce() async throws {
+        for viaSummary in [false, true] {
+            let f = try StorageSyncFixture()
+            let h = f.h
+            defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+            try await f.initialSync()
+            try await pendingTrial(f)
+            if h.engine.phase == .finding { h.engine.backgroundTimeExpiring() }
+            h.clock.date += 301
+            let searches = h.radio.lookups.count
+            h.background.remainingBackgroundTime = 12
+            var outcomes: [Bool] = []
+            h.engine.backgroundRefresh { outcomes.append($0) }
+            XCTAssertEqual(outcomes, [true])
+            XCTAssertEqual(h.radio.lookups.count, searches)
+            h.background.remainingBackgroundTime = 30
+            if viaSummary { h.engine.refreshSummary() } else { h.engine.wakeAutomatic(.interval) }
+            XCTAssertEqual(h.radio.lookups.count, searches + 1)
+            XCTAssertEqual(h.radio.freshLookups.last, true)
+            let n = h.radio.commands.count
+            f.connect()
+            let status = try await f.waitForGET(after: n)
+            h.radio.send(.statusWritten(status))
+            f.reply(oldest: 1)
+            try await f.until("reconciliation completed") {
+                !h.engine.storagePending && (h.engine.canSync || h.engine.phase == .finding)
+            }
+            XCTAssertEqual(h.radio.lookups.count, searches + 1, "viaSummary \(viaSummary): one search for one wake")
+            XCTAssertEqual(h.engine.phase, .idle)
+        }
+    }
+
+    /// Reviewer probes (PR 11 round 2, P3): when archive readiness deferred the pending reconciliation, the same
+    /// callback went on to `wake` with the deferred refresh and read the remaining time again. Readings of 12 s then
+    /// 11 s were both consumed, and readings of 12 s then 30 s started a search in that callback. The deferral is
+    /// handled once, and the wake is kept for the next run with enough time.
+    func testArchiveReadinessReadsADeferredReconciliationGrantOnce() async throws {
+        for readings: [TimeInterval] in [[12, 11, 10], [12, 30, 30]] {
+            let f = try StorageSyncFixture()
+            let h = f.h
+            defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+            try await f.initialSync()
+            try await pendingTrial(f)
+            if h.engine.phase == .finding { h.engine.backgroundTimeExpiring() }
+            h.clock.date += 301
+            let searches = h.radio.lookups.count
+            h.background.remainingBackgroundTime = 12
+            h.engine.backgroundRefresh { _ in }
+            XCTAssertEqual(h.radio.lookups.count, searches)
+            h.background.readings = readings
+            h.engine.refreshSummary()
+            XCTAssertEqual(h.background.readings, Array(readings.dropFirst()), "\(readings): one reading per callback")
+            XCTAssertEqual(h.radio.lookups.count, searches, "\(readings): the callback that deferred starts no search")
+            XCTAssertEqual(h.engine.phase, .idle)
+            // The kept wake checks the pending request on the next run with enough time.
+            h.background.readings = []
+            h.background.remainingBackgroundTime = 30
+            h.engine.wakeAutomatic(.interval)
+            XCTAssertEqual(h.radio.lookups.count, searches + 1, "\(readings)")
+            XCTAssertEqual(h.radio.freshLookups.last, true, "A reconciliation search")
+            XCTAssertEqual(h.engine.message, "Checking the previous storage-free request…")
+        }
+    }
+}
+
+// Review findings on PR #13 (owner paths): a queued Sync now must not wait for automatic spacing, and an
+// owner-dispatched reconciliation spends pending wakes like an automatic one.
+@MainActor
+final class OwnerSpacingReviewTests: XCTestCase, @unchecked Sendable {
+    func testDeferredForegroundOwnerRequestUsesNextReturnedLink() async throws {
+        let work = BufferedWork()
+        let f = try StorageSyncFixture(work: work)
+        let h = f.h
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        try await f.initialSync()
+        let request = try await f.reachPrewrite(oldest: 1, trial: true)
+        h.radio.send(.statusWritten(request))
+        f.reply(oldest: 1)
+        try await f.until("pending") { h.engine.storagePending }
+        h.radio.drop()
+        try await f.until("freeing relinquished") { h.engine.canSync || h.engine.phase == .finding }
+        if h.engine.phase == .finding { h.engine.cancel() }
+        // An earlier unsuccessful check sets the next automatic check five minutes away.
+        h.engine.syncNow()
+        XCTAssertEqual(h.engine.phase, .finding)
+        h.engine.cancel()
+        XCTAssertEqual(h.scheduler.live?.seconds, 300)
+        h.clock.date += 1
+        // Both UI actions are in the foreground, with an unlimited execution grant.
+        work.hold = true
+        h.engine.exportArchive(documents: h.documents)
+        XCTAssertTrue(h.engine.exporting)
+        XCTAssertTrue(h.engine.canSync)
+        h.engine.syncNow()
+        XCTAssertEqual(h.engine.phase, .idle)
+        // Archive tab's outstanding summary arrives after the owner backgrounds Keeper.
+        h.engine.refreshSummary()
+        h.engine.setStorageForeground(false)
+        h.background.remainingBackgroundTime = 12
+        work.hold = false
+        work.drain()
+        XCTAssertFalse(h.engine.exporting)
+        let prior = h.radio.lookups.count
+        h.clock.date += 1
+        h.background.remainingBackgroundTime = 30
+        h.radio.onConnection?(device, .returned)
+        XCTAssertEqual(h.engine.phase, .finding, "The queued owner request should use the next adequate BLE wake.")
+        XCTAssertEqual(h.radio.freshLookups.last, true)
+    }
+}
+
+
+@MainActor
+final class OwnerWakeConsumptionTests: XCTestCase, @unchecked Sendable {
+    func testOnlyOneSearchWhenADeferredRefreshIsResumedByArchiveReadiness() async throws {
+        do {
+            let f = try StorageSyncFixture()
+            let h = f.h
+            defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+            try await f.initialSync()
+            let pre = try await f.reachPrewrite(oldest: 1, trial: true)
+            h.radio.send(.statusWritten(pre))
+            f.reply(oldest: 1)
+            try await f.until("pending") { h.engine.storagePending }
+            h.radio.drop()
+            try await f.until("idle or finding") { h.engine.canSync || h.engine.phase == .finding }
+            if h.engine.phase == .finding { h.engine.backgroundTimeExpiring() }
+            h.clock.date += 301
+            let searches = h.radio.lookups.count
+            h.background.remainingBackgroundTime = 10
+            var outcomes: [Bool] = []
+            h.engine.backgroundRefresh { outcomes.append($0) }
+            XCTAssertEqual(outcomes.count, 1)
+            XCTAssertEqual(h.radio.lookups.count, searches)
+            h.background.remainingBackgroundTime = nil
+            h.engine.syncNow()
+            XCTAssertEqual(h.radio.lookups.count, searches + 1)
+            XCTAssertEqual(h.radio.freshLookups.last, true)
+            let n = h.radio.commands.count
+            f.connect()
+            let r = try await f.waitForGET(after: n)
+            h.radio.send(.statusWritten(r))
+            f.reply(oldest: 1)
+            try await f.until("reconciliation completed") { !h.engine.storagePending && (h.engine.canSync || h.engine.phase == .finding) }
+            XCTAssertEqual(h.radio.lookups.count, searches + 1, "The pending refresh was consumed by the fresh reconciliation search")
+        }
     }
 }
 #endif
