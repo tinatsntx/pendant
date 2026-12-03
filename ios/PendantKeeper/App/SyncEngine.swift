@@ -670,8 +670,11 @@ final class SyncEngine {
         // Publish the committed sync and its maintenance in a single consumer update.
         archiveChanged = false
         let unobserved = unobservedLatestWindows()
+        // An unreadable journal can't tell which recorder is in use, so no recorder counts as inactive.
+        let activity = journalProblem == nil ? RecorderActivity(journal: journal) : nil
         work.submit({
-            try storage.runMaintenance(deadline: deadline, shouldContinue: { !progress.isCancelled }, unobserved: unobserved)
+            try storage.runMaintenance(deadline: deadline, shouldContinue: { !progress.isCancelled }, unobserved: unobserved,
+                                       activity: activity)
         }) { result in
             self.maintenanceProgress = nil
             let success: Bool

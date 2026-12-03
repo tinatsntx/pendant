@@ -148,16 +148,28 @@ public struct StorageFreeingJournalSnapshot: Sendable {
     /// and belongs to that window's oldest session or an earlier one. A page still in the Pendant's
     /// window would be replayed and restored by the next sync. When in doubt it is not released.
     public func releasedFromPendant(_ entry: LedgerEntry) -> Bool {
-        let recorder = PendantRecorder(entry.scope)
+        releasedFromPendant(scope: entry.scope, index: entry.index)
+    }
+
+    /// Judges the page at `index` that its recorder delivered under the live status scope `scope`.
+    /// A host that stores a page under another epoch passes the scope its recorder reports.
+    ///
+    /// `recorderInactive` means the host found that no sync can deliver this page under `scope`
+    /// again. That recorder is not the one in use and has not synced within the offload age, so
+    /// nothing can restore the phone copy and restart its age. Such a page is released even if its
+    /// Pendant may still hold it. A redelivery hold or a contradicting unobserved window still
+    /// keeps it.
+    public func releasedFromPendant(scope: PageScope, index: UInt32, recorderInactive: Bool = false) -> Bool {
+        let recorder = PendantRecorder(scope)
         guard !suspended.contains(recorder),
-              !redelivered.contains(where: { $0.scope == entry.scope && entry.index <= $0.through }) else { return false }
-        if let prior = confirmedThrough[entry.scope], entry.index <= prior { return true }
-        if let oldest = pendantOldest[recorder], entry.index < oldest {
+              !redelivered.contains(where: { $0.scope == scope && index <= $0.through }) else { return false }
+        if let prior = confirmedThrough[scope], index <= prior { return true }
+        if let oldest = pendantOldest[recorder], index < oldest {
             // Journals written before the bounds existed carry only the oldest index.
             guard let bounds = pendantBounds[recorder] else { return true }
-            return entry.scope.session <= bounds.floorSession
+            if scope.session <= bounds.floorSession { return true }
         }
-        return false
+        return recorderInactive
     }
 
     /// Owner-facing reason that raw-page offload is paused, if it is.

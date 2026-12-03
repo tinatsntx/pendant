@@ -136,7 +136,8 @@ public final class KeeperArchive: @unchecked Sendable {
         indexed = true
     }
 
-    private static let repairEpoch = "keeper-repaired"
+    /// A valid page that replaced an empty payload an older Keeper committed. Same recorder and physical page.
+    static let repairEpoch = "keeper-repaired"
 
     func retryAfterFreeingSpace() throws {
         indexed = false

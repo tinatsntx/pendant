@@ -113,6 +113,8 @@ struct SyncJournal: Codable, Equatable {
     var history: [SyncOutcome] = []
     var events: [JournalEvent] = []
     var outstanding: [OutstandingWindow]?
+    /// Latest date of each recorder's history and events that trimming removed. Absent in older journals.
+    var recorderLastSeen: [UUID: Date]?
 
     static let historyLimit = 200
     static let eventLimit = 2_000
@@ -314,12 +316,22 @@ final class SyncJournalStore {
 
     private func commit(_ next: SyncJournal) throws {
         var trimmed = next
+        // Keep when each trimmed recorder was last seen, so offload never takes it for inactive too early.
+        var seen = trimmed.recorderLastSeen ?? [:]
+        func keep(_ recorder: UUID?, _ date: Date) {
+            if let recorder { seen[recorder] = max(seen[recorder] ?? date, date) }
+        }
         if trimmed.history.count > SyncJournal.historyLimit {
-            trimmed.history.removeFirst(trimmed.history.count - SyncJournal.historyLimit)
+            let dropped = trimmed.history.count - SyncJournal.historyLimit
+            for outcome in trimmed.history.prefix(dropped) { keep(outcome.peripheral, outcome.finished) }
+            trimmed.history.removeFirst(dropped)
         }
         if trimmed.events.count > SyncJournal.eventLimit {
-            trimmed.events.removeFirst(trimmed.events.count - SyncJournal.eventLimit)
+            let dropped = trimmed.events.count - SyncJournal.eventLimit
+            for event in trimmed.events.prefix(dropped) { keep(event.peripheral, event.date) }
+            trimmed.events.removeFirst(dropped)
         }
+        if !seen.isEmpty { trimmed.recorderLastSeen = seen }
         try Self.prepare(directory, policy: policy)
         // Until-first-unlock so a locked phone can still record a stop during a background sync.
         try policy.writeSyncMetadata(JSONEncoder.keeper.encode(trimmed), to: file)

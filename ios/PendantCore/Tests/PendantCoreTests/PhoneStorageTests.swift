@@ -877,6 +877,31 @@ final class PhoneStorageTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(r.writes, 1)
     }
 
+    // PR 9 follow-up: the host may release a page of a recorder that no sync can reach again, without
+    // a boundary. A contradicting unobserved window or a redelivery hold still keeps it.
+    func testInactiveRecorderReleasesWithoutBoundaryButJournalHoldsStillApply() async throws {
+        let r = try PhoneRig()
+        try await r.finish(r.plan()) // confirms through 11; complete window from 10
+        var journal = try StorageFreeingJournalSnapshot(root: r.root)
+        let entry = try XCTUnwrap(r.archive.committedEntry(scope: r.scope, index: 10))
+        XCTAssertTrue(journal.releasedFromPendant(entry))
+        XCTAssertTrue(journal.releasedFromPendant(scope: r.scope, index: 10))
+        XCTAssertFalse(journal.releasedFromPendant(scope: r.scope, index: 12))
+        XCTAssertTrue(journal.releasedFromPendant(scope: r.scope, index: 12, recorderInactive: true))
+        let later = try PageScope(device: r.scope.device, session: 8, epoch: r.scope.epoch)
+        XCTAssertFalse(journal.releasedFromPendant(scope: later, index: 1))
+        XCTAssertTrue(journal.releasedFromPendant(scope: later, index: 1, recorderInactive: true))
+        journal.checkUnobservedWindow(device: r.scope.device, epoch: r.scope.epoch, oldest: 11, newest: 30, session: 7)
+        XCTAssertFalse(journal.releasedFromPendant(scope: r.scope, index: 12, recorderInactive: true))
+        XCTAssertFalse(journal.releasedFromPendant(scope: later, index: 1, recorderInactive: true))
+        do { _ = try await r.coordinator.planAfterSync(r.batch(oldest: 10)); XCTFail("Redelivery accepted") }
+        catch StorageFreeingError.priorBoundary(let prior) { XCTAssertEqual(prior, 11) }
+        let held = try StorageFreeingJournalSnapshot(root: r.root)
+        XCTAssertFalse(try held.permitsRemoval())
+        XCTAssertFalse(held.releasedFromPendant(scope: r.scope, index: 10, recorderInactive: true))
+        XCTAssertEqual(r.writes, 1)
+    }
+
     #if os(Linux)
     func testSIGKILLBeforeWriteAfterWriteAndAfterConfirmation() async throws {
         for stage in ["before-write", "after-write", "during-observation", "after-confirm"] {
