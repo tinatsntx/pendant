@@ -1629,6 +1629,46 @@ final class AutoSyncTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(services.permissionRequests, 1)
     }
 
+    func testUnreachablePolicyNeverBacksOffAndOnlyALaterConnectionIsAReturn() async throws {
+        let services = AutomationSpy()
+        let policy = AutoSyncScheduler(services: services)
+        let sample = try snapshot()
+        var now = Date()
+        policy.succeeded(automatic: false, snapshot: sample, recorder: device, now: now, skipped: false)
+        XCTAssertFalse(policy.returnedAfterUnreachable(now: now + 3600))
+        for _ in 0..<5 {
+            now += 1800
+            policy.unreachable(now: now)
+            XCTAssertEqual(policy.state.failures, 0)
+            XCTAssertNil(policy.state.retryAt)
+            XCTAssertEqual(policy.state.lastUnreachable, now)
+            XCTAssertEqual(policy.nextExpected, now + policy.interval)
+            XCTAssertFalse(policy.returnedAfterUnreachable(now: now + AutoSyncScheduler.returnSpacing - 1))
+            XCTAssertTrue(policy.returnedAfterUnreachable(now: now + AutoSyncScheduler.returnSpacing))
+            for trigger in AutoSyncScheduler.Trigger.allCases {
+                XCTAssertEqual(policy.decision(trigger, now: now, busy: false, ready: true, recovery: false, diskFull: false),
+                               trigger == .interval ? .wait : .start)
+            }
+        }
+        XCTAssertTrue(services.notifications.isEmpty)
+        policy.failed(now: now)
+        XCTAssertNil(policy.state.lastUnreachable)
+        XCTAssertEqual(policy.state.retryAt, now + 300)
+        policy.unreachable(now: now + 300)
+        XCTAssertEqual(policy.state.failures, 1)
+        XCTAssertNil(policy.state.retryAt)
+        policy.deferredForNewPages(now: now + 600)
+        XCTAssertNil(policy.state.lastUnreachable)
+        policy.unreachable(now: now + 900)
+        policy.succeeded(automatic: true, snapshot: sample, recorder: device, now: now + 1200, skipped: false)
+        XCTAssertNil(policy.state.lastUnreachable)
+        XCTAssertFalse(policy.returnedAfterUnreachable(now: now + 7200))
+        // Saved state from before this field existed still loads.
+        let legacy = try JSONEncoder().encode(AutoSyncScheduler.State())
+        XCTAssertFalse(String(decoding: legacy, as: UTF8.self).contains("lastUnreachable"))
+        XCTAssertNil(try JSONDecoder().decode(AutoSyncScheduler.State.self, from: legacy).lastUnreachable)
+    }
+
     func testManualOnboardingRestoredLinkRecentSkipAndNewPages() async throws {
         let services = AutomationSpy()
         let h = try Harness(services: services)
@@ -1934,7 +1974,138 @@ final class AutoSyncTests: XCTestCase, @unchecked Sendable {
         XCTAssertFalse(h.engine.recoveryNeeded)
         XCTAssertEqual(completions, [false])
         XCTAssertEqual(h.radio.commands, [.status, .startBatch, .stopBatch, .status])
+        // The recorder was never reached, so the expiration is not an automatic failure.
+        XCTAssertEqual(services.state.failures, 0)
+        XCTAssertNil(services.state.retryAt)
+    }
+
+    /// Out of range for hours: each refresh promotes the standing link and gives up on a
+    /// pending connect, a search, or the background deadline. None of these is a failure.
+    func testUnreachableAutomaticAttemptsNeverBackOffAndTheReturnConnectSyncsImmediately() async throws {
+        let services = AutomationSpy()
+        let h = try Harness(services: services)
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        h.engine.launch()
+        startSync(h, oldest: 1, newest: 1)
+        deliver(h, [1])
+        confirmStop(h)
+        XCTAssertEqual(h.radio.standing, device)
+        // The synthetic status is 99% full, so the policy spacing is the five-minute floor.
+        let spacing = try XCTUnwrap(h.engine.automation?.nextExpected).timeIntervalSince(h.clock.date)
+        XCTAssertEqual(spacing, 300)
+        for round in 0..<6 {
+            h.clock.date += 3600
+            var completions: [Bool] = []
+            h.engine.backgroundRefresh { completions.append($0) }
+            XCTAssertEqual(h.engine.phase, .finding, "round \(round)")
+            switch round % 3 {
+            case 0:
+                // The promoted standby link is a pending connect that never completes.
+                h.radio.send(.found(device, "Out of range"))
+                XCTAssertEqual(h.engine.phase, .connecting)
+                h.scheduler.fire()
+            case 1: h.scheduler.fire()
+            default: h.background.expiration?()
+            }
+            XCTAssertEqual(h.engine.phase, .idle, "round \(round)")
+            XCTAssertEqual(completions, [false], "round \(round)")
+            XCTAssertEqual(services.state.failures, 0, "round \(round)")
+            XCTAssertNil(services.state.retryAt, "round \(round)")
+            XCTAssertTrue(h.engine.message.hasPrefix("Pendant not in range"), h.engine.message)
+            XCTAssertEqual(h.radio.standing, device, "The standing reconnect stays armed")
+            // Minimum spacing: the in-process check waits the policy interval, never a tight retry.
+            XCTAssertEqual(h.engine.automation?.nextExpected, h.clock.date + spacing)
+            XCTAssertEqual(h.scheduler.live?.seconds, spacing)
+        }
+        XCTAssertFalse(services.notifications.contains(.failures))
+        XCTAssertNil(services.state.lastAutomatic)
+        XCTAssertEqual(h.radio.commands, [.status, .startBatch, .stopBatch, .status])
+
+        // A connection completed while re-arming is not a return and does not restart the attempt.
+        h.radio.onConnection?(device, false)
+        XCTAssertEqual(h.engine.phase, .idle)
+
+        // The Pendant comes back: iOS completes the standing connect without the radio's own
+        // returned flag. That is the only wake the recorder gives, so it must start a sync.
+        h.clock.date += 600
+        let lookups = h.radio.lookups.count
+        h.radio.onConnection?(UUID(), false)
+        XCTAssertEqual(h.engine.phase, .idle)
+        h.radio.onConnection?(device, false)
+        XCTAssertEqual(h.engine.phase, .finding)
+        XCTAssertEqual(h.radio.lookups.count, lookups + 1)
+        h.radio.restore(device, state: .connected)
+        h.radio.send(.payload(status(oldest: 1, newest: 2, request: UInt32(h.radio.commands.count))))
+        XCTAssertEqual(h.engine.phase, .receiving)
+        deliver(h, [1, 2])
+        confirmStop(h)
+        XCTAssertEqual(h.engine.phase, .idle)
+        XCTAssertEqual(services.state.lastAutomatic, h.clock.date)
+        XCTAssertEqual(h.engine.lastOutcome?.newPages, 1)
+
+        // After a verified sync, an idle link reconnecting without loss is ordinary interval work again.
+        h.clock.date += 60
+        h.radio.onConnection?(device, false)
+        XCTAssertEqual(h.engine.phase, .idle)
+    }
+
+    func testForegroundIsNotHeldByUnreachableAttemptsButRealFailuresStillBackOff() async throws {
+        let services = AutomationSpy()
+        let h = try Harness(services: services)
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        h.engine.launch()
+        startSync(h, oldest: 1, newest: 1)
+        deliver(h, [1])
+        confirmStop(h)
+        let spacing = try XCTUnwrap(h.engine.automation?.nextExpected).timeIntervalSince(h.clock.date)
+        h.clock.date += 3600
+        h.engine.wakeAutomatic(.refresh)
+        XCTAssertEqual(h.engine.phase, .finding)
+        h.scheduler.fire()
+        XCTAssertEqual(h.engine.phase, .idle)
+        XCTAssertEqual(services.state.failures, 0)
+
+        // Opening Keeper right after an unreachable attempt starts a check at once.
+        h.engine.wakeAutomatic(.foreground)
+        XCTAssertEqual(h.engine.phase, .finding)
+        h.radio.send(.found(device, "Synthetic"))
+        h.radio.ready()
+        XCTAssertEqual(h.radio.commands.last, .status)
+        // Connected, then no matching downloads-off reply: a real failure.
+        h.scheduler.fire()
+        XCTAssertEqual(h.engine.phase, .idle)
         XCTAssertEqual(services.state.failures, 1)
+        XCTAssertEqual(services.state.retryAt, h.clock.date + 300)
+
+        // Real backoff still holds every automatic trigger, including a later connection.
+        h.engine.wakeAutomatic(.foreground)
+        XCTAssertEqual(h.engine.phase, .idle)
+        h.clock.date += 120
+        h.radio.onConnection?(device, false)
+        XCTAssertEqual(h.engine.phase, .idle)
+
+        for (round, delay) in [600.0, 1200, 2400].enumerated() {
+            h.clock.date = try XCTUnwrap(services.state.retryAt)
+            h.engine.wakeAutomatic(.foreground)
+            XCTAssertEqual(h.engine.phase, .finding)
+            h.radio.send(.found(device, "Synthetic"))
+            h.radio.ready()
+            h.radio.send(.failed("Pendant notifications unavailable."))
+            XCTAssertEqual(h.engine.phase, .idle)
+            XCTAssertEqual(services.state.failures, round + 2)
+            XCTAssertEqual(services.state.retryAt, h.clock.date + delay)
+        }
+        XCTAssertEqual(services.notifications.filter { $0 == .failures }.count, 1)
+
+        // An unreachable attempt after real failures neither escalates nor resets them.
+        h.clock.date = try XCTUnwrap(services.state.retryAt)
+        h.engine.wakeAutomatic(.refresh)
+        h.scheduler.fire()
+        XCTAssertEqual(h.engine.phase, .idle)
+        XCTAssertEqual(services.state.failures, 4)
+        XCTAssertNil(services.state.retryAt, "An expired retry must not re-arm an immediate timer")
+        XCTAssertEqual(h.engine.automation?.nextExpected, h.clock.date + spacing)
+        XCTAssertEqual(services.notifications.filter { $0 == .failures }.count, 1)
     }
 
     func testChargingAndOptionalDailyAudioSummaryCountOnlyNewAudio() async throws {

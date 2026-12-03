@@ -144,6 +144,8 @@ final class SyncEngine {
     private var verified = false
     private var skippedRecent = false
     private var deferredForNewPages = false
+    /// This attempt gave up before the recorder's link became ready: out of range, not a failure.
+    private var unreachable = false
     private var requestedCharging = false
     private var autoTimer: (any SyncTimer)?
     private var pendingWake: AutoSyncScheduler.Trigger?
@@ -175,6 +177,7 @@ final class SyncEngine {
     private var endingBatch: UUID?
 
     static let idleHint = "Close the Limitless app, keep the Pendant near this iPhone, then tap Sync now."
+    static let notInRange = "Pendant not in range. Automatic sync resumes when it reconnects."
 
     init(radio: any KeeperRadio, store: SyncJournalStore, library: KeeperArchive?, libraryProblem: String? = nil,
          work: any ArchiveWork = SerialArchiveWork(), protectedDataAvailable: Bool = true,
@@ -449,7 +452,10 @@ final class SyncEngine {
         let id = enabled && journalProblem == nil ? original : nil
         radio.standby(id) { [weak self] recorder, returned in
             guard let self, recorder == id else { return }
-            self.wakeAutomatic(returned ? .reconnect : .interval)
+            // Re-arming after an unreachable attempt clears the radio's loss flag. The completed
+            // standing connect is still the recorder's return, and the idle link gives no later wake.
+            let back = returned || automation.returnedAfterUnreachable(now: self.now())
+            self.wakeAutomatic(back ? .reconnect : .interval)
         }
         guard id != nil, !isBusy, !recoveryNeeded, automaticArchiveReady, !diskFull,
               let date = storagePending ? nextReconciliation : automation.nextExpected else { return }
@@ -591,6 +597,7 @@ final class SyncEngine {
         if phase == .receiving {
             stopBatch(reason: "Background time expired. Tap Sync now to resume.")
         } else if (purpose == .sync || purpose == .reconcile) && [.finding, .choosing, .connecting, .checkingStatus].contains(phase) {
+            if phase == .finding || phase == .connecting { unreachable = true }
             cancel()
         }
     }
@@ -874,7 +881,9 @@ final class SyncEngine {
         case .reconcile: message = "Checking the previous storage-free request…"
         case .freshStatus: message = "Opening a fresh connection to check the original recorder’s status…"
         }
+        unreachable = false
         arm(timing.find) { [weak self] in
+            self?.unreachable = true
             self?.fail("Couldn’t find the Pendant. Keep it close to the iPhone and make sure the Limitless app is closed.")
         }
         if attempt == .automatic || next == .reconcile {
@@ -918,7 +927,10 @@ final class SyncEngine {
         statusRejection = ""
         phase = .connecting
         message = "Connecting…"
-        arm(timing.connect) { [weak self] in self?.fail("The Pendant didn’t finish connecting.") }
+        arm(timing.connect) { [weak self] in
+            self?.unreachable = true
+            self?.fail("The Pendant didn’t finish connecting.")
+        }
         radio.connect(target)
     }
 
@@ -1416,7 +1428,10 @@ final class SyncEngine {
                                      recorder: target, now: now(), skipped: skippedRecent)
             } else if attempt == .automatic && !waitForUnlock && automation.state.enabled {
                 if !gate && deferredForNewPages { automation.deferredForNewPages(now: now()) }
-                else { automation.failed(now: now()) }
+                else if !gate && unreachable {
+                    automation.unreachable(now: now())
+                    message = Self.notInRange
+                } else { automation.failed(now: now()) }
             }
         }
         attempt = nil
@@ -1424,6 +1439,7 @@ final class SyncEngine {
         verified = false
         skippedRecent = false
         deferredForNewPages = false
+        unreachable = false
         requestedCharging = false
         completeRefresh(success || (purpose == .reconcile && !storagePending && !gate))
         connection = UUID()

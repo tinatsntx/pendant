@@ -34,6 +34,8 @@ final class AutoSyncScheduler {
         var storageFraction: Double?
         var failures = 0
         var retryAt: Date?
+        /// The last automatic attempt that could not reach the recorder, cleared once it is reached.
+        var lastUnreachable: Date?
         var alerts: Set<Alert> = []
         var audioDay: Date?
         var audioSeconds: Double = 0
@@ -44,6 +46,9 @@ final class AutoSyncScheduler {
     }
     let services: any KeeperAutomationServices
     let interval: TimeInterval
+    /// A standing connection that completes at least this long after an unreachable attempt
+    /// is the recorder's return. One completed while re-arming must not restart the attempt.
+    static let returnSpacing: TimeInterval = 60
 
     init(services: any KeeperAutomationServices, interval: TimeInterval = 20 * 60) {
         self.services = services
@@ -145,6 +150,7 @@ final class AutoSyncScheduler {
         }
         next.failures = 0
         next.retryAt = nil
+        next.lastUnreachable = nil
         next.alerts.remove(.failures)
         if !automatic && !next.qualified {
             next.qualified = true
@@ -162,6 +168,7 @@ final class AutoSyncScheduler {
         next.failures = min(32, next.failures + 1)
         let delay = min(7200, 300 * pow(2, Double(next.failures - 1)))
         next.retryAt = now.addingTimeInterval(delay)
+        next.lastUnreachable = nil
         state = next
         alert(.failures, active: next.failures > 3)
     }
@@ -170,7 +177,25 @@ final class AutoSyncScheduler {
         var next = state
         next.lastCheck = now
         if let retry = next.retryAt, retry <= now { next.retryAt = nil }
+        next.lastUnreachable = nil
         state = next
+    }
+
+    /// Out of range is not a failure: no backoff and no alert. The check counts for spacing, so
+    /// the in-process timer waits a full interval, and an expired retry cannot re-arm at once.
+    func unreachable(now: Date) {
+        var next = state
+        next.lastCheck = now
+        if let retry = next.retryAt, retry <= now { next.retryAt = nil }
+        next.lastUnreachable = now
+        state = next
+    }
+
+    /// After an unreachable attempt, the standing connect completing is the only wake the
+    /// recorder gives, so it counts as a return even if the radio re-armed its loss flag.
+    func returnedAfterUnreachable(now: Date) -> Bool {
+        guard let last = state.lastUnreachable else { return false }
+        return now >= last.addingTimeInterval(Self.returnSpacing)
     }
 
     func addedAudio(seconds: Double, now: Date, firstInBatch: Bool = true) {

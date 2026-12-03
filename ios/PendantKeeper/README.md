@@ -44,6 +44,8 @@ Each attempt checks the recorder’s status. If the same recorder reports the sa
 
 Keeper allows one transfer at a time. It writes the journal before starting a batch, stops on a stall or expiration, and requires the original recorder’s matching downloads-off reply. After an interruption it attempts cleanup on a fresh link. An unresolved gate or a full iPhone archive needs attention in **Sync**. Automatic failures retry after 5, 10, 20, 40, 80, then 120 minutes, with a local alert after the fourth consecutive failure. **Daily audio summary** is optional and defaults to off. It schedules a local 9 p.m. notification with the number of minutes newly archived that day.
 
+An automatic check that cannot reach the Pendant before its connection timeout or background time ends is not a failure. **Sync** shows **Pendant not in range** with the time of that check. Keeper keeps its reconnect request with iOS and waits the normal interval before its next timed check. It does not add a retry delay or send a failure alert. When the Pendant comes back into range, iOS completes that connection and Keeper syncs right away. Out-of-range checks never delay the check that starts when Keeper opens. A retry delay from a real failure still applies to both. A recorder that connects and then errors, stalls, fails verification or leaves the downloads-off gate unresolved still counts as a failure.
+
 ## Freeing Pendant storage
 
 In **Archive → Pendant storage**, check that iCloud Backup is on for this iPhone, that Keeper is included, and that the device backup has completed. Keeper verifies file eligibility. iOS manages backup completion.
