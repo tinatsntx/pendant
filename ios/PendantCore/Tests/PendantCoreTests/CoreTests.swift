@@ -629,7 +629,7 @@ final class FormatAndSafetyTests: XCTestCase {
         let keeper = packageRoot.deletingLastPathComponent().appendingPathComponent("PendantKeeper/App")
         try assertSafeSources(at: keeper, imports: ["Foundation", "CoreBluetooth", "Combine", "CryptoKit", "Observation",
                                                    "SwiftUI", "UIKit", "PendantCore", "PendantAudio", "PendantAudioUI",
-                                                   "PendantTranscripts", "PendantTranscriptsUI"], probe: false, keeper: true)
+                                                   "PendantTranscripts", "PendantTranscriptsUI", "PendantModels"], probe: false, keeper: true)
         let manifest = try String(contentsOf: packageRoot.appendingPathComponent("Package.swift"), encoding: .utf8)
         XCTAssertFalse(manifest.contains(".package("))
         let command = try String(contentsOf: sources.appendingPathComponent("PendantCore/CommandPolicy.swift"), encoding: .utf8)

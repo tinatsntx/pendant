@@ -238,6 +238,7 @@ struct ArchiveTab: View {
                         .font(.footnote).foregroundStyle(.secondary)
                 }
                 Section {
+                    NavigationLink("AI settings") { AISettingsView() }
                     NavigationLink("Diagnostics") { DiagnosticsView() }
                 }
             }
