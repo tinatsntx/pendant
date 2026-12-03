@@ -14,6 +14,10 @@ public struct FlashPage {
     public private(set) var timestampMilliseconds: UInt64?
     public private(set) var frames: [Data] = []
     public private(set) var classification: PageClassification = .malformed
+    /// Recording-boundary flags carried by a chunk's audio record. They mark where a recording
+    /// starts or stops inside an otherwise ordinary page and carry no audio of their own.
+    public private(set) var didStartRecording = false
+    public private(set) var didStopRecording = false
 
     public init(storageBuffer raw: Data) {
         self.init(storageBuffer: raw, allowImplicitZeroIndex: false)
@@ -64,6 +68,19 @@ public struct FlashPage {
                     guard member.number == 2, member.type == 2, let audio = member.bytes else { unknown = true; continue }
                     let audioFields = Wire.prefix(audio)
                     if !audioFields.complete { failed = true }
+                    // pendant-cli at the revision above, proto/flash_page.proto:32-35:
+                    // did_start_recording = 8, did_stop_recording = 9 (bool).
+                    for flag in audioFields.fields where flag.type == 0 && flag.value == 1 {
+                        if flag.number == 8 { didStartRecording = true }
+                        if flag.number == 9 { didStopRecording = true }
+                    }
+                    // A record holding only these flags is a recording boundary, not a missing packet.
+                    // Real pages put it beside ordinary packets as the first or last chunk of a recording.
+                    // UNVERIFIED for ACK: the boundary keeps its page out of the narrow `.audio` schema.
+                    if audioFields.complete, Self.isRecordingBoundary(audioFields.fields) {
+                        unknown = true
+                        continue
+                    }
                     // Same proto/flash_page.proto:24-39, encrypted payload is field 13.
                     if audioFields.fields.contains(where: { $0.number == 13 }) { encrypted = true }
                     let salvaged = Self.extract(audio, depth: 0)
@@ -133,6 +150,13 @@ public struct FlashPage {
             return 0
         }
         return try trialIdentifier(5, in: fields)
+    }
+
+    /// One or both boundary flags, each a unique bool varint, and nothing else.
+    private static func isRecordingBoundary(_ fields: [Wire.Field]) -> Bool {
+        !fields.isEmpty && Set(fields.map(\.number)).count == fields.count && fields.allSatisfy {
+            ($0.number == 8 || $0.number == 9) && $0.type == 0 && ($0.value ?? 2) <= 1
+        }
     }
 
     private static func hasKnownEnvelopeShape(_ fields: [Wire.Field]) -> Bool {

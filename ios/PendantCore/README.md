@@ -37,6 +37,13 @@ Pendant that pages survive for a second download; see
 - `FlashPage.raw` retains the complete StorageBuffer bytes, not just extracted
   frames. Unknown, malformed, empty and encrypted-looking pages block the boundary.
   Extraction and eligibility are separate: salvaged frames never excuse ambiguity.
+- A chunk whose audio record holds only `did_start_recording` (8) or
+  `did_stop_recording` (9), each a unique bool, is a recording boundary
+  (pendant-cli `proto/flash_page.proto:32-35`). Real pages carry one as the first
+  or last record of a recording beside ordinary packets. It adds no frame and does
+  not make the page malformed. `FlashPage.didStartRecording` and
+  `didStopRecording` report it. Until reviewed for ACK, a boundary keeps its page
+  out of the narrow `.audio` class, like the status chunks real pages also carry.
 - Omi's synthetic fixtures use a recursive TOC heuristic, including fields that
   pendant-cli labels PCM. Both pinned interpretations are cited in the code. All
   such ambiguous fixtures are **ineligible** even when their expected frames are

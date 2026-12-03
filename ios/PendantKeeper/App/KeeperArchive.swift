@@ -166,7 +166,7 @@ public final class KeeperArchive: @unchecked Sendable {
             if try covers(entry) { covered.append(key.index) }
         }
         let sorted = covered.sorted()
-        return saved.gaps.flatMap { $0.removing(sorted) }
+        return saved.window.clip(saved.gaps).flatMap { $0.removing(sorted) }
     }
 
     private func covers(_ entry: LedgerEntry) throws -> Bool {

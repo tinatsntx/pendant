@@ -93,6 +93,21 @@ final class RecordingIndexTests: XCTestCase {
         XCTAssertEqual(try strict.refresh().recordings.count, 8)
     }
 
+    func testRecordingBoundaryPagesPlayAndABoundaryOnlyPageIsSkipped() throws {
+        let rig = try SyntheticArchive()
+        defer { rig.close() }
+        try rig.capture(1, boundary: 8)
+        try rig.capture(2, offset: 1_000, boundary: 9)
+        try rig.capture(3, offset: 1_020, packets: [], boundary: 9)
+        let snapshot = try RecordingIndex(archive: rig.archive, derivedRoot: rig.derivedRoot).refresh()
+        XCTAssertEqual(snapshot.issues, [])
+        let recording = try XCTUnwrap(snapshot.recordings.first)
+        XCTAssertEqual(snapshot.recordings.count, 1)
+        XCTAssertEqual(recording.firstIndex, 1)
+        XCTAssertEqual(recording.lastIndex, 2)
+        XCTAssertEqual(recording.duration, 0.04, accuracy: 0.000_001)
+    }
+
     func testIncrementalRefreshInvalidatesChangedRawFiles() throws {
         let rig = try SyntheticArchive()
         defer { rig.close() }

@@ -48,7 +48,10 @@ final class SyncEngine {
         let started: Date
         var firstPage: Date?
         var lastPage: Date?
+        /// Required stored pages covered by a verified archive copy.
         var received = 0
+        /// Required stored pages delivered at least once, verified or kept as unverified evidence.
+        var delivered = 0
         var newPages = 0
         var replayed = 0
         var conflicts = 0
@@ -178,6 +181,8 @@ final class SyncEngine {
     private var statusRejection = ""
     private var stopReason: String?
     private var receivedIndices = Set<UInt32>()
+    /// Every in-window index the Pendant delivered, including pages kept only as evidence.
+    private var deliveredIndices = Set<UInt32>()
     private var afterDisconnect: (() -> Void)?
     private var automaticCleanupUsed = false
     private var launched = false
@@ -1131,12 +1136,12 @@ final class SyncEngine {
             end("Checked the Pendant. Its recently synced page range is unchanged.")
             return
         }
-        guard !snapshot.isEmpty else {
+        let state = snapshot.isEmpty ? nil : try StorageState(snapshot: snapshot)
+        guard let state, SyncWindow(state).count > 0 else {
             verified = true
             end("The Pendant has no stored pages to sync.")
             return
         }
-        let state = try StorageState(snapshot: snapshot)
         guard canStartArchive, let library else { end("The archive is unavailable."); return }
         let generation = connection
         let allowOpenFiles = attempt == .automatic
@@ -1157,8 +1162,7 @@ final class SyncEngine {
     }
 
     private func startBatch(state: StorageState, target: UUID) throws {
-        let window = SyncWindow(oldest: state.oldest, newest: state.newest, session: state.session,
-                                freePages: state.freePages, totalPages: state.totalPages)
+        let window = SyncWindow(state)
         let record = SyncRecord(id: UUID(), peripheral: target, window: window, started: now(), batchMayBeActive: true)
         // The journal entry is durable before the batch request is written.
         let scope = try PageScope(device: target.uuidString, session: window.session, epoch: KeeperArchive.epoch)
@@ -1167,6 +1171,7 @@ final class SyncEngine {
         batch = StorageFreeingBatch(scope: scope, connection: connection, startingAt: state)
         recoveryNeeded = true
         receivedIndices = []
+        deliveredIndices = []
         stopReason = nil
         progress = Progress(window: window, started: now())
         phase = .receiving
@@ -1210,6 +1215,8 @@ final class SyncEngine {
         guard var current = progress else { return }
         let time = now()
         let previousCount = current.received
+        // An identifiable page kept only as evidence still shows the Pendant is sending.
+        var delivering = false
         var newAudioSeconds: TimeInterval = 0
         if malformed { current.malformedNotifications += 1 }
         for result in results {
@@ -1228,9 +1235,14 @@ final class SyncEngine {
             }
             if let index = result.index {
                 if current.window.contains(index) {
+                    if deliveredIndices.insert(index).inserted {
+                        delivering = true
+                        if current.window.requires(index) { current.delivered += 1 }
+                    }
                     if case .unverified = result { continue }
                     if receivedIndices.insert(index).inserted {
-                        current.received += 1
+                        // A sealed open page is archived and covered, but this window never required it.
+                        if current.window.requires(index) { current.received += 1 }
                         if current.firstPage == nil { current.firstPage = time }
                         current.lastPage = time
                     }
@@ -1243,7 +1255,9 @@ final class SyncEngine {
             automation?.addedAudio(seconds: newAudioSeconds, now: time, firstInBatch: !requestedCharging)
             requestedCharging = true
         }
-        if let invalidated, receivedIndices.remove(invalidated) != nil { current.received -= 1 }
+        if let invalidated, receivedIndices.remove(invalidated) != nil, current.window.requires(invalidated) {
+            current.received -= 1
+        }
         progress = current
         if let failure {
             if !protectedDataAvailable { waitForUnlock = true }
@@ -1258,7 +1272,11 @@ final class SyncEngine {
         guard phase == .receiving else { return }
         if current.received == current.window.count {
             stopBatch(reason: nil)
-        } else if current.received > previousCount {
+        } else if current.delivered == current.window.count {
+            let kept = current.window.count - current.received
+            stopBatch(reason: "The Pendant sent every page, but \(kept.formatted()) could not be verified. "
+                + "Their bytes are kept for review; tap Sync now to try again.")
+        } else if current.received > previousCount || delivering {
             arm(timing.stall) { [weak self] in
                 self?.stopBatch(reason: "The Pendant stopped sending pages. Tap Sync now to continue; saved pages are kept.")
             }
@@ -1348,7 +1366,9 @@ final class SyncEngine {
 
     private func finishSync(for id: UUID) {
         guard endingBatch == id, let record = journal.active, record.id == id, let current = progress else { return }
-        let missing = max(0, current.window.count - current.received)
+        let covered = receivedIndices.sorted()
+        let missingRanges = current.window.stored.map { $0.removing(covered) } ?? []
+        let missing = missingRanges.reduce(0) { $0 + $1.count }
         let complete = stopReason == nil && missing == 0
         var result = outcome(for: record, result: complete ? .complete : .incomplete, note: stopReason ?? "")
         result.received = current.received
@@ -1358,8 +1378,7 @@ final class SyncEngine {
         result.unverified = current.unverified + current.malformedNotifications
         result.outsideWindow = current.outsideWindow
         result.missing = missing
-        let covered = receivedIndices.sorted()
-        result.missingRanges = PageGap(first: current.window.oldest, last: current.window.newest).removing(covered)
+        result.missingRanges = missingRanges
         do { try commit(result, covered: covered) }
         catch { end("The sync stopped cleanly but its record could not be saved (\(error))."); return }
         verified = result.isClean
@@ -1411,7 +1430,7 @@ final class SyncEngine {
         if let window = record.window {
             outcome.needsCoverageReconciliation = result == .interrupted
             outcome.missing = window.count
-            outcome.missingRanges = [PageGap(first: window.oldest, last: window.newest)]
+            outcome.missingRanges = window.stored.map { [$0] } ?? []
         }
         return outcome
     }
