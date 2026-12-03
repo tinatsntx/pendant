@@ -1,0 +1,314 @@
+# Keeper AI: translate, Ask, suggestions and pluggable models
+
+Status: design for review, 2026-12-02. No code is written yet.
+
+## 1. In plain language
+
+Keeper gains four things:
+
+- **Translate.** Transcripts and daily notes can be read in your language. Translation runs on the iPhone.
+- **Ask.** A chat that answers questions from your recordings. Every claim links to the passage it came from, and a tap plays the audio at that spot.
+- **Suggestions.** Action items, follow-ups, reminders, people, topics, and daily and weekly recaps, made while the phone charges.
+- **Your choice of model, per feature.** Apple on-device, Claude, OpenAI, or a model on your Mac. Adding a model or endpoint is a data edit, not a code change.
+
+What stays the same:
+
+- Everything is on-device by default. Text goes to a provider only for a feature you switched on, at the moment you use it, and the screen names the provider.
+- AI output never changes raw pages, the ledger, transcripts or daily notes.
+
+What changes, and needs your sign-off: **Keeper gets network code for the first time.** Rule 4 of [iphone-app-plan.md](iphone-app-plan.md) says "No network, ever", and a linkage check enforces it. This design replaces that rule with a narrower one (§4.1).
+
+This is a clean-room design from user-visible behavior. It uses no Limitless code, assets, prompts or decompiled material.
+
+## 2. Features
+
+### 2.1 Translate
+
+*As the owner, I read a transcript or daily note in my language, and can flip back to the original.*
+
+```
+Recording · 14:02                     [ Original | English ]
+14:02:10  Deberíamos mover el lanzamiento a marzo.
+          ⤷ We should move the launch to March.
+Translated on this iPhone by Apple · Spanish → English
+```
+
+- **Detection.** `NLLanguageRecognizer` runs per passage. Short or low-confidence passages take the recording's majority language.
+- **Target language.** A setting that defaults to the iPhone's first preferred language, with an "Always translate Spanish" style switch per source language.
+- **Engine.** Apple's Translation framework. iOS asks before downloading a language pack and does the download itself, as it does for the speech model.
+- **When it runs.** On iOS 26, already-installed language pairs translate on charge, after transcription, if the view-free session API allows it (check at implementation). On iOS 18–25, translation runs when the view opens.
+- **Cache.** The key is the hash of the source text, the language pair and the engine version. A changed passage is translated again. The cache can be deleted at any time.
+- **Limit.** Speech transcribed with the wrong recognition language stays wrong (§8, question 5).
+
+### 2.2 Ask
+
+*As the owner, I ask "What did Maria say about the lease?" and get a short answer with numbered sources that play the audio.*
+
+```
+Ask                                    Scope: Last 7 days ▾  Maria ✕
+────────────────────────────────────────────────────────────
+You   What did Maria say about the lease?
+Keeper  She wants to renew for one year, not two [1], and is
+        waiting on the landlord's repair list [2].
+        [1] Tue 14:02 · "renew for one year"  ▶
+        [2] Wed 09:41 · "the repair list"     ▶
+        Sent 9 passages to Claude · claude-opus-5-5 · ≈$0.05
+────────────────────────────────────────────────────────────
+[ Ask about your recordings…        ]   ☁ Claude ▾   Send
+```
+
+- **Retrieval (v1).** Keyword search over a new passage-level FTS5 table (§5.2). Question words are OR-ed and ranked with bm25, and neighbouring passages are added for context. If nothing matches, Keeper says so and calls no model.
+- **Scope.** Date chips (Today, Last 7 days, a custom range) filter by passage day. A person chip filters to passages near a mention of that name. Keeper has no speaker labels, so "person" means "named in the text".
+- **Multi-turn.** A follow-up's search query is built from the current and previous questions. A model with JSON output can rewrite it into search queries in one small call that sends your questions only.
+- **Citations.** Each passage goes to the model as a numbered line. The model must cite numbers with a short quote. Keeper drops numbers it never sent and checks each quote against its passage. An answer with no valid citation is labelled "Not grounded in your recordings".
+- **Tap-through.** A citation stores the recording ID and the passage's audio offset, and opens the existing `Destination.passage(recordingID:offset:)` route that Today and Search use.
+- **Streaming.** Text appears as it arrives. Stop cancels the request. A failure mid-answer shows Retry.
+- **Model size.** On-device answers use about six passages. Cloud answers use up to a cap you set (default 40).
+- Ask is a fifth tab. Chats are listed and can be deleted.
+
+### 2.3 Suggestions
+
+*As the owner, I open Today and see what yesterday's recordings ask of me.*
+
+```
+Today · Tue 1 Dec                       Suggestions (4)
+☐ Send Maria the repair list     from 09:41 ▶   [Keep] [Dismiss]
+☐ Call the landlord by Friday    from 14:05 ▶   [Keep] [Dismiss]
+People: Maria, Dr. Chen    Topics: lease, launch date
+Recap: Lease renewal is leaning to one year…      On device
+```
+
+- **Kinds.** Action items, follow-ups, reminders, people, topics, and daily and weekly recaps. Each cites its source passages.
+- **Generation.** It runs in the existing charging task, after transcription and daily notes. The model returns JSON against a fixed schema. Long days are split and merged the way `DailySummarizer` does it. The weekly recap is built from seven daily recaps.
+- **Fallback.** With no model available, the existing extractive engine supplies action items and names.
+- **Surfacing.** A Suggestions section on each day in Today, plus an inbox with a badge. Keep, Dismiss and Edit are remembered, and a dismissed item does not come back. An optional notification says "3 new suggestions" and never contains transcript text.
+- Daily notes stay as they are. Recaps are separate items.
+
+### 2.4 Model selection
+
+```
+Archive › AI settings
+Translate      Apple on device
+Ask            Claude · claude-opus-5-5        ☁ leaves iPhone
+Suggestions    Apple on device                  background: on device only
+Providers      Apple ✓   Claude ✓ key saved   OpenAI –   My Mac ✓ 3 models
+Activity       42 requests this month · ≈$1.90 of $10.00
+```
+
+Each feature has an ordered list of models, and the first usable one wins (§3.3). Ask's model picker overrides it for one chat.
+
+## 3. The model layer
+
+A new package, `ios/PendantAssistant`, has two targets:
+
+- **`PendantModels`**: protocol, config, registry, router, Keychain store, usage ledger and wire adapters. It is the only place network code may appear.
+- **`PendantAssistant`**: retrieval, Ask, suggestions and the translation cache. It depends only on `PendantModels` and `PendantTranscripts`.
+
+The existing packages keep their offline source tests unchanged.
+
+### 3.1 Protocol
+
+```swift
+public protocol ModelProvider: Sendable {
+    var descriptor: ProviderDescriptor { get }        // id, name, locality
+    func models() async throws -> [ModelDescriptor]   // config, plus a live list if enabled
+    func send(_ request: ModelRequest) -> AsyncThrowingStream<ModelEvent, Error>
+}
+
+public struct ModelCapabilities: Codable, Sendable {
+    var chat, streaming, tools, embeddings: Bool
+    var json: JSONSupport            // .none | .object | .schema
+    var contextTokens, maxOutputTokens: Int
+}
+
+public struct ModelRequest: Sendable {
+    var model: String
+    var system: String?
+    var messages: [ModelMessage]             // text, tool call and tool result parts
+    var tools: [ToolSpec]
+    var output: OutputFormat                 // .text | .json(schema)
+    var maxOutputTokens: Int
+    var parameters: [String: JSONValue]      // from config, passed through
+    var feature: Feature                     // for consent and the activity log
+}
+
+public enum ModelEvent: Sendable {
+    case text(String)
+    case toolCall(id: String, name: String, argumentsJSON: String)
+    case usage(TokenUsage)
+    case finished(StopReason)                // .complete | .length | .toolUse | .refused
+}
+```
+
+- **Cancellation.** Cancelling the consuming task ends the stream, which cancels the URL task or the on-device session.
+- **Non-streaming models** emit one `.text`, then `.finished`.
+- **Errors** are one enum: `notConfigured`, `unauthorized`, `rateLimited(retryAfter)`, `overBudget`, `offline`, `contextTooLong`, `server(status)`, `invalidResponse`.
+- **Tools** are in the protocol, but v1 gives models none. A later phase can add a read-only `search_transcripts` tool.
+
+### 3.2 Declarative config
+
+Three adapters ship, selected by `kind`:
+
+| `kind` | Speaks | Used by |
+|---|---|---|
+| `apple-foundation-models` | FoundationModels (streaming, guided generation) | Apple on-device |
+| `anthropic-messages` | `POST /v1/messages`, SSE | Claude |
+| `openai-chat-completions` | `POST …/chat/completions`, SSE | OpenAI, Ollama, LM Studio, llama.cpp, any compatible server |
+
+```json
+{ "schema": 1,
+  "providers": [
+    { "id": "apple", "kind": "apple-foundation-models", "name": "Apple on device",
+      "models": [{ "id": "system", "context": 4096, "json": "schema" }] },
+    { "id": "anthropic", "kind": "anthropic-messages", "name": "Claude",
+      "baseURL": "https://api.anthropic.com", "auth": "x-api-key",
+      "headers": { "anthropic-version": "2023-06-01" },
+      "models": [
+        { "id": "claude-opus-5-5",   "context": 1000000, "json": "schema", "price": { "in": 4.00, "out": 20.00 } },
+        { "id": "claude-sonnet-5-5", "context": 1000000, "json": "schema", "price": { "in": 2.00, "out": 10.00 } },
+        { "id": "claude-haiku-5-5",  "context": 1000000, "json": "schema", "price": { "in": 0.10, "out": 0.50 } } ] },
+    { "id": "openai", "kind": "openai-chat-completions", "name": "OpenAI",
+      "baseURL": "https://api.openai.com/v1", "auth": "bearer",
+      "maxTokensField": "max_completion_tokens", "discoverModels": true, "models": [] },
+    { "id": "mac", "kind": "openai-chat-completions", "name": "My Mac",
+      "baseURL": "http://my-mac.local:11434/v1", "auth": "none", "discoverModels": true, "models": [] } ],
+  "routes": { "ask": ["anthropic/claude-opus-5-5", "apple/system"], "suggestions": ["apple/system"] } }
+```
+
+- **Three layers, merged by id.** `providers.default.json` ships in the repo. `providers.user.json` holds your additions, made with an "Add endpoint" form or imported from Files. Entries with `discoverModels` add the provider's live model list.
+- **Adding a model or a compatible endpoint is data only.** A provider with a new wire format needs one new adapter file.
+- **Provider quirks are data:** headers, the max-tokens field name and default `parameters`. Current Claude models reject sampling parameters such as `temperature`, so the Claude entries send none.
+- **Model IDs, context sizes and prices are data, not constants in code.** The values above are starting points. Check each against the provider's current documentation when implementing, including the OpenAI model list, the Apple context size, and whether OpenAI's newest models still accept Chat Completions.
+- **A bad user file never blocks the app.** Keeper reports it and uses the shipped defaults.
+- **Hand-written SSE.** Check whether `URLSession.AsyncBytes.lines` drops the blank lines that SSE uses as event boundaries. If it does, split the bytes directly.
+
+### 3.3 Routing and fallback
+
+For each request the router takes the feature's ordered list and picks the first model that is all of these:
+
+1. configured (a key is saved, or none is needed);
+2. allowed (the feature is switched on for that provider's locality, and background rules pass);
+3. capable (for example, JSON output for suggestions);
+4. under budget;
+5. reachable.
+
+Fallback only moves **toward the phone**: cloud → Mac → on-device, for example when offline. A feature set to on-device never falls back to a network provider. Fallback happens before the first token only, and the UI shows which model answered.
+
+## 4. Privacy and safety
+
+### 4.1 The new network rule
+
+Proposed replacement for rule 4: *Keeper makes network requests only to AI providers the owner configured, only for features she switched on, and only from `PendantModels`.* Still no analytics, telemetry, crash reporting or accounts.
+
+- A source test fails if `URLSession` or `Network` appears outside `PendantModels/Transport`.
+- A compile flag, `KEEPER_AI_NETWORK`, gates the network adapters. A build without it has Apple on-device and Translate only, and still passes the existing `check-network-linkage.sh`.
+- Requests use an ephemeral session with no cookies or cache. Redirects are refused. Only hosts in the config can be contacted.
+
+### 4.2 Knowing when data leaves
+
+- **Locality is computed from the host, not trusted from the config:** on device, home network, or cloud. A "local" entry that points at a public address is treated as cloud.
+- **A destination chip** beside every send button names the provider.
+- **First use of a provider for a feature** shows a consent sheet: what will be sent, to whom, and a link to that provider's data policy, since retention terms differ.
+- **"Review before sending"** (optional) shows the exact passages first.
+- **Activity log:** time, feature, provider, model, passage count, tokens, estimated cost and result. It holds no text.
+
+### 4.3 Opt-in, redaction, background
+
+- Every feature starts on-device. Cloud and Mac use are separate switches per feature.
+- **Private marks.** A day or recording marked Private is never sent off the phone. The check sits in the retrieval layer, so no feature can skip it.
+- **Redaction for cloud requests** (optional): emails, phone numbers and long digit runs become placeholders such as `[phone 1]`, restored on the phone in the answer. Name masking is a second switch, off by default.
+- **No background cloud calls** unless you turn on "Allow cloud in background" for that feature. With it on, a separate charging task that requires network runs under the budget.
+- **Prompt injection.** Recorded speech is untrusted text. Prompts mark passages as data, as `DailySummarizer` does. Models get no tools in v1. Answers render with no remote images and no auto-opened links.
+
+### 4.4 Keys and the Mac endpoint
+
+- Keys are Keychain generic passwords, `WhenUnlockedThisDeviceOnly`, never synced. Turning on background cloud for a provider re-saves its key as `AfterFirstUnlockThisDeviceOnly`, and the switch says so.
+- A key is bound to the host it was entered for. If a config edit changes the host, the key must be entered again.
+- Keys never appear in config files, UserDefaults, logs, exports or the activity log. "Test key" calls the provider's model list and sends no transcript text.
+- The Mac endpoint adds `NSLocalNetworkUsageDescription` and `NSAllowsLocalNetworking` to all three Info.plists. iOS asks for local-network permission on first use. The host and port are typed in.
+
+### 4.5 Logging
+
+No transcript text, prompt, answer or key reaches `NSLog` or `os_log`. Errors log a status code and an error type only. Provider error bodies can echo input, so they are shown on screen and not logged. The new targets log through one helper that takes static strings, numbers and enums, and a source test enforces it.
+
+### 4.6 Cost and rate limits
+
+- Token counts come from each response. Cost is tokens × the config's price, shown as an estimate.
+- A monthly budget per provider (proposed $10) is a hard stop with an explicit override.
+- Each request caps passages sent and output tokens.
+- 429 and 5xx responses honour `retry-after`, with at most two foreground retries and none in the background.
+- Rough scale at the listed prices: an Ask with 40 passages is about 12k tokens in and 500 out, near $0.06 on Opus 5.5 and $0.03 on Sonnet 5.5.
+
+## 5. Data model and storage
+
+### 5.1 Where things live
+
+Beside `Transcript Library`, under Application Support, with `completeUnlessOpen` protection:
+
+| Folder | Holds | Rebuildable | iCloud backup |
+|---|---|---|---|
+| `Assistant Library/assistant.sqlite3` | chats, messages, citations, suggestions and your decisions, feature settings, activity log | No | **Included (proposed)** |
+| `Assistant Library/providers.user.json` | your endpoints and models, no keys | No | Included |
+| `Assistant Cache/translations.sqlite3` | translation cache | Yes | Excluded |
+| `Assistant Cache/embeddings.sqlite3` | phase 5 vectors | Yes | Excluded |
+
+Chats and decisions are your own input and cannot be regenerated, so they are proposed for backup. They contain transcript excerpts. The archive export does not include AI data.
+
+Main tables: `chats`, `messages`, `citations` (recording ID, offsets, quote, passage hash, recording revision), `suggestions` (day, kind, text, state, source fingerprint, model, prompt version), `suggestion_sources`, `usage_events`.
+
+### 5.2 Retrieval index
+
+A new `passage_fts` table goes in the existing `transcript-search.sqlite3`: one row per passage, with recording ID, offsets and day. That database is already a projection of the transcript JSON, so raising its stamp from 3 to 4 makes the existing `rebuild()` create the table.
+
+### 5.3 Migration
+
+- `assistant.sqlite3` uses `PRAGMA user_version`, with numbered, forward-only migrations in one transaction each.
+- A corrupt or newer-version file is set aside and reported, never silently deleted.
+- Caches are dropped and rebuilt on a version change.
+- No existing file moves.
+
+### 5.4 Archive integrity
+
+- `PendantAssistant` cannot import `PendantCore` or `PendantAudio`. The package graph and a source test enforce it, so the code has no path to raw pages or the ledger.
+- It uses `TranscriptStore`'s read API only, plus one small addition there: a public day fingerprint.
+- AI output is never written into transcript JSON, `summaries/` or the daily Markdown.
+- Each derived item stores the fingerprint of its source passages. When a recording grows or is re-transcribed, the item is marked out of date and regenerated. A citation whose passage hash no longer matches shows "source changed".
+- Storage freeing and offload are untouched. A citation into an offloaded recording uses the existing download path.
+
+## 6. Testing
+
+- **Fake provider.** A scripted `ModelProvider` drives every feature test: streams, tool calls, refusals, errors and cancellation.
+- **Fixtures.** Hand-written `.sse` and JSON files built from the documented wire formats, with synthetic text only. Nothing is captured from a real account.
+- **Adapter tests.** A `URLProtocol` stub in the test target checks exact request bodies and headers, SSE edge cases, redirect refusal, and that no key or text is logged.
+- **Router and privacy tests.** Cloud is never chosen without opt-in, in the background without its switch, or by fallback from on-device. Private marks, redaction, host binding and budget stops are covered.
+- **Retrieval and citation tests.** Synthetic transcripts with known answers, scope filters, and dropped or unverifiable citations.
+- **Integrity test.** Run Ask, suggestions and translation over a synthetic archive, then assert that raw pages, the ledger and transcript JSON hash the same as before.
+- **Migration tests.** Each schema step, a corrupt file and a newer-version file.
+- **Real providers.** Only in manual tests behind `KEEPER_LIVE_PROVIDER_TESTS=1`, with a key from the environment and a synthetic prompt. Never in CI.
+- **Owner checks on the iPhone.** Apple on-device generation, Translation packs, local-network permission and charging-task delivery need a real phone. Each phase adds steps to the Keeper README's day-one checks.
+
+## 7. Delivery plan
+
+Each PR ships on its own and leaves the app working.
+
+| # | PR | Accepted when |
+|---|---|---|
+| 1a | Model layer, offline: package, protocol, config and merge, registry, router, Apple and fake providers, Settings → AI | Config edits add a model with no code change. Router tests pass. Without the network flag, the existing linkage check passes. `DailySummarizer` is unchanged. |
+| 1b | Network adapters: Claude, OpenAI-compatible, SSE, Keychain, local-network permission, activity log, budgets, rule 4 amendment | Fixture tests pass for both adapters. Keys work as in §4.4. Source scans pass. An owner-run manual test streams a synthetic prompt from each provider and from Ollama. |
+| 2 | Translate | Detection, target setting and cache work. Original/translated toggle on transcripts and daily notes. Passage taps still seek. Transcript JSON is byte-identical after translating. |
+| 3a | Passage index and retrieval | The stamp bump rebuilds the index. Retrieval tests pass with date and person scopes. |
+| 3b | Ask: chat UI, streaming, citations, storage | An on-device answer cites passages that open audio at the right offset. Stop cancels. Unverifiable citations are flagged. Consent sheet and destination chip are shown. Chats survive relaunch. |
+| 4a | Suggestions, on-device, on charge | Items appear for a synthetic day with sources. Keep and Dismiss persist across regeneration. A changed day goes stale. Extractive fallback works. |
+| 4b | Recaps, optional background cloud, optional Reminders export | The weekly recap is built from daily recaps. No background cloud call occurs unless switched on. The budget stop holds. |
+| 5 | Embeddings (optional) | Hybrid search beats FTS alone on a synthetic paraphrase set. The index rebuilds from JSON. No text leaves the phone to build it. |
+
+**Embeddings, phase 5.** On-device embedding would work and is the recommendation: `NLContextualEmbedding` is multilingual, and `NLEmbedding` sentence vectors are simpler but cover fewer languages. Vectors are stored as blobs, searched by brute force with Accelerate, and merged with FTS by rank. A year of passages is an estimated 100 MB. Provider embeddings would also work technically (OpenAI and Ollama expose `/embeddings`), but a cloud provider would receive the whole archive in the background. That breaks the rule that text leaves only when a feature is used, so only the Mac endpoint is acceptable there.
+
+## 8. Open questions for the owner
+
+1. **Rule 4.** Do you approve replacing "No network, ever" with the rule in §4.1? Should the default Xcode scheme include the network flag, or should cloud be a separate scheme like `PendantKeeper-iCloud`?
+2. **Backup.** Should chats and kept suggestions go into the iCloud device backup (proposed yes)?
+3. **Work and health recordings.** The earlier plan said no cloud copies of such material until cleared. Should recordings start cloud-allowed with Private as an opt-out, or cloud-blocked until you allow a day?
+4. **Money.** Is $10 a month per provider the right cap? For Ask on Claude, do you want Opus 5.5 (best) or Sonnet 5.5 (about half the price) as the default?
+5. **Languages.** Which languages do you record in, and which do you read in? This sets the translation default and whether recognition language needs its own work.
+6. **Reminders.** Should a kept reminder be offered to Apple Reminders? That needs a Reminders permission prompt.
