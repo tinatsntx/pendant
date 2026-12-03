@@ -125,6 +125,8 @@ final class SyncEngine {
     private var suppressStorageWork = false
     private var foreground = false
     private var reconciliationRequested = false
+    /// The owner asked for the pending storage request to be checked. A real fault's backoff does not hold that.
+    private var ownerRequestedReconciliation = false
     private var nextReconciliation: Date?
     private var qualifiedStorageDevice: String?
     var storageTrialPassed: Bool {
@@ -411,7 +413,19 @@ final class SyncEngine {
                 ?? wakes.first else { return }
         if activeFreeingJobs > 0 || maintainingStorage { pendingWakes = wakes; return }
         if storagePending, !recoveryNeeded {
-            if !isBusy, nextReconciliation.map({ $0 <= now() }) ?? true { _ = requestReconciliation() }
+            // Reconciliation stays ahead of any sync. A wake with too little time to search keeps itself and the
+            // reconciliation schedule, so the next wake with enough time, such as the recorder's return, checks.
+            // Like a sync, an automatic check waits out a real fault's backoff. The timer is set for the retry.
+            guard !isBusy, nextReconciliation.map({ $0 <= now() }) ?? true,
+                  !backoffPending || ownerRequestedReconciliation else { return }
+            reconciliationRequested = true
+            switch beginReconciliationIfReady() {
+            case .deferred: pendingWakes = wakes
+            case .started:
+                // The search is dispatched with its grant, so the wakes are spent on it.
+                pendingWakes = []
+            case .unavailable: break
+            }
             return
         }
         guard let automation, launched else { return }
@@ -478,12 +492,20 @@ final class SyncEngine {
             let back = link == .returned || (link == .connected && automation.state.lastUnreachable != nil)
             self.wakeAutomatic(back ? .reconnect : .interval)
         }
+        // A pending storage check waits for both its own spacing and a real fault's retry.
+        let reconciliation = [nextReconciliation, backoffPending ? automation.state.retryAt : nil].compactMap { $0 }.max()
         guard id != nil, !isBusy, !recoveryNeeded, automaticArchiveReady, !diskFull,
-              let date = storagePending ? nextReconciliation : automation.nextExpected else { return }
+              let date = storagePending ? reconciliation : automation.nextExpected else { return }
         // This timer only runs while iOS grants execution. BG refresh and BLE are independent wakes.
         autoTimer = scheduler.after(max(1, date.timeIntervalSince(now()))) { [weak self] in
             self?.wakeAutomatic(.interval)
         }
+    }
+
+    /// A real fault's retry that automatic work waits for. An owner's action is not held.
+    private var backoffPending: Bool {
+        guard let automation, automation.state.enabled, let retry = automation.state.retryAt else { return false }
+        return retry > now()
     }
 
     func setProtectedDataAvailable(_ available: Bool,
@@ -561,10 +583,21 @@ final class SyncEngine {
             self.diskFull = state == .faulted(.diskFull)
             if self.phase == .idle {
                 guard self.activeFreeingJobs == 0 else { return }
-                if self.reconciliationRequested && self.beginReconciliationIfReady() { return }
+                // One reading of the remaining time per callback. A deferral keeps the wakes for a later run.
+                var deferred = false
+                if self.reconciliationRequested {
+                    switch self.beginReconciliationIfReady() {
+                    case .started:
+                        // As in `wake`, the search is dispatched with its grant, so the deferred wakes are spent on it.
+                        self.pendingWakes = []
+                        return
+                    case .deferred: deferred = true
+                    case .unavailable: break
+                    }
+                }
                 self.startDueMaintenance()
                 if self.maintainingStorage { return }
-                if !self.pendingWakes.isEmpty, self.automaticArchiveReady {
+                if !deferred, !self.pendingWakes.isEmpty, self.automaticArchiveReady {
                     let wakes = self.pendingWakes
                     self.pendingWakes = []
                     self.wake(wakes)
@@ -753,7 +786,7 @@ final class SyncEngine {
     private func refreshFreeingState() {
         qualifiedStorageDevice = freeing?.qualifiedDevice
         storagePending = freeing?.needsReconciliation == true
-        if !storagePending { nextReconciliation = nil; reconciliationRequested = false }
+        if !storagePending { nextReconciliation = nil; reconciliationRequested = false; ownerRequestedReconciliation = false }
         ownerWantsStorageFreeing = freeing?.ownerWantsAutomatic == true
     }
 
@@ -792,19 +825,34 @@ final class SyncEngine {
     private func requestReconciliation() -> Bool {
         guard storagePending, !recoveryNeeded else { return false }
         reconciliationRequested = true
+        ownerRequestedReconciliation = true
         _ = beginReconciliationIfReady()
         return true
     }
 
-    private func beginReconciliationIfReady() -> Bool {
+    private enum ReconciliationStart {
+        case started
+        /// Too little background time to search. The request and the reconciliation schedule are unchanged.
+        case deferred
+        /// Not possible now, such as while the archive is unavailable or an automatic check waits out a real
+        /// fault's backoff. The request waits.
+        case unavailable
+    }
+
+    private func beginReconciliationIfReady() -> ReconciliationStart {
         guard phase == .idle, activeFreeingJobs == 0, !maintainingStorage, storagePending, freeingAvailable, !recoveryNeeded, journalProblem == nil, archiveReady,
               protectedDataAvailable, !exporting, let scope = freeing?.pendingScope,
-              UUID(uuidString: scope.device) != nil else { return false }
+              UUID(uuidString: scope.device) != nil else { return .unavailable }
+        guard ownerRequestedReconciliation || !backoffPending else { return .unavailable }
+        // The same minimum search window as an automatic sync, from a single reading. A search that expires
+        // before it can find the link says nothing, and it must not push back the next reconciliation.
+        guard let grant = backgroundGrant() else { return .deferred }
         reconciliationRequested = false
+        ownerRequestedReconciliation = false
         nextReconciliation = now().addingTimeInterval(300)
         automaticCleanupUsed = false
-        begin(.reconcile)
-        return true
+        begin(.reconcile, grant: grant)
+        return .started
     }
 
     private func reserve(_ scope: PageScope) -> KeeperFreeingConnection {
@@ -1330,7 +1378,9 @@ final class SyncEngine {
             disconnect(then: { [weak self] in
                 guard let self else { return }
                 if self.storagePending {
+                    // Still the owner's Sync now, so a backoff does not hold it.
                     self.reconciliationRequested = true
+                    self.ownerRequestedReconciliation = true
                     self.end("Interrupted download stopped. Checking the pending storage request.")
                 } else {
                     self.purpose = .sync
