@@ -15,7 +15,8 @@ private func temporarySupport() throws -> URL {
     #expect(library.directory.lastPathComponent == "Assistant Library")
     #expect(try library.loadCatalog(defaults: Data(tieredConfig.utf8)).userLayer == .absent)
 
-    try library.saveRoute([ref("mac/llama"), ref("apple/system")], for: .ask)
+    let defaults = Data(tieredConfig.utf8)
+    try library.saveRoute([ref("mac/llama"), ref("apple/system")], for: .ask, defaults: defaults)
     var merged = try library.loadCatalog(defaults: Data(tieredConfig.utf8))
     #expect(merged.userLayer == .applied)
     #expect(merged.route(for: .ask) == [ref("mac/llama"), ref("apple/system")])
@@ -27,7 +28,7 @@ private func temporarySupport() throws -> URL {
           "routes": { "ask": ["lan/q"] } }
         """
     try Data(edited.utf8).write(to: library.userConfigURL)
-    try library.saveRoute([ref("lan/q"), ref("apple/system")], for: .suggestions)
+    try library.saveRoute([ref("lan/q"), ref("apple/system")], for: .suggestions, defaults: defaults)
     merged = try library.loadCatalog(defaults: Data(tieredConfig.utf8))
     #expect(merged.provider("lan") != nil)
     #expect(merged.route(for: .ask) == [ref("lan/q")])
@@ -35,7 +36,7 @@ private func temporarySupport() throws -> URL {
     let object = try JSONSerialization.jsonObject(with: Data(contentsOf: library.userConfigURL)) as? [String: Any]
     #expect(object?["note"] as? String == "synthetic")
 
-    try library.resetRoute(for: .suggestions)
+    try library.resetRoute(for: .suggestions, defaults: defaults)
     #expect(try library.loadCatalog(defaults: Data(tieredConfig.utf8)).route(for: .suggestions) == [ref("apple/system")])
 }
 
@@ -52,7 +53,7 @@ private func temporarySupport() throws -> URL {
         return
     }
     #expect(merged.route(for: .ask) == [ref("cloud/big"), ref("mac/llama"), ref("apple/system")])
-    #expect(throws: ConfigError.self) { try library.saveRoute([ref("apple/system")], for: .ask) }
+    #expect(throws: ConfigError.self) { try library.saveRoute([ref("apple/system")], for: .ask, defaults: Data(tieredConfig.utf8)) }
     #expect(try Data(contentsOf: library.userConfigURL) == broken)
 }
 

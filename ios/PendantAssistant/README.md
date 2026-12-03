@@ -17,7 +17,19 @@ The package depends on no other package. It must never import `PendantCore` or `
   "routes": { "ask": ["mac/llama3.3", "apple/system"] } }
 ```
 
-A provider or model can be removed with `"enabled": false`. A user file with an error is ignored as a whole, reported in Archive › AI settings, and the shipped defaults stay in use. Model IDs and prices are the design doc's starting points; phase 1b checks them against each provider's documentation.
+A provider or model can be removed with `"enabled": false`. A user file with an error is ignored as a whole, reported in Archive › AI settings, and the shipped defaults stay in use. Keeper never rewrites a rejected file, a newer schema, or a file it cannot rewrite with every other key unchanged. Model IDs and prices are the design doc's starting points; phase 1b checks them against each provider's documentation.
+
+Off-phone models need a price to be used, since the monthly budget cannot cover an unknown cost. A server you run sets zero on its provider, as the shipped `mac` entry does:
+
+```json
+{ "schema": 1,
+  "providers": [{ "id": "desk", "kind": "openai-chat-completions", "name": "Desk", "baseURL": "http://desk.local:8080/v1",
+                  "auth": "none", "discoverModels": true, "price": { "in": 0, "out": 0 } }] }
+```
+
+Prices may have `tiers` for long requests: `{ "in": 0.10, "out": 0.50, "tiers": [{ "aboveInputTokens": 100000, "in": 0.50, "out": 2.50 }] }`.
+
+`Assistant Library` must be a real folder in the support folder, and its files regular files. Keeper does not follow symlinks there.
 
 Locality (on device, home network or cloud) is computed from the endpoint's host, never read from the config. Fallback only moves toward the phone.
 

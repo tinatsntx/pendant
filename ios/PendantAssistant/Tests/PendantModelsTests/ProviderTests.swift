@@ -78,7 +78,7 @@ import PendantModelsTesting
             "Earlier conversation:\nUser: First synthetic question\nAssistant: First synthetic answer\n\nCurrent message:\nFollow-up")
     #expect(AppleOnDeviceProvider.prompt(for: [.user("Only")]) == "Only")
     let instructions = try #require(AppleOnDeviceProvider.instructions(for: request))
-    #expect(instructions.hasPrefix("Answer from the synthetic notes.\n\nReply with one JSON value only"))
+    #expect(instructions.hasPrefix("Answer from the synthetic notes.\n\nReply with one JSON object only"))
     #expect(instructions.hasSuffix(#"{"type":"object"}"#))
     #expect(try AppleOnDeviceProvider.validatedJSON("```json\n{\"a\": 1}\n```") == #"{"a": 1}"#)
     #expect(throws: ModelError.invalidResponse) { try AppleOnDeviceProvider.validatedJSON("Sure! {a:1}") }

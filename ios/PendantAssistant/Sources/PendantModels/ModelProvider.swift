@@ -101,19 +101,52 @@ public struct ModelCapabilities: Codable, Sendable, Equatable {
 }
 
 /// US dollars per million tokens. An estimate from config, never a bill.
+///
+/// Some models charge more for a long request. A tier applies to the whole request once its input
+/// passes the tier's threshold, as long-context pricing does.
 public struct ModelPrice: Codable, Sendable, Equatable {
-    public var input: Double
-    public var output: Double
+    public struct Tier: Codable, Sendable, Equatable {
+        /// The tier applies when a request's input is larger than this many tokens.
+        public var aboveInputTokens: Int
+        public var input: Double
+        public var output: Double
 
-    public init(input: Double, output: Double) {
-        self.input = input
-        self.output = output
+        public init(aboveInputTokens: Int, input: Double, output: Double) {
+            self.aboveInputTokens = aboveInputTokens
+            self.input = input
+            self.output = output
+        }
+
+        enum CodingKeys: String, CodingKey { case aboveInputTokens, input = "in", output = "out" }
     }
 
-    enum CodingKeys: String, CodingKey { case input = "in", output = "out" }
+    public var input: Double
+    public var output: Double
+    /// Higher prices for longer requests, in ascending order of threshold.
+    public var tiers: [Tier]?
+
+    public init(input: Double, output: Double, tiers: [Tier]? = nil) {
+        self.input = input
+        self.output = output
+        self.tiers = tiers
+    }
+
+    enum CodingKeys: String, CodingKey { case input = "in", output = "out", tiers }
+
+    /// The rates for a request with this much input.
+    public func rates(inputTokens: Int) -> (input: Double, output: Double) {
+        let tier = (tiers ?? []).filter { inputTokens > $0.aboveInputTokens }.max { $0.aboveInputTokens < $1.aboveInputTokens }
+        return tier.map { ($0.input, $0.output) } ?? (input, output)
+    }
 
     public func estimatedCost(_ usage: TokenUsage) -> Double {
-        (Double(usage.inputTokens) * input + Double(usage.outputTokens) * output) / 1_000_000
+        let rates = rates(inputTokens: usage.inputTokens)
+        return (Double(usage.inputTokens) * rates.input + Double(usage.outputTokens) * rates.output) / 1_000_000
+    }
+
+    /// True when every rate, in every tier, is zero, as for a server the owner runs.
+    public var isFree: Bool {
+        input == 0 && output == 0 && (tiers ?? []).allSatisfy { $0.input == 0 && $0.output == 0 }
     }
 }
 

@@ -74,7 +74,8 @@ private let openEverything = RoutingState(
     let needsJSON = RoutingContext(feature: .ask, requirements: ModelRequirements(json: .schema))
     var decision = await router(try catalog(user: user), state: openEverything).decide(needsJSON)
     #expect(decision.selected?.ref == ref("cloud/big"))
-    #expect(decision.skipped == [.init(ref: ref("cloud/plain"), reason: .notCapable("No structured output"))])
+    #expect(decision.skipped == [.init(ref: ref("cloud/plain"), reason: .notCapable("No structured output")),
+                                 .init(ref: ref("apple/system"), reason: .notCapable("No structured output"))])
 
     let bigContext = RoutingContext(feature: .ask, requirements: ModelRequirements(minContextTokens: 100_000))
     decision = await router(try catalog(), state: openEverything).decide(bigContext)
@@ -88,7 +89,7 @@ private let openEverything = RoutingState(
     state.budgetOverrides = ["cloud"]
     decision = await router(try catalog(), state: state).decide(RoutingContext(feature: .ask))
     #expect(decision.selected?.ref == ref("cloud/big"))
-    // A model with no price is never stopped by a budget.
+    // A model known to be free (on device, or priced at zero) is never stopped by a budget.
     state = openEverything
     state.monthlySpendUSD = ["mac": 1_000, "apple": 1_000]
     decision = await router(try catalog(), state: state).decide(RoutingContext(feature: .ask))

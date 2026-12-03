@@ -5,8 +5,10 @@ import FoundationModels
 
 /// Apple's on-device model through FoundationModels (iOS 26 and later). Text never leaves the phone.
 ///
-/// JSON output is requested in the instructions and validated before it is returned. Guided
-/// generation from a JSON schema (`DynamicGenerationSchema`) is left for the suggestions phase (4a).
+/// JSON output is requested in the instructions, and the reply must be a JSON object. That is all
+/// this version enforces, so the config can advertise `json: object` and no more (a schema claim is
+/// lowered with a warning). Guided generation from a JSON schema (`DynamicGenerationSchema`), which
+/// would enforce the schema, is left for the suggestions phase (4a).
 public struct AppleOnDeviceProvider: ModelProvider {
     public let spec: ProviderSpec
 
@@ -76,7 +78,7 @@ public struct AppleOnDeviceProvider: ModelProvider {
         var parts: [String] = []
         if let system = request.system, !system.isEmpty { parts.append(system) }
         if case .json(let schema) = request.output {
-            var rule = "Reply with one JSON value only, with no prose and no code fence."
+            var rule = "Reply with one JSON object only, with no prose and no code fence."
             if let schema { rule += " It must match this JSON schema: \(schema.jsonText)" }
             parts.append(rule)
         }
@@ -92,7 +94,8 @@ public struct AppleOnDeviceProvider: ModelProvider {
         return "Earlier conversation:\n\(history)\n\nCurrent message:\n\(current.text)"
     }
 
-    /// Strips a code fence some models add, then requires valid JSON.
+    /// Strips a code fence some models add, then requires a JSON object. A schema in the request is
+    /// passed in the instructions but not checked here.
     static func validatedJSON(_ text: String) throws -> String {
         var body = text.trimmingCharacters(in: .whitespacesAndNewlines)
         if body.hasPrefix("```"), body.hasSuffix("```"), let newline = body.firstIndex(of: "\n") {
@@ -100,7 +103,7 @@ public struct AppleOnDeviceProvider: ModelProvider {
                 .trimmingCharacters(in: .whitespacesAndNewlines)
         }
         guard let data = body.data(using: .utf8),
-              (try? JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed])) != nil else {
+              (try? JSONSerialization.jsonObject(with: data)) is [String: Any] else {
             throw ModelError.invalidResponse
         }
         return body

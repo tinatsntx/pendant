@@ -78,8 +78,8 @@ import Testing
 }
 
 @Test func discoveredModelsJoinOnlyProvidersThatAllowDiscovery() throws {
-    let defaults = tieredConfig.replacingOccurrences(of: #""auth": "none", "models""#,
-                                                     with: #""auth": "none", "discoverModels": true, "models""#)
+    let defaults = discoveringConfig
+    #expect(try catalog(defaults).provider("mac")?.discoverModels == true)
     let discovered: DiscoveredModels = ["mac": [ModelEntry(id: "mistral"), ModelEntry(id: "llama", context: 64000)],
                                         "cloud": [ModelEntry(id: "sneaky", context: 1000)]]
     let user = #"{ "schema": 1, "providers": [{ "id": "mac", "models": [{ "id": "mistral", "context": 12000 }] }] }"#

@@ -3,7 +3,7 @@ import Observation
 import PendantModels
 import SwiftUI
 
-/// Archive › AI settings (docs/keeper-ai-design.md §2.4). Phase 1a: models and routes come from config,
+/// Archive › AI settings (docs/keeper-ai-design.md §2.5). Phase 1a: models and routes come from config,
 /// choices are saved under Assistant Library, and only Apple's on-device model can run.
 @MainActor
 @Observable
@@ -13,6 +13,7 @@ final class AISettingsModel {
     private let library: AssistantLibrary?
     private(set) var registry: ModelRegistry?
     private(set) var policies: [Feature: FeaturePolicy] = [:]
+    private(set) var settingsState: AssistantLibrary.FileState = .absent
     private(set) var foreground: [Feature: RouteDecision] = [:]
     private(set) var background: [Feature: RouteDecision] = [:]
     var problem: String?
@@ -34,7 +35,9 @@ final class AISettingsModel {
             problem = "The shipped model list could not be read."
             return
         }
-        policies = library.loadPolicies()
+        let settings = library.loadFeatureSettings()
+        policies = settings.policies
+        settingsState = settings.state
         guard let registry else { return }
         let router = ModelRouter(registry: registry, state: RoutingState(policies: policies))
         for feature in Self.features {
@@ -59,7 +62,7 @@ final class AISettingsModel {
             try library.saveRoute(route, for: feature)
             problem = nil
         } catch {
-            problem = "Your providers.user.json has an error, so routes cannot be changed here."
+            problem = "The route was not changed. \(AssistantLibrary.describe(error))"
         }
         await reload()
     }
@@ -67,21 +70,20 @@ final class AISettingsModel {
     func resetRoute(for feature: Feature) async {
         do {
             try library?.resetRoute(for: feature)
+            problem = nil
         } catch {
-            problem = "The route could not be reset."
+            problem = "The route was not reset. \(AssistantLibrary.describe(error))"
         }
         await reload()
     }
 
     func setPolicy(_ policy: FeaturePolicy, for feature: Feature) async {
         guard let library else { return }
-        var next = policies
-        next[feature] = policy
         do {
-            try library.savePolicies(next)
+            try library.savePolicies([feature: policy])
             problem = nil
         } catch {
-            problem = "The setting could not be saved."
+            problem = "The setting was not saved. \(AssistantLibrary.describe(error))"
         }
         await reload()
     }
@@ -125,7 +127,7 @@ struct AISettingsView: View {
                 } footer: {
                     Text("Keys for Claude and OpenAI are entered in a later update. This version sends nothing off the iPhone.")
                 }
-                ConfigStatusSection(catalog: registry.catalog)
+                ConfigStatusSection(catalog: registry.catalog, settingsState: model.settingsState)
             } else if model.problem == nil {
                 ProgressView()
             }
@@ -207,7 +209,7 @@ private struct AIProviderView: View {
                 LabeledContent("Format", value: entry.spec.kind)
                 LabeledContent("Status", value: entry.hasAdapter ? "Supported" : "Later update")
                 if entry.spec.requiresCredential { LabeledContent("Key", value: "Entered in a later update") }
-                if entry.spec.models.contains(where: { $0.price != nil }), let budget {
+                if entry.spec.locality.leavesPhone, let budget {
                     LabeledContent("Monthly budget", value: budget.formatted(.currency(code: "USD")))
                 }
                 if entry.spec.discoverModels { Text("Lists its own models once it can be reached.").font(.footnote) }
@@ -229,7 +231,16 @@ private struct AIProviderView: View {
         var parts = [spec.id, "\(spec.capabilities.contextTokens.formatted()) tokens"]
         if spec.capabilities.json != .none { parts.append("JSON") }
         if let price = spec.price {
-            parts.append("≈$\(price.input.formatted()) in / $\(price.output.formatted()) out per million")
+            if price.isFree {
+                parts.append("Free")
+            } else {
+                parts.append("≈$\(price.input.formatted()) in / $\(price.output.formatted()) out per million")
+                if let top = price.tiers?.last {
+                    parts.append("$\(top.input.formatted()) / $\(top.output.formatted()) above \(top.aboveInputTokens.formatted()) input tokens")
+                }
+            }
+        } else if entry.spec.locality.leavesPhone {
+            parts.append("No price set, not used under the budget")
         }
         return parts.joined(separator: " · ")
     }
@@ -319,6 +330,7 @@ private struct Destination: View {
 
 private struct ConfigStatusSection: View {
     let catalog: ModelCatalog
+    let settingsState: AssistantLibrary.FileState
 
     var body: some View {
         Section {
@@ -328,7 +340,14 @@ private struct ConfigStatusSection: View {
             case .applied:
                 LabeledContent("Model list", value: "Defaults + your file")
             case .rejected(let issues):
-                Label("Your providers.user.json was not used. Keeper is using the shipped defaults.",
+                Label("Your providers.user.json was not used. Keeper is using the shipped defaults and will not change the file until it is fixed or removed.",
+                      systemImage: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                ForEach(Array(issues.enumerated()), id: \.offset) { _, issue in
+                    Text(issue.message).font(.footnote)
+                }
+            }
+            if case .rejected(let issues) = settingsState {
+                Label("Your feature-settings.json was not used, so every feature stays on this iPhone. Keeper will not change it until it is fixed or removed.",
                       systemImage: "exclamationmark.triangle.fill").foregroundStyle(.orange)
                 ForEach(Array(issues.enumerated()), id: \.offset) { _, issue in
                     Text(issue.message).font(.footnote)

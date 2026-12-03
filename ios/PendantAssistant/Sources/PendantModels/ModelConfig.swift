@@ -40,14 +40,17 @@ public struct ProviderEntry: Codable, Sendable, Equatable {
     public var discoverModels: Bool?
     public var parameters: [String: JSONValue]?
     public var monthlyBudgetUSD: Double?
+    /// The price of every model of this provider that has none of its own, including discovered
+    /// ones. A server the owner runs sets zero. Without any price an off-phone model is not used (§4.6).
+    public var price: ModelPrice?
     /// false removes a provider defined by an earlier layer.
     public var enabled: Bool?
     public var models: [ModelEntry]?
 
     public init(id: String, kind: String? = nil, name: String? = nil, baseURL: String? = nil, auth: String? = nil,
                 headers: [String: String]? = nil, maxTokensField: String? = nil, discoverModels: Bool? = nil,
-                parameters: [String: JSONValue]? = nil, monthlyBudgetUSD: Double? = nil, enabled: Bool? = nil,
-                models: [ModelEntry]? = nil) {
+                parameters: [String: JSONValue]? = nil, monthlyBudgetUSD: Double? = nil, price: ModelPrice? = nil,
+                enabled: Bool? = nil, models: [ModelEntry]? = nil) {
         self.id = id
         self.kind = kind
         self.name = name
@@ -58,6 +61,7 @@ public struct ProviderEntry: Codable, Sendable, Equatable {
         self.discoverModels = discoverModels
         self.parameters = parameters
         self.monthlyBudgetUSD = monthlyBudgetUSD
+        self.price = price
         self.enabled = enabled
         self.models = models
     }
@@ -108,6 +112,10 @@ public enum ProviderKind {
     public static let known: Set<String> = [appleFoundationModels, anthropicMessages, openAIChatCompletions]
     /// Kinds that run on the phone and never have an endpoint.
     public static let onDevice: Set<String> = [appleFoundationModels]
+    /// The most JSON support an adapter enforces, for kinds that enforce less than `.schema`.
+    /// A config cannot advertise more than this. Apple's adapter checks for a JSON object only;
+    /// guided generation from a schema arrives with suggestions (phase 4a).
+    public static let jsonLimit: [String: JSONSupport] = [appleFoundationModels: .object]
 }
 
 // MARK: - Resolved catalog
@@ -236,10 +244,18 @@ public struct ModelCatalog: Sendable, Equatable {
                 }
             }
         }
+        // Discovery adds models only to providers that allow it once every layer is merged, so an
+        // endpoint the owner added, or switched discovery on or off for, is treated as written.
+        // The live list goes under the owner's file, so the owner's model entries still win.
         apply(base.providers ?? [])
-        // Discovery adds models only to providers that allow it, and never overrides the owner's file.
-        let discoveredPatches: [ProviderEntry] = order.compactMap { id in
-            guard entries[id]?.discoverModels == true, let models = discovered[id], !models.isEmpty else { return nil }
+        apply(user?.providers ?? [])
+        let effective = entries, effectiveOrder = order
+        order = []
+        entries = [:]
+        apply(base.providers ?? [])
+        let discoveredPatches: [ProviderEntry] = effectiveOrder.compactMap { id in
+            guard effective[id]?.discoverModels == true, effective[id]?.enabled != false,
+                  let models = discovered[id], !models.isEmpty else { return nil }
             return ProviderEntry(id: id, models: models)
         }
         apply(discoveredPatches)
@@ -355,6 +371,9 @@ enum ConfigRules {
             if let budget = provider.monthlyBudgetUSD, !(budget >= 0) || !budget.isFinite {
                 error("Provider \"\(provider.id)\" has a negative budget.")
             }
+            if let price = provider.price, let problem = priceProblem(price) {
+                error("Provider \"\(provider.id)\" \(problem)")
+            }
             var models: Set<String> = []
             for model in provider.models ?? [] {
                 if model.id.isEmpty || model.id.contains(where: \.isWhitespace) {
@@ -363,11 +382,25 @@ enum ConfigRules {
                 if !models.insert(model.id).inserted { error("Model \"\(provider.id)/\(model.id)\" appears twice.") }
                 if let context = model.context, context <= 0 { error("Model \"\(provider.id)/\(model.id)\" needs a positive context.") }
                 if let output = model.maxOutput, output <= 0 { error("Model \"\(provider.id)/\(model.id)\" needs a positive maxOutput.") }
-                if let price = model.price, !(price.input >= 0 && price.output >= 0 && price.input.isFinite && price.output.isFinite) {
-                    error("Model \"\(provider.id)/\(model.id)\" has a negative price.")
+                if let price = model.price, let problem = priceProblem(price) {
+                    error("Model \"\(provider.id)/\(model.id)\" \(problem)")
                 }
             }
         }
+    }
+
+    static func priceProblem(_ price: ModelPrice) -> String? {
+        func valid(_ rate: Double) -> Bool { rate >= 0 && rate.isFinite }
+        guard valid(price.input), valid(price.output) else { return "has a negative price." }
+        var threshold = 0
+        for tier in price.tiers ?? [] {
+            guard valid(tier.input), valid(tier.output) else { return "has a negative price." }
+            guard tier.aboveInputTokens > threshold else {
+                return "has price tiers that are not in ascending order of aboveInputTokens."
+            }
+            threshold = tier.aboveInputTokens
+        }
+        return nil
     }
 
     static func patch(_ base: ProviderEntry, with patch: ProviderEntry) -> ProviderEntry {
@@ -381,6 +414,7 @@ enum ConfigRules {
         result.discoverModels = patch.discoverModels ?? base.discoverModels
         result.parameters = patch.parameters.map { (base.parameters ?? [:]).merging($0) { $1 } } ?? base.parameters
         result.monthlyBudgetUSD = patch.monthlyBudgetUSD ?? base.monthlyBudgetUSD
+        result.price = patch.price ?? base.price
         result.enabled = patch.enabled ?? base.enabled
         var models = base.models ?? []
         for model in patch.models ?? [] {
@@ -432,6 +466,7 @@ enum ConfigRules {
                                 message: "Provider \"\(entry.id)\" has kind \"\(kind)\", which this build has no adapter for."))
         }
         let discover = entry.discoverModels ?? false
+        let jsonLimit = ProviderKind.jsonLimit[kind]
         var models: [ModelSpec] = []
         for model in entry.models ?? [] where model.enabled != false {
             // Only a discovered model may omit its context; every file entry was checked for one below.
@@ -439,12 +474,20 @@ enum ConfigRules {
                 error("Model \"\(entry.id)/\(model.id)\" needs a context size.")
                 continue
             }
+            var json = model.json ?? .none
+            if let jsonLimit, json > jsonLimit {
+                issues.append(.init(severity: .warning, layer: layer,
+                                    message: "Model \"\(entry.id)/\(model.id)\" lists \(json.rawValue) output, but this version checks \(jsonLimit.rawValue) output only."))
+                json = jsonLimit
+            }
             let capabilities = ModelCapabilities(
                 streaming: model.streaming ?? true, tools: model.tools ?? false, embeddings: model.embeddings ?? false,
-                json: model.json ?? .none, contextTokens: context,
+                json: json, contextTokens: context,
                 maxOutputTokens: min(model.maxOutput ?? defaultMaxOutput, context))
+            // On-device models cost nothing, whatever the config says.
+            let price = onDevice ? nil : model.price ?? entry.price
             models.append(ModelSpec(id: model.id, name: model.name ?? model.id, capabilities: capabilities,
-                                    price: model.price, parameters: (entry.parameters ?? [:]).merging(model.parameters ?? [:]) { $1 }))
+                                    price: price, parameters: (entry.parameters ?? [:]).merging(model.parameters ?? [:]) { $1 }))
         }
         let auth = entry.auth.flatMap(AuthScheme.init(rawValue:)) ?? .none
         return ProviderSpec(id: entry.id, kind: kind, name: name, baseURL: url, auth: onDevice ? .none : auth,

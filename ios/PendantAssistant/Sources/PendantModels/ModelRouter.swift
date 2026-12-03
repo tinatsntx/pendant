@@ -30,6 +30,8 @@ public struct RoutingState: Sendable, Equatable {
     public var policies: [Feature: FeaturePolicy]
     /// Providers with a saved key. Providers with `auth: none` need none.
     public var savedCredentials: Set<String>
+    /// Estimated spending this month, including requests still running. Phase 1b's ledger reserves
+    /// each request's worst-case cost before it starts and settles it when the response reports usage.
     public var monthlySpendUSD: [String: Double]
     /// Providers the owner explicitly allowed past their budget this month.
     public var budgetOverrides: Set<String>
@@ -88,6 +90,8 @@ public enum SkipReason: Sendable, Equatable {
     case backgroundNotAllowed
     case notCapable(String)
     case overBudget
+    /// An off-phone model with no price in config. Unknown prices count as paid (§4.6).
+    case priceUnknown
     case unreachable(String)
 
     public var explanation: String {
@@ -102,6 +106,7 @@ public enum SkipReason: Sendable, Equatable {
         case .backgroundNotAllowed: "Off-phone use in the background is off"
         case .notCapable(let detail): detail
         case .overBudget: "Monthly budget reached"
+        case .priceUnknown: "No price set, so the monthly budget cannot cover it"
         case .unreachable(let detail): detail
         }
     }
@@ -173,15 +178,20 @@ public struct ModelRouter: Sendable {
         var ceiling = Locality.cloud
         for ref in route {
             func skip(_ reason: SkipReason) { decision.skipped.append(.init(ref: ref, reason: reason)) }
-            guard let entry = registry.entry(ref.provider), let model = entry.spec.model(ref.model) else {
+            // A later entry farther from the phone than an earlier one is never used, even if the
+            // earlier one is unusable. A feature set to on device therefore never reaches the network.
+            // The ceiling comes from the provider before the model is looked up, so a model the live
+            // list has not delivered yet still holds the route at its provider's locality. A provider
+            // that is not in the catalog could have sent text anywhere, so it holds the route on the phone.
+            guard let entry = registry.entry(ref.provider) else {
+                ceiling = .onDevice
                 skip(.unknownModel)
                 continue
             }
             let provider = entry.spec
-            // A later entry farther from the phone than an earlier one is never used, even if the
-            // earlier one is unusable. A feature set to on device therefore never reaches the network.
             defer { ceiling = min(ceiling, provider.locality) }
             guard provider.locality <= ceiling else { skip(.awayFromPhone); continue }
+            guard let model = provider.model(ref.model) else { skip(.unknownModel); continue }
             guard let adapter = entry.provider else { skip(.noAdapter); continue }
             guard !provider.requiresCredential || state.savedCredentials.contains(provider.id) else {
                 skip(.notConfigured)
@@ -193,15 +203,24 @@ public struct ModelRouter: Sendable {
                 guard !context.background || policy.allowOffDeviceInBackground else { skip(.backgroundNotAllowed); continue }
             }
             if let gap = Self.capabilityGap(model.capabilities, context.requirements) { skip(.notCapable(gap)); continue }
-            if model.price != nil, let budget = registry.catalog.budget(for: provider),
-               state.monthlySpendUSD[provider.id, default: 0] >= budget, !state.budgetOverrides.contains(provider.id) {
-                skip(.overBudget)
-                continue
-            }
+            if let gap = budgetGap(provider: provider, model: model) { skip(gap); continue }
             if case .unavailable(let reason) = await adapter.availability() { skip(.unreachable(reason)); continue }
             decision.candidates.append(RouteCandidate(provider: provider, model: model, adapter: adapter))
         }
         return decision
+    }
+
+    /// Only models known to be free skip the budget: on-device ones, and ones priced at zero.
+    /// A model with no price counts as paid, and since its spending could never be counted it is
+    /// refused until a price is set. A priced model stops at the cap unless the owner overrode it.
+    func budgetGap(provider: ProviderSpec, model: ModelSpec) -> SkipReason? {
+        guard provider.locality.leavesPhone, let budget = registry.catalog.budget(for: provider) else { return nil }
+        guard let price = model.price else { return .priceUnknown }
+        if price.isFree { return nil }
+        if state.monthlySpendUSD[provider.id, default: 0] >= budget, !state.budgetOverrides.contains(provider.id) {
+            return .overBudget
+        }
+        return nil
     }
 
     static func capabilityGap(_ capabilities: ModelCapabilities, _ needs: ModelRequirements) -> String? {
