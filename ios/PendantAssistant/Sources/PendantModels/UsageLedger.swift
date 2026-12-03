@@ -62,18 +62,40 @@ public actor UsageLedger {
     private let calendar: Calendar
     private let now: @Sendable () -> Date
     private var file: File
-    /// Set when the ledger file could not be read. Paid requests are refused until it is fixed,
-    /// since spending already made could not be counted.
+    /// Set when the ledger file could not be read. Paid requests are refused until it can be read,
+    /// since spending already made could not be counted. `retrySave` and every paid reservation try
+    /// the file again, so a passing read failure clears without a relaunch.
     public private(set) var loadProblem: String?
     /// Set when a change could not be written. Cleared by the next successful write.
     public private(set) var hasUnsavedChanges = false
+
+    static let unreadable = "The usage ledger could not be read, so paid models are paused until the file is fixed or removed."
 
     public init(storage: any UsageStorage, calendar: Calendar = .current, now: @escaping @Sendable () -> Date = { Date() }) {
         self.storage = storage
         self.calendar = calendar
         self.now = now
+        switch Self.load(storage) {
+        case .some(let loaded):
+            file = loaded
+            loadProblem = nil
+            do {
+                try storage.save(Self.encode(loaded), name: Self.fileName)
+            } catch {
+                // The file still holds the open entries, which the next launch counts the same way.
+                hasUnsavedChanges = true
+                AILog.notice(.ledger, "ledger not saved")
+            }
+        case .none:
+            file = File(schema: Self.schema, settled: [:], open: [])
+            loadProblem = Self.unreadable
+        }
+    }
+
+    /// The file on disk, with reservations an earlier run left open counted as spent at their worst
+    /// case. A missing file is an empty ledger. Nil when the file cannot be read or decoded.
+    private static func load(_ storage: any UsageStorage) -> File? {
         var file = File(schema: Self.schema, settled: [:], open: [])
-        var problem: String?
         do {
             if let data = try storage.load(Self.fileName) {
                 let decoded = try JSONDecoder().decode(File.self, from: data)
@@ -81,25 +103,31 @@ public actor UsageLedger {
                 file = decoded
             }
         } catch {
-            problem = "The usage ledger could not be read, so paid models are paused until the file is fixed or removed."
             AILog.notice(.ledger, "ledger unreadable")
+            return nil
         }
-        // Reservations left open by an earlier run count as spent at their worst case.
         for entry in file.open {
             file.settled[entry.month, default: [:]][entry.provider, default: 0] += entry.amount
         }
         file.open = []
-        self.file = file
-        self.loadProblem = problem
-        if problem == nil {
-            do {
-                try storage.save(Self.encode(file), name: Self.fileName)
-            } catch {
-                // The file still holds the open entries, which the next launch counts the same way.
-                hasUnsavedChanges = true
-                AILog.notice(.ledger, "ledger not saved")
-            }
+        return file
+    }
+
+    /// After a failed read, tries the file again. When it can be read now, its spending replaces the
+    /// empty ledger kept meanwhile (which allowed no paid request, so it holds no paid spending) and
+    /// is written back. True when the ledger is readable and saved.
+    private func recoverFromLoadProblem() -> Bool {
+        guard loadProblem != nil else { return true }
+        guard var loaded = Self.load(storage) else { return false }
+        // Keep anything recorded in memory meanwhile; nothing paid can be, but nothing is dropped.
+        for (month, providers) in file.settled {
+            for (provider, amount) in providers { loaded.settled[month, default: [:]][provider, default: 0] += amount }
         }
+        loaded.open = file.open
+        file = loaded
+        loadProblem = nil
+        AILog.notice(.ledger, "ledger readable again")
+        return persist()
     }
 
     public func monthKey(_ date: Date? = nil) -> String {
@@ -150,7 +178,8 @@ public actor UsageLedger {
         if price.isFree {
             return Reservation(id: UUID(), provider: provider, month: month, worstCaseUSD: 0, price: price)
         }
-        guard loadProblem == nil else { throw ModelError.overBudget }
+        // A ledger that could not be read is tried again here, so recovery needs no relaunch.
+        guard recoverFromLoadProblem() else { throw ModelError.overBudget }
         let worst = Self.worstCase(price: price, inputTokens: max(0, inputTokens), maxOutputTokens: max(0, maxOutputTokens))
         if let budget, !overridden, spending(provider: provider) + worst > budget {
             AILog.notice(.ledger, "reservation refused", .count(file.open.count))
@@ -167,10 +196,12 @@ public actor UsageLedger {
         return reservation
     }
 
-    /// Writes any change an earlier write failed to save. True when nothing is left unsaved.
+    /// Writes any change an earlier write failed to save, and reads the file again if it could not be
+    /// read before. True when the ledger is readable and nothing is left unsaved.
     @discardableResult
     public func retrySave() -> Bool {
-        hasUnsavedChanges ? persist() : true
+        if loadProblem != nil { return recoverFromLoadProblem() }
+        return hasUnsavedChanges ? persist() : true
     }
 
     /// Replaces the reservation with the reported usage. With no usage reported, the worst case is
@@ -217,10 +248,12 @@ public actor UsageLedger {
         }
     }
 
-    private static func encode(_ file: File) -> Data {
+    /// Throws when the ledger cannot be encoded, such as for an amount JSON cannot hold; that is a
+    /// failed write like any other, never an empty file reported as saved.
+    private static func encode(_ file: File) throws -> Data {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
-        return (try? encoder.encode(file)) ?? Data()
+        return try encoder.encode(file)
     }
 
     /// An upper bound on a request's input tokens: every UTF-8 byte of its text, plus overhead per

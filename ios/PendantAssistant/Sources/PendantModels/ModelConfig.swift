@@ -343,10 +343,12 @@ public struct ModelCatalog: Sendable, Equatable {
 /// The shipped `providers.default.json`.
 public enum ShippedConfig {
     public static func defaultData() throws -> Data {
-        guard let url = Bundle.module.url(forResource: "providers.default", withExtension: "json") else {
+        // A file path and FileManager, not a URL loader: this read can only ever touch a file.
+        guard let path = Bundle.module.path(forResource: "providers.default", ofType: "json"),
+              let data = FileManager.default.contents(atPath: path) else {
             throw CocoaError(.fileNoSuchFile)
         }
-        return try Data(contentsOf: url)
+        return data
     }
 }
 

@@ -57,6 +57,17 @@ public struct WireRequest: Sendable, Equatable {
     }
 }
 
+/// Memory bounds for decoding one response.
+public enum WireLimits {
+    /// The most tool-call text (ids, names and arguments) a decoder holds while calls are still
+    /// arriving. A response past it fails with `ModelError.responseTooLarge`.
+    public static let maximumToolCallBytes = 1 << 20
+
+    static func size(_ id: String, _ name: String, _ arguments: String) -> Int {
+        id.utf8.count + name.utf8.count + arguments.utf8.count
+    }
+}
+
 /// Decodes one provider's event stream into model events.
 public protocol ModelStreamDecoder: Sendable {
     mutating func decode(_ event: ServerSentEvent) throws -> [ModelEvent]

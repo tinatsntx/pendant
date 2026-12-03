@@ -4,7 +4,11 @@
 # could reach URLSession with NSClassFromString("NSURLSession"), objc_getClass, dlsym or dlopen and
 # import nothing. So every source file the app builds is scanned, except the AI networking module
 # (the --allow folder): none may use a runtime lookup API or name a networking class, in code or in a
-# string literal. Lines that are only a comment are skipped. Usage:
+# string literal. Lines that are only a comment are skipped.
+# Not covered: Foundation's general URL loaders (Data(contentsOf:), String(contentsOf:) and the like)
+# fetch an http URL they are given and import no networking symbol. The app reads its own files with
+# them on file URLs in many places, so they are allowed here; the model layer is held to a stricter
+# rule by swift test (theModelLayerUsesNoURLLoaders). See PendantModels/Transport/README.md. Usage:
 #   check-network-sources.sh [--allow DIR] SOURCE_DIR...
 set -euo pipefail
 

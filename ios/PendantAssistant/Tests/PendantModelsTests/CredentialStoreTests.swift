@@ -33,12 +33,18 @@ func exercise(_ store: some CredentialStore, provider: String, keepsAccessibilit
         #expect(try store.status(provider: provider, origin: home) == .saved(accessibility: .afterFirstUnlockThisDeviceOnly))
     }
     #expect(try store.key(provider: provider, origin: home) == key)
+    // Listing names every stored key, and narrowing needs no origin.
+    #expect(try store.storedKeys().keys.contains(provider))
+    try store.restrictToUnlocked(provider: provider)
+    #expect(try store.status(provider: provider, origin: home) == .saved(accessibility: .whenUnlockedThisDeviceOnly))
+    try store.restrictToUnlocked(provider: "\(provider)-never-saved")
     // Saving again replaces, and removal removes.
     let second = try #require(APIKey("sk-synthetic-TEST-0001"))
     try store.save(second, provider: provider, origin: home, accessibility: .whenUnlockedThisDeviceOnly)
     #expect(try store.key(provider: provider, origin: home) == second)
     try store.remove(provider: provider)
     #expect(try store.key(provider: provider, origin: home) == nil)
+    #expect(try !store.storedKeys().keys.contains(provider))
     try store.remove(provider: provider)
 }
 
@@ -83,7 +89,10 @@ func exercise(_ store: some CredentialStore, provider: String, keepsAccessibilit
         // Default port, explicit or implied, is the same origin.
         #expect(try origin("https://api.example.invalid") == origin("https://api.example.invalid:443"))
         #expect(try origin("http://api.example.invalid") == origin("http://api.example.invalid:80"))
-        #expect(try origin("https://api.example.invalid.") == origin("https://API.EXAMPLE.invalid/"))
+        #expect(try origin("https://api.example.invalid") == origin("https://API.EXAMPLE.invalid/"))
+        // A trailing dot is another destination (PR 18 round 3, finding 4).
+        #expect(try origin("https://api.example.invalid.") != origin("https://API.EXAMPLE.invalid/"))
+        #expect(try origin("https://api.example.invalid.") == origin("https://API.EXAMPLE.invalid./"))
         // A port change or a scheme change is another origin.
         #expect(try origin("https://api.example.invalid") != origin("https://api.example.invalid:8443"))
         #expect(try origin("https://api.example.invalid") != origin("http://api.example.invalid"))
@@ -224,6 +233,18 @@ final class FakeKeychain: @unchecked Sendable {
             },
             copyMatching: { [self] query, result in
                 lock.lock(); defer { lock.unlock() }
+                let dictionary = (query as NSDictionary) as? [String: Any] ?? [:]
+                if (dictionary[kSecMatchLimit as String] as? String) == (kSecMatchLimitAll as String) {
+                    // A listing returns attributes only, never the key.
+                    _calls.append("list")
+                    guard !items.isEmpty else { return errSecItemNotFound }
+                    result.pointee = items.map { name, item -> NSDictionary in
+                        var attributes = item.filter { $0.key != kSecValueData as String }
+                        attributes[kSecAttrAccount as String] = name
+                        return attributes as NSDictionary
+                    } as NSArray
+                    return errSecSuccess
+                }
                 _calls.append("copy")
                 guard let item = items[account(query)] else { return errSecItemNotFound }
                 result.pointee = item as NSDictionary

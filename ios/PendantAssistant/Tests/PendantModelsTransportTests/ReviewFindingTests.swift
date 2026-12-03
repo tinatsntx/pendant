@@ -144,7 +144,7 @@ private func text(_ events: [ModelEvent]) -> String {
         } catch {
             failure = error
         }
-        #expect(failure as? ModelError == .invalidResponse)
+        #expect(failure as? ModelError == .responseTooLarge)
         #expect(received <= 2_048 + 512)
         #expect(server.stops == 1)
     }

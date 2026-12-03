@@ -91,22 +91,20 @@ public struct NetworkModelProvider: ModelProvider {
 
     /// `setup` is the fixed test prompt from AI settings (`ProviderSetup.testPrompt`): it passes the
     /// gate as setup, not as a feature, and is logged as setup. Budget and retries are the same.
+    ///
+    /// Memory for one response is bounded end to end. Decoded events wait for the reader in an
+    /// `EventPipe` of at most `StreamLimits.maximumQueuedEventBytes`; while it is full the parser stops
+    /// reading the body, whose unread bytes count against `SessionOptions.maximumBufferedBytes`, and
+    /// past that the response fails with `responseTooLarge` and is stopped. The parser holds at most
+    /// one line and one event (`ServerSentEventParser`), and the decoder at most
+    /// `WireLimits.maximumToolCallBytes` of tool calls still arriving.
     func send(_ request: ModelRequest, setup: Bool) -> AsyncThrowingStream<ModelEvent, Error> {
-        AsyncThrowingStream { continuation in
-            let task = Task {
-                do {
-                    try await run(request, setup: setup, into: continuation)
-                    continuation.finish()
-                } catch {
-                    continuation.finish(throwing: Task.isCancelled ? CancellationError() : error)
-                }
-            }
-            continuation.onTermination = { _ in task.cancel() }
+        EventPipe<ModelEvent>.stream(limit: StreamLimits.maximumQueuedEventBytes, size: { $0.retainedBytes }) { pipe in
+            try await run(request, setup: setup, into: pipe)
         }
     }
 
-    private func run(_ request: ModelRequest, setup: Bool,
-                     into continuation: AsyncThrowingStream<ModelEvent, Error>.Continuation) async throws {
+    private func run(_ request: ModelRequest, setup: Bool, into pipe: EventPipe<ModelEvent>) async throws {
         let purpose: OutboundGate.Purpose = setup
             ? .setup(background: request.background)
             : .feature(request.feature, background: request.background, sources: request.sources)
@@ -157,12 +155,35 @@ public struct NetworkModelProvider: ModelProvider {
 
         let attempts = 1 + (request.background ? 0 : Self.foregroundRetries)
         var lastStatus: Int?
+        var lastError: Error?
+        // Set when the failure that ends the request was already logged as its own attempt.
+        var logged = false
         do {
             for attempt in 1...attempts {
-                log.attempt = attempt
-                log.time = environment.now()
                 try Task.checkCancellation()
-                let response = try await transport.open(wireRequest, purpose: purpose)
+                // The scene state is read live right before each attempt, after any backoff wait, and
+                // the attempt is logged with the state it really runs in.
+                let foreground = await environment.inForeground()
+                let livePurpose = foreground ? purpose : await transport.live(purpose)
+                if let lastError {
+                    // A retry asks the gate again first: a feature without background use is refused.
+                    if let refusal = await transport.refusal(for: request.model, purpose: livePurpose) {
+                        log.attempt = attempt
+                        log.background = request.background || !foreground
+                        log.time = environment.now()
+                        throw ModelError.blocked(refusal)
+                    }
+                    // Retries are for the foreground only (§4.6). The app left during the wait: the
+                    // request ends with the failure already logged, and nothing more is sent.
+                    guard foreground else {
+                        logged = true
+                        throw lastError
+                    }
+                }
+                log.attempt = attempt
+                log.background = request.background || !foreground
+                log.time = environment.now()
+                let response = try await transport.open(wireRequest, purpose: livePurpose)
                 // Every way out of this attempt, error or not, stops the response.
                 defer { response.cancel() }
                 lastStatus = response.status
@@ -176,13 +197,14 @@ public struct NetworkModelProvider: ModelProvider {
                        await environment.inForeground() {
                         await transport.record(log, outcome: .failed(AILog.ErrorKind(error), httpStatus: response.status))
                         AILog.notice(.transport, "retrying", .status(response.status), .count(attempt))
+                        lastError = error
                         try await environment.sleep(delay)
                         continue
                     }
                     throw error
                 }
                 // Streaming has begun: from here on nothing is retried, so no text is sent twice.
-                let stop = try await stream(response, decoder: &decoder, into: continuation)
+                let stop = try await stream(response, decoder: &decoder, into: pipe)
                 let cost = await environment.ledger.settle(reservation, usage: decoder.reportedUsage)
                 await transport.record(log, usage: decoder.reportedUsage, cost: cost,
                                        worstCase: decoder.reportedUsage == nil && cost > 0, outcome: .completed(.init(stop)))
@@ -197,7 +219,9 @@ public struct NetworkModelProvider: ModelProvider {
             case ModelError.blocked(let refusal): outcome = .blocked(refusal)
             default: outcome = .failed(AILog.ErrorKind(mapped), httpStatus: lastStatus)
             }
-            await transport.record(log, usage: decoder.reportedUsage, cost: cost, worstCase: false, outcome: outcome)
+            if !logged {
+                await transport.record(log, usage: decoder.reportedUsage, cost: cost, worstCase: false, outcome: outcome)
+            }
             AILog.notice(.transport, "request ended", .error(AILog.ErrorKind(mapped)), .status(lastStatus ?? 0))
             throw mapped
         }
@@ -206,14 +230,15 @@ public struct NetworkModelProvider: ModelProvider {
     /// Parses the body as server-sent events and forwards model events as they arrive. The response
     /// is stopped on every way out: the end, a parser or decoder error, or cancellation.
     private func stream(_ response: HTTPStreamResponse, decoder: inout any ModelStreamDecoder,
-                        into continuation: AsyncThrowingStream<ModelEvent, Error>.Continuation) async throws -> StopReason {
+                        into pipe: EventPipe<ModelEvent>) async throws -> StopReason {
         defer { response.cancel() }
         var parser = ServerSentEventParser()
         var stop = StopReason.complete
-        func forward(_ events: [ModelEvent]) {
+        // Waits while the reader is behind, so the body is read no faster than events are taken.
+        func forward(_ events: [ModelEvent]) async throws {
             for event in events {
                 if case .finished(let reason) = event { stop = reason }
-                continuation.yield(event)
+                try await pipe.send(event)
             }
         }
         try await withTaskCancellationHandler {
@@ -221,11 +246,11 @@ public struct NetworkModelProvider: ModelProvider {
                 try Task.checkCancellation()
                 let events: [ServerSentEvent]
                 do { events = try parser.feed(chunk) } catch { throw ModelError.invalidResponse }
-                for event in events { forward(try decoder.decode(event)) }
+                for event in events { try await forward(try decoder.decode(event)) }
                 if decoder.isFinished { break }
             }
             try Task.checkCancellation()
-            forward(try decoder.finish())
+            try await forward(try decoder.finish())
         } onCancel: {
             response.cancel()
         }

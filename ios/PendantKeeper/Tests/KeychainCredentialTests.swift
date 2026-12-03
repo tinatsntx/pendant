@@ -45,6 +45,43 @@ final class KeychainCredentialTests: XCTestCase {
         XCTAssertEqual(try store.status(provider: provider, origin: home), KeyStatus.none)
     }
 
+    /// PR 18 round 3: every stored item is listed by its attributes, and narrowing reaches keys of
+    /// removed providers and keys saved for an origin the provider no longer uses.
+    func testReconcilingNarrowsEveryStoredKey() throws {
+        let dataProtection = [kSecUseDataProtectionKeychain as String: KeychainCredentialStore.KeychainValue(kCFBooleanTrue)]
+        let store = KeychainCredentialStore(service: "com.tinatsntx.pendantkeeper.tests.\(UUID().uuidString)",
+                                            addAttributes: dataProtection, searchAttributes: dataProtection)
+        defer { for provider in ["anthropic", "removed", "moved"] { try? store.remove(provider: provider) } }
+        let key = try XCTUnwrap(APIKey(syntheticKey))
+        XCTAssertEqual(try store.storedKeys(), [:])
+        try store.save(key, provider: "anthropic", origin: try XCTUnwrap(KeyOrigin("https://api.example.invalid")), accessibility: .whenUnlockedThisDeviceOnly)
+        try store.save(key, provider: "removed", origin: try XCTUnwrap(KeyOrigin("https://gone.example.invalid")), accessibility: .afterFirstUnlockThisDeviceOnly)
+        try store.save(key, provider: "moved", origin: try XCTUnwrap(KeyOrigin("https://old.example.invalid")), accessibility: .afterFirstUnlockThisDeviceOnly)
+        XCTAssertEqual(try store.storedKeys(), ["anthropic": .whenUnlockedThisDeviceOnly, "removed": .afterFirstUnlockThisDeviceOnly,
+                                                "moved": .afterFirstUnlockThisDeviceOnly])
+        let config = """
+            { "schema": 1, "providers": [
+              { "id": "apple", "kind": "apple-foundation-models", "name": "Apple", "models": [{ "id": "system", "context": 4096 }] },
+              { "id": "anthropic", "kind": "anthropic-messages", "name": "Cloud", "baseURL": "https://api.example.invalid", "auth": "x-api-key",
+                "models": [{ "id": "big", "context": 200000, "price": { "in": 2, "out": 10 } }] },
+              { "id": "moved", "kind": "openai-chat-completions", "name": "Moved", "baseURL": "https://new.example.invalid/v1",
+                "auth": "bearer", "models": [{ "id": "m", "context": 100000, "price": { "in": 1, "out": 1 } }] } ],
+              "routes": { "ask": ["anthropic/big", "moved/m", "apple/system"] } }
+            """
+        let catalog = try ModelCatalog.resolve(defaults: Data(config.utf8), user: nil)
+        let background: [Feature: FeaturePolicy] = [.ask: FeaturePolicy(allowCloud: true, allowOffDeviceInBackground: true)]
+        try store.reconcileAccessibility(catalog: catalog, policies: background)
+        XCTAssertEqual(try store.storedKeys(), ["anthropic": .afterFirstUnlockThisDeviceOnly, "removed": .whenUnlockedThisDeviceOnly,
+                                                "moved": .whenUnlockedThisDeviceOnly])
+        // On device first: the router never reaches the cloud, so its key is narrowed again.
+        let onDeviceFirst = try ModelCatalog.resolve(defaults: Data(config.utf8),
+                                                     user: Data(#"{ "schema": 1, "routes": { "ask": ["apple/system", "anthropic/big"] } }"#.utf8))
+        try store.reconcileAccessibility(catalog: onDeviceFirst, policies: background)
+        XCTAssertEqual(try store.storedKeys(), ["anthropic": .whenUnlockedThisDeviceOnly, "removed": .whenUnlockedThisDeviceOnly,
+                                                "moved": .whenUnlockedThisDeviceOnly])
+        XCTAssertEqual(try store.key(provider: "anthropic", origin: try XCTUnwrap(KeyOrigin("https://api.example.invalid"))), key)
+    }
+
     func testKeysAreNeverSynchronized() throws {
         let service = "com.tinatsntx.pendantkeeper.tests.\(UUID().uuidString)"
         let dataProtection = [kSecUseDataProtectionKeychain as String: KeychainCredentialStore.KeychainValue(kCFBooleanTrue)]

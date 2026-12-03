@@ -71,28 +71,23 @@ final class AIServices: Sendable {
                      monthlySpendUSD: await ledger.monthlySpend())
     }
 
-    /// A provider's key is readable after the first unlock only while a feature that allows background
-    /// use routes to that provider at a locality it allows; otherwise only while the iPhone is
-    /// unlocked (§4.4). Other providers' keys are never widened.
-    func keyAccessibility(for spec: ProviderSpec, catalog: ModelCatalog, policies: [Feature: FeaturePolicy]) -> KeyAccessibility {
-        catalog.keyAccessibility(for: spec.id, policies: policies)
+    /// A provider's key is readable after the first unlock only while the router could use that
+    /// provider for a background request: a feature allows background use and the provider's locality,
+    /// and no earlier entry on its route is closer to the phone. Otherwise only while the iPhone is
+    /// unlocked (§4.4). A provider this build has no adapter for is never widened, nor are other
+    /// providers' keys.
+    func keyAccessibility(for spec: ProviderSpec, registry: ModelRegistry, policies: [Feature: FeaturePolicy]) -> KeyAccessibility {
+        registry.keyAccessibility(for: spec.id, policies: policies)
     }
 
-    /// Gives every saved key the class its provider needs now, widening and narrowing both. Each key
-    /// is changed in place, so a Keychain failure keeps it as it was; the first failure is rethrown
-    /// after the other providers are done.
-    func updateKeyAccessibility(catalog: ModelCatalog, policies: [Feature: FeaturePolicy]) throws {
-        var firstError: Error?
-        for spec in catalog.providers where spec.requiresCredential {
-            guard let origin = spec.keyOrigin else { continue }
-            do {
-                try credentials.changeAccessibility(provider: spec.id, origin: origin,
-                                                    to: keyAccessibility(for: spec, catalog: catalog, policies: policies))
-            } catch {
-                if firstError == nil { firstError = error }
-            }
-        }
-        if let firstError { throw firstError }
+    /// Gives every stored key the class it needs now, widening and narrowing both
+    /// (`CredentialStore.reconcileAccessibility`). Every key in the Keychain is narrowed unless a
+    /// background-enabled feature can reach its provider at the origin it was saved for, so keys of
+    /// removed providers and keys left behind by an origin change are narrowed too. Each key is
+    /// changed in place, so a Keychain failure keeps it as it was; the first failure is rethrown after
+    /// the other keys are done.
+    func updateKeyAccessibility(registry: ModelRegistry, policies: [Feature: FeaturePolicy]) throws {
+        try credentials.reconcileAccessibility(registry: registry, policies: policies)
     }
 
     #if KEEPER_AI_NETWORK

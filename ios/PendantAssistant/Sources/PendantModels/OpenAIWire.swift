@@ -72,9 +72,14 @@ public enum OpenAIChatWire {
 
 /// Turns chat-completion chunks into model events. `[DONE]` ends the stream.
 public struct OpenAIStreamDecoder: ModelStreamDecoder {
-    private struct ToolCall: Sendable { var id = ""; var name = ""; var arguments = "" }
+    private struct ToolCall: Sendable {
+        var id = ""; var name = ""; var arguments = ""
+        var size: Int { WireLimits.size(id, name, arguments) }
+    }
 
     private var calls: [Int: ToolCall] = [:]
+    /// The size of every tool call still arriving, held within `WireLimits.maximumToolCallBytes`.
+    private var toolBytes = 0
     private var usage: TokenUsage?
     private var stopReason: StopReason?
     public private(set) var isFinished = false
@@ -103,7 +108,13 @@ public struct OpenAIStreamDecoder: ModelStreamDecoder {
                 if let id = call["id"]?.stringValue { current.id = id }
                 if let name = call["function"]?["name"]?.stringValue { current.name += name }
                 if let arguments = call["function"]?["arguments"]?.stringValue { current.arguments += arguments }
+                let total = toolBytes - (calls[index]?.size ?? 0) + current.size
+                guard total <= WireLimits.maximumToolCallBytes else {
+                    AILog.notice(.transport, "tool call too large")
+                    throw ModelError.responseTooLarge
+                }
                 calls[index] = current
+                toolBytes = total
             }
             if let reason = choice["finish_reason"]?.stringValue {
                 stopReason = Self.stopReason(reason)
@@ -130,7 +141,7 @@ public struct OpenAIStreamDecoder: ModelStreamDecoder {
     }
 
     private mutating func flushToolCalls() -> [ModelEvent] {
-        defer { calls.removeAll() }
+        defer { calls.removeAll(); toolBytes = 0 }
         return calls.keys.sorted().compactMap { index in
             let call = calls[index]!
             guard !call.name.isEmpty else { return nil }

@@ -15,7 +15,8 @@ public struct SessionOptions: Sendable {
     /// Tests install a URL protocol stub here. The app leaves it nil.
     public var protocolClasses: (@Sendable () -> [AnyClass])?
     /// The most body bytes held that the reader has not taken yet. A response that gets further ahead
-    /// of its reader fails, rather than filling memory.
+    /// of its reader fails with `ModelError.responseTooLarge` and is stopped, rather than filling
+    /// memory. The adapter reads the body only as fast as decoded events are taken (`EventPipe`).
     public var maximumBufferedBytes: Int
 
     public init(idleTimeout: TimeInterval = 60, totalTimeout: TimeInterval = 600,
@@ -227,7 +228,7 @@ final class StreamLoader: NSObject, URLSessionDataDelegate, @unchecked Sendable 
         // A reader this far behind fails the response instead of buffering without bound.
         guard buffer.arrived(data.count) else {
             AILog.notice(.transport, "response buffer full")
-            bodyContinuation?.finish(throwing: ModelError.invalidResponse)
+            bodyContinuation?.finish(throwing: ModelError.responseTooLarge)
             cancel()
             return
         }

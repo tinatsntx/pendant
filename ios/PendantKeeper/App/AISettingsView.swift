@@ -53,7 +53,7 @@ final class AISettingsModel {
         guard let registry else { return }
         // Routes and switches decide which keys background use needs; a config edit can change them.
         do {
-            try services.updateKeyAccessibility(catalog: registry.catalog, policies: policies)
+            try services.updateKeyAccessibility(registry: registry, policies: policies)
         } catch {
             problem = "Keys could not be updated for background use. \(error)"
         }
@@ -77,7 +77,7 @@ final class AISettingsModel {
     /// Saves a key for the provider's current endpoint: its scheme, host and port. The text field is
     /// cleared by the view whatever happens; the key is never shown again.
     func saveKey(_ text: String, for spec: ProviderSpec) async {
-        guard let services, let catalog else { return }
+        guard let services, let registry else { return }
         guard let key = APIKey(text) else {
             setupResult[spec.id] = "That does not look like a key: it is empty, too long, or has spaces or unusual characters."
             return
@@ -85,7 +85,7 @@ final class AISettingsModel {
         guard let origin = spec.keyOrigin else { return }
         do {
             try services.credentials.save(key, provider: spec.id, origin: origin,
-                                          accessibility: services.keyAccessibility(for: spec, catalog: catalog, policies: policies))
+                                          accessibility: services.keyAccessibility(for: spec, registry: registry, policies: policies))
             setupResult[spec.id] = "Key saved for \(origin)."
         } catch {
             setupResult[spec.id] = "The key was not saved. \(error)"
@@ -194,6 +194,7 @@ final class AISettingsModel {
             case .contextTooLong: return "The request was too long for the model."
             case .server(let status): return "The provider returned an error (HTTP \(status))."
             case .invalidResponse: return "The provider sent a reply Keeper could not read."
+            case .responseTooLarge: return "The reply was too large to hold, so Keeper stopped it."
             case .unavailable(let reason): return reason
             case .blocked(let refusal): return refusal.explanation + "."
             }

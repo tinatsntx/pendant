@@ -35,7 +35,7 @@ public enum AILog {
     /// A text-free error type for logs and the activity log.
     public enum ErrorKind: String, Sendable, Codable, Equatable {
         case notConfigured, unauthorized, rateLimited, overBudget, offline, contextTooLong, server
-        case invalidResponse, unavailable, blocked, cancelled, other
+        case invalidResponse, responseTooLarge, unavailable, blocked, cancelled, other
 
         public init(_ error: Error) {
             if error is CancellationError { self = .cancelled; return }
@@ -49,6 +49,7 @@ public enum AILog {
             case .contextTooLong: self = .contextTooLong
             case .server: self = .server
             case .invalidResponse: self = .invalidResponse
+            case .responseTooLarge: self = .responseTooLarge
             case .unavailable: self = .unavailable
             case .blocked: self = .blocked
             }

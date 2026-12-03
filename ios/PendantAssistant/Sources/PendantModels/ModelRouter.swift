@@ -236,24 +236,20 @@ public struct ModelRouter: Sendable {
 
     /// Sends `request` to the routed model. The router sets `model`, caps `maxOutputTokens` to the
     /// model's limit and merges the config's parameters under the request's own.
+    ///
+    /// The router reads from the model only as fast as its own reader takes events: at most
+    /// `StreamLimits.maximumQueuedEventBytes` of events wait for the reader (`EventPipe`), so a slow
+    /// screen holds the model's stream back instead of collecting its events in memory.
     public func stream(_ request: ModelRequest, context: RoutingContext) -> AsyncThrowingStream<RoutedEvent, Error> {
-        AsyncThrowingStream { continuation in
-            let task = Task {
-                do {
-                    let decision = await decide(context)
-                    try Task.checkCancellation()
-                    try await Self.run(request, context: context, decision: decision, into: continuation)
-                    continuation.finish()
-                } catch {
-                    continuation.finish(throwing: Task.isCancelled ? CancellationError() : error)
-                }
-            }
-            continuation.onTermination = { _ in task.cancel() }
+        EventPipe<RoutedEvent>.stream(limit: StreamLimits.maximumQueuedEventBytes, size: { $0.retainedBytes }) { pipe in
+            let decision = await decide(context)
+            try Task.checkCancellation()
+            try await Self.run(request, context: context, decision: decision, into: pipe)
         }
     }
 
     private static func run(_ template: ModelRequest, context: RoutingContext, decision: RouteDecision,
-                            into continuation: AsyncThrowingStream<RoutedEvent, Error>.Continuation) async throws {
+                            into pipe: EventPipe<RoutedEvent>) async throws {
         guard !decision.candidates.isEmpty else { throw RoutingError.noModel(decision.skipped) }
         var lastError: Error = RoutingError.noModel(decision.skipped)
         for candidate in decision.candidates {
@@ -267,30 +263,30 @@ public struct ModelRouter: Sendable {
             request.parameters = candidate.model.parameters.merging(template.parameters) { $1 }
             var pending: [ModelEvent] = []
             var committed = false
-            func commit() {
+            func commit() async throws {
                 guard !committed else { return }
                 committed = true
-                continuation.yield(.answeredBy(candidate.ref, candidate.locality))
-                for event in pending { continuation.yield(.event(event)) }
+                try await pipe.send(.answeredBy(candidate.ref, candidate.locality))
+                for event in pending { try await pipe.send(.event(event)) }
                 pending.removeAll()
             }
             do {
                 for try await event in candidate.adapter.send(request) {
                     if committed {
-                        continuation.yield(.event(event))
+                        try await pipe.send(.event(event))
                     } else {
                         pending.append(event)
                         // Usage may arrive first. Output or a finish commits to this model.
                         if case .usage = event { continue }
-                        commit()
+                        try await commit()
                     }
                 }
                 try Task.checkCancellation()
-                commit()
+                try await commit()
                 return
             } catch let error as ModelError where !committed {
                 // Fallback happens before the first token only, and only to the next, closer model.
-                continuation.yield(.fellBack(from: candidate.ref, error: error))
+                try await pipe.send(.fellBack(from: candidate.ref, error: error))
                 lastError = error
             }
         }

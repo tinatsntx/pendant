@@ -325,6 +325,9 @@ public enum ModelError: Error, Sendable, Equatable {
     case contextTooLong
     case server(status: Int)
     case invalidResponse
+    /// The response held more than Keeper keeps in memory for one request: a body far ahead of its
+    /// reader, or tool-call arguments past their cap. The request is stopped.
+    case responseTooLarge
     /// An on-device model that is not ready, not enabled or not supported on this device.
     case unavailable(String)
     /// The outbound gate or the usage ledger refused the request before anything was sent (§4.1, §4.3, §4.6).
