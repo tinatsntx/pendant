@@ -196,7 +196,13 @@ private struct ImmediateWork: ArchiveWork {
 }
 
 @MainActor private final class FakeBackground: KeeperBackgroundTask {
-    var remainingBackgroundTime: TimeInterval?
+    /// Successive readings as iOS's remaining time shrinks. Each read takes the next one before the fixed value.
+    var readings: [TimeInterval] = []
+    private var fixed: TimeInterval?
+    var remainingBackgroundTime: TimeInterval? {
+        get { readings.isEmpty ? fixed : readings.removeFirst() }
+        set { fixed = newValue }
+    }
     var expiration: (@MainActor () -> Void)?
     func begin(expiration: @escaping @MainActor () -> Void) { self.expiration = expiration }
     func end() { expiration = nil }
@@ -2328,6 +2334,156 @@ final class AutoSyncTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(KeeperRadioPower.poweredOff.problem, KeeperRadioPower.off)
         XCTAssertEqual(KeeperRadioPower.unsupported.problem, KeeperRadioPower.off)
         for transient in [KeeperRadioPower.unknown, .resetting, .poweredOn] { XCTAssertNil(transient.problem) }
+    }
+
+    /// Review finding (round 3): `didFailToConnect` dropped its error, so a system connection timeout before
+    /// the link was a failure. Only that code says the recorder never answered.
+    func testOnlyASystemConnectionTimeoutCountsAsUnreachable() async {
+        XCTAssertEqual(KeeperConnectFailure(domain: "CBErrorDomain", code: 6), .unreachable)
+        // unknown, notConnected, operationCancelled, peripheralDisconnected, connectionFailed, unknownDevice,
+        // peerRemovedPairingInformation, encryptionTimedOut, tooManyLEPairedDevices.
+        for code in [0, 3, 5, 7, 10, 12, 14, 15, 16] {
+            XCTAssertEqual(KeeperConnectFailure(domain: "CBErrorDomain", code: code), .problem, "CBError \(code)")
+        }
+        // ATT insufficient authentication and encryption, and the same number in another domain.
+        for code in [5, 6, 15] { XCTAssertEqual(KeeperConnectFailure(domain: "CBATTErrorDomain", code: code), .problem) }
+        XCTAssertEqual(KeeperConnectFailure(domain: nil, code: nil), .problem)
+    }
+
+    /// Review finding (round 3): a system connection timeout before `.linked` recorded a failure, scheduled a
+    /// five-minute retry, and held the recorder's return one second later.
+    func testSystemConnectionTimeoutBeforeTheLinkIsOutOfRange() async throws {
+        let services = AutomationSpy()
+        let h = try Harness(services: services)
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        h.engine.launch()
+        startSync(h, oldest: 1, newest: 1)
+        deliver(h, [1])
+        confirmStop(h)
+        h.clock.date += 1800
+        var completions: [Bool] = []
+        h.engine.backgroundRefresh { completions.append($0) }
+        h.radio.send(.found(device, "Synthetic"))
+        XCTAssertEqual(h.engine.phase, .connecting)
+        h.radio.send(.unreachable("The Pendant didn’t answer the connection request."))
+        XCTAssertEqual(h.engine.phase, .idle)
+        XCTAssertEqual(completions, [true])
+        XCTAssertEqual(h.engine.message, SyncEngine.notInRange)
+        XCTAssertEqual(services.state.failures, 0)
+        XCTAssertNil(services.state.retryAt)
+        XCTAssertEqual(services.state.lastUnreachable, h.clock.date)
+        XCTAssertEqual(h.radio.standing, device)
+        // One second later the standing connect completes. That is the recorder's return, and it syncs.
+        h.clock.date += 1
+        let lookups = h.radio.lookups.count
+        h.radio.onConnection?(device, .connected)
+        XCTAssertEqual(h.engine.phase, .finding)
+        XCTAssertEqual(h.radio.lookups.count, lookups + 1)
+    }
+
+    /// The reviewer's control: a pairing error before the link still backs off and holds the next connection.
+    /// A system timeout reported after the physical link is a real failure too.
+    func testPairingErrorAndPostLinkTimeoutStillBackOff() async throws {
+        let services = AutomationSpy()
+        let h = try Harness(services: services)
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        h.engine.launch()
+        startSync(h, oldest: 1, newest: 1)
+        deliver(h, [1])
+        confirmStop(h)
+        h.clock.date += 1800
+        var completions: [Bool] = []
+        h.engine.backgroundRefresh { completions.append($0) }
+        h.radio.send(.found(device, "Synthetic"))
+        h.radio.send(.failed("Could not connect to the Pendant. (Peer removed pairing information.)"))
+        XCTAssertEqual(h.engine.phase, .idle)
+        XCTAssertEqual(completions, [false])
+        XCTAssertEqual(services.state.failures, 1)
+        XCTAssertEqual(services.state.retryAt, h.clock.date + 300)
+        XCTAssertNil(services.state.lastUnreachable)
+        h.clock.date += 1
+        h.radio.onConnection?(device, .connected)
+        XCTAssertEqual(h.engine.phase, .idle)
+
+        h.clock.date = try XCTUnwrap(services.state.retryAt)
+        h.engine.wakeAutomatic(.refresh)
+        h.radio.send(.found(device, "Synthetic"))
+        h.radio.link()
+        h.radio.send(.unreachable("The Pendant didn’t answer the connection request."))
+        XCTAssertEqual(h.engine.phase, .idle)
+        XCTAssertEqual(services.state.failures, 2)
+        XCTAssertEqual(services.state.retryAt, h.clock.date + 600)
+        XCTAssertNil(services.state.lastUnreachable)
+    }
+
+    /// Review finding (round 3): on a cold restore of a connected recorder, an overlapping refresh replaced the
+    /// pending launch wake and its expiry cleared it, so the archive opened with zero lookups.
+    func testRefreshExpiryKeepsAColdRestoreWakeWhileTheArchiveOpens() async throws {
+        for link in [KeeperStandbyLink.adopted, .connected] {
+            let services = AutomationSpy()
+            let h = try unreachableHarness(services)
+            defer { try? FileManager.default.removeItem(at: h.root) }
+            h.close()
+            h.clock.date += 2
+            let store = SyncJournalStore(directory: h.archiveRoot.deletingLastPathComponent(), policy: TestFilePolicy())
+            let work = BufferedWork()
+            let radio = FakeRadio()
+            let root = h.archiveRoot
+            let engine = SyncEngine(radio: radio, store: store, library: nil, work: work, openArchive: { available in
+                try KeeperArchive(root: root, protectedDataAvailable: available, policy: TestFilePolicy())
+            }, scheduler: h.scheduler, automation: AutoSyncScheduler(services: services))
+            defer { engine.library?.archive.close() }
+            work.hold = true
+            engine.launch()
+            radio.onConnection?(device, link)
+            XCTAssertTrue(radio.lookups.isEmpty)
+            var completions: [Bool] = []
+            engine.backgroundRefresh { completions.append($0) }
+            engine.expireRefresh()
+            XCTAssertEqual(completions, [false])
+            XCTAssertTrue(radio.lookups.isEmpty)
+            work.drain()
+            XCTAssertEqual(radio.lookups, [device], "\(link)")
+            XCTAssertEqual(engine.phase, .finding, "\(link)")
+        }
+    }
+
+    /// Review finding (round 3): readings of 11.0001 s and then 10.9999 s let the first allow the attempt and the
+    /// second expire it before radio.find. The return was spent and lastCheck advanced with zero lookups.
+    func testOneBudgetReadingDecidesAndTimesTheReturnSearch() async throws {
+        let services = AutomationSpy()
+        let h = try unreachableHarness(services)
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        let missed = h.clock.date
+        h.clock.date += 3
+        let lookups = h.radio.lookups.count
+        h.background.readings = [11.0001, 10.9999]
+        h.radio.onConnection?(device, .connected)
+        XCTAssertEqual(h.radio.lookups.count, lookups + 1, "The return is spent only on a dispatched search")
+        XCTAssertEqual(h.engine.phase, .finding)
+        XCTAssertEqual(h.background.readings, [10.9999], "One reading per decision")
+        XCTAssertEqual(services.state.lastCheck, missed)
+        XCTAssertEqual(h.scheduler.live?.seconds ?? -1, 0.0001, accuracy: 1e-6, "The deadline uses the same reading")
+        // The search then runs out of background time before any link. That is a real out-of-range check.
+        h.scheduler.fire()
+        XCTAssertEqual(h.engine.phase, .idle)
+        XCTAssertEqual(services.state.lastUnreachable, h.clock.date)
+        XCTAssertEqual(services.state.failures, 0)
+
+        // A first reading below the reserve defers the wake without recording a check.
+        h.clock.date += 3
+        let deferred = h.radio.lookups.count
+        let checked = services.state.lastCheck
+        h.background.readings = [10.9999, 11.0001]
+        h.radio.onConnection?(device, .connected)
+        XCTAssertEqual(h.radio.lookups.count, deferred)
+        XCTAssertEqual(h.engine.phase, .idle)
+        XCTAssertEqual(services.state.lastCheck, checked)
+        XCTAssertNil(h.background.expiration)
+        // The next wake with time to search spends the saved return, even an interval wake before spacing.
+        h.engine.wakeAutomatic(.interval)
+        XCTAssertEqual(h.radio.lookups.count, deferred + 1)
+        XCTAssertEqual(h.engine.phase, .finding)
     }
 
     func testChargingAndOptionalDailyAudioSummaryCountOnlyNewAudio() async throws {

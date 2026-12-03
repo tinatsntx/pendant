@@ -37,6 +37,30 @@ extension KeeperWriteBoundary {
 enum KeeperRadioEvent {
     /// `linked` is the physical connection. `ready` follows once service discovery and notifications succeed.
     case found(UUID, String), linked, ready, payload(Data), invalidPayload(Data, String), wrote(KeeperCommand), statusWritten(UInt32), storageFreeWritten, disconnected(String?), failed(String)
+    /// The system ended a connect request before the physical link because the recorder never answered.
+    case unreachable(String)
+}
+
+/// Why the system ended a connect request before the physical link.
+enum KeeperConnectFailure: Equatable {
+    /// The recorder never answered, as when it is out of range. The same as a search that times out.
+    case unreachable
+    /// Anything range does not explain, such as pairing, encryption or an unknown error. It backs off.
+    case problem
+
+    /// `CBErrorDomain`. The SwiftPM build has no CoreBluetooth, so the domain is compared as text.
+    static let coreBluetoothDomain = "CBErrorDomain"
+    /// `CBError.Code.connectionTimeout`: the peer did not answer the connection request in time.
+    static let connectionTimeout = 6
+
+    /// Only `connectionTimeout` qualifies. It is the one code that says the peer never answered.
+    /// `connectionFailed` (10) and `peripheralDisconnected` (7) do not say why, so a fault could hide behind them.
+    /// Pairing and encryption codes are real problems: `peerRemovedPairingInformation` (14),
+    /// `encryptionTimedOut` (15) and `tooManyLEPairedDevices` (16). So are `unknownDevice` (12),
+    /// any other domain such as an ATT authorization error, and a missing error.
+    init(domain: String?, code: Int?) {
+        self = domain == Self.coreBluetoothDomain && code == Self.connectionTimeout ? .unreachable : .problem
+    }
 }
 
 /// How the standing connection to the saved recorder became ready.

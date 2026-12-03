@@ -354,7 +354,7 @@ final class KeeperBluetooth: NSObject, KeeperRadio, @preconcurrency CBCentralMan
     }
 
     func centralManager(_ central: CBCentralManager, didFailToConnect p: CBPeripheral, error: Error?) {
-        lost(p, central: central, failed: true)
+        lost(p, central: central, failed: true, error: error)
     }
 
     func centralManager(_ central: CBCentralManager, didDisconnectPeripheral p: CBPeripheral, error: Error?) {
@@ -366,7 +366,8 @@ final class KeeperBluetooth: NSObject, KeeperRadio, @preconcurrency CBCentralMan
         lost(p, central: central, failed: false, reconnecting: isReconnecting)
     }
 
-    private func lost(_ p: CBPeripheral, central: CBCentralManager, failed: Bool, reconnecting: Bool = false) {
+    private func lost(_ p: CBPeripheral, central: CBCentralManager, failed: Bool, error: Error? = nil,
+                      reconnecting: Bool = false) {
         guard central === self.central else { return }
         if draining === p {
             draining = nil
@@ -394,7 +395,13 @@ final class KeeperBluetooth: NSObject, KeeperRadio, @preconcurrency CBCentralMan
             retire()
             event?(.disconnected(nil))
         } else if failed && !closing {
-            event?(.failed("Could not connect to the Pendant."))
+            // Keep the reason: a connection timeout means the recorder never answered, which is not a fault.
+            let reason = error.map { $0 as NSError }
+            switch KeeperConnectFailure(domain: reason?.domain, code: reason?.code) {
+            case .unreachable: event?(.unreachable("The Pendant didn’t answer the connection request."))
+            case .problem:
+                event?(.failed("Could not connect to the Pendant." + (reason.map { " (\($0.localizedDescription))" } ?? "")))
+            }
         } else {
             event?(.disconnected(nil))
         }
