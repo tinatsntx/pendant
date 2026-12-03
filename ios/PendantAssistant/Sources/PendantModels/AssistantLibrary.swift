@@ -230,36 +230,46 @@ public struct AssistantLibrary: Sendable {
         return nil
     }
 
-    /// Why a settings file cannot be used, or nil when it can. Loading accepts what JSON allows and the
-    /// decoder reads (any Unicode encoding, any depth), except an object that names the same key twice,
-    /// which the decoder would silently collapse. Keys compare by Unicode scalar after escapes are
-    /// decoded, as the decoder compares them, so `é` and `é` are different keys. Editing is
-    /// stricter (`JSONSource`); a file Keeper loads but cannot edit is used and left as written.
+    /// Why a settings file cannot be used, or nil when it can. The decoder reads any JSON encoding and
+    /// depth, and the loaders report anything it cannot read. This adds the one check the decoder lacks:
+    /// an object that names the same key twice, which it would silently collapse to one value. Keys
+    /// compare by Unicode scalar after escapes are decoded, as the decoder compares them, so a
+    /// precomposed letter and the same letter followed by a combining mark are different keys. Editing
+    /// is stricter (`JSONSource`); a file Keeper loads but cannot edit is used and left as written.
     static func loadProblem(_ data: Data) -> String? {
-        guard (try? JSONSerialization.jsonObject(with: data)) is [String: Any] else { return "Not a JSON object." }
-        guard let text = decodedText(data) else { return "Its text encoding could not be checked for repeated keys." }
+        guard let text = decodedText(data) else { return "Its text encoding could not be read to check for repeated keys." }
         if let key = repeatedKey(in: text) { return "The key \"\(key)\" appears more than once in one object." }
         return nil
     }
 
-    /// The text of JSON bytes in the encodings JSON allows, honouring a byte-order mark.
-    private static func decodedText(_ data: Data) -> String? {
-        let bytes = [UInt8](data)
-        if bytes.starts(with: [0xEF, 0xBB, 0xBF]) { return String(bytes: bytes.dropFirst(3), encoding: .utf8) }
-        if bytes.starts(with: [0x00, 0x00, 0xFE, 0xFF]) || bytes.starts(with: [0xFF, 0xFE, 0x00, 0x00]) {
-            return String(data: data, encoding: .utf32)
+    /// The text of JSON bytes in the encodings JSON allows. A byte-order mark decides first. Without
+    /// one, JSON text starts with two ASCII characters, so the pattern of zero bytes in the first four
+    /// shows UTF-32 or UTF-16 and their byte order, and only then is the text read as UTF-8. Reading
+    /// UTF-8 first would accept UTF-16 text as UTF-8 with zero characters and misread its keys.
+    static func decodedText(_ data: Data) -> String? {
+        let b = [UInt8](data)
+        func has(_ prefix: [UInt8]) -> Bool { b.starts(with: prefix) }
+        func text(_ bytes: ArraySlice<UInt8>, _ encoding: String.Encoding) -> String? {
+            String(data: Data(bytes), encoding: encoding)
         }
-        if bytes.starts(with: [0xFE, 0xFF]) || bytes.starts(with: [0xFF, 0xFE]) { return String(data: data, encoding: .utf16) }
-        if let text = String(bytes: bytes, encoding: .utf8) { return text }
-        // No mark: JSON text starts with an ASCII character, so its zero bytes show the encoding.
-        guard bytes.count >= 4 else { return nil }
-        switch (bytes[0], bytes[1], bytes[2], bytes[3]) {
-        case (0, 0, 0, _): return String(data: data, encoding: .utf32BigEndian)
-        case (_, 0, 0, 0): return String(data: data, encoding: .utf32LittleEndian)
-        case (0, _, _, _): return String(data: data, encoding: .utf16BigEndian)
-        case (_, 0, _, _): return String(data: data, encoding: .utf16LittleEndian)
-        default: return nil
+        if has([0x00, 0x00, 0xFE, 0xFF]) { return text(b.dropFirst(4), .utf32BigEndian) }
+        if has([0xFF, 0xFE, 0x00, 0x00]) { return text(b.dropFirst(4), .utf32LittleEndian) }
+        if has([0xFE, 0xFF]) { return text(b.dropFirst(2), .utf16BigEndian) }
+        if has([0xFF, 0xFE]) { return text(b.dropFirst(2), .utf16LittleEndian) }
+        if has([0xEF, 0xBB, 0xBF]) { return text(b.dropFirst(3), .utf8) }
+        if b.count >= 4 {
+            switch (b[0], b[1], b[2], b[3]) {
+            case (0, 0, 0, let x) where x != 0: return text(b[...], .utf32BigEndian)
+            case (let x, 0, 0, 0) where x != 0: return text(b[...], .utf32LittleEndian)
+            case (0, let x, 0, let y) where x != 0 && y != 0: return text(b[...], .utf16BigEndian)
+            case (let x, 0, let y, 0) where x != 0 && y != 0: return text(b[...], .utf16LittleEndian)
+            default: break
+            }
+        } else if b.count >= 2 {
+            if b[0] == 0, b[1] != 0 { return text(b[...], .utf16BigEndian) }
+            if b[0] != 0, b[1] == 0 { return text(b[...], .utf16LittleEndian) }
         }
+        return text(b[...], .utf8)
     }
 
     /// The first key named twice in one object, in text the decoder already accepted. Iterative, so
