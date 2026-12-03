@@ -1,0 +1,53 @@
+{
+  "schema": 1,
+  "monthlyBudgetUSD": 10,
+  "providers": [
+    {
+      "id": "apple",
+      "kind": "apple-foundation-models",
+      "name": "Apple on device",
+      "models": [
+        { "id": "system", "name": "Apple on-device model", "context": 4096, "maxOutput": 1024, "json": "schema" }
+      ]
+    },
+    {
+      "id": "anthropic",
+      "kind": "anthropic-messages",
+      "name": "Claude",
+      "baseURL": "https://api.anthropic.com",
+      "auth": "x-api-key",
+      "headers": { "anthropic-version": "2023-06-01" },
+      "models": [
+        { "id": "claude-opus-5-5", "name": "Claude Opus 5.5", "context": 1000000, "maxOutput": 8192, "json": "schema",
+          "price": { "in": 4.00, "out": 20.00 } },
+        { "id": "claude-sonnet-5-5", "name": "Claude Sonnet 5.5", "context": 1000000, "maxOutput": 8192, "json": "schema",
+          "price": { "in": 2.00, "out": 10.00 } },
+        { "id": "claude-haiku-5-5", "name": "Claude Haiku 5.5", "context": 1000000, "maxOutput": 8192, "json": "schema",
+          "price": { "in": 0.10, "out": 0.50 } }
+      ]
+    },
+    {
+      "id": "openai",
+      "kind": "openai-chat-completions",
+      "name": "OpenAI",
+      "baseURL": "https://api.openai.com/v1",
+      "auth": "bearer",
+      "maxTokensField": "max_completion_tokens",
+      "discoverModels": true,
+      "models": []
+    },
+    {
+      "id": "mac",
+      "kind": "openai-chat-completions",
+      "name": "My Mac",
+      "baseURL": "http://my-mac.local:11434/v1",
+      "auth": "none",
+      "discoverModels": true,
+      "models": []
+    }
+  ],
+  "routes": {
+    "ask": ["anthropic/claude-sonnet-5-5", "apple/system"],
+    "suggestions": ["apple/system"]
+  }
+}

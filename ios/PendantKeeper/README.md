@@ -5,9 +5,9 @@ Pendant Keeper copies recordings from an already-paired Limitless Pendant to the
 - **Today** lists daily notes. Open a day for its summary and passages. Tap a passage to open its recording at the matching playback offset.
 - **Recordings** groups playable audio by day. Open a recording to play, seek, change speed, share audio or transcribe. Search a transcript to jump to a passage.
 - **Sync** shows automatic sync settings, transfer progress, the last result and outstanding page ranges.
-- **Archive** shows saved pages, evidence needing review, the transcription queue, speech model status on iOS 26, and the export to Files. **Diagnostics** shows recent journal events and the synthetic storage test.
+- **Archive** shows saved pages, evidence needing review, the transcription queue, speech model status on iOS 26, and the export to Files. **AI settings** lists the model providers and models from config, the preferred model and fallback order for Ask and Suggestions, and where text would go. In this version only Apple's on-device model can run and nothing leaves the iPhone. **Diagnostics** shows recent journal events and the synthetic storage test.
 
-Local raw pages, the ledger and the offload index in Application Support are eligible for iCloud device backup. Derived audio, transcripts, exports and the storage-freeing journal are excluded. Recognition runs on the iPhone. On iOS 26, tapping **Download speech model** asks Apple’s system service to install the language model. Viewing model status does not start the download.
+Local raw pages, the ledger, the offload index and `Assistant Library` (AI settings now; chats and kept suggestions later) in Application Support are eligible for iCloud device backup. Derived audio, transcripts, exports and the storage-freeing journal are excluded. Recognition runs on the iPhone. On iOS 26, tapping **Download speech model** asks Apple’s system service to install the language model. Viewing model status does not start the download.
 
 ## Install from Xcode
 

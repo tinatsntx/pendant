@@ -9,7 +9,7 @@ The plans and reviews behind it are in [`docs/`](docs/):
 - `claude-response-to-iris-round2.md`: Claude's round-2 response to Iris.
 - `limitless-web-app-map.md`: a map of the Limitless web app's screens, covering navigation and settings only.
 - `iphone-app-plan.md`: the plan for Codex to build the iPhone app, with gated milestones, copy-ready Codex prompts and Claude's Mac review checklist.
-- `keeper-ai-design.md`: the design for Keeper's translation, Ask chat, suggestions and pluggable model providers.
+- `keeper-ai-design.md`: the design for Keeper's translation, Ask chat, suggestions and pluggable model providers, with the owner's decisions. Phase 1a, the offline model layer, is in `ios/PendantAssistant`.
 
 ## `archive_verify.py`: check a Limitless data export before trusting it
 

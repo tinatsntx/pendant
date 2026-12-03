@@ -311,6 +311,29 @@
       isa = PBXBuildFile;
       fileRef = 00000000000000000000005E;
     };
+    000000000000000000000060 = {
+      isa = PBXFileReference;
+      lastKnownFileType = sourcecode.swift;
+      path = AISettingsView.swift;
+      sourceTree = "<group>";
+    };
+    000000000000000000000061 = {
+      isa = PBXBuildFile;
+      fileRef = 000000000000000000000060;
+    };
+    000000000000000000000062 = {
+      isa = XCLocalSwiftPackageReference;
+      relativePath = "../PendantAssistant";
+    };
+    000000000000000000000063 = {
+      isa = XCSwiftPackageProductDependency;
+      package = 000000000000000000000062;
+      productName = PendantModels;
+    };
+    000000000000000000000064 = {
+      isa = PBXBuildFile;
+      productRef = 000000000000000000000063;
+    };
     000000000000000000000001 = {
       isa = PBXFileReference;
       lastKnownFileType = sourcecode.swift;
@@ -381,6 +404,7 @@
         000000000000000000000C24,
         000000000000000000000C22,
         000000000000000000000C20,
+        000000000000000000000060,
       );
       path = App;
       sourceTree = "<group>";
@@ -477,6 +501,7 @@
         000000000000000000000C25,
         000000000000000000000C23,
         000000000000000000000C21,
+        000000000000000000000061,
       );
       runOnlyForDeploymentPostprocessing = 0;
     };
@@ -504,6 +529,7 @@
         000000000000000000000045,
         000000000000000000000046,
         000000000000000000000047,
+        000000000000000000000064,
       );
       runOnlyForDeploymentPostprocessing = 0;
     };
@@ -630,6 +656,7 @@
         000000000000000000000041,
         000000000000000000000042,
         000000000000000000000043,
+        000000000000000000000063,
       );
       productName = PendantKeeper;
       productReference = 000000000000000000000006;
@@ -786,6 +813,7 @@
         00000000000000000000000C,
         00000000000000000000003E,
         00000000000000000000003F,
+        000000000000000000000062,
       );
       productRefGroup = 00000000000000000000000A;
       projectDirPath = "";
