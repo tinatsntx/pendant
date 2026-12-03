@@ -77,7 +77,7 @@ enum KeeperStandbyLink: Equatable {
     /// A pending standby connect completed after this standby lost the link.
     case returned
     /// The system refused the standing connect for a reason range does not explain, such as pairing or
-    /// encryption. The radio leaves that connect down until the engine's retry has passed.
+    /// encryption. The engine records the refusal before the radio asks `KeeperStandbyStart` whether to reissue.
     case failed(String)
 }
 
@@ -87,8 +87,8 @@ enum KeeperStandbyLoss: Equatable {
     case awaitSystem
     /// Issue the standing connect again, starting after `delay` seconds when set.
     case reconnect(delay: Double?)
-    /// A real fault, such as pairing or encryption. Report it and do not reissue the connect. The same fault
-    /// would fail again at once, so `KeeperStandbyHold` keeps it down until the engine's backoff ends.
+    /// A real fault, such as pairing or encryption. Report it before anything is reissued. The same fault would
+    /// fail again at once, so `KeeperStandbyStart` decides whether the connect is reissued and when it may start.
     case report(String)
 
     /// A failed standing connect that only timed out starts its next request after this delay.
@@ -104,28 +104,34 @@ enum KeeperStandbyLoss: Equatable {
     }
 }
 
-/// Whether standby may issue its connect to the saved recorder. After a `report`, the system refused that connect
-/// for a real fault, and the same fault would fail again at once. The connect stays down while that fault's backoff
-/// is pending, even when Bluetooth powers back on or iOS restores the central. The first time the radio is reached
-/// after the retry, from a re-arm, power-on or restoration, it issues the connect again. That needs no background
-/// time, so the recorder's return can still wake Keeper when the wake that observed the retry was too short to search.
-struct KeeperStandbyHold: Equatable {
-    /// The last standing connect was refused and has not been reissued.
-    private(set) var refused = false
+/// When standby may start its connect to the saved recorder. The engine answers from its saved record of a
+/// standing connect that the system refused for a real fault, so a relaunched Keeper answers the same way.
+///
+/// After a refusal, the radio reissues the connect at once with a system start delay that runs to the retry.
+/// The pending request belongs to CoreBluetooth, so even if iOS grants Keeper no other execution, the recorder
+/// completing it after the retry wakes Keeper. A recorder that is in range and still refuses fails it once per
+/// backoff window, and that failure counts toward the backoff. If a refusal arrives before the retry, the system
+/// did not wait. A request issued again could repeat that fail-and-wake cycle, so the connect is `held`: it stays
+/// down until the retry, and the background refresh is requested for the retry instead.
+/// UNVERIFIED on hardware: iOS honoring a start delay of several minutes or hours for a suspended app.
+enum KeeperStandbyStart: Equatable {
+    /// No refused connect's retry is pending.
+    case now
+    /// Issue the connect, but the system must not start it for this many seconds.
+    case after(Double)
+    /// A refusal came before its retry. Leave the connect down until the retry has passed.
+    case held
 
-    /// The radio reported a real fault and left the standing connect down.
-    mutating func refuse() { refused = true }
+    /// The start delay for a standing connect that would otherwise use `delay`. A pending retry outlasts it.
+    func startDelay(_ delay: Double?) -> Double? {
+        guard case let .after(wait) = self else { return delay }
+        return max(wait, delay ?? 0)
+    }
 
-    /// A new standby, or an attempt's search, starts from a clean state.
-    mutating func reset() { refused = false }
-
-    /// Whether to issue the standing connect now. `backoff` is true while the engine's retry is still pending.
-    /// A held connect is released once that retry has passed.
-    mutating func mayConnect(backoff: Bool) -> Bool {
-        guard refused else { return true }
-        if backoff { return false }
-        refused = false
-        return true
+    /// After a refusal: the start delay to reissue the connect with, or nil to leave it down.
+    var reissueAfterRefusal: Double? {
+        guard case let .after(wait) = self else { return nil }
+        return wait
     }
 }
 
@@ -160,6 +166,14 @@ enum KeeperLinkAction {
         case .disconnecting: return .drain
         }
     }
+
+    /// `restarting`: Keeper cancelled this recorder's pending connect to issue its own, so a connecting state is
+    /// stale. `delayedStandby`: the pending connect is the standing one, which waits for a refused fault's retry.
+    /// An attempt must not wait for that, so it is restarted.
+    func adjusted(restarting: Bool, delayedStandby: Bool) -> Self {
+        if restarting { return self == .restartPending || self == .awaitConnection ? .connect : self }
+        return self == .awaitConnection && delayedStandby ? .restartPending : self
+    }
 }
 
 @MainActor
@@ -168,9 +182,11 @@ protocol KeeperRadio: AnyObject {
     /// Bluetooth is off, unauthorized or unsupported. A silent search then is not a recorder out of range.
     var unavailable: String? { get }
     /// Arm the standing connect to `id`, or retire it for nil. Re-arming the same recorder keeps its request.
-    /// `backoff` reports whether a real fault's retry is still pending. A connect that the system refused stays
-    /// down while it is, and is reissued on the first re-arm, power-on or restoration after it.
-    func standby(_ id: UUID?, backoff: @escaping () -> Bool, connected: @escaping (UUID, KeeperStandbyLink) -> Void)
+    /// `start` says when a standing connect may start after a refused fault. Every standing connect issued while a
+    /// retry is pending carries a start delay to it. A `held` connect is reissued on the first re-arm, power-on or
+    /// restoration after the retry.
+    func standby(_ id: UUID?, start: @escaping () -> KeeperStandbyStart,
+                 connected: @escaping (UUID, KeeperStandbyLink) -> Void)
     func find(previous: UUID?, fresh: Bool)
     func connect(_ id: UUID)
     func beginGeneration(_ generation: UUID)

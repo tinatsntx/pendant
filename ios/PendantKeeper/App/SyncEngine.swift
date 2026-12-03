@@ -480,7 +480,7 @@ final class SyncEngine {
         autoTimer?.cancel()
         autoTimer = nil
         let enabled = automation.state.enabled
-        automation.services.setRefreshEnabled(enabled)
+        automation.services.setRefreshEnabled(enabled, notBefore: automation.state.refusal?.until)
         automation.alert(.recovery, active: enabled && (recoveryNeeded || journalProblem != nil))
         automation.alert(.diskFull, active: enabled && diskFull)
         let id = armStandby()
@@ -501,9 +501,12 @@ final class SyncEngine {
         let pendingRecorder = freeing?.pendingScope.flatMap { UUID(uuidString: $0.device) }
         let original = recoveryNeeded ? journal.active?.peripheral : (pendingRecorder ?? pendant?.id)
         let id = automation.state.enabled && journalProblem == nil ? original : nil
-        radio.standby(id, backoff: { [weak self] in self?.backoffPending ?? false }) { [weak self] recorder, link in
+        radio.standby(id, start: { [weak self] in
+            guard let self, let automation = self.automation, let id else { return .now }
+            return automation.standbyStart(for: id, now: self.now())
+        }) { [weak self] recorder, link in
             guard let self, recorder == id else { return }
-            if case let .failed(reason) = link { self.standbyFailed(reason); return }
+            if case let .failed(reason) = link { self.standbyFailed(reason, recorder: recorder); return }
             // Re-arming after an unreachable attempt clears the radio's loss flag. A pending connect that then
             // completes is still the recorder's return, however soon, and the idle link gives no later wake.
             // A link that was already up when re-armed is not a return, so it cannot restart the attempt.
@@ -520,8 +523,8 @@ final class SyncEngine {
     }
 
     /// The timer, a refresh, launch, the foreground or any other wake that runs after the retry re-arms a standing
-    /// connect that a real fault left down, even when it has too little time to search. That pending connect needs
-    /// no background time, and the recorder completing it is the next wake. Before the retry the radio holds it.
+    /// connect that a repeated refusal left down, even when it has too little time to search. That pending connect
+    /// needs no background time, and the recorder completing it is the next wake. Before the retry it stays down.
     private func resumeStandbyAfterBackoff() {
         guard launched, !isBusy, activeFreeingJobs == 0, !maintainingStorage, let automation,
               automation.state.enabled, let retry = automation.state.retryAt, retry <= now() else { return }
@@ -529,13 +532,13 @@ final class SyncEngine {
     }
 
     /// A pairing, encryption or other real fault on the standing connect. It is not out of range: it backs off,
-    /// says why, and clears the not-in-range marker. The radio does not reissue that connect, and re-arming
-    /// standby for the same recorder leaves it down until the retry. The first wake after that reissues it.
-    private func standbyFailed(_ reason: String) {
+    /// says why, and clears the not-in-range marker. The saved refusal then tells the radio to reissue that
+    /// connect with a start delay to the retry, or to leave it down when it was refused again before the retry.
+    private func standbyFailed(_ reason: String, recorder: UUID) {
         guard let automation, automation.state.enabled, phase == .idle else { return }
         // Recovery instructions take precedence over a connection error.
         if !recoveryNeeded { message = reason }
-        automation.standbyFailed(now: now())
+        automation.standbyFailed(recorder: recorder, now: now())
         // Time the next check for the retry.
         configureAutomation()
     }
@@ -615,14 +618,21 @@ final class SyncEngine {
             self.diskFull = state == .faulted(.diskFull)
             if self.phase == .idle {
                 guard self.activeFreeingJobs == 0 else { return }
-                if self.reconciliationRequested && self.beginReconciliationIfReady() == .started {
-                    // As in `wake`, the search is dispatched with its grant, so the deferred wakes are spent on it.
-                    self.pendingWakes = []
-                    return
+                // One reading of the remaining time per callback. A deferral keeps the wakes for a later run.
+                var deferred = false
+                if self.reconciliationRequested {
+                    switch self.beginReconciliationIfReady() {
+                    case .started:
+                        // As in `wake`, the search is dispatched with its grant, so the deferred wakes are spent on it.
+                        self.pendingWakes = []
+                        return
+                    case .deferred: deferred = true
+                    case .unavailable: break
+                    }
                 }
                 self.startDueMaintenance()
                 if self.maintainingStorage { return }
-                if !self.pendingWakes.isEmpty, self.automaticArchiveReady {
+                if !deferred, !self.pendingWakes.isEmpty, self.automaticArchiveReady {
                     let wakes = self.pendingWakes
                     self.pendingWakes = []
                     self.wake(wakes)

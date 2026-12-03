@@ -96,6 +96,8 @@ final class IPhoneAutomation: KeeperAutomationServices {
     private let defaultsKey = "keeper.automatic-sync.v1"
     private let notifications = UNUserNotificationCenter.current()
     private var refreshQueued = false
+    /// The refused standing connect's retry that the queued refresh waits for, if any.
+    private var refreshRetry: Date?
     private var processingQueued = false
     private var permission: Task<Bool, Never>?
 
@@ -116,7 +118,8 @@ final class IPhoneAutomation: KeeperAutomationServices {
                 guard let task = task as? BGAppRefreshTask else { task.setTaskCompleted(success: false); return }
                 let completion = TaskCompletion(task)
                 self.refreshQueued = false
-                self.setRefreshEnabled(engine.automation?.state.enabled == true)
+                self.setRefreshEnabled(engine.automation?.state.enabled == true,
+                                       notBefore: engine.automation?.state.refusal?.until)
                 task.expirationHandler = {
                     // The scheduler uses the main queue for this task and its expiration.
                     MainActor.assumeIsolated {
@@ -172,18 +175,24 @@ final class IPhoneAutomation: KeeperAutomationServices {
         catch { NSLog("Keeper recording storage processing unavailable: %@", error.localizedDescription) }
     }
 
-    func setRefreshEnabled(_ enabled: Bool) {
-        if !enabled {
+    func setRefreshEnabled(_ enabled: Bool, notBefore: Date?) {
+        guard enabled else {
             BGTaskScheduler.shared.cancel(taskRequestWithIdentifier: refreshID)
             refreshQueued = false
-        } else if !refreshQueued {
-            let request = BGAppRefreshTaskRequest(identifier: refreshID)
-            request.earliestBeginDate = Date(timeIntervalSinceNow: 30 * 60)
-            do {
-                try BGTaskScheduler.shared.submit(request)
-                refreshQueued = true
-            } catch { NSLog("Keeper background refresh unavailable: %@", error.localizedDescription) }
+            refreshRetry = nil
+            return
         }
+        // A refused standing connect's retry replaces the queued request, which a relaunch would otherwise
+        // queue 30 minutes out. Opportunistic: iOS may run it much later, or not at all.
+        let retry = notBefore.flatMap { $0 > Date() ? $0 : nil }
+        guard !refreshQueued || (retry != nil && retry != refreshRetry) else { return }
+        let request = BGAppRefreshTaskRequest(identifier: refreshID)
+        request.earliestBeginDate = retry ?? Date(timeIntervalSinceNow: 30 * 60)
+        do {
+            try BGTaskScheduler.shared.submit(request)
+            refreshQueued = true
+            refreshRetry = retry
+        } catch { NSLog("Keeper background refresh unavailable: %@", error.localizedDescription) }
     }
 
     func scheduleProcessing() {

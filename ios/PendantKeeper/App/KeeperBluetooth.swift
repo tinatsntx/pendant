@@ -48,9 +48,12 @@ final class KeeperBluetooth: NSObject, KeeperRadio, @preconcurrency CBCentralMan
 
     private var watching: UUID?
     private var onConnection: ((UUID, KeeperStandbyLink) -> Void)?
-    /// A standing connect refused for a real fault stays down until `backoff` reports that its retry has passed.
-    private var hold = KeeperStandbyHold()
-    private var backoff: () -> Bool = { false }
+    /// When a standing connect may start, from the engine's saved record of a refused connect's retry.
+    private var start: () -> KeeperStandbyStart = { .now }
+    /// The standing connect is down because a refusal came before its retry.
+    private var held = false
+    /// An attempt promoted a standing connect that waits for a refused connect's retry. It restarts that request.
+    private var restartDelayed: UUID?
     private var returnedAfterLoss = false
     private var fresh = false
     private var draining: CBPeripheral?
@@ -68,17 +71,18 @@ final class KeeperBluetooth: NSObject, KeeperRadio, @preconcurrency CBCentralMan
 
     var unavailable: String? { central.flatMap { KeeperRadioPower($0.state).problem } }
 
-    func standby(_ id: UUID?, backoff: @escaping () -> Bool, connected: @escaping (UUID, KeeperStandbyLink) -> Void) {
+    func standby(_ id: UUID?, start: @escaping () -> KeeperStandbyStart,
+                 connected: @escaping (UUID, KeeperStandbyLink) -> Void) {
         guard let id else {
             if watching != nil || (event == nil && central != nil) { retire() }
             return
         }
         onConnection = connected
-        self.backoff = backoff
+        self.start = start
         if watching == id {
-            // Re-arming keeps a pending request. A refused one is reissued once its backoff has ended, whichever
-            // path observes that first, and needs no background time.
-            if hold.refused { locate() }
+            // Re-arming keeps a pending request. A held one is reissued once its retry has passed, whichever path
+            // observes that first, and needs no background time.
+            if held { locate() }
             return
         }
         watching = id
@@ -86,7 +90,7 @@ final class KeeperBluetooth: NSObject, KeeperRadio, @preconcurrency CBCentralMan
         returnedAfterLoss = false
         fresh = false
         closing = false
-        hold.reset()
+        held = false
         openForRestoration()
         locate()
     }
@@ -96,9 +100,11 @@ final class KeeperBluetooth: NSObject, KeeperRadio, @preconcurrency CBCentralMan
         // searches with a new delegate generation so late callbacks cannot enter the session.
         let promote = previous != nil && watching == previous
         if !promote && (target != nil || closing || !candidates.isEmpty) { retire() }
+        // A promoted standing connect that still waits for a refused connect's retry would hold this attempt.
+        restartDelayed = promote && start() != .now ? previous : nil
         watching = nil
         onConnection = nil
-        hold.reset()
+        held = false
         self.fresh = fresh
         resumeID = previous
         closing = false
@@ -136,8 +142,12 @@ final class KeeperBluetooth: NSObject, KeeperRadio, @preconcurrency CBCentralMan
     private func locate() {
         guard let central, central.state == .poweredOn, target == nil, draining == nil, !closing,
               watching != nil || event != nil else { return }
-        // Power-on, restoration and re-arming all arrive here. None reissues a refused standing connect early.
-        if watching != nil, !hold.mayConnect(backoff: backoff()) { return }
+        // Power-on, restoration and re-arming all arrive here. None starts a refused standing connect early: a
+        // connect issued below waits for the retry, and a held one stays down until it.
+        if watching != nil {
+            held = start() == .held
+            if held { return }
+        }
         if let id = resumeID {
             if let p = restored.removeValue(forKey: id) ?? central.retrievePeripherals(withIdentifiers: [id]).first {
                 found(p)
@@ -186,17 +196,15 @@ final class KeeperBluetooth: NSObject, KeeperRadio, @preconcurrency CBCentralMan
         inboundBytes = 0
         target = p
         p.delegate = self
-        var action = linkAction(p)
-        if restartingPending == id {
-            restartingPending = nil
-            if action == .restartPending { action = .connect }
-        }
+        let restarting = restartingPending == id
+        if restarting { restartingPending = nil }
+        let action = linkAction(p).adjusted(restarting: restarting, delayedStandby: restartDelayed == id)
+        restartDelayed = nil
         switch action {
         case .adopt: linkConnected(p, adopted: true)
         case .awaitConnection: break // The restored/standing connect is already pending.
         case .connect:
-            let options = watching == p.identifier ? [CBConnectPeripheralOptionEnableAutoReconnect: true] : nil
-            central.connect(p, options: options)
+            central.connect(p, options: watching == p.identifier ? standingOptions(delay: nil) : nil)
         case .restartPending:
             // Cancelling a pending connect need not produce a disconnect callback.
             // A new central also fences off any late failure from the old request.
@@ -337,10 +345,19 @@ final class KeeperBluetooth: NSObject, KeeperRadio, @preconcurrency CBCentralMan
         }, clear: clear)
     }
 
+    /// Leave a pending connection in CoreBluetooth even when this process is suspended. While a refused
+    /// connect's retry is pending, the system itself must not start it before the retry.
+    private func standingOptions(delay: Double?) -> [String: Any] {
+        var options: [String: Any] = [CBConnectPeripheralOptionEnableAutoReconnect: true]
+        if let delay = start().startDelay(delay) { options[CBConnectPeripheralOptionStartDelayKey] = delay }
+        return options
+    }
+
     func retire() {
         closing = true
         watching = nil
         onConnection = nil
+        restartDelayed = nil
         if let central, central.state == .poweredOn {
             central.stopScan()
             if let p = draining ?? target { central.cancelPeripheralConnection(p) }
@@ -348,7 +365,7 @@ final class KeeperBluetooth: NSObject, KeeperRadio, @preconcurrency CBCentralMan
         draining = nil
         restartingPending = nil
         restored = [:]
-        hold.reset()
+        held = false
         central?.delegate = nil
         clear()
         candidates = [:]
@@ -403,15 +420,23 @@ final class KeeperBluetooth: NSObject, KeeperRadio, @preconcurrency CBCentralMan
             case .reconnect(let delay):
                 target = p
                 p.delegate = self
-                // Leave a pending connection in CoreBluetooth even when this process is suspended.
-                var options: [String: Any] = [CBConnectPeripheralOptionEnableAutoReconnect: true]
-                if let delay { options[CBConnectPeripheralOptionStartDelayKey] = delay }
-                central.connect(p, options: options)
+                central.connect(p, options: standingOptions(delay: delay))
             case .report(let detail):
-                // No reissue: a pairing or encryption fault would fail again at once. The engine backs off in
-                // this callback, and the hold keeps the connect down until that retry has passed.
-                hold.refuse()
+                // A pairing or encryption fault would fail again at once. The engine records it and its retry in
+                // this callback, which may also re-arm or retire standby.
                 onConnection?(p.identifier, .failed(detail))
+                guard watching == p.identifier, target == nil, !closing, central === self.central,
+                      central.state == .poweredOn else { return }
+                if let wait = start().reissueAfterRefusal {
+                    // Reissued at once, but the system starts it only at the retry. That pending request, not this
+                    // process, wakes Keeper when the recorder answers it.
+                    target = p
+                    p.delegate = self
+                    central.connect(p, options: standingOptions(delay: wait))
+                } else {
+                    // Refused again before its retry, so the system did not wait. Down until the retry.
+                    held = true
+                }
             }
         } else if reconnecting {
             // A promoted standby may still have system reconnect enabled. Fence off

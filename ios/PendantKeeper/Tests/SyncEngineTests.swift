@@ -54,33 +54,44 @@ private final class FakeRadio: KeeperRadio {
     /// A settled Bluetooth problem, as the adapter reports it.
     var unavailable: String?
     private(set) var freshLookups: [Bool] = []
-    /// The adapter's hold on a standing connect that the system refused, and the engine's backoff it consults.
-    private(set) var standingHold = KeeperStandbyHold()
-    private(set) var standingBackoff: () -> Bool = { false }
-    /// Refused standing connects that a re-arm or power-on issued again.
-    private(set) var standingReissues = 0
-    func standby(_ id: UUID?, backoff: @escaping () -> Bool, connected: @escaping (UUID, KeeperStandbyLink) -> Void) {
-        if id != standing { standingHold.reset() }
+    /// The engine's answer to when a standing connect may start, which the adapter consults.
+    private(set) var standingStart: () -> KeeperStandbyStart = { .now }
+    /// The adapter left the standing connect down because a refusal came before its retry.
+    private(set) var standingHeld = false
+    /// Standing connects the adapter issued after a refusal, a power-on or a held re-arm, by system start delay.
+    private(set) var standingConnects: [Double?] = []
+    /// An attempt's search ended the adapter's standby, so the next arm is a new one.
+    private var searchedSinceArm = false
+    func standby(_ id: UUID?, start: @escaping () -> KeeperStandbyStart,
+                 connected: @escaping (UUID, KeeperStandbyLink) -> Void) {
+        let fresh = id != standing || searchedSinceArm
+        searchedSinceArm = false
         standing = id
-        standingBackoff = backoff
+        standingStart = start
         onConnection = connected
-        if id != nil { reissueHeldStanding() }
+        guard id != nil else { standingHeld = false; return }
+        // A new arm runs the adapter's locate, which leaves a held connect down. Its first connect is not recorded.
+        if fresh { standingHeld = start() == .held } else if standingHeld { locateStanding() }
     }
-    /// The adapter's `.report`: the system refused the standing connect for a real fault, so it stays down.
+    /// The adapter's `.report`: the engine records the refusal in the callback. The adapter then reissues the
+    /// connect with a start delay to the retry, or leaves it down.
     func refuseStanding(_ reason: String) {
-        standingHold.refuse()
         onConnection?(device, .failed(reason))
+        guard standing == device else { return }
+        if let wait = standingStart().reissueAfterRefusal { standingConnects.append(wait) } else { standingHeld = true }
     }
     /// Bluetooth powered back on, which runs the adapter's locate for the standing recorder.
-    func poweredOnWhileStanding() { reissueHeldStanding() }
-    private func reissueHeldStanding() {
-        guard standingHold.refused else { return }
-        if standingHold.mayConnect(backoff: standingBackoff()) { standingReissues += 1 }
+    func poweredOnWhileStanding() { locateStanding() }
+    private func locateStanding() {
+        guard standing != nil else { return }
+        standingHeld = standingStart() == .held
+        if !standingHeld { standingConnects.append(standingStart().startDelay(nil)) }
     }
     func find(previous: UUID?, fresh: Bool) {
         lookups.append(previous)
         freshLookups.append(fresh)
-        standingHold.reset()
+        standingHeld = false
+        searchedSinceArm = true
         adoptRestored(wanted: previous, fresh: fresh)
     }
     func connect(_ id: UUID) { connects.append(id); connecting = true }
@@ -99,7 +110,7 @@ private final class FakeRadio: KeeperRadio {
     }
     func retire() {
         retirements += 1
-        standingHold.reset()
+        standingHeld = false
         clear()
     }
     private func clear() {
@@ -236,13 +247,15 @@ private final class AutomationSpy: KeeperAutomationServices {
     var permissionRequests = 0
     var chargingRequests = 0
     var refreshEnabled = false
+    /// The last lower bound for the background refresh: a refused standing connect's retry.
+    var refreshNotBefore: Date?
     var summaries: [Int?] = []
 
     func load() -> AutoSyncScheduler.State { state }
     func save(_ state: AutoSyncScheduler.State) { self.state = state }
     func requestNotifications() { permissionRequests += 1 }
     func notify(_ alert: AutoSyncScheduler.Alert) { notifications.append(alert) }
-    func setRefreshEnabled(_ enabled: Bool) { refreshEnabled = enabled }
+    func setRefreshEnabled(_ enabled: Bool, notBefore: Date?) { refreshEnabled = enabled; refreshNotBefore = notBefore }
     func scheduleProcessing() { chargingRequests += 1 }
     func dailySummary(minutes: Int?, day: Date) { summaries.append(minutes) }
 }
@@ -2450,26 +2463,87 @@ final class AutoSyncTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(services.state.retryAt, h.clock.date + 1200)
     }
 
-    /// Review finding (PR 11, P3): turning Bluetooth off and on during a pairing backoff reissued the refused
-    /// standing connect with 299 s of the retry left. Power-on, restoration and a re-arm all pass this gate.
-    func testStandbyHoldKeepsARefusedConnectDownUntilTheRetry() async {
-        var hold = KeeperStandbyHold()
-        XCTAssertTrue(hold.mayConnect(backoff: true), "A connect that was never refused is not held")
-        hold.refuse()
-        XCTAssertFalse(hold.mayConnect(backoff: true), "Power-on during the backoff")
-        XCTAssertFalse(hold.mayConnect(backoff: true), "Restoration or a re-arm during the backoff")
-        XCTAssertTrue(hold.refused)
-        XCTAssertTrue(hold.mayConnect(backoff: false), "The first path after the retry reissues it")
-        XCTAssertFalse(hold.refused)
-        XCTAssertTrue(hold.mayConnect(backoff: true), "Once reissued, the request is not held again")
-        hold.refuse()
-        hold.reset()
-        XCTAssertTrue(hold.mayConnect(backoff: true), "A new standby or an attempt's search starts clean")
+    /// Review finding (PR 11 round 3, P2/P3): when the standing connect may start after a refused fault. The
+    /// refusal is saved with its retry. A connect issued before the retry waits for it, a refusal before the retry
+    /// holds the connect, only the refused recorder is affected, and an ordinary failure leaves standby free.
+    func testStandbyStartWaitsForARefusedConnectsRetryAndHoldsAfterAnEarlyRefusal() async {
+        let services = AutomationSpy()
+        services.state.enabled = true
+        services.state.qualified = true
+        services.state.requestedPermission = true
+        let auto = AutoSyncScheduler(services: services)
+        let t0 = Date(timeIntervalSince1970: 1_796_083_200)
+        let other = UUID()
+        XCTAssertEqual(auto.standbyStart(for: device, now: t0), .now, "Nothing refused")
+        auto.standbyFailed(recorder: device, now: t0)
+        XCTAssertEqual(services.state.failures, 1)
+        XCTAssertEqual(services.state.retryAt, t0 + 300)
+        XCTAssertTrue(services.refreshEnabled)
+        XCTAssertEqual(services.refreshNotBefore, t0 + 300, "The background refresh is requested for the retry")
+        XCTAssertEqual(auto.standbyStart(for: device, now: t0), .after(300))
+        XCTAssertEqual(auto.standbyStart(for: device, now: t0 + 1), .after(299), "Power-on or a relaunch waits the rest")
+        XCTAssertEqual(auto.standbyStart(for: other, now: t0 + 1), .now, "Only the refused recorder")
+        // Refused again before the retry: the system did not wait. Held, not counted and no alert, however often.
+        for second in 1...5 {
+            auto.standbyFailed(recorder: device, now: t0 + Double(second))
+            XCTAssertEqual(auto.standbyStart(for: device, now: t0 + Double(second)), .held)
+        }
+        XCTAssertEqual(services.state.failures, 1)
+        XCTAssertEqual(services.state.retryAt, t0 + 300)
+        XCTAssertTrue(services.notifications.isEmpty)
+        XCTAssertEqual(auto.standbyStart(for: device, now: t0 + 299.9), .held)
+        XCTAssertEqual(auto.standbyStart(for: device, now: t0 + 300), .now, "Released at the retry")
+        // A refusal at the retry counts and starts the next, longer window.
+        auto.standbyFailed(recorder: device, now: t0 + 300)
+        XCTAssertEqual(services.state.failures, 2)
+        XCTAssertEqual(auto.standbyStart(for: device, now: t0 + 300), .after(600))
+        XCTAssertEqual(services.refreshNotBefore, t0 + 900)
+        // The recorder answering clears it.
+        auto.deferredForNewPages(now: t0 + 301)
+        XCTAssertEqual(auto.standbyStart(for: device, now: t0 + 301), .now)
+        // A refusal while an ordinary failure's retry is pending is not counted, but its connect waits for that retry.
+        auto.failed(now: t0 + 400)
+        let ordinary = try? XCTUnwrap(services.state.retryAt)
+        XCTAssertEqual(auto.standbyStart(for: device, now: t0 + 401), .now, "An ordinary failure leaves standby free")
+        let failures = services.state.failures
+        auto.standbyFailed(recorder: device, now: t0 + 401)
+        XCTAssertEqual(services.state.failures, failures)
+        XCTAssertEqual(auto.standbyStart(for: device, now: t0 + 401), ordinary.map { KeeperStandbyStart.after($0.timeIntervalSince(t0 + 401)) })
+        auto.setEnabled(false)
+        XCTAssertEqual(auto.standbyStart(for: device, now: t0 + 401), .now, "Off: no standby to hold")
+
+        XCTAssertEqual(KeeperStandbyStart.after(300).startDelay(5), 300)
+        XCTAssertEqual(KeeperStandbyStart.after(3).startDelay(5), 5)
+        XCTAssertEqual(KeeperStandbyStart.after(3).startDelay(nil), 3)
+        XCTAssertEqual(KeeperStandbyStart.now.startDelay(5), 5)
+        XCTAssertNil(KeeperStandbyStart.now.startDelay(nil))
+        XCTAssertEqual(KeeperStandbyStart.after(12).reissueAfterRefusal, 12)
+        XCTAssertNil(KeeperStandbyStart.held.reissueAfterRefusal)
+        XCTAssertNil(KeeperStandbyStart.now.reissueAfterRefusal)
     }
 
-    /// Review finding (PR 11, P3): Bluetooth power-on reissued the refused standing connect with 299 s of its
-    /// pairing backoff left. Power-on, the foreground and a refresh before the retry all leave it down.
-    func testRefusedStandingConnectStaysDownUntilTheRetry() async throws {
+    /// An attempt that promotes a standing connect still waiting for a refused fault's retry restarts it, so the
+    /// owner's Sync now is not held until the retry. A restart never waits on the cancelled request.
+    func testAnAttemptRestartsAStandingConnectThatWaitsForARefusedRetry() async {
+        XCTAssertEqual(KeeperLinkAction.awaitConnection.adjusted(restarting: false, delayedStandby: true), .restartPending)
+        XCTAssertEqual(KeeperLinkAction.awaitConnection.adjusted(restarting: false, delayedStandby: false), .awaitConnection)
+        XCTAssertEqual(KeeperLinkAction.awaitConnection.adjusted(restarting: true, delayedStandby: false), .connect,
+                       "A cancelled request's stale connecting state")
+        XCTAssertEqual(KeeperLinkAction.restartPending.adjusted(restarting: true, delayedStandby: true), .connect)
+        XCTAssertEqual(KeeperLinkAction.restartPending.adjusted(restarting: false, delayedStandby: true), .restartPending)
+        for action in [KeeperLinkAction.adopt, .drain, .ignore, .connect] {
+            for restarting in [false, true] {
+                for delayed in [false, true] {
+                    XCTAssertEqual(action.adjusted(restarting: restarting, delayedStandby: delayed), action)
+                }
+            }
+        }
+    }
+
+    /// Review finding (PR 11 round 3, P2): after a refused connect, no pending request was left with CoreBluetooth,
+    /// so if iOS granted Keeper no timer or refresh, expiry alone could not reissue it. The connect is now reissued
+    /// at once with a start delay to the retry. That system-owned request is the recorder's way back.
+    func testARefusedStandingConnectIsLeftWithTheSystemToStartAtTheRetry() async throws {
         let services = AutomationSpy()
         let h = try unreachableHarness(services)
         defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
@@ -2477,28 +2551,88 @@ final class AutoSyncTests: XCTestCase, @unchecked Sendable {
         h.radio.refuseStanding(KeeperConnectFailure.message("Peer removed pairing information."))
         let retry = try XCTUnwrap(services.state.retryAt)
         XCTAssertEqual(retry, h.clock.date + 300)
-        XCTAssertTrue(h.radio.standingHold.refused)
+        XCTAssertEqual(h.radio.standingConnects, [300], "Reissued at once, for the system to start at the retry")
+        XCTAssertFalse(h.radio.standingHeld)
+        XCTAssertEqual(services.refreshNotBefore, retry, "The refresh is also requested for the retry")
+        XCTAssertEqual(h.engine.phase, .idle)
+
+        // iOS grants nothing more: no timer, no refresh. An hour after the retry the recorder answers that request.
+        let lookups = h.radio.lookups.count
+        h.clock.date = retry + 3600
+        h.background.remainingBackgroundTime = 30
+        h.radio.onConnection?(device, .returned)
+        XCTAssertEqual(h.engine.phase, .finding)
+        XCTAssertEqual(h.radio.lookups.count, lookups + 1)
+        XCTAssertEqual(h.radio.freshLookups.last, false)
+    }
+
+    /// Review finding (PR 11 round 3, P2): with the connect reissued at once, a recorder that keeps refusing could
+    /// fail and wake Keeper in a loop if iOS started the request early. A refusal before the retry holds the connect
+    /// instead. It does not count, alert, search or reissue, and power-on and re-arms leave it down.
+    func testARefusalBeforeTheRetryHoldsTheConnectInsteadOfLooping() async throws {
+        let services = AutomationSpy()
+        let h = try unreachableHarness(services)
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        services.state.requestedPermission = true
+        let reason = KeeperConnectFailure.message("Peer removed pairing information.")
+        h.clock.date += 5
+        h.radio.refuseStanding(reason)
+        let retry = try XCTUnwrap(services.state.retryAt)
+        XCTAssertEqual(h.radio.standingConnects, [300])
+        let lookups = h.radio.lookups.count
+        for _ in 0..<5 {
+            h.clock.date += 1
+            h.radio.refuseStanding(reason)
+            XCTAssertTrue(h.radio.standingHeld)
+        }
+        XCTAssertEqual(h.radio.standingConnects, [300], "Not reissued again before the retry")
+        XCTAssertEqual(services.state.failures, 1)
+        XCTAssertEqual(services.state.retryAt, retry)
+        XCTAssertFalse(services.notifications.contains(.failures))
+        XCTAssertEqual(services.refreshNotBefore, retry)
+        XCTAssertEqual(h.engine.phase, .idle)
+        XCTAssertEqual(h.engine.message, reason)
+        h.radio.poweredOnWhileStanding()
+        h.engine.wakeAutomatic(.foreground)
+        h.engine.backgroundRefresh { _ in }
+        h.radio.onConnection?(device, .returned)
+        XCTAssertTrue(h.radio.standingHeld)
+        XCTAssertEqual(h.radio.standingConnects, [300])
+        XCTAssertEqual(h.radio.lookups.count, lookups)
+        XCTAssertEqual(h.engine.phase, .idle)
+    }
+
+    /// Review finding (PR 11, P3, revised in round 3): Bluetooth power-on reissued the refused standing connect
+    /// with 299 s of its pairing backoff left. A connect issued then still waits for the retry, and the foreground
+    /// and a refresh before the retry keep the pending request.
+    func testRefusedStandingConnectNeverStartsBeforeTheRetry() async throws {
+        let services = AutomationSpy()
+        let h = try unreachableHarness(services)
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        h.clock.date += 5
+        h.radio.refuseStanding(KeeperConnectFailure.message("Peer removed pairing information."))
+        let retry = try XCTUnwrap(services.state.retryAt)
+        XCTAssertEqual(retry, h.clock.date + 300)
         let lookups = h.radio.lookups.count
         h.clock.date = retry - 299
         h.radio.poweredOnWhileStanding()
-        XCTAssertTrue(h.radio.standingHold.refused, "Bluetooth returning during the backoff")
+        XCTAssertEqual(h.radio.standingConnects, [300, 299], "Bluetooth returning during the backoff")
         h.clock.date = retry - 1
         h.engine.wakeAutomatic(.foreground)
         var outcomes: [Bool] = []
         h.engine.backgroundRefresh { outcomes.append($0) }
         XCTAssertEqual(outcomes, [true])
-        h.radio.poweredOnWhileStanding()
-        XCTAssertTrue(h.radio.standingHold.refused)
-        XCTAssertEqual(h.radio.standingReissues, 0)
+        XCTAssertEqual(h.radio.standingConnects, [300, 299], "A re-arm keeps the pending request")
+        XCTAssertFalse(h.radio.standingHeld)
         XCTAssertEqual(h.radio.lookups.count, lookups)
         XCTAssertEqual(h.engine.phase, .idle)
     }
 
-    /// Review finding (PR 11, P2): after a pairing fault left the standing connect down, the retry fired with 12 s
-    /// of background time. The attempt was deferred, the connect stayed down and no timer was live, so the
-    /// recorder's return could not wake Keeper. Whichever path observes the retry now reissues the connect,
-    /// whether or not it can search.
-    func testRefusedStandingConnectIsReissuedByWhicheverWakeFollowsTheRetry() async throws {
+    /// Review finding (PR 11, P2): after a refusal left the standing connect down, the retry fired with 12 s of
+    /// background time. The attempt was deferred, the connect stayed down and no timer was live, so the recorder's
+    /// return could not wake Keeper. A connect is now down only when held after an early refusal. Whichever path
+    /// observes the retry reissues it, whether or not it can search.
+    func testHeldStandingConnectIsReissuedByWhicheverWakeFollowsTheRetry() async throws {
         let reason = KeeperConnectFailure.message("Peer removed pairing information.")
         for path in ["timer", "refresh", "foreground", "power-on"] {
             let services = AutomationSpy()
@@ -2508,8 +2642,11 @@ final class AutoSyncTests: XCTestCase, @unchecked Sendable {
             h.radio.refuseStanding(reason)
             let retry = try XCTUnwrap(services.state.retryAt)
             XCTAssertEqual(retry, h.clock.date + 300)
-            XCTAssertTrue(h.radio.standingHold.refused)
-            XCTAssertEqual(h.scheduler.live?.seconds, 300, path)
+            h.clock.date += 1
+            h.radio.refuseStanding(reason)
+            XCTAssertTrue(h.radio.standingHeld)
+            XCTAssertEqual(h.radio.standingConnects, [300], path)
+            XCTAssertNotNil(h.scheduler.live, path)
             let lookups = h.radio.lookups.count
 
             // The retry is observed with too little time to search.
@@ -2521,8 +2658,8 @@ final class AutoSyncTests: XCTestCase, @unchecked Sendable {
             case "foreground": h.engine.wakeAutomatic(.foreground)
             default: h.radio.poweredOnWhileStanding()
             }
-            XCTAssertEqual(h.radio.standingReissues, 1, "\(path) reissues the standing connect")
-            XCTAssertFalse(h.radio.standingHold.refused, path)
+            XCTAssertEqual(h.radio.standingConnects, [300, nil], "\(path) reissues the standing connect")
+            XCTAssertFalse(h.radio.standingHeld, path)
             XCTAssertEqual(h.radio.lookups.count, lookups, "\(path): 12 s leaves no time to search")
             XCTAssertEqual(h.engine.phase, .idle)
             XCTAssertEqual(h.radio.standing, device)
@@ -2534,6 +2671,61 @@ final class AutoSyncTests: XCTestCase, @unchecked Sendable {
             XCTAssertEqual(h.engine.phase, .finding, path)
             XCTAssertEqual(h.radio.lookups.count, lookups + 1, path)
             XCTAssertEqual(h.radio.freshLookups.last, false)
+        }
+    }
+
+    /// Review finding (PR 11 round 3, P3): a relaunch restored the retry but not the refusal, so a new engine and
+    /// adapter issued an immediate connect with 299 s left. The refusal is saved with the scheduler state. An
+    /// ordinary failure still leaves standby free, and state saved before the refusal existed decodes.
+    func testARelaunchHonorsASavedRefusalButNotAnOrdinaryFailure() async throws {
+        let reason = KeeperConnectFailure.message("Peer removed pairing information.")
+        for refusals in [0, 1, 2] {
+            let services = AutomationSpy()
+            let h = try unreachableHarness(services)
+            defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+            h.clock.date += 5
+            // No refusal: an ordinary attempt's failure, which leaves the standing connect free.
+            if refusals == 0 { h.engine.automation?.failed(now: h.clock.date) }
+            for _ in 0..<refusals { h.radio.refuseStanding(reason) }
+            let retry = try XCTUnwrap(services.state.retryAt)
+            h.clock.date = retry - 299
+            let saved = try JSONEncoder().encode(services.state)
+            let relaunched = AutomationSpy()
+            relaunched.state = try JSONDecoder().decode(AutoSyncScheduler.State.self, from: saved)
+            let radio = FakeRadio()
+            let engine = SyncEngine(radio: radio, store: SyncJournalStore(directory: h.archiveRoot.deletingLastPathComponent(),
+                                                                         policy: TestFilePolicy()),
+                                    library: h.engine.library, work: ImmediateWork(), background: FakeBackground(),
+                                    scheduler: h.scheduler, automation: AutoSyncScheduler(services: relaunched))
+            engine.launch()
+            XCTAssertEqual(radio.standing, device, "\(refusals)")
+            XCTAssertEqual(engine.phase, .idle)
+            XCTAssertTrue(radio.lookups.isEmpty)
+            XCTAssertEqual(relaunched.state.failures, 1)
+            switch refusals {
+            case 0:
+                XCTAssertEqual(radio.standingStart(), .now, "An ordinary failure leaves standby free")
+                XCTAssertNil(relaunched.refreshNotBefore)
+            case 1:
+                XCTAssertEqual(radio.standingStart(), .after(299), "The relaunched connect waits for the saved retry")
+                XCTAssertEqual(relaunched.refreshNotBefore, retry, "Not 30 minutes out")
+            default:
+                XCTAssertEqual(radio.standingStart(), .held, "Refused before the retry: still held after a relaunch")
+                XCTAssertEqual(relaunched.refreshNotBefore, retry)
+            }
+            radio.poweredOnWhileStanding()
+            XCTAssertEqual(radio.standingConnects, refusals == 2 ? [] : [refusals == 1 ? 299 : nil])
+
+            // State saved before the refusal existed decodes, as no refusal.
+            var object = try XCTUnwrap(JSONSerialization.jsonObject(with: saved) as? [String: Any])
+            object.removeValue(forKey: "refusal")
+            let legacy = try JSONDecoder().decode(AutoSyncScheduler.State.self,
+                                                  from: JSONSerialization.data(withJSONObject: object))
+            let legacyServices = AutomationSpy()
+            legacyServices.state = legacy
+            XCTAssertEqual(legacy.retryAt, retry)
+            XCTAssertEqual(legacy.failures, 1)
+            XCTAssertEqual(AutoSyncScheduler(services: legacyServices).standbyStart(for: device, now: h.clock.date), .now)
         }
     }
 
@@ -3321,6 +3513,43 @@ final class StorageSyncIntegrationTests: XCTestCase, @unchecked Sendable {
             }
             XCTAssertEqual(h.radio.lookups.count, searches + 1, "viaSummary \(viaSummary): one search for one wake")
             XCTAssertEqual(h.engine.phase, .idle)
+        }
+    }
+
+    /// Review finding (PR 11 round 3, P3): when archive readiness deferred the pending reconciliation, the same
+    /// callback went on to `wake` with the deferred refresh and read the remaining time again. Readings of 12 s then
+    /// 11 s were both consumed, and readings of 12 s then 30 s started a search in that callback. The deferral is
+    /// handled once, and the wake is kept for the next run with enough time.
+    func testArchiveReadinessReadsADeferredReconciliationGrantOnce() async throws {
+        for readings: [TimeInterval] in [[12, 11, 10], [12, 30, 30]] {
+            let f = try StorageSyncFixture()
+            let h = f.h
+            defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+            try await f.initialSync()
+            let request = try await f.reachPrewrite(oldest: 1, trial: true)
+            h.radio.send(.statusWritten(request))
+            f.reply(oldest: 1)
+            try await f.until("pending request") { h.engine.storagePending }
+            h.radio.drop()
+            try await f.until("relinquished connection") { h.engine.canSync || h.engine.phase == .finding }
+            if h.engine.phase == .finding { h.engine.backgroundTimeExpiring() }
+            h.clock.date += 301
+            let searches = h.radio.lookups.count
+            h.background.remainingBackgroundTime = 12
+            h.engine.backgroundRefresh { _ in }
+            XCTAssertEqual(h.radio.lookups.count, searches)
+            h.background.readings = readings
+            h.engine.refreshSummary()
+            XCTAssertEqual(h.background.readings, Array(readings.dropFirst()), "\(readings): one reading per callback")
+            XCTAssertEqual(h.radio.lookups.count, searches, "\(readings): the callback that deferred starts no search")
+            XCTAssertEqual(h.engine.phase, .idle)
+            // The kept wake checks the pending request on the next run with enough time.
+            h.background.readings = []
+            h.background.remainingBackgroundTime = 30
+            h.engine.wakeAutomatic(.interval)
+            XCTAssertEqual(h.radio.lookups.count, searches + 1, "\(readings)")
+            XCTAssertEqual(h.radio.freshLookups.last, true, "A reconciliation search")
+            XCTAssertEqual(h.engine.message, "Checking the previous storage-free request…")
         }
     }
 }

@@ -9,7 +9,10 @@ protocol KeeperAutomationServices: AnyObject {
     func save(_ state: AutoSyncScheduler.State)
     func requestNotifications()
     func notify(_ alert: AutoSyncScheduler.Alert)
-    func setRefreshEnabled(_ enabled: Bool)
+    /// Keep a background refresh requested, or cancel it. `notBefore` is a refused standing connect's retry. A
+    /// request is resubmitted to begin no earlier than that, so iOS can still run Keeper when the connect may be
+    /// reissued. iOS treats it only as a lower bound and may run the refresh much later or not at all.
+    func setRefreshEnabled(_ enabled: Bool, notBefore: Date?)
     func scheduleProcessing()
     func dailySummary(minutes: Int?, day: Date)
 }
@@ -20,6 +23,15 @@ final class AutoSyncScheduler {
     enum Trigger: CaseIterable { case launch, foreground, reconnect, refresh, interval, unlock }
     enum Decision: Equatable { case start, wait, busy, recovery, diskFull }
     enum Alert: String, Codable { case storage75, storage90, recovery, diskFull, failures }
+
+    /// A standing connect that the system refused for a real fault, saved so that a relaunch honors its retry.
+    struct StandbyRefusal: Codable, Equatable {
+        var recorder: UUID
+        /// The retry. No standing connect to `recorder` may start before it.
+        var until: Date
+        /// Refusals after the counted one and before `until`. Any means the system did not wait for the retry.
+        var early: Int
+    }
 
     struct State: Codable {
         var enabled = false
@@ -36,6 +48,8 @@ final class AutoSyncScheduler {
         var retryAt: Date?
         /// The last automatic attempt that could not reach the recorder, cleared once it is reached.
         var lastUnreachable: Date?
+        /// Absent in state saved before it existed, which decodes as no refusal.
+        var refusal: StandbyRefusal?
         var alerts: Set<Alert> = []
         var audioDay: Date?
         var audioSeconds: Double = 0
@@ -69,7 +83,7 @@ final class AutoSyncScheduler {
     func setEnabled(_ value: Bool) {
         guard state.qualified else { return }
         state.enabled = value
-        services.setRefreshEnabled(value)
+        services.setRefreshEnabled(value, notBefore: state.refusal?.until)
     }
 
     func setDailyEnabled(_ value: Bool, now: Date) {
@@ -148,6 +162,7 @@ final class AutoSyncScheduler {
         next.failures = 0
         next.retryAt = nil
         next.lastUnreachable = nil
+        next.refusal = nil
         next.alerts.remove(.failures)
         if !automatic && !next.qualified {
             next.qualified = true
@@ -170,15 +185,32 @@ final class AutoSyncScheduler {
         alert(.failures, active: next.failures > 3)
     }
 
-    /// The standing connect hit a fault that range does not explain, such as pairing. It counts as a failure, but
-    /// only once per backoff window. The radio leaves that connect down until the next attempt, and the attempt
-    /// waits for the retry. A fault after that attempt, while its retry is pending, adds no further delay.
-    func standbyFailed(now: Date) {
-        if let retry = state.retryAt, retry > now {
-            if state.lastUnreachable != nil { state.lastUnreachable = nil }
-            return
+    /// The standing connect to `recorder` hit a fault that range does not explain, such as pairing. It counts as a
+    /// failure, but only once per backoff window: a refusal while a retry is pending adds no delay and no alert.
+    /// The refusal is saved with that retry, and `standbyStart` then keeps the connect from starting before it.
+    /// The background refresh is requested for the retry too.
+    func standbyFailed(recorder: UUID, now: Date) {
+        var next = state
+        if let retry = next.retryAt, retry > now {
+            let prior = next.refusal.flatMap { $0.recorder == recorder && $0.until == retry ? $0.early : nil }
+            next.refusal = StandbyRefusal(recorder: recorder, until: retry, early: prior.map { $0 + 1 } ?? 0)
+            next.lastUnreachable = nil
+            state = next
+        } else {
+            failed(now: now)
+            guard let retry = state.retryAt else { return }
+            state.refusal = StandbyRefusal(recorder: recorder, until: retry, early: 0)
         }
-        failed(now: now)
+        if state.enabled { services.setRefreshEnabled(true, notBefore: state.refusal?.until) }
+    }
+
+    /// When the standing connect to `recorder` may start. Only a saved refusal of that recorder holds it, so an
+    /// ordinary attempt's failure leaves standby free to wait for the recorder.
+    func standbyStart(for recorder: UUID, now: Date) -> KeeperStandbyStart {
+        guard state.enabled, let refusal = state.refusal, refusal.recorder == recorder, refusal.until > now else {
+            return .now
+        }
+        return refusal.early == 0 ? .after(refusal.until.timeIntervalSince(now)) : .held
     }
 
     func deferredForNewPages(now: Date) {
@@ -186,6 +218,8 @@ final class AutoSyncScheduler {
         next.lastCheck = now
         if let retry = next.retryAt, retry <= now { next.retryAt = nil }
         next.lastUnreachable = nil
+        // The recorder answered, so no refusal stands.
+        next.refusal = nil
         state = next
     }
 
