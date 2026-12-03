@@ -150,7 +150,7 @@ public final class KeeperArchive: @unchecked Sendable {
 
     func remaining(in saved: OutstandingWindow) throws -> [PageGap] {
         try checkReady()
-        // After a kill, only attribute ledger pages to a window with a matching recorder and session.
+        // Witnesses bind a page from an older session to the sync that delivered it, even across a kill.
         var covered: [UInt32] = []
         let witnessRoot = witnesses(for: saved.id)
         for witness in try contents(witnessRoot) {
@@ -161,7 +161,10 @@ public final class KeeperArchive: @unchecked Sendable {
             guard saved.gaps.contains(where: { ($0.first...$0.last).contains(key.index) }), let entry = known[key] else { continue }
             if try covers(entry) { covered.append(key.index) }
         }
-        for (key, entry) in known where key.device == saved.peripheral.uuidString && key.session == saved.window.session
+        // Page indices count up across recording sessions on one recorder, so a verified primary from that
+        // recorder covers its index in any saved window, whatever session the window's status named. A page from
+        // a later session than the window's status was recorded after that window and cannot fill its gap.
+        for (key, entry) in known where key.device == saved.peripheral.uuidString && key.session <= saved.window.session
             && saved.gaps.contains(where: { ($0.first...$0.last).contains(key.index) }) {
             if try covers(entry) { covered.append(key.index) }
         }
@@ -204,9 +207,11 @@ public final class KeeperArchive: @unchecked Sendable {
         guard indexed else { throw KeeperArchiveError.notIndexed }
         guard canCapture else { throw KeeperArchiveError.unavailable(String(describing: archive.state)) }
         guard let page = Self.validPage(bytes), let index = page.index, let session = page.session else {
-            let hint = (try? FlashPage.trialIndex(of: bytes)) ?? FlashPage.trialIndexCandidates(of: bytes).first
-            try preserve(bytes, index: hint ?? 0, conflict: false)
-            return .unverified(hint)
+            // Only a unique index identifies the page for progress, early stopping and the stall timer.
+            // An envelope naming several candidates still files its evidence under the first one.
+            let unique = try? FlashPage.trialIndex(of: bytes)
+            try preserve(bytes, index: unique ?? FlashPage.trialIndexCandidates(of: bytes).first ?? 0, conflict: false)
+            return .unverified(unique)
         }
         let key = Key(device: device.uuidString, session: session, index: index)
         let hash = Self.hash(bytes)

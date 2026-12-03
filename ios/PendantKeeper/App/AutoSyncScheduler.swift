@@ -133,7 +133,12 @@ final class AutoSyncScheduler {
     func recentlyVerified(_ snapshot: TrialStorageSnapshot, recorder: UUID, now: Date) -> Bool {
         guard let verified = state.lastVerified, now >= verified, now.timeIntervalSince(verified) < 600,
               state.verifiedRecorder == recorder, let old = state.verifiedSnapshot else { return false }
+        // The occupied-slot count is part of the range: the same bounds with one more occupied slot mean the
+        // open newest page was sealed and still needs copying. Every saved snapshot carries free and total
+        // pages (TrialStorageSnapshot has encoded them since automatic sync began), so nothing decodes without
+        // a count; any difference in either one is a change.
         return old.oldest == snapshot.oldest && old.newest == snapshot.newest && old.session == snapshot.session
+            && old.freePages == snapshot.freePages && old.totalPages == snapshot.totalPages
     }
 
     func succeeded(automatic: Bool, snapshot: TrialStorageSnapshot, recorder: UUID, now: Date, skipped: Bool) {

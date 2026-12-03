@@ -180,6 +180,9 @@ final class SyncEngine {
     private var stopStatusRequest: UInt32?
     private var statusRejection = ""
     private var stopReason: String?
+    /// The batch stopped because every required index arrived but some only as unverified evidence.
+    /// A valid copy arriving before OFF supersedes that evidence when the sync finishes.
+    private var stoppedForUnverified = false
     private var receivedIndices = Set<UInt32>()
     /// Every in-window index the Pendant delivered, including pages kept only as evidence.
     private var deliveredIndices = Set<UInt32>()
@@ -191,6 +194,21 @@ final class SyncEngine {
 
     static let idleHint = "Close the Limitless app, keep the Pendant near this iPhone, then tap Sync now."
     static let notInRange = "Pendant not in range. Automatic sync resumes when it reconnects."
+
+    /// A status whose occupied-slot count fits neither the open nor the inclusive reading of its bounds.
+    /// Such a sync never counts as complete or empty, so it cannot qualify or advance automatic sync.
+    /// An automatic attempt counts it as an ordinary failure: the exponential backoff spares the battery while
+    /// the contradiction lasts, and the failures alert after four in a row tells the owner automatic sync is
+    /// not verifying anything. One transient contradiction costs a five-minute retry and no alert.
+    static func contradictoryStatus(oldest: Int64, newest: Int64, occupied: UInt64) -> String {
+        "The Pendant reported pages \(oldest)–\(newest) with \(occupied.formatted()) occupied "
+            + (occupied == 1 ? "slot" : "slots") + ". Those don't agree, so this sync can't be confirmed complete."
+    }
+
+    static func unverifiedDelivery(_ kept: Int) -> String {
+        "The Pendant sent every page, but \(kept.formatted()) could not be verified. "
+            + "Their bytes are kept for review; tap Sync now to try again."
+    }
 
     init(radio: any KeeperRadio, store: SyncJournalStore, library: KeeperArchive?, libraryProblem: String? = nil,
          work: any ArchiveWork = SerialArchiveWork(), protectedDataAvailable: Bool = true,
@@ -1136,6 +1154,13 @@ final class SyncEngine {
             end("Checked the Pendant. Its recently synced page range is unchanged.")
             return
         }
+        // The parser guarantees free <= total. Reversed or wrapped bounds are empty only with no occupied slot.
+        let occupied = snapshot.totalPages - snapshot.freePages
+        if snapshot.isEmpty && occupied > 0 {
+            end(Self.contradictoryStatus(oldest: Int64(snapshot.oldest), newest: snapshot.newest, occupied: occupied)
+                + " Nothing was downloaded. Saved pages are kept; tap Sync now to try again.")
+            return
+        }
         let state = snapshot.isEmpty ? nil : try StorageState(snapshot: snapshot)
         guard let state, SyncWindow(state).count > 0 else {
             verified = true
@@ -1173,6 +1198,7 @@ final class SyncEngine {
         receivedIndices = []
         deliveredIndices = []
         stopReason = nil
+        stoppedForUnverified = false
         progress = Progress(window: window, started: now())
         phase = .receiving
         message = "Downloading \(window.count.formatted()) pages…"
@@ -1266,6 +1292,7 @@ final class SyncEngine {
                 stopBatch(reason: reason)
             } else {
                 stopReason = reason
+                stoppedForUnverified = false
             }
             return
         }
@@ -1273,9 +1300,8 @@ final class SyncEngine {
         if current.received == current.window.count {
             stopBatch(reason: nil)
         } else if current.delivered == current.window.count {
-            let kept = current.window.count - current.received
-            stopBatch(reason: "The Pendant sent every page, but \(kept.formatted()) could not be verified. "
-                + "Their bytes are kept for review; tap Sync now to try again.")
+            stopBatch(reason: Self.unverifiedDelivery(current.window.count - current.received))
+            stoppedForUnverified = phase == .stopping
         } else if current.received > previousCount || delivering {
             arm(timing.stall) { [weak self] in
                 self?.stopBatch(reason: "The Pendant stopped sending pages. Tap Sync now to continue; saved pages are kept.")
@@ -1369,8 +1395,15 @@ final class SyncEngine {
         let covered = receivedIndices.sorted()
         let missingRanges = current.window.stored.map { $0.removing(covered) } ?? []
         let missing = missingRanges.reduce(0) { $0 + $1.count }
-        let complete = stopReason == nil && missing == 0
-        var result = outcome(for: record, result: complete ? .complete : .incomplete, note: stopReason ?? "")
+        // Every required index was delivered. Count only those still lacking a verified copy now.
+        if stoppedForUnverified { stopReason = missing == 0 ? nil : Self.unverifiedDelivery(missing) }
+        let window = current.window
+        let contradiction = window.agreesWithOccupiedSlots ? nil
+            : Self.contradictoryStatus(oldest: Int64(window.oldest), newest: Int64(window.newest),
+                                       occupied: window.totalPages &- window.freePages) + " Pages it sent are saved."
+        let complete = stopReason == nil && missing == 0 && contradiction == nil
+        let note = [stopReason, contradiction].compactMap { $0 }.joined(separator: " ")
+        var result = outcome(for: record, result: complete ? .complete : .incomplete, note: note)
         result.received = current.received
         result.newPages = current.newPages
         result.replayed = current.replayed
@@ -1386,9 +1419,15 @@ final class SyncEngine {
         if verified { maintenanceDue = true }
         lastOutcome = result
         outstanding = journal.outstanding ?? []
+        // The journal clears saved windows of this status's session. Windows saved under an earlier session
+        // (a recording started since) are checked against the archive, which knows each page's own session.
+        if archiveReady, reserved == nil, outstanding.contains(where: { $0.window.session != record.window?.session }) {
+            reconcileHistory()
+        }
         var text = complete
             ? "Synced. \(current.newPages.formatted()) new pages saved; \(current.replayed.formatted()) were already archived."
-            : (stopReason ?? "The sync ended early.") + " \(missing.formatted()) of \(current.window.count.formatted()) pages still to download."
+            : stopReason == nil && missing == 0 ? note
+            : (note.isEmpty ? "The sync ended early." : note) + " \(missing.formatted()) of \(current.window.count.formatted()) pages still to download."
         if current.conflicts > 0 {
             text += " \(current.conflicts) page(s) differed from the archived copy and were kept separately for review."
         }

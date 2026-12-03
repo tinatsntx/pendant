@@ -11,6 +11,8 @@ private struct RealPage {
     var packets = 30
     var boundary: Boundary?
     var boundaryRecord = Wire.integer(9, 1)
+    /// A valid start marker beside whatever `boundary` adds.
+    var startMarker = false
     var statusChunks = true
     var numFrames = false
 
@@ -23,7 +25,7 @@ private struct RealPage {
             // Real pages omit offset zero and can carry a time offset of -1.
             chunk(i == 0 ? nil : (i == 1 ? UInt64.max : UInt64(i * 20)),
                   record(Wire.bytes(4, packet) + (numFrames ? Wire.integer(11, 1) : Data())))
-            if boundary == .start, i == 3 { chunk(UInt64(i * 20 + 1), record(Wire.integer(8, 1))) }
+            if boundary == .start || startMarker, i == 3 { chunk(UInt64(i * 20 + 1), record(Wire.integer(8, 1))) }
         }
         if statusChunks {
             chunk(262, Wire.bytes(8, Wire.bytes(1, Data(repeating: 1, count: 15))))
@@ -90,6 +92,36 @@ final class RecordingBoundaryTests: XCTestCase {
         }
         let truncated = RealPage(boundary: .stop).bytes.dropLast()
         XCTAssertEqual(FlashPage(storageBuffer: Data(truncated)).classification, .malformed)
+    }
+
+    /// Review of 0a697b7: a valid start marker followed by a corrupt stop record that carries a packet. The packet
+    /// was salvaged and the page passed as a boundary page. Flags are now checked before any salvage.
+    func testCorruptStopRecordBesideAPacketIsMalformedNotSalvaged() {
+        let packet = Data([0xb8]) + Data(repeating: 0, count: 38)
+        let corrupt: [(String, Data)] = [
+            ("field 9 as bytes shaped like a packet", Wire.bytes(9, packet)),
+            ("flag value 2 beside a packet", Wire.integer(9, 2) + Wire.bytes(4, packet)),
+            ("duplicate flag beside a packet", Wire.integer(9, 1) + Wire.integer(9, 1) + Wire.bytes(4, packet)),
+            // pendant-cli flash_page.proto:32-35 never pairs a flag with packets; real pages keep them apart.
+            ("stop flag beside a packet", Wire.integer(9, 1) + Wire.bytes(4, packet)),
+            ("start flag beside a packet", Wire.integer(8, 1) + Wire.bytes(4, packet) + Wire.integer(11, 1)),
+            ("false flag beside a packet", Wire.integer(9, 0) + Wire.bytes(4, packet)),
+        ]
+        for (name, record) in corrupt {
+            let raw = RealPage(boundary: .stop, boundaryRecord: record, startMarker: true).bytes
+            for page in [FlashPage(storageBuffer: raw), FlashPage.trialPage(storageBuffer: raw)] {
+                XCTAssertEqual(page.classification, .malformed, name)
+                XCTAssertFalse(page.didStopRecording, name)
+                XCTAssertEqual(page.frames.count, 30, "\(name): the corrupt record's packet was salvaged")
+            }
+        }
+        // The well-formed pair: a start marker and a stop record holding both flags once each.
+        for record in [Wire.integer(9, 1), Wire.integer(8, 0) + Wire.integer(9, 1)] {
+            let page = FlashPage(storageBuffer: RealPage(boundary: .stop, boundaryRecord: record, startMarker: true).bytes)
+            XCTAssertEqual(page.classification, .unverified)
+            XCTAssertTrue(page.didStartRecording && page.didStopRecording)
+            XCTAssertEqual(page.frames.count, 30)
+        }
     }
 
     func testArchivedBoundaryPageCannotEnterAnAckBoundary() throws {

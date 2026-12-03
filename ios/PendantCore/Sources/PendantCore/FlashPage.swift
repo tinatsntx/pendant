@@ -70,14 +70,22 @@ public struct FlashPage {
                     if !audioFields.complete { failed = true }
                     // pendant-cli at the revision above, proto/flash_page.proto:32-35:
                     // did_start_recording = 8, did_stop_recording = 9 (bool).
-                    for flag in audioFields.fields where flag.type == 0 && flag.value == 1 {
-                        if flag.number == 8 { didStartRecording = true }
-                        if flag.number == 9 { didStopRecording = true }
-                    }
-                    // A record holding only these flags is a recording boundary, not a missing packet.
-                    // Real pages put it beside ordinary packets as the first or last chunk of a recording.
-                    // UNVERIFIED for ACK: the boundary keeps its page out of the narrow `.audio` schema.
-                    if audioFields.complete, Self.isRecordingBoundary(audioFields.fields) {
+                    // Boundary flags are checked before any packet salvage. A record either holds packets and
+                    // no flag, or holds only flags 8 and/or 9, each once, as varint 0 or 1. The pinned schema
+                    // does not say a flag may share a record with packets, and real pages put each flag in a
+                    // record of its own. Any other use of 8 or 9 is malformed, and the page is preserved as is.
+                    if audioFields.fields.contains(where: { $0.number == 8 || $0.number == 9 }) {
+                        guard audioFields.complete, Self.isRecordingBoundary(audioFields.fields) else {
+                            failed = true
+                            continue
+                        }
+                        for flag in audioFields.fields where flag.value == 1 {
+                            if flag.number == 8 { didStartRecording = true }
+                            if flag.number == 9 { didStopRecording = true }
+                        }
+                        // A boundary record is not a missing packet. Real pages put it beside ordinary packets
+                        // as the first or last chunk of a recording.
+                        // UNVERIFIED for ACK: the boundary keeps its page out of the narrow `.audio` schema.
                         unknown = true
                         continue
                     }

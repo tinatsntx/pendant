@@ -26,9 +26,17 @@ struct SyncWindow: Codable, Equatable {
     /// reported 2799839…2799856 with 17 occupied slots (95232 total, 95215 free) under current session 270026,
     /// and three batches each delivered exactly 2799839…2799855. The open page is sealed and delivered later.
     /// When the occupied-slot count matches the inclusive range, or neither reading, every reported index is
-    /// expected, so an unexplained count can only make a sync incomplete, never complete early.
+    /// expected. A count that matches neither reading is a contradiction (`agreesWithOccupiedSlots`), and such
+    /// a sync can never be complete.
     var newestIsOpen: Bool {
         oldest <= newest && freePages <= totalPages && totalPages - freePages == UInt64(newest - oldest)
+    }
+
+    /// The occupied-slot count matches the bounds under the open or the inclusive reading.
+    var agreesWithOccupiedSlots: Bool {
+        guard oldest <= newest, freePages <= totalPages else { return false }
+        let occupied = totalPages - freePages, span = UInt64(newest - oldest)
+        return occupied == span || occupied == span + 1
     }
 
     /// Stored pages this sync must cover to be complete.
