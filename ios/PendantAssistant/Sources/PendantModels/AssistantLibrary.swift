@@ -64,9 +64,8 @@ public struct AssistantLibrary: Sendable {
             catalog.userLayer = .rejected([Self.issue(Self.userConfigName, "Could not be read: \(Self.describe(error))")])
             return catalog
         }
-        // The owner's layer must be strict JSON with no repeated key. A repeated key loads as whichever
-        // value the decoder keeps, so such a file is not used at all.
-        if let user, let problem = Self.strictProblem(user) {
+        // A repeated key loads as whichever value the decoder keeps, so such a file is not used at all.
+        if let user, let problem = Self.loadProblem(user) {
             var catalog = try ModelCatalog.resolve(defaults: defaults, user: nil, discovered: discovered)
             catalog.userLayer = .rejected([Self.issue(Self.userConfigName, "Not used: \(problem)")])
             return catalog
@@ -204,8 +203,8 @@ public struct AssistantLibrary: Sendable {
     }
 
     static func decodePolicies(_ data: Data) throws -> [Feature: FeaturePolicy] {
-        // Strict JSON with no repeated key: a switch written twice must not load as whichever value wins.
-        if let problem = strictProblem(data) { throw AssistantLibraryError(problem) }
+        // No repeated key: a switch written twice must not load as whichever value wins.
+        if let problem = loadProblem(data) { throw AssistantLibraryError(problem) }
         guard let schema = try? JSONDecoder().decode(SchemaOnly.self, from: data).schema else {
             throw AssistantLibraryError("Has no schema number.")
         }
@@ -229,6 +228,99 @@ public struct AssistantLibrary: Sendable {
         } catch { return "It is not strict JSON." }
         guard case .object = source.root.value else { return "Not a JSON object." }
         return nil
+    }
+
+    /// Why a settings file cannot be used, or nil when it can. Loading accepts what JSON allows and the
+    /// decoder reads (any Unicode encoding, any depth), except an object that names the same key twice,
+    /// which the decoder would silently collapse. Keys compare by Unicode scalar after escapes are
+    /// decoded, as the decoder compares them, so `é` and `é` are different keys. Editing is
+    /// stricter (`JSONSource`); a file Keeper loads but cannot edit is used and left as written.
+    static func loadProblem(_ data: Data) -> String? {
+        guard (try? JSONSerialization.jsonObject(with: data)) is [String: Any] else { return "Not a JSON object." }
+        guard let text = decodedText(data) else { return "Its text encoding could not be checked for repeated keys." }
+        if let key = repeatedKey(in: text) { return "The key \"\(key)\" appears more than once in one object." }
+        return nil
+    }
+
+    /// The text of JSON bytes in the encodings JSON allows, honouring a byte-order mark.
+    private static func decodedText(_ data: Data) -> String? {
+        let bytes = [UInt8](data)
+        if bytes.starts(with: [0xEF, 0xBB, 0xBF]) { return String(bytes: bytes.dropFirst(3), encoding: .utf8) }
+        if bytes.starts(with: [0x00, 0x00, 0xFE, 0xFF]) || bytes.starts(with: [0xFF, 0xFE, 0x00, 0x00]) {
+            return String(data: data, encoding: .utf32)
+        }
+        if bytes.starts(with: [0xFE, 0xFF]) || bytes.starts(with: [0xFF, 0xFE]) { return String(data: data, encoding: .utf16) }
+        if let text = String(bytes: bytes, encoding: .utf8) { return text }
+        // No mark: JSON text starts with an ASCII character, so its zero bytes show the encoding.
+        guard bytes.count >= 4 else { return nil }
+        switch (bytes[0], bytes[1], bytes[2], bytes[3]) {
+        case (0, 0, 0, _): return String(data: data, encoding: .utf32BigEndian)
+        case (_, 0, 0, 0): return String(data: data, encoding: .utf32LittleEndian)
+        case (0, _, _, _): return String(data: data, encoding: .utf16BigEndian)
+        case (_, 0, _, _): return String(data: data, encoding: .utf16LittleEndian)
+        default: return nil
+        }
+    }
+
+    /// The first key named twice in one object, in text the decoder already accepted. Iterative, so
+    /// nesting depth is not limited.
+    static func repeatedKey(in text: String) -> String? {
+        let scalars = Array(text.unicodeScalars)
+        var containers: [(isObject: Bool, keys: Set<[UInt32]>, expectKey: Bool)] = []
+        var i = 0
+        while i < scalars.count {
+            switch scalars[i] {
+            case "{": containers.append((true, [], true))
+            case "[": containers.append((false, [], false))
+            case "}", "]": _ = containers.popLast()
+            case ",": if containers.last?.isObject == true { containers[containers.count - 1].expectKey = true }
+            case "\"":
+                let (value, end) = decodedString(scalars, from: i + 1)
+                i = end
+                if containers.last?.isObject == true, containers[containers.count - 1].expectKey {
+                    containers[containers.count - 1].expectKey = false
+                    guard containers[containers.count - 1].keys.insert(value).inserted else {
+                        return String(String.UnicodeScalarView(value.compactMap(Unicode.Scalar.init)))
+                    }
+                }
+            default: break
+            }
+            i += 1
+        }
+        return nil
+    }
+
+    /// A string's code points after escapes, and the index of its closing quote. Surrogate pairs combine;
+    /// a lone surrogate keeps its own value, so it still compares exactly.
+    private static func decodedString(_ s: [Unicode.Scalar], from start: Int) -> ([UInt32], Int) {
+        var out: [UInt32] = []
+        var i = start
+        func hex(_ at: Int) -> UInt32? {
+            guard at + 4 <= s.count else { return nil }
+            return UInt32(String(String.UnicodeScalarView(s[at..<at + 4])), radix: 16)
+        }
+        while i < s.count, s[i] != "\"" {
+            guard s[i] == "\\", i + 1 < s.count else { out.append(s[i].value); i += 1; continue }
+            let c = s[i + 1]
+            switch c {
+            case "b": out.append(0x08); i += 2
+            case "f": out.append(0x0C); i += 2
+            case "n": out.append(0x0A); i += 2
+            case "r": out.append(0x0D); i += 2
+            case "t": out.append(0x09); i += 2
+            case "u":
+                guard let high = hex(i + 2) else { out.append(c.value); i += 2; continue }
+                i += 6
+                if (0xD800...0xDBFF).contains(high), i + 1 < s.count, s[i] == "\\", s[i + 1] == "u",
+                   let low = hex(i + 2), (0xDC00...0xDFFF).contains(low) {
+                    out.append(0x10000 + ((high - 0xD800) << 10) + (low - 0xDC00)); i += 6
+                } else {
+                    out.append(high)
+                }
+            default: out.append(c.value); i += 2
+            }
+        }
+        return (out, i)
     }
 
     /// Edits read a file, change it and replace it. Two edits at once could each start from the same
