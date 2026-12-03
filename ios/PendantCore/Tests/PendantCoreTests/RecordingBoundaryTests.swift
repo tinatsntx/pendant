@@ -228,6 +228,98 @@ final class RecordingBoundaryTests: XCTestCase {
         XCTAssertEqual(FlashPage(storageBuffer: page(encrypted, audio(Wire.bytes(1, pcm))) + Data([0xff])).classification, .malformed)
     }
 
+    /// PR #15 review, P2 at FlashPage.swift:120. A valid PCM sibling let a malformed field-13 record complete: a field
+    /// 13 with the wrong wire type, or with truncated nested ciphertext, archived as `.suspectedEncrypted` on af7a247.
+    /// pendant-cli@5e0eace94042096a74944861cc4d60060cd3aa8f proto/flash_page.proto:14-20,38: field 13 is an
+    /// EncryptedBytes message. A field 13 that doesn't frame as one makes the page malformed, whatever its siblings.
+    func testMalformedEncryptedRecordIsMalformedWhateverItsSiblings() {
+        func page(_ records: Data...) -> Data {
+            Wire.integer(2, 3) + Wire.integer(5, 100) + Wire.bytes(6, Wire.integer(1, 1_796_000_000_000) + records.reduce(Data(), +))
+        }
+        func audio(_ record: Data) -> Data { Wire.bytes(3, Wire.integer(1, 40) + Wire.bytes(2, record)) }
+        let ciphertext = Data(repeating: 77, count: 100)
+        let pcm = audio(Wire.bytes(1, Data(repeating: 0x10, count: 64)))
+        let packet = audio(Wire.bytes(4, Data([0xb8]) + Data(repeating: 0, count: 38)))
+        let entropyLog = Wire.bytes(3, Wire.bytes(10, Data((0...255).map(UInt8.init))))
+        let malformed: [(String, Data)] = [
+            ("field 13 as a varint", Wire.integer(13, 5)),
+            ("field 13 as fixed32", Data([0x6d, 1, 2, 3, 4])),
+            ("truncated nested ciphertext", Wire.bytes(13, Wire.bytes(2, ciphertext).dropLast())),
+            ("opaque bytes that are not EncryptedBytes", Wire.bytes(13, Data(repeating: 0xff, count: 40))),
+            ("field 13 twice", Wire.bytes(13, Wire.bytes(2, ciphertext)) + Wire.bytes(13, Wire.bytes(2, ciphertext))),
+            ("ciphertext twice", Wire.bytes(13, Wire.bytes(2, ciphertext) + Wire.bytes(2, ciphertext))),
+            ("ciphertext as a varint", Wire.bytes(13, Wire.integer(2, 1))),
+            ("no ciphertext", Wire.bytes(13, Wire.bytes(1, Data(repeating: 1, count: 12)))),
+            ("empty ciphertext", Wire.bytes(13, Wire.bytes(2, Data()))),
+            ("empty EncryptedBytes", Wire.bytes(13, Data())),
+            ("unknown EncryptedBytes field", Wire.bytes(13, Wire.bytes(2, ciphertext) + Wire.integer(9, 1))),
+            ("truncated packed offsets", Wire.bytes(13, Wire.bytes(2, ciphertext) + Wire.bytes(4, Data([0x80])))),
+        ]
+        for (name, record) in malformed {
+            for raw in [page(audio(record)), page(audio(record), pcm), page(pcm, audio(record)), page(packet, audio(record)),
+                        page(audio(record), entropyLog), page(audio(record + Wire.integer(10, 1)), pcm),
+                        page(audio(Wire.integer(9, 1) + record), pcm)] {
+                for parsed in [FlashPage(storageBuffer: raw), FlashPage.trialPage(storageBuffer: raw)] {
+                    XCTAssertEqual(parsed.classification, .malformed, name)
+                }
+            }
+        }
+        // Well-formed EncryptedBytes still archive as suspected encryption, alone or beside a PCM record.
+        let wellFormed: [(String, Data)] = [
+            ("ciphertext only", Wire.bytes(2, ciphertext)),
+            ("nonce, ciphertext and tag", Wire.bytes(1, Data(repeating: 1, count: 12)) + Wire.bytes(2, ciphertext)
+                + Wire.bytes(3, Data(repeating: 2, count: 16))),
+            ("plain packet offsets", Wire.bytes(2, ciphertext) + Wire.integer(4, 40) + Wire.integer(4, 80)),
+            ("packed packet offsets", Wire.bytes(2, ciphertext) + Wire.bytes(4, Wire.varint(40) + Wire.varint(300))),
+        ]
+        for (name, encrypted) in wellFormed {
+            for raw in [page(audio(Wire.bytes(13, encrypted))), page(audio(Wire.bytes(13, encrypted)), pcm),
+                        page(audio(Wire.bytes(13, encrypted) + Wire.integer(10, 1)))] {
+                for parsed in [FlashPage(storageBuffer: raw), FlashPage.trialPage(storageBuffer: raw)] {
+                    XCTAssertEqual(parsed.classification, .suspectedEncrypted, name)
+                    XCTAssertTrue(parsed.frames.isEmpty, name)
+                }
+            }
+        }
+    }
+
+    /// PR #15 review, P3 at FlashPage.swift:191. One packet-free record holding a stop flag and PCM, beside valid
+    /// encryption, completed on af7a247. The pinned schema declares both fields, but no observed page holds them in one
+    /// record, so the strict reading applies: without a packet such a record is malformed and preserved. PCM-only
+    /// records and flag-only records, each with optional descriptors 10/12, stay accepted.
+    func testFlagAndPCMInOnePacketFreeRecordAreMalformed() {
+        func page(_ records: Data...) -> Data {
+            Wire.integer(2, 3) + Wire.integer(5, 100) + Wire.bytes(6, Wire.integer(1, 1_796_000_000_000) + records.reduce(Data(), +))
+        }
+        func audio(_ record: Data) -> Data { Wire.bytes(3, Wire.integer(1, 40) + Wire.bytes(2, record)) }
+        let pcm = Data(repeating: 0x10, count: 64)
+        let encrypted = audio(Wire.bytes(13, Wire.bytes(2, Data(repeating: 77, count: 100))))
+        let mixed: [(String, Data)] = [
+            ("stop flag with PCM", Wire.integer(9, 1) + Wire.bytes(1, pcm)),
+            ("PCM before a start flag", Wire.bytes(2, pcm) + Wire.integer(8, 1)),
+            ("stop flag with PCM and codec_type", Wire.integer(9, 1) + Wire.bytes(3, pcm) + Wire.integer(10, 1)),
+            ("cleared stop flag with PCM", Wire.integer(9, 0) + Wire.bytes(7, pcm)),
+        ]
+        for (name, record) in mixed {
+            for raw in [page(encrypted, audio(record)), page(audio(record), encrypted), page(audio(record)),
+                        RealPage(boundary: .stop, boundaryRecord: record).bytes] {
+                for parsed in [FlashPage(storageBuffer: raw), FlashPage.trialPage(storageBuffer: raw)] {
+                    XCTAssertEqual(parsed.classification, .malformed, name)
+                }
+            }
+        }
+        // The two accepted shapes, beside valid encryption.
+        let accepted: [(String, Data)] = [
+            ("PCM only", Wire.bytes(1, pcm)),
+            ("PCM with descriptors", Wire.bytes(2, pcm) + Wire.integer(10, 1) + Wire.integer(12, 90)),
+            ("flag only", Wire.integer(9, 1)),
+            ("flag with descriptors", Wire.integer(9, 1) + Wire.integer(10, 1) + Wire.integer(12, 90)),
+        ]
+        for (name, record) in accepted {
+            XCTAssertEqual(FlashPage(storageBuffer: page(encrypted, audio(record))).classification, .suspectedEncrypted, name)
+        }
+    }
+
     /// Round-2 review of 2cd3c62: a one-page window with flag value 2 beside a packet, plus an encrypted sibling
     /// record or a high-entropy log payload. The page reported `.suspectedEncrypted`, so Keeper archived it,
     /// reported Complete and qualified automation with no evidence. A recorded structural failure decides.

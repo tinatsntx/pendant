@@ -97,9 +97,20 @@ public struct FlashPage {
                         if flags.count == audioFields.fields.count { continue }
                     }
                     let content = audioFields.fields.filter { $0.number != 8 && $0.number != 9 }
-                    // Same proto/flash_page.proto:24-39, encrypted payload is field 13.
-                    let encryptedRecord = content.contains(where: { $0.number == 13 })
-                    if encryptedRecord { encrypted = true }
+                    // Same proto/flash_page.proto:14-20 and :38, encrypted payload is field 13, an EncryptedBytes
+                    // message. Its structure is checked before the record or page can count as encrypted: a field 13
+                    // that is repeated, has another wire type or doesn't frame as EncryptedBytes makes the page
+                    // malformed, whatever its other records hold, and the record's packets are not salvaged.
+                    let encryptedFields = content.filter { $0.number == 13 }
+                    let encryptedRecord = !encryptedFields.isEmpty
+                    if encryptedRecord {
+                        guard audioFields.complete, encryptedFields.count == 1, encryptedFields[0].type == 2,
+                              let payload = encryptedFields[0].bytes, Self.isEncryptedBytes(payload) else {
+                            failed = true
+                            continue
+                        }
+                        encrypted = true
+                    }
                     let salvaged = Self.extract(audio, depth: 0)
                     frames.append(contentsOf: salvaged.frames)
                     // UNVERIFIED: Omi's recursive TOC heuristic (same pinned Swift file:396-426)
@@ -177,18 +188,53 @@ public struct FlashPage {
     /// design. pendant-cli@5e0eace94042096a74944861cc4d60060cd3aa8f proto/flash_page.proto:24-40 declares PCM
     /// sample fields (1, 2, 3, 7, bytes) and int32 descriptors (codec_type 10, degree_of_arrival 12) beside the
     /// packet fields 4 and 5. Two shapes qualify, each with every field at most once and of its declared wire type:
-    /// - PCM samples, optionally with descriptors.
+    /// - PCM samples with no boundary flag, optionally with descriptors.
     /// - A boundary record whose other content is descriptors only, such as a stop flag beside codec_type.
     /// A record holding a packet field (4, 5), num_frames (11), reserved field 6, an unknown field or a wrong wire
     /// type still must yield a packet, and so must a lone descriptor with no samples and no flag.
+    /// A flag and PCM samples in one record: the pinned schema declares them as independent fields, but no observed
+    /// page holds both. Strict reading: such a record must yield a packet, so without one the page is malformed and
+    /// preserved as evidence.
     /// UNVERIFIED for ACK: neither shape is strict `.audio`; the record's page is at best `.unverified`.
     private static func carriesNoPacketByDesign(_ content: [Wire.Field], boundary: Bool) -> Bool {
         let samples: Set<UInt64> = [1, 2, 3, 7]
         let descriptors: Set<UInt64> = [10, 12]
-        guard Set(content.map(\.number)).count == content.count, content.allSatisfy({ field in
+        guard !content.isEmpty, Set(content.map(\.number)).count == content.count, content.allSatisfy({ field in
             (samples.contains(field.number) && field.type == 2) || (descriptors.contains(field.number) && field.type == 0)
         }) else { return false }
-        return content.contains { samples.contains($0.number) } || (boundary && !content.isEmpty)
+        let hasSamples = content.contains { samples.contains($0.number) }
+        return boundary ? !hasSamples : hasSamples
+    }
+
+    /// pendant-cli@5e0eace94042096a74944861cc4d60060cd3aa8f proto/flash_page.proto:14-20: EncryptedBytes holds nonce
+    /// (1), ciphertext (2) and authentication_tag (3) as bytes, each at most once, and packet_offsets (4) as repeated
+    /// int32, plain or packed. The message must parse completely, hold a non-empty ciphertext and nothing else.
+    /// Structure only: this says nothing about whether the payload decrypts.
+    private static func isEncryptedBytes(_ data: Data) -> Bool {
+        let parsed = Wire.prefix(data)
+        guard parsed.complete else { return false }
+        var seen = Set<UInt64>()
+        var ciphertext = false
+        for field in parsed.fields {
+            switch field.number {
+            case 1, 2, 3:
+                guard field.type == 2, seen.insert(field.number).inserted else { return false }
+                if field.number == 2 { ciphertext = field.bytes?.isEmpty == false }
+            case 4:
+                if field.type == 0 { continue }
+                guard field.type == 2, let packed = field.bytes, isPackedVarints(packed) else { return false }
+            default: return false
+            }
+        }
+        return ciphertext
+    }
+
+    private static func isPackedVarints(_ data: Data) -> Bool {
+        var offset = 0
+        while offset < data.count {
+            guard (try? Wire.readVarint(data, &offset)) != nil else { return false }
+        }
+        return true
     }
 
     /// Fields 8 and 9 of one record: each at most once, each a bool varint (0 or 1).

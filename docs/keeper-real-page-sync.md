@@ -36,21 +36,46 @@ A recorded structural failure always wins. Before, a page with an invalid flag c
 
 "Yields no packet" is a structural failure only where the schema makes it one. The pinned schema also declares PCM sample fields (1, 2, 3, 7) and int32 descriptors (`codec_type` 10, `degree_of_arrival` 12) that carry no Opus packet ([flash_page.proto:24-40](https://github.com/MAkcanca/pendant-cli/blob/5e0eace94042096a74944861cc4d60060cd3aa8f/proto/flash_page.proto#L24-L40)). Besides an encrypted record (field 13), two packet-free shapes are therefore accepted. Each must have every field at most once and with its declared wire type:
 
-- PCM samples, optionally with descriptors.
+- PCM samples with no boundary flag, optionally with descriptors.
 - A boundary record whose other content is descriptors only, such as a stop flag beside `codec_type`.
 
 On 9a1b198, a field-13 encrypted chunk beside either shape made the page `malformed`, so it stayed incomplete on every retry; main archived it as suspected encryption. It now archives as suspected encryption again, and beside ordinary packets the page is `unverified`, never `.audio`. A record with a packet field (4, 5) that yields no packet, `num_frames` (11), reserved field 6, an unknown field or a wrong wire type still must yield a packet. So must a lone descriptor with no samples and no flag. Invalid flags stay malformed in every combination.
+
+A boundary flag and PCM samples in one record are both declared by the schema, but no page we have seen holds them together. Keeper takes the strict reading: such a record must yield a packet, so without one the page is malformed and preserved. On af7a247, one record holding a stop flag and PCM, beside valid encryption, completed.
+
+Field 13 counts as encryption only when it is well formed. The schema declares it as an `EncryptedBytes` message ([flash_page.proto:14-20, 38](https://github.com/MAkcanca/pendant-cli/blob/5e0eace94042096a74944861cc4d60060cd3aa8f/proto/flash_page.proto#L14-L20)): `nonce` 1, `ciphertext` 2 and `authentication_tag` 3 as bytes, each at most once, and `packet_offsets` 4 as repeated int32, plain or packed. Field 13 must appear once in its record, as a length-delimited field, and parse completely as that message with a non-empty ciphertext and no other fields. Otherwise the page is `malformed`, whatever its other records hold, and that record's packets are not salvaged. On af7a247, a field 13 with the wrong wire type, or with truncated nested ciphertext, beside a valid PCM record archived as suspected encryption, reported Complete and qualified automation with no evidence. This checks structure only, not whether the payload decrypts.
 
 ## Recovering the earlier evidence
 
 The three incomplete syncs left three saved windows for session 270026, each listing the seven boundary pages, and seven evidence files from sessions 270019…270025. Page indices count up across sessions on one recorder, so a verified primary from the same recorder can cover its index in a saved window whose status named a later session. A page from a later session than the window's status cannot fill its gap, and another recorder's pages or unverified evidence never do.
 
-A recorder can reuse an index, and a saved window does not say which recording supplied it. So an earlier page at that index proves nothing by itself, and cross-session coverage needs positive binding. Keeper must hold an evidence file at that index whose bytes hash to the verified primary's hash. That means the exact page bytes were delivered earlier and could not be verified then. Keeper hashes the file's current bytes rather than trusting its name. Evidence does not record its recorder, but the primary is this recorder's, and identical bytes carry its session and index. The earlier page must also still be the only capture at that index: no verified primary from another session of the same recorder, and no evidence whose envelope names another session or no readable session.
+A recorder can reuse an index, and a saved window does not say which recording supplied it. So an earlier page at that index proves nothing by itself, and cross-session coverage needs positive binding to the window's own sync and recorder.
 
-In the December 2 state each of the seven indices holds one primary and one evidence file from the same session with identical bytes, so the windows still clear. These cases keep the gap open:
+An evidence file can't provide that binding. Its name is the page index and the hash of its bytes, so it says neither which recorder delivered it nor during which sync. On af7a247 any evidence at the index whose bytes hashed to the primary bound the gap. That included a conflict file left when another recorder delivered the same bytes, and evidence from this recorder's own earlier sync.
+
+Keeper now records provenance when the page arrives, under `Archive/window-evidence/<sync id>/`:
+
+- `sync.json`, written at the sync's first capture. It marks a sync whose deliveries this build recorded.
+- An arrival witness, `<index>-<sha256>.json`, holding the recorder, the index and the hash. It is written when a page at a unique index inside the window arrives during that sync and can't be verified.
+
+If a later build verifies those exact bytes, the witness binds the primary to that window's gap. A witness from another sync, a witness naming another recorder, or one whose content doesn't match its name binds nothing.
+
+Evidence kept before this build has no provenance, and the December 2 windows depend on it. The first time this build indexes the archive, it writes `window-evidence/legacy-evidence.json` with the names of every evidence file kept until then. It never rewrites that file, so evidence kept later is never legacy. Legacy evidence can bind a gap only when all of these hold:
+
+- This build never saw the window's sync. Its provenance folder is empty or missing, so the window was saved by an earlier build.
+- Every evidence file at that index is legacy, sits in `unverified/`, is within the archive's 4 MiB limit, and holds exactly the primary's bytes. Keeper hashes the file's current bytes rather than trusting its name.
+- No other recorder has a verified primary at that index. A conflict file at the index blocks binding, because a conflicting replay doesn't record its recorder either.
+
+The earlier page must also still be the only capture at that index. There must be no verified primary from another session of the same recorder, and no evidence whose envelope names another session or has no readable session. Keeper checks each evidence file's size before reading it. A file over the 4 MiB limit is never read, binds nothing, and keeps the gap open because it has no readable session. On af7a247, reconciliation read and hashed such files in full.
+
+In the December 2 state, all three windows were saved by the 62c73a2 build. Each of the seven indices holds one primary and one legacy evidence file from the same session, with identical bytes, and no conflict files. So the windows still clear. These cases keep the gap open:
 
 - Session 1 archived page 100, then session 3's window (100–101) received only page 101. On 9a1b198, session 1's page cleared gap 100, even after relaunch; a retry then stored session 3's page 100 as new, so the phone never had it.
+- The same, after another recorder delivered session 1's exact bytes over its own page 100 and left them as a conflict file.
+- The same, with evidence identical to session 1's page kept during this recorder's own earlier sync. This also holds when that evidence is legacy, because this build saw session 3's sync.
 - Session 3 later delivered only a corrupt page 100, as on main.
+
+One case remains. Suppose an earlier build saved both a window and evidence identical to an earlier session's primary at a reused index, and the window's own sync never delivered that page. That evidence still binds, because nothing recorded can tell it apart from the December 2 case. Provenance closes this for windows saved from now on, with one exception: a sync that delivers no complete page leaves no mark. Its window is then treated like an earlier build's, though only legacy evidence can bind it.
 
 A page from a later session cannot fill an earlier window, and pages from another recorder never count. A primary from the window's own session always covers its index. The next sync that archives those seven pages clears them from the three windows, whether or not the session changed. The seven evidence files stay in **Needs review**; evidence is never deleted.
 

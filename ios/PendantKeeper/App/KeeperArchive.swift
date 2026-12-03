@@ -68,6 +68,10 @@ public final class KeeperArchive: @unchecked Sendable {
     public let root: URL
     let archive: Archive
     private var known: [Key: LedgerEntry] = [:]
+    /// Evidence names ("unverified/<name>", "conflicts/<name>") kept before this build recorded provenance.
+    private var legacyEvidence: Set<String> = []
+    /// Syncs whose provenance mark is known to be on disk.
+    private var markedSyncs: Set<UUID> = []
     private var backupMigrated = false
     private(set) var indexed = false
     @MainActor private var consumers: [Weak] = []
@@ -75,6 +79,17 @@ public final class KeeperArchive: @unchecked Sendable {
     let policy: any KeeperFilePolicy
 
     private struct Key: Hashable, Codable { let device: String; let session: UInt32; let index: UInt32 }
+    /// A page that arrived during one sync and could not be verified then, written at capture time.
+    private struct Arrival: Codable { let device: String; let index: UInt32; let sha256: String }
+    /// Written at a sync's first capture: this build recorded provenance for everything that sync delivered.
+    private struct SyncMark: Codable { let device: String }
+
+    /// Per-sync provenance: `<sync id>/sync.json` and one `<index>-<sha256>.json` per unverified arrival.
+    static let provenanceFolder = "window-evidence"
+    /// The evidence that existed when this build first indexed the archive. Written once, never rewritten.
+    static let legacyEvidenceManifest = "window-evidence/legacy-evidence.json"
+    /// Archive.preserveUnverifiedCapture refuses larger captures, so a larger evidence file binds nothing.
+    static let evidenceByteLimit = 4 * 1024 * 1024
     private final class Weak { weak var value: (any ArchiveConsumer)?; init(_ v: any ArchiveConsumer) { value = v } }
 
     public static func defaultRoot() throws -> URL {
@@ -126,14 +141,46 @@ public final class KeeperArchive: @unchecked Sendable {
             let key = Key(device: entry.scope.device, session: entry.scope.session, index: entry.index)
             if map[key]?.scope.epoch != Self.repairEpoch { map[key] = entry }
         }
+        var names: [String] = []
         for folder in ["conflicts", "unverified"] {
             for file in try contents(root.appending(path: folder)) {
                 try requireRegular(file)
                 try recordEvidence(folder: folder, name: file.lastPathComponent)
+                names.append(folder + "/" + file.lastPathComponent)
             }
         }
+        legacyEvidence = try loadLegacyEvidence(freezing: names)
         known = map
         indexed = true
+    }
+
+    /// Earlier builds kept evidence with no record of the recorder or sync that delivered it. The first index by this
+    /// build freezes the names of that evidence; evidence captured afterwards is never legacy. A manifest that can't
+    /// be read names nothing, so no evidence takes the legacy route. It is never rewritten.
+    private func loadLegacyEvidence(freezing current: [String]) throws -> Set<String> {
+        let file = root.appending(path: Self.legacyEvidenceManifest)
+        let exists = (try? FileManager.default.attributesOfItem(atPath: file.path)) != nil
+        if exists {
+            guard (try? requireRegular(file)) != nil, let bytes = try? Self.boundedContents(of: file, limit: 64 << 20),
+                  let names = try? JSONDecoder().decode([String].self, from: bytes) else { return [] }
+            return Set(names)
+        }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        try SyncJournalStore.prepare(file.deletingLastPathComponent(), policy: policy)
+        try DurableReplacement.write(encoder.encode(current.sorted()), to: file, protection: policy.journalProtection)
+        return Set(current)
+    }
+
+    /// Reads at most `limit` bytes. Nil when the file is larger: the size is checked before reading, and a file that
+    /// grows past the limit meanwhile is rejected after at most `limit + 1` bytes.
+    static func boundedContents(of file: URL, limit: Int) throws -> Data? {
+        let handle = try FileHandle(forReadingFrom: file)
+        defer { try? handle.close() }
+        guard try handle.seekToEnd() <= UInt64(limit) else { return nil }
+        try handle.seek(toOffset: 0)
+        let data = try handle.read(upToCount: limit + 1) ?? Data()
+        return data.count <= limit ? data : nil
     }
 
     private static let repairEpoch = "keeper-repaired"
@@ -167,28 +214,47 @@ public final class KeeperArchive: @unchecked Sendable {
         // windows from earlier builds, which kept boundary pages only as evidence, clear. A page from a later
         // session than the window's status was recorded after that window and cannot fill its gap.
         // A recorder can reuse an index, and nothing in a saved window says which recording supplied it, so an
-        // earlier page at that index proves nothing by itself. Cross-session coverage needs positive binding:
-        // evidence kept at that index whose bytes hash to the verified primary's hash. Those exact bytes were
-        // delivered before and could not be verified then, so the primary is the page the window was missing.
-        // Evidence records no recorder; the primary is this recorder's, and identical bytes name its session and
-        // index. The earlier page must also still be the sole capture at that index: no primary from another
-        // session of this recorder, and no evidence whose envelope names another session or none. Doubt leaves
-        // the gap open.
+        // earlier page at that index proves nothing by itself. Cross-session coverage needs positive binding to
+        // this window's own sync, from this recorder:
+        // - An arrival witness. During the sync that saved the window, this recorder delivered bytes at that index
+        //   that could not be verified then, and they hash to the verified primary's hash. So the primary is the
+        //   page the window was missing. Evidence files can't bind: they name neither the recorder nor the sync, and
+        //   another recorder's conflicting replay or this recorder's earlier sync could have left the same bytes.
+        // - Legacy evidence, only for a window whose sync this build never saw (no provenance kept for it), and only
+        //   where nothing else could have supplied the bytes. Every evidence file at that index must predate this
+        //   build's provenance, sit in unverified/, be within the archive's size limit and hash to the primary, and no
+        //   other recorder may have a verified primary at that index. A conflict file or any newer evidence there
+        //   blocks it. That is how the windows earlier builds left for the December 2 boundary pages clear.
+        // The earlier page must also still be the sole capture at that index: no primary from another session of this
+        // recorder, and no evidence whose envelope names another session or none. Doubt leaves the gap open.
         let device = saved.peripheral.uuidString
         var sessionsAt: [UInt32: Set<UInt32>] = [:]
+        var otherRecorders = Set<UInt32>()
         var candidates: [(key: Key, entry: LedgerEntry)] = []
-        for (key, entry) in known where key.device == device
-            && saved.gaps.contains(where: { ($0.first...$0.last).contains(key.index) }) {
+        for (key, entry) in known where saved.gaps.contains(where: { ($0.first...$0.last).contains(key.index) }) {
+            guard key.device == device else {
+                otherRecorders.insert(key.index)
+                continue
+            }
             sessionsAt[key.index, default: []].insert(key.session)
             if key.session <= saved.window.session { candidates.append((key, entry)) }
         }
         let crossSession = Set(candidates.filter { $0.key.session != saved.window.session }.map(\.key.index))
-        let evidence = crossSession.isEmpty ? [:] : try evidenceFiles(at: crossSession)
+        var evidence: [UInt32: [KeptEvidence]] = [:]
+        var provenance = (arrivals: [UInt32: Set<String>](), seen: true)
+        if !crossSession.isEmpty {
+            evidence = try evidenceFiles(at: crossSession)
+            provenance = try self.provenance(of: saved)
+        }
         for (key, entry) in candidates {
             if key.session != saved.window.session {
                 let kept = evidence[key.index, default: []]
-                guard sessionsAt[key.index] == [key.session], kept.allSatisfy({ $0.session == key.session }),
-                      kept.contains(where: { $0.sha256 == entry.sha256 }) else { continue }
+                guard sessionsAt[key.index] == [key.session], kept.allSatisfy({ $0.session == key.session }) else { continue }
+                let witnessed = provenance.arrivals[key.index]?.contains(entry.sha256) == true
+                let legacy = !provenance.seen && !otherRecorders.contains(key.index) && !kept.isEmpty && kept.allSatisfy {
+                    $0.folder == "unverified" && legacyEvidence.contains("unverified/" + $0.name) && $0.sha256 == entry.sha256
+                }
+                guard witnessed || legacy else { continue }
             }
             if try covers(entry) { covered.append(key.index) }
         }
@@ -196,21 +262,68 @@ public final class KeeperArchive: @unchecked Sendable {
         return saved.window.clip(saved.gaps).flatMap { $0.removing(sorted) }
     }
 
-    /// Every evidence file kept under one of `indices`: its envelope session, nil where none is readable, and the
-    /// hash of the bytes it holds now, nil where the file can't be read. An unreadable file binds nothing and, with
-    /// no readable session, still blocks cross-session coverage.
-    private func evidenceFiles(at indices: Set<UInt32>) throws -> [UInt32: [(session: UInt32?, sha256: String?)]] {
-        var result: [UInt32: [(session: UInt32?, sha256: String?)]] = [:]
+    private struct KeptEvidence { let folder: String; let name: String; let session: UInt32?; let sha256: String? }
+
+    /// Every evidence file kept under one of `indices`: its folder and name, its envelope session, and the hash of the
+    /// bytes it holds now. Session and hash are nil where the file can't be read or is over the archive's size
+    /// limit, which is checked before reading. Such a file binds nothing and, with no readable session, still blocks
+    /// cross-session coverage.
+    private func evidenceFiles(at indices: Set<UInt32>) throws -> [UInt32: [KeptEvidence]] {
+        var result: [UInt32: [KeptEvidence]] = [:]
         for folder in ["unverified", "conflicts"] {
             for file in try contents(root.appending(path: folder)) {
                 guard let prefix = file.lastPathComponent.split(separator: "-").first, let index = UInt32(prefix),
                       indices.contains(index) else { continue }
                 try requireRegular(file)
-                let bytes = try? Data(contentsOf: file)
-                result[index, default: []].append((bytes.flatMap { try? FlashPage.trialSession(of: $0) }, bytes.map(Self.hash)))
+                let bytes = (try? Self.boundedContents(of: file, limit: Self.evidenceByteLimit)) ?? nil
+                result[index, default: []].append(.init(folder: folder, name: file.lastPathComponent,
+                                                        session: bytes.flatMap { try? FlashPage.trialSession(of: $0) },
+                                                        sha256: bytes.map(Self.hash)))
             }
         }
         return result
+    }
+
+    /// The provenance this build kept for the sync that saved `saved`: the hashes of the pages from its recorder that
+    /// arrived unverified at each index, and whether this build saw that sync at all. Any file in its folder counts as
+    /// seen. An entry that doesn't parse, names another recorder or doesn't match its name binds nothing.
+    private func provenance(of saved: OutstandingWindow) throws -> (arrivals: [UInt32: Set<String>], seen: Bool) {
+        let files: [URL]
+        do { files = try contents(provenance(for: saved.id)) } catch { return ([:], true) }
+        var arrivals: [UInt32: Set<String>] = [:]
+        for file in files where file.lastPathComponent != "sync.json" {
+            guard (try? requireRegular(file)) != nil, let bytes = (try? Self.boundedContents(of: file, limit: 4_096)) ?? nil,
+                  let arrival = try? JSONDecoder().decode(Arrival.self, from: bytes), arrival.device == saved.peripheral.uuidString,
+                  file.lastPathComponent == "\(arrival.index)-\(arrival.sha256).json" else { continue }
+            arrivals[arrival.index, default: []].insert(arrival.sha256)
+        }
+        return (arrivals, !files.isEmpty)
+    }
+
+    private func provenance(for sync: UUID) -> URL { root.appending(path: Self.provenanceFolder + "/" + sync.uuidString) }
+
+    /// Marks `sync` as one whose deliveries this build records. Its window then never accepts legacy evidence.
+    private func markProvenance(of sync: UUID, device: UUID) throws {
+        guard !markedSyncs.contains(sync) else { return }
+        let folder = provenance(for: sync)
+        let mark = folder.appending(path: "sync.json")
+        if (try? FileManager.default.attributesOfItem(atPath: mark.path)) == nil {
+            try SyncJournalStore.prepare(folder, policy: policy)
+            try DurableReplacement.write(JSONEncoder().encode(SyncMark(device: device.uuidString)), to: mark,
+                                         protection: policy.journalProtection)
+        }
+        markedSyncs.insert(sync)
+    }
+
+    /// Records that `bytes` arrived at `index` during `record`'s sync and could not be verified then. If a later
+    /// build verifies the same bytes, this witness binds them to the gap that sync's window kept at `index`.
+    func recordUnverifiedArrival(_ bytes: Data, index: UInt32, during record: SyncRecord) throws {
+        guard let device = record.peripheral else { throw JournalError.wrongRecorder }
+        try markProvenance(of: record.id, device: device)
+        let hash = Self.hash(bytes)
+        let folder = provenance(for: record.id)
+        try DurableReplacement.write(JSONEncoder().encode(Arrival(device: device.uuidString, index: index, sha256: hash)),
+                                     to: folder.appending(path: "\(index)-\(hash).json"), protection: policy.journalProtection)
     }
 
     private func covers(_ entry: LedgerEntry) throws -> Bool {
@@ -224,7 +337,13 @@ public final class KeeperArchive: @unchecked Sendable {
     func ingest(_ bytes: Data, during record: SyncRecord) throws -> IngestResult {
         guard let device = record.peripheral, let window = record.window else { throw JournalError.wrongRecorder }
         let result = try ingest(bytes, device: device)
-        if case .unverified = result { return result }
+        // Provenance for this sync's window (see `remaining(in:)`): the sync is marked at its first capture, and
+        // every page that arrives unverified at a unique index inside the window gets an arrival witness.
+        try markProvenance(of: record.id, device: device)
+        if case let .unverified(index) = result {
+            if let index, window.contains(index) { try recordUnverifiedArrival(bytes, index: index, during: record) }
+            return result
+        }
         guard let index = result.index, window.contains(index) else { return result }
         let session = try FlashPage.trialSession(of: bytes)
         if session != window.session {
