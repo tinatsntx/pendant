@@ -2609,7 +2609,7 @@ private func deliverReal(_ h: Harness, _ pages: [Data]) {
 final class RealPageSyncTests: XCTestCase, @unchecked Sendable {
     private var realPages: [Data] { realWindow.map { realPage($0.index, session: $0.session, boundary: $0.boundary) } }
 
-    func testBoundaryPagesArchiveAsPlayablePrimaries() throws {
+    func testBoundaryPagesArchiveAsPlayablePrimaries() async throws {
         let h = try Harness()
         defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
         let library = try XCTUnwrap(h.engine.library)
@@ -2626,7 +2626,7 @@ final class RealPageSyncTests: XCTestCase, @unchecked Sendable {
         }
     }
 
-    func testSeventeenOccupiedSlotsWithOpenNewestCompleteTheSync() throws {
+    func testSeventeenOccupiedSlotsWithOpenNewestCompleteTheSync() async throws {
         let services = AutomationSpy()
         let h = try Harness(services: services)
         defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
@@ -2653,7 +2653,7 @@ final class RealPageSyncTests: XCTestCase, @unchecked Sendable {
         XCTAssertTrue(services.state.qualified)
     }
 
-    func testSeventeenOccupiedSlotsWithInclusiveNewestCompleteTheSync() throws {
+    func testSeventeenOccupiedSlotsWithInclusiveNewestCompleteTheSync() async throws {
         let h = try Harness()
         defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
         startSync(h, oldest: 2_799_839, newest: 2_799_855, free: 95_215, total: 95_232, session: 270_026)
@@ -2664,7 +2664,7 @@ final class RealPageSyncTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(h.engine.lastOutcome?.isClean, true)
     }
 
-    func testEighteenOccupiedSlotsStillRequireTheNewestPage() throws {
+    func testEighteenOccupiedSlotsStillRequireTheNewestPage() async throws {
         let h = try Harness()
         defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
         startSync(h, oldest: 2_799_839, newest: 2_799_856, free: 95_214, total: 95_232, session: 270_026)
@@ -2678,7 +2678,7 @@ final class RealPageSyncTests: XCTestCase, @unchecked Sendable {
         XCTAssertTrue(h.engine.lastOutcome?.note.contains("stopped sending") == true)
     }
 
-    func testOpenPageSealedDuringTheBatchIsArchivedWithoutBlockingCompletion() throws {
+    func testOpenPageSealedDuringTheBatchIsArchivedWithoutBlockingCompletion() async throws {
         let h = try Harness()
         defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
         startSync(h, oldest: 2_799_839, newest: 2_799_856, free: 95_215, total: 95_232, session: 270_026)
@@ -2692,7 +2692,7 @@ final class RealPageSyncTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(h.engine.summary.pages, 18)
     }
 
-    func testEmptyStorageWithOpenPageStartsNoBatch() throws {
+    func testEmptyStorageWithOpenPageStartsNoBatch() async throws {
         let h = try Harness()
         defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
         h.engine.syncNow()
@@ -2708,7 +2708,7 @@ final class RealPageSyncTests: XCTestCase, @unchecked Sendable {
         XCTAssertTrue(h.engine.message.contains("no stored pages"))
     }
 
-    func testUnverifiedButIdentifiablePagesKeepTheStallTimerAccurate() throws {
+    func testUnverifiedButIdentifiablePagesKeepTheStallTimerAccurate() async throws {
         let h = try Harness()
         defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
         startSync(h, oldest: 100, newest: 102)
@@ -2735,7 +2735,7 @@ final class RealPageSyncTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(evidence.first?.lastPathComponent.hasPrefix("101-"), true)
     }
 
-    func testLegacyJournalWithOpenNewestGapLoadsAndClearsAfterTheNextSync() throws {
+    func testLegacyJournalWithOpenNewestGapLoadsAndClearsAfterTheNextSync() async throws {
         let root = FileManager.default.temporaryDirectory.resolvingSymlinksInPath().appending(path: "PendantKeeper-" + UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let window = SyncWindow(oldest: 2_799_839, newest: 2_799_856, session: 270_026, freePages: 95_215, totalPages: 95_232)
@@ -2768,7 +2768,7 @@ final class RealPageSyncTests: XCTestCase, @unchecked Sendable {
         XCTAssertTrue(h.engine.outstanding.isEmpty)
     }
 
-    func testWindowReadingsFollowTheOccupiedSlotCount() {
+    func testWindowReadingsFollowTheOccupiedSlotCount() async {
         func window(_ oldest: UInt32, _ newest: UInt32, free: UInt64, total: UInt64 = 95_232) -> SyncWindow {
             SyncWindow(oldest: oldest, newest: newest, session: 1, freePages: free, totalPages: total)
         }
