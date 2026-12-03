@@ -17,9 +17,9 @@ The package depends on no other package. It must never import `PendantCore` or `
   "routes": { "ask": ["mac/llama3.3", "apple/system"] } }
 ```
 
-A provider or model can be removed with `"enabled": false`. A user file with an error is ignored as a whole, reported in Archive › AI settings, and the shipped defaults stay in use. Keeper never rewrites a rejected file, a newer schema, or a file it cannot rewrite with every other key unchanged. Model IDs and prices are the design doc's starting points; phase 1b checks them against each provider's documentation.
+A provider or model can be removed with `"enabled": false`. A user file with an error is ignored as a whole, reported in Archive › AI settings, and the shipped defaults stay in use. Keeper never rewrites a rejected file, a newer schema, a file that repeats a key, or a file it cannot rewrite with every other byte unchanged. A route or switch change edits only its own value, and is refused if the result would be too large or otherwise rejected when loaded. Model IDs and prices are the design doc's starting points; phase 1b checks them against each provider's documentation.
 
-Off-phone models need a price to be used, since the monthly budget cannot cover an unknown cost. A server you run sets zero on its provider, as the shipped `mac` entry does:
+Off-phone models need a price to be used, even with no monthly budget set, since an unknown cost can never be counted. A server you run sets zero on its provider, as the shipped `mac` entry does:
 
 ```json
 { "schema": 1,

@@ -106,7 +106,7 @@ public enum SkipReason: Sendable, Equatable {
         case .backgroundNotAllowed: "Off-phone use in the background is off"
         case .notCapable(let detail): detail
         case .overBudget: "Monthly budget reached"
-        case .priceUnknown: "No price set, so the monthly budget cannot cover it"
+        case .priceUnknown: "No price set, so its spending cannot be counted against a budget"
         case .unreachable(let detail): detail
         }
     }
@@ -212,11 +212,13 @@ public struct ModelRouter: Sendable {
 
     /// Only models known to be free skip the budget: on-device ones, and ones priced at zero.
     /// A model with no price counts as paid, and since its spending could never be counted it is
-    /// refused until a price is set. A priced model stops at the cap unless the owner overrode it.
+    /// refused until a price is set, whether or not a budget is configured. A priced model stops at
+    /// the cap unless the owner overrode it. With no budget configured there is no cap.
     func budgetGap(provider: ProviderSpec, model: ModelSpec) -> SkipReason? {
-        guard provider.locality.leavesPhone, let budget = registry.catalog.budget(for: provider) else { return nil }
+        guard provider.locality.leavesPhone else { return nil }
         guard let price = model.price else { return .priceUnknown }
         if price.isFree { return nil }
+        guard let budget = registry.catalog.budget(for: provider) else { return nil }
         if state.monthlySpendUSD[provider.id, default: 0] >= budget, !state.budgetOverrides.contains(provider.id) {
             return .overBudget
         }
