@@ -128,7 +128,7 @@ struct SyncTab: View {
                         .font(.footnote).foregroundStyle(.secondary)
                 }
             }
-            .navigationTitle("Pendant Keeper")
+            .navigationTitle(KeeperAppName.display)
         }
     }
 }
@@ -234,7 +234,7 @@ struct ArchiveTab: View {
                     if let message = engine.exportMessage {
                         Text(message).font(.footnote)
                     }
-                    Text("Copies local pages, the ledger and manifests to Files › On My iPhone › Pendant Keeper › Exports. The manifest lists originals held in iCloud Drive.")
+                    Text("Copies local pages, the ledger and manifests to Files › On My iPhone › \(KeeperAppName.display) › Exports. The manifest lists originals held in iCloud Drive.")
                         .font(.footnote).foregroundStyle(.secondary)
                 }
                 Section {
