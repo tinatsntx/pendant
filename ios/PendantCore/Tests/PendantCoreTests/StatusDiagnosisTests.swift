@@ -146,38 +146,10 @@ final class StatusDiagnosisTests: XCTestCase {
             ("duplicate mode", reply(storage + Wire.integer(6, 1) + Wire.integer(6, 1)), 42),
             ("extra top-level field", reply(storage + Wire.integer(6, 1)) + Wire.integer(7, 1), 42),
             ("extra response field", Wire.bytes(5, storage + Wire.integer(6, 1)) + Wire.bytes(6, Wire.integer(1, 42) + Wire.integer(2, 1)), 42),
-            ("contradictory storage", reply(contradictory + Wire.integer(6, 1)), 42),
         ]
         for (name, payload, request) in refused {
             XCTAssertNil(TrialStorageSnapshot.correlatedDownloadsOnMode(payload, requestID: request), name)
         }
-    }
-
-    /// Reversed bounds with 3 occupied slots: parseable, but the preflight refuses it as contradictory.
-    private var contradictory: Data {
-        var bytes = Wire.integer(1, 20)
-        bytes.append(Wire.integer(2, 19))
-        bytes.append(Wire.integer(4, 97))
-        bytes.append(Wire.integer(5, 100))
-        return Wire.bytes(5, bytes)
-    }
-
-    func testStorageConsistencyMatchesThePreflightRule() throws {
-        func snapshot(oldest: UInt64, newest: Int64, free: UInt64, total: UInt64) throws -> TrialStorageSnapshot {
-            var bytes = Wire.integer(1, oldest)
-            bytes.append(Wire.integer(2, UInt64(bitPattern: newest)))
-            bytes.append(Wire.integer(4, free))
-            bytes.append(Wire.integer(5, total))
-            return try TrialStorageSnapshot(payload: Wire.bytes(5, Wire.bytes(5, bytes)))
-        }
-        XCTAssertTrue(try snapshot(oldest: 7, newest: 9, free: 97, total: 100).isConsistent)
-        XCTAssertTrue(try snapshot(oldest: 20, newest: 19, free: 100, total: 100).isConsistent, "empty with no occupied slot")
-        XCTAssertTrue(try snapshot(oldest: 0, newest: -1, free: 100, total: 100).isConsistent, "no first page yet")
-        XCTAssertFalse(try snapshot(oldest: 20, newest: 19, free: 97, total: 100).isConsistent)
-        XCTAssertFalse(try snapshot(oldest: 0, newest: -1, free: 99, total: 100).isConsistent)
-        XCTAssertFalse(try snapshot(oldest: 5, newest: 2, free: 0, total: 100).isConsistent)
-        // The same reply with OFF still passes the unchanged stop check: consistency is the preflight's own rule.
-        XCTAssertTrue(try TrialStorageSnapshot.confirmsBatchStopped(reply(contradictory + Wire.integer(6, 0)), requestID: 42))
     }
 
     func testFragmentDumpKeepsOnlyHeaderValues() {

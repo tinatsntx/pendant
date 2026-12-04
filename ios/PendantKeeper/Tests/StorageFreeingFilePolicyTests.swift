@@ -153,6 +153,33 @@ private final class RacingFlags: BackupResourceFlags, @unchecked Sendable {
     }
 }
 
+/// Throws `error` for one named entry that still exists, as a protection or permission failure does.
+/// Records every path whose exclusion is cleared.
+private final class RefusingFlags: BackupResourceFlags, @unchecked Sendable {
+    private let lock = NSLock()
+    private var paths: [String] = []
+    let name: String
+    let error: Error
+    /// Removes the entry before throwing, as when it disappears after a failure that is not "not found".
+    let removing: Bool
+
+    init(name: String, error: Error, removing: Bool = false) {
+        self.name = name
+        self.error = error
+        self.removing = removing
+    }
+
+    var cleared: [String] { lock.withLock { paths } }
+
+    func setExcluded(_ excluded: Bool, at url: URL) throws {
+        if url.lastPathComponent == name {
+            if removing { try FileManager.default.removeItem(at: url) }
+            throw error
+        }
+        if !excluded { lock.withLock { paths.append(url.standardizedFileURL.path) } }
+    }
+}
+
 /// Runs each write inline, so a test observes its result at once.
 private struct InlineWork: ArchiveWork {
     @MainActor func submit<T: Sendable>(_ operation: @escaping @Sendable () throws -> T,
@@ -240,6 +267,64 @@ final class BackupPolicyRaceTests: XCTestCase {
             try policy.migrateExistingArchive()
             XCTAssertTrue(flags.vanished, "in archive: \(inArchive)")
             XCTAssertFalse(FileManager.default.fileExists(atPath: pending.path))
+        }
+    }
+
+    /// Re-review finding 2: only an entry confirmed gone is skipped. A permission failure, or a not-found error for
+    /// an entry that still exists, propagates from the scan of both the support directory and the archive.
+    func testAnEntryThatStillExistsIsNeverSkippedWhateverTheError() throws {
+        let errors: [(String, Error)] = [
+            ("permission denied (257)", CocoaError(.fileReadNoPermission)),
+            ("POSIX EACCES", NSError(domain: NSPOSIXErrorDomain, code: Int(EACCES))),
+            ("not found, but present", CocoaError(.fileNoSuchFile)),
+            ("POSIX ENOENT, but present", NSError(domain: NSPOSIXErrorDomain, code: Int(ENOENT))),
+        ]
+        // A failure that is not "not found" propagates even when the entry is gone by the time it is examined.
+        let gone: [(String, Error)] = [
+            ("permission denied (257), then gone", CocoaError(.fileReadNoPermission)),
+            ("unsafe path, then gone", CoreError.unsafePath),
+            ("storage failure, then gone", CoreError.storageFailure),
+        ]
+        for inArchive in [false, true] {
+            for (name, error, removing) in errors.map({ ($0.0, $0.1, false) }) + gone.map({ ($0.0, $0.1, true) }) {
+                let (root, support, documents) = try racingRoot()
+                defer { try? FileManager.default.removeItem(at: root) }
+                let entry = (inArchive ? support.appending(path: "Archive") : support).appending(path: "entry")
+                try Data([1]).write(to: entry)
+                let flags = RefusingFlags(name: "entry", error: error, removing: removing)
+                let policy = KeeperArchiveBackupPolicy(support: support, documents: documents, flags: flags)
+                XCTAssertThrowsError(try policy.apply(), "\(name), in archive: \(inArchive)") {
+                    XCTAssertEqual(($0 as NSError).domain, (error as NSError).domain, name)
+                    XCTAssertEqual(($0 as NSError).code, (error as NSError).code, name)
+                }
+                XCTAssertEqual(FileManager.default.fileExists(atPath: entry.path), !removing, name)
+                // The Archive and Support exclusions are never cleared after a child failed.
+                let resolved = support.resolvingSymlinksInPath().standardizedFileURL
+                XCTAssertFalse(flags.cleared.contains(resolved.path), name)
+                XCTAssertFalse(flags.cleared.contains(resolved.appending(path: "Archive").path), name)
+            }
+        }
+    }
+
+    /// Round 3 finding 2: a not-found error skips an entry only when the no-follow lookup also fails with not-found.
+    /// A lookup that fails for another reason, such as permission denied on its parent, is not proof the entry is
+    /// gone.
+    func testVanishedNeedsANotFoundErrorAndANotFoundLookup() {
+        let notFound: [Error] = [CocoaError(.fileNoSuchFile), CocoaError(.fileReadNoSuchFile),
+                                 NSError(domain: NSPOSIXErrorDomain, code: Int(ENOENT))]
+        let other: [Error] = [CocoaError(.fileReadNoPermission), NSError(domain: NSPOSIXErrorDomain, code: Int(EACCES)),
+                              CoreError.unsafePath, CoreError.storageFailure]
+        for error in notFound {
+            for lookup in notFound {
+                XCTAssertTrue(KeeperArchiveBackupPolicy.vanished(after: error) { throw lookup }, "\(error) / \(lookup)")
+            }
+            for lookup in other {
+                XCTAssertFalse(KeeperArchiveBackupPolicy.vanished(after: error) { throw lookup }, "\(error) / \(lookup)")
+            }
+            XCTAssertFalse(KeeperArchiveBackupPolicy.vanished(after: error) {}, "present: \(error)")
+        }
+        for error in other {
+            XCTAssertFalse(KeeperArchiveBackupPolicy.vanished(after: error) { throw CocoaError(.fileNoSuchFile) }, "\(error)")
         }
     }
 }

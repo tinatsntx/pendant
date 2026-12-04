@@ -492,8 +492,9 @@ struct KeeperDiagnostics: Codable, Equatable {
 ///
 /// The folder keeps the writer's `.pending-*` temporaries out of the support directory that the journal's backup
 /// policy enumerates, and preparing it only flags the folder itself: the writer never runs that policy's scan of the
-/// support directory or the archive. A file left at the earlier location, beside the journal, is read once and
-/// removed after the first write here.
+/// support directory or the archive. The folder must be a real directory, never a symbolic link; otherwise nothing is
+/// read or written and `problem` says so. A file left at the earlier location, beside the journal, is merged on load
+/// and never deleted: diagnostics are best effort and must never cost history.
 @MainActor
 final class KeeperDiagnosticsStore {
     let directory: URL
@@ -508,6 +509,9 @@ final class KeeperDiagnosticsStore {
     /// Called on the main actor whenever `problem` changes, including when a background write completes.
     var onProblemChange: ((String?) -> Void)?
     private var loaded = false
+    /// Why the saved files were not read, such as a Diagnostics folder that is not a real directory.
+    private var loadProblem: String?
+    static let folderProblem = "Diagnostics are not saved: the Diagnostics folder is not a plain directory."
 
     var folder: URL { directory.appending(path: "Diagnostics") }
     var file: URL { folder.appending(path: "status-diagnostics.json") }
@@ -526,25 +530,55 @@ final class KeeperDiagnosticsStore {
         self.work = work
     }
 
-    /// A missing or undecodable file starts empty. An unreadable one (before first unlock) is retried on the next
-    /// entry and is never overwritten until it has been read. Entries recorded while it was unreadable are kept
-    /// after the saved ones, and the result holds at most `KeeperDiagnostics.limit` of each kind, newest kept.
+    /// Reads the file and, if present, the legacy file beside the journal, and merges both with entries recorded
+    /// before the read: duplicates removed, oldest first, at most `KeeperDiagnostics.limit` of each kind (newest
+    /// kept). A missing or undecodable file contributes nothing; the other file still counts. An unreadable one
+    /// (before first unlock) is retried on the next entry, and nothing is written until both have been read.
     func load() {
-        var found: Data?
+        do { try Self.checkFolder(folder) } catch { loadProblem = Self.folderProblem; return }
+        var sources: [KeeperDiagnostics] = []
         for candidate in [file, legacyFile] {
-            do { found = try Data(contentsOf: candidate); break }
-            catch let error as NSError where error.domain == NSCocoaErrorDomain &&
-                [NSFileNoSuchFileError, NSFileReadNoSuchFileError].contains(error.code) { continue }
-            catch { return }
+            let bytes: Data
+            do { bytes = try Data(contentsOf: candidate) }
+            catch let error where KeeperArchiveBackupPolicy.isNotFound(error) { continue }
+            catch { loadProblem = nil; return }
+            if let decoded = try? JSONDecoder.keeper.decode(KeeperDiagnostics.self, from: bytes), decoded.version == 1 {
+                sources.append(decoded)
+            }
         }
         loaded = true
-        guard let bytes = found else { return }
-        if let decoded = try? JSONDecoder.keeper.decode(KeeperDiagnostics.self, from: bytes), decoded.version == 1 {
-            var merged = decoded
-            merged.statusRejections.append(contentsOf: diagnostics.statusRejections)
-            merged.storageFreeing.append(contentsOf: diagnostics.storageFreeing)
-            diagnostics = Self.bounded(merged)
+        loadProblem = nil
+        diagnostics = Self.merged(sources + [diagnostics])
+    }
+
+    /// Oldest first; exact duplicates removed; a quiet notice is identified by its first date and text, keeping the
+    /// copy seen last or repeated most. The sort is stable, so equal dates keep their source order.
+    static func merged(_ sources: [KeeperDiagnostics]) -> KeeperDiagnostics {
+        var result = KeeperDiagnostics()
+        var rejections: [StatusRejectionEvent] = []
+        for event in sources.flatMap(\.statusRejections) where !rejections.contains(event) { rejections.append(event) }
+        result.statusRejections = rejections.enumerated()
+            .sorted { ($0.element.date, $0.offset) < ($1.element.date, $1.offset) }.map(\.element)
+        var notices: [StorageFreeingQuietNotice] = []
+        for notice in sources.flatMap(\.storageFreeing) {
+            if let i = notices.firstIndex(where: { $0.first == notice.first && $0.detail == notice.detail }) {
+                if (notice.last, notice.repeats) > (notices[i].last, notices[i].repeats) { notices[i] = notice }
+            } else {
+                notices.append(notice)
+            }
         }
+        result.storageFreeing = notices.enumerated()
+            .sorted { ($0.element.last, $0.offset) < ($1.element.last, $1.offset) }.map(\.element)
+        return bounded(result)
+    }
+
+    /// Throws unless the Diagnostics folder is absent or a real directory. The lookup never follows a final symbolic
+    /// link, so a folder replaced by a link is refused before any read, flag change or write.
+    nonisolated static func checkFolder(_ folder: URL) throws {
+        let attributes: [FileAttributeKey: Any]
+        do { attributes = try FileManager.default.attributesOfItem(atPath: folder.path) }
+        catch let error where KeeperArchiveBackupPolicy.isNotFound(error) { return }
+        guard attributes[.type] as? FileAttributeType == .typeDirectory else { throw CoreError.unsafePath }
     }
 
     func recordStatusRejection(phase: StatusRejectionEvent.Phase, requestID: UInt32?, code: String, diagnosis: String, payload: Data) {
@@ -594,24 +628,27 @@ final class KeeperDiagnosticsStore {
     private func commit(_ next: KeeperDiagnostics) {
         let trimmed = Self.bounded(next)
         diagnostics = trimmed
-        guard loaded else { problem = "Diagnostics are kept in memory until the saved file can be read."; return }
+        guard loaded else { problem = loadProblem ?? "Diagnostics are kept in memory until the saved file can be read."; return }
         // Only the first entry since the last write started queues one; later ones replace its snapshot.
         guard pending.offer(trimmed) else { return }
-        let pending = pending, folder = folder, policy = policy, file = file, legacy = legacyFile
+        let pending = pending, folder = folder, policy = policy, file = file
         writesInFlight += 1
         work.submit({ () throws -> Bool in
             guard let snapshot = pending.take() else { return false }
             let bytes = try JSONEncoder.keeper.encode(snapshot)
+            // A real directory before any flag change and again before the write; never a symbolic link.
+            try Self.checkFolder(folder)
             // Flags only the Diagnostics folder; never the support directory's scan.
             try SyncJournalStore.prepare(folder, policy: policy)
+            try Self.checkFolder(folder)
             try policy.writeSyncMetadata(bytes, to: file)
-            if FileManager.default.fileExists(atPath: legacy.path) { try? FileManager.default.removeItem(at: legacy) }
             return true
         }) { [weak self] result in
             guard let self else { return }
             switch result {
             case .success(true): self.problem = nil
             case .success(false): break
+            case let .failure(error as CoreError) where error == .unsafePath: self.problem = Self.folderProblem
             case let .failure(error): self.problem = "Diagnostics could not be saved: \(error.localizedDescription)"
             }
             self.writesInFlight -= 1

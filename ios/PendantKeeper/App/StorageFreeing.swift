@@ -124,10 +124,33 @@ struct KeeperArchiveBackupPolicy: KeeperFilePolicy {
         }
     }
 
-    /// True when nothing exists at `url` any more, without following a final symbolic link. Only such an entry may
-    /// be skipped: an entry that still exists keeps every check, including the symbolic-link refusal.
-    static func vanished(_ url: URL) -> Bool {
-        (try? FileManager.default.attributesOfItem(atPath: url.path)) == nil
+    /// True only when `error` is a not-found error and a no-follow lookup confirms nothing exists at `url` any more.
+    /// Every other error, such as permission denied, propagates; an entry that still exists keeps every check,
+    /// including the symbolic-link refusal.
+    static func vanished(_ url: URL, after error: Error) -> Bool {
+        // `attributesOfItem` is an lstat: it never follows a final link.
+        vanished(after: error) { _ = try FileManager.default.attributesOfItem(atPath: url.path) }
+    }
+
+    /// `lstat` throws only if the no-follow lookup fails. A lookup that fails for any reason but not-found, such as
+    /// permission denied on the parent, does not show the entry is gone.
+    static func vanished(after error: Error, lstat: () throws -> Void) -> Bool {
+        guard isNotFound(error) else { return false }
+        do {
+            try lstat()
+            return false
+        } catch {
+            return isNotFound(error)
+        }
+    }
+
+    static func isNotFound(_ error: Error) -> Bool {
+        let error = error as NSError
+        switch error.domain {
+        case NSCocoaErrorDomain: return error.code == NSFileNoSuchFileError || error.code == NSFileReadNoSuchFileError
+        case NSPOSIXErrorDomain: return error.code == Int(ENOENT)
+        default: return false
+        }
     }
 
     func apply() throws {
@@ -154,7 +177,7 @@ struct KeeperArchiveBackupPolicy: KeeperFilePolicy {
                 let isDirectory = try child.resourceValues(forKeys: [.isDirectoryKey]).isDirectory == true
                 let assistant = isDirectory && child.lastPathComponent == "Assistant Library"
                 try flags.setExcluded(!assistant, at: child)
-            } catch _ where Self.vanished(child) {
+            } catch let error where Self.vanished(child, after: error) {
                 // Another writer's durable replacement renamed or removed its `.pending-*` temporary (or any other
                 // entry) after the listing. A file that no longer exists needs no flag; its replacement inherits.
                 continue
@@ -177,7 +200,7 @@ struct KeeperArchiveBackupPolicy: KeeperFilePolicy {
                               child.standardizedFileURL.path == child.resolvingSymlinksInPath().path else { throw CoreError.unsafePath }
                     }
                     try flags.setExcluded(!included, at: child)
-                } catch _ where !included && Self.vanished(child) {
+                } catch let error where !included && Self.vanished(child, after: error) {
                     // A transient entry, such as a `.pending-*` temporary, disappeared after the listing.
                     continue
                 }

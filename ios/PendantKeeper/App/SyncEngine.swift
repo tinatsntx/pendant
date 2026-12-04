@@ -206,7 +206,7 @@ final class SyncEngine {
     private var stopReason: String?
     /// Recovery from downloads left on with no Keeper batch journaled, such as by another app or an earlier
     /// session. `stopSent` waits for the STOP write; `awaitingOff` holds the status request sent after it;
-    /// `offConfirmed` is the interval after a confirmed OFF until the journaled START is written, including the
+    /// `offConfirmed` is the interval after a confirmed OFF until the batch is journaled, including the
     /// asynchronous archive-readiness check. While any of them is set, nothing that arrives is captured or persisted.
     private enum DownloadsOnRecovery: Equatable { case stopSent, awaitingOff(UInt32), offConfirmed }
     private var downloadsOnRecovery: DownloadsOnRecovery?
@@ -214,6 +214,9 @@ final class SyncEngine {
     /// STOP that ends a journaled Keeper batch, which this flag never counts or limits. A successful recovery
     /// therefore writes two STOPs in one attempt: the recovery STOP, then the batch's own STOP.
     private var downloadsOnStopUsed = false
+    /// The active batch's START write was submitted without error. Until then nothing that arrives is captured,
+    /// persisted as evidence or observed for storage freeing, including during a STOP that began before START.
+    private var startWritten = false
     /// The bounded wait in `releaseBackground` and the token that identifies it.
     private var backgroundRelease: (any SyncTimer)?
     private var backgroundReleaseToken: UUID?
@@ -749,7 +752,8 @@ final class SyncEngine {
         background.begin { [weak self] in self?.backgroundTimeExpiring() }
         let remaining = background.remainingBackgroundTime
         if let time = searchTime(remaining), time < timing.minimumSearch {
-            background.end()
+            // A queued diagnostics write keeps its short grace; nothing else holds the assertion.
+            releaseBackground()
             return nil
         }
         return BackgroundGrant(remaining: remaining)
@@ -1046,13 +1050,15 @@ final class SyncEngine {
     static let diagnosticsGrace: Double = 2
 
     /// Ends the background assertion, after any queued diagnostics write completes, for at most `diagnosticsGrace`
-    /// seconds. A new attempt that starts meanwhile keeps the assertion, and its own end releases it.
+    /// seconds. With a write queued it holds an assertion even if the attempt had none, such as a manual recovery
+    /// that failed before START. A new attempt that starts meanwhile keeps the assertion; its own end releases it.
     private func releaseBackground() {
         backgroundRelease?.cancel()
         backgroundRelease = nil
         guard diagnosticsStore.writePending else { background?.end(); return }
         let token = UUID()
         backgroundReleaseToken = token
+        background?.begin {} // No-op when already held; its expiry ends the assertion itself.
         let release: () -> Void = { [weak self] in
             guard let self, self.backgroundReleaseToken == token else { return }
             self.backgroundReleaseToken = nil
@@ -1204,12 +1210,12 @@ final class SyncEngine {
             if recovering { noteRecoveryFragment(bytes, detail: detail) }
             storageAnomaly(detail)
             reserved?.invalidate(StorageFreeingError.unexpectedDelivery(detail))
-            if !recovering { preserveUnexpected(bytes, index: 0, detail: detail) }
+            if !recovering, batch == nil || startWritten { preserveUnexpected(bytes, index: 0, detail: detail) }
             if endingBatch == nil { fail(detail) }
             return
         }
         if case let .payload(data) = event {
-            if batch != nil {
+            if batch != nil, startWritten {
                 let rejected = batch?.rejection
                 batch?.receive(data)
                 if rejected == nil, let reason = batch?.rejection {
@@ -1384,9 +1390,8 @@ final class SyncEngine {
             return
         }
         // The parser guarantees free <= total. Reversed or wrapped bounds are empty only with no occupied slot.
-        // Recovery from downloads left on applies the same `isConsistent` check before it may send a STOP.
         let occupied = snapshot.totalPages - snapshot.freePages
-        if !snapshot.isConsistent {
+        if snapshot.isEmpty && occupied > 0 {
             end(Self.contradictoryStatus(oldest: Int64(snapshot.oldest), newest: snapshot.newest, occupied: occupied)
                 + " Nothing was downloaded. Saved pages are kept; tap Sync now to try again.")
             return
@@ -1436,7 +1441,9 @@ final class SyncEngine {
         }
         guard downloadsOnRecovery == nil, !downloadsOnStopUsed, purpose == .sync, phase == .checkingStatus,
               journal.active == nil, !recoveryNeeded, batch == nil, reserved == nil, let target,
-              let mode = TrialStorageSnapshot.correlatedDownloadsOnMode(data, requestID: request) else { return }
+              let mode = TrialStorageSnapshot.correlatedDownloadsOnMode(data, requestID: request),
+              // The occupied-slot count must fit the bounds (open or inclusive reading), as everywhere else.
+              (try? TrialStorageSnapshot(payload: data))?.agreesWithOccupiedSlots == true else { return }
         downloadsOnStopUsed = true
         // Durable before the command, like every other batch-mode write.
         do {
@@ -1469,6 +1476,15 @@ final class SyncEngine {
         guard let library else { throw KeeperArchiveError.notIndexed }
         try library.writeProvenanceMark(of: record.id, device: target)
         try store.begin(record)
+        startWritten = false
+        if downloadsOnRecovery == .offConfirmed {
+            // Recovery exclusion ends here: after archive readiness and the durable journal entry, with no radio event
+            // possible before START. Every exit from here on, including a stop before START is written, has a
+            // journaled batch, an empty reassembler and no recovery state, so no earlier fragment can complete a
+            // later message and an invalid fragment is classified as the batch's.
+            radio.discardPartialMessages()
+            downloadsOnRecovery = nil
+        }
         batchProblem = nil
         batch = StorageFreeingBatch(scope: scope, connection: connection, startingAt: state)
         recoveryNeeded = true
@@ -1487,17 +1503,13 @@ final class SyncEngine {
         }
         if let remaining = background?.remainingBackgroundTime { sceneBackgroundTimeChanged(remaining: remaining) }
         guard phase == .receiving else { return }
-        if downloadsOnRecovery == .offConfirmed {
-            // Recovery exclusion ends only here: after archive readiness and the durable journal entry, immediately
-            // before START. Any fragment received before this point can never complete a message after START.
-            radio.discardPartialMessages()
-            downloadsOnRecovery = nil
-        }
         try send(.startBatch)
+        // Capture, evidence and storage-freeing observation begin only once START was submitted.
+        startWritten = true
     }
 
     private func capture(_ data: Data) {
-        guard let library, let record = journal.active, progress != nil else { return }
+        guard startWritten, let library, let record = journal.active, progress != nil else { return }
         let parsed = FlashPage.storageBufferPrefix(in: data)
         guard !parsed.buffers.isEmpty || !parsed.complete else { return }
         work.submit({
@@ -1663,6 +1675,7 @@ final class SyncEngine {
                 }
             }
             batch = nil
+            startWritten = false
             if reserved != nil {
                 phase = .freeing
                 cancelTimer()
@@ -1838,6 +1851,7 @@ final class SyncEngine {
         freeingJob?.cancel()
         freeingJob = nil
         batch = nil
+        startWritten = false
         stoppedWitness = nil
         trialRecorder = nil
         endingBatch = nil
