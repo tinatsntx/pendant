@@ -223,11 +223,14 @@ extension ModelCatalog {
     /// it one, and then the next reconciliation widens its key.
     public func providersUsedInBackground(policies: [Feature: FeaturePolicy],
                                           hasAdapter: (ProviderSpec) -> Bool = { _ in true }) -> Set<String> {
+        // A display-only catalog (the owner's layer unreadable or rejected) never widens a key.
+        guard !isDisplayOnly else { return [] }
         var result: Set<String> = []
         for (feature, policy) in policies where policy.allowOffDeviceInBackground {
             var ceiling = Locality.cloud
             for ref in route(for: feature) {
                 let spec = provider(ref.provider)
+                guard spec?.catalogRevision != ModelCatalog.unusableRevision else { continue }
                 guard case .usable(let usable, _) = ModelRouter.eligibility(
                     of: ref, provider: spec, hasAdapter: spec.map(hasAdapter) ?? false, policy: policy, background: true,
                     budget: { budget(for: $0) }, now: nil, ceiling: &ceiling), usable.locality.leavesPhone else { continue }

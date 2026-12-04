@@ -16,7 +16,7 @@ private func discoveringConfig(host: String) -> String {
       { "id": "anthropic", "kind": "anthropic-messages", "name": "Claude", "baseURL": "https://\(host)",
         "auth": "x-api-key", "headers": { "anthropic-version": "2023-06-01" }, "discoverModels": true,
         "price": { "in": 2, "out": 10 },
-        "models": [{ "id": "claude-sonnet-5-5", "context": 1000000, "maxOutput": 8192 }] } ] }
+        "models": [] } ] }
     """
 }
 
@@ -34,7 +34,7 @@ private struct LibraryRig {
         support = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         library = AssistantLibrary(support: support)
         try library.savePolicies([.ask: FeaturePolicy(allowCloud: true)])
-        try library.saveDiscoveredModels(["anthropic": [ModelEntry(id: "claude-sonnet-5-5")]])
+        try library.saveDiscoveredModels(["anthropic": [ModelEntry(id: "claude-sonnet-5-5", context: 1000000, maxOutput: 8192)]])
         spec = try #require(try library.loadCatalog(defaults: Data(discoveringConfig(host: host).utf8)).provider("anthropic"))
         try rig.credentials.save(try #require(APIKey(syntheticKey)), provider: "anthropic", origin: try origin(host),
                                  accessibility: .whenUnlockedThisDeviceOnly)

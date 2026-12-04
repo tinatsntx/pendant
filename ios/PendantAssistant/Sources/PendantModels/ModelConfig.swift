@@ -225,6 +225,9 @@ public struct ModelCatalog: Sendable, Equatable {
     /// The settings revision this catalog was read under, also stamped on every provider
     /// (`ProviderSpec.catalogRevision`). Nil when it was not read from Assistant Library.
     public private(set) var revision: UInt64? = nil
+    /// True when the owner's layer could not be read or was rejected, so the shipped defaults stand in.
+    /// Such a catalog is for display only: nothing may send, spend, or widen a key from it.
+    public private(set) var isDisplayOnly = false
 
     /// This catalog with every provider bound to `revision`.
     public func bound(to revision: UInt64) -> ModelCatalog {
@@ -244,6 +247,7 @@ public struct ModelCatalog: Sendable, Equatable {
     public func boundForDisplayOnly(readUnder revision: UInt64) -> ModelCatalog {
         var catalog = self
         catalog.revision = revision
+        catalog.isDisplayOnly = true
         for index in catalog.providers.indices { catalog.providers[index].catalogRevision = Self.unusableRevision }
         return catalog
     }

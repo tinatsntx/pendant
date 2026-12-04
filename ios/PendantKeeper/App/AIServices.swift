@@ -49,8 +49,10 @@ final class AIServices: Sendable {
         environment = TransportEnvironment(
             credentials: self.credentials, ledger: ledger, activity: activity, gate: gate,
             budget: { provider in
-                // A model list that cannot be read allows no paid spending at all.
-                guard let catalog = try? library.loadCatalog(), let spec = catalog.provider(provider) else { return (0, false) }
+                // A model list that cannot be read, or a display-only catalog standing in for an owner's
+                // layer that could not be read, allows no paid spending at all.
+                guard let catalog = try? library.loadCatalog(), !catalog.isDisplayOnly,
+                      let spec = catalog.provider(provider) else { return (0, false) }
                 return (catalog.budget(for: spec), false)
             },
             inForeground: Self.appInForeground)

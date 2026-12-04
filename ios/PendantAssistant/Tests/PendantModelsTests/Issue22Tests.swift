@@ -187,6 +187,23 @@ private let discoveringStub = #"{"schema":1,"providers":[{"id":"stub","kind":"op
         #expect(readable.provider("spare")?.catalogRevision == library.settingsRevision)
     }
 
+    @Test func aDisplayOnlyCatalogNeverWidensAKeyOrOffersABudget() throws {
+        let library = try library()
+        defer { try? FileManager.default.removeItem(at: library.support) }
+        let policies: [Feature: FeaturePolicy] = [.ask: FeaturePolicy(allowCloud: true, allowOffDeviceInBackground: true)]
+        try library.saveRoute([ModelRef("spare/s1")!], for: .ask, defaults: Data(Self.config.utf8))
+        let readable = try library.loadCatalog(defaults: Data(Self.config.utf8))
+        #expect(!readable.isDisplayOnly)
+        #expect(readable.providersUsedInBackground(policies: policies).contains("spare"))
+        // The owner's file can no longer be read: the defaults stand in, display only.
+        try FileManager.default.removeItem(at: library.userConfigURL)
+        try FileManager.default.createDirectory(at: library.userConfigURL, withIntermediateDirectories: false)
+        let fallback = try library.loadCatalog(defaults: Data(Self.config.utf8))
+        #expect(fallback.isDisplayOnly)
+        #expect(fallback.providersUsedInBackground(policies: policies).isEmpty)
+        #expect(fallback.keyAccessibility(for: "spare", policies: policies) == .whenUnlockedThisDeviceOnly)
+    }
+
     @Test func aDiscoveryOnlyModelDisappearsWhenTheListIsReplaced() throws {
         let library = try library()
         defer { try? FileManager.default.removeItem(at: library.support) }
