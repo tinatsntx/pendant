@@ -66,8 +66,11 @@ public struct KeyOrigin: Sendable, Hashable, CustomStringConvertible {
         "\(scheme)://\(host.contains(":") ? "[\(host.replacingOccurrences(of: "%", with: "%25"))]" : host):\(port)"
     }
 
+    /// `raw` is the host as `URL.host` returns it, which Foundation has already percent-decoded,
+    /// the IPv6 zone delimiter ("%25") included. It is not decoded again: a second decoding would turn
+    /// the zone of "fe80::1%24", interface index 24, into "$".
     static func normalize(host raw: String) -> String? {
-        var host = raw.removingPercentEncoding ?? raw
+        var host = raw
         if host.hasPrefix("["), host.hasSuffix("]") { host = String(host.dropFirst().dropLast()) }
         host = host.precomposedStringWithCanonicalMapping
         guard !host.isEmpty, !host.contains(where: { $0.isWhitespace || $0 == "/" }) else { return nil }
@@ -261,6 +264,51 @@ public enum KeyStatus: Sendable, Equatable {
     /// A key was saved for another origin: another scheme, host or port. It is never sent, and must
     /// be entered again (§4.4).
     case savedForOtherOrigin
+    /// A key saved by an earlier version for an IPv6 address with a zone, such as "fe80::1%En0".
+    /// That version lowercased the zone, so which interface the key was entered for cannot be told
+    /// (`KeyLabel`). It is never sent, and must be entered again (§4.4).
+    case mustBeEnteredAgain
+}
+
+/// The text a Keychain item keeps for the origin its key was entered for (§4.4).
+///
+/// Labels written now are versioned: "v2:" and the origin's `description`. An earlier build reads a
+/// versioned label as no origin at all, so it never sends the key.
+///
+/// A label without the prefix was written by a build before versioned labels, as the bare origin
+/// text. Those builds lowercased a whole IPv6 literal, its zone included, so a key entered for
+/// "fe80::1%En0" was labelled "fe80::1%en0", and the label cannot say which of the two it was
+/// entered for. A legacy label with a zone is therefore `ambiguous`: its key is never sent, and the
+/// owner enters it again. A legacy label without a zone stays trusted: for every host Foundation
+/// can connect to, those builds wrote the same label this one does (lowercase, IDNA punycode, RFC
+/// 5952, default port), so it names exactly one destination. The other changes since then, refusing
+/// an embedded IPv4 address before "::" and no longer decoding the host a second time, only affect
+/// hosts that are not valid addresses or DNS names once Foundation has parsed them ("1.2.3.4::",
+/// "a%41.example"), which Foundation could never connect to. A legacy label must also be in that
+/// canonical form exactly, or it is not trusted.
+enum KeyLabel {
+    static let prefix = "v2:"
+
+    enum Parsed: Equatable {
+        case origin(KeyOrigin)
+        /// A legacy label with an IPv6 zone: never trusted.
+        case ambiguous
+        /// Not an origin: the key is never sent.
+        case invalid
+    }
+
+    static func text(for origin: KeyOrigin) -> String { prefix + origin.description }
+
+    static func parse(_ text: String) -> Parsed {
+        if text.hasPrefix(prefix) {
+            let rest = String(text.dropFirst(prefix.count))
+            guard let origin = KeyOrigin(rest), origin.description == rest else { return .invalid }
+            return .origin(origin)
+        }
+        guard let origin = KeyOrigin(text) else { return .invalid }
+        if origin.host.contains("%") { return .ambiguous }
+        return origin.description == text ? .origin(origin) : .invalid
+    }
 }
 
 public struct CredentialStoreError: Error, Sendable, Equatable, CustomStringConvertible {
@@ -427,7 +475,8 @@ public struct KeychainOperations: Sendable {
 }
 
 /// Keys as Keychain generic passwords: one item per provider, never synchronized, readable only on
-/// this device. The item's generic attribute holds the origin the key was entered for (§4.4).
+/// this device. The item's generic attribute holds the origin the key was entered for, as a
+/// versioned `KeyLabel` (§4.4).
 ///
 /// Replacing a key or changing its accessibility updates the item in place, so a Keychain failure
 /// leaves the earlier key as it was; nothing is deleted first.
@@ -481,7 +530,7 @@ public struct KeychainCredentialStore: CredentialStore {
     public func save(_ key: APIKey, provider: String, origin: KeyOrigin, accessibility: KeyAccessibility) throws {
         let attributes: [String: Any] = [
             kSecValueData as String: Data(key.secret.utf8),
-            kSecAttrGeneric as String: Data(origin.description.utf8),
+            kSecAttrGeneric as String: Data(KeyLabel.text(for: origin).utf8),
             kSecAttrAccessible as String: Self.accessibleValue(accessibility),
             kSecAttrLabel as String: "Pendant Keeper AI key",
         ]
@@ -498,6 +547,7 @@ public struct KeychainCredentialStore: CredentialStore {
     }
 
     public func changeAccessibility(provider: String, origin: KeyOrigin, to accessibility: KeyAccessibility) throws {
+        // Only a key labelled with exactly this origin: a legacy label with a zone is never widened.
         guard case .saved(let current) = try status(provider: provider, origin: origin), current != accessibility else { return }
         let attributes = [kSecAttrAccessible as String: Self.accessibleValue(accessibility)]
         let status = operations.update(baseQuery(provider: provider) as CFDictionary, attributes as CFDictionary)
@@ -546,14 +596,18 @@ public struct KeychainCredentialStore: CredentialStore {
     }
 
     public func key(provider: String, origin: KeyOrigin) throws -> APIKey? {
-        guard let (data, storedOrigin, _) = try read(provider: provider), storedOrigin == origin else { return nil }
+        guard let (data, label, _) = try read(provider: provider), label == .origin(origin) else { return nil }
         return String(data: data, encoding: .utf8).flatMap(APIKey.init)
     }
 
     /// Reads the item's attributes only, never the key, so it works while the phone is locked.
     public func status(provider: String, origin: KeyOrigin) throws -> KeyStatus {
-        guard let (storedOrigin, accessibility) = try readAttributes(provider: provider) else { return .none }
-        return storedOrigin == origin ? .saved(accessibility: accessibility) : .savedForOtherOrigin
+        guard let (label, accessibility) = try readAttributes(provider: provider) else { return .none }
+        switch label {
+        case .origin(let stored): return stored == origin ? .saved(accessibility: accessibility) : .savedForOtherOrigin
+        case .ambiguous: return .mustBeEnteredAgain
+        case .invalid: return .savedForOtherOrigin
+        }
     }
 
     public func remove(provider: String) throws {
@@ -564,8 +618,8 @@ public struct KeychainCredentialStore: CredentialStore {
         }
     }
 
-    /// The key, the origin it was saved for (nil when the label is not an origin) and its class.
-    private func read(provider: String) throws -> (Data, KeyOrigin?, KeyAccessibility)? {
+    /// The key, the label of the origin it was saved for and its class.
+    private func read(provider: String) throws -> (Data, KeyLabel.Parsed, KeyAccessibility)? {
         var query = baseQuery(provider: provider)
         query[kSecReturnData as String] = kCFBooleanTrue
         query[kSecReturnAttributes as String] = kCFBooleanTrue
@@ -582,9 +636,9 @@ public struct KeychainCredentialStore: CredentialStore {
         return (data, origin, accessibility)
     }
 
-    /// The origin a key was saved for (nil when the label is not an origin) and its class, from the
-    /// item's attributes alone (`kSecReturnAttributes`, never `kSecReturnData`).
-    private func readAttributes(provider: String) throws -> (KeyOrigin?, KeyAccessibility)? {
+    /// The label of the origin a key was saved for and its class, from the item's attributes alone
+    /// (`kSecReturnAttributes`, never `kSecReturnData`).
+    private func readAttributes(provider: String) throws -> (KeyLabel.Parsed, KeyAccessibility)? {
         var query = baseQuery(provider: provider)
         query[kSecReturnAttributes as String] = kCFBooleanTrue
         query[kSecMatchLimit as String] = kSecMatchLimitOne
@@ -598,9 +652,9 @@ public struct KeychainCredentialStore: CredentialStore {
         return Self.originAndAccessibility(attributes)
     }
 
-    private static func originAndAccessibility(_ attributes: [String: Any]) -> (KeyOrigin?, KeyAccessibility) {
-        let origin = (attributes[kSecAttrGeneric as String] as? Data).flatMap { String(data: $0, encoding: .utf8) }.flatMap(KeyOrigin.init)
-        return (origin, accessibility(attributes[kSecAttrAccessible as String] as? String))
+    private static func originAndAccessibility(_ attributes: [String: Any]) -> (KeyLabel.Parsed, KeyAccessibility) {
+        let label = (attributes[kSecAttrGeneric as String] as? Data).flatMap { String(data: $0, encoding: .utf8) }.map(KeyLabel.parse) ?? .invalid
+        return (label, accessibility(attributes[kSecAttrAccessible as String] as? String))
     }
 }
 #endif

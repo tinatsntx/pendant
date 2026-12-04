@@ -91,11 +91,11 @@ final class AIServices: Sendable {
     }
 
     #if KEEPER_AI_NETWORK
-    /// The live scene state, read before every attempt and retry (§4.3): anything but the
-    /// background counts as the foreground.
-    @Sendable static func appInForeground() async -> Bool {
+    /// The live scene state, read on the main actor as the last step before every attempt and retry
+    /// starts (§4.3): anything but the background counts as the foreground.
+    @MainActor static func appInForeground() -> Bool {
         #if canImport(UIKit)
-        await MainActor.run { UIApplication.shared.applicationState != .background }
+        UIApplication.shared.applicationState != .background
         #else
         true
         #endif

@@ -21,20 +21,23 @@ public struct TransportEnvironment: Sendable {
     /// The longest `retry-after` Keeper waits in the foreground. A longer one fails at once with
     /// `rateLimited(retryAfter:)`, so the screen can say when to try again.
     public var maximumRetryDelay: TimeInterval
-    /// Whether the app is in the foreground right now. It is read live for every attempt, retries
-    /// included, and read again after the attempt's last await, right before the request is issued
-    /// (`ProviderTransport.open`): a request that started in the foreground but whose app has since
-    /// moved to the background is checked by the gate as a background request, so setup stops and a
-    /// feature without background use is refused, and no retry starts in the background. Each
-    /// attempt is logged with the state its final decision read.
-    public var inForeground: @Sendable () async -> Bool
+    /// Whether the app is in the foreground right now, read on the main actor. It is read for every
+    /// attempt, retries included, as the last step before the request starts (`ProviderTransport.open`):
+    /// after the session and its task are created, one synchronous main-actor step reads it, takes the
+    /// gate's verdict for that state, records it for the activity log and starts the task, or cancels
+    /// the unstarted task when the verdict refuses. No await sits between that read and the start, so
+    /// the app cannot move to the background in between. A request made in the foreground whose app
+    /// has since moved to the background is checked as a background request, so setup stops, a feature
+    /// without background use is refused and no retry starts. Every attempt and every refusal is logged
+    /// with the state its decision read.
+    public var inForeground: @MainActor @Sendable () -> Bool
 
     public init(credentials: any CredentialStore, ledger: UsageLedger, activity: ActivityLog, gate: OutboundGate,
                 session: SessionOptions = SessionOptions(),
                 budget: @escaping @Sendable (String) async -> (limit: Double?, overridden: Bool),
                 sleep: @escaping @Sendable (TimeInterval) async throws -> Void = { try await Task.sleep(nanoseconds: UInt64(min(max(0, $0), 86_400) * 1_000_000_000)) },
                 now: @escaping @Sendable () -> Date = { Date() }, maximumRetryDelay: TimeInterval = 20,
-                inForeground: @escaping @Sendable () async -> Bool = { true }) {
+                inForeground: @escaping @MainActor @Sendable () -> Bool = { true }) {
         self.credentials = credentials
         self.ledger = ledger
         self.activity = activity
@@ -115,8 +118,11 @@ public struct NetworkModelProvider: ModelProvider {
         var log = transport.entry(model: request.model, feature: setup ? "setup" : request.feature.rawValue,
                                   purpose: setup ? .setup : .feature, background: request.background,
                                   passageCount: request.passageCount)
-        // The gate first, so a refused request reserves nothing.
-        if let refusal = await transport.refusal(for: request.model, purpose: purpose) {
+        // The gate first, so a refused request reserves nothing. A refusal is logged with the scene
+        // state its decision read.
+        let upFront = await transport.refusal(for: request.model, purpose: purpose)
+        if let refusal = upFront.refusal {
+            log.background = request.background || !upFront.foreground
             await transport.record(log, outcome: .blocked(refusal))
             throw ModelError.blocked(refusal)
         }
@@ -166,9 +172,9 @@ public struct NetworkModelProvider: ModelProvider {
                 try Task.checkCancellation()
                 log.attempt = attempt
                 log.time = environment.now()
-                // The gate, the key and the scene state are all decided in `open`, which reads the
-                // state live after its last await, right before the request is issued. A retry is
-                // for the foreground only (§4.6), and that is part of the same final decision.
+                // The gate, the key and the scene state are all decided in `open`, whose last step
+                // reads the state and starts the request in one synchronous main-actor step. A retry
+                // is for the foreground only (§4.6), and that is part of the same final decision.
                 var foreground = true
                 let response: HTTPStreamResponse
                 do {
@@ -280,22 +286,19 @@ struct ProviderTransport: Sendable {
         return URL(string: text + "/" + path)
     }
 
-    func refusal(for model: String?, purpose: OutboundGate.Purpose) async -> OutboundRefusal? {
-        guard let url = url(for: "") else { return .hostNotInConfig }
-        return await environment.gate.check(provider: spec, url: url, purpose: await live(purpose))
-    }
-
-    /// The purpose as it stands now: a request whose app has moved to the background counts as a
-    /// background request, whatever it was when it was made.
-    func live(_ purpose: OutboundGate.Purpose) async -> OutboundGate.Purpose {
-        Self.purpose(purpose, foreground: await environment.inForeground())
-    }
-
-    static func purpose(_ purpose: OutboundGate.Purpose, foreground: Bool) -> OutboundGate.Purpose {
-        guard !foreground else { return purpose }
-        switch purpose {
-        case .setup: return .setup(background: true)
-        case .feature(let feature, _, let sources): return .feature(feature, background: true, sources: sources)
+    /// The gate's up-front check, before anything is reserved: the refusal, if any, and the scene
+    /// state its decision read. The state is read, and the verdict for it taken, in one synchronous
+    /// main-actor step, so a refusal is logged with the state that caused it.
+    func refusal(for model: String?, purpose: OutboundGate.Purpose) async -> (refusal: OutboundRefusal?, foreground: Bool) {
+        guard let url = url(for: "") else { return (.hostNotInConfig, await environment.inForeground()) }
+        let verdicts = await environment.gate.verdicts(provider: spec, url: url, purpose: purpose)
+        let inForeground = environment.inForeground
+        return await MainActor.run {
+            let foreground = inForeground()
+            if case .refused(let refusal) = Self.decide(verdicts, foreground: foreground, foregroundOnly: false) {
+                return (refusal, foreground)
+            }
+            return (nil, foreground)
         }
     }
 
@@ -303,9 +306,43 @@ struct ProviderTransport: Sendable {
     /// app is not in the foreground at the final decision. Nothing was sent.
     struct ForegroundRequired: Error {}
 
-    /// How many times `open` checks the gate again when the scene state changes during the check,
-    /// before it refuses the request.
-    static let maximumStateChanges = 4
+    /// What the final decision allows.
+    enum Outcome: Sendable, Equatable {
+        case send
+        case refused(OutboundRefusal)
+        /// A foreground-only request, such as a retry, while the app is in the background.
+        case foregroundRequired
+        case cancelled
+    }
+
+    /// The final decision for a scene state, from the gate's verdicts: synchronous, so the caller
+    /// can read the state, decide and start the request with no await in between. It logs the
+    /// refusal it returns.
+    static func decide(_ verdicts: OutboundGate.Verdicts, foreground: Bool, foregroundOnly: Bool) -> Outcome {
+        if let refusal = verdicts.refusal(inForeground: foreground) {
+            AILog.notice(.gate, "request refused", .refusal(refusal))
+            return .refused(refusal)
+        }
+        if foregroundOnly, !foreground {
+            AILog.notice(.transport, "retry not started in the background")
+            return .foregroundRequired
+        }
+        return .send
+    }
+
+    /// Whether some scene state would let the request go.
+    private static func anyStateSends(_ verdicts: OutboundGate.Verdicts, foregroundOnly: Bool) -> Bool {
+        verdicts.foreground == nil || (!foregroundOnly && verdicts.background == nil)
+    }
+
+    private static func check(_ outcome: Outcome) throws {
+        switch outcome {
+        case .send: return
+        case .refused(let refusal): throw ModelError.blocked(refusal)
+        case .foregroundRequired: throw ForegroundRequired()
+        case .cancelled: throw CancellationError()
+        }
+    }
 
     /// `open(_:purpose:foregroundOnly:observedForeground:)` without the observed state.
     func open(_ wire: WireRequest, purpose: OutboundGate.Purpose) async throws -> HTTPStreamResponse {
@@ -315,14 +352,19 @@ struct ProviderTransport: Sendable {
 
     /// Checks the gate for this exact request, adds the key saved for this exact origin, and opens it.
     ///
-    /// The scene state decides the gate's purpose (a request whose app has left the foreground is a
-    /// background request) and, with `foregroundOnly`, whether the request may go at all. It is read
-    /// live again after every await, as the last step before the request is issued: if it changed
-    /// while the gate was checked, the gate is asked again for the new state. `observedForeground`
-    /// is set to the state the request was decided on, for the activity log.
+    /// The gate's verdicts for both scene states are taken first, then the key is added and the
+    /// session and its task are created, unstarted. The last step is one synchronous main-actor
+    /// operation: it reads the scene state, takes the verdict for that state (with `foregroundOnly`,
+    /// the background never sends), logs a refusal, and starts the task, or cancels it unstarted. No
+    /// await sits between that read and the start. `observedForeground` is set to the state the
+    /// request was decided on, for the activity log, whether it was sent or refused.
     func open(_ wire: WireRequest, purpose: OutboundGate.Purpose, foregroundOnly: Bool = false,
               observedForeground: inout Bool) async throws -> HTTPStreamResponse {
-        guard let url = url(for: wire.path), let origin = KeyOrigin(url: url) else { throw ModelError.blocked(.hostNotInConfig) }
+        let inForeground = environment.inForeground
+        guard let url = url(for: wire.path), let origin = KeyOrigin(url: url) else {
+            observedForeground = await inForeground()
+            throw ModelError.blocked(.hostNotInConfig)
+        }
         var request = URLRequest(url: url)
         request.httpMethod = wire.method.rawValue
         request.httpShouldHandleCookies = false
@@ -331,31 +373,35 @@ struct ProviderTransport: Sendable {
             request.setValue(value, forHTTPHeaderField: name)
         }
         request.httpBody = wire.body
-        var foreground = await environment.inForeground()
-        observedForeground = foreground
-        var keyAdded = false
-        for check in 0... {
-            if let refusal = await environment.gate.check(provider: spec, url: url, purpose: Self.purpose(purpose, foreground: foreground)) {
-                throw ModelError.blocked(refusal)
+        let verdicts = await environment.gate.verdicts(provider: spec, url: url, purpose: purpose)
+        // Refused in every state: decided now, without reading the key or creating a task.
+        guard Self.anyStateSends(verdicts, foregroundOnly: foregroundOnly) else {
+            let (foreground, outcome) = await MainActor.run { () -> (Bool, Outcome) in
+                let foreground = inForeground()
+                return (foreground, Self.decide(verdicts, foreground: foreground, foregroundOnly: foregroundOnly))
             }
-            if foregroundOnly, !foreground { throw ForegroundRequired() }
-            if !keyAdded {
-                try addKey(to: &request, origin: origin)
-                keyAdded = true
-            }
-            // The final decision: the state right before the request is issued, after every await.
-            let now = await environment.inForeground()
-            observedForeground = now
-            if now == foreground { break }
-            foreground = now
-            // A state that keeps changing never settles on a decision: refuse, as for the background.
-            guard check + 1 < Self.maximumStateChanges else {
-                if foregroundOnly { throw ForegroundRequired() }
-                if case .setup = purpose { throw ModelError.blocked(.setupNotForeground) }
-                throw ModelError.blocked(.backgroundNotAllowed)
-            }
+            observedForeground = foreground
+            try Self.check(outcome)
+            throw ModelError.blocked(verdicts.foreground ?? .backgroundNotAllowed)
         }
-        return try await HTTPStream.open(request, options: environment.session)
+        do {
+            try addKey(to: &request, origin: origin)
+        } catch {
+            observedForeground = await inForeground()
+            throw error
+        }
+        let prepared = HTTPStream.prepare(request, options: environment.session)
+        // The final decision: read the state, decide, log and start, in one synchronous step.
+        let (foreground, outcome) = await MainActor.run { () -> (Bool, Outcome) in
+            let foreground = inForeground()
+            var outcome = Self.decide(verdicts, foreground: foreground, foregroundOnly: foregroundOnly)
+            if outcome == .send, Task.isCancelled { outcome = .cancelled }
+            if outcome == .send { prepared.resume() } else { prepared.cancel() }
+            return (foreground, outcome)
+        }
+        observedForeground = foreground
+        try Self.check(outcome)
+        return try await prepared.response()
     }
 
     /// Adds the key saved for exactly this origin, or throws when there is none.
@@ -370,8 +416,9 @@ struct ProviderTransport: Sendable {
             throw ModelError.notConfigured
         }
         guard let key else {
-            if case .savedForOtherOrigin = (try? environment.credentials.status(provider: spec.id, origin: origin)) ?? .none {
-                throw ModelError.blocked(.keyNotForHost)
+            switch (try? environment.credentials.status(provider: spec.id, origin: origin)) ?? .none {
+            case .savedForOtherOrigin, .mustBeEnteredAgain: throw ModelError.blocked(.keyNotForHost)
+            case .none, .saved: break
             }
             throw ModelError.notConfigured
         }

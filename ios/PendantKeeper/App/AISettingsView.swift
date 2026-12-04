@@ -461,6 +461,9 @@ private struct AIProviderView: View {
             case .savedForOtherOrigin:
                 Label("The saved key was entered for another endpoint, port or scheme and is never sent here. Enter it again.", systemImage: "exclamationmark.triangle.fill")
                     .foregroundStyle(.orange)
+            case .mustBeEnteredAgain:
+                Label("Enter this key again. An earlier version saved it without keeping the capitals of this address's network interface name, so it is never sent.", systemImage: "exclamationmark.triangle.fill")
+                    .foregroundStyle(.orange)
             }
             SecureField(status == KeyStatus.none ? "Paste key" : "Paste a new key", text: $keyText)
                 .textContentType(.password)
@@ -523,6 +526,7 @@ private struct ProviderRow: View {
                     case .saved: Text("· key saved")
                     case .none: Text("· no key")
                     case .savedForOtherOrigin: Text("· key for another endpoint")
+                    case .mustBeEnteredAgain: Text("· enter this key again")
                     }
                 }
             }

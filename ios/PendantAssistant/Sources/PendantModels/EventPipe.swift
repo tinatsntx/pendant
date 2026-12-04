@@ -8,11 +8,15 @@ import Foundation
 /// most `limit` bytes (by `size`), and otherwise waits before queueing it. The one exception is an
 /// event larger than `limit` on its own, which is queued alone once the queue is empty, so the
 /// producer never deadlocks. At most `limit` bytes, or that one event, are ever queued; the event a
-/// waiting producer holds is its own, not the queue's. A network adapter that waits stops reading its
+/// waiting `send` holds is its own, not the queue's. A network adapter that waits stops reading its
 /// response body, whose own buffer then fills and fails the request, stopping it.
 ///
+/// Several `send` calls may wait at once, from concurrent tasks: they wait in line, and each is
+/// queued, in the order they began waiting, as soon as its event fits. A `send` that finds others
+/// already waiting waits behind them, so a large event is never overtaken for ever by small ones.
+///
 /// The producer runs in its own task. When the reader cancels or drops the stream, the task is
-/// cancelled and a waiting `send` throws `CancellationError`.
+/// cancelled and every waiting `send` throws `CancellationError`.
 public final class EventPipe<Element: Sendable>: @unchecked Sendable {
     private let lock = NSLock()
     private let limit: Int
@@ -23,10 +27,16 @@ public final class EventPipe<Element: Sendable>: @unchecked Sendable {
     private var failure: Error?
     private var cancelled = false
     private var reader: CheckedContinuation<Element?, Error>?
-    private var producer: CheckedContinuation<Void, Error>?
-    /// The size of the event the waiting producer holds, which must fit before it is woken.
-    private var producerNeeds = 0
+    /// `send` calls waiting for room, first come first served. Each holds its own event, which is
+    /// queued for it once it fits, before it is woken.
+    private var waiting: [Waiter] = []
     private var onCancel: (@Sendable () -> Void)?
+
+    private struct Waiter {
+        let element: Element
+        let bytes: Int
+        let continuation: CheckedContinuation<Void, Error>
+    }
 
     init(limit: Int, size: @escaping @Sendable (Element) -> Int) {
         self.limit = max(0, limit)
@@ -59,52 +69,62 @@ public final class EventPipe<Element: Sendable>: @unchecked Sendable {
     }
 
     private enum SendStep { case handOff(CheckedContinuation<Element?, Error>), queued, wait, gone }
-    private enum NextStep { case value(Element, CheckedContinuation<Void, Error>?), end(Error?), wait, gone }
+    private enum NextStep { case value(Element, [CheckedContinuation<Void, Error>]), end(Error?), wait, gone }
 
     /// The bytes sent but not yet read, for tests.
     var pendingBytes: Int { locked { queuedBytes } }
 
-    /// Hands `element` to the reader, waiting while it would take the queue past `limit` bytes.
-    /// Throws `CancellationError` once the reader has gone.
+    /// `send` calls waiting for room, for tests.
+    var waitingSenders: Int { locked { waiting.count } }
+
+    /// Hands `element` to the reader, waiting while it would take the queue past `limit` bytes, or
+    /// while earlier `send` calls are still waiting. Throws `CancellationError` once the reader has gone.
     public func send(_ element: Element) async throws {
         let bytes = size(element)
-        while true {
-            let step: SendStep = locked {
-                if cancelled || finished { return .gone }
-                if let waiting = reader {
-                    reader = nil
-                    return .handOff(waiting)
-                }
-                guard fits(bytes) else { return .wait }
-                queue.append(element)
-                queuedBytes += bytes
-                return .queued
-            }
-            switch step {
-            case .gone: throw CancellationError()
-            case .handOff(let waiting):
-                waiting.resume(returning: element)
-                return
-            case .queued:
-                return
-            case .wait:
-                // Wait for room, then try again: the reader may also have started waiting meanwhile.
-                try await withTaskCancellationHandler {
-                    try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-                        let resume: Result<Void, Error>? = locked {
-                            if cancelled { return .failure(CancellationError()) }
-                            if fits(bytes) || reader != nil { return .success(()) }
-                            producer = continuation
-                            producerNeeds = bytes
-                            return nil
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                let step: SendStep = locked {
+                    if cancelled || finished { return .gone }
+                    // Earlier senders go first.
+                    if waiting.isEmpty {
+                        if let waitingReader = reader {
+                            reader = nil
+                            return .handOff(waitingReader)
                         }
-                        if let resume { continuation.resume(with: resume) }
+                        if fits(bytes) {
+                            queue.append(element)
+                            queuedBytes += bytes
+                            return .queued
+                        }
                     }
-                } onCancel: {
-                    self.cancel()
+                    waiting.append(Waiter(element: element, bytes: bytes, continuation: continuation))
+                    return .wait
+                }
+                switch step {
+                case .gone: continuation.resume(throwing: CancellationError())
+                case .handOff(let waitingReader):
+                    waitingReader.resume(returning: element)
+                    continuation.resume()
+                case .queued: continuation.resume()
+                case .wait: break
                 }
             }
+        } onCancel: {
+            self.cancel()
         }
+    }
+
+    /// Queues the events of waiting senders, first come first served, while the first one fits, and
+    /// returns their continuations to resume. Call with the lock held.
+    private func admitWaiting() -> [CheckedContinuation<Void, Error>] {
+        var woken: [CheckedContinuation<Void, Error>] = []
+        while let first = waiting.first, fits(first.bytes) {
+            waiting.removeFirst()
+            queue.append(first.element)
+            queuedBytes += first.bytes
+            woken.append(first.continuation)
+        }
+        return woken
     }
 
     /// Whether an event of `bytes` may be queued now. Call with the lock held.
@@ -113,19 +133,19 @@ public final class EventPipe<Element: Sendable>: @unchecked Sendable {
     }
 
     func finish(throwing error: Error? = nil) {
-        let waiting: CheckedContinuation<Element?, Error>? = locked {
+        let waitingReader: CheckedContinuation<Element?, Error>? = locked {
             guard !finished, !cancelled else { return nil }
             finished = true
             failure = error
             defer { reader = nil }
             return reader
         }
-        guard let waiting else { return }
+        guard let waitingReader else { return }
         if let error {
             locked { failure = nil }
-            waiting.resume(throwing: error)
+            waitingReader.resume(throwing: error)
         } else {
-            waiting.resume(returning: nil)
+            waitingReader.resume(returning: nil)
         }
     }
 
@@ -137,12 +157,13 @@ public final class EventPipe<Element: Sendable>: @unchecked Sendable {
                     if !queue.isEmpty {
                         let element = queue.removeFirst()
                         queuedBytes -= size(element)
-                        var wake: CheckedContinuation<Void, Error>?
-                        if fits(producerNeeds), let waiting = producer {
-                            producer = nil
-                            wake = waiting
-                        }
-                        return .value(element, wake)
+                        return .value(element, admitWaiting())
+                    }
+                    // Not reached while the queue is empty, since a waiting event always fits then;
+                    // kept so that no waiting sender can ever be stranded.
+                    if !waiting.isEmpty {
+                        let first = waiting.removeFirst()
+                        return .value(first.element, [first.continuation] + admitWaiting())
                     }
                     if finished {
                         defer { failure = nil }
@@ -153,8 +174,8 @@ public final class EventPipe<Element: Sendable>: @unchecked Sendable {
                 }
                 switch step {
                 case .gone: continuation.resume(throwing: CancellationError())
-                case .value(let element, let wake):
-                    wake?.resume()
+                case .value(let element, let woken):
+                    for sender in woken { sender.resume() }
                     continuation.resume(returning: element)
                 case .end(let error?): continuation.resume(throwing: error)
                 case .end(nil): continuation.resume(returning: nil)
@@ -166,19 +187,20 @@ public final class EventPipe<Element: Sendable>: @unchecked Sendable {
         }
     }
 
-    /// The reader has gone: drop what is queued, wake both sides and cancel the producer.
+    /// The reader has gone: drop what is queued, wake the reader and every waiting sender, and cancel
+    /// the producer.
     func cancel() {
-        let (waitingReader, waitingProducer, handler) = locked {
-            () -> (CheckedContinuation<Element?, Error>?, CheckedContinuation<Void, Error>?, (@Sendable () -> Void)?) in
-            guard !cancelled else { return (nil, nil, nil) }
+        let (waitingReader, senders, handler) = locked {
+            () -> (CheckedContinuation<Element?, Error>?, [Waiter], (@Sendable () -> Void)?) in
+            guard !cancelled else { return (nil, [], nil) }
             cancelled = true
             queue.removeAll()
             queuedBytes = 0
-            defer { reader = nil; producer = nil; onCancel = nil }
-            return (reader, producer, onCancel)
+            defer { reader = nil; waiting = []; onCancel = nil }
+            return (reader, waiting, onCancel)
         }
         waitingReader?.resume(throwing: CancellationError())
-        waitingProducer?.resume(throwing: CancellationError())
+        for sender in senders { sender.continuation.resume(throwing: CancellationError()) }
         handler?()
     }
 

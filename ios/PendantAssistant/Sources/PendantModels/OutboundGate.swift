@@ -71,6 +71,36 @@ public struct OutboundGate: Sendable {
         /// Listing models or testing a key. It carries no recording text and runs only from a tap
         /// in AI settings.
         case setup(background: Bool)
+
+        /// The same request made while the app is in the background.
+        public var inBackground: Purpose {
+            switch self {
+            case .setup: .setup(background: true)
+            case .feature(let feature, _, let sources): .feature(feature, background: true, sources: sources)
+            }
+        }
+
+        public var isBackground: Bool {
+            switch self {
+            case .setup(let background), .feature(_, let background, _): background
+            }
+        }
+    }
+
+    /// The gate's answer for one request in each scene state, from the switches and Private marks as
+    /// they stand when `verdicts` reads them. A transport takes them before it issues a request, so
+    /// its last step can read the scene state and pick the answer for it synchronously, with no await
+    /// between that read and the request starting. Nil when the request may go in that state.
+    public struct Verdicts: Sendable, Equatable {
+        public let foreground: OutboundRefusal?
+        public let background: OutboundRefusal?
+
+        public init(foreground: OutboundRefusal?, background: OutboundRefusal?) {
+            self.foreground = foreground
+            self.background = background
+        }
+
+        public func refusal(inForeground: Bool) -> OutboundRefusal? { inForeground ? foreground : background }
     }
 
     public let policies: @Sendable () async -> [Feature: FeaturePolicy]
@@ -86,6 +116,15 @@ public struct OutboundGate: Sendable {
         let refusal = await decide(provider: provider, url: url, purpose: purpose)
         if let refusal { AILog.notice(.gate, "request refused", .refusal(refusal)) }
         return refusal
+    }
+
+    /// `check` for the request as made and for the same request in the background, read now. A
+    /// background request is the same in both. Nothing is logged here: the caller logs the refusal it
+    /// acts on, for the state it read.
+    public func verdicts(provider: ProviderSpec, url: URL, purpose: Purpose) async -> Verdicts {
+        let asMade = await decide(provider: provider, url: url, purpose: purpose)
+        let background = purpose.isBackground ? asMade : await decide(provider: provider, url: url, purpose: purpose.inBackground)
+        return Verdicts(foreground: asMade, background: background)
     }
 
     private func decide(provider: ProviderSpec, url: URL, purpose: Purpose) async -> OutboundRefusal? {

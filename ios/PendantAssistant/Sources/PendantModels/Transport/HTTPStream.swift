@@ -117,19 +117,47 @@ struct HTTPStreamResponse: Sendable {
 /// Sends one request on its own ephemeral session and streams the body back. This file and the
 /// rest of `Transport` are the only code in Keeper that touches the network (§4.1).
 enum HTTPStream {
-    static func open(_ request: URLRequest, options: SessionOptions) async throws -> HTTPStreamResponse {
+    /// A request whose session and task exist but have not started: nothing is sent until `resume`.
+    /// The transport creates it first, so that its final decision can read the scene state and call
+    /// `resume` (or `cancel`) in one synchronous step, with no await in between.
+    struct Prepared: Sendable {
+        fileprivate let loader: StreamLoader
+
+        /// Starts the request. Call at most once, and only after the final decision.
+        func resume() { loader.resume() }
+
+        /// Stops the request, started or not, and invalidates its session.
+        func cancel() { loader.cancel() }
+
+        /// The response once its first bytes or its end arrive, even if they arrived before this was
+        /// called. Cancelling the calling task stops the request.
+        func response() async throws -> HTTPStreamResponse {
+            let loader = loader
+            return try await withTaskCancellationHandler {
+                try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<HTTPStreamResponse, Error>) in
+                    loader.start(continuation)
+                }
+            } onCancel: {
+                loader.cancel()
+            }
+        }
+    }
+
+    /// Creates the session and the task for `request` without starting it.
+    static func prepare(_ request: URLRequest, options: SessionOptions) -> Prepared {
         let loader = StreamLoader(originalURL: request.url, bufferLimit: options.maximumBufferedBytes)
         let session = URLSession(configuration: options.configuration(), delegate: loader, delegateQueue: nil)
         let task = session.dataTask(with: request)
         loader.attach(task: task, session: session)
-        return try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<HTTPStreamResponse, Error>) in
-                loader.start(continuation)
-                task.resume()
-            }
-        } onCancel: {
-            loader.cancel()
-        }
+        return Prepared(loader: loader)
+    }
+
+    /// Creates the request, starts it at once and waits for its response, for callers with no final
+    /// decision to make.
+    static func open(_ request: URLRequest, options: SessionOptions) async throws -> HTTPStreamResponse {
+        let prepared = prepare(request, options: options)
+        prepared.resume()
+        return try await prepared.response()
     }
 
     static func map(_ error: Error) -> Error {
@@ -154,6 +182,10 @@ final class StreamLoader: NSObject, URLSessionDataDelegate, @unchecked Sendable 
     private var task: URLSessionDataTask?
     private var session: URLSession?
     private var responseContinuation: CheckedContinuation<HTTPStreamResponse, Error>?
+    /// Set once the response, or the error that ends the request first, is known.
+    private var responseDecided = false
+    /// The response, or that error, when it is known before anyone waits for it (`start`).
+    private var earlyResponse: Result<HTTPStreamResponse, Error>?
     private var bodyContinuation: AsyncThrowingStream<Data, Error>.Continuation?
     private var body: AsyncThrowingStream<Data, Error>?
     private var cancelled = false
@@ -178,18 +210,32 @@ final class StreamLoader: NSObject, URLSessionDataDelegate, @unchecked Sendable 
         }
     }
 
+    /// Starts the attached task, unless the request was already cancelled.
+    func resume() {
+        guard let task = locked({ cancelled ? nil : self.task }) else { return }
+        task.resume()
+    }
+
+    /// Waits for the response. A response or error that arrived first is handed over at once.
     func start(_ continuation: CheckedContinuation<HTTPStreamResponse, Error>) {
-        let alreadyCancelled = locked { () -> Bool in
-            if cancelled { return true }
+        let ready = locked { () -> Result<HTTPStreamResponse, Error>? in
+            if let earlyResponse {
+                self.earlyResponse = nil
+                // Handed over even after a cancel: its body then ends with the reason, such as
+                // `responseTooLarge` when the reader fell too far behind.
+                return earlyResponse
+            }
+            if cancelled || responseDecided { return .failure(CancellationError()) }
             responseContinuation = continuation
-            return false
+            return nil
         }
-        if alreadyCancelled { continuation.resume(throwing: CancellationError()) }
+        if let ready { continuation.resume(with: ready) }
     }
 
     func cancel() {
         let (task, session, response) = locked { () -> (URLSessionDataTask?, URLSession?, CheckedContinuation<HTTPStreamResponse, Error>?) in
             cancelled = true
+            responseDecided = true
             defer { responseContinuation = nil }
             return (self.task, self.session, responseContinuation)
         }
@@ -199,16 +245,30 @@ final class StreamLoader: NSObject, URLSessionDataDelegate, @unchecked Sendable 
         bodyContinuation?.finish(throwing: CancellationError())
     }
 
+    /// Hands `result` to whoever waits for the response, or keeps it for `start`. Only the first
+    /// result counts. False when one was already decided.
+    @discardableResult
+    private func decideResponse(_ result: Result<HTTPStreamResponse, Error>) -> Bool {
+        let (decided, continuation) = locked { () -> (Bool, CheckedContinuation<HTTPStreamResponse, Error>?) in
+            guard !responseDecided else { return (false, nil) }
+            responseDecided = true
+            defer { responseContinuation = nil }
+            if responseContinuation == nil { earlyResponse = result }
+            return (true, responseContinuation)
+        }
+        continuation?.resume(with: result)
+        return decided
+    }
+
+    private var isResponseDecided: Bool { locked { responseDecided } }
+
     /// Delivers the response the first time bytes or the end arrive.
     private func deliverResponse(from task: URLSessionTask) -> Bool {
-        guard let continuation = locked({ () -> CheckedContinuation<HTTPStreamResponse, Error>? in
-            defer { responseContinuation = nil }
-            return responseContinuation
-        }) else { return true }
+        guard !isResponseDecided else { return true }
         // A request that ended anywhere but its own endpoint is refused, whatever it returned.
         guard let response = task.response as? HTTPURLResponse, Self.sameOrigin(task.currentRequest?.url, originalURL),
               Self.sameOrigin(response.url, originalURL) else {
-            continuation.resume(throwing: ModelError.blocked(.hostNotInConfig))
+            decideResponse(.failure(ModelError.blocked(.hostNotInConfig)))
             cancel()
             return false
         }
@@ -217,9 +277,9 @@ final class StreamLoader: NSObject, URLSessionDataDelegate, @unchecked Sendable 
             if let name = name as? String, let value = value as? String { headers[name] = value }
         }
         let body = locked { self.body } ?? AsyncThrowingStream { $0.finish() }
-        continuation.resume(returning: HTTPStreamResponse(status: response.statusCode, headers: headers,
-                                                          body: HTTPBody(stream: body, buffer: buffer),
-                                                          cancel: { [weak self] in self?.cancel() }))
+        decideResponse(.success(HTTPStreamResponse(status: response.statusCode, headers: headers,
+                                                   body: HTTPBody(stream: body, buffer: buffer),
+                                                   cancel: { [weak self] in self?.cancel() })))
         return true
     }
 
@@ -239,12 +299,7 @@ final class StreamLoader: NSObject, URLSessionDataDelegate, @unchecked Sendable 
         defer { session.finishTasksAndInvalidate() }
         if let error {
             let mapped = HTTPStream.map(error)
-            if let continuation = locked({ () -> CheckedContinuation<HTTPStreamResponse, Error>? in
-                defer { responseContinuation = nil }
-                return responseContinuation
-            }) {
-                continuation.resume(throwing: mapped)
-            }
+            decideResponse(.failure(mapped))
             bodyContinuation?.finish(throwing: mapped)
             return
         }

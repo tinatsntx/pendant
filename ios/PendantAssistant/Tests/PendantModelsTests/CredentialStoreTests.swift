@@ -211,6 +211,11 @@ final class FakeKeychain: @unchecked Sendable {
     }
     /// Single-item reads that asked for the key's value.
     var valueReads: Int { lock.lock(); defer { lock.unlock() }; return _valueReads }
+    /// The origin label the item for `account` holds, as text.
+    func generic(of account: String) -> String? {
+        lock.lock(); defer { lock.unlock() }
+        return (items[account]?[kSecAttrGeneric as String] as? Data).flatMap { String(data: $0, encoding: .utf8) }
+    }
 
     private static let kept = [kSecValueData as String, kSecAttrGeneric as String, kSecAttrAccessible as String]
 
