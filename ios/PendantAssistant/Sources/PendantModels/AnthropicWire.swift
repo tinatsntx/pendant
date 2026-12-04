@@ -54,14 +54,14 @@ public enum AnthropicMessagesWire {
 
 /// Turns Anthropic stream events into model events. Thinking blocks and unknown events are skipped.
 public struct AnthropicStreamDecoder: ModelStreamDecoder {
-    private struct ToolBlock: Sendable {
+    private struct ToolBlock: PendingToolCall {
         var id: String; var name: String; var json: String
         var size: Int { WireLimits.size(id, name, json) }
     }
 
-    private var tools: [Int: ToolBlock] = [:]
-    /// The size of every tool block still arriving.
-    private var toolBytes = 0
+    /// Tool blocks still arriving, within `WireLimits.maximumPendingToolCalls` and
+    /// `WireLimits.maximumToolCallBytes`.
+    private var tools = PendingToolCalls<ToolBlock>()
     private var inputTokens: Int?
     private var outputTokens = 0
     private var stopReason: StopReason?
@@ -92,7 +92,7 @@ public struct AnthropicStreamDecoder: ModelStreamDecoder {
             switch block?["type"]?.stringValue {
             case "tool_use":
                 guard let id = block?["id"]?.stringValue, let name = block?["name"]?.stringValue else { throw ModelError.invalidResponse }
-                try hold(ToolBlock(id: id, name: name, json: ""), at: index)
+                try tools.hold(ToolBlock(id: id, name: name, json: ""), at: index)
                 return []
             case "text":
                 if let text = block?["text"]?.stringValue, !text.isEmpty { return [.text(text)] }
@@ -110,15 +110,14 @@ public struct AnthropicStreamDecoder: ModelStreamDecoder {
             case "input_json_delta":
                 guard var tool = tools[index] else { return [] }
                 tool.json += delta?["partial_json"]?.stringValue ?? ""
-                try hold(tool, at: index)
+                try tools.hold(tool, at: index)
                 return []
             default:
                 return []
             }
         case "content_block_stop":
             let index = json["index"]?.intValue ?? 0
-            guard let tool = tools.removeValue(forKey: index) else { return [] }
-            toolBytes -= tool.size
+            guard let tool = tools.remove(at: index) else { return [] }
             return [.toolCall(id: tool.id, name: tool.name, argumentsJSON: tool.json.isEmpty ? "{}" : tool.json)]
         case "message_delta":
             if let reason = json["delta"]?["stop_reason"]?.stringValue { stopReason = Self.stopReason(reason) }
@@ -136,18 +135,6 @@ public struct AnthropicStreamDecoder: ModelStreamDecoder {
         default:
             return []
         }
-    }
-
-    /// Keeps a tool block that is still arriving, within `WireLimits.maximumToolCallBytes` for all of
-    /// them together.
-    private mutating func hold(_ tool: ToolBlock, at index: Int) throws {
-        let total = toolBytes - (tools[index]?.size ?? 0) + tool.size
-        guard total <= WireLimits.maximumToolCallBytes else {
-            AILog.notice(.transport, "tool call too large")
-            throw ModelError.responseTooLarge
-        }
-        tools[index] = tool
-        toolBytes = total
     }
 
     public mutating func finish() throws -> [ModelEvent] {

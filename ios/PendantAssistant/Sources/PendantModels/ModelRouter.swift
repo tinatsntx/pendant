@@ -177,49 +177,85 @@ public struct ModelRouter: Sendable {
         let policy = state.policy(for: context.feature)
         var decision = RouteDecision(route: route, candidates: [], skipped: [])
         var ceiling = Locality.cloud
+        let catalog = registry.catalog
         for ref in route {
             func skip(_ reason: SkipReason) { decision.skipped.append(.init(ref: ref, reason: reason)) }
-            // A later entry farther from the phone than an earlier one is never used, even if the
-            // earlier one is unusable. A feature set to on device therefore never reaches the network.
-            // The ceiling comes from the provider before the model is looked up, so a model the live
-            // list has not delivered yet still holds the route at its provider's locality. A provider
-            // that is not in the catalog could have sent text anywhere, so it holds the route on the phone.
-            guard let entry = registry.entry(ref.provider) else {
-                ceiling = .onDevice
-                skip(.unknownModel)
-                continue
+            let entry = registry.entry(ref.provider)
+            switch Self.eligibility(of: ref, provider: entry?.spec, hasAdapter: entry?.hasAdapter ?? false, policy: policy,
+                                    background: context.background, budget: { catalog.budget(for: $0) },
+                                    now: Changeable(state: state, context: context), ceiling: &ceiling) {
+            case .skipped(let reason):
+                skip(reason)
+            case .usable(let provider, let model):
+                guard let adapter = entry?.provider else { skip(.noAdapter); continue }
+                if case .unavailable(let reason) = await adapter.availability() { skip(.unreachable(reason)); continue }
+                decision.candidates.append(RouteCandidate(provider: provider, model: model, adapter: adapter))
             }
-            let provider = entry.spec
-            defer { ceiling = min(ceiling, provider.locality) }
-            guard provider.locality <= ceiling else { skip(.awayFromPhone); continue }
-            guard let model = provider.model(ref.model) else { skip(.unknownModel); continue }
-            guard let adapter = entry.provider else { skip(.noAdapter); continue }
-            guard !provider.requiresCredential || state.savedCredentials.contains(provider.id) else {
-                skip(.notConfigured)
-                continue
-            }
-            if provider.locality.leavesPhone {
-                guard !context.includesPrivateMaterial else { skip(.privateMaterial); continue }
-                guard policy.allows(provider.locality) else { skip(.localityNotAllowed(provider.locality)); continue }
-                guard !context.background || policy.allowOffDeviceInBackground else { skip(.backgroundNotAllowed); continue }
-            }
-            if let gap = Self.capabilityGap(model.capabilities, context.requirements) { skip(.notCapable(gap)); continue }
-            if let gap = budgetGap(provider: provider, model: model) { skip(gap); continue }
-            if case .unavailable(let reason) = await adapter.availability() { skip(.unreachable(reason)); continue }
-            decision.candidates.append(RouteCandidate(provider: provider, model: model, adapter: adapter))
         }
         return decision
+    }
+
+    /// What `eligibility` says about one route entry.
+    enum Eligibility {
+        case usable(ProviderSpec, ModelSpec)
+        case skipped(SkipReason)
+    }
+
+    /// The inputs of a decision that can change at any moment: keys, spending, and the request itself
+    /// (Private text, required capabilities).
+    struct Changeable {
+        var state: RoutingState
+        var context: RoutingContext
+    }
+
+    /// The router's checks for one route entry, in the order `decide` makes them, except whether the
+    /// adapter is reachable now. `decide` and `ModelCatalog.providersUsedInBackground` both call it,
+    /// so the key-widening rule cannot drift from the router.
+    ///
+    /// A later entry farther from the phone than an earlier one is never used, even if the earlier one
+    /// is unusable, so a feature set to on device never reaches the network. The ceiling comes from
+    /// the provider before the model is looked up, so a model the live list has not delivered yet
+    /// still holds the route at its provider's locality. A provider that is not in the catalog could
+    /// have sent text anywhere, so it holds the route on the phone. `ceiling` is updated for the next
+    /// entry whatever the result.
+    ///
+    /// With `now` nil only what config, this build and the feature's switches decide is checked:
+    /// keys, spending, Private text and capabilities are taken to allow. A model with no price is
+    /// refused either way.
+    static func eligibility(of ref: ModelRef, provider: ProviderSpec?, hasAdapter: Bool, policy: FeaturePolicy,
+                            background: Bool, budget: (ProviderSpec) -> Double?, now: Changeable?,
+                            ceiling: inout Locality) -> Eligibility {
+        guard let provider else {
+            ceiling = .onDevice
+            return .skipped(.unknownModel)
+        }
+        defer { ceiling = min(ceiling, provider.locality) }
+        guard provider.locality <= ceiling else { return .skipped(.awayFromPhone) }
+        guard let model = provider.model(ref.model) else { return .skipped(.unknownModel) }
+        guard hasAdapter else { return .skipped(.noAdapter) }
+        if let now, provider.requiresCredential, !now.state.savedCredentials.contains(provider.id) {
+            return .skipped(.notConfigured)
+        }
+        if provider.locality.leavesPhone {
+            if let now, now.context.includesPrivateMaterial { return .skipped(.privateMaterial) }
+            guard policy.allows(provider.locality) else { return .skipped(.localityNotAllowed(provider.locality)) }
+            guard !background || policy.allowOffDeviceInBackground else { return .skipped(.backgroundNotAllowed) }
+        }
+        if let now, let gap = capabilityGap(model.capabilities, now.context.requirements) { return .skipped(.notCapable(gap)) }
+        if let gap = budgetGap(provider: provider, model: model, budget: budget(provider), state: now?.state) { return .skipped(gap) }
+        return .usable(provider, model)
     }
 
     /// Only models known to be free skip the budget: on-device ones, and ones priced at zero.
     /// A model with no price counts as paid, and since its spending could never be counted it is
     /// refused until a price is set, whether or not a budget is configured. A priced model stops at
-    /// the cap unless the owner overrode it. With no budget configured there is no cap.
-    func budgetGap(provider: ProviderSpec, model: ModelSpec) -> SkipReason? {
+    /// the cap unless the owner overrode it. With no budget configured there is no cap. Without
+    /// `state`, spending is not checked.
+    static func budgetGap(provider: ProviderSpec, model: ModelSpec, budget: Double?, state: RoutingState?) -> SkipReason? {
         guard provider.locality.leavesPhone else { return nil }
         guard let price = model.price else { return .priceUnknown }
         if price.isFree { return nil }
-        guard let budget = registry.catalog.budget(for: provider) else { return nil }
+        guard let budget, let state else { return nil }
         if state.monthlySpendUSD[provider.id, default: 0] >= budget, !state.budgetOverrides.contains(provider.id) {
             return .overBudget
         }

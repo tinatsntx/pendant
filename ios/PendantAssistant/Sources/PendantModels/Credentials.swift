@@ -66,12 +66,18 @@ public struct KeyOrigin: Sendable, Hashable, CustomStringConvertible {
         "\(scheme)://\(host.contains(":") ? "[\(host.replacingOccurrences(of: "%", with: "%25"))]" : host):\(port)"
     }
 
+    /// `raw` is the host as `URL.host` returns it, which Foundation has already percent-decoded,
+    /// the IPv6 zone delimiter ("%25") included. It is not decoded again: a second decoding would turn
+    /// the zone of "fe80::1%24", interface index 24, into "$".
     static func normalize(host raw: String) -> String? {
-        var host = raw.removingPercentEncoding ?? raw
+        var host = raw
         if host.hasPrefix("["), host.hasSuffix("]") { host = String(host.dropFirst().dropLast()) }
-        host = host.precomposedStringWithCanonicalMapping.lowercased()
+        host = host.precomposedStringWithCanonicalMapping
         guard !host.isEmpty, !host.contains(where: { $0.isWhitespace || $0 == "/" }) else { return nil }
+        // An IPv6 literal is lowercased by its canonical form, and its zone keeps its case: zone
+        // names such as interface names can be case-sensitive.
         if host.contains(":") { return canonicalIPv6(host) }
+        host = host.lowercased()
         // The trailing dot of a fully qualified name is part of the destination Foundation connects to.
         let trailingDot = host.hasSuffix(".")
         if trailingDot { host.removeLast() }
@@ -91,7 +97,9 @@ public struct KeyOrigin: Sendable, Hashable, CustomStringConvertible {
 
     /// An IPv6 literal in its RFC 5952 form: lowercase hex without leading zeros, the longest run of
     /// two or more zero groups (the first, on a tie) written as "::", and an embedded IPv4 address
-    /// written as hex groups. A zone ("%en0") is kept as given. Nil when it is not an IPv6 address.
+    /// written as hex groups. An embedded IPv4 address is accepted only as the last part of the
+    /// address (RFC 4291 §2.2), never before "::". A zone ("%en0") is kept as given, case included.
+    /// Nil when it is not an IPv6 address.
     static func canonicalIPv6(_ text: String) -> String? {
         var address = Substring(text)
         var zone = ""
@@ -100,12 +108,13 @@ public struct KeyOrigin: Sendable, Hashable, CustomStringConvertible {
             zone = String(text[percent...])
             guard zone.count > 1 else { return nil }
         }
-        func groups(_ part: Substring) -> [UInt16]? {
+        // `endsAddress`: this part ends the address, so its last piece may be an IPv4 address.
+        func groups(_ part: Substring, endsAddress: Bool) -> [UInt16]? {
             guard !part.isEmpty else { return [] }
             let pieces = part.split(separator: ":", omittingEmptySubsequences: false)
             var result: [UInt16] = []
             for (index, piece) in pieces.enumerated() {
-                if index == pieces.count - 1, piece.contains(".") {
+                if endsAddress, index == pieces.count - 1, piece.contains(".") {
                     let octets = piece.split(separator: ".", omittingEmptySubsequences: false)
                     guard octets.count == 4 else { return nil }
                     var bytes: [UInt16] = []
@@ -123,10 +132,10 @@ public struct KeyOrigin: Sendable, Hashable, CustomStringConvertible {
             return result
         }
         let halves = address.components(separatedBy: "::")
-        guard halves.count <= 2, let head = groups(Substring(halves[0])) else { return nil }
+        guard halves.count <= 2, let head = groups(Substring(halves[0]), endsAddress: halves.count == 1) else { return nil }
         var all = head
         if halves.count == 2 {
-            guard let tail = groups(Substring(halves[1])), head.count + tail.count <= 7 else { return nil }
+            guard let tail = groups(Substring(halves[1]), endsAddress: true), head.count + tail.count <= 7 else { return nil }
             all += Array(repeating: 0, count: 8 - head.count - tail.count) + tail
         }
         guard all.count == 8 else { return nil }
@@ -201,32 +210,28 @@ enum Punycode {
 }
 
 extension ModelCatalog {
-    /// Providers the router could use off the phone for a background request: the feature allows
-    /// background use and the provider's locality, and the provider is on the feature's route without
-    /// an earlier entry closer to the phone. The router never moves away from the phone along a route
-    /// (`ModelRouter.decide`), so a cloud entry listed after the on-device model or after the Mac is
-    /// never reached, whether or not that earlier entry is usable. Only these providers' keys need to
-    /// be readable after the first unlock (§4.4). As in the router, an entry whose model is not in
-    /// this catalog, or whose provider has no adapter in this build (`hasAdapter`, such as every network
-    /// provider in a build without networking), is never used. Keys, budgets and availability can
-    /// change at any moment, so they are not checked: a provider that may become usable keeps its key
-    /// readable.
+    /// Providers the router could use off the phone for a background request, by the router's own
+    /// checks (`ModelRouter.eligibility`): the feature allows background use and the provider's
+    /// locality, the provider is on the feature's route without an earlier entry closer to the phone,
+    /// its model is in this catalog and has a price, and this build has an adapter for it
+    /// (`hasAdapter`, false for every network provider in a build without networking). The router
+    /// never moves away from the phone along a route, so a cloud entry listed after the on-device
+    /// model or after the Mac is never reached, whether or not that earlier entry is usable. Only
+    /// these providers' keys need to be readable after the first unlock (§4.4). Keys, spending and
+    /// availability can change at any moment, so they are not checked: a provider that may become
+    /// usable keeps its key readable. A model with no price never becomes usable until config gives
+    /// it one, and then the next reconciliation widens its key.
     public func providersUsedInBackground(policies: [Feature: FeaturePolicy],
                                           hasAdapter: (ProviderSpec) -> Bool = { _ in true }) -> Set<String> {
         var result: Set<String> = []
         for (feature, policy) in policies where policy.allowOffDeviceInBackground {
             var ceiling = Locality.cloud
             for ref in route(for: feature) {
-                // The same ceiling as the router: an unknown provider holds the route on the phone, and
-                // every known entry, usable or not, lowers it to its own locality.
-                guard let spec = provider(ref.provider) else {
-                    ceiling = .onDevice
-                    continue
-                }
-                defer { ceiling = min(ceiling, spec.locality) }
-                guard spec.locality <= ceiling, spec.locality.leavesPhone, policy.allows(spec.locality),
-                      spec.model(ref.model) != nil, hasAdapter(spec) else { continue }
-                result.insert(spec.id)
+                let spec = provider(ref.provider)
+                guard case .usable(let usable, _) = ModelRouter.eligibility(
+                    of: ref, provider: spec, hasAdapter: spec.map(hasAdapter) ?? false, policy: policy, background: true,
+                    budget: { budget(for: $0) }, now: nil, ceiling: &ceiling), usable.locality.leavesPhone else { continue }
+                result.insert(usable.id)
             }
         }
         return result
@@ -259,6 +264,55 @@ public enum KeyStatus: Sendable, Equatable {
     /// A key was saved for another origin: another scheme, host or port. It is never sent, and must
     /// be entered again (§4.4).
     case savedForOtherOrigin
+    /// A key saved by an earlier version, before origin labels were versioned. Its label cannot be
+    /// trusted to name one destination (`KeyLabel`), so it is never sent or widened, and must be
+    /// entered again (§4.4).
+    case mustBeEnteredAgain
+}
+
+/// The text a Keychain item keeps for the origin its key was entered for (§4.4).
+///
+/// Labels written now are versioned: "v2:" and the origin's `description`. An earlier build reads a
+/// versioned label as no origin at all, so it never sends the key.
+///
+/// A label without a version prefix was written by a build before versioned labels, as the bare
+/// origin text, and none of them is trusted. Those builds normalized hosts differently, so one label
+/// could stand for more than one destination: they lowercased an IPv6 zone, so "fe80::1%En0" and
+/// "fe80::1%en0" got the same label, and they decoded the host a second time, so the zone of
+/// "fd00::1%31" (interface index 31) became "1" and its label named "fd00::11", a different
+/// address. Rather than reason about which legacy labels are safe, every one is
+/// `legacy`: its key is never sent and never widened, its status is `mustBeEnteredAgain`, and AI
+/// settings asks the owner to enter it again, which writes a versioned label. A label with another
+/// version prefix, written by a later build, is `invalid`.
+enum KeyLabel {
+    static let prefix = "v2:"
+
+    enum Parsed: Equatable {
+        case origin(KeyOrigin)
+        /// A label without a version prefix, written before versioned labels: never trusted.
+        case legacy
+        /// Not an origin this build can read: the key is never sent.
+        case invalid
+    }
+
+    static func text(for origin: KeyOrigin) -> String { prefix + origin.description }
+
+    static func parse(_ text: String) -> Parsed {
+        if text.hasPrefix(prefix) {
+            let rest = String(text.dropFirst(prefix.count))
+            guard let origin = KeyOrigin(rest), origin.description == rest else { return .invalid }
+            return .origin(origin)
+        }
+        return isVersioned(text) ? .invalid : .legacy
+    }
+
+    /// Whether the label starts with a version prefix: "v", digits and ":". A legacy label starts with
+    /// its scheme ("http" or "https"), so it never does.
+    private static func isVersioned(_ text: String) -> Bool {
+        guard text.first == "v", let colon = text.firstIndex(of: ":") else { return false }
+        let digits = text[text.index(after: text.startIndex)..<colon]
+        return !digits.isEmpty && digits.allSatisfy { $0.isASCII && $0.isNumber }
+    }
 }
 
 public struct CredentialStoreError: Error, Sendable, Equatable, CustomStringConvertible {
@@ -298,7 +352,13 @@ extension CredentialStore {
     /// unlock, and only when saved for the provider's configured origin. Every other stored key is
     /// narrowed to unlocked-only, including keys of providers removed from config and keys saved for an
     /// origin the provider no longer uses. Each change is in place, so a Keychain failure keeps that
-    /// key as it was; the first failure is rethrown after the other keys are done.
+    /// key as it was; the first failure is rethrown after the other keys are done, so reconciliation
+    /// never reports success while a key is left in the wrong class.
+    ///
+    /// It reads only each key's attributes (`status`, `storedKeys`), never the key itself, so it works
+    /// while the phone is locked and an unlocked-only key's value cannot be read. When a key's status
+    /// cannot be read, that key is left as it was, neither widened nor narrowed, and the failure is
+    /// reported.
     public func reconcileAccessibility(catalog: ModelCatalog, policies: [Feature: FeaturePolicy],
                                        hasAdapter: (ProviderSpec) -> Bool = { _ in true }) throws {
         let needed = catalog.providersUsedInBackground(policies: policies, hasAdapter: hasAdapter)
@@ -306,11 +366,21 @@ extension CredentialStore {
         func attempt(_ body: () throws -> Void) {
             do { try body() } catch { if firstError == nil { firstError = error } }
         }
-        var widened: Set<String> = []
+        // Providers whose key is not narrowed below: widened, or left alone after a failed read.
+        var kept: Set<String> = []
         for spec in catalog.providers where spec.requiresCredential && needed.contains(spec.id) {
-            guard let origin = spec.keyOrigin, case .saved = (try? status(provider: spec.id, origin: origin)) ?? .none else { continue }
+            guard let origin = spec.keyOrigin else { continue }
+            let current: KeyStatus
+            do {
+                current = try status(provider: spec.id, origin: origin)
+            } catch {
+                if firstError == nil { firstError = error }
+                kept.insert(spec.id)
+                continue
+            }
+            guard case .saved = current else { continue }
             attempt { try changeAccessibility(provider: spec.id, origin: origin, to: .afterFirstUnlockThisDeviceOnly) }
-            widened.insert(spec.id)
+            kept.insert(spec.id)
         }
         let stored: [String: KeyAccessibility]
         do {
@@ -318,7 +388,7 @@ extension CredentialStore {
         } catch {
             throw firstError ?? error
         }
-        for (provider, accessibility) in stored where accessibility != .whenUnlockedThisDeviceOnly && !widened.contains(provider) {
+        for (provider, accessibility) in stored where accessibility != .whenUnlockedThisDeviceOnly && !kept.contains(provider) {
             attempt { try restrictToUnlocked(provider: provider) }
         }
         if let firstError { throw firstError }
@@ -409,7 +479,8 @@ public struct KeychainOperations: Sendable {
 }
 
 /// Keys as Keychain generic passwords: one item per provider, never synchronized, readable only on
-/// this device. The item's generic attribute holds the origin the key was entered for (§4.4).
+/// this device. The item's generic attribute holds the origin the key was entered for, as a
+/// versioned `KeyLabel` (§4.4).
 ///
 /// Replacing a key or changing its accessibility updates the item in place, so a Keychain failure
 /// leaves the earlier key as it was; nothing is deleted first.
@@ -463,7 +534,7 @@ public struct KeychainCredentialStore: CredentialStore {
     public func save(_ key: APIKey, provider: String, origin: KeyOrigin, accessibility: KeyAccessibility) throws {
         let attributes: [String: Any] = [
             kSecValueData as String: Data(key.secret.utf8),
-            kSecAttrGeneric as String: Data(origin.description.utf8),
+            kSecAttrGeneric as String: Data(KeyLabel.text(for: origin).utf8),
             kSecAttrAccessible as String: Self.accessibleValue(accessibility),
             kSecAttrLabel as String: "Pendant Keeper AI key",
         ]
@@ -480,6 +551,7 @@ public struct KeychainCredentialStore: CredentialStore {
     }
 
     public func changeAccessibility(provider: String, origin: KeyOrigin, to accessibility: KeyAccessibility) throws {
+        // Only a key labelled with exactly this origin: a legacy label is never widened.
         guard case .saved(let current) = try status(provider: provider, origin: origin), current != accessibility else { return }
         let attributes = [kSecAttrAccessible as String: Self.accessibleValue(accessibility)]
         let status = operations.update(baseQuery(provider: provider) as CFDictionary, attributes as CFDictionary)
@@ -528,13 +600,18 @@ public struct KeychainCredentialStore: CredentialStore {
     }
 
     public func key(provider: String, origin: KeyOrigin) throws -> APIKey? {
-        guard let (data, storedOrigin, _) = try read(provider: provider), storedOrigin == origin else { return nil }
+        guard let (data, label, _) = try read(provider: provider), label == .origin(origin) else { return nil }
         return String(data: data, encoding: .utf8).flatMap(APIKey.init)
     }
 
+    /// Reads the item's attributes only, never the key, so it works while the phone is locked.
     public func status(provider: String, origin: KeyOrigin) throws -> KeyStatus {
-        guard let (_, storedOrigin, accessibility) = try read(provider: provider) else { return .none }
-        return storedOrigin == origin ? .saved(accessibility: accessibility) : .savedForOtherOrigin
+        guard let (label, accessibility) = try readAttributes(provider: provider) else { return .none }
+        switch label {
+        case .origin(let stored): return stored == origin ? .saved(accessibility: accessibility) : .savedForOtherOrigin
+        case .legacy: return .mustBeEnteredAgain
+        case .invalid: return .savedForOtherOrigin
+        }
     }
 
     public func remove(provider: String) throws {
@@ -545,8 +622,8 @@ public struct KeychainCredentialStore: CredentialStore {
         }
     }
 
-    /// The key, the origin it was saved for (nil when the label is not an origin) and its class.
-    private func read(provider: String) throws -> (Data, KeyOrigin?, KeyAccessibility)? {
+    /// The key, the label of the origin it was saved for and its class.
+    private func read(provider: String) throws -> (Data, KeyLabel.Parsed, KeyAccessibility)? {
         var query = baseQuery(provider: provider)
         query[kSecReturnData as String] = kCFBooleanTrue
         query[kSecReturnAttributes as String] = kCFBooleanTrue
@@ -559,8 +636,29 @@ public struct KeychainCredentialStore: CredentialStore {
             AILog.notice(.keys, "key not read", .status(Int(status)))
             throw CredentialStoreError("The Keychain could not read the key (status \(status)).")
         }
-        let origin = (attributes[kSecAttrGeneric as String] as? Data).flatMap { String(data: $0, encoding: .utf8) }.flatMap(KeyOrigin.init)
-        return (data, origin, Self.accessibility(attributes[kSecAttrAccessible as String] as? String))
+        let (origin, accessibility) = Self.originAndAccessibility(attributes)
+        return (data, origin, accessibility)
+    }
+
+    /// The label of the origin a key was saved for and its class, from the item's attributes alone
+    /// (`kSecReturnAttributes`, never `kSecReturnData`).
+    private func readAttributes(provider: String) throws -> (KeyLabel.Parsed, KeyAccessibility)? {
+        var query = baseQuery(provider: provider)
+        query[kSecReturnAttributes as String] = kCFBooleanTrue
+        query[kSecMatchLimit as String] = kSecMatchLimitOne
+        var result: CFTypeRef?
+        let status = operations.copyMatching(query as CFDictionary, &result)
+        if status == errSecItemNotFound { return nil }
+        guard status == errSecSuccess, let attributes = result as? [String: Any] else {
+            AILog.notice(.keys, "key attributes not read", .status(Int(status)))
+            throw CredentialStoreError("The Keychain could not read the key's details (status \(status)).")
+        }
+        return Self.originAndAccessibility(attributes)
+    }
+
+    private static func originAndAccessibility(_ attributes: [String: Any]) -> (KeyLabel.Parsed, KeyAccessibility) {
+        let label = (attributes[kSecAttrGeneric as String] as? Data).flatMap { String(data: $0, encoding: .utf8) }.map(KeyLabel.parse) ?? .invalid
+        return (label, accessibility(attributes[kSecAttrAccessible as String] as? String))
     }
 }
 #endif

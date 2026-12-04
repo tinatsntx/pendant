@@ -140,18 +140,20 @@ final class AISettingsModel {
     }
 
     /// "Send test prompt": streams a fixed synthetic prompt from one model, for the owner's manual
-    /// check of each provider. The reply is shown on screen only.
+    /// check of each provider. The reply is shown on screen only, and only its first
+    /// `BoundedText.testReplyLimit` bytes are kept, marked when cut short. The rest of the stream is
+    /// still read, so the ledger settles on the usage the provider reports.
     func sendTestPrompt(_ spec: ProviderSpec, model modelID: String) async {
         guard let services else { return }
         busy.insert(spec.id)
         defer { busy.remove(spec.id) }
-        var reply = ""
+        var reply = BoundedText(limit: BoundedText.testReplyLimit)
         setupResult[spec.id] = "Sending the test prompt to \(modelID)…"
         do {
             for try await event in services.setup.testPrompt(spec, model: modelID) {
-                if case .text(let text) = event {
-                    reply += text
-                    setupResult[spec.id] = "\(modelID): \(reply)"
+                if case .text(let text) = event, !reply.isTruncated {
+                    reply.append(text)
+                    setupResult[spec.id] = "\(modelID): \(reply.display)"
                 }
             }
             if reply.isEmpty { setupResult[spec.id] = "\(modelID) answered with no text." }
@@ -459,6 +461,9 @@ private struct AIProviderView: View {
             case .savedForOtherOrigin:
                 Label("The saved key was entered for another endpoint, port or scheme and is never sent here. Enter it again.", systemImage: "exclamationmark.triangle.fill")
                     .foregroundStyle(.orange)
+            case .mustBeEnteredAgain:
+                Label("Enter this key again. An earlier version saved it in a format that does not say exactly which address it was for, so it is never sent.", systemImage: "exclamationmark.triangle.fill")
+                    .foregroundStyle(.orange)
             }
             SecureField(status == KeyStatus.none ? "Paste key" : "Paste a new key", text: $keyText)
                 .textContentType(.password)
@@ -521,6 +526,7 @@ private struct ProviderRow: View {
                     case .saved: Text("· key saved")
                     case .none: Text("· no key")
                     case .savedForOtherOrigin: Text("· key for another endpoint")
+                    case .mustBeEnteredAgain: Text("· enter this key again")
                     }
                 }
             }

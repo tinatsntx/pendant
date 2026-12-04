@@ -40,8 +40,11 @@ final class AIServices: Sendable {
         ledger = UsageLedger(storage: library)
         activity = ActivityLog(storage: library)
         // Private marks arrive in phase 2b. Until then every recording counts as Private, so no
-        // recording text can leave the phone; no 1b feature sends any (§4.3).
-        gate = OutboundGate(policies: { library.loadFeatureSettings().policies }, marks: EveryRecordingPrivate())
+        // recording text can leave the phone; no 1b feature sends any (§4.3). The revision changes
+        // with every write to the switches or the model list, so a request whose policy snapshot
+        // was overtaken by a change is refused at its last step (phase 2b adds mark changes to it).
+        gate = OutboundGate(policies: { library.loadFeatureSettings().policies }, marks: EveryRecordingPrivate(),
+                            revision: { library.settingsRevision })
         #if KEEPER_AI_NETWORK
         environment = TransportEnvironment(
             credentials: self.credentials, ledger: ledger, activity: activity, gate: gate,
@@ -91,11 +94,11 @@ final class AIServices: Sendable {
     }
 
     #if KEEPER_AI_NETWORK
-    /// The live scene state, read before every attempt and retry (§4.3): anything but the
-    /// background counts as the foreground.
-    @Sendable static func appInForeground() async -> Bool {
+    /// The live scene state, read on the main actor as the last step before every attempt and retry
+    /// starts (§4.3): anything but the background counts as the foreground.
+    @MainActor static func appInForeground() -> Bool {
         #if canImport(UIKit)
-        await MainActor.run { UIApplication.shared.applicationState != .background }
+        UIApplication.shared.applicationState != .background
         #else
         true
         #endif
