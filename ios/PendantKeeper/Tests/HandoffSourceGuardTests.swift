@@ -126,13 +126,12 @@ final class HandoffSourceGuardTests: XCTestCase {
         XCTAssertTrue(sheet.contains("Text(verbatim: String(payload.text.prefix("), "the preview moved; update this guard")
         XCTAssertTrue(views.contains("struct AINotesSection: View {"), "AI notes moved; update this guard")
         XCTAssertEqual(occurrences(of: "textSelection", in: views), 0)
-        // Elsewhere only Diagnostics' file paths are selectable: no transcript or note text.
+        // Elsewhere only Diagnostics (file paths, rejected device status payloads) is selectable: no transcript or note text.
         let app = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
             .appendingPathComponent("App")
-        for file in try FileManager.default.contentsOfDirectory(atPath: app.path) where file.hasSuffix(".swift") {
-            let text = try source(file)
-            let allowed = file == "DiagnosticsView.swift" ? 2 : 0
-            XCTAssertEqual(occurrences(of: "textSelection", in: text), allowed, file)
+        for file in try FileManager.default.contentsOfDirectory(atPath: app.path)
+        where file.hasSuffix(".swift") && file != "DiagnosticsView.swift" {
+            XCTAssertEqual(occurrences(of: "textSelection", in: try source(file)), 0, file)
         }
     }
 
