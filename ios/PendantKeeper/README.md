@@ -62,7 +62,7 @@ Complete a sync and allow 24 hours for the verified copies to age. **First stora
 
 A pending request is checked against the original recorder after any interrupted batch has stopped. Keeper does not resend that request. If Keeper reports an anomaly, read its notice in Archive before considering another supervised trial.
 
-Until storage freeing is in use, a storage-freeing lock or rejected page does not raise an alert. Storage freeing is in use once a supervised trial has passed or was started in this session, a storage-free request awaits its status check, or the recorder confirmed an earlier request. The **Automatic storage freeing** preference alone does not count: it is on by default and frees nothing before a trial passes. The notice still appears in **Archive → Pendant storage** and is listed in **Archive → Diagnostics**.
+Until storage freeing is in use, a storage-freeing lock or rejected page does not raise an alert. Storage freeing is in use once a supervised trial has passed or was started in this session, a storage-free request awaits its status check, or any recorder has confirmed an earlier request. The last condition is app-wide: a confirmed request from any recorder counts, not only the selected one. The **Automatic storage freeing** preference alone does not count: it is on by default and frees nothing before a trial passes. The notice still appears in **Archive → Pendant storage** and is listed in **Archive → Diagnostics**.
 
 ## Recording storage on the iPhone
 
@@ -93,7 +93,7 @@ Relaunch Keeper with the original Pendant nearby and the iPhone unlocked. Keeper
 
 ## If the Pendant was left downloading
 
-Another app, such as Limitless, or an earlier session can leave the Pendant in a download mode with no Keeper sync in the journal. If the preflight status reply matches Keeper's request, is otherwise valid, and reports a known download mode (1 BLE batch, 2 BLE realtime or 3 Wi-Fi), Keeper does the following:
+Another app, such as Limitless, or an earlier session can leave the Pendant in a download mode with no Keeper sync in the journal. If the preflight status reply matches Keeper's request, is otherwise valid, reports consistent storage values (the same check the ordinary preflight applies), and reports a known download mode (1 BLE batch, 2 BLE realtime or 3 Wi-Fi), Keeper does the following:
 
 1. It records `foundDownloadsOn` in the journal.
 2. It sends one stop, the same command it uses for cleanup.
@@ -103,7 +103,7 @@ Keeper continues only when a matching reply confirms downloads are off; it then 
 
 Each sync attempt sends at most one recovery stop. That limit is separate from the normal stop that ends a batch Keeper journaled, which it never counts. A recovered attempt that goes on to sync therefore sends two stops: the recovery stop before any batch, then its own batch's stop.
 
-Pages that arrive while the recovery stop takes effect are never saved, acknowledged or freed; the following batch delivers them again. A page that was only partly received when downloads were confirmed off is discarded before the batch starts, so later fragments cannot complete it. A malformed fragment during recovery ends the attempt; only its structure (field numbers, wire types and lengths) is listed in Diagnostics, and its bytes are never written to the archive.
+Pages that arrive during recovery are never saved, acknowledged or freed; the following batch delivers them again. Recovery lasts until Keeper writes the batch's START, including the wait for the archive to be ready after downloads are confirmed off. Immediately before START, Keeper discards any partly received message, so later fragments cannot complete it. A malformed fragment during recovery ends the attempt and its bytes are never written to the archive. Diagnostics list only its header values (index, sequence and count) and, for every other field, the field number, wire type and length.
 
 **Downgrade risk.** Builds before this change cannot read a journal that contains `foundDownloadsOn`, `downloadsOnStopConfirmed` or `downloadsOnStopUnconfirmed`. Such a build keeps a copy as `sync-journal-unreadable-<UUID>.json`, starts a new journal with only a possibly active batch to stop, and loses the sync history and outstanding ranges from view. Reinstalling the newer build does not bring them back automatically. After a recovery event is written, do not install an older build.
 
@@ -113,18 +113,18 @@ Pages that arrive while the recovery stop takes effect are never saved, acknowle
 
 When Keeper refuses a status reply, the Sync message ends with the reason in parentheses, for example “(Pendant reported downloads on, mode 1.)”. **Archive → Diagnostics** lists the last 20 refused replies and the storage-freeing notices kept off screen.
 
-Both are saved in `Library/Application Support/Pendant Keeper/status-diagnostics.json` in Keeper’s data container, beside `sync-journal.json`. The file is excluded from backup and readable after first unlock. It is written in the background, never on the main thread, and entries recorded in quick succession share one write, so recording a refused reply never delays the radio. A file with more than 20 entries of a kind is trimmed to the newest 20 when read. Copy it from a connected iPhone with:
+Both are saved in `Library/Application Support/Pendant Keeper/Diagnostics/status-diagnostics.json` in Keeper’s data container, in a folder beside `sync-journal.json`. Builds before this change kept it beside the journal; Keeper reads that file once and removes it after its first write to the new folder. The file is excluded from backup and readable after first unlock. It is written in the background, never on the main thread, and entries recorded in quick succession share one write, so recording a refused reply never delays the radio. Its temporary files stay inside the Diagnostics folder. A file with more than 20 entries of a kind is trimmed to the newest 20 when read. If an attempt ends with a write still queued, Keeper keeps its background time for at most 2 seconds so the write can finish. Copy it from a connected iPhone with:
 
 ```sh
 xcrun devicectl device copy from --device <device-id> --domain-type appDataContainer \
   --domain-identifier com.tinatsntx.pendantkeeper \
-  --source "Library/Application Support/Pendant Keeper/status-diagnostics.json" --destination status-diagnostics.json
+  --source "Library/Application Support/Pendant Keeper/Diagnostics/status-diagnostics.json" --destination status-diagnostics.json
 ```
 
 The JSON has `statusRejections` (at most 20, oldest first) and `storageFreeing` (at most 20; a repeated notice updates `last` and `repeats`). Each status rejection has:
 
 - `date`, `phase` (`preflight`, `stopConfirmation`, `cleanupStop` or `freshStatus`) and `requestID`, the ID Keeper sent.
-- `code` and `diagnosis`: the first check that failed, such as `unexpectedTopLevelField`, `noResponseMessage`, `requestIDMismatch`, `extraResponseField`, `downloadsOn` (modes 1–3 only), `unknownMode` (any other non-OFF mode, described as “Pendant reported an unknown mode N.”), `deviceStatusFieldRejected`, `malformedField`, `modeOmitted`, `storageMissing` or `storageInvalid`. A malformed fragment during recovery is `recoveryInvalidFragment`; a reply the check never examined starts with `unexamined:`.
+- `code` and `diagnosis`: the first check that failed, such as `unexpectedTopLevelField`, `noResponseMessage`, `requestIDMismatch`, `extraResponseField`, `downloadsOn` (modes 1–3 only), `unknownMode` (any other non-OFF mode, described as “Pendant reported an unknown mode N.”), `deviceStatusFieldRejected`, `malformedField`, `modeOmitted`, `storageMissing` or `storageInvalid`. A malformed fragment during recovery is `recoveryInvalidFragment`, and its `payload` keeps only the fragment header values; a reply the check never examined starts with `unexamined:`.
 - `payload`: `byteCount`, `complete`, `truncated`, `unparsed`, and `fields`. Each field has a dotted `path` (`5.6` is status field 6), `wireType`, a `value` for varints and a `length` otherwise. Top-level fields, the members of status (5) and response (6), and the members of status's nested messages (including storage, `5.5`) are listed. No payload bytes are recorded.
 
 ## Verification limits

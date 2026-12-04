@@ -392,6 +392,10 @@ public struct TrialStorageSnapshot: Codable, Equatable {
     public let freePages: UInt64
     public let totalPages: UInt64
     public var isEmpty: Bool { newest < Int64(oldest) }
+    /// The storage consistency Keeper requires before acting on a status: reversed or wrapped bounds (an empty
+    /// range) are consistent only with no occupied slot. The parser already guarantees free <= total and a newest
+    /// index that fits a page index. Keeper's preflight and its recovery from downloads left on share this check.
+    public var isConsistent: Bool { !isEmpty || freePages == totalPages }
 
     public static func fieldNumbers(in payload: Data) throws -> [UInt64] {
         try Wire.fields(payload).map(\.number)
@@ -466,14 +470,16 @@ public struct TrialStorageSnapshot: Codable, Equatable {
     /// The sync mode of a status reply that would pass every condition of `confirmsBatchStopped` except OFF:
     /// the same envelope, response and request-ID correlation, a known non-OFF mode (pendant-cli
     /// `PendantSyncMode` 1 BLE batch, 2 BLE realtime, 3 Wi-Fi; proto/server.proto:8-13 at the pinned revision),
-    /// the device-status schema and a valid storage status. Nil for anything else, including OFF, an unknown mode
-    /// and a reply the strict check would throw on. It identifies downloads left on; it never confirms a stop.
+    /// the device-status schema and a valid, consistent storage status (`isConsistent`, as the preflight requires).
+    /// Nil for anything else, including OFF, an unknown mode, contradictory storage values and a reply the strict
+    /// check would throw on. It identifies downloads left on; it never confirms a stop.
     public static func correlatedDownloadsOnMode(_ payload: Data, requestID: UInt32) -> UInt64? {
         let (diagnosis, error) = evaluateBatchStopped(payload, requestID: requestID)
         guard error == nil, case let .downloadsOn(mode) = diagnosis, BatchStopDiagnosis.downloadModes.contains(mode),
               let top = try? Wire.fields(payload), let statusBytes = try? Wire.message(top, 5),
               let content = try? Wire.fields(statusBytes), deviceStatusRejection(content) == nil,
-              let storage = try? Wire.message(content, 5), (try? Self(storage: storage)) != nil else { return nil }
+              let storage = try? Wire.message(content, 5), let snapshot = try? Self(storage: storage),
+              snapshot.isConsistent else { return nil }
         return mode
     }
 

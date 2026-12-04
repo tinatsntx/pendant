@@ -124,6 +124,12 @@ struct KeeperArchiveBackupPolicy: KeeperFilePolicy {
         }
     }
 
+    /// True when nothing exists at `url` any more, without following a final symbolic link. Only such an entry may
+    /// be skipped: an entry that still exists keeps every check, including the symbolic-link refusal.
+    static func vanished(_ url: URL) -> Bool {
+        (try? FileManager.default.attributesOfItem(atPath: url.path)) == nil
+    }
+
     func apply() throws {
         let files = FileManager.default
         let support = self.support.resolvingSymlinksInPath().standardizedFileURL
@@ -139,14 +145,20 @@ struct KeeperArchiveBackupPolicy: KeeperFilePolicy {
             try files.contentsOfDirectory(at: directory, includingPropertiesForKeys: [.isSymbolicLinkKey])
         }
         for child in try children(support) where child.lastPathComponent != "Archive" {
-            guard try child.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink != true else {
-                throw CoreError.unsafePath
+            do {
+                guard try child.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink != true else {
+                    throw CoreError.unsafePath
+                }
+                // Owner decision 2026-12-02: AI chats, kept suggestions and the owner's model config are
+                // her own input and go into the device backup. Rebuildable AI caches stay excluded.
+                let isDirectory = try child.resourceValues(forKeys: [.isDirectoryKey]).isDirectory == true
+                let assistant = isDirectory && child.lastPathComponent == "Assistant Library"
+                try flags.setExcluded(!assistant, at: child)
+            } catch _ where Self.vanished(child) {
+                // Another writer's durable replacement renamed or removed its `.pending-*` temporary (or any other
+                // entry) after the listing. A file that no longer exists needs no flag; its replacement inherits.
+                continue
             }
-            // Owner decision 2026-12-02: AI chats, kept suggestions and the owner's model config are
-            // her own input and go into the device backup. Rebuildable AI caches stay excluded.
-            let isDirectory = try child.resourceValues(forKeys: [.isDirectoryKey]).isDirectory == true
-            let assistant = isDirectory && child.lastPathComponent == "Assistant Library"
-            try flags.setExcluded(!assistant, at: child)
         }
         if files.fileExists(atPath: archive.path) {
             guard archive.standardizedFileURL.path == archive.resolvingSymlinksInPath().path else {
@@ -155,15 +167,20 @@ struct KeeperArchiveBackupPolicy: KeeperFilePolicy {
             let journal = archive.appending(path: "storage-freeing")
             try files.createDirectory(at: journal, withIntermediateDirectories: true)
             for child in try children(archive) {
-                guard try child.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink != true else {
-                    throw CoreError.unsafePath
-                }
                 let included = ["raw", "ledger", "offload-index"].contains(child.lastPathComponent)
-                if included {
-                    guard try child.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey]).isDirectory == true,
-                          child.standardizedFileURL.path == child.resolvingSymlinksInPath().path else { throw CoreError.unsafePath }
+                do {
+                    guard try child.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink != true else {
+                        throw CoreError.unsafePath
+                    }
+                    if included {
+                        guard try child.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey]).isDirectory == true,
+                              child.standardizedFileURL.path == child.resolvingSymlinksInPath().path else { throw CoreError.unsafePath }
+                    }
+                    try flags.setExcluded(!included, at: child)
+                } catch _ where !included && Self.vanished(child) {
+                    // A transient entry, such as a `.pending-*` temporary, disappeared after the listing.
+                    continue
                 }
-                try flags.setExcluded(!included, at: child)
             }
             try flags.setExcluded(false, at: archive)
         }

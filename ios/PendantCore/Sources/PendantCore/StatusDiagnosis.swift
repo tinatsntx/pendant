@@ -171,6 +171,26 @@ public struct StatusPayloadDump: Codable, Equatable, Sendable {
         self.truncated = truncated
     }
 
+    /// A structural description of a BLE fragment packet that failed to parse. Only the recognized header varints
+    /// (field 1 index, 2 sequence, 3 count) keep their values, as in `Fragment.headerDescription`. Every other field,
+    /// including the payload (4) and any varint, is listed by number, wire type and length only, with no value.
+    public init(fragment packet: Data) {
+        var fields: [Field] = []
+        var truncated = false
+        let top = Wire.prefix(packet)
+        for field in top.fields {
+            guard fields.count < Self.fieldLimit else { truncated = true; break }
+            let header = field.type == 0 && (1...3).contains(field.number)
+            fields.append(Field(path: String(field.number), wireType: field.type, value: header ? field.value : nil,
+                                length: field.type == 0 ? nil : field.bytes?.count))
+        }
+        byteCount = packet.count
+        complete = top.complete
+        self.fields = fields
+        unparsed = []
+        self.truncated = truncated
+    }
+
     /// For example `5:len 12 {5.5:len 4 {5.5.1=7 5.5.5=20} 5.8=1} 6:len 2 {6.1=42}`.
     public var compact: String {
         var out: [String] = []
@@ -182,6 +202,8 @@ public struct StatusPayloadDump: Codable, Equatable, Sendable {
             closeUntil(field.path)
             if let value = field.value {
                 out.append("\(field.path)=\(value)")
+            } else if field.wireType == 0 {
+                out.append("\(field.path):varint")
             } else {
                 let width = field.wireType == 2 ? "len" : "wire\(field.wireType) len"
                 let opens = fields.contains { $0.path.hasPrefix(field.path + ".") }

@@ -141,7 +141,8 @@ final class SyncEngine {
     private(set) var storageFreeingNotice: String?
     var storageFreeingAlert: String?
     /// Storage freeing is in use once a supervised trial passed or was started in this session, a storage-free
-    /// request awaits its status check, or the recorder confirmed an earlier one. The automatic preference alone
+    /// request awaits its status check, or any recorder confirmed an earlier one (app-wide, not only the selected
+    /// recorder). The automatic preference alone
     /// does not count: it defaults to on and frees nothing before a trial passes. Until then its locks and
     /// rejections are recorded in Diagnostics and Archive → Pendant storage without an alert.
     var storageFreeingInUse: Bool {
@@ -204,13 +205,18 @@ final class SyncEngine {
     private var stopRejection = ""
     private var stopReason: String?
     /// Recovery from downloads left on with no Keeper batch journaled, such as by another app or an earlier
-    /// session. `stopSent` waits for the STOP write; `awaitingOff` holds the status request sent after it.
-    private enum DownloadsOnRecovery: Equatable { case stopSent, awaitingOff(UInt32) }
+    /// session. `stopSent` waits for the STOP write; `awaitingOff` holds the status request sent after it;
+    /// `offConfirmed` is the interval after a confirmed OFF until the journaled START is written, including the
+    /// asynchronous archive-readiness check. While any of them is set, nothing that arrives is captured or persisted.
+    private enum DownloadsOnRecovery: Equatable { case stopSent, awaitingOff(UInt32), offConfirmed }
     private var downloadsOnRecovery: DownloadsOnRecovery?
     /// At most one recovery STOP per sync attempt; reset only when the attempt ends. It is separate from the normal
     /// STOP that ends a journaled Keeper batch, which this flag never counts or limits. A successful recovery
     /// therefore writes two STOPs in one attempt: the recovery STOP, then the batch's own STOP.
     private var downloadsOnStopUsed = false
+    /// The bounded wait in `releaseBackground` and the token that identifies it.
+    private var backgroundRelease: (any SyncTimer)?
+    private var backgroundReleaseToken: UUID?
     /// The batch stopped because every required index arrived but some only as unverified evidence.
     /// A valid copy arriving before OFF supersedes that evidence when the sync finishes.
     private var stoppedForUnverified = false
@@ -1036,11 +1042,35 @@ final class SyncEngine {
         diagnostics = diagnosticsStore.diagnostics
     }
 
-    /// Diagnostics only: a malformed fragment during recovery from downloads left on. The entry holds structure
-    /// (field numbers, wire types and lengths), never the fragment's bytes.
+    /// Seconds the background assertion may be kept after an attempt ends, while a queued diagnostics write finishes.
+    static let diagnosticsGrace: Double = 2
+
+    /// Ends the background assertion, after any queued diagnostics write completes, for at most `diagnosticsGrace`
+    /// seconds. A new attempt that starts meanwhile keeps the assertion, and its own end releases it.
+    private func releaseBackground() {
+        backgroundRelease?.cancel()
+        backgroundRelease = nil
+        guard diagnosticsStore.writePending else { background?.end(); return }
+        let token = UUID()
+        backgroundReleaseToken = token
+        let release: () -> Void = { [weak self] in
+            guard let self, self.backgroundReleaseToken == token else { return }
+            self.backgroundReleaseToken = nil
+            self.backgroundRelease?.cancel()
+            self.backgroundRelease = nil
+            guard self.phase == .idle else { return }
+            self.background?.end()
+        }
+        backgroundRelease = scheduler.after(Self.diagnosticsGrace) { release() }
+        diagnosticsStore.whenWritesFinish(release)
+    }
+
+    /// Diagnostics only: a malformed fragment during recovery from downloads left on. The entry holds the fragment
+    /// header values (index, sequence, count) and, for every other field, only its number, wire type and length:
+    /// never the fragment's bytes or any other scalar value.
     private func noteRecoveryFragment(_ bytes: Data, detail: String) {
         diagnosticsStore.recordStatusRejection(phase: .preflight, requestID: preflightRequest, code: "recoveryInvalidFragment",
-                                               diagnosis: detail, payload: bytes)
+                                               diagnosis: detail, dump: StatusPayloadDump(fragment: bytes))
         diagnostics = diagnosticsStore.diagnostics
     }
 
@@ -1332,11 +1362,9 @@ final class SyncEngine {
         guard let target else { throw JournalError.wrongRecorder }
         if case .awaitingOff(let stopped) = downloadsOnRecovery, stopped == request {
             // The STOP for downloads left on is confirmed by the same unchanged OFF check. Record it before the
-            // ordinary preflight continues; a batch still needs its own journal entry first.
-            downloadsOnRecovery = nil
-            // A page that began arriving before the STOP took effect must never be completed by fragments received
-            // after START. Drop every incomplete message before the ordinary preflight can start a batch.
-            radio.discardPartialMessages()
+            // ordinary preflight continues; a batch still needs its own journal entry first. Recovery exclusion stays
+            // on until `startBatch` writes START, so traffic during the archive-readiness wait is never persisted.
+            downloadsOnRecovery = .offConfirmed
             do {
                 try store.recordDownloadsOnRecovery(.downloadsOnStopConfirmed, peripheral: target, requestID: request,
                                                     detail: "Downloads confirmed off after Keeper's stop.")
@@ -1356,8 +1384,9 @@ final class SyncEngine {
             return
         }
         // The parser guarantees free <= total. Reversed or wrapped bounds are empty only with no occupied slot.
+        // Recovery from downloads left on applies the same `isConsistent` check before it may send a STOP.
         let occupied = snapshot.totalPages - snapshot.freePages
-        if snapshot.isEmpty && occupied > 0 {
+        if !snapshot.isConsistent {
             end(Self.contradictoryStatus(oldest: Int64(snapshot.oldest), newest: snapshot.newest, occupied: occupied)
                 + " Nothing was downloaded. Saved pages are kept; tap Sync now to try again.")
             return
@@ -1458,6 +1487,12 @@ final class SyncEngine {
         }
         if let remaining = background?.remainingBackgroundTime { sceneBackgroundTimeChanged(remaining: remaining) }
         guard phase == .receiving else { return }
+        if downloadsOnRecovery == .offConfirmed {
+            // Recovery exclusion ends only here: after archive readiness and the durable journal entry, immediately
+            // before START. Any fragment received before this point can never complete a message after START.
+            radio.discardPartialMessages()
+            downloadsOnRecovery = nil
+        }
         try send(.startBatch)
     }
 
@@ -1788,11 +1823,12 @@ final class SyncEngine {
 
     private func end(_ text: String) {
         cancelTimer()
-        if downloadsOnRecovery != nil {
+        if let recovery = downloadsOnRecovery {
             downloadsOnRecovery = nil
             radio.discardPartialMessages()
-            // Best effort: no gate depends on this record, and the next attempt checks the mode again.
-            if let target {
+            // Best effort: no gate depends on this record, and the next attempt checks the mode again. A STOP already
+            // confirmed OFF (`offConfirmed`) is not recorded again as unconfirmed.
+            if recovery != .offConfirmed, let target {
                 try? store.recordDownloadsOnRecovery(.downloadsOnStopUnconfirmed, peripheral: target, requestID: nil, detail: text)
             }
         }
@@ -1826,7 +1862,7 @@ final class SyncEngine {
         afterDisconnect = nil
         backgroundDeadline?.cancel()
         backgroundDeadline = nil
-        background?.end()
+        releaseBackground()
         let success = !gate && (verified || skippedRecent)
         // A verified check satisfies any wake deferred while it ran or before it.
         if success { pendingWakes = [] }
