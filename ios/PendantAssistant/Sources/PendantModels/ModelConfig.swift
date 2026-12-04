@@ -234,6 +234,20 @@ public struct ModelCatalog: Sendable, Equatable {
         return catalog
     }
 
+    /// A revision no settings counter reaches, so the outbound gate never treats it as current.
+    public static let unusableRevision = UInt64.max
+
+    /// This catalog for display only: read under `revision`, but every provider is bound to a revision
+    /// that is never current, so the outbound gate refuses any request through it. Used when the owner's
+    /// layer could not be read or was rejected, because the shipped defaults alone may include a provider
+    /// or model the owner turned off. On-device providers never pass through the gate and stay usable.
+    public func boundForDisplayOnly(readUnder revision: UInt64) -> ModelCatalog {
+        var catalog = self
+        catalog.revision = revision
+        for index in catalog.providers.indices { catalog.providers[index].catalogRevision = Self.unusableRevision }
+        return catalog
+    }
+
     public func provider(_ id: String) -> ProviderSpec? { providers.first { $0.id == id } }
 
     public func model(_ ref: ModelRef) -> (ProviderSpec, ModelSpec)? {

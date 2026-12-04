@@ -74,15 +74,21 @@ public struct AssistantLibrary: Sendable {
         } catch {
             var catalog = try ModelCatalog.resolve(defaults: defaults, user: nil, discovered: discovered)
             catalog.userLayer = .rejected([Self.issue(Self.userConfigName, "Could not be read: \(Self.describe(error))")])
-            return catalog.bound(to: revision)
+            // Without the owner's layer the defaults may include a provider the owner turned off, so this
+            // catalog is for display only until a read succeeds.
+            return catalog.boundForDisplayOnly(readUnder: revision)
         }
         // A repeated key loads as whichever value the decoder keeps, so such a file is not used at all.
         if let user, let problem = Self.loadProblem(user) {
             var catalog = try ModelCatalog.resolve(defaults: defaults, user: nil, discovered: discovered)
             catalog.userLayer = .rejected([Self.issue(Self.userConfigName, "Not used: \(problem)")])
-            return catalog.bound(to: revision)
+            return catalog.boundForDisplayOnly(readUnder: revision)
         }
-        return try ModelCatalog.resolve(defaults: defaults, user: user, discovered: discovered).bound(to: revision)
+        let catalog = try ModelCatalog.resolve(defaults: defaults, user: user, discovered: discovered)
+        // A rejected owner layer leaves the shipped defaults in its place, which may include a provider the
+        // owner turned off: display only, like a layer that could not be read.
+        if case .rejected = catalog.userLayer { return catalog.boundForDisplayOnly(readUnder: revision) }
+        return catalog.bound(to: revision)
     }
 
     /// Sets one feature's route in the owner's file and leaves every other byte as written.

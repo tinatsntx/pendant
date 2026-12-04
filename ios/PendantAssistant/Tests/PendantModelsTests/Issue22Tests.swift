@@ -147,3 +147,56 @@ private let discoveringStub = #"{"schema":1,"providers":[{"id":"stub","kind":"op
         #expect(result.events == [.fellBack(from: ref("cloud/big"), error: .offline)])
     }
 }
+
+// Review of PR #23: a catalog built without the owner's layer is for display only, and a model that
+// only discovery listed disappears from the catalog when the list is replaced.
+@Suite struct Issue22ReviewTests {
+    private static let config = #"""
+    { "schema": 1, "monthlyBudgetUSD": 10, "providers": [
+      { "id": "openai", "kind": "openai-chat", "name": "OpenAI", "baseURL": "https://api.example.invalid/v1",
+        "auth": "bearer", "discoverModels": true, "price": { "in": 1, "out": 2 }, "models": [] },
+      { "id": "spare", "kind": "openai-chat", "name": "Spare", "baseURL": "https://spare.example.invalid/v1",
+        "auth": "bearer", "price": { "in": 1, "out": 2 }, "models": [{ "id": "s1", "context": 1000, "maxOutput": 100 }] } ] }
+    """#
+
+    private func library() throws -> AssistantLibrary {
+        let support = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        let library = AssistantLibrary(support: support)
+        try FileManager.default.createDirectory(at: library.directory, withIntermediateDirectories: true)
+        return library
+    }
+
+    @Test func anUnreadableOrRejectedOwnerLayerGivesADisplayOnlyCatalog() throws {
+        let library = try library()
+        defer { try? FileManager.default.removeItem(at: library.support) }
+        // A repeated key: the owner's layer is rejected and the defaults stand in.
+        try Data(#"{"schema":1,"routes":{"ask":["spare/s1"]},"routes":{}}"#.utf8).write(to: library.userConfigURL)
+        let rejected = try library.loadCatalog(defaults: Data(Self.config.utf8))
+        guard case .rejected = rejected.userLayer else { Issue.record("layer used"); return }
+        #expect(rejected.provider("spare")?.catalogRevision == ModelCatalog.unusableRevision)
+        #expect(rejected.provider("spare")?.catalogRevision != library.settingsRevision)
+        // A directory where the file should be: it cannot be read.
+        try FileManager.default.removeItem(at: library.userConfigURL)
+        try FileManager.default.createDirectory(at: library.userConfigURL, withIntermediateDirectories: false)
+        let unreadable = try library.loadCatalog(defaults: Data(Self.config.utf8))
+        guard case .rejected = unreadable.userLayer else { Issue.record("layer used"); return }
+        #expect(unreadable.provider("spare")?.catalogRevision == ModelCatalog.unusableRevision)
+        // Once the file is readable again, the catalog is current.
+        try FileManager.default.removeItem(at: library.userConfigURL)
+        let readable = try library.loadCatalog(defaults: Data(Self.config.utf8))
+        #expect(readable.provider("spare")?.catalogRevision == library.settingsRevision)
+    }
+
+    @Test func aDiscoveryOnlyModelDisappearsWhenTheListIsReplaced() throws {
+        let library = try library()
+        defer { try? FileManager.default.removeItem(at: library.support) }
+        try library.saveDiscoveredModels(["openai": [ModelEntry(id: "found-1")]])
+        let before = try library.loadCatalog(defaults: Data(Self.config.utf8))
+        #expect(before.model(ModelRef("openai/found-1")!) != nil)
+        try library.saveDiscoveredModels(["openai": [ModelEntry(id: "found-2")]])
+        let after = try library.loadCatalog(defaults: Data(Self.config.utf8))
+        #expect(after.model(ModelRef("openai/found-1")!) == nil)
+        #expect(after.model(ModelRef("openai/found-2")!) != nil)
+        #expect(before.provider("openai")?.catalogRevision != library.settingsRevision, "the earlier spec is stale")
+    }
+}
