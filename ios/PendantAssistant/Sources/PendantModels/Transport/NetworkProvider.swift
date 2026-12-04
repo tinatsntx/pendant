@@ -21,10 +21,12 @@ public struct TransportEnvironment: Sendable {
     /// The longest `retry-after` Keeper waits in the foreground. A longer one fails at once with
     /// `rateLimited(retryAfter:)`, so the screen can say when to try again.
     public var maximumRetryDelay: TimeInterval
-    /// Whether the app is in the foreground right now. It is read again before every attempt,
-    /// retries included: a request that started in the foreground but whose app has since moved to
-    /// the background is checked by the gate as a background request, so setup stops and a feature
-    /// without background use is refused, and no retry starts in the background.
+    /// Whether the app is in the foreground right now. It is read live for every attempt, retries
+    /// included, and read again after the attempt's last await, right before the request is issued
+    /// (`ProviderTransport.open`): a request that started in the foreground but whose app has since
+    /// moved to the background is checked by the gate as a background request, so setup stops and a
+    /// feature without background use is refused, and no retry starts in the background. Each
+    /// attempt is logged with the state its final decision read.
     public var inForeground: @Sendable () async -> Bool
 
     public init(credentials: any CredentialStore, ledger: UsageLedger, activity: ActivityLog, gate: OutboundGate,
@@ -96,8 +98,9 @@ public struct NetworkModelProvider: ModelProvider {
     /// `EventPipe` of at most `StreamLimits.maximumQueuedEventBytes`; while it is full the parser stops
     /// reading the body, whose unread bytes count against `SessionOptions.maximumBufferedBytes`, and
     /// past that the response fails with `responseTooLarge` and is stopped. The parser holds at most
-    /// one line and one event (`ServerSentEventParser`), and the decoder at most
-    /// `WireLimits.maximumToolCallBytes` of tool calls still arriving.
+    /// one line and one event (`ServerSentEventParser`) and hands over events one at a time, and the
+    /// decoder at most `WireLimits.maximumPendingToolCalls` tool calls still arriving, within
+    /// `WireLimits.maximumToolCallBytes`.
     func send(_ request: ModelRequest, setup: Bool) -> AsyncThrowingStream<ModelEvent, Error> {
         EventPipe<ModelEvent>.stream(limit: StreamLimits.maximumQueuedEventBytes, size: { $0.retainedBytes }) { pipe in
             try await run(request, setup: setup, into: pipe)
@@ -161,29 +164,26 @@ public struct NetworkModelProvider: ModelProvider {
         do {
             for attempt in 1...attempts {
                 try Task.checkCancellation()
-                // The scene state is read live right before each attempt, after any backoff wait, and
-                // the attempt is logged with the state it really runs in.
-                let foreground = await environment.inForeground()
-                let livePurpose = foreground ? purpose : await transport.live(purpose)
-                if let lastError {
-                    // A retry asks the gate again first: a feature without background use is refused.
-                    if let refusal = await transport.refusal(for: request.model, purpose: livePurpose) {
-                        log.attempt = attempt
-                        log.background = request.background || !foreground
-                        log.time = environment.now()
-                        throw ModelError.blocked(refusal)
-                    }
-                    // Retries are for the foreground only (§4.6). The app left during the wait: the
-                    // request ends with the failure already logged, and nothing more is sent.
-                    guard foreground else {
-                        logged = true
-                        throw lastError
-                    }
-                }
                 log.attempt = attempt
-                log.background = request.background || !foreground
                 log.time = environment.now()
-                let response = try await transport.open(wireRequest, purpose: livePurpose)
+                // The gate, the key and the scene state are all decided in `open`, which reads the
+                // state live after its last await, right before the request is issued. A retry is
+                // for the foreground only (§4.6), and that is part of the same final decision.
+                var foreground = true
+                let response: HTTPStreamResponse
+                do {
+                    response = try await transport.open(wireRequest, purpose: purpose, foregroundOnly: lastError != nil,
+                                                        observedForeground: &foreground)
+                } catch is ProviderTransport.ForegroundRequired {
+                    // The app left before the retry was issued: the request ends with the failure
+                    // already logged, and nothing more is sent.
+                    logged = true
+                    throw lastError ?? CancellationError()
+                } catch {
+                    log.background = request.background || !foreground
+                    throw error
+                }
+                log.background = request.background || !foreground
                 // Every way out of this attempt, error or not, stops the response.
                 defer { response.cancel() }
                 lastStatus = response.status
@@ -242,12 +242,18 @@ public struct NetworkModelProvider: ModelProvider {
             }
         }
         try await withTaskCancellationHandler {
-            for try await chunk in response.body {
+            reading: for try await chunk in response.body {
                 try Task.checkCancellation()
-                let events: [ServerSentEvent]
-                do { events = try parser.feed(chunk) } catch { throw ModelError.invalidResponse }
-                for event in events { try await forward(try decoder.decode(event)) }
-                if decoder.isFinished { break }
+                // One event at a time: each is decoded and forwarded, waiting for the reader, before
+                // the next is parsed, so a chunk of many small events is never held as events at once.
+                var index = chunk.startIndex
+                while true {
+                    let event: ServerSentEvent?
+                    do { event = try parser.next(in: chunk, from: &index) } catch { throw ModelError.invalidResponse }
+                    guard let event else { break }
+                    try await forward(try decoder.decode(event))
+                    if decoder.isFinished { break reading }
+                }
             }
             try Task.checkCancellation()
             try await forward(try decoder.finish())
@@ -282,19 +288,41 @@ struct ProviderTransport: Sendable {
     /// The purpose as it stands now: a request whose app has moved to the background counts as a
     /// background request, whatever it was when it was made.
     func live(_ purpose: OutboundGate.Purpose) async -> OutboundGate.Purpose {
-        guard await !environment.inForeground() else { return purpose }
+        Self.purpose(purpose, foreground: await environment.inForeground())
+    }
+
+    static func purpose(_ purpose: OutboundGate.Purpose, foreground: Bool) -> OutboundGate.Purpose {
+        guard !foreground else { return purpose }
         switch purpose {
         case .setup: return .setup(background: true)
         case .feature(let feature, _, let sources): return .feature(feature, background: true, sources: sources)
         }
     }
 
-    /// Checks the gate for this exact request, adds the key saved for this exact origin, and opens it.
+    /// Thrown by `open` for a request that may run only in the foreground, such as a retry, when the
+    /// app is not in the foreground at the final decision. Nothing was sent.
+    struct ForegroundRequired: Error {}
+
+    /// How many times `open` checks the gate again when the scene state changes during the check,
+    /// before it refuses the request.
+    static let maximumStateChanges = 4
+
+    /// `open(_:purpose:foregroundOnly:observedForeground:)` without the observed state.
     func open(_ wire: WireRequest, purpose: OutboundGate.Purpose) async throws -> HTTPStreamResponse {
+        var foreground = true
+        return try await open(wire, purpose: purpose, observedForeground: &foreground)
+    }
+
+    /// Checks the gate for this exact request, adds the key saved for this exact origin, and opens it.
+    ///
+    /// The scene state decides the gate's purpose (a request whose app has left the foreground is a
+    /// background request) and, with `foregroundOnly`, whether the request may go at all. It is read
+    /// live again after every await, as the last step before the request is issued: if it changed
+    /// while the gate was checked, the gate is asked again for the new state. `observedForeground`
+    /// is set to the state the request was decided on, for the activity log.
+    func open(_ wire: WireRequest, purpose: OutboundGate.Purpose, foregroundOnly: Bool = false,
+              observedForeground: inout Bool) async throws -> HTTPStreamResponse {
         guard let url = url(for: wire.path), let origin = KeyOrigin(url: url) else { throw ModelError.blocked(.hostNotInConfig) }
-        if let refusal = await environment.gate.check(provider: spec, url: url, purpose: await live(purpose)) {
-            throw ModelError.blocked(refusal)
-        }
         var request = URLRequest(url: url)
         request.httpMethod = wire.method.rawValue
         request.httpShouldHandleCookies = false
@@ -302,29 +330,56 @@ struct ProviderTransport: Sendable {
         for (name, value) in wire.headers where !Self.forbiddenConfigHeaders.contains(name.lowercased()) {
             request.setValue(value, forHTTPHeaderField: name)
         }
-        if spec.auth != .none {
-            let key: APIKey?
-            do {
-                // The origin of the address this request goes to, not of the config: a key entered for
-                // another scheme, host or port is never sent.
-                key = try environment.credentials.key(provider: spec.id, origin: origin)
-            } catch {
-                throw ModelError.notConfigured
+        request.httpBody = wire.body
+        var foreground = await environment.inForeground()
+        observedForeground = foreground
+        var keyAdded = false
+        for check in 0... {
+            if let refusal = await environment.gate.check(provider: spec, url: url, purpose: Self.purpose(purpose, foreground: foreground)) {
+                throw ModelError.blocked(refusal)
             }
-            guard let key else {
-                if case .savedForOtherOrigin = (try? environment.credentials.status(provider: spec.id, origin: origin)) ?? .none {
-                    throw ModelError.blocked(.keyNotForHost)
-                }
-                throw ModelError.notConfigured
+            if foregroundOnly, !foreground { throw ForegroundRequired() }
+            if !keyAdded {
+                try addKey(to: &request, origin: origin)
+                keyAdded = true
             }
-            switch spec.auth {
-            case .xAPIKey: request.setValue(key.secret, forHTTPHeaderField: "x-api-key")
-            case .bearer: request.setValue("Bearer \(key.secret)", forHTTPHeaderField: "Authorization")
-            case .none: break
+            // The final decision: the state right before the request is issued, after every await.
+            let now = await environment.inForeground()
+            observedForeground = now
+            if now == foreground { break }
+            foreground = now
+            // A state that keeps changing never settles on a decision: refuse, as for the background.
+            guard check + 1 < Self.maximumStateChanges else {
+                if foregroundOnly { throw ForegroundRequired() }
+                if case .setup = purpose { throw ModelError.blocked(.setupNotForeground) }
+                throw ModelError.blocked(.backgroundNotAllowed)
             }
         }
-        request.httpBody = wire.body
         return try await HTTPStream.open(request, options: environment.session)
+    }
+
+    /// Adds the key saved for exactly this origin, or throws when there is none.
+    private func addKey(to request: inout URLRequest, origin: KeyOrigin) throws {
+        guard spec.auth != .none else { return }
+        let key: APIKey?
+        do {
+            // The origin of the address this request goes to, not of the config: a key entered for
+            // another scheme, host or port is never sent.
+            key = try environment.credentials.key(provider: spec.id, origin: origin)
+        } catch {
+            throw ModelError.notConfigured
+        }
+        guard let key else {
+            if case .savedForOtherOrigin = (try? environment.credentials.status(provider: spec.id, origin: origin)) ?? .none {
+                throw ModelError.blocked(.keyNotForHost)
+            }
+            throw ModelError.notConfigured
+        }
+        switch spec.auth {
+        case .xAPIKey: request.setValue(key.secret, forHTTPHeaderField: "x-api-key")
+        case .bearer: request.setValue("Bearer \(key.secret)", forHTTPHeaderField: "Authorization")
+        case .none: break
+        }
     }
 
     func entry(model: String?, feature: String, purpose: ActivityEntry.Purpose, background: Bool, passageCount: Int) -> ActivityEntry {

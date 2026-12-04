@@ -3,10 +3,13 @@ import Foundation
 /// A stream whose producer waits while its reader is behind (backpressure).
 ///
 /// `AsyncThrowingStream`'s own continuation queues without bound: a producer that decodes faster
-/// than the screen reads would hold every decoded event in memory. Here the producer's `send` returns
-/// only while the events waiting for the reader add up to at most `limit` bytes (by `size`), so at
-/// most `limit` bytes plus the one event just sent are ever queued. A network adapter that waits stops
-/// reading its response body, whose own buffer then fills and fails the request, stopping it.
+/// than the screen reads would hold every decoded event in memory. Here the limit is strict: `send`
+/// queues an event only while the events waiting for the reader, that one included, add up to at
+/// most `limit` bytes (by `size`), and otherwise waits before queueing it. The one exception is an
+/// event larger than `limit` on its own, which is queued alone once the queue is empty, so the
+/// producer never deadlocks. At most `limit` bytes, or that one event, are ever queued; the event a
+/// waiting producer holds is its own, not the queue's. A network adapter that waits stops reading its
+/// response body, whose own buffer then fills and fails the request, stopping it.
 ///
 /// The producer runs in its own task. When the reader cancels or drops the stream, the task is
 /// cancelled and a waiting `send` throws `CancellationError`.
@@ -21,6 +24,8 @@ public final class EventPipe<Element: Sendable>: @unchecked Sendable {
     private var cancelled = false
     private var reader: CheckedContinuation<Element?, Error>?
     private var producer: CheckedContinuation<Void, Error>?
+    /// The size of the event the waiting producer holds, which must fit before it is woken.
+    private var producerNeeds = 0
     private var onCancel: (@Sendable () -> Void)?
 
     init(limit: Int, size: @escaping @Sendable (Element) -> Int) {
@@ -59,38 +64,52 @@ public final class EventPipe<Element: Sendable>: @unchecked Sendable {
     /// The bytes sent but not yet read, for tests.
     var pendingBytes: Int { locked { queuedBytes } }
 
-    /// Hands `element` to the reader, waiting while the reader is more than `limit` bytes behind.
+    /// Hands `element` to the reader, waiting while it would take the queue past `limit` bytes.
     /// Throws `CancellationError` once the reader has gone.
     public func send(_ element: Element) async throws {
-        let step: SendStep = locked {
-            if cancelled || finished { return .gone }
-            if let waiting = reader {
-                reader = nil
-                return .handOff(waiting)
-            }
-            queue.append(element)
-            queuedBytes += size(element)
-            return queuedBytes > limit ? .wait : .queued
-        }
-        switch step {
-        case .gone: throw CancellationError()
-        case .handOff(let waiting): waiting.resume(returning: element)
-        case .queued: break
-        case .wait:
-            try await withTaskCancellationHandler {
-                try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-                    let resume: Result<Void, Error>? = locked {
-                        if cancelled { return .failure(CancellationError()) }
-                        if queuedBytes <= limit { return .success(()) }
-                        producer = continuation
-                        return nil
-                    }
-                    if let resume { continuation.resume(with: resume) }
+        let bytes = size(element)
+        while true {
+            let step: SendStep = locked {
+                if cancelled || finished { return .gone }
+                if let waiting = reader {
+                    reader = nil
+                    return .handOff(waiting)
                 }
-            } onCancel: {
-                self.cancel()
+                guard fits(bytes) else { return .wait }
+                queue.append(element)
+                queuedBytes += bytes
+                return .queued
+            }
+            switch step {
+            case .gone: throw CancellationError()
+            case .handOff(let waiting):
+                waiting.resume(returning: element)
+                return
+            case .queued:
+                return
+            case .wait:
+                // Wait for room, then try again: the reader may also have started waiting meanwhile.
+                try await withTaskCancellationHandler {
+                    try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                        let resume: Result<Void, Error>? = locked {
+                            if cancelled { return .failure(CancellationError()) }
+                            if fits(bytes) || reader != nil { return .success(()) }
+                            producer = continuation
+                            producerNeeds = bytes
+                            return nil
+                        }
+                        if let resume { continuation.resume(with: resume) }
+                    }
+                } onCancel: {
+                    self.cancel()
+                }
             }
         }
+    }
+
+    /// Whether an event of `bytes` may be queued now. Call with the lock held.
+    private func fits(_ bytes: Int) -> Bool {
+        queue.isEmpty || queuedBytes + bytes <= limit
     }
 
     func finish(throwing error: Error? = nil) {
@@ -119,7 +138,7 @@ public final class EventPipe<Element: Sendable>: @unchecked Sendable {
                         let element = queue.removeFirst()
                         queuedBytes -= size(element)
                         var wake: CheckedContinuation<Void, Error>?
-                        if queuedBytes <= limit, let waiting = producer {
+                        if fits(producerNeeds), let waiting = producer {
                             producer = nil
                             wake = waiting
                         }

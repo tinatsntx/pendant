@@ -37,26 +37,46 @@ public struct ServerSentEventParser: Sendable {
 
     public enum ParseError: Error, Equatable { case lineTooLong, eventTooLarge }
 
-    /// Feeds a chunk and returns every event it completed.
+    /// Feeds a chunk and returns every event it completed. A chunk can complete any number of
+    /// events, so the network adapters use `next(in:from:)`, which hands over one at a time.
     public mutating func feed<Bytes: Sequence>(_ bytes: Bytes) throws -> [ServerSentEvent] where Bytes.Element == UInt8 {
         var events: [ServerSentEvent] = []
         for byte in bytes {
-            if afterCR {
-                afterCR = false
-                if byte == 0x0A { continue }   // the LF of a CR LF pair split across bytes or chunks
-            }
-            switch byte {
-            case 0x0D:
-                afterCR = true
-                if let event = try endLine() { events.append(event) }
-            case 0x0A:
-                if let event = try endLine() { events.append(event) }
-            default:
-                line.append(byte)
-                if line.count > Self.maximumLineBytes { throw ParseError.lineTooLong }
-            }
+            if let event = try consume(byte) { events.append(event) }
         }
         return events
+    }
+
+    /// Reads `bytes` from `index` up to and including the byte that completes the next event, and
+    /// returns that event with `index` just past it. Returns nil with `index` at the end when the
+    /// rest of the chunk completes no event. However many events a chunk holds, at most one exists
+    /// at a time, so a caller that forwards each before asking for the next holds no more.
+    public mutating func next<Bytes: Collection>(in bytes: Bytes, from index: inout Bytes.Index) throws -> ServerSentEvent?
+        where Bytes.Element == UInt8 {
+        while index < bytes.endIndex {
+            let byte = bytes[index]
+            bytes.formIndex(after: &index)
+            if let event = try consume(byte) { return event }
+        }
+        return nil
+    }
+
+    private mutating func consume(_ byte: UInt8) throws -> ServerSentEvent? {
+        if afterCR {
+            afterCR = false
+            if byte == 0x0A { return nil }   // the LF of a CR LF pair split across bytes or chunks
+        }
+        switch byte {
+        case 0x0D:
+            afterCR = true
+            return try endLine()
+        case 0x0A:
+            return try endLine()
+        default:
+            line.append(byte)
+            if line.count > Self.maximumLineBytes { throw ParseError.lineTooLong }
+            return nil
+        }
     }
 
     /// True when bytes or fields are pending that no blank line has closed. The stream ended mid-event,
