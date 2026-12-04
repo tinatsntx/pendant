@@ -126,6 +126,9 @@ final class SyncEngine {
     private var trialRecorder: UUID?
     private var batchProblem: String?
     private var suppressStorageWork = false
+    /// `storageAnomaly` already ran this attempt. Only this gates the one-shot anomaly reports; `suppressStorageWork`
+    /// (this attempt cannot be used for freeing) never silences them.
+    private var anomalyReported = false
     private var foreground = false
     private var reconciliationRequested = false
     /// The owner asked for the pending storage request to be checked. A real fault's backoff does not hold that.
@@ -238,14 +241,12 @@ final class SyncEngine {
     /// Raw GATT notifications (`KeeperRadioEvent.notified`) while `startResponsePending`, counted before reassembly,
     /// so fragments of messages that never complete count as well.
     private var earlyNotifications = (count: 0, bytes: 0)
-    /// Applies to the raw notifications and, separately, to the held messages. The write response is due at the next
-    /// connection event (15–30 ms on iOS). The fastest link iOS offers, the 2M PHY with data length extension, carries
-    /// at most about 175 kB/s, roughly 960 notifications of 182 bytes or 720 of 244 bytes per second. 1024
-    /// notifications therefore cover at least about one second of delay at any rate the Pendant can reach, and several
-    /// seconds at ordinary connection intervals. 512 KiB is 1024 notifications of 512 bytes, just under the ATT
-    /// maximum, so it binds only for oversized notifications. Together they bound what is held unexamined, partial
-    /// messages included, to about 1 MiB. Exceeding either stops the batch, unconfirmed, keeps nothing, and
-    /// disqualifies it from storage freeing; its pages stay on the Pendant for the next sync.
+    /// Memory limits, applied to the raw notifications and, separately, to the held messages. Together they bound what
+    /// is held unexamined, partial messages included, to about 1 MiB; 512 KiB is 1024 notifications of 512 bytes, just
+    /// under the ATT maximum. Not a timing guarantee: ATT bounds the write response only by its 30-second transaction
+    /// timeout. As an estimate, 1024 notifications last about a second at the fastest iOS link and several seconds at
+    /// ordinary intervals; the Pendant's real rate is unmeasured. Exceeding either stops the batch, unconfirmed, keeps
+    /// nothing, and disqualifies it from storage freeing; its pages stay on the Pendant for the next sync.
     static let earlyTrafficLimit = (notifications: 1024, bytes: 512 << 10)
     static let earlyTrafficOverflow = "The Pendant sent more than Keeper holds before it confirmed the download request. "
         + "Nothing from this batch is kept and storage freeing will not use it. Tap Sync now to try again."
@@ -1031,6 +1032,7 @@ final class SyncEngine {
     private func storageAnomaly(_ detail: String) {
         batchProblem = detail
         suppressStorageWork = true
+        anomalyReported = true
         guard let freeing else {
             if makeFreeing != nil { storageFreeingNotice = detail; alertStorageFreeing(detail) }
             return
@@ -1120,6 +1122,7 @@ final class SyncEngine {
     private func begin(_ next: Purpose, grant: BackgroundGrant? = nil) {
         purpose = next
         suppressStorageWork = false
+        anomalyReported = false
         batchProblem = nil
         progress = next == .sync ? nil : progress
         let wanted: UUID?
@@ -1208,7 +1211,11 @@ final class SyncEngine {
     private func receive(_ event: KeeperRadioEvent) {
         guard phase != .idle else { return }
         if case let .notified(size) = event {
-            if startResponsePending, phase == .receiving { countEarlyNotification(size) }
+            if startResponsePending, phase == .receiving, countEarlyNotification(size) {
+                // The overflow consumed this notification: neither its message nor its error is delivered, so it
+                // cannot interrupt the STOP the overflow just sent.
+                radio.consumeCurrentNotification()
+            }
             return
         }
         if startResponsePending, phase == .receiving {
@@ -1239,9 +1246,9 @@ final class SyncEngine {
                     storageAnomaly(reason)
                     if freeing == nil, makeFreeing != nil { preserveUnexpected(data, index: 0, detail: reason) }
                 }
-                if !suppressStorageWork, let window = progress?.window,
+                if !anomalyReported, let window = progress?.window,
                    let outside = FlashPage.storageBufferPrefix(in: data).buffers.lazy.compactMap({ try? FlashPage.trialIndex(of: $0) })
-                       .first(where: { $0 < window.oldest || (reserved?.observing == true && $0 > window.newest) }) {
+                       .first(where: { isOutside($0, window) }) {
                     let reason = "Page \(outside) outside \(window.oldest)–\(window.newest), session \(window.session), on \(target?.uuidString ?? "?")."
                     storageAnomaly(reason)
                     if freeing == nil, makeFreeing != nil { preserveUnexpected(data, index: outside, detail: reason) }
@@ -1506,7 +1513,7 @@ final class SyncEngine {
         if downloadsOnRecovery == .offConfirmed { downloadsOnRecovery = nil }
         batchProblem = nil
         batch = StorageFreeingBatch(scope: scope, connection: connection, startingAt: state)
-        if !dropped.isEmpty { disqualify(droppedAtStart: dropped) }
+        if !dropped.isEmpty { disqualify(droppedAtStart: dropped, window: window) }
         recoveryNeeded = true
         receivedIndices = []
         deliveredIndices = []
@@ -1534,23 +1541,57 @@ final class SyncEngine {
     /// storage: it opens no reservation, finishes no observation and cannot pass the trial. The dropped bytes never
     /// reach capture or the ledger, so they cover nothing in the archive; the batch's own delivery must bring each
     /// page whole.
-    private func disqualify(droppedAtStart dropped: [FragmentReassembler.Unfinished]) {
-        let pages = Set(dropped.flatMap(\.pageIndices)).sorted()
+    private func disqualify(droppedAtStart dropped: [FragmentReassembler.Unfinished], window: SyncWindow) {
+        disqualify(dropped, Self.describe(dropped) + " arrived before this batch's START and were dropped unexamined. "
+                   + "Storage freeing will not use this batch.", window: window)
+    }
+
+    /// The rule every delivered page gets: below the batch window, or above it during a follow-up observation.
+    private func isOutside(_ index: UInt32, _ window: SyncWindow) -> Bool {
+        index < window.oldest || (reserved?.observing == true && index > window.newest)
+    }
+
+    /// Storage freeing proceeds only while the reassembler holds no unfinished message at the moment of each decision:
+    /// accepting the stopped observation at stop status, letting a follow-up observation pass, and the storage-free
+    /// write itself, in the same synchronous step. An open message may be a conflicting or unexpected page that was
+    /// never examined. Returns false, having disqualified this observation or reservation and recorded why.
+    private func noUnfinishedMessages(at decision: String) -> Bool {
+        let open = radio.unfinishedMessages
+        guard !open.isEmpty else { return true }
+        disqualify(open, Self.describe(open) + " still incomplete at \(decision). Storage freeing will not use this batch.",
+                   window: progress?.window)
+        return false
+    }
+
+    private static func describe(_ messages: [FragmentReassembler.Unfinished]) -> String {
+        let pages = Set(messages.flatMap(\.pageIndices)).sorted()
         let named = pages.isEmpty ? "" : ", naming page " + pages.prefix(8).map { String($0) }.joined(separator: ", ")
-        let bytes = dropped.reduce(0) { $0 + $1.bytes }
-        let reason = "\(dropped.count) unfinished message(s) (\(bytes) bytes\(named)) arrived before this batch's START and "
-            + "were dropped unexamined. Storage freeing will not use this batch."
+        let bytes = messages.reduce(0) { $0 + $1.bytes }
+        return "\(messages.count) unfinished message(s) (\(bytes) bytes\(named))"
+    }
+
+    /// An unfinished message only disqualifies this attempt: it was never examined, and the next sync delivers the
+    /// page again whole. It is also an anomaly, which locks storage freeing until a new trial, when it names a page
+    /// outside the window, the same rule a delivered page gets: a redelivery of freed pages is evidence that the
+    /// Pendant did not free what it confirmed.
+    private func disqualify(_ messages: [FragmentReassembler.Unfinished], _ reason: String, window: SyncWindow?) {
         batchProblem = reason
         suppressStorageWork = true
         if makeFreeing != nil { storageFreeingNotice = reason }
+        guard !anomalyReported, let window,
+              let page = Set(messages.flatMap(\.pageIndices)).sorted().first(where: { isOutside($0, window) }) else { return }
+        storageAnomaly("Page \(page) outside \(window.oldest)–\(window.newest), session \(window.session), named by an unfinished "
+                       + "message on \(target?.uuidString ?? "?").")
     }
 
-    private func countEarlyNotification(_ size: Int) {
+    /// True when this notification overflowed the limits.
+    private func countEarlyNotification(_ size: Int) -> Bool {
         earlyNotifications.count += 1
         earlyNotifications.bytes += size
-        if earlyNotifications.count > Self.earlyTrafficLimit.notifications || earlyNotifications.bytes > Self.earlyTrafficLimit.bytes {
-            overflowEarlyTraffic()
-        }
+        guard earlyNotifications.count > Self.earlyTrafficLimit.notifications
+                || earlyNotifications.bytes > Self.earlyTrafficLimit.bytes else { return false }
+        overflowEarlyTraffic()
+        return true
     }
 
     private func holdEarly(_ event: KeeperRadioEvent, size: Int) {
@@ -1646,10 +1687,10 @@ final class SyncEngine {
             case .replay, .restored: current.replayed += 1
             case let .conflict(index):
                 current.conflicts += 1
-                if !suppressStorageWork { storageAnomaly("Conflicting archived bytes for page \(index) on \(target?.uuidString ?? "?").") }
+                if !anomalyReported { storageAnomaly("Conflicting archived bytes for page \(index) on \(target?.uuidString ?? "?").") }
             case let .unverified(index):
                 current.unverified += 1
-                if !suppressStorageWork { storageAnomaly("Unverified page \(index.map(String.init) ?? "?") on \(target?.uuidString ?? "?").") }
+                if !anomalyReported { storageAnomaly("Unverified page \(index.map(String.init) ?? "?") on \(target?.uuidString ?? "?").") }
             }
             if let index = result.index {
                 if current.window.contains(index) {
@@ -1720,6 +1761,9 @@ final class SyncEngine {
 
     private func stopBatch(reason: String?) {
         guard phase == .receiving else { return }
+        // Unconfirmed: nothing open in the reassembler can belong to a usable batch, and 64 open groups would make
+        // the reassembler refuse the OFF status itself.
+        if startResponsePending { radio.discardPartialMessages() }
         discardEarlyTraffic()
         stopReason = reason
         stopStatusRequest = nil
@@ -1761,7 +1805,8 @@ final class SyncEngine {
             }
             // A batch whose START was never confirmed is only cleanup: no observation, no reservation, no `.freeing`.
             let confirmed = mayPersistBatchTraffic
-            if let witness = batch, confirmed, freeingAvailable, protectedDataAvailable, !suppressStorageWork {
+            if let witness = batch, confirmed, freeingAvailable, protectedDataAvailable, !suppressStorageWork,
+               noUnfinishedMessages(at: "the stop status") {
                 do {
                     let stop = try StorageFreeingStatus(payload: data, scope: witness.scope, connection: connection, requestID: request)
                     try batch?.finish(stop)
@@ -1861,6 +1906,10 @@ final class SyncEngine {
                 return
             }
             if link.observing {
+                guard noUnfinishedMessages(at: "the end of the follow-up observation") else {
+                    end(text)
+                    return
+                }
                 phase = .freeing
                 link.finishObservation(witness)
                 return
@@ -1869,6 +1918,10 @@ final class SyncEngine {
             runFreeing(link) {
                 let performed = try await freeing.afterSync(witness, supervised: supervised, on: link, validate: {
                     try self.checkReservation(link, supervised: supervised)
+                    // Also run synchronously immediately before the storage-free write is submitted.
+                    guard self.noUnfinishedMessages(at: "the storage-free write") else {
+                        throw StorageFreeingError.unexpectedDelivery(self.batchProblem ?? "Unfinished message")
+                    }
                 }, submitted: self.refreshFreeingState, observe: { after in
                     try await self.observeFollowingBatch(after, on: link)
                 })

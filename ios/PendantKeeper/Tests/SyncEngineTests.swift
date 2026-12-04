@@ -105,12 +105,17 @@ private final class FakeRadio: KeeperRadio {
         droppedPartials += dropped
         return dropped
     }
+    var unfinishedMessages: [FragmentReassembler.Unfinished] { assembler.unfinished }
+    private var currentNotificationConsumed = false
+    func consumeCurrentNotification() { currentNotificationConsumed = true }
     /// One GATT notification through the connection's reassembler, mirroring `KeeperBluetooth`: the raw
     /// `.notified` count first, then whatever the reassembler made of it.
     func notify(_ packet: Data) {
         deliverDueStartResponse()
         let received = Result { try assembler.receive(packet) }
+        currentNotificationConsumed = false
         event?(.notified(packet.count))
+        guard connected, !currentNotificationConsumed else { currentNotificationConsumed = false; return }
         do {
             guard let message = try received.get() else { return }
             event?(.payload(message))
@@ -4214,7 +4219,210 @@ final class StorageSyncIntegrationTests: XCTestCase, @unchecked Sendable {
         try await f.until("trial conclusion") { h.engine.phase == .idle }
         XCTAssertFalse(h.engine.storageTrialPassed, "a dropped redelivery across the follow-up START fails the trial")
         XCTAssertEqual(f.writes, [32])
-        XCTAssertTrue(h.engine.storageFreeingNotice?.contains("page 5") == true, h.engine.storageFreeingNotice ?? "nil")
+        XCTAssertTrue(h.engine.storageFreeingNotice?.lowercased().contains("page 5") == true, h.engine.storageFreeingNotice ?? "nil")
+    }
+
+    // MARK: PR #30 third review: no unfinished message at any storage-freeing decision
+
+    /// Third review, finding 1 (Codex's first probe): a conflicting page 1 begun after START was submitted, while its
+    /// response was pending, is still incomplete at OFF. The stop status accepts no observation and opens no
+    /// reservation, so no storage-free command is sent.
+    func testUnfinishedMessageAtStopStatusDisqualifiesTheBatch() async throws {
+        let f = try StorageSyncFixture()
+        defer { f.h.close(); try? FileManager.default.removeItem(at: f.h.root) }
+        let h = f.h
+        try await f.initialSync()
+        h.radio.startResponse = .held
+        h.engine.startStorageTrial()
+        f.connect()
+        f.reply(oldest: 1)
+        XCTAssertEqual(h.radio.droppedPartials, [], "nothing was open at START")
+        let data = notification([archivePage(1, fill: 0xEE)])
+        h.radio.notify(fragment(901, 0, 2, Data(data.dropLast())))
+        h.radio.respondToStart(.success)
+        f.deliverAndStop(oldest: 1)
+        let before = h.radio.commands.count
+        try await f.until("reservation or idle") { h.engine.phase == .idle || h.radio.commands.count > before }
+        if h.engine.phase != .idle {
+            h.radio.send(.statusWritten(h.radio.lastRequest))
+            f.reply(oldest: 1)
+            try await f.until("decision") { h.engine.phase == .idle || !f.writes.isEmpty }
+        }
+        XCTAssertTrue(f.writes.isEmpty, "no storage-free command while a message is unfinished")
+        XCTAssertFalse(h.engine.storageTrialPassed)
+        let notice = h.engine.storageFreeingNotice ?? ""
+        XCTAssertTrue(notice.contains("still incomplete at the stop status") && notice.contains("page 1"), notice)
+    }
+
+    /// Third review, finding 1 (Codex's second probe): in the follow-up observation, a partial redelivery of page 5,
+    /// begun while START's response was pending, survives OFF. The follow-up observation is not accepted, so the
+    /// trial does not pass.
+    func testUnfinishedRedeliveryAtFollowUpOffFailsTheTrial() async throws {
+        let f = try StorageSyncFixture()
+        defer { f.h.close(); try? FileManager.default.removeItem(at: f.h.root) }
+        let h = f.h
+        try await reachHeldFollowUp(f)
+        let data = notification([archivePage(5)])
+        h.radio.notify(fragment(902, 0, 2, Data(data.dropLast())))
+        h.radio.respondToStart(.success)
+        f.deliverAndStop(oldest: 33)
+        try await f.until("trial conclusion") { h.engine.phase == .idle }
+        XCTAssertFalse(h.engine.storageTrialPassed)
+        XCTAssertEqual(f.writes, [32])
+        let notice = (h.engine.storageFreeingNotice ?? "").lowercased()
+        XCTAssertTrue(notice.contains("page 5 outside 33–100"), "an out-of-window page is also an anomaly: \(notice)")
+    }
+
+    /// Third review, finding 1 (Codex's third probe): a partial first received after OFF, while the storage check
+    /// before the write runs. The check made in the same synchronous step as the storage-free write refuses it.
+    func testUnfinishedMessageBeforeTheStorageFreeWriteSendsNothing() async throws {
+        let f = try StorageSyncFixture()
+        defer { f.h.close(); try? FileManager.default.removeItem(at: f.h.root) }
+        let h = f.h
+        try await f.initialSync()
+        let pre = try await f.reachPrewrite(oldest: 1, trial: true)
+        let data = notification([archivePage(1, fill: 0xEE)])
+        h.radio.notify(fragment(903, 0, 2, Data(data.dropLast())))
+        h.radio.send(.statusWritten(pre))
+        f.reply(oldest: 1)
+        try await f.until("decision") { h.engine.phase == .idle || !f.writes.isEmpty }
+        XCTAssertTrue(f.writes.isEmpty, "no storage-free command while a message is unfinished")
+        XCTAssertFalse(h.engine.storageTrialPassed)
+        let notice = h.engine.storageFreeingNotice ?? ""
+        XCTAssertTrue(notice.contains("still incomplete at the storage-free write") && notice.contains("page 1"), notice)
+    }
+
+    /// Third review, finding 1: a partial that arrives after the follow-up observation's OFF, while its results are
+    /// still being saved, is caught just before the observation would pass the trial.
+    func testUnfinishedMessageBeforeTheFollowUpPassesFailsTheTrial() async throws {
+        let work = BufferedWork()
+        let f = try StorageSyncFixture(work: work)
+        defer { f.h.close(); try? FileManager.default.removeItem(at: f.h.root) }
+        let h = f.h
+        try await reachHeldFollowUp(f)
+        h.radio.respondToStart(.success)
+        h.radio.send(.payload(notification((33...f.high).map { archivePage($0) })))
+        XCTAssertEqual(h.engine.phase, .stopping)
+        h.radio.send(.wrote(.stopBatch))
+        work.hold = true
+        f.reply(oldest: 33)
+        XCTAssertEqual(h.engine.phase, .freeing, "the stopped observation was accepted")
+        let data = notification([archivePage(5)])
+        h.radio.notify(fragment(904, 0, 2, Data(data.dropLast())))
+        try await f.until("trial conclusion") { work.drain(); return h.engine.phase == .idle }
+        XCTAssertFalse(h.engine.storageTrialPassed)
+        XCTAssertEqual(f.writes, [32])
+        let notice = (h.engine.storageFreeingNotice ?? "").lowercased()
+        XCTAssertTrue(notice.contains("page 5"), notice)
+    }
+
+    /// Third review, Codex 2 and Gemini 2: the notification that crosses the early-traffic limit is consumed by the
+    /// overflow. Its error or message is never delivered, so the overflow's STOP runs to OFF: no disconnect before
+    /// OFF, no cleanup reconnect, no storage-freeing lock and no diagnostics entry. Crossing notifications: a
+    /// malformed fragment; a valid page; (a) a valid fragment of a 65th open group, which the reassembler refuses only
+    /// because 64 groups are still open; and (c) a completed reply with no status, which would be logged as an
+    /// unexamined reply.
+    func testNotificationCrossingTheLimitIsConsumedAndTheStopCompletes() async throws {
+        let limit = SyncEngine.earlyTrafficLimit.notifications
+        for crossing in ["malformed fragment", "valid page", "65th open group", "reply without status"] {
+            let f = try StorageSyncFixture()
+            defer { f.h.close(); try? FileManager.default.removeItem(at: f.h.root) }
+            let h = f.h
+            let name = crossing
+            h.radio.startResponse = .held
+            h.engine.syncNow()
+            f.connect()
+            f.reply(oldest: 1, newest: 10)
+            let lookups = h.radio.lookups.count
+            let rejections = h.engine.diagnostics.statusRejections.count
+            let open = crossing == "65th open group" ? 64 : 0
+            for _ in 0..<(limit - open) { h.radio.notify(fragment(900, 0, 1, Data())) } // Each completes at once.
+            for group in 0..<UInt64(open) { h.radio.notify(fragment(1000 + group, 0, 2, Data([1]))) }
+            XCTAssertEqual(h.engine.phase, .receiving, name)
+            XCTAssertEqual(h.radio.unfinishedMessages.count, open, name)
+            switch crossing {
+            case "malformed fragment": h.radio.notify(malformedFragment())
+            case "valid page": h.radio.notify(fragment(905, 0, 1, notification([archivePage(1)])))
+            case "65th open group": h.radio.notify(fragment(2000, 0, 2, Data([1])))
+            default: h.radio.notify(fragment(906, 0, 1, message(7, scalar(1, 80))))
+            }
+            XCTAssertEqual(h.engine.phase, .stopping, "\(name): the overflow's STOP is not interrupted")
+            XCTAssertEqual(h.radio.commands.last, .stopBatch, name)
+            XCTAssertEqual(h.radio.cancellations, 0, "\(name): no disconnect before OFF")
+            XCTAssertNil(h.engine.storageFreeingNotice, "\(name): no storage-freeing lock")
+            XCTAssertEqual(h.radio.unfinishedMessages.count, 0, "\(name): the overflow cleared the partial messages")
+            h.radio.respondToStart(.success)
+            h.radio.send(.wrote(.stopBatch))
+            f.reply(oldest: 1, newest: 10)
+            try await f.until("\(name): idle after OFF") { h.engine.phase == .idle }
+            XCTAssertNil(h.engine.journal.active, "\(name): the STOP completed")
+            XCTAssertEqual(h.radio.lookups.count, lookups, "\(name): no cleanup reconnect")
+            XCTAssertNil(h.engine.storageFreeingNotice, name)
+            XCTAssertEqual(h.engine.diagnostics.statusRejections.count, rejections, "\(name): nothing logged")
+            XCTAssertEqual(h.engine.library?.storageEntries.count, 0, name)
+            XCTAssertEqual(evidence(h), [], name)
+            XCTAssertTrue(h.engine.lastOutcome?.note.contains("more than Keeper holds") == true, name)
+        }
+    }
+
+    /// Third review, Gemini 3: an unconfirmed batch stopped with 64 groups still open. The STOP drops them, so the OFF
+    /// status, itself a new message group, is reassembled and confirms the stop cleanly.
+    func testStoppingAnUnconfirmedBatchClearsOpenGroupsSoOffIsRead() async throws {
+        let f = try StorageSyncFixture()
+        defer { f.h.close(); try? FileManager.default.removeItem(at: f.h.root) }
+        let h = f.h
+        h.radio.startResponse = .held
+        h.engine.syncNow()
+        f.connect()
+        f.reply(oldest: 1, newest: 10)
+        for group in 0..<UInt64(64) { h.radio.notify(fragment(1000 + group, 0, 2, Data([1]))) }
+        XCTAssertEqual(h.radio.unfinishedMessages.count, 64)
+        h.radio.respondToStart(.failure)
+        XCTAssertEqual(h.engine.phase, .stopping)
+        XCTAssertEqual(h.radio.unfinishedMessages.count, 0, "the STOP of an unconfirmed batch drops them")
+        h.radio.send(.wrote(.stopBatch))
+        let request = UInt32(h.radio.commands.count)
+        h.radio.notify(fragment(3000, 0, 1, status(oldest: 1, newest: 10, request: request)))
+        try await f.until("idle after OFF") { h.engine.phase == .idle }
+        XCTAssertNil(h.engine.journal.active, "the STOP was confirmed")
+        XCTAssertNil(h.engine.storageFreeingNotice, "no storage-freeing lock")
+        XCTAssertEqual(evidence(h), [])
+    }
+
+    /// Third review, Gemini 1: disqualifying an attempt for a dropped partial must not silence anomaly reports. A
+    /// qualified recorder; an unfinished fragment before START; then, in the confirmed batch, a redelivery of page 5,
+    /// below the window and byte for byte the archived copy. That redelivery is still reported: storage freeing locks,
+    /// and the next clean sync sends no storage-free command.
+    func testDroppedPartialNeverSilencesAnAnomalyInTheConfirmedBatch() async throws {
+        let f = try StorageSyncFixture()
+        defer { f.h.close(); try? FileManager.default.removeItem(at: f.h.root) }
+        let h = f.h
+        try await f.passFirstTrial()
+        h.engine.setAutomaticStorageFreeing(true)
+        h.clock.date += 601
+        h.engine.syncNow()
+        f.connect()
+        h.radio.notify(fragment(906, 0, 2, Data([1]))) // Unfinished; names no page.
+        f.reply(oldest: 33)
+        XCTAssertEqual(h.radio.droppedPartials.last?.index, 906)
+        h.radio.send(.payload(notification([archivePage(5)]))) // Identical bytes, below 33.
+        f.deliverAndStop(oldest: 33)
+        try await f.until("idle") { h.engine.phase == .idle }
+        XCTAssertFalse(h.engine.storageTrialPassed, "the anomaly locked storage freeing and cleared qualification")
+        XCTAssertTrue((h.engine.storageFreeingNotice ?? "").contains("Page 5 outside"), h.engine.storageFreeingNotice ?? "nil")
+        h.clock.date += 601
+        h.engine.syncNow()
+        f.connect()
+        f.reply(oldest: 33)
+        let before = h.radio.commands.count
+        f.deliverAndStop(oldest: 33)
+        try await f.until("next sync") { h.engine.phase == .idle || h.radio.commands.count > before + 1 }
+        if h.engine.phase != .idle {
+            h.radio.send(.statusWritten(h.radio.lastRequest))
+            f.reply(oldest: 33)
+            try await f.until("write decision") { h.engine.phase == .idle || f.writes.count > 1 }
+        }
+        XCTAssertEqual(f.writes, [32], "no storage-free command after the lock")
     }
 
     /// Re-review finding 2 (Codex's replay probe): held malformed fragments replayed after the confirmation. The

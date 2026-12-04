@@ -202,10 +202,9 @@ public struct FragmentReassembler {
         public let pageIndices: [UInt32]
     }
 
-    /// Drops every unfinished group, and forgets poisoned group IDs, exactly as a new reassembler would, and reports
-    /// each dropped group so the caller can treat it as unexamined data.
-    public mutating func discardUnfinished() -> [Unfinished] {
-        let report = groups.keys.sorted().map { index -> Unfinished in
+    /// Every group still waiting for pieces, without changing anything.
+    public var unfinished: [Unfinished] {
+        groups.keys.sorted().map { index -> Unfinished in
             let group = groups[index]!
             var leading = Data()
             var next = 0
@@ -213,6 +212,12 @@ public struct FragmentReassembler {
             return Unfinished(index: index, received: group.pieces.count, count: group.count, bytes: group.size,
                               pageIndices: FlashPage.leadingPageIndices(in: leading))
         }
+    }
+
+    /// Drops every unfinished group, and forgets poisoned group IDs, exactly as a new reassembler would, and reports
+    /// each dropped group so the caller can treat it as unexamined data.
+    public mutating func discardUnfinished() -> [Unfinished] {
+        let report = unfinished
         groups = [:]
         poisoned = []
         return report

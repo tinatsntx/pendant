@@ -123,6 +123,12 @@ protocol KeeperRadio: AnyObject {
     /// Drops every incomplete multipart message on this connection, so no fragment received before now can complete
     /// a later message, and reports each one dropped. Complete messages already delivered are unaffected.
     @discardableResult func discardPartialMessages() -> [FragmentReassembler.Unfinished]
+    /// The incomplete multipart messages on this connection, unchanged. Storage freeing proceeds only while this is
+    /// empty.
+    var unfinishedMessages: [FragmentReassembler.Unfinished] { get }
+    /// Called while handling `.notified`: the radio delivers nothing more from that notification, neither the message
+    /// it completed nor its error.
+    func consumeCurrentNotification()
     func disconnect()
     /// Detach a closing central and its peripheral callbacks before starting a new search.
     func retire()

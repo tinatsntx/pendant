@@ -277,6 +277,12 @@ final class KeeperBluetooth: NSObject, KeeperRadio, @preconcurrency CBCentralMan
         assembler.discardUnfinished()
     }
 
+    var unfinishedMessages: [FragmentReassembler.Unfinished] { assembler.unfinished }
+
+    /// Set while `.notified` is handled; the rest of that notification is then not delivered.
+    private var currentNotificationConsumed = false
+    func consumeCurrentNotification() { currentNotificationConsumed = true }
+
     func peripheral(_ p: CBPeripheral, didWriteValueFor c: CBCharacteristic, error: Error?) {
         guard !closing, target === p, c === tx, !pending.isEmpty else { return }
         let completed = pending.removeFirst()
@@ -295,8 +301,9 @@ final class KeeperBluetooth: NSObject, KeeperRadio, @preconcurrency CBCentralMan
         guard inboundBytes <= receiveLimit else { event?(.failed("Receive limit reached for this connection.")); return }
         let received = Result { try assembler.receive(bytes) }
         // Counted before anything it completes, so unfinished messages count too.
+        currentNotificationConsumed = false
         event?(.notified(bytes.count))
-        guard !closing, target === p else { return }
+        guard !closing, target === p, !currentNotificationConsumed else { currentNotificationConsumed = false; return }
         do {
             guard let message = try received.get() else { return }
             if let id = statusRequest, let generation,
