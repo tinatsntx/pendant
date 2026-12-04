@@ -1,0 +1,111 @@
+name: Keeper IPA
+# Builds an unsigned Pendant Keeper IPA for signing and installing with Signulous.
+#
+# The sideload copy uses its own bundle identifier and name ("Keeper S"), so it installs next to the
+# Xcode-installed Pendant Keeper instead of replacing it. Each app keeps its own archive. Turn automatic
+# sync off in one of them so only one app talks to the Pendant at a time.
+#
+# Install: open the run, download the "Keeper-S-unsigned-ipa" artifact, unzip it in Files, and upload
+# the extracted .ipa to Signulous.
+on:
+  push:
+    branches: [main]
+    paths: ['ios/**', '.github/workflows/keeper-ipa.yml']
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/keeper-ipa.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: keeper-ipa-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  SIDELOAD_BUNDLE_ID: com.tinatsntx.pendantkeeper.sideload
+  SIDELOAD_NAME: Keeper S
+
+jobs:
+  unsigned-ipa:
+    runs-on: macos-26
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Show Xcode
+        run: |
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+
+      - name: Archive without signing
+        run: |
+          status=0
+          xcodebuild archive \
+            -project ios/PendantKeeper/PendantKeeper.xcodeproj \
+            -scheme PendantKeeper \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -archivePath "$RUNNER_TEMP/PendantKeeper.xcarchive" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            DEVELOPMENT_TEAM="" \
+            > "$RUNNER_TEMP/xcodebuild.log" 2>&1 || status=$?
+          grep -E 'error:|ARCHIVE (SUCCEEDED|FAILED)' "$RUNNER_TEMP/xcodebuild.log" || true
+          if [ "$status" -ne 0 ] || [ ! -d "$RUNNER_TEMP/PendantKeeper.xcarchive/Products/Applications/PendantKeeper.app" ]; then
+            echo "::error::The unsigned archive failed (exit $status). Last lines of the build log:"
+            tail -120 "$RUNNER_TEMP/xcodebuild.log"
+            exit 1
+          fi
+
+      - name: Give the sideload copy its own identifier and build number
+        run: |
+          app="$RUNNER_TEMP/PendantKeeper.xcarchive/Products/Applications/PendantKeeper.app"
+          plist="$app/Info.plist"
+          /usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier $SIDELOAD_BUNDLE_ID" "$plist"
+          /usr/libexec/PlistBuddy -c "Set :CFBundleDisplayName $SIDELOAD_NAME" "$plist" \
+            || /usr/libexec/PlistBuddy -c "Add :CFBundleDisplayName string $SIDELOAD_NAME" "$plist"
+          /usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${{ github.run_number }}" "$plist"
+          # Nothing inside may carry a signature from this machine; Signulous signs the whole app.
+          find "$app" -name _CodeSignature -type d -prune -exec rm -rf {} +
+          rm -f "$app/embedded.mobileprovision"
+          plutil -lint "$plist"
+          /usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" -c "Print :CFBundleDisplayName" \
+            -c "Print :CFBundleShortVersionString" -c "Print :CFBundleVersion" "$plist"
+          lipo -archs "$app/PendantKeeper" | grep -q arm64
+
+      - name: Package the IPA
+        id: package
+        run: |
+          version=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" \
+            "$RUNNER_TEMP/PendantKeeper.xcarchive/Products/Applications/PendantKeeper.app/Info.plist")
+          name="Keeper-S-${version}-${{ github.run_number }}-${GITHUB_SHA::7}-unsigned.ipa"
+          stage="$RUNNER_TEMP/ipa"
+          mkdir -p "$stage/Payload" build
+          cp -R "$RUNNER_TEMP/PendantKeeper.xcarchive/Products/Applications/PendantKeeper.app" "$stage/Payload/"
+          (cd "$stage" && zip -qry "$GITHUB_WORKSPACE/build/$name" Payload)
+          unzip -l "build/$name" | grep -q 'Payload/PendantKeeper.app/Info.plist'
+          ls -lh "build/$name"
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: Keeper-S-unsigned-ipa
+          path: build/${{ steps.package.outputs.name }}
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Install steps
+        run: |
+          {
+            echo "### Keeper S ${{ steps.package.outputs.name }}"
+            echo
+            echo "Built from \`${GITHUB_SHA::7}\` as \`$SIDELOAD_BUNDLE_ID\`. It installs next to the Xcode-installed Pendant Keeper."
+            echo
+            echo "1. Download **Keeper-S-unsigned-ipa** below and unzip it in Files."
+            echo "2. Upload the extracted \`.ipa\` to Signulous and install it."
+            echo "3. Keep automatic sync on in only one of the two apps."
+          } >> "$GITHUB_STEP_SUMMARY"
