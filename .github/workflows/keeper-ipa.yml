@@ -13,9 +13,11 @@ on:
   push:
     branches: [main]
     paths: ['ios/**', '.github/workflows/keeper-ipa.yml']
+  # Pull requests get the same unsigned archive as a check that the app builds for iPhone and passes
+  # its networking checks (the Linux CI can't build the app). Their artifact is labelled do-not-install.
   pull_request:
     branches: [main]
-    paths: ['.github/workflows/keeper-ipa.yml']
+    paths: ['ios/**', '.github/workflows/keeper-ipa.yml']
   workflow_dispatch:
 
 permissions:
