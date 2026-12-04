@@ -170,7 +170,7 @@ private func text(_ events: [ModelEvent]) -> String {
 
 /// Finding 8: setup and its retries never start once the app is in the background.
 @Suite struct ForegroundRecheckTests {
-    private func environment(_ rig: Rig, inForeground: @escaping @Sendable () async -> Bool) -> TransportEnvironment {
+    private func environment(_ rig: Rig, inForeground: @escaping @MainActor @Sendable () -> Bool) -> TransportEnvironment {
         let base = rig.environment
         return TransportEnvironment(credentials: base.credentials, ledger: base.ledger, activity: base.activity, gate: base.gate,
                                     session: base.session, budget: base.budget, sleep: base.sleep, now: base.now,

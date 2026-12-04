@@ -337,6 +337,39 @@ public struct AssistantLibrary: Sendable {
     /// file and one would be lost, so every edit in this process runs alone.
     private static let editLock = NSLock()
 
+    // MARK: Policy revision
+
+    /// The files the outbound gate's decisions depend on: the switches, and the owner's config and
+    /// the discovered model lists that make up the model list. The usage ledger and activity log are
+    /// not among them, so recording a request never invalidates its own decision.
+    static let policyFileNames: Set<String> = [featureSettingsName, userConfigName, discoveredModelsName]
+
+    /// A counter that changes after every write to a file the outbound gate's decisions depend on
+    /// (`policyFileNames`), for `OutboundGate.revision`. It is per folder and per process, read without
+    /// touching the disk, so the gate can check it on the main actor at the last step before a request
+    /// starts. Only Keeper writes these files: on iOS no other process can reach the app's container.
+    /// A write bumps it after the file is replaced, so a reader that sees the new value reads the new file.
+    public var settingsRevision: UInt64 { Self.revisions.value(for: directory) }
+
+    private static let revisions = Revisions()
+
+    private final class Revisions: @unchecked Sendable {
+        private let lock = NSLock()
+        private var values: [String: UInt64] = [:]
+
+        func value(for directory: URL) -> UInt64 {
+            lock.lock()
+            defer { lock.unlock() }
+            return values[directory.standardizedFileURL.path, default: 0]
+        }
+
+        func bump(_ directory: URL) {
+            lock.lock()
+            defer { lock.unlock() }
+            values[directory.standardizedFileURL.path, default: 0] &+= 1
+        }
+    }
+
     // MARK: Contained file access
 
     /// Opens `Assistant Library` inside the resolved support folder without following a link, and
@@ -404,6 +437,8 @@ public struct AssistantLibrary: Sendable {
     /// Writes a temporary file in the folder and renames it over `name`, both relative to the
     /// folder's descriptor. The rename replaces the name in this folder; it never writes through a link.
     private func write(_ data: Data, named name: String) throws {
+        // After the file is replaced, or after a failed attempt, which may have replaced it.
+        defer { if Self.policyFileNames.contains(name) { Self.revisions.bump(directory) } }
         guard let folder = try openDirectory(create: true) else { return }
         defer { close(folder) }
         var info = stat()

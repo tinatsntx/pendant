@@ -190,11 +190,31 @@ final class FakeKeychain: @unchecked Sendable {
     private var items: [String: [String: Any]] = [:]
     private var _calls: [String] = []
     private var _failUpdates = false
+    private var _refuseValueReads = false
+    private var _refuseAllReads = false
+    private var _valueReads = 0
 
     var calls: [String] { lock.lock(); defer { lock.unlock() }; return _calls }
     var failUpdates: Bool {
         get { lock.lock(); defer { lock.unlock() }; return _failUpdates }
         set { lock.lock(); _failUpdates = newValue; lock.unlock() }
+    }
+    /// As on a locked phone: reading an unlocked-only key's value is refused, its attributes are not.
+    var refuseValueReads: Bool {
+        get { lock.lock(); defer { lock.unlock() }; return _refuseValueReads }
+        set { lock.lock(); _refuseValueReads = newValue; lock.unlock() }
+    }
+    /// Every single-item read is refused.
+    var refuseAllReads: Bool {
+        get { lock.lock(); defer { lock.unlock() }; return _refuseAllReads }
+        set { lock.lock(); _refuseAllReads = newValue; lock.unlock() }
+    }
+    /// Single-item reads that asked for the key's value.
+    var valueReads: Int { lock.lock(); defer { lock.unlock() }; return _valueReads }
+    /// The origin label the item for `account` holds, as text.
+    func generic(of account: String) -> String? {
+        lock.lock(); defer { lock.unlock() }
+        return (items[account]?[kSecAttrGeneric as String] as? Data).flatMap { String(data: $0, encoding: .utf8) }
     }
 
     private static let kept = [kSecValueData as String, kSecAttrGeneric as String, kSecAttrAccessible as String]
@@ -247,7 +267,18 @@ final class FakeKeychain: @unchecked Sendable {
                 }
                 _calls.append("copy")
                 guard let item = items[account(query)] else { return errSecItemNotFound }
-                result.pointee = item as NSDictionary
+                guard !_refuseAllReads else { return errSecInteractionNotAllowed }
+                let wantsValue = (dictionary[kSecReturnData as String] as? Bool) == true
+                if wantsValue {
+                    _valueReads += 1
+                    if _refuseValueReads,
+                       (item[kSecAttrAccessible as String] as? String) == (kSecAttrAccessibleWhenUnlockedThisDeviceOnly as String) {
+                        return errSecInteractionNotAllowed
+                    }
+                    result.pointee = item as NSDictionary
+                } else {
+                    result.pointee = item.filter { $0.key != kSecValueData as String } as NSDictionary
+                }
                 return errSecSuccess
             })
     }

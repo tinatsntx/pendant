@@ -25,10 +25,19 @@ public struct ProviderSetup: Sendable {
         case ProviderKind.openAIChatCompletions: OpenAIChatWire.modelsRequest(headers: spec.headers)
         default: throw ModelError.notConfigured
         }
-        let log = transport.entry(model: nil, feature: "setup", purpose: .setup, background: background, passageCount: 0)
+        var log = transport.entry(model: nil, feature: "setup", purpose: .setup, background: background, passageCount: 0)
         var status: Int?
+        // The scene state the request was decided on, sent or refused, for the activity log.
+        var foreground = true
         do {
-            let response = try await transport.open(wire, purpose: .setup(background: background))
+            let response: HTTPStreamResponse
+            do {
+                response = try await transport.open(wire, purpose: .setup(background: background), observedForeground: &foreground)
+            } catch {
+                log.background = background || !foreground
+                throw error
+            }
+            log.background = background || !foreground
             defer { response.cancel() }
             status = response.status
             let body = await response.collect(limit: 4 << 20)

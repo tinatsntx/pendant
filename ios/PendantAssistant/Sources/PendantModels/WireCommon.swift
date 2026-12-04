@@ -59,12 +59,71 @@ public struct WireRequest: Sendable, Equatable {
 
 /// Memory bounds for decoding one response.
 public enum WireLimits {
-    /// The most tool-call text (ids, names and arguments) a decoder holds while calls are still
-    /// arriving. A response past it fails with `ModelError.responseTooLarge`.
+    /// The most a decoder holds for tool calls still arriving: their text (ids, names and arguments)
+    /// plus `pendingToolCallOverheadBytes` for each call. A response past it fails with
+    /// `ModelError.responseTooLarge` and is stopped.
     public static let maximumToolCallBytes = 1 << 20
+    /// The most tool calls a decoder holds while they are still arriving. A call takes memory even
+    /// with every field empty and sends no event until it is complete, so nothing else bounds them.
+    /// One more fails the response with `ModelError.responseTooLarge`.
+    public static let maximumPendingToolCalls = 64
+    /// What each pending tool call counts against `maximumToolCallBytes` besides its text: its slot
+    /// and bookkeeping, so empty calls cannot fill memory for free.
+    public static let pendingToolCallOverheadBytes = 256
 
     static func size(_ id: String, _ name: String, _ arguments: String) -> Int {
         id.utf8.count + name.utf8.count + arguments.utf8.count
+    }
+}
+
+/// A tool call still arriving, as a decoder holds it.
+protocol PendingToolCall: Sendable {
+    /// The bytes of its text: id, name and arguments.
+    var size: Int { get }
+}
+
+/// The tool calls a decoder holds while they arrive, by stream index, within
+/// `WireLimits.maximumPendingToolCalls` calls and `WireLimits.maximumToolCallBytes` bytes, each call
+/// counting `WireLimits.pendingToolCallOverheadBytes` besides its text.
+struct PendingToolCalls<Call: PendingToolCall>: Sendable {
+    private var calls: [Int: Call] = [:]
+    /// The bytes held, overheads included.
+    private(set) var heldBytes = 0
+
+    var isEmpty: Bool { calls.isEmpty }
+    var count: Int { calls.count }
+
+    subscript(index: Int) -> Call? { calls[index] }
+
+    private static func held(_ call: Call) -> Int { WireLimits.pendingToolCallOverheadBytes + call.size }
+
+    /// Keeps `call` at `index`, replacing any call there. Throws `responseTooLarge`, holding nothing
+    /// new, when that would pass either limit.
+    mutating func hold(_ call: Call, at index: Int) throws {
+        let previous = calls[index]
+        if previous == nil, calls.count >= WireLimits.maximumPendingToolCalls {
+            AILog.notice(.transport, "too many tool calls")
+            throw ModelError.responseTooLarge
+        }
+        let total = heldBytes - (previous.map(Self.held) ?? 0) + Self.held(call)
+        guard total <= WireLimits.maximumToolCallBytes else {
+            AILog.notice(.transport, "tool call too large")
+            throw ModelError.responseTooLarge
+        }
+        calls[index] = call
+        heldBytes = total
+    }
+
+    mutating func remove(at index: Int) -> Call? {
+        guard let call = calls.removeValue(forKey: index) else { return nil }
+        heldBytes -= Self.held(call)
+        return call
+    }
+
+    /// Every call, by index, and holds none.
+    mutating func removeAll() -> [Call] {
+        defer { calls.removeAll(); heldBytes = 0 }
+        return calls.keys.sorted().map { calls[$0]! }
     }
 }
 
