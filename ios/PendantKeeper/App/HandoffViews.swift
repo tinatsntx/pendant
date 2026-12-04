@@ -104,6 +104,9 @@ struct HandoffSheet: View {
     @State private var sharing: ShareItem?
     /// The inputs the current text was composed from. Share waits until it matches what is typed.
     @State private var composedFrom: String?
+    /// Counts changes to the transcript library, so new passages (which can make a recording Private
+    /// without a mark change) compose the text again.
+    @State private var transcriptChanges = 0
 
     private var inputs: String { "\(question)|\(includeDailyNote)" }
 
@@ -149,7 +152,7 @@ struct HandoffSheet: View {
                 Section("Preview") {
                     Text(verbatim: String(payload.text.prefix(1_500)) + (payload.text.count > 1_500 ? "…" : ""))
                         .font(.footnote.monospaced())
-                        .textSelection(.enabled)
+                        // Not selectable: text leaves only through Share…, which checks it first.
                 }
             }
         }
@@ -162,7 +165,13 @@ struct HandoffSheet: View {
                     .disabled(payload == nil || refusal != nil || composedFrom != inputs)
             }
         }
-        .task(id: "\(inputs)|\(state.revision)") {
+        .task {
+            guard let store = try? KeeperTranscripts.existingStore() else { return }
+            for await _ in await store.updates() {
+                transcriptChanges += 1
+            }
+        }
+        .task(id: "\(inputs)|\(state.revision)|\(transcriptChanges)") {
             // Wait for typing to pause before composing again.
             try? await Task.sleep(for: .milliseconds(250))
             guard !Task.isCancelled else { return }
@@ -201,7 +210,9 @@ struct HandoffSheet: View {
         let from = composedFrom
         guard await state.isReleasable(current) else {
             await compose()
-            notice = "Private marks or transcripts changed, so the text was prepared again. Check it and share again."
+            // Only when there is new text to check; otherwise the refusal alone says what happened.
+            notice = payload == nil ? nil
+                : "Private marks or transcripts changed, so the text was prepared again. Check it and share again."
             return
         }
         // The owner may have edited the question, or the text been composed again, during the check.

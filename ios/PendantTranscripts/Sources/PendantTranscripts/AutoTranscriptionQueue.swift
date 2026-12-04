@@ -17,13 +17,16 @@ public struct TranscriptionRecording: Sendable {
     public let source: RecordingRevision
     let inICloudDrive: Bool
     let wallClockAt: (@Sendable (TimeInterval) -> Date)?
+    /// The page clock's wall-clock bounds (`Recording.wallClockSpan`), saved with the transcript.
+    let wallClockSpan: DateInterval?
 
     public init(id: String, start: Date, duration: TimeInterval, revision: String, inICloudDrive: Bool = false,
-                wallClockAt: (@Sendable (TimeInterval) -> Date)? = nil) {
+                wallClockAt: (@Sendable (TimeInterval) -> Date)? = nil, wallClockSpan: DateInterval? = nil) {
         self.id = id
         self.inICloudDrive = inICloudDrive
         self.source = RecordingRevision(start: start, duration: duration, revision: revision)
         self.wallClockAt = wallClockAt
+        self.wallClockSpan = wallClockSpan
     }
 }
 

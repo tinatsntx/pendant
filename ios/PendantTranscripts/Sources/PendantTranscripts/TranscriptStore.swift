@@ -9,10 +9,12 @@ public actor TranscriptStore {
     private let summaries: URL
     private let database: URL
     private let projectionStamp: URL
-    private let stampContents: Data
+    private var stampContents: Data
     private let queueStatusFile: URL
-    private let dayFormat: DateFormatter
-    private let timeFormat: DateFormatter
+    private var dayFormat: DateFormatter
+    private var timeFormat: DateFormatter
+    /// The zone days and times are named in. `setTimeZone` changes it.
+    public private(set) var timeZone: TimeZone
     private var observers: [UUID: AsyncStream<Void>.Continuation] = [:]
 
     public init(directory: URL, timeZone: TimeZone = .current) throws {
@@ -26,6 +28,7 @@ public actor TranscriptStore {
         queueStatusFile = directory.appending(path: "auto-transcription.json")
         dayFormat = Self.formatter("yyyy-MM-dd", timeZone: timeZone)
         timeFormat = Self.formatter("HH:mm:ss", timeZone: timeZone)
+        self.timeZone = timeZone
         try FileManager.default.createDirectory(at: records, withIntermediateDirectories: true)
         try FileManager.default.createDirectory(at: markdown, withIntermediateDirectories: true)
         try FileManager.default.createDirectory(at: summaries, withIntermediateDirectories: true)
@@ -37,11 +40,25 @@ public actor TranscriptStore {
         try save(transcript, wallClockAt: nil)
     }
 
+    /// Names days and times in another zone, as when the iPhone changes time zone while the store is
+    /// open, and rebuilds the day index and exports in it. Observers are told, so open screens reload.
+    public func setTimeZone(_ zone: TimeZone) throws {
+        guard zone.identifier != timeZone.identifier else { return }
+        timeZone = zone
+        dayFormat = Self.formatter("yyyy-MM-dd", timeZone: zone)
+        timeFormat = Self.formatter("HH:mm:ss", timeZone: zone)
+        stampContents = Data(("3 " + zone.identifier).utf8)
+        try rebuild()
+    }
+
     /// Resolve audio offsets through the recording's timeline and persist the resulting dates
     /// in JSON, so later saves, rebuilds and time-zone changes can regenerate daily exports.
+    /// `wallClockSpan` is the page clock's bounds (`Recording.wallClockSpan`), kept as
+    /// `Transcript.wallClockBounds` so Private days are judged against the audio's real extent.
     @discardableResult
     public func save(_ input: Transcript, sourceRevision: RecordingRevision? = nil,
-                     wallClockAt: (@Sendable (TimeInterval) -> Date)?) throws -> Transcript {
+                     wallClockAt: (@Sendable (TimeInterval) -> Date)?,
+                     wallClockSpan: DateInterval? = nil) throws -> Transcript {
         try Task.checkCancellation()
         guard !input.recordingID.isEmpty, input.recordingStart.timeIntervalSinceReferenceDate.isFinite,
               input.segments.allSatisfy({
@@ -52,6 +69,10 @@ public actor TranscriptStore {
         }
         var transcript = try wallClockAt.map { try input.mappingWallClock($0) } ?? input
         if let sourceRevision { transcript.sourceRevision = sourceRevision }
+        if let wallClockSpan, wallClockSpan.start.timeIntervalSinceReferenceDate.isFinite,
+           wallClockSpan.end.timeIntervalSinceReferenceDate.isFinite {
+            transcript.wallClockBounds = wallClockSpan
+        }
         let data = try JSONEncoder().encode(transcript)
         try ensureProjections()
         let index = try TranscriptIndex(url: database)
@@ -93,7 +114,8 @@ public actor TranscriptStore {
                            replacing previous: Transcript?) throws -> Bool {
         let current = try transcript(for: recording.id)
         guard current == previous else { return current?.sourceRevision == recording.source }
-        try save(input, sourceRevision: recording.source, wallClockAt: recording.wallClockAt)
+        try save(input, sourceRevision: recording.source, wallClockAt: recording.wallClockAt,
+                 wallClockSpan: recording.wallClockSpan)
         return true
     }
 

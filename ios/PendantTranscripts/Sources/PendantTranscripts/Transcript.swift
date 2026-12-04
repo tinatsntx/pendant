@@ -13,6 +13,10 @@ public struct Transcript: Codable, Equatable, Sendable {
     public let localeIdentifier: String
     /// Absent from older transcripts and from saves without a source snapshot.
     public internal(set) var sourceRevision: RecordingRevision?
+    /// The earliest and latest wall-clock instants the recorded audio maps to, from the recording's
+    /// page clock (`Recording.wallClockSpan`), so gaps between pages are included. Absent from older
+    /// transcripts and from saves that did not supply it.
+    public internal(set) var wallClockBounds: DateInterval?
 
     public init(
         recordingID: String,
@@ -44,12 +48,21 @@ public struct Transcript: Codable, Equatable, Sendable {
         segment.wallClockStart ?? recordingStart.addingTimeInterval(segment.startOffset)
     }
 
+    /// How far past its last known instant a transcript without `wallClockBounds` is taken to run.
+    /// Pages can have gaps the transcript does not record, so its own times can end before the audio
+    /// did; a day is the conservative allowance, covering the day after any day it reaches.
+    public static let unknownBoundsAllowance: TimeInterval = 24 * 3600
+
     /// Every instant this recording may cover, as one absolute span from its earliest to its latest:
     /// the recording's start; each segment from its wall-clock start to that plus its length, and from
-    /// the recording's start plus its start offset to plus its end offset; and the recorded audio's
-    /// start and end when the source is known. A span, not a list of days, so it holds silence before
-    /// the first words and after the last, a passage that runs past midnight, and any time zone.
-    /// Keeper's Private days are judged against it.
+    /// the recording's start plus its start offset to plus its end offset; the recorded audio's start
+    /// and end when the source is known; and the page clock's bounds (`wallClockBounds`). A span, not a
+    /// list of days, so it holds silence before the first words and after the last, a passage that runs
+    /// past midnight, gaps between pages, and any time zone. Keeper's Private days are judged against it.
+    ///
+    /// Without `wallClockBounds` (a transcript saved before they were kept, or by a caller that had no
+    /// page clock) the end is extended by `unknownBoundsAllowance`, so a gap between pages cannot carry
+    /// the audio past the span unnoticed.
     public var coveredSpan: DateInterval {
         var earliest = recordingStart
         var latest = recordingStart
@@ -70,7 +83,20 @@ public struct Transcript: Codable, Equatable, Sendable {
             include(source.start)
             include(source.start.addingTimeInterval(max(0, source.duration)))
         }
+        if let bounds = wallClockBounds {
+            include(bounds.start)
+            include(bounds.end)
+        } else {
+            latest = latest.addingTimeInterval(Self.unknownBoundsAllowance)
+        }
         return DateInterval(start: earliest, end: latest)
+    }
+
+    /// The segments a search hit's match covers, from the segment it starts in to the one it ends in.
+    /// A phrase can run across a segment boundary, so the starting segment alone may not hold all of it.
+    public func segments(for hit: TranscriptSearchHit) -> [TranscriptSegment] {
+        let last = max(hit.offsetSeconds, hit.endOffsetSeconds)
+        return segments.filter { $0.startOffset >= hit.offsetSeconds && $0.startOffset <= last }
     }
 }
 

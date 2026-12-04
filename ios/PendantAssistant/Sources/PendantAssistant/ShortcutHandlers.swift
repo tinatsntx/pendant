@@ -32,7 +32,10 @@ public struct ShortcutError: Error, Sendable, Equatable, CustomStringConvertible
 /// the iPhone and make no network call. The App Intents in the app only adapt their parameters.
 public struct ShortcutHandlers: Sendable {
     public static let maximumRangeDays = 31
+    /// At most this many passages are returned for a search: distinct passages that may leave.
     public static let searchLimit = 200
+    /// How many hits a search reads to find them, since repeats and Private hits do not count.
+    public static let searchScanLimit = 5_000
 
     public var reader: any TranscriptReading
     public var composer: HandoffComposer
@@ -64,6 +67,16 @@ public struct ShortcutHandlers: Sendable {
         }
     }
 
+    /// The first `searchLimit` distinct passages matching a phrase that may leave, in hit order. The
+    /// limit is applied after repeats and Private passages are dropped, so they cannot use it up and
+    /// hide a passage that may leave. The composer checks the result again.
+    func eligibleSearchPassages(_ phrase: String) async throws -> [HandoffPassage] {
+        let found = HandoffComposer.distinct(try await reader.search(phrase, limit: Self.searchScanLimit))
+        let checked = await SourceCheck.filter(found.map { SourcedItem(sources: [$0.recordingID], value: $0) },
+                                               marks: composer.marks)
+        return Array(checked.allowed.prefix(Self.searchLimit).map(\.value))
+    }
+
     /// How many times a payload overtaken by a mark change is composed again before giving up.
     static let composeAttempts = 3
 
@@ -92,7 +105,7 @@ public struct ShortcutHandlers: Sendable {
         case .search(let phrase):
             let trimmed = phrase.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty else { throw ShortcutError("Enter words to search for.") }
-            passages = try await reader.search(trimmed, limit: Self.searchLimit)
+            passages = try await eligibleSearchPassages(trimmed)
             scope = "matching “\(HandoffComposer.flatten(trimmed))”"
         case .today, .day, .range:
             let days = try Self.days(for: selection, now: now, timeZone: timeZone)

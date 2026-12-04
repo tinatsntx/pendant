@@ -81,7 +81,10 @@ struct GetKeeperTranscriptsIntent: AppIntent {
         guard let store = try KeeperTranscripts.existingStore() else {
             throw KeeperShortcutError(message: "Keeper has no transcripts yet.")
         }
-        let handlers = ShortcutHandlers(reader: KeeperTranscriptReader(store: store), composer: services.composer)
+        // Days are selected in the zone the store names them in, after moving it to the current zone.
+        await KeeperTranscripts.followCurrentTimeZone()
+        let handlers = ShortcutHandlers(reader: KeeperTranscriptReader(store: store), composer: services.composer,
+                                        timeZone: await store.timeZone)
         let prepared: ShortcutHandlers.PreparedTranscripts
         do {
             prepared = try await handlers.prepareTranscripts(selection, includeDailyNotes: includeDailyNotes, now: Date())
@@ -92,7 +95,7 @@ struct GetKeeperTranscriptsIntent: AppIntent {
         if ShortcutHandlers.mustConfirm(withoutAskingAllowed: services.library.shortcutsMayGetTranscriptsWithoutAsking) {
             // Throws when the owner declines, and nothing is returned.
             let dialog = IntentDialog(LocalizedStringResource(stringLiteral: prepared.confirmationPrompt))
-            try await requestConfirmation(result: .result(dialog: dialog), confirmationActionName: .send)
+            try await requestConfirmation(actionName: .send, dialog: dialog)
         }
         // The last check, at the moment of return: a mark made, or a passage transcribed on a marked
         // day, while the text was composed or the owner was asked, stops it here.

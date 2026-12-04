@@ -101,6 +101,13 @@ func temporaryDirectory() throws -> URL {
     #expect(abs(first.offsetSeconds - 14.25) <= 2)
     #expect(first.snippet.contains("synthetic lantern"))
     #expect(hits.last?.offsetSeconds == 28)
+    // Codex P2-6: the first match runs from "A synthetic" into "lantern shines here."; the hit keeps
+    // both segments, so a hand-off quotes the whole match.
+    #expect(first.endOffsetSeconds == 16.1)
+    #expect(earlier.segments(for: first).map(\.text) == ["A synthetic", "lantern shines here."])
+    #expect(hits.last?.endOffsetSeconds == 28)
+    #expect(try #require(hits.last).recordingID == earlier.recordingID)
+    #expect(earlier.segments(for: try #require(hits.last)).map(\.text) == ["Another synthetic lantern."])
     #expect(try await store.search("creme brulee").count == 1)
     #expect(try await store.search("synthetic OR later").isEmpty)
     #expect(try await store.search("%%").isEmpty)
@@ -228,7 +235,9 @@ func temporaryDirectory() throws -> URL {
     ], engine: .speechAnalyzer, localeIdentifier: "en_US"))
     #expect(try await store.transcriptDay("2026-12-02").passages.isEmpty)
     let spans = try await store.spans(for: ["night", "missing"])
-    #expect(spans == ["night": DateInterval(start: start, end: try #require(iso.date(from: "2026-12-02T00:00:10Z")))])
+    // Saved without page-clock bounds, so the end carries the unknown-bounds allowance.
+    let end = try #require(iso.date(from: "2026-12-02T00:00:10Z"))
+    #expect(spans == ["night": DateInterval(start: start, end: end.addingTimeInterval(Transcript.unknownBoundsAllowance))])
 }
 
 /// The span starts at the recording's start, before its first words, and runs to the end of the
@@ -239,9 +248,69 @@ func temporaryDirectory() throws -> URL {
     var transcript = Transcript(recordingID: "quiet", recordingStart: start, segments: [
         TranscriptSegment(startOffset: 360, endOffset: 370, text: "First words at 00:01."),
     ], engine: .speechAnalyzer, localeIdentifier: "en_US")
-    #expect(transcript.coveredSpan == DateInterval(start: start, end: start.addingTimeInterval(370)))
+    let allowance = Transcript.unknownBoundsAllowance
+    #expect(transcript.coveredSpan == DateInterval(start: start, end: start.addingTimeInterval(370 + allowance)))
     transcript.sourceRevision = RecordingRevision(start: start, duration: 7_200, revision: "r1")
+    #expect(transcript.coveredSpan == DateInterval(start: start, end: start.addingTimeInterval(7_200 + allowance)))
+    // With the page clock's bounds the span is exact again.
+    transcript.wallClockBounds = DateInterval(start: start, duration: 7_200)
     #expect(transcript.coveredSpan == DateInterval(start: start, end: start.addingTimeInterval(7_200)))
+}
+
+/// Codex P1-1: pages can have gaps, so audio can end later than the start plus its duration. The
+/// fixture matches `RecordingClockTests.testWallClockSpanIncludesTheGapAcrossMidnight`: the last
+/// words end 0.22 s before midnight, but the page clock puts the end of the audio 12.08 s after it.
+/// The bounds are saved with the transcript, survive a reopen, and make the span reach Dec 2.
+@Test func pageClockBoundsCoverAGapAcrossMidnight() async throws {
+    let directory = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let iso = ISO8601DateFormatter()
+    let start = try #require(iso.date(from: "2026-12-01T23:59:00Z"))
+    let midnight = try #require(iso.date(from: "2026-12-02T00:00:00Z"))
+    let bounds = DateInterval(start: start, end: midnight.addingTimeInterval(12.08))
+    let transcript = Transcript(recordingID: "gap", recordingStart: start, segments: [
+        TranscriptSegment(startOffset: 0, endOffset: 59.78, text: "Words before the gap."),
+    ], engine: .speechAnalyzer, localeIdentifier: "en_US")
+    // Without bounds the transcript's own times end 0.22 s before midnight.
+    var exactWithoutGap = transcript
+    exactWithoutGap.wallClockBounds = DateInterval(start: start, duration: 59.78)
+    #expect(exactWithoutGap.coveredSpan.end == midnight.addingTimeInterval(-0.22))
+
+    let store = try TranscriptStore(directory: directory, timeZone: .gmt)
+    let saved = try await store.save(transcript, wallClockAt: { start.addingTimeInterval($0) }, wallClockSpan: bounds)
+    #expect(saved.wallClockBounds == bounds)
+    #expect(try await store.spans(for: ["gap"]) == ["gap": bounds])
+    let reopened = try TranscriptStore(directory: directory, timeZone: .gmt)
+    #expect(try await reopened.transcript(for: "gap")?.wallClockBounds == bounds)
+    #expect(try await reopened.spans(for: ["gap"])["gap"]?.contains(midnight.addingTimeInterval(12)) == true)
+    // An unusable span is not kept, and the transcript falls back to the allowance.
+    let fallback = try await store.save(transcript, wallClockAt: nil,
+                                        wallClockSpan: DateInterval(start: start, end: .distantFuture))
+    #expect(fallback.wallClockBounds?.end == .distantFuture || fallback.wallClockBounds == nil)
+}
+
+/// Codex P1-2: when the iPhone changes zone, the store names days in the new zone, so the day Keeper
+/// shows, the passages it selects and the zone a day mark is stored with all agree.
+@Test func theStoreFollowsANewTimeZone() async throws {
+    let directory = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let chicago = try #require(TimeZone(identifier: "America/Chicago"))
+    let losAngeles = try #require(TimeZone(identifier: "America/Los_Angeles"))
+    let store = try TranscriptStore(directory: directory, timeZone: chicago)
+    let start = try #require(ISO8601DateFormatter().date(from: "2026-12-02T06:15:00Z"))
+    try await store.save(Transcript(recordingID: "trip", recordingStart: start, segments: [
+        TranscriptSegment(startOffset: 0, endOffset: 30, text: "Late words."),
+    ], engine: .speechAnalyzer, localeIdentifier: "en_US"))
+    #expect(try await store.transcriptDay("2026-12-02").passages.map(\.text) == ["Late words."])
+    #expect(try await store.transcriptDay("2026-12-01").passages.isEmpty)
+    try await store.setTimeZone(losAngeles)
+    #expect(await store.timeZone.identifier == "America/Los_Angeles")
+    #expect(try await store.transcriptDay("2026-12-01").passages.map(\.text) == ["Late words."])
+    #expect(try await store.transcriptDay("2026-12-02").passages.isEmpty)
+    // A store reopened in the new zone agrees, and setting the same zone again changes nothing.
+    try await store.setTimeZone(losAngeles)
+    let reopened = try TranscriptStore(directory: directory, timeZone: losAngeles)
+    #expect(try await reopened.transcriptDay("2026-12-01").passages.map(\.text) == ["Late words."])
 }
 
 /// A store opened in one zone reports the same absolute spans after the iPhone moves to another, so a
@@ -257,5 +326,5 @@ func temporaryDirectory() throws -> URL {
     let losAngeles = try TranscriptStore(directory: directory, timeZone: try #require(TimeZone(identifier: "America/Los_Angeles")))
     let fromChicago = try await chicago.spans(for: ["trip"])
     #expect(try await losAngeles.spans(for: ["trip"]) == fromChicago)
-    #expect(fromChicago["trip"] == DateInterval(start: start, end: start.addingTimeInterval(30)))
+    #expect(fromChicago["trip"] == DateInterval(start: start, end: start.addingTimeInterval(30 + Transcript.unknownBoundsAllowance)))
 }

@@ -29,6 +29,8 @@ final class AIServices: Sendable {
     let gate: OutboundGate
     /// The owner's Private marks, read from Assistant Library on every check (§4.3).
     let marks: StoredPrivacyMarks
+    /// Private marks tapped but not yet written. Every privacy check counts them (§4.3).
+    let pendingMarks: PendingPrivateMarks
     #if KEEPER_AI_NETWORK
     let environment: TransportEnvironment
     #endif
@@ -47,9 +49,14 @@ final class AIServices: Sendable {
         // while a day is marked, a recording the transcript library cannot place counts as Private. The
         // revision changes with every write to the switches, the model list or the marks, so a request
         // whose snapshot was overtaken by a change is refused at its last step.
-        marks = StoredPrivacyMarks(library: library, recordingSpans: TranscriptStoreSpans())
+        // A tapped mark counts at once (`PendingPrivateMarks`), and moves the revision before its write
+        // lands. Days are judged in the zone the screens list them in (`KeeperTranscripts.displayZone`).
+        let pending = PendingPrivateMarks()
+        pendingMarks = pending
+        marks = StoredPrivacyMarks(library: library, recordingSpans: TranscriptStoreSpans(),
+                                   timeZone: { KeeperTranscripts.displayZone }, pending: pending)
         gate = OutboundGate(policies: { library.loadFeatureSettings().policies }, marks: marks,
-                            revision: { library.settingsRevision })
+                            revision: { library.settingsRevision &+ pending.generation })
         #if KEEPER_AI_NETWORK
         environment = TransportEnvironment(
             credentials: self.credentials, ledger: ledger, activity: activity, gate: gate,
@@ -67,7 +74,9 @@ final class AIServices: Sendable {
     /// Builds hand-off and Shortcuts text through the shared source check, bound to the settings
     /// revision so text composed before a mark change is composed again before it is sent.
     var composer: HandoffComposer {
-        HandoffComposer(marks: marks, revision: { [library] in library.settingsRevision })
+        // The revision also moves when a Private mark is tapped, before its write lands, so text
+        // composed before the tap is stale at once.
+        HandoffComposer(marks: marks, revision: { [library, pendingMarks] in library.settingsRevision &+ pendingMarks.generation })
     }
 
     /// The registry with every adapter this build has. Its providers are bound to the settings revision

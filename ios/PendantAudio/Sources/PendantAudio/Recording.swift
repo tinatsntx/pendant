@@ -17,6 +17,9 @@ public struct Recording: Identifiable, Sendable {
     /// Page-anchored wall clock for a position in the concatenated audio, including
     /// its end. Returns nil for nonfinite positions and positions outside the recording.
     public func wallClockDate(atAudioOffset offset: TimeInterval) -> Date? { clock.date(at: offset) }
+    /// Every wall-clock instant the audio covers, from the earliest page start to the latest page end.
+    /// With gaps between pages this ends later than `start + duration`.
+    public var wallClockSpan: DateInterval { clock.wallClockSpan ?? DateInterval(start: start, duration: duration) }
     public var pageCount: Int { slices.count }
     public var inICloudDrive: Bool { slices.contains(where: \.inCloud) }
     /// Gaps or unavailable pages bordering this recording within the same scope.

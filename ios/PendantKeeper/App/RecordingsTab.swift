@@ -192,6 +192,7 @@ private struct KeeperTranscript: View {
         TranscribeButton(recordingID: recording.id, recordingStart: recording.start, store: store,
                          sourceRevision: KeeperAutoTranscription.input(recording).source,
                          wallClockAt: { [recording] in recording.transcriptDate(at: $0) },
+                         wallClockSpan: recording.wallClockSpan,
                          onCommitted: automation.manualTranscriptSaved) {
             try await index.prepareDownload(recording)
             let export = Task.detached(priority: .userInitiated) { [index, recording] in

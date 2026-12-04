@@ -34,7 +34,9 @@ public struct PrivateDayMark: Codable, Sendable, Hashable {
         return marked == shown ? [marked] : [marked, shown]
     }
 
-    /// A `yyyy-MM-dd` day from its midnight to the next, in a zone.
+    /// A `yyyy-MM-dd` day from its first instant to the next day's, in a zone. On a day whose midnight
+    /// a clock change skips, it starts at the first instant that exists (01:00) and still ends at the
+    /// next midnight.
     public static func interval(of day: String, in zone: TimeZone) -> DateInterval? {
         let parts = day.split(separator: "-").compactMap { Int($0) }
         guard parts.count == 3 else { return nil }
@@ -44,9 +46,8 @@ public struct PrivateDayMark: Codable, Sendable, Hashable {
         guard let start = calendar.date(from: components) else { return nil }
         let read = calendar.dateComponents([.year, .month, .day], from: start)
         // A date such as 2026-02-30 rolls over to March, so it is no day at all.
-        guard read.year == parts[0], read.month == parts[1], read.day == parts[2],
-              let end = calendar.date(byAdding: .day, value: 1, to: start) else { return nil }
-        return DateInterval(start: start, end: end)
+        guard read.year == parts[0], read.month == parts[1], read.day == parts[2] else { return nil }
+        return calendar.dateInterval(of: .day, for: start)
     }
 }
 
@@ -78,6 +79,12 @@ public struct PrivateMarkSet: Sendable, Equatable {
 
     public var isEmpty: Bool { dayMarks.isEmpty && recordings.isEmpty }
 
+    /// Adds every mark of `other`.
+    public mutating func formUnion(_ other: PrivateMarkSet) {
+        dayMarks.formUnion(other.dayMarks)
+        recordings.formUnion(other.recordings)
+    }
+
     /// Whether a day name is one Keeper writes: four, two and two ASCII digits naming a real date.
     public static func isDay(_ day: String) -> Bool {
         let parts = day.split(separator: "-", omittingEmptySubsequences: false)
@@ -86,9 +93,26 @@ public struct PrivateMarkSet: Sendable, Equatable {
         return PrivateDayMark.interval(of: day, in: TimeZone(identifier: "UTC")!) != nil
     }
 
-    /// Recording IDs are opaque, but a mark is never empty or longer than any ID Keeper makes.
+    /// Whether an ID has the form Keeper gives every recording (`PendantAudio.Recording.id`):
+    /// `device:session:epoch:page:packet`, where the device and epoch are 1 to 80 ASCII letters, digits
+    /// or hyphens (`PageScope`), the session and page are unsigned 32-bit numbers, and the packet offset
+    /// is a non-negative number, all written without signs, spaces or leading zeros. Anything else, a
+    /// trailing space included, names no recording, so a mark on it would protect nothing.
     public static func isRecordingID(_ id: String) -> Bool {
-        !id.isEmpty && id.utf8.count <= 512 && !id.contains(where: \.isNewline)
+        guard id.utf8.count <= 512 else { return false }
+        let parts = id.split(separator: ":", omittingEmptySubsequences: false)
+        guard parts.count == 5 else { return false }
+        func isName(_ part: Substring) -> Bool {
+            !part.isEmpty && part.utf8.count <= 80 && part.utf8.allSatisfy {
+                (65...90).contains($0) || (97...122).contains($0) || (48...57).contains($0) || $0 == 45
+            }
+        }
+        func isCanonical<Number: FixedWidthInteger>(_ part: Substring, as type: Number.Type) -> Bool {
+            guard !part.isEmpty, part.utf8.allSatisfy({ (48...57).contains($0) }), let value = Number(part) else { return false }
+            return String(value) == part
+        }
+        return isName(parts[0]) && isCanonical(parts[1], as: UInt32.self) && isName(parts[2])
+            && isCanonical(parts[3], as: UInt32.self) && isCanonical(parts[4], as: Int.self)
     }
 
     /// Whether a stored zone name has the shape of a time zone identifier: 1 to 64 ASCII letters,
@@ -145,17 +169,25 @@ public struct StoredPrivacyMarks: PrivacyMarks {
     public let library: AssistantLibrary
     public let recordingSpans: any RecordingSpans
     public let timeZone: @Sendable () -> TimeZone
+    public let pending: PendingPrivateMarks?
 
     public init(library: AssistantLibrary, recordingSpans: any RecordingSpans,
-                timeZone: @escaping @Sendable () -> TimeZone = { .current }) {
+                timeZone: @escaping @Sendable () -> TimeZone = { .current }, pending: PendingPrivateMarks? = nil) {
         self.library = library
         self.recordingSpans = recordingSpans
         self.timeZone = timeZone
+        self.pending = pending
     }
 
     public func privateRecordings(among ids: Set<String>) async -> Set<String> {
-        guard let marks = try? library.loadPrivateMarks() else { return ids }
-        return await Self.privateRecordings(among: ids, marks: marks, recordingSpans: recordingSpans, timeZone: timeZone())
+        // An ID that is not a Keeper recording ID could never be marked, so it counts as Private.
+        let invalid = ids.filter { !PrivateMarkSet.isRecordingID($0) }
+        guard var marks = try? library.loadPrivateMarks() else { return ids }
+        // Marks the owner has made that are still being written count already (`PendingPrivateMarks`).
+        if let pending { marks.formUnion(pending.snapshot) }
+        let found = await Self.privateRecordings(among: ids.subtracting(invalid), marks: marks,
+                                                 recordingSpans: recordingSpans, timeZone: timeZone())
+        return found.union(invalid)
     }
 
     static func privateRecordings(among ids: Set<String>, marks: PrivateMarkSet, recordingSpans: any RecordingSpans,
@@ -179,6 +211,49 @@ public struct StoredPrivacyMarks: PrivacyMarks {
     static func overlaps(_ span: DateInterval, _ day: DateInterval) -> Bool {
         span.start < day.end && span.end >= day.start
     }
+}
+
+/// Private marks the owner has made that are not yet in `private-marks.json`. A tap queues the write;
+/// until it lands, an export checked in between would see the old file and the old revision. The app
+/// adds each new mark here at the moment of the tap and removes it once its write has finished (and
+/// bumped the revision), and `StoredPrivacyMarks` counts these marks as well as the file's. Only
+/// marking is held here: a pending unmark changes nothing until it is written, so this can only make
+/// more recordings Private, never fewer.
+public final class PendingPrivateMarks: @unchecked Sendable {
+    private let lock = NSLock()
+    private var entries: [UUID: PrivateMarkSet] = [:]
+    private var counter: UInt64 = 0
+
+    public init() {}
+
+    /// Holds marks until `finish` is called with the returned token.
+    public func begin(_ marks: PrivateMarkSet) -> UUID {
+        let token = UUID()
+        lock.withLock {
+            entries[token] = marks
+            counter &+= 1
+        }
+        return token
+    }
+
+    /// Drops a held mark once its write has finished, whether it succeeded or not.
+    public func finish(_ token: UUID) {
+        lock.withLock {
+            entries[token] = nil
+            counter &+= 1
+        }
+    }
+
+    /// Every held mark.
+    public var snapshot: PrivateMarkSet {
+        lock.withLock { entries.values.reduce(into: PrivateMarkSet()) { $0.formUnion($1) } }
+    }
+
+    /// Changes whenever a mark is held or dropped. Adding it to a revision makes a hand-off composed
+    /// before a tap stale even while the write is queued.
+    public var generation: UInt64 { lock.withLock { counter } }
+
+    public var isEmpty: Bool { lock.withLock { entries.isEmpty } }
 }
 
 /// One piece of text about to leave the phone, with the recordings it came from. Text with no known
@@ -209,8 +284,8 @@ public enum SourceCheck {
     }
 
     /// An item is left out when it has no source, when any source is Private, or when any source is
-    /// not a recording ID Keeper could mark (`PrivateMarkSet.isRecordingID`: empty, over 512 bytes or
-    /// holding a line break). Such an ID could never be marked, so it is treated as Private.
+    /// not a recording ID Keeper could mark (`PrivateMarkSet.isRecordingID`). Such an ID could never
+    /// be marked, so it is treated as Private.
     public static func filter<Value: Sendable>(_ items: [SourcedItem<Value>], marks: any PrivacyMarks) async -> Result<Value> {
         let everySource = items.reduce(into: Set<String>()) { $0.formUnion($1.sources) }
         let invalid = everySource.filter { !PrivateMarkSet.isRecordingID($0) }
