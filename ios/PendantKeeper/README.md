@@ -2,8 +2,8 @@
 
 Pendant Keeper copies recordings from an already-paired Limitless Pendant to the iPhone. It saves the original page bytes, verifies their hashes and tracks gaps in the page range the Pendant reported. A matching replay counts as already archived. Differing or unverified bytes are kept for review. Keeper copies the pages with status, batch start and batch stop. Automatic storage freeing stays locked until the owner completes the supervised trial in Archive.
 
-- **Today** lists daily notes. Open a day for its summary and passages. Tap a passage to open its recording at the matching playback offset.
-- **Recordings** groups playable audio by day. Open a recording to play, seek, change speed, share audio or transcribe. Search a transcript to jump to a passage.
+- **Today** lists daily notes and AI notes. Open a day for its summary, passages and AI notes, its **Private** switch and the **Ask ChatGPT**, **Ask Gemini** and **Ask Claude** hand-offs. Tap a passage to open its recording at the matching playback offset. Search matches summaries and AI notes.
+- **Recordings** groups playable audio by day. Open a recording to play, seek, change speed, share audio or transcribe, mark it **Private**, or hand its transcript to another app. Search a transcript to jump to a passage, or hand the matching passages to another app.
 - **Sync** shows automatic sync settings, transfer progress, the last result and outstanding page ranges.
 - **Archive** shows saved pages, evidence needing review, the transcription queue, speech model status on iOS 26, and the export to Files. **AI settings** lists the model providers and models from config, the preferred model and fallback order for Ask and Suggestions, and where text would go. Each provider's page takes an API key (kept in the iPhone Keychain for that endpoint), tests it, refreshes a discoverable model list, and shows this month's spending against the $10 budget. The activity log lists each request off the iPhone with no text. Every feature starts on the iPhone; text leaves only for a feature switched to home-network or cloud models. **Diagnostics** shows recent journal events and the synthetic storage test.
 
@@ -53,6 +53,26 @@ An automatic check that never reaches the Pendant is not a failure. That covers 
 While a storage-free request is waiting to be checked against its recorder, that check comes before any sync. A wake starts it at most once every five minutes. Like a sync, an automatic check also waits for a retry delay from a real failure, and Keeper times its next check for the later of the two. **Sync now** checks at once. Both searches need the same minimum window. Keeper reads its remaining background time once for each wake. If less than about 16 seconds are left, there are under five seconds to search after the time reserved for a safe stop. Keeper then starts neither search and records nothing. The next timed check and the five-minute storage check are not pushed back. It keeps that wake in memory and honors it the next time it runs with enough time, such as when the Pendant returns, when you open Keeper or at a background refresh. A wake is used up only when a search starts, or when Bluetooth is off or not allowed, which is a failure. A background refresh that ends early drops only its own wake, not one that is still waiting, such as for the archive to open. If iOS ends Keeper before then, the wake is lost, and the next launch starts its own check.
 
 Out-of-range checks never delay the return sync or the check that starts when Keeper opens. A retry delay from a real failure still applies to both. These still count as failures: Bluetooth off or not allowed for Keeper, any other connection error such as a pairing or encryption error, and a Pendant that connects but never becomes ready, errors, stalls, fails verification or leaves the downloads-off gate unresolved.
+
+## Hand-offs, Private marks and Shortcuts
+
+**Private.** A day or recording marked Private stays on this iPhone: it is never handed to another app, returned by a Shortcut, or sent to a model off the iPhone. A recording is also Private when any day its transcript covers is marked.
+
+**Ask ChatGPT, Gemini or Claude.** On a day, a recording or search results, choose an app. The sheet takes an optional question, shows how many recordings and passages, the word and character counts, how many Private items stay behind, and whether the text had to be cut (the cap is 50,000 words), and previews the text. **Share…** opens the system share sheet: choose the app there, or choose **Copy** and paste into it. The app answers under your own subscription. Keeper makes no network request for a hand-off and never uses any app's sign-in. None of these apps documents a way for another app to open it with text, so Keeper cannot pick the app for you; whether it appears in the share sheet depends on that app.
+
+**Shortcuts.** Keeper adds two actions to the Shortcuts app. Both need the iPhone unlocked, run on the iPhone and never return Private text.
+
+- **Get Keeper transcripts**: today, a date, a date range (up to 31 days) or matching a search, optionally with daily notes. Each recording is headed with its date, time and Keeper recording ID. When there is nothing to return, the action stops with a message.
+- **Save AI result to Keeper**: text, with an optional date (today if empty), title and source (shown as "AI note · from ChatGPT"). It appears on that day in Today and is found by Today's search. AI notes are never handed off.
+
+Example automation, nightly (Shortcuts › Automation › Time of Day, 22:00, Run Immediately):
+
+1. **Get Keeper transcripts** · Transcripts: Today.
+2. **Text**: "What did I promise people today, and what should I follow up on?" followed by the Keeper transcripts variable.
+3. **Ask ChatGPT** (the ChatGPT app's own Shortcuts action, if your ChatGPT app offers it) with that text. Use the Gemini or Claude app's action instead if that app offers one.
+4. **Save AI result to Keeper** · Text: the ChatGPT response · Title: "Nightly review" · Source: "ChatGPT".
+
+If the third-party app has no Shortcuts action, end the shortcut after step 2 with **Share** or **Copy to Clipboard** and paste it in yourself. On a day with no transcripts, or only Private ones, step 1 stops the automation and nothing is sent.
 
 ## Freeing Pendant storage
 
