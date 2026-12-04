@@ -5,10 +5,14 @@ import Foundation
 // discovery, then the owner's providers.user.json. A bad user file never blocks the app: the loader
 // reports it and uses the shipped defaults.
 //
-// TODO(1b): Verify every model ID, context size and price in providers.default.json against each
-// provider's current documentation, including the OpenAI model list, the Apple context size, and
-// whether OpenAI's newest models still accept Chat Completions. The values are the design doc's
-// starting points.
+// Checked 2026-12-03 against the providers' pages (phase 1b): Anthropic's pricing page
+// (platform.claude.com/docs/en/about-claude/pricing) lists Opus 5.5 at $4/$20, Sonnet 5.5 at $2/$10 and
+// Haiku 5.5 at $0.10/$0.50, rising to $0.50/$2.50 for prompts over 100,000 tokens; all three have a 1M
+// context and 128K maximum output. OpenAI's pricing page (developers.openai.com/api/docs/pricing) lists
+// gpt-6.2-sol at $2/$10, gpt-6.1-terra at $1/$5 and gpt-6-luna at $0.10/$0.50, each higher above 272K
+// input tokens, and its models page gives a 1.05M context and 128K output. gpt-6.2-sol's model page
+// lists Chat Completions as supported; terra and luna were not checked one by one.
+// TODO: Apple's on-device context size (4096) is still the design doc's starting point.
 
 /// One config file, as written. Every field except `id` is optional so a later layer can patch
 /// a single field of an earlier one.
@@ -118,6 +122,25 @@ public enum ProviderKind {
     public static let jsonLimit: [String: JSONSupport] = [appleFoundationModels: .object]
 }
 
+/// The request field that caps a reply's output, per wire format. Every request sends exactly one,
+/// and the usage ledger reserves for exactly that cap (§4.6). A config may only choose among the
+/// fields a format's servers honor; anything else is refused at load time, since a misspelled field
+/// would leave the reply uncapped.
+public enum OutputCapField {
+    public static let allowed: [String: Set<String>] = [
+        ProviderKind.anthropicMessages: ["max_tokens"],
+        ProviderKind.openAIChatCompletions: ["max_tokens", "max_completion_tokens"],
+        ProviderKind.appleFoundationModels: [],
+    ]
+
+    /// The field a request of this kind sends: the configured one when it is allowed, otherwise the
+    /// format's default.
+    public static func field(kind: String, configured: String?) -> String {
+        if let configured, allowed[kind]?.contains(configured) == true { return configured }
+        return "max_tokens"
+    }
+}
+
 // MARK: - Resolved catalog
 
 public struct ProviderSpec: Sendable, Equatable, Identifiable {
@@ -136,6 +159,8 @@ public struct ProviderSpec: Sendable, Equatable, Identifiable {
     public var locality: Locality
 
     public var host: String? { baseURL.flatMap(HostLocality.host(of:)) }
+    /// The scheme, host and port a key for this provider is bound to (§4.4).
+    public var keyOrigin: KeyOrigin? { baseURL.flatMap(KeyOrigin.init(url:)) }
     public var requiresCredential: Bool { auth != .none }
 
     public var descriptor: ProviderDescriptor {
@@ -318,10 +343,12 @@ public struct ModelCatalog: Sendable, Equatable {
 /// The shipped `providers.default.json`.
 public enum ShippedConfig {
     public static func defaultData() throws -> Data {
-        guard let url = Bundle.module.url(forResource: "providers.default", withExtension: "json") else {
+        // A file path and FileManager, not a URL loader: this read can only ever touch a file.
+        guard let path = Bundle.module.path(forResource: "providers.default", ofType: "json"),
+              let data = FileManager.default.contents(atPath: path) else {
             throw CocoaError(.fileNoSuchFile)
         }
-        return try Data(contentsOf: url)
+        return data
     }
 }
 
@@ -389,16 +416,24 @@ enum ConfigRules {
         }
     }
 
+    /// Tiers must rise: each threshold above the last, and no rate below the one before it. A tier
+    /// that got cheaper would let a request reserved at the ceiling's low rate settle at a higher one.
     static func priceProblem(_ price: ModelPrice) -> String? {
         func valid(_ rate: Double) -> Bool { rate >= 0 && rate.isFinite }
         guard valid(price.input), valid(price.output) else { return "has a negative price." }
         var threshold = 0
+        var input = price.input, output = price.output
         for tier in price.tiers ?? [] {
             guard valid(tier.input), valid(tier.output) else { return "has a negative price." }
             guard tier.aboveInputTokens > threshold else {
                 return "has price tiers that are not in ascending order of aboveInputTokens."
             }
+            guard tier.input >= input, tier.output >= output else {
+                return "has a price tier cheaper than the one before it. Tiers may only raise prices."
+            }
             threshold = tier.aboveInputTokens
+            input = tier.input
+            output = tier.output
         }
         return nil
     }
@@ -464,6 +499,11 @@ enum ConfigRules {
         if !ProviderKind.known.contains(kind) {
             issues.append(.init(severity: .warning, layer: layer,
                                 message: "Provider \"\(entry.id)\" has kind \"\(kind)\", which this build has no adapter for."))
+        }
+        if let field = entry.maxTokensField, let allowed = OutputCapField.allowed[kind], !allowed.contains(field) {
+            let names = allowed.sorted().joined(separator: " or ")
+            error("Provider \"\(entry.id)\" has maxTokensField \"\(field)\", which \(kind) does not honor as an output cap. Use \(names).")
+            return nil
         }
         let discover = entry.discoverModels ?? false
         let jsonLimit = ProviderKind.jsonLimit[kind]

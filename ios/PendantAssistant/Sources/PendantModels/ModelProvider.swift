@@ -250,10 +250,19 @@ public struct ModelRequest: Sendable, Equatable {
     public var parameters: [String: JSONValue]
     /// For consent and the activity log.
     public var feature: Feature
+    /// True when no one is looking at the screen, such as the charging task. Off-phone models need
+    /// the feature's "Allow cloud in background" switch, and get no retries (§4.3, §4.6).
+    public var background: Bool
+    /// The recordings behind the text in this request. The outbound gate reads their Private marks
+    /// at send time. The default, `.unknown`, counts as Private, so a request that does not say
+    /// where its text came from never leaves the phone (§4.3).
+    public var sources: TextSources
+    /// How many passages the request carries, for the activity log. No text is logged.
+    public var passageCount: Int
 
     public init(model: String, system: String? = nil, messages: [ModelMessage], tools: [ToolSpec] = [],
                 output: OutputFormat = .text, maxOutputTokens: Int, parameters: [String: JSONValue] = [:],
-                feature: Feature) {
+                feature: Feature, background: Bool = false, sources: TextSources = .unknown, passageCount: Int = 0) {
         self.model = model
         self.system = system
         self.messages = messages
@@ -262,7 +271,20 @@ public struct ModelRequest: Sendable, Equatable {
         self.maxOutputTokens = maxOutputTokens
         self.parameters = parameters
         self.feature = feature
+        self.background = background
+        self.sources = sources
+        self.passageCount = passageCount
     }
+}
+
+/// Where the text in a request came from (§4.3).
+public enum TextSources: Sendable, Equatable {
+    /// Only text the owner typed or Keeper wrote, with nothing from a recording.
+    case ownerTextOnly
+    /// Text taken or derived from these recordings.
+    case recordings(Set<String>)
+    /// Not known. Counts as Private.
+    case unknown
 }
 
 public struct TokenUsage: Sendable, Equatable, Codable {
@@ -303,6 +325,11 @@ public enum ModelError: Error, Sendable, Equatable {
     case contextTooLong
     case server(status: Int)
     case invalidResponse
+    /// The response held more than Keeper keeps in memory for one request: a body far ahead of its
+    /// reader, or tool-call arguments past their cap. The request is stopped.
+    case responseTooLarge
     /// An on-device model that is not ready, not enabled or not supported on this device.
     case unavailable(String)
+    /// The outbound gate or the usage ledger refused the request before anything was sent (§4.1, §4.3, §4.6).
+    case blocked(OutboundRefusal)
 }

@@ -34,7 +34,14 @@
       "auth": "bearer",
       "maxTokensField": "max_completion_tokens",
       "discoverModels": true,
-      "models": []
+      "models": [
+        { "id": "gpt-6.2-sol", "name": "GPT-6.2 Sol", "context": 1050000, "maxOutput": 8192, "json": "schema",
+          "price": { "in": 2.00, "out": 10.00, "tiers": [{ "aboveInputTokens": 272000, "in": 4.00, "out": 15.00 }] } },
+        { "id": "gpt-6.1-terra", "name": "GPT-6.1 Terra", "context": 1050000, "maxOutput": 8192, "json": "schema",
+          "price": { "in": 1.00, "out": 5.00, "tiers": [{ "aboveInputTokens": 272000, "in": 2.00, "out": 7.50 }] } },
+        { "id": "gpt-6-luna", "name": "GPT-6 Luna", "context": 1050000, "maxOutput": 8192, "json": "schema",
+          "price": { "in": 0.10, "out": 0.50, "tiers": [{ "aboveInputTokens": 272000, "in": 0.20, "out": 0.75 }] } }
+      ]
     },
     {
       "id": "mac",

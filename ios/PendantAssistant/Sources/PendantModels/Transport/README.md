@@ -1,0 +1,18 @@
+# PendantModelsTransport
+
+The only network code in Keeper (docs/keeper-ai-design.md §4.1). It is built as its own module so the app's linkage check can tell it apart from everything else.
+
+- `HTTPStream.swift` opens one request on a fresh ephemeral `URLSession` (no cookies, cache or credential storage), streams the body, refuses redirects and checks the response came from the request's own host.
+- `NetworkProvider.swift` holds the two adapters (`anthropic-messages`, `openai-chat-completions`). Each request passes the outbound gate (host in config, https for cloud, feature switch, background switch, Private sources), reserves its worst-case cost in the usage ledger, adds the key saved for that host, streams server-sent events through the wire decoders in `PendantModels`, retries 429 and 5xx at most twice in the foreground and never in the background, settles or releases the reservation, and writes a text-free activity entry for every attempt. The scene state is read again after every backoff wait, right before each attempt: a retry asks the gate again, never starts once the app is in the background, and each attempt is logged with the state it really ran in.
+- Memory for one response is bounded end to end. Decoded events wait for their reader in an `EventPipe` (at most `StreamLimits.maximumQueuedEventBytes`), and while it is full the adapter stops reading the body. Unread body bytes count against `SessionOptions.maximumBufferedBytes`; past it the request fails with `ModelError.responseTooLarge` and is stopped. The SSE parser holds at most one line and one event, and the decoders at most `WireLimits.maximumToolCallBytes` of tool calls still arriving. The router reads from an adapter through its own pipe, so a slow screen holds the whole chain back.
+- `ProviderSetup.swift` lists models, tests keys and sends the fixed synthetic test prompt, from AI settings. These run as setup, in the foreground only.
+
+## The build flag
+
+The app's `KEEPER_AI_NETWORK` build setting is `YES` in the default scheme. A build without networking passes `Config/NoAINetwork.xcconfig` (in `ios/PendantKeeper`), which sets `KEEPER_AI_NETWORK = NO` and adds the compilation condition `KEEPER_AI_NETWORK_DISABLED` to every target. Every file here is wrapped in `#if !KEEPER_AI_NETWORK_DISABLED`, so that build compiles this module empty and passes the original `check-network-linkage.sh` unchanged. Package targets do not see the app project's own settings, so the condition reaches them through the xcconfig passed to `xcodebuild`.
+
+`swift test` builds this module with networking, and its tests use a URL protocol stub only: no request leaves the machine.
+
+## What the checks cover
+
+The linkage checks read the networking symbols each object imports, and `check-network-sources.sh` scans the sources for runtime lookups and networking class names. Neither can tell a file read from a network load when code calls one of Foundation's general URL loaders, such as `Data(contentsOf:)` or `String(contentsOf:)`: given an http URL they fetch it, and they import no networking symbol. The model layer (`PendantModels` outside this folder) uses none: it reads its bundled config with `FileManager.contents(atPath:)`, and `swift test` (`theModelLayerUsesNoURLLoaders`) refuses those loaders there. The rest of the app (PendantCore, PendantAudio, PendantTranscripts and Keeper itself) reads its own files with `Data(contentsOf:)` on file URLs in about twenty places, so the build's source scan does not forbid them; a URL loader given a remote URL there would not be caught by any check, and review is the guard.

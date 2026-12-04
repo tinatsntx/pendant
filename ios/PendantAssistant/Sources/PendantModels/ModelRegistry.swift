@@ -21,7 +21,8 @@ public struct ModelRegistry: Sendable {
         entries = catalog.providers.map { Entry(spec: $0, provider: factories[$0.kind]?($0)) }
     }
 
-    /// Phase 1a ships no network adapters, so only on-device kinds have one.
+    /// The on-device adapters. The network adapters live in `PendantModelsTransport`, which the app
+    /// merges in with `NetworkAdapters.factories` when it is built with `KEEPER_AI_NETWORK`.
     public static var builtInFactories: [String: ProviderFactory] {
         [ProviderKind.appleFoundationModels: { AppleOnDeviceProvider(spec: $0) }]
     }

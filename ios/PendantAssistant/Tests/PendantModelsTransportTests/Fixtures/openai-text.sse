@@ -1,0 +1,12 @@
+data: {"id":"chatcmpl-synthetic","object":"chat.completion.chunk","created":1764720000,"model":"chat-model","choices":[{"index":0,"delta":{"role":"assistant","content":""},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-synthetic","object":"chat.completion.chunk","created":1764720000,"model":"chat-model","choices":[{"index":0,"delta":{"content":"The synthetic kite is "},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-synthetic","object":"chat.completion.chunk","created":1764720000,"model":"chat-model","choices":[{"index":0,"delta":{"content":"purple — café ☕ 日本語 🪁."},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-synthetic","object":"chat.completion.chunk","created":1764720000,"model":"chat-model","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}
+
+data: {"id":"chatcmpl-synthetic","object":"chat.completion.chunk","created":1764720000,"model":"chat-model","choices":[],"usage":{"prompt_tokens":900,"completion_tokens":30,"total_tokens":930}}
+
+data: [DONE]
+

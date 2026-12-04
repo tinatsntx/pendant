@@ -705,6 +705,8 @@ final class FormatAndSafetyTests: XCTestCase {
             var permitted = imports
             if keeperFile == "KeeperAutomation.swift" { permitted += ["BackgroundTasks", "UserNotifications"] }
             if keeperFile == "StorageFreeingDecoder.swift" { permitted += ["AudioToolbox", "AVFoundation"] }
+            // The AI networking module (rule 4, keeper-ai-design.md §4.1) is reached from one file only.
+            if keeperFile == "AIServices.swift" { permitted.append("PendantModelsTransport") }
             if file.path == receiptKeyStore.path { permitted.append("Security") }
             for line in source.components(separatedBy: .newlines) {
                 let declaration = line.trimmingCharacters(in: .whitespaces)

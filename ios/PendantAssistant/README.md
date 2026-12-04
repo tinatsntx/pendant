@@ -1,11 +1,12 @@
 # PendantAssistant
 
-Keeper's AI model layer, phase 1a of [keeper-ai-design.md](../../docs/keeper-ai-design.md). It is offline: no target contains network code.
+Keeper's AI model layer, phases 1a and 1b of [keeper-ai-design.md](../../docs/keeper-ai-design.md).
 
-- **`PendantModels`** holds the `ModelProvider` protocol, the declarative provider config and its layered merge, the registry, the router, the Apple on-device provider and the `Assistant Library` file helper.
+- **`PendantModels`** holds the `ModelProvider` protocol, the declarative provider config and its layered merge, the registry, the router, the Apple on-device provider and the `Assistant Library` file helper. Phase 1b adds the parts that hold no network code: the outbound gate (`OutboundGate`), API keys in the Keychain (`KeychainCredentialStore`), the usage ledger with worst-case reservations (`UsageLedger`), the text-free activity log (`ActivityLog`), the logging helper (`AILog`), and the wire formats: a byte-level SSE parser and request builders and stream decoders for Anthropic Messages and OpenAI-compatible Chat Completions.
+- **`PendantModelsTransport`** is the AI networking module, the only Keeper code allowed to make network requests (rule 4 of [iphone-app-plan.md](../../docs/iphone-app-plan.md)). Its sources live in `Sources/PendantModels/Transport`; see the README there. It holds the `URLSession` stream, the network provider with retries and budget reservations, and model listing and "Test key" for AI settings. Built with `KEEPER_AI_NETWORK_DISABLED` it compiles empty.
 - **`PendantModelsTesting`** holds `ScriptedModelProvider`, a fake provider that replays scripted events, errors, pauses and hangs. Tests and future feature code use it. The app does not link it.
 
-The package depends on no other package. It must never import `PendantCore` or `PendantAudio`, and `BoundaryTests` enforces both that and the absence of network code.
+The package depends on no other package. It must never import `PendantCore` or `PendantAudio`. `BoundaryTests` enforces that, keeps `URLSession`, `Network` and sockets inside `Transport`, keeps every Transport file behind the build flag, and allows logging only through `AILog`, which takes static strings, numbers and enums.
 
 ## Config
 
@@ -17,7 +18,7 @@ The package depends on no other package. It must never import `PendantCore` or `
   "routes": { "ask": ["mac/llama3.3", "apple/system"] } }
 ```
 
-A provider or model can be removed with `"enabled": false`. A user file with an error is ignored as a whole, reported in Archive › AI settings, and the shipped defaults stay in use. Keeper never rewrites a rejected file, a newer schema, a file that repeats a key, or a file it cannot rewrite with every other byte unchanged. A route or switch change edits only its own value, and is refused if the result would be too large or otherwise rejected when loaded. Model IDs and prices are the design doc's starting points; phase 1b checks them against each provider's documentation.
+A provider or model can be removed with `"enabled": false`. A user file with an error is ignored as a whole, reported in Archive › AI settings, and the shipped defaults stay in use. Keeper never rewrites a rejected file, a newer schema, a file that repeats a key, or a file it cannot rewrite with every other byte unchanged. A route or switch change edits only its own value, and is refused if the result would be too large or otherwise rejected when loaded. Model IDs and prices were checked against Anthropic's and OpenAI's pricing pages on 2026-12-03 (see `ModelConfig.swift`).
 
 Off-phone models need a price to be used, even with no monthly budget set, since an unknown cost can never be counted. A server you run sets zero on its provider, as the shipped `mac` entry does:
 
@@ -33,10 +34,22 @@ Prices may have `tiers` for long requests: `{ "in": 0.10, "out": 0.50, "tiers": 
 
 Locality (on device, home network or cloud) is computed from the endpoint's host, never read from the config. Fallback only moves toward the phone.
 
+## Keys, budgets and the activity log
+
+- **Keys** are Keychain generic passwords, never synced, readable only while the iPhone is unlocked unless a feature may use the cloud in the background, which makes the keys of the providers that feature routes to readable after the first unlock. Each key is bound to the origin (scheme, host and port) it was entered for, so a config edit that points a provider at another host, port or plain http never sends it there. Keys never appear in config files, logs or the activity log.
+- **Budgets.** Before a request starts, the ledger reserves its worst-case cost (input estimate plus the output cap, at the highest price tier the input could reach) against the provider's monthly budget, so concurrent requests cannot overspend. Usage reported by the provider replaces the reservation. A model with no price is refused. A ledger file that cannot be read pauses paid models.
+- **Activity log.** One entry per request: time, provider, host, model, feature, attempt, passage count, token counts, estimated cost and outcome. It holds no text.
+
 ## Tests
 
 ```sh
 swift test
 ```
 
-Tests use synthetic text only. They run on macOS and on Linux (`swift:6.0-noble` in CI). FoundationModels code is behind `#if canImport(FoundationModels)` and an iOS 26 / macOS 26 availability check.
+Tests use synthetic text only and never contact a provider: the transport tests answer every request with a `URLProtocol` stub and recorded synthetic SSE fixtures (`Tests/PendantModelsTransportTests/Fixtures`), and use made-up keys. They run on macOS and on Linux (`swift:6.0-noble` in CI). FoundationModels code is behind `#if canImport(FoundationModels)` and an iOS 26 / macOS 26 availability check; the Keychain store and its macOS test, which uses a temporary file keychain, are behind `#if canImport(Security)`.
+
+To check that the package also builds without networking, as the app's build without `KEEPER_AI_NETWORK` does:
+
+```sh
+swift build -Xswiftc -DKEEPER_AI_NETWORK_DISABLED
+```
