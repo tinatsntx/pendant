@@ -214,9 +214,19 @@ final class SyncEngine {
     /// STOP that ends a journaled Keeper batch, which this flag never counts or limits. A successful recovery
     /// therefore writes two STOPs in one attempt: the recovery STOP, then the batch's own STOP.
     private var downloadsOnStopUsed = false
-    /// The active batch's START write was submitted without error. Until then nothing that arrives is captured,
-    /// persisted as evidence or observed for storage freeing, including during a STOP that began before START.
-    private var startWritten = false
+    /// The batch of this attempt whose START the Pendant acknowledged, kept after its journal entry completes so the
+    /// storage-freeing session that follows it still counts as its traffic. Cleared when the attempt ends.
+    private var confirmedBatch: UUID?
+    /// The one rule for persisting anything that arrives on the radio: archiving or preserving pages, unverified
+    /// evidence, quiescent-delivery evidence, finishing the batch observation and opening a storage-freeing
+    /// reservation, and stop-status anomalies. True only when the current journaled batch's START write completed
+    /// successfully, as recorded durably on its journal entry, or, once that entry has completed, for the rest of the
+    /// same attempt. A cleanup connection for a batch whose START was never confirmed keeps refusing, and so does
+    /// everything before a batch: preflight, recovery from downloads left on, and a storage check with no batch.
+    private var mayPersistBatchTraffic: Bool {
+        if let record = journal.active { return record.startConfirmed == true }
+        return confirmedBatch != nil
+    }
     /// The batch stopped because every required index arrived but some only as unverified evidence.
     /// A valid copy arriving before OFF supersedes that evidence when the sync finishes.
     private var stoppedForUnverified = false
@@ -1067,7 +1077,7 @@ final class SyncEngine {
             + "reported session \(session.map(String.init) ?? "?"), reserved session \(link.scope.session)."
         storageAnomaly(detail)
         link.invalidate(StorageFreeingError.unexpectedDelivery(detail))
-        preserveUnexpected(data, index: index ?? 0, detail: detail)
+        if mayPersistBatchTraffic { preserveUnexpected(data, index: index ?? 0, detail: detail) }
         return true
     }
 
@@ -1174,19 +1184,19 @@ final class SyncEngine {
     private func receive(_ event: KeeperRadioEvent) {
         guard phase != .idle else { return }
         if case let .invalidPayload(bytes, detail) = event {
-            // Recovery from downloads left on is decided first: no Keeper batch is journaled, so nothing arriving is
-            // evidence. Only a structural diagnostic is kept, never the fragment's bytes, and no evidence is written.
-            // The storage-freeing anomaly report below is unchanged.
+            // Evidence only under `mayPersistBatchTraffic`, which is false during recovery from downloads left on;
+            // recovery keeps only a structural diagnostic, never the fragment's bytes. The storage-freeing anomaly
+            // report below is unchanged.
             let recovering = downloadsOnRecovery != nil
             if recovering { noteRecoveryFragment(bytes, detail: detail) }
             storageAnomaly(detail)
             reserved?.invalidate(StorageFreeingError.unexpectedDelivery(detail))
-            if !recovering, batch == nil || startWritten { preserveUnexpected(bytes, index: 0, detail: detail) }
+            if mayPersistBatchTraffic { preserveUnexpected(bytes, index: 0, detail: detail) }
             if endingBatch == nil { fail(detail) }
             return
         }
         if case let .payload(data) = event {
-            if batch != nil, startWritten {
+            if batch != nil, mayPersistBatchTraffic {
                 let rejected = batch?.rejection
                 batch?.receive(data)
                 if rejected == nil, let reason = batch?.rejection {
@@ -1277,6 +1287,7 @@ final class SyncEngine {
                 }
             case let .statusWritten(id): reserved?.didWriteStatus(id)
             case .storageFreeWritten: reserved?.didWriteStorageFree()
+            case .wrote(.startBatch): confirmStart()
             case let .wrote(command):
                 if (phase == .stopping || phase == .stoppingInterrupted), purpose != .freshStatus, command == .stopBatch, stopStatusRequest == nil {
                     stopStatusRequest = try send(.status)
@@ -1447,7 +1458,8 @@ final class SyncEngine {
         guard let library else { throw KeeperArchiveError.notIndexed }
         try library.writeProvenanceMark(of: record.id, device: target)
         try store.begin(record)
-        startWritten = false
+        // A new batch, such as a storage-freeing follow-up, is unconfirmed until its own START is acknowledged.
+        confirmedBatch = nil
         if downloadsOnRecovery == .offConfirmed {
             // Recovery exclusion ends here: after archive readiness and the durable journal entry, with no radio event
             // possible before START. Every exit from here on, including a stop before START is written, has a
@@ -1474,13 +1486,25 @@ final class SyncEngine {
         }
         if let remaining = background?.remainingBackgroundTime { sceneBackgroundTimeChanged(remaining: remaining) }
         guard phase == .receiving else { return }
+        // Nothing is persisted until the Pendant acknowledges this write (`confirmStart`).
         try send(.startBatch)
-        // Capture, evidence and storage-freeing observation begin only once START was submitted.
-        startWritten = true
+    }
+
+    /// The GATT write response for START succeeded. A write error arrives as `.failed` instead and leaves the batch
+    /// unconfirmed.
+    private func confirmStart() {
+        guard phase == .receiving || phase == .stopping, batch != nil, let record = journal.active,
+              record.batchMayBeActive, record.startConfirmed != true else { return }
+        do {
+            try store.confirmStart(record.id)
+            confirmedBatch = record.id
+        } catch {
+            fail("The sync record could not be saved (\(error)). Nothing from this batch is kept.")
+        }
     }
 
     private func capture(_ data: Data) {
-        guard startWritten, let library, let record = journal.active, progress != nil else { return }
+        guard mayPersistBatchTraffic, let library, let record = journal.active, progress != nil else { return }
         let parsed = FlashPage.storageBufferPrefix(in: data)
         guard !parsed.buffers.isEmpty || !parsed.complete else { return }
         work.submit({
@@ -1610,7 +1634,7 @@ final class SyncEngine {
     private func confirmStop(_ data: Data) throws {
         observeStorage(data, request: stopStatusRequest)
         noteStopRejection(data)
-        if let request = stopStatusRequest, batch != nil, startWritten,
+        if let request = stopStatusRequest, batch != nil, mayPersistBatchTraffic,
            (try? StorageFreeingStatus.matchesResponse(data, requestID: request)) == true,
            (try? TrialStorageSnapshot.confirmsBatchStopped(data, requestID: request)) != true {
             storageAnomaly("Invalid matching stop status for request \(request).")
@@ -1632,8 +1656,9 @@ final class SyncEngine {
                     self?.finishSync(for: record.id)
                 }
             }
-            // A batch whose START was never written has no observation to finish and opens no reservation.
-            if let witness = batch, startWritten, freeingAvailable, protectedDataAvailable, !suppressStorageWork {
+            // A batch whose START was never confirmed is only cleanup: no observation, no reservation, no `.freeing`.
+            let confirmed = mayPersistBatchTraffic
+            if let witness = batch, confirmed, freeingAvailable, protectedDataAvailable, !suppressStorageWork {
                 do {
                     let stop = try StorageFreeingStatus(payload: data, scope: witness.scope, connection: connection, requestID: request)
                     try batch?.finish(stop)
@@ -1646,13 +1671,8 @@ final class SyncEngine {
                     if witness.rejection == nil { storageAnomaly("Invalid batch observation on \(target): \(error)") }
                 }
             }
-            // A batch whose START was never written was only cleanup: it stays set, unstarted, until the attempt
-            // ends, so nothing arriving while it disconnects and drains is observed or kept as evidence.
-            if startWritten {
-                batch = nil
-                startWritten = false
-            }
-            if reserved != nil {
+            batch = nil
+            if reserved != nil, confirmed {
                 phase = .freeing
                 cancelTimer()
                 drain()
@@ -1827,7 +1847,7 @@ final class SyncEngine {
         freeingJob?.cancel()
         freeingJob = nil
         batch = nil
-        startWritten = false
+        confirmedBatch = nil
         stoppedWitness = nil
         trialRecorder = nil
         endingBatch = nil
