@@ -462,7 +462,7 @@ private struct AIProviderView: View {
                 Label("The saved key was entered for another endpoint, port or scheme and is never sent here. Enter it again.", systemImage: "exclamationmark.triangle.fill")
                     .foregroundStyle(.orange)
             case .mustBeEnteredAgain:
-                Label("Enter this key again. An earlier version saved it without keeping the capitals of this address's network interface name, so it is never sent.", systemImage: "exclamationmark.triangle.fill")
+                Label("Enter this key again. An earlier version saved it in a format that does not say exactly which address it was for, so it is never sent.", systemImage: "exclamationmark.triangle.fill")
                     .foregroundStyle(.orange)
             }
             SecureField(status == KeyStatus.none ? "Paste key" : "Paste a new key", text: $keyText)

@@ -3,6 +3,7 @@
 #if canImport(PendantModels) && canImport(Security) && os(iOS)
 import Foundation
 import PendantModels
+@testable import PendantKeeper
 import XCTest
 
 final class KeychainCredentialTests: XCTestCase {
@@ -104,6 +105,20 @@ final class KeychainCredentialTests: XCTestCase {
         XCTAssertEqual(items.count, 1)
         XCTAssertNotEqual(items.first?[kSecAttrSynchronizable as String] as? Bool, true)
         XCTAssertEqual(items.first?[kSecAttrAccessible as String] as? String, kSecAttrAccessibleWhenUnlockedThisDeviceOnly as String)
+    }
+}
+
+/// The app's outbound gate follows Assistant Library's settings revision, so a request whose policy
+/// snapshot a settings change overtook is refused at its last step (PR 20 round 3, finding 2).
+final class AIServicesGateRevisionTests: XCTestCase {
+    func testTheGateRevisionChangesWithTheSwitches() throws {
+        let support = FileManager.default.temporaryDirectory.appending(path: "gate-revision-\(UUID().uuidString)", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: support) }
+        let services = AIServices(library: AssistantLibrary(support: support), credentials: InMemoryCredentialStore())
+        let before = services.gate.revision()
+        try services.library.savePolicies([.ask: FeaturePolicy(allowCloud: true)])
+        XCTAssertNotEqual(services.gate.revision(), before)
     }
 }
 #endif

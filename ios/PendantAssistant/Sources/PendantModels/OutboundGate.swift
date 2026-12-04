@@ -20,6 +20,10 @@ public enum OutboundRefusal: String, Sendable, Codable, Equatable, CaseIterable 
     case keyNotForHost
     /// The usage ledger could not save the reservation, so a paid request cannot be counted (§4.6).
     case ledgerNotSaved
+    /// The switches, the model list or the Private marks changed after the gate read them and before
+    /// the request started, so the decision may rest on a permission that no longer holds. Nothing
+    /// was sent, and the request is not retried.
+    case policyChanged
 
     public var explanation: String {
         switch self {
@@ -32,6 +36,7 @@ public enum OutboundRefusal: String, Sendable, Codable, Equatable, CaseIterable 
         case .priceUnknown: "No price set, so its spending cannot be counted against a budget"
         case .keyNotForHost: "The key was saved for a different address, port or scheme. Enter it again."
         case .ledgerNotSaved: "Spending could not be saved, so paid models are paused"
+        case .policyChanged: "AI settings changed while the request was starting. Try again."
         }
     }
 }
@@ -87,17 +92,24 @@ public struct OutboundGate: Sendable {
         }
     }
 
-    /// The gate's answer for one request in each scene state, from the switches and Private marks as
-    /// they stand when `verdicts` reads them. A transport takes them before it issues a request, so
-    /// its last step can read the scene state and pick the answer for it synchronously, with no await
-    /// between that read and the request starting. Nil when the request may go in that state.
+    /// The gate's answer for one request in each scene state, both derived from one snapshot of the
+    /// switches and Private marks, taken when `verdicts` reads them. A transport takes them before it
+    /// issues a request, so its last step can read the scene state and pick the answer for it
+    /// synchronously, with no await between that read and the request starting. Nil when the request
+    /// may go in that state.
+    ///
+    /// `revision` is the gate's policy revision (`OutboundGate.revision`) read before the snapshot.
+    /// The last step checks it is still current (`OutboundGate.isCurrent`) and refuses with
+    /// `policyChanged` when it is not, so no decision uses a permission withdrawn in between.
     public struct Verdicts: Sendable, Equatable {
         public let foreground: OutboundRefusal?
         public let background: OutboundRefusal?
+        public let revision: UInt64
 
-        public init(foreground: OutboundRefusal?, background: OutboundRefusal?) {
+        public init(foreground: OutboundRefusal?, background: OutboundRefusal?, revision: UInt64 = 0) {
             self.foreground = foreground
             self.background = background
+            self.revision = revision
         }
 
         public func refusal(inForeground: Bool) -> OutboundRefusal? { inForeground ? foreground : background }
@@ -105,55 +117,70 @@ public struct OutboundGate: Sendable {
 
     public let policies: @Sendable () async -> [Feature: FeaturePolicy]
     public let marks: any PrivacyMarks
+    /// A counter that changes whenever anything the gate reads may have changed: the feature switches,
+    /// the model list or the Private marks. It is read synchronously, on the main actor at the final
+    /// decision, so it must be cheap and must not block. Keeper passes `AssistantLibrary.settingsRevision`;
+    /// phase 2b must change it whenever a Private mark changes. The default never changes, for gates
+    /// whose inputs are fixed, such as tests.
+    public let revision: @Sendable () -> UInt64
 
-    public init(policies: @escaping @Sendable () async -> [Feature: FeaturePolicy], marks: any PrivacyMarks) {
+    public init(policies: @escaping @Sendable () async -> [Feature: FeaturePolicy], marks: any PrivacyMarks,
+                revision: @escaping @Sendable () -> UInt64 = { 0 }) {
         self.policies = policies
         self.marks = marks
+        self.revision = revision
     }
+
+    /// Whether nothing the verdicts were derived from has changed since they were taken.
+    public func isCurrent(_ verdicts: Verdicts) -> Bool { revision() == verdicts.revision }
 
     /// Nil when the request may go. Locality is computed from the address, never from the config.
     public func check(provider: ProviderSpec, url: URL, purpose: Purpose) async -> OutboundRefusal? {
-        let refusal = await decide(provider: provider, url: url, purpose: purpose)
+        let refusal = await verdicts(provider: provider, url: url, purpose: purpose).foreground
         if let refusal { AILog.notice(.gate, "request refused", .refusal(refusal)) }
         return refusal
     }
 
-    /// `check` for the request as made and for the same request in the background, read now. A
-    /// background request is the same in both. Nothing is logged here: the caller logs the refusal it
-    /// acts on, for the state it read.
+    /// `check` for the request as made (`foreground`) and for the same request in the background,
+    /// both from one snapshot: the switches are read at most once and the Private marks at most once,
+    /// so the two answers can never mix policy revisions. A background request is the same in both.
+    /// Nothing is logged here: the caller logs the refusal it acts on, for the state it read.
     public func verdicts(provider: ProviderSpec, url: URL, purpose: Purpose) async -> Verdicts {
-        let asMade = await decide(provider: provider, url: url, purpose: purpose)
-        let background = purpose.isBackground ? asMade : await decide(provider: provider, url: url, purpose: purpose.inBackground)
-        return Verdicts(foreground: asMade, background: background)
-    }
-
-    private func decide(provider: ProviderSpec, url: URL, purpose: Purpose) async -> OutboundRefusal? {
-        guard let base = provider.baseURL, Self.sameEndpoint(url, base) else { return .hostNotInConfig }
-        guard let host = HostLocality.host(of: url) else { return .hostNotInConfig }
+        // Read before the snapshot: a change while it is taken leaves the snapshot stale, never current.
+        let revision = revision()
+        func both(_ refusal: OutboundRefusal?) -> Verdicts { Verdicts(foreground: refusal, background: refusal, revision: revision) }
+        guard let base = provider.baseURL, Self.sameEndpoint(url, base) else { return both(.hostNotInConfig) }
+        guard let host = HostLocality.host(of: url) else { return both(.hostNotInConfig) }
         let locality = HostLocality.classify(host: host)
         switch url.scheme?.lowercased() {
         case "https": break
-        case "http": guard locality == .homeNetwork else { return .insecureScheme }
-        default: return .hostNotInConfig
+        case "http": guard locality == .homeNetwork else { return both(.insecureScheme) }
+        default: return both(.hostNotInConfig)
         }
         switch purpose {
         case .setup(let background):
-            return background ? .setupNotForeground : nil
+            return Verdicts(foreground: background ? .setupNotForeground : nil, background: .setupNotForeground, revision: revision)
         case .feature(let feature, let background, let sources):
-            guard locality.leavesPhone else { return nil }
+            guard locality.leavesPhone else { return both(nil) }
             let policy = await policies()[feature] ?? .onDeviceOnly
-            guard policy.allows(locality) else { return .featureNotAllowed }
-            guard !background || policy.allowOffDeviceInBackground else { return .backgroundNotAllowed }
+            guard policy.allows(locality) else { return both(.featureNotAllowed) }
+            let backgroundRefusal: OutboundRefusal? = policy.allowOffDeviceInBackground ? nil : .backgroundNotAllowed
+            if background, let backgroundRefusal { return both(backgroundRefusal) }
+            let privacy: OutboundRefusal?
             switch sources {
             case .ownerTextOnly:
-                return nil
+                privacy = nil
             case .unknown:
-                return .privateMaterial
+                privacy = .privateMaterial
             case .recordings(let ids):
                 // Derived text with no known source counts as Private.
-                guard !ids.isEmpty else { return .privateMaterial }
-                return await marks.privateRecordings(among: ids).isEmpty ? nil : .privateMaterial
+                if ids.isEmpty {
+                    privacy = .privateMaterial
+                } else {
+                    privacy = await marks.privateRecordings(among: ids).isEmpty ? nil : .privateMaterial
+                }
             }
+            return Verdicts(foreground: privacy, background: backgroundRefusal ?? privacy, revision: revision)
         }
     }
 

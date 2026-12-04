@@ -117,14 +117,12 @@ import Security
         #expect(KeyLabel.text(for: zoned) == "v2:http://[fe80::1%25En0]:8080")
         #expect(KeyLabel.parse(KeyLabel.text(for: zoned)) == .origin(zoned))
         #expect(KeyLabel.parse(KeyLabel.text(for: cloud)) == .origin(cloud))
-        // Legacy labels: a zone, whatever its case or form, is ambiguous; none is trusted.
-        for legacy in ["http://[fe80::1%25en0]:8080", "http://[fe80::1%25En0]:8080", "http://[fe80::1%251]:8080"] {
-            #expect(KeyLabel.parse(legacy) == .ambiguous, "\(legacy)")
+        // Legacy labels, with or without a zone, canonical or not: none is trusted (round 3).
+        for legacy in ["http://[fe80::1%25en0]:8080", "http://[fe80::1%25En0]:8080", "http://[fe80::1%251]:8080",
+                       "https://api.example.invalid:443", "https://api.example.invalid", "api.example.invalid", ""] {
+            #expect(KeyLabel.parse(legacy) == .legacy, "\(legacy)")
         }
-        #expect(KeyLabel.parse("https://api.example.invalid:443") == .origin(cloud))
-        // Not canonical, not an origin, or a versioned label that does not parse: never sent.
-        #expect(KeyLabel.parse("https://api.example.invalid") == .invalid)
-        #expect(KeyLabel.parse("api.example.invalid") == .invalid)
+        // A versioned label that does not parse, or another version's label: never sent.
         #expect(KeyLabel.parse("v2:https://API.example.invalid:443") == .invalid)
         #expect(KeyLabel.parse("v2:") == .invalid)
         #expect(KeyLabel.parse("v3:https://api.example.invalid:443") == .invalid)
@@ -170,22 +168,17 @@ import Security
         #expect(try store.key(provider: "mac", origin: lower) == nil)
     }
 
-    /// A legacy label without a zone names one destination, so it stays trusted.
-    @Test func aLegacyLabelWithoutAZoneStaysTrusted() throws {
+    /// Round 3: a legacy label without a zone is not trusted either. See `EveryLegacyLabelTests`.
+    @Test func aLegacyLabelWithoutAZoneMustBeEnteredAgain() throws {
         let fake = FakeKeychain()
         let store = KeychainCredentialStore(service: "test", operations: fake.operations)
         Self.addLegacy(fake, provider: "cloud", label: "https://api.example.invalid:443")
-        Self.addLegacy(fake, provider: "home", label: "http://[fd12:3456::1]:8080")
-        let cloud = try #require(KeyOrigin("https://api.example.invalid"))
-        let home = try #require(KeyOrigin("http://[fd12:3456:0::1]:8080"))
-        #expect(try store.key(provider: "cloud", origin: cloud) == APIKey(Self.key))
-        #expect(try store.status(provider: "cloud", origin: cloud) == .saved(accessibility: .whenUnlockedThisDeviceOnly))
-        #expect(try store.key(provider: "home", origin: home) == APIKey(Self.key))
-        // Still bound to its origin.
-        #expect(try store.key(provider: "cloud", origin: try #require(KeyOrigin("https://api.example.invalid:8443"))) == nil)
-        // A legacy label that is not in canonical form is not trusted either.
         Self.addLegacy(fake, provider: "odd", label: "https://API.example.invalid")
+        let cloud = try #require(KeyOrigin("https://api.example.invalid"))
+        #expect(try store.key(provider: "cloud", origin: cloud) == nil)
+        #expect(try store.status(provider: "cloud", origin: cloud) == .mustBeEnteredAgain)
         #expect(try store.key(provider: "odd", origin: cloud) == nil)
+        #expect(try store.status(provider: "odd", origin: cloud) == .mustBeEnteredAgain)
     }
 
     /// A key saved now carries a versioned label, which keeps the zone's case.

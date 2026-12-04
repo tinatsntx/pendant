@@ -80,16 +80,15 @@ private let backgroundAllowed: [Feature: FeaturePolicy] = [.ask: FeaturePolicy(a
         try rig.credentials.save(try #require(APIKey(syntheticKey)), provider: "anthropic", origin: try origin(host),
                                  accessibility: .afterFirstUnlockThisDeviceOnly)
         let scene = SceneState()
-        let lookups = Recorder<Bool>()
+        // The up-front check reads the foreground; the app leaves while the send reads its key, after
+        // the gate's snapshot and before the final decision. (Through 2900b44 the hook was the gate's
+        // second policy lookup; each attempt now looks the switches up once.)
+        let store = KeyReadHook(onRead: { scene.foreground = false })
+        try store.save(try #require(APIKey(syntheticKey)), provider: "anthropic", origin: try origin(host),
+                       accessibility: .afterFirstUnlockThisDeviceOnly)
         let base = rig.environment
         let environment = TransportEnvironment(
-            credentials: base.credentials, ledger: base.ledger, activity: base.activity,
-            gate: OutboundGate(policies: {
-                // The first lookup is the up-front check; the app leaves during the send's own check.
-                lookups.append(true)
-                if lookups.values.count >= 2 { scene.foreground = false }
-                return backgroundAllowed
-            }, marks: FixedPrivacyMarks(privateIDs: [])),
+            credentials: store, ledger: base.ledger, activity: base.activity, gate: base.gate,
             session: base.session, budget: base.budget, sleep: base.sleep, now: base.now,
             maximumRetryDelay: base.maximumRetryDelay, inForeground: { scene.foreground })
         let provider = NetworkModelProvider(spec: try anthropicSpec(host: host), wire: .anthropicMessages, environment: environment)
@@ -108,15 +107,13 @@ private let backgroundAllowed: [Feature: FeaturePolicy] = [.ask: FeaturePolicy(a
         try rig.credentials.save(try #require(APIKey(syntheticKey)), provider: "anthropic", origin: try origin(host),
                                  accessibility: .whenUnlockedThisDeviceOnly)
         let scene = SceneState()
-        let lookups = Recorder<Bool>()
+        // The app leaves while the send reads its key, after the gate's snapshot.
+        let store = KeyReadHook(onRead: { scene.foreground = false })
+        try store.save(try #require(APIKey(syntheticKey)), provider: "anthropic", origin: try origin(host),
+                       accessibility: .whenUnlockedThisDeviceOnly)
         let base = rig.environment
         let environment = TransportEnvironment(
-            credentials: base.credentials, ledger: base.ledger, activity: base.activity,
-            gate: OutboundGate(policies: {
-                lookups.append(true)
-                if lookups.values.count >= 2 { scene.foreground = false }
-                return foregroundOnly
-            }, marks: FixedPrivacyMarks(privateIDs: [])),
+            credentials: store, ledger: base.ledger, activity: base.activity, gate: base.gate,
             session: base.session, budget: base.budget, sleep: base.sleep, now: base.now,
             maximumRetryDelay: base.maximumRetryDelay, inForeground: { scene.foreground })
         let provider = NetworkModelProvider(spec: try anthropicSpec(host: host), wire: .anthropicMessages, environment: environment)

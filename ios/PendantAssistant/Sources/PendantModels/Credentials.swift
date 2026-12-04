@@ -264,9 +264,9 @@ public enum KeyStatus: Sendable, Equatable {
     /// A key was saved for another origin: another scheme, host or port. It is never sent, and must
     /// be entered again (§4.4).
     case savedForOtherOrigin
-    /// A key saved by an earlier version for an IPv6 address with a zone, such as "fe80::1%En0".
-    /// That version lowercased the zone, so which interface the key was entered for cannot be told
-    /// (`KeyLabel`). It is never sent, and must be entered again (§4.4).
+    /// A key saved by an earlier version, before origin labels were versioned. Its label cannot be
+    /// trusted to name one destination (`KeyLabel`), so it is never sent or widened, and must be
+    /// entered again (§4.4).
     case mustBeEnteredAgain
 }
 
@@ -275,25 +275,23 @@ public enum KeyStatus: Sendable, Equatable {
 /// Labels written now are versioned: "v2:" and the origin's `description`. An earlier build reads a
 /// versioned label as no origin at all, so it never sends the key.
 ///
-/// A label without the prefix was written by a build before versioned labels, as the bare origin
-/// text. Those builds lowercased a whole IPv6 literal, its zone included, so a key entered for
-/// "fe80::1%En0" was labelled "fe80::1%en0", and the label cannot say which of the two it was
-/// entered for. A legacy label with a zone is therefore `ambiguous`: its key is never sent, and the
-/// owner enters it again. A legacy label without a zone stays trusted: for every host Foundation
-/// can connect to, those builds wrote the same label this one does (lowercase, IDNA punycode, RFC
-/// 5952, default port), so it names exactly one destination. The other changes since then, refusing
-/// an embedded IPv4 address before "::" and no longer decoding the host a second time, only affect
-/// hosts that are not valid addresses or DNS names once Foundation has parsed them ("1.2.3.4::",
-/// "a%41.example"), which Foundation could never connect to. A legacy label must also be in that
-/// canonical form exactly, or it is not trusted.
+/// A label without a version prefix was written by a build before versioned labels, as the bare
+/// origin text, and none of them is trusted. Those builds normalized hosts differently, so one label
+/// could stand for more than one destination: they lowercased an IPv6 zone, so "fe80::1%En0" and
+/// "fe80::1%en0" got the same label, and they decoded the host a second time, so the zone of
+/// "fd00::1%31" (interface index 31) became "1" and its label named "fd00::11", a different
+/// address. Rather than reason about which legacy labels are safe, every one is
+/// `legacy`: its key is never sent and never widened, its status is `mustBeEnteredAgain`, and AI
+/// settings asks the owner to enter it again, which writes a versioned label. A label with another
+/// version prefix, written by a later build, is `invalid`.
 enum KeyLabel {
     static let prefix = "v2:"
 
     enum Parsed: Equatable {
         case origin(KeyOrigin)
-        /// A legacy label with an IPv6 zone: never trusted.
-        case ambiguous
-        /// Not an origin: the key is never sent.
+        /// A label without a version prefix, written before versioned labels: never trusted.
+        case legacy
+        /// Not an origin this build can read: the key is never sent.
         case invalid
     }
 
@@ -305,9 +303,15 @@ enum KeyLabel {
             guard let origin = KeyOrigin(rest), origin.description == rest else { return .invalid }
             return .origin(origin)
         }
-        guard let origin = KeyOrigin(text) else { return .invalid }
-        if origin.host.contains("%") { return .ambiguous }
-        return origin.description == text ? .origin(origin) : .invalid
+        return isVersioned(text) ? .invalid : .legacy
+    }
+
+    /// Whether the label starts with a version prefix: "v", digits and ":". A legacy label starts with
+    /// its scheme ("http" or "https"), so it never does.
+    private static func isVersioned(_ text: String) -> Bool {
+        guard text.first == "v", let colon = text.firstIndex(of: ":") else { return false }
+        let digits = text[text.index(after: text.startIndex)..<colon]
+        return !digits.isEmpty && digits.allSatisfy { $0.isASCII && $0.isNumber }
     }
 }
 
@@ -547,7 +551,7 @@ public struct KeychainCredentialStore: CredentialStore {
     }
 
     public func changeAccessibility(provider: String, origin: KeyOrigin, to accessibility: KeyAccessibility) throws {
-        // Only a key labelled with exactly this origin: a legacy label with a zone is never widened.
+        // Only a key labelled with exactly this origin: a legacy label is never widened.
         guard case .saved(let current) = try status(provider: provider, origin: origin), current != accessibility else { return }
         let attributes = [kSecAttrAccessible as String: Self.accessibleValue(accessibility)]
         let status = operations.update(baseQuery(provider: provider) as CFDictionary, attributes as CFDictionary)
@@ -605,7 +609,7 @@ public struct KeychainCredentialStore: CredentialStore {
         guard let (label, accessibility) = try readAttributes(provider: provider) else { return .none }
         switch label {
         case .origin(let stored): return stored == origin ? .saved(accessibility: accessibility) : .savedForOtherOrigin
-        case .ambiguous: return .mustBeEnteredAgain
+        case .legacy: return .mustBeEnteredAgain
         case .invalid: return .savedForOtherOrigin
         }
     }

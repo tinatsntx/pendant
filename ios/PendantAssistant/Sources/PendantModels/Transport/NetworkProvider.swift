@@ -118,15 +118,6 @@ public struct NetworkModelProvider: ModelProvider {
         var log = transport.entry(model: request.model, feature: setup ? "setup" : request.feature.rawValue,
                                   purpose: setup ? .setup : .feature, background: request.background,
                                   passageCount: request.passageCount)
-        // The gate first, so a refused request reserves nothing. A refusal is logged with the scene
-        // state its decision read.
-        let upFront = await transport.refusal(for: request.model, purpose: purpose)
-        if let refusal = upFront.refusal {
-            log.background = request.background || !upFront.foreground
-            await transport.record(log, outcome: .blocked(refusal))
-            throw ModelError.blocked(refusal)
-        }
-
         // The body is built before the reservation, which is for exactly the output cap it sends.
         let wireRequest: WireRequest
         let headers = spec.headers
@@ -139,6 +130,19 @@ public struct NetworkModelProvider: ModelProvider {
             wireRequest = OpenAIChatWire.chatRequest(request, headers: headers, maxTokensField: spec.maxTokensField)
             decoder = OpenAIStreamDecoder()
         }
+
+        // The gate before anything is reserved, so a refused request reserves nothing. One snapshot
+        // of the policy for this exact address gives the verdicts for both scene states, and the first
+        // attempt reuses it, so the switches are read once for both. A refusal is logged with the
+        // scene state its decision read.
+        let snapshot = await transport.verdicts(for: wireRequest, purpose: purpose)
+        let upFront = await transport.refusal(snapshot)
+        if let refusal = upFront.refusal {
+            log.background = request.background || !upFront.foreground
+            await transport.record(log, outcome: .blocked(refusal))
+            throw ModelError.blocked(refusal)
+        }
+
         guard let outputCap = wireRequest.outputCap else {
             await transport.record(log, outcome: .failed(.notConfigured, httpStatus: nil))
             throw ModelError.notConfigured
@@ -175,11 +179,13 @@ public struct NetworkModelProvider: ModelProvider {
                 // The gate, the key and the scene state are all decided in `open`, whose last step
                 // reads the state and starts the request in one synchronous main-actor step. A retry
                 // is for the foreground only (§4.6), and that is part of the same final decision.
+                // The first attempt uses the snapshot taken above; a retry takes its own. Either way
+                // the last step refuses a snapshot whose policy revision is no longer current.
                 var foreground = true
                 let response: HTTPStreamResponse
                 do {
-                    response = try await transport.open(wireRequest, purpose: purpose, foregroundOnly: lastError != nil,
-                                                        observedForeground: &foreground)
+                    response = try await transport.open(wireRequest, purpose: purpose, verdicts: attempt == 1 ? snapshot : nil,
+                                                        foregroundOnly: lastError != nil, observedForeground: &foreground)
                 } catch is ProviderTransport.ForegroundRequired {
                     // The app left before the retry was issued: the request ends with the failure
                     // already logged, and nothing more is sent.
@@ -286,16 +292,26 @@ struct ProviderTransport: Sendable {
         return URL(string: text + "/" + path)
     }
 
+    /// One snapshot of the gate for this exact request: its verdicts in both scene states, from the
+    /// switches, model list and Private marks read once, with the policy revision they were read at.
+    func verdicts(for wire: WireRequest, purpose: OutboundGate.Purpose) async -> OutboundGate.Verdicts {
+        guard let url = url(for: wire.path) else {
+            return OutboundGate.Verdicts(foreground: .hostNotInConfig, background: .hostNotInConfig, revision: environment.gate.revision())
+        }
+        return await environment.gate.verdicts(provider: spec, url: url, purpose: purpose)
+    }
+
     /// The gate's up-front check, before anything is reserved: the refusal, if any, and the scene
-    /// state its decision read. The state is read, and the verdict for it taken, in one synchronous
-    /// main-actor step, so a refusal is logged with the state that caused it.
-    func refusal(for model: String?, purpose: OutboundGate.Purpose) async -> (refusal: OutboundRefusal?, foreground: Bool) {
-        guard let url = url(for: "") else { return (.hostNotInConfig, await environment.inForeground()) }
-        let verdicts = await environment.gate.verdicts(provider: spec, url: url, purpose: purpose)
+    /// state its decision read. The state is read, the snapshot checked to be current and the verdict
+    /// for the state taken in one synchronous main-actor step, so a refusal is logged with the state
+    /// that caused it.
+    func refusal(_ verdicts: OutboundGate.Verdicts) async -> (refusal: OutboundRefusal?, foreground: Bool) {
         let inForeground = environment.inForeground
+        let gate = environment.gate
         return await MainActor.run {
             let foreground = inForeground()
-            if case .refused(let refusal) = Self.decide(verdicts, foreground: foreground, foregroundOnly: false) {
+            if case .refused(let refusal) = Self.decide(verdicts, current: gate.isCurrent(verdicts), foreground: foreground,
+                                                        foregroundOnly: false) {
                 return (refusal, foreground)
             }
             return (nil, foreground)
@@ -316,9 +332,14 @@ struct ProviderTransport: Sendable {
     }
 
     /// The final decision for a scene state, from the gate's verdicts: synchronous, so the caller
-    /// can read the state, decide and start the request with no await in between. It logs the
-    /// refusal it returns.
-    static func decide(_ verdicts: OutboundGate.Verdicts, foreground: Bool, foregroundOnly: Bool) -> Outcome {
+    /// can read the state, decide and start the request with no await in between. `current` is
+    /// whether the verdicts' policy revision is still the gate's; a stale snapshot is refused, so no
+    /// decision rests on a permission withdrawn since it was read. It logs the refusal it returns.
+    static func decide(_ verdicts: OutboundGate.Verdicts, current: Bool, foreground: Bool, foregroundOnly: Bool) -> Outcome {
+        guard current else {
+            AILog.notice(.gate, "request refused", .refusal(.policyChanged))
+            return .refused(.policyChanged)
+        }
         if let refusal = verdicts.refusal(inForeground: foreground) {
             AILog.notice(.gate, "request refused", .refusal(refusal))
             return .refused(refusal)
@@ -328,11 +349,6 @@ struct ProviderTransport: Sendable {
             return .foregroundRequired
         }
         return .send
-    }
-
-    /// Whether some scene state would let the request go.
-    private static func anyStateSends(_ verdicts: OutboundGate.Verdicts, foregroundOnly: Bool) -> Bool {
-        verdicts.foreground == nil || (!foregroundOnly && verdicts.background == nil)
     }
 
     private static func check(_ outcome: Outcome) throws {
@@ -352,14 +368,19 @@ struct ProviderTransport: Sendable {
 
     /// Checks the gate for this exact request, adds the key saved for this exact origin, and opens it.
     ///
-    /// The gate's verdicts for both scene states are taken first, then the key is added and the
-    /// session and its task are created, unstarted. The last step is one synchronous main-actor
-    /// operation: it reads the scene state, takes the verdict for that state (with `foregroundOnly`,
-    /// the background never sends), logs a refusal, and starts the task, or cancels it unstarted. No
-    /// await sits between that read and the start. `observedForeground` is set to the state the
-    /// request was decided on, for the activity log, whether it was sent or refused.
-    func open(_ wire: WireRequest, purpose: OutboundGate.Purpose, foregroundOnly: Bool = false,
-              observedForeground: inout Bool) async throws -> HTTPStreamResponse {
+    /// The gate's verdicts for both scene states come from one snapshot: `verdicts` when the caller
+    /// already took it for this request, otherwise one taken now. Then the scene state is read and
+    /// the verdict for it applied before the key is read, so a request refused in the state it is in
+    /// is refused, and logged, as that refusal and never masked by a missing key. Then the key is
+    /// added and the session and its task are created, unstarted. The last step is one synchronous
+    /// main-actor operation: it reads the scene state, checks the snapshot's policy revision is still
+    /// current (refusing with `policyChanged` when not), takes the verdict for that state (with
+    /// `foregroundOnly`, the background never sends), logs a refusal, and starts the task, or cancels
+    /// it unstarted. No await sits between that read and the start. A refusal is never retried.
+    /// `observedForeground` is set to the state the request was decided on, for the activity log,
+    /// whether it was sent or refused.
+    func open(_ wire: WireRequest, purpose: OutboundGate.Purpose, verdicts snapshot: OutboundGate.Verdicts? = nil,
+              foregroundOnly: Bool = false, observedForeground: inout Bool) async throws -> HTTPStreamResponse {
         let inForeground = environment.inForeground
         guard let url = url(for: wire.path), let origin = KeyOrigin(url: url) else {
             observedForeground = await inForeground()
@@ -373,16 +394,19 @@ struct ProviderTransport: Sendable {
             request.setValue(value, forHTTPHeaderField: name)
         }
         request.httpBody = wire.body
-        let verdicts = await environment.gate.verdicts(provider: spec, url: url, purpose: purpose)
-        // Refused in every state: decided now, without reading the key or creating a task.
-        guard Self.anyStateSends(verdicts, foregroundOnly: foregroundOnly) else {
-            let (foreground, outcome) = await MainActor.run { () -> (Bool, Outcome) in
-                let foreground = inForeground()
-                return (foreground, Self.decide(verdicts, foreground: foreground, foregroundOnly: foregroundOnly))
-            }
-            observedForeground = foreground
-            try Self.check(outcome)
-            throw ModelError.blocked(verdicts.foreground ?? .backgroundNotAllowed)
+        let gate = environment.gate
+        let verdicts: OutboundGate.Verdicts
+        if let snapshot { verdicts = snapshot } else { verdicts = await gate.verdicts(provider: spec, url: url, purpose: purpose) }
+        // Refused in the state the app is in now: decided before the key is read or a task created.
+        let (earlyForeground, early) = await MainActor.run { () -> (Bool, Outcome) in
+            let foreground = inForeground()
+            return (foreground, Self.decide(verdicts, current: gate.isCurrent(verdicts), foreground: foreground,
+                                            foregroundOnly: foregroundOnly))
+        }
+        guard early == .send else {
+            observedForeground = earlyForeground
+            try Self.check(early)
+            throw CancellationError()
         }
         do {
             try addKey(to: &request, origin: origin)
@@ -394,7 +418,7 @@ struct ProviderTransport: Sendable {
         // The final decision: read the state, decide, log and start, in one synchronous step.
         let (foreground, outcome) = await MainActor.run { () -> (Bool, Outcome) in
             let foreground = inForeground()
-            var outcome = Self.decide(verdicts, foreground: foreground, foregroundOnly: foregroundOnly)
+            var outcome = Self.decide(verdicts, current: gate.isCurrent(verdicts), foreground: foreground, foregroundOnly: foregroundOnly)
             if outcome == .send, Task.isCancelled { outcome = .cancelled }
             if outcome == .send { prepared.resume() } else { prepared.cancel() }
             return (foreground, outcome)
