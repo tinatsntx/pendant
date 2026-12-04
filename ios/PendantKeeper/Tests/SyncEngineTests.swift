@@ -261,7 +261,11 @@ private struct ImmediateWork: ArchiveWork {
         set { fixed = newValue }
     }
     var expiration: (@MainActor () -> Void)?
-    func begin(expiration: @escaping @MainActor () -> Void) { self.expiration = expiration }
+    /// Like UIKit's assertion: a no-op while one is held, so the first handler stays in effect.
+    func begin(expiration: @escaping @MainActor () -> Void) {
+        guard self.expiration == nil else { return }
+        self.expiration = expiration
+    }
     func end() { expiration = nil }
 }
 
@@ -4043,6 +4047,56 @@ private final class StorageSyncFixture {
 
 @MainActor
 final class StorageSyncIntegrationTests: XCTestCase, @unchecked Sendable {
+    /// Round 4 finding 1: after a START write that throws, the STOP is only cleanup. The correlated OFF finishes no
+    /// batch observation and opens no storage-freeing reservation, and nothing delivered while the attempt drains
+    /// on the asynchronous archive queue is written: neither a late page nor a malformed fragment, not even as
+    /// unverified evidence.
+    func testFailedStartOpensNoReservationAndArchivesNothingWhileDraining() async throws {
+        for malformed in [false, true] {
+            let work = BufferedWork()
+            let f = try StorageSyncFixture(work: work)
+            defer { f.h.close(); try? FileManager.default.removeItem(at: f.h.root) }
+            let h = f.h
+            try await f.initialSync()
+            let archived = h.engine.library?.storageEntries.count
+            let starts = h.radio.commands.filter { $0 == .startBatch }.count
+            h.radio.failingWrite = .startBatch
+            h.engine.syncNow()
+            f.connect()
+            f.reply(oldest: 101, newest: 110)
+            XCTAssertEqual(h.engine.phase, .stopping)
+            XCTAssertEqual(h.radio.commands.last, .stopBatch)
+            XCTAssertEqual(h.radio.commands.filter { $0 == .startBatch }.count, starts, "the START write threw")
+            h.radio.send(.wrote(.stopBatch))
+            work.hold = true
+            f.reply(oldest: 101, newest: 110)
+            XCTAssertNotEqual(h.engine.phase, .freeing, "no reservation after a START that was never written")
+            if malformed {
+                var fragment = scalar(1, 9)
+                fragment.append(scalar(2, 5))
+                fragment.append(scalar(3, 2))
+                fragment.append(message(4, Data([0xDE, 0xAD, 0xBE, 0xEF])))
+                h.radio.notify(fragment)
+            } else {
+                let packet = Data([0xb8]) + Data(repeating: 105, count: 39)
+                let audio = message(3, scalar(1, 0) + message(2, message(4, packet) + scalar(11, 1)))
+                let late = scalar(2, 3) + scalar(4, 105) + scalar(5, 105) + message(6, scalar(1, 1_750_000_000_000) + audio)
+                h.radio.send(.payload(notification([late])))
+            }
+            work.drain()
+            try await f.until("idle after the failed START") { h.engine.phase == .idle }
+            work.drain()
+            let name = "malformed: \(malformed)"
+            XCTAssertEqual(h.engine.library?.storageEntries.count, archived, name)
+            for folder in ["unverified", "evidence-inventory/unverified"] {
+                let path = h.archiveRoot.appending(path: folder).path
+                XCTAssertEqual((try? FileManager.default.contentsOfDirectory(atPath: path)) ?? [], [], "\(name): \(folder)")
+            }
+            XCTAssertTrue(f.writes.isEmpty, name)
+            if !malformed { XCTAssertNil(h.engine.journal.active) }
+        }
+    }
+
     func testSwitchingRecordersScopesTrialAndAutomaticFreeing() async throws {
         let f = try StorageSyncFixture()
         defer { f.h.close(); try? FileManager.default.removeItem(at: f.h.root) }
@@ -4985,6 +5039,7 @@ final class StatusDiagnosticsTests: XCTestCase, @unchecked Sendable {
         let locked = KeeperDiagnosticsStore(directory: lockedRoot, policy: TestFilePolicy(), now: { date }, work: ImmediateWork())
         try FileManager.default.createDirectory(at: locked.file, withIntermediateDirectories: true)
         locked.load()
+        XCTAssertEqual(locked.problem?.hasPrefix("Diagnostics could not be read: "), true, "reported at load with its cause")
         locked.recordQuietStorageFreeing("Storage freeing locked. B")
         XCTAssertNotNil(locked.problem)
         XCTAssertEqual(locked.diagnostics.storageFreeing.count, 1)
@@ -5126,47 +5181,52 @@ final class StatusDiagnosticsTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(reported, [problem])
     }
 
-    func testLegacyDiagnosticsFileIsMergedAndNeverDeleted() async throws {
+    /// Round 4 finding 3: a valid file in the Diagnostics folder is authoritative and the legacy file is ignored, so
+    /// an entry evicted from the new file never comes back, even when timestamps tie. Only a missing or damaged new
+    /// file lets the legacy file load; the first write then carries its entries over. The legacy file is never deleted.
+    func testNewDiagnosticsFileIsAuthoritativeAndTheLegacyFileIsNeverDeleted() async throws {
         let date = Date(timeIntervalSince1970: 1_796_000_000)
         func entries(_ store: KeeperDiagnosticsStore) throws -> KeeperDiagnostics {
             try JSONDecoder.keeper.decode(KeeperDiagnostics.self, from: Data(contentsOf: store.file))
         }
-        // A damaged destination and a valid legacy file: the legacy entries survive the next write.
-        do {
+        let legacy = try JSONEncoder.keeper.encode(diagnosticsFile(rejections: 0..<3, notices: 0..<1, date: date))
+        for newFile in ["missing", "damaged"] {
             let root = try temporaryRoot()
             defer { try? FileManager.default.removeItem(at: root) }
             let store = KeeperDiagnosticsStore(directory: root, policy: TestFilePolicy(), now: { date }, work: ImmediateWork())
             XCTAssertEqual(store.file.path, root.appending(path: "Diagnostics/status-diagnostics.json").path)
-            try FileManager.default.createDirectory(at: store.folder, withIntermediateDirectories: true)
-            try Data("{damaged".utf8).write(to: store.file)
-            let legacy = try JSONEncoder.keeper.encode(diagnosticsFile(rejections: 0..<3, notices: 0..<1, date: date))
+            if newFile == "damaged" {
+                try FileManager.default.createDirectory(at: store.folder, withIntermediateDirectories: true)
+                try Data("{damaged".utf8).write(to: store.file)
+            }
             try legacy.write(to: store.legacyFile)
             store.load()
-            XCTAssertEqual(store.diagnostics.statusRejections.count, 3)
+            XCTAssertEqual(store.diagnostics.statusRejections.map(\.requestID), [0, 1, 2], newFile)
             store.recordQuietStorageFreeing("Notice new")
-            XCTAssertEqual(try entries(store).statusRejections.map(\.requestID), [0, 1, 2])
-            XCTAssertEqual(try entries(store).storageFreeing.map(\.detail), ["Notice 0", "Notice new"])
-            XCTAssertEqual(try Data(contentsOf: store.legacyFile), legacy, "the legacy file is never deleted or changed")
-        }
-        // Two valid files with different entries: the merge keeps both, without duplicates, across reloads.
-        do {
-            let root = try temporaryRoot()
-            defer { try? FileManager.default.removeItem(at: root) }
-            let store = KeeperDiagnosticsStore(directory: root, policy: TestFilePolicy(), now: { date }, work: ImmediateWork())
-            try FileManager.default.createDirectory(at: store.folder, withIntermediateDirectories: true)
-            try JSONEncoder.keeper.encode(diagnosticsFile(rejections: 0..<2, notices: 0..<1, date: date)).write(to: store.file)
-            var older = diagnosticsFile(rejections: 10..<12, notices: 5..<6, date: date.addingTimeInterval(-60))
-            older.statusRejections.append(diagnosticsFile(rejections: 0..<1, notices: 0..<0, date: date).statusRejections[0])
-            try JSONEncoder.keeper.encode(older).write(to: store.legacyFile)
-            store.load()
-            store.recordQuietStorageFreeing("Notice new")
-            XCTAssertEqual(try entries(store).statusRejections.map(\.requestID), [10, 11, 0, 1])
-            XCTAssertEqual(try entries(store).storageFreeing.map(\.detail), ["Notice 5", "Notice 0", "Notice new"])
-            XCTAssertTrue(FileManager.default.fileExists(atPath: store.legacyFile.path))
+            XCTAssertEqual(try entries(store).statusRejections.map(\.requestID), [0, 1, 2], newFile)
+            XCTAssertEqual(try entries(store).storageFreeing.map(\.detail), ["Notice 0", "Notice new"], newFile)
+            XCTAssertEqual(try Data(contentsOf: store.legacyFile), legacy, "\(newFile): never deleted or changed")
+            // The new file is now valid, so a relaunch reads it alone: nothing is counted twice.
             let reloaded = KeeperDiagnosticsStore(directory: root, policy: TestFilePolicy(), work: ImmediateWork())
             reloaded.load()
-            XCTAssertEqual(reloaded.diagnostics, try entries(store))
+            XCTAssertEqual(reloaded.diagnostics, try entries(store), newFile)
         }
+
+        // A full, valid new file whose oldest entries were evicted: the legacy copies of them, with the same
+        // timestamp, stay out.
+        let root = try temporaryRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = KeeperDiagnosticsStore(directory: root, policy: TestFilePolicy(), now: { date }, work: ImmediateWork())
+        try FileManager.default.createDirectory(at: store.folder, withIntermediateDirectories: true)
+        try JSONEncoder.keeper.encode(diagnosticsFile(rejections: 5..<25, notices: 0..<1, date: date)).write(to: store.file)
+        try JSONEncoder.keeper.encode(diagnosticsFile(rejections: 0..<5, notices: 5..<6, date: date)).write(to: store.legacyFile)
+        store.load()
+        XCTAssertEqual(store.diagnostics.statusRejections.map(\.requestID), Array(UInt32(5)..<25).map(Optional.some))
+        XCTAssertEqual(store.diagnostics.storageFreeing.map(\.detail), ["Notice 0"])
+        store.recordQuietStorageFreeing("Notice new")
+        XCTAssertEqual(try entries(store).statusRejections.map(\.requestID), Array(UInt32(5)..<25).map(Optional.some))
+        XCTAssertEqual(try entries(store).storageFreeing.map(\.detail), ["Notice 0", "Notice new"])
+        XCTAssertTrue(FileManager.default.fileExists(atPath: store.legacyFile.path))
     }
 
     func testSymlinkedDiagnosticsFolderIsRefusedBeforeAnyReadOrWrite() async throws {
@@ -5202,6 +5262,24 @@ final class StatusDiagnosticsTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(late.problem, KeeperDiagnosticsStore.folderProblem)
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: elsewhere.path), ["status-diagnostics.json"])
         XCTAssertEqual(try Data(contentsOf: elsewhere.appending(path: "status-diagnostics.json")), planted)
+    }
+
+    /// Round 4 finding 5: a Diagnostics folder refused at load, here a symbolic link, is reported as soon as the
+    /// engine starts, before any entry is recorded.
+    func testRefusedDiagnosticsFolderIsReportedAtLaunch() async throws {
+        let root = try temporaryRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let support = root.appending(path: "Support")
+        let elsewhere = root.appending(path: "elsewhere")
+        try FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: elsewhere, withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(at: support.appending(path: "Diagnostics"), withDestinationURL: elsewhere)
+        let h = try Harness(root: root)
+        defer { h.close() }
+        XCTAssertEqual(h.engine.diagnosticsURL.deletingLastPathComponent().path, support.appending(path: "Diagnostics").path)
+        XCTAssertEqual(h.engine.diagnosticsProblem, KeeperDiagnosticsStore.folderProblem)
+        XCTAssertTrue(h.engine.diagnostics.statusRejections.isEmpty)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: elsewhere.path), [])
     }
 
     func testRejectionSuffixText() async {
@@ -5892,39 +5970,47 @@ final class DownloadsOnRecoveryTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(h.engine.phase, .idle)
     }
 
-    /// Gemini G3: the background assertion is kept until a queued diagnostics write finishes, for at most
-    /// `SyncEngine.diagnosticsGrace` seconds.
-    func testBackgroundTaskIsKeptBrieflyForAQueuedDiagnosticsWrite() async throws {
-        for byTimeout in [false, true] {
+    /// Round 4 finding 2: only sync attempts hold background time, each with its real expiration handler. A retry
+    /// that reaches START right after an attempt ended with a diagnostics write still queued (the window the removed
+    /// diagnostics grace used to cover) holds its own assertion, and its expiry sends STOP. That includes a manual
+    /// recovery that failed before START.
+    func testRetryRightAfterAQueuedDiagnosticsWriteStillStopsOnExpiry() async throws {
+        for recoveryFirst in [false, true] {
             let work = BufferedWork()
             let h = try Harness(diagnosticsWork: work)
             defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
-            startSync(h, oldest: 1, newest: 2)
-            XCTAssertNotNil(h.background.expiration, "a manual batch holds the background assertion")
-            deliver(h, [1, 2])
-            h.radio.send(.wrote(.stopBatch))
-            work.hold = true
-            h.radio.send(.payload(scalar(7, 1))) // An unexamined reply: recorded, write queued.
-            XCTAssertEqual(work.pendingCount, 1)
-            h.radio.send(.payload(offStatus(request: h.radio.lastRequest)))
-            XCTAssertEqual(h.engine.phase, .idle)
-            XCTAssertEqual(h.engine.lastOutcome?.result, .complete)
-            XCTAssertNotNil(h.background.expiration, "kept while the diagnostics write is queued")
-            if byTimeout {
-                XCTAssertEqual(h.scheduler.live?.seconds, SyncEngine.diagnosticsGrace)
-                h.scheduler.fire()
-                XCTAssertNil(h.background.expiration, "released after the grace period")
-                work.drain()
+            forbidStorageWrites(h)
+            if recoveryFirst {
+                enterRecovery(h, .awaitingOff)
+                work.hold = true
+                h.radio.send(.payload(ownerDownloadsOnReply(request: h.radio.lastRequest)))
+                XCTAssertEqual(recoveryEvents(h), [.foundDownloadsOn, .downloadsOnStopUnconfirmed])
             } else {
-                work.drain()
-                XCTAssertNil(h.background.expiration, "released when the write completes")
-                XCTAssertTrue(h.scheduler.timers.filter { $0.seconds == SyncEngine.diagnosticsGrace }.allSatisfy(\.cancelled))
+                startSync(h, oldest: 1, newest: 2)
+                deliver(h, [1, 2])
+                h.radio.send(.wrote(.stopBatch))
+                work.hold = true
+                h.radio.send(.payload(scalar(7, 1))) // An unexamined reply: recorded, write queued.
+                h.radio.send(.payload(offStatus(request: h.radio.lastRequest)))
+                XCTAssertEqual(h.engine.lastOutcome?.result, .complete)
             }
-            XCTAssertTrue(FileManager.default.fileExists(atPath: h.engine.diagnosticsURL.path))
+            let name = "recovery first: \(recoveryFirst)"
+            XCTAssertEqual(h.engine.phase, .idle, name)
+            XCTAssertGreaterThanOrEqual(work.pendingCount, 1, "\(name): a diagnostics write is queued")
+            XCTAssertNil(h.background.expiration, "\(name): no assertion is kept for diagnostics")
+            preflightAgain(h)
+            h.radio.send(.payload(status(oldest: 3, newest: 6, request: h.radio.lastRequest)))
+            XCTAssertEqual(h.radio.commands.last, .startBatch, name)
+            XCTAssertEqual(h.engine.phase, .receiving, name)
+            let expire = try XCTUnwrap(h.background.expiration, "\(name): the retry holds its own assertion")
+            expire()
+            XCTAssertEqual(h.radio.commands.last, .stopBatch, name)
+            XCTAssertEqual(h.engine.phase, .stopping, name)
+            work.drain()
         }
     }
 
-    // MARK: Re-review round 3: nothing is captured until START is written; grace for every queued write
+    // MARK: Re-review round 3: nothing is captured until START is written
 
     private func wholePage(_ index: UInt32, group: UInt64) -> Data {
         var packet = scalar(1, group)
@@ -6002,62 +6088,6 @@ final class DownloadsOnRecoveryTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(h.engine.lastOutcome?.newPages, 0)
         XCTAssertEqual(h.engine.library?.storageEntries.count, 0)
         XCTAssertEqual(archiveFiles(h), before)
-    }
-
-    /// Round 3 finding 6: a manual recovery that fails before START holds no assertion of its own, so a short one
-    /// is taken for its queued diagnostics write and released when the write finishes or after the grace period.
-    func testManualRecoveryThatFailsBeforeStartKeepsTheGraceForItsDiagnosticsWrite() async throws {
-        for byTimeout in [false, true] {
-            let work = BufferedWork()
-            let h = try Harness(diagnosticsWork: work)
-            defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
-            forbidStorageWrites(h)
-            enterRecovery(h, .awaitingOff)
-            XCTAssertNil(h.background.expiration, "a manual attempt holds no assertion before START")
-            work.hold = true
-            h.radio.send(.payload(ownerDownloadsOnReply(request: h.radio.lastRequest)))
-            XCTAssertEqual(h.engine.phase, .idle)
-            XCTAssertEqual(recoveryEvents(h), [.foundDownloadsOn, .downloadsOnStopUnconfirmed])
-            XCTAssertGreaterThanOrEqual(work.pendingCount, 1, "a diagnostics write is queued")
-            XCTAssertNotNil(h.background.expiration, "held while the diagnostics write is queued")
-            if byTimeout {
-                XCTAssertEqual(h.scheduler.live?.seconds, SyncEngine.diagnosticsGrace)
-                h.scheduler.fire()
-                XCTAssertNil(h.background.expiration, "released after the grace period")
-                work.drain()
-            } else {
-                work.drain()
-                XCTAssertNil(h.background.expiration, "released when the write completes")
-            }
-            XCTAssertTrue(FileManager.default.fileExists(atPath: h.engine.diagnosticsURL.path))
-        }
-    }
-
-    /// Gemini round 3 item 7: an automatic wake with too little time to search, during the grace period of a queued
-    /// diagnostics write, keeps the assertion until that write finishes instead of ending it at once.
-    func testShortWakeDuringTheDiagnosticsGraceKeepsTheAssertion() async throws {
-        let work = BufferedWork()
-        let services = AutomationSpy()
-        let h = try Harness(services: services, diagnosticsWork: work)
-        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
-        h.engine.launch()
-        startSync(h, oldest: 1, newest: 2)
-        deliver(h, [1, 2])
-        h.radio.send(.wrote(.stopBatch))
-        work.hold = true
-        h.radio.send(.payload(scalar(7, 1))) // An unexamined reply: recorded, write queued.
-        h.radio.send(.payload(offStatus(request: h.radio.lastRequest)))
-        XCTAssertEqual(h.engine.phase, .idle)
-        XCTAssertNotNil(h.background.expiration)
-        h.clock.date += 3600
-        h.background.remainingBackgroundTime = 10
-        let lookups = h.radio.lookups.count
-        h.engine.wakeAutomatic(.refresh)
-        XCTAssertEqual(h.engine.phase, .idle)
-        XCTAssertEqual(h.radio.lookups.count, lookups, "too little time to search")
-        XCTAssertNotNil(h.background.expiration, "the queued write keeps its grace")
-        work.drain()
-        XCTAssertNil(h.background.expiration, "released when the write completes")
     }
 
     func testJournalRefusesRecoveryEventsWhileABatchIsJournaled() async throws {

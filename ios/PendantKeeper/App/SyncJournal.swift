@@ -488,13 +488,15 @@ struct KeeperDiagnostics: Codable, Equatable {
 ///
 /// Entries update `diagnostics` at once, on the main actor. Encoding and the durable write run on `work`, never on
 /// the main actor, so recording a refused reply cannot delay the radio handling that follows it, such as a STOP.
-/// Entries recorded before a queued write starts are coalesced into that one write.
+/// Entries recorded before a queued write starts are coalesced into that one write. No background time is held for
+/// it: a write still queued when iOS suspends Keeper may be lost, and the file, replaced atomically, keeps its
+/// earlier contents.
 ///
 /// The folder keeps the writer's `.pending-*` temporaries out of the support directory that the journal's backup
 /// policy enumerates, and preparing it only flags the folder itself: the writer never runs that policy's scan of the
 /// support directory or the archive. The folder must be a real directory, never a symbolic link; otherwise nothing is
-/// read or written and `problem` says so. A file left at the earlier location, beside the journal, is merged on load
-/// and never deleted: diagnostics are best effort and must never cost history.
+/// read or written and `problem` says so. A file left at the earlier location, beside the journal, is read only
+/// while the new file is missing or undecodable, and is never deleted: diagnostics are best effort.
 @MainActor
 final class KeeperDiagnosticsStore {
     let directory: URL
@@ -517,10 +519,6 @@ final class KeeperDiagnosticsStore {
     var file: URL { folder.appending(path: "status-diagnostics.json") }
     /// Where builds before the Diagnostics folder kept the file.
     var legacyFile: URL { directory.appending(path: "status-diagnostics.json") }
-    private var writesInFlight = 0
-    private var idleWaiters: [() -> Void] = []
-    /// A background write was queued and has not completed yet.
-    var writePending: Bool { writesInFlight > 0 }
 
     init(directory: URL, policy: any KeeperFilePolicy, now: @escaping () -> Date = Date.init,
          work: any ArchiveWork = SerialArchiveWork(label: "PendantKeeper.diagnostics", qos: .utility)) {
@@ -530,46 +528,44 @@ final class KeeperDiagnosticsStore {
         self.work = work
     }
 
-    /// Reads the file and, if present, the legacy file beside the journal, and merges both with entries recorded
-    /// before the read: duplicates removed, oldest first, at most `KeeperDiagnostics.limit` of each kind (newest
-    /// kept). A missing or undecodable file contributes nothing; the other file still counts. An unreadable one
-    /// (before first unlock) is retried on the next entry, and nothing is written until both have been read.
+    /// Reads the saved entries and appends any recorded before the read, keeping the newest
+    /// `KeeperDiagnostics.limit` of each kind. A valid file in the Diagnostics folder is authoritative. Only when it
+    /// is missing or undecodable is the legacy file beside the journal read; the first write then carries its
+    /// entries into the new file. The legacy file is never deleted. A file that cannot be read yet (before first
+    /// unlock) is retried on the next entry, and nothing is written until it has been read. A Diagnostics folder
+    /// that is not a real directory is reported at once and nothing is read or written.
     func load() {
-        do { try Self.checkFolder(folder) } catch { loadProblem = Self.folderProblem; return }
-        var sources: [KeeperDiagnostics] = []
+        guard !loaded else { return }
+        do { try Self.checkFolder(folder) } catch {
+            refuseLoad((error as? CoreError) == .unsafePath ? Self.folderProblem : Self.readProblem(error))
+            return
+        }
+        var saved = KeeperDiagnostics()
         for candidate in [file, legacyFile] {
             let bytes: Data
             do { bytes = try Data(contentsOf: candidate) }
             catch let error where KeeperArchiveBackupPolicy.isNotFound(error) { continue }
-            catch { loadProblem = nil; return }
+            catch { refuseLoad(Self.readProblem(error)); return }
             if let decoded = try? JSONDecoder.keeper.decode(KeeperDiagnostics.self, from: bytes), decoded.version == 1 {
-                sources.append(decoded)
+                saved = decoded
+                break
             }
         }
         loaded = true
         loadProblem = nil
-        diagnostics = Self.merged(sources + [diagnostics])
+        saved.statusRejections += diagnostics.statusRejections
+        saved.storageFreeing += diagnostics.storageFreeing
+        diagnostics = Self.bounded(saved)
     }
 
-    /// Oldest first; exact duplicates removed; a quiet notice is identified by its first date and text, keeping the
-    /// copy seen last or repeated most. The sort is stable, so equal dates keep their source order.
-    static func merged(_ sources: [KeeperDiagnostics]) -> KeeperDiagnostics {
-        var result = KeeperDiagnostics()
-        var rejections: [StatusRejectionEvent] = []
-        for event in sources.flatMap(\.statusRejections) where !rejections.contains(event) { rejections.append(event) }
-        result.statusRejections = rejections.enumerated()
-            .sorted { ($0.element.date, $0.offset) < ($1.element.date, $1.offset) }.map(\.element)
-        var notices: [StorageFreeingQuietNotice] = []
-        for notice in sources.flatMap(\.storageFreeing) {
-            if let i = notices.firstIndex(where: { $0.first == notice.first && $0.detail == notice.detail }) {
-                if (notice.last, notice.repeats) > (notices[i].last, notices[i].repeats) { notices[i] = notice }
-            } else {
-                notices.append(notice)
-            }
-        }
-        result.storageFreeing = notices.enumerated()
-            .sorted { ($0.element.last, $0.offset) < ($1.element.last, $1.offset) }.map(\.element)
-        return bounded(result)
+    /// Not loaded: published at once, and kept until a write succeeds.
+    private func refuseLoad(_ text: String) {
+        loadProblem = text
+        problem = text
+    }
+
+    static func readProblem(_ error: Error) -> String {
+        "Diagnostics could not be read: \(error.localizedDescription). New entries are kept in memory until it can be read."
     }
 
     /// Throws unless the Diagnostics folder is absent or a real directory. The lookup never follows a final symbolic
@@ -628,11 +624,10 @@ final class KeeperDiagnosticsStore {
     private func commit(_ next: KeeperDiagnostics) {
         let trimmed = Self.bounded(next)
         diagnostics = trimmed
-        guard loaded else { problem = loadProblem ?? "Diagnostics are kept in memory until the saved file can be read."; return }
+        guard loaded else { problem = loadProblem; return }
         // Only the first entry since the last write started queues one; later ones replace its snapshot.
         guard pending.offer(trimmed) else { return }
         let pending = pending, folder = folder, policy = policy, file = file
-        writesInFlight += 1
         work.submit({ () throws -> Bool in
             guard let snapshot = pending.take() else { return false }
             let bytes = try JSONEncoder.keeper.encode(snapshot)
@@ -651,19 +646,7 @@ final class KeeperDiagnosticsStore {
             case let .failure(error as CoreError) where error == .unsafePath: self.problem = Self.folderProblem
             case let .failure(error): self.problem = "Diagnostics could not be saved: \(error.localizedDescription)"
             }
-            self.writesInFlight -= 1
-            if self.writesInFlight == 0 {
-                let waiters = self.idleWaiters
-                self.idleWaiters = []
-                for waiter in waiters { waiter() }
-            }
         }
-    }
-
-    /// Runs `action` once every queued write has completed: at once when none is pending.
-    func whenWritesFinish(_ action: @escaping () -> Void) {
-        guard writePending else { action(); return }
-        idleWaiters.append(action)
     }
 }
 

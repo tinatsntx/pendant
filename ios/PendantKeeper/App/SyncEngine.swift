@@ -217,9 +217,6 @@ final class SyncEngine {
     /// The active batch's START write was submitted without error. Until then nothing that arrives is captured,
     /// persisted as evidence or observed for storage freeing, including during a STOP that began before START.
     private var startWritten = false
-    /// The bounded wait in `releaseBackground` and the token that identifies it.
-    private var backgroundRelease: (any SyncTimer)?
-    private var backgroundReleaseToken: UUID?
     /// The batch stopped because every required index arrived but some only as unverified evidence.
     /// A valid copy arriving before OFF supersedes that evidence when the sync finishes.
     private var stoppedForUnverified = false
@@ -752,8 +749,7 @@ final class SyncEngine {
         background.begin { [weak self] in self?.backgroundTimeExpiring() }
         let remaining = background.remainingBackgroundTime
         if let time = searchTime(remaining), time < timing.minimumSearch {
-            // A queued diagnostics write keeps its short grace; nothing else holds the assertion.
-            releaseBackground()
+            background.end()
             return nil
         }
         return BackgroundGrant(remaining: remaining)
@@ -1044,31 +1040,6 @@ final class SyncEngine {
         diagnosticsStore.recordStatusRejection(phase: phase, requestID: request, code: "unexamined:" + (diagnosis?.code ?? "noOutstandingRequest"),
                                                diagnosis: note, payload: data)
         diagnostics = diagnosticsStore.diagnostics
-    }
-
-    /// Seconds the background assertion may be kept after an attempt ends, while a queued diagnostics write finishes.
-    static let diagnosticsGrace: Double = 2
-
-    /// Ends the background assertion, after any queued diagnostics write completes, for at most `diagnosticsGrace`
-    /// seconds. With a write queued it holds an assertion even if the attempt had none, such as a manual recovery
-    /// that failed before START. A new attempt that starts meanwhile keeps the assertion; its own end releases it.
-    private func releaseBackground() {
-        backgroundRelease?.cancel()
-        backgroundRelease = nil
-        guard diagnosticsStore.writePending else { background?.end(); return }
-        let token = UUID()
-        backgroundReleaseToken = token
-        background?.begin {} // No-op when already held; its expiry ends the assertion itself.
-        let release: () -> Void = { [weak self] in
-            guard let self, self.backgroundReleaseToken == token else { return }
-            self.backgroundReleaseToken = nil
-            self.backgroundRelease?.cancel()
-            self.backgroundRelease = nil
-            guard self.phase == .idle else { return }
-            self.background?.end()
-        }
-        backgroundRelease = scheduler.after(Self.diagnosticsGrace) { release() }
-        diagnosticsStore.whenWritesFinish(release)
     }
 
     /// Diagnostics only: a malformed fragment during recovery from downloads left on. The entry holds the fragment
@@ -1639,7 +1610,7 @@ final class SyncEngine {
     private func confirmStop(_ data: Data) throws {
         observeStorage(data, request: stopStatusRequest)
         noteStopRejection(data)
-        if let request = stopStatusRequest, batch != nil,
+        if let request = stopStatusRequest, batch != nil, startWritten,
            (try? StorageFreeingStatus.matchesResponse(data, requestID: request)) == true,
            (try? TrialStorageSnapshot.confirmsBatchStopped(data, requestID: request)) != true {
             storageAnomaly("Invalid matching stop status for request \(request).")
@@ -1661,7 +1632,8 @@ final class SyncEngine {
                     self?.finishSync(for: record.id)
                 }
             }
-            if let witness = batch, freeingAvailable, protectedDataAvailable, !suppressStorageWork {
+            // A batch whose START was never written has no observation to finish and opens no reservation.
+            if let witness = batch, startWritten, freeingAvailable, protectedDataAvailable, !suppressStorageWork {
                 do {
                     let stop = try StorageFreeingStatus(payload: data, scope: witness.scope, connection: connection, requestID: request)
                     try batch?.finish(stop)
@@ -1674,8 +1646,12 @@ final class SyncEngine {
                     if witness.rejection == nil { storageAnomaly("Invalid batch observation on \(target): \(error)") }
                 }
             }
-            batch = nil
-            startWritten = false
+            // A batch whose START was never written was only cleanup: it stays set, unstarted, until the attempt
+            // ends, so nothing arriving while it disconnects and drains is observed or kept as evidence.
+            if startWritten {
+                batch = nil
+                startWritten = false
+            }
             if reserved != nil {
                 phase = .freeing
                 cancelTimer()
@@ -1876,7 +1852,9 @@ final class SyncEngine {
         afterDisconnect = nil
         backgroundDeadline?.cancel()
         backgroundDeadline = nil
-        releaseBackground()
+        // Only sync attempts hold background time. A queued diagnostics write may be lost on suspension; the
+        // file is replaced atomically, so it keeps its earlier contents.
+        background?.end()
         let success = !gate && (verified || skippedRecent)
         // A verified check satisfies any wake deferred while it ran or before it.
         if success { pendingWakes = [] }
