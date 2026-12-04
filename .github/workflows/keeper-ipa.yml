@@ -39,6 +39,10 @@ jobs:
           xcodebuild -version
           xcrun --sdk iphoneos --show-sdk-version
 
+      # The networking checks in the app's build phase read every source file and every linked object.
+      # Xcode's script sandbox only lets them read the folders they declare, not the files inside, and
+      # an archive keeps package objects outside those folders. So the sandbox is off here, which lets
+      # the checks read everything they verify instead of failing (or skipping files).
       - name: Archive without signing
         run: |
           status=0
@@ -53,6 +57,7 @@ jobs:
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY="" \
             DEVELOPMENT_TEAM="" \
+            ENABLE_USER_SCRIPT_SANDBOXING=NO \
             > "$RUNNER_TEMP/xcodebuild.log" 2>&1 || status=$?
           grep -E 'error:|ARCHIVE (SUCCEEDED|FAILED)' "$RUNNER_TEMP/xcodebuild.log" || true
           if [ "$status" -ne 0 ] || [ ! -d "$RUNNER_TEMP/PendantKeeper.xcarchive/Products/Applications/PendantKeeper.app" ]; then
