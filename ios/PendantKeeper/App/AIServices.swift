@@ -1,4 +1,5 @@
 import Foundation
+import PendantAssistant
 import PendantModels
 #if KEEPER_AI_NETWORK
 import PendantModelsTransport
@@ -26,6 +27,8 @@ final class AIServices: Sendable {
     let ledger: UsageLedger
     let activity: ActivityLog
     let gate: OutboundGate
+    /// The owner's Private marks, read from Assistant Library on every check (§4.3).
+    let marks: StoredPrivacyMarks
     #if KEEPER_AI_NETWORK
     let environment: TransportEnvironment
     #endif
@@ -39,11 +42,13 @@ final class AIServices: Sendable {
         #endif
         ledger = UsageLedger(storage: library)
         activity = ActivityLog(storage: library)
-        // Private marks arrive in phase 2b. Until then every recording counts as Private, so no
-        // recording text can leave the phone; no 1b feature sends any (§4.3). The revision changes
-        // with every write to the switches or the model list, so a request whose policy snapshot
-        // was overtaken by a change is refused at its last step (phase 2b adds mark changes to it).
-        gate = OutboundGate(policies: { library.loadFeatureSettings().policies }, marks: EveryRecordingPrivate(),
+        // The owner's Private marks (phase 2b), read as they stand at each check. A recording is Private
+        // when it or a day it covers is marked; while a day is marked, a recording the transcript library
+        // cannot place counts as Private. The revision changes with every write to the switches, the
+        // model list or the marks, so a request whose snapshot was overtaken by a change is refused at
+        // its last step.
+        marks = StoredPrivacyMarks(library: library, recordingDays: TranscriptStoreDays())
+        gate = OutboundGate(policies: { library.loadFeatureSettings().policies }, marks: marks,
                             revision: { library.settingsRevision })
         #if KEEPER_AI_NETWORK
         environment = TransportEnvironment(
@@ -57,6 +62,12 @@ final class AIServices: Sendable {
             },
             inForeground: Self.appInForeground)
         #endif
+    }
+
+    /// Builds hand-off and Shortcuts text through the shared source check, bound to the settings
+    /// revision so text composed before a mark change is composed again before it is sent.
+    var composer: HandoffComposer {
+        HandoffComposer(marks: marks, revision: { [library] in library.settingsRevision })
     }
 
     /// The registry with every adapter this build has. Its providers are bound to the settings revision

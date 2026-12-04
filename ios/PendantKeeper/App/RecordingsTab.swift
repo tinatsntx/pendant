@@ -27,8 +27,8 @@ final class KeeperMedia: ArchiveConsumer {
 
     func openTranscriptStore() throws -> TranscriptStore {
         if let transcripts { return transcripts }
-        try Self.prepare(transcriptDirectory)
-        let store = try TranscriptStore(directory: transcriptDirectory)
+        // One store per process, shared with the Shortcuts actions and the Private marks.
+        let store = try KeeperTranscripts.store(at: transcriptDirectory) { try Self.prepare(transcriptDirectory) }
         transcripts = store
         return store
     }
@@ -61,7 +61,10 @@ struct KeeperLibraryTab: View {
     let section: Section
     @Environment(SyncEngine.self) private var engine
     @Environment(KeeperAutomation.self) private var automation
+    @Environment(\.scenePhase) private var scenePhase
     @State private var path = NavigationPath()
+    @State private var aiState = KeeperAIState.shared
+    @State private var handoff: HandoffRequest?
 
     init(section: Section) { self.section = section }
 
@@ -73,8 +76,10 @@ struct KeeperLibraryTab: View {
                         switch destination {
                         case .search:
                             if let store = media.transcripts {
-                                TranscriptSearchView(store: store, onSelect: openPassage)
-                                    .navigationTitle("Search Transcripts")
+                                TranscriptSearchView(store: store, onSelect: openPassage) { query, hits in
+                                    AskAppsMenu(selection: .search(query: query, hits: hits))
+                                }
+                                .navigationTitle("Search Transcripts")
                             } else {
                                 transcriptsUnavailable
                             }
@@ -104,13 +109,24 @@ struct KeeperLibraryTab: View {
                 ProgressView("Opening library")
             }
         }
+        .onChange(of: scenePhase) { _, phase in
+            // A Shortcut may have saved an AI note while Keeper was in the background.
+            if phase == .active { aiState.reload() }
+        }
+        .environment(\.presentHandoff, { [binding = $handoff] request in binding.wrappedValue = request })
+        .sheet(item: $handoff) { request in
+            NavigationStack { HandoffSheet(target: request.target, selection: request.selection) }
+        }
     }
 
     @ViewBuilder private func root(_ media: KeeperMedia) -> some View {
         switch section {
         case .today:
             if let store = media.transcripts {
-                TodayView(store: store, onSelectPassage: openPassage)
+                TodayView(store: store, onSelectPassage: openPassage, extraDays: { await KeeperAIState.noteDays($0) },
+                          extrasRevision: aiState.revision) { day in
+                    KeeperDayAccessory(day: day)
+                }
             } else {
                 transcriptsUnavailable
             }
@@ -154,6 +170,10 @@ private struct KeeperRecordingDetail: View {
                 } else {
                     Label(automation.problem ?? "Transcripts unavailable", systemImage: "exclamationmark.triangle")
                 }
+            }
+            PrivateMarkSection(subject: .recording(recording.id))
+            if transcripts != nil {
+                AskAppsSection(selection: .recording(recording.id))
             }
         }
     }

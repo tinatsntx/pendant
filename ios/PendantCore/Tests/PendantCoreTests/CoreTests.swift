@@ -624,7 +624,9 @@ final class FormatAndSafetyTests: XCTestCase {
         let keeper = packageRoot.deletingLastPathComponent().appendingPathComponent("PendantKeeper/App")
         try assertSafeSources(at: keeper, imports: ["Foundation", "CoreBluetooth", "Combine", "CryptoKit", "Observation",
                                                    "SwiftUI", "UIKit", "PendantCore", "PendantAudio", "PendantAudioUI",
-                                                   "PendantTranscripts", "PendantTranscriptsUI", "PendantModels"], probe: false, keeper: true)
+                                                   "PendantTranscripts", "PendantTranscriptsUI", "PendantModels",
+                                                   // Hand-offs and Shortcuts (keeper-ai-design.md 2b); no network code, by its own boundary test.
+                                                   "PendantAssistant"], probe: false, keeper: true)
         let manifest = try String(contentsOf: packageRoot.appendingPathComponent("Package.swift"), encoding: .utf8)
         XCTAssertFalse(manifest.contains(".package("))
         let command = try String(contentsOf: sources.appendingPathComponent("PendantCore/CommandPolicy.swift"), encoding: .utf8)
@@ -707,6 +709,8 @@ final class FormatAndSafetyTests: XCTestCase {
             if keeperFile == "StorageFreeingDecoder.swift" { permitted += ["AudioToolbox", "AVFoundation"] }
             // The AI networking module (rule 4, keeper-ai-design.md §4.1) is reached from one file only.
             if keeperFile == "AIServices.swift" { permitted.append("PendantModelsTransport") }
+            // The Shortcuts actions (keeper-ai-design.md §2.2) are the only App Intents.
+            if keeperFile == "KeeperShortcuts.swift" { permitted.append("AppIntents") }
             if file.path == receiptKeyStore.path { permitted.append("Security") }
             for line in source.components(separatedBy: .newlines) {
                 let declaration = line.trimmingCharacters(in: .whitespaces)

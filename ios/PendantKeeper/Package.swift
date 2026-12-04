@@ -13,7 +13,8 @@ let package = Package(
             exclude: ["DiagnosticsView.swift", "Info.plist", "Info-Provisioning.plist", "KeeperViews.swift", "KeeperBluetooth.swift", "KeeperAutomation.swift",
                       "PendantKeeperApp.swift", "RecordingsTab.swift", "StorageTrial.swift",
                       "Info-iCloud.plist", "PendantKeeper-iCloud.entitlements",
-                      "AISettingsView.swift", "AIServices.swift"]
+                      "AISettingsView.swift", "AIServices.swift",
+                      "KeeperHandoff.swift", "HandoffViews.swift", "KeeperShortcuts.swift"]
         ),
         .testTarget(
             name: "PendantKeeperTests",
