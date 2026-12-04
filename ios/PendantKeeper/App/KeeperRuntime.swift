@@ -117,6 +117,9 @@ protocol KeeperRadio: AnyObject {
     func beginGeneration(_ generation: UUID)
     func write(_ command: KeeperCommand) throws -> UInt32
     func writeStorageFree(_ token: AckBoundary.Token) throws
+    /// Drops every incomplete multipart message on this connection, so no fragment received before now can complete
+    /// a later message. Complete messages already delivered are unaffected.
+    func discardPartialMessages()
     func disconnect()
     /// Detach a closing central and its peripheral callbacks before starting a new search.
     func retire()
@@ -141,7 +144,11 @@ protocol ArchiveWork: Sendable {
 }
 
 final class SerialArchiveWork: ArchiveWork {
-    private let queue = DispatchQueue(label: "PendantKeeper.archive", qos: .userInitiated)
+    private let queue: DispatchQueue
+
+    init(label: String = "PendantKeeper.archive", qos: DispatchQoS = .userInitiated) {
+        queue = DispatchQueue(label: label, qos: qos)
+    }
 
     @MainActor func submit<T: Sendable>(_ operation: @escaping @Sendable () throws -> T,
                                         then: @escaping @MainActor @Sendable (Result<T, Error>) -> Void) {

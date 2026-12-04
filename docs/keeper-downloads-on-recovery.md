@@ -24,12 +24,14 @@ When a preflight reply has all of the following:
 - it reports a known non-OFF mode, 1…3, as checked by `TrialStorageSnapshot.correlatedDownloadsOnMode` (`PendantCore/FlashPage.swift`);
 - no batch is journaled, no recovery is pending, and no batch or storage reservation is open;
 
-then `SyncEngine.refusedPreflight` (`SyncEngine.swift:1375`) does the following:
+then `SyncEngine.refusedPreflight` (`SyncEngine.swift:1401`) does the following:
 
 1. It writes `foundDownloadsOn` to the journal, durably, before any command (`SyncJournalStore.recordDownloadsOnRecovery`, refused while a batch is journaled).
-2. It sends the existing `stopBatch` command, once per sync attempt (`downloadsOnStopUsed`, set at line 1385 and reset only when the attempt ends at line 1822).
-3. On the STOP write, it sends a new status request (line 1254). Only a reply to that request that passes the unchanged `confirmsBatchStopped` continues. It records `downloadsOnStopConfirmed`, then runs the ordinary preflight and batch, which writes its own `batchRequested` before `startBatch`.
-4. Otherwise the attempt fails. Either a correlated refusal of the post-STOP status ends it at once, or the stop timeout does. `downloadsOnStopUnconfirmed` is recorded, and an automatic attempt counts as a failure with the usual backoff (5, 10, 20 … minutes). The next attempt gets its own single STOP.
+2. It sends the existing `stopBatch` command as the attempt's one recovery STOP (`downloadsOnStopUsed`, set at line 1411 and reset only when the attempt ends at line 1849).
+3. On the STOP write, it sends a new status request (line 1279). Only a reply to that request that passes the unchanged `confirmsBatchStopped` continues. Keeper then drops every incomplete multipart message on the connection (`KeeperRadio.discardPartialMessages`, line 1339), records `downloadsOnStopConfirmed`, and runs the ordinary preflight and batch, which writes its own `batchRequested` before `startBatch`.
+4. Otherwise the attempt fails. Either a correlated refusal of the post-STOP status ends it at once, or the stop timeout does, or another exit does: the owner's Stop, background expiry, a disconnect, a failed STOP or status write, or a malformed fragment. `downloadsOnStopUnconfirmed` is recorded, partial messages are dropped, and an automatic attempt counts as a failure with the usual backoff (5, 10, 20 … minutes). The next attempt gets its own single recovery STOP.
+
+**The STOP rule.** Each sync attempt sends at most one recovery STOP. That limit is separate from the normal STOP that ends a batch Keeper journaled, and it never counts or limits that STOP. A recovered attempt that goes on to sync therefore writes two STOPs: the recovery STOP before any batch is journaled, then its own batch's STOP. `testDownloadsLeftOnGetsOneRecoveryStopThenConfirmedOffThenTheBatchEndsWithItsOwnStop` checks exactly that sequence: status, STOP, status, START, STOP, status.
 
 Several cases get no STOP and are refused as before:
 
@@ -38,7 +40,18 @@ Several cases get no STOP and are refused as before:
 - a reply with an unknown status field or invalid storage;
 - status without a response.
 
-Pages that arrive while the stop takes effect are not captured, because no batch is journaled. They are logged at most five times per attempt as unexamined replies. Nothing is acknowledged or freed. The M3 trial showed that batch downloads are repeatable, so the following batch delivers the same pages again.
+Pages that arrive while the stop takes effect are not captured, because no batch is journaled. They are logged at most five times per attempt as unexamined replies. Nothing is persisted, acknowledged or freed. The M3 trial showed that batch downloads are repeatable, so the following batch delivers the same pages again.
+
+Two review findings tightened this:
+
+- **A partial page cannot complete the next batch.** A page whose first fragments arrived before downloads were confirmed off stayed in the connection's fragment reassembler, so fragments received after START could complete it. Keeper now drops every incomplete message when recovery ends, whether confirmed or not, and before START. `testPartialPageBegunDuringRecoveryNeverCompletesTheNextBatch` sends all but the last byte of a page before confirmation and the last byte after START. The page is not archived, and the batch does not complete until the page arrives whole.
+- **A malformed fragment during recovery is never saved.** The invalid-fragment handler now checks for recovery before any evidence write (lines 1169–1178). The storage-freeing anomaly report is unchanged. Keeper keeps only a structural diagnostic, `recoveryInvalidFragment`, with field numbers, wire types and lengths, and no payload bytes. `testMalformedFragmentDuringRecoveryWritesNothingToTheArchive` checks that the archive's files are unchanged in both recovery stages. With storage freeing installed it checks that nothing is written under `unverified`.
+
+Mode 4 and any other unknown mode are described as "Pendant reported an unknown mode N." (code `unknownMode`), never as downloads on. Only modes 1–3 are download modes in the pinned proto (`BatchStopDiagnosis.downloadModes`).
+
+**Diagnostics never delay the radio.** Recording a refused reply updates the in-memory list at once. Encoding and the durable write of `status-diagnostics.json` run on a separate serial queue, off the main actor. Entries recorded before that write starts share it, so the refused reply and up to five unexamined replies cost one write, after the STOP is sent. `SyncEngine.diagnosticsProblem` is a main-actor property, updated when the write completes. On load, the file is trimmed to the newest 20 entries of each kind, and a notice's repeat count saturates at `Int.max`.
+
+**Downgrade risk.** Builds before this branch cannot decode the new journal actions. Once `foundDownloadsOn`, `downloadsOnStopConfirmed` or `downloadsOnStopUnconfirmed` is written, an older build rejects the whole journal. It keeps a copy as `sync-journal-unreadable-<UUID>.json` and starts a new journal with a possibly active batch to stop, so the history and outstanding ranges drop out of view. Reinstalling the newer build does not restore them automatically. The README says not to install an older build after a recovery event.
 
 The fix leaves several rules unchanged:
 
@@ -55,8 +68,8 @@ STOP is the only new command use. It was already in the three-command allowlist 
 
 **No Keeper code path can start a batch without first writing a journal entry**:
 
-- Every batch start goes through `SyncEngine.startBatch`. It writes the provenance mark, then `store.begin(record)` (line 1416), which appends `batchRequested`, before `send(.startBatch)` (line 1435).
-- `startBatch` has two callers: the preflight completion (line 1357) and the storage-freeing follow-up observation (`observeFollowingBatch`, lines 977–978). Both go through the same function.
+- Every batch start goes through `SyncEngine.startBatch`. It writes the provenance mark, then `store.begin(record)` (line 1442), which appends `batchRequested`, before `send(.startBatch)` (line 1461).
+- `startBatch` has two callers: the preflight completion (line 1382) and the storage-freeing follow-up observation (`observeFollowingBatch`, lines 986–987). Both go through the same function.
 - The radio has no other path to the start command (`KeeperBluetooth.write`, line 250).
 
 **Every exit from a running batch sends STOP or leaves the journal gate set for cleanup**. A disconnect or app kill, where STOP cannot be written, leaves `batchMayBeActive`, and launch or the next Sync now stops it first. The new `testEveryBatchExitSendsStop` and `testStorageFreeingLockDuringABatchStillStopsWithCorrelatedOff` cover these exits:
@@ -86,14 +99,14 @@ Whatever the cause, Keeper now recovers once per attempt instead of deadlocking.
 
 This notice did not come from a live batch:
 
-- **The text is saved, not live.** `StorageFreeingBatch.receive` (`PhoneStoragePolicy.swift:117`) produces "Unexpected page 2800364, session 270135". Keeper reports the rejection once per batch (`SyncEngine.swift:1163`) to `freeing.reportAnomaly`, which saves it as the coordinator's `state.message` (`StorageFreeingCoordinator.swift:186, 264`).
-- **Each launch replays it.** On every launch, when storage freeing is installed, `installFreeing` re-reports a saved "locked" notice (`SyncEngine.swift:838`).
-- **The diagnostics build records the replay with the current time.** Since f121cb0, while freeing is not in use, that report goes to `recordQuietStorageFreeing` (`SyncJournal.swift:529`), which stamps the entry with the current time.
+- **The text is saved, not live.** `StorageFreeingBatch.receive` (`PhoneStoragePolicy.swift:117`) produces "Unexpected page 2800364, session 270135". Keeper reports the rejection once per batch (`SyncEngine.swift:1185`) to `freeing.reportAnomaly`, which saves it as the coordinator's `state.message` (`StorageFreeingCoordinator.swift:186, 264`).
+- **Each launch replays it.** On every launch, when storage freeing is installed, `installFreeing` re-reports a saved "locked" notice (`SyncEngine.swift:847`).
+- **The diagnostics build records the replay with the current time.** Since f121cb0, while freeing is not in use, that report goes to `recordQuietStorageFreeing` (`SyncJournal.swift:544`), which stamps the entry with the current time.
 - **The timestamp fits the first launch of the diagnostics build.** 87fdd41 was committed at 10:17:43 pm on Dec 3, and the entry is dated 10:19:55 pm, about two minutes later. No earlier build had a diagnostics file.
 
 `testSavedLockIsReReportedAtLaunchWithoutAnyBatch` reproduces it: no radio command, no journal event, and the entry is dated at relaunch.
 
-The saved text identifies the batch that caused the lock. It started at page 2800364, so it is the Dec 2 sync (window 2800364–2800372). That batch's first page belonged to session 270135, while the status's current session differed. `StorageFreeingBatch` requires every page to match the status's current session (`PhoneStoragePolicy.swift:114–118`; the scope comes from `window.session`, `SyncEngine.swift:1412`).
+The saved text identifies the batch that caused the lock. It started at page 2800364, so it is the Dec 2 sync (window 2800364–2800372). That batch's first page belonged to session 270135, while the status's current session differed. `StorageFreeingBatch` requires every page to match the status's current session (`PhoneStoragePolicy.swift:114–118`; the scope comes from `window.session`, `SyncEngine.swift:1438`).
 
 ### Separate finding: storage freeing locks on ordinary syncs
 
@@ -111,7 +124,7 @@ This branch does not change it, because the task forbids touching storage-freein
 - **`planAfterSync` returned nothing on this phone, for two reasons:**
   - It throws for a rejected batch (`StorageFreeingCoordinator.swift:218`), and the Dec 2 batch was rejected (see above).
   - It returns nil unless the call is a supervised trial or `automaticEnabled`, which requires a qualified recorder (lines 98–99, 243). The trial never ran, and the lock clears qualification.
-- **No freeing reservation was even opened.** After the lock, `suppressStorageWork` is set, so `confirmStop` never opens one (`SyncEngine.swift:1591`).
+- **No freeing reservation was even opened.** After the lock, `suppressStorageWork` is set, so `confirmStop` never opens one (`SyncEngine.swift:1617`).
 - **No write was left pending.** A pending storage-free intent would show as a reconciliation in Keeper, and none appeared.
 
 ### Batch mode and deletion in the docs

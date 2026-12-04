@@ -154,7 +154,8 @@ final class SyncEngine {
     private(set) var diagnostics = KeeperDiagnostics()
     private let diagnosticsStore: KeeperDiagnosticsStore
     var diagnosticsURL: URL { diagnosticsStore.file }
-    var diagnosticsProblem: String? { diagnosticsStore.problem }
+    /// Mirrors `diagnosticsStore.problem` on the main actor; updated when a background diagnostics write completes.
+    private(set) var diagnosticsProblem: String?
     var canStartStorageTrial: Bool {
         foreground && freeingAvailable && !storageTrialPassed && pendant != nil && !isBusy && !recoveryNeeded &&
             !storagePending && !exporting && protectedDataAvailable && canSync
@@ -206,7 +207,9 @@ final class SyncEngine {
     /// session. `stopSent` waits for the STOP write; `awaitingOff` holds the status request sent after it.
     private enum DownloadsOnRecovery: Equatable { case stopSent, awaitingOff(UInt32) }
     private var downloadsOnRecovery: DownloadsOnRecovery?
-    /// At most one such STOP per sync attempt. Reset only when the attempt ends.
+    /// At most one recovery STOP per sync attempt; reset only when the attempt ends. It is separate from the normal
+    /// STOP that ends a journaled Keeper batch, which this flag never counts or limits. A successful recovery
+    /// therefore writes two STOPs in one attempt: the recovery STOP, then the batch's own STOP.
     private var downloadsOnStopUsed = false
     /// The batch stopped because every required index arrived but some only as unverified evidence.
     /// A valid copy arriving before OFF supersedes that evidence when the sync finishes.
@@ -241,7 +244,8 @@ final class SyncEngine {
     init(radio: any KeeperRadio, store: SyncJournalStore, library: KeeperArchive?, libraryProblem: String? = nil,
          work: any ArchiveWork = SerialArchiveWork(), protectedDataAvailable: Bool = true,
          openArchive: (@Sendable (Bool) throws -> KeeperArchive)? = nil, background: (any KeeperBackgroundTask)? = nil,
-         scheduler: any SyncScheduler = TaskScheduler(), timing: Timing = Timing(), automation: AutoSyncScheduler? = nil) {
+         scheduler: any SyncScheduler = TaskScheduler(), timing: Timing = Timing(), automation: AutoSyncScheduler? = nil,
+         diagnosticsWork: (any ArchiveWork)? = nil) {
         self.automation = automation
         self.work = work
         self.protectedDataAvailable = protectedDataAvailable
@@ -254,11 +258,16 @@ final class SyncEngine {
         self.libraryProblem = libraryProblem
         self.scheduler = scheduler
         self.timing = timing
-        diagnosticsStore = KeeperDiagnosticsStore(directory: store.directory, policy: store.policy, now: { scheduler.now })
+        // Diagnostics are written on their own queue, off the main actor and apart from archive work.
+        diagnosticsStore = diagnosticsWork.map {
+            KeeperDiagnosticsStore(directory: store.directory, policy: store.policy, now: { scheduler.now }, work: $0)
+        } ?? KeeperDiagnosticsStore(directory: store.directory, policy: store.policy, now: { scheduler.now })
         diagnosticsStore.load()
         diagnostics = diagnosticsStore.diagnostics
+        diagnosticsProblem = diagnosticsStore.problem
         reloadJournal()
         refreshSummary()
+        diagnosticsStore.onProblemChange = { [weak self] problem in self?.diagnosticsProblem = problem }
     }
 
     var journal: SyncJournal { store.journal }
@@ -1027,6 +1036,14 @@ final class SyncEngine {
         diagnostics = diagnosticsStore.diagnostics
     }
 
+    /// Diagnostics only: a malformed fragment during recovery from downloads left on. The entry holds structure
+    /// (field numbers, wire types and lengths), never the fragment's bytes.
+    private func noteRecoveryFragment(_ bytes: Data, detail: String) {
+        diagnosticsStore.recordStatusRejection(phase: .preflight, requestID: preflightRequest, code: "recoveryInvalidFragment",
+                                               diagnosis: detail, payload: bytes)
+        diagnostics = diagnosticsStore.diagnostics
+    }
+
     static let noOutstandingRequest = "Keeper had no status request outstanding."
 
     /// The owner-facing suffix for a refused reply, such as " (Pendant reported downloads on, mode 1.)".
@@ -1150,9 +1167,14 @@ final class SyncEngine {
     private func receive(_ event: KeeperRadioEvent) {
         guard phase != .idle else { return }
         if case let .invalidPayload(bytes, detail) = event {
+            // Recovery from downloads left on is decided first: no Keeper batch is journaled, so nothing arriving is
+            // evidence. Only a structural diagnostic is kept, never the fragment's bytes, and no evidence is written.
+            // The storage-freeing anomaly report below is unchanged.
+            let recovering = downloadsOnRecovery != nil
+            if recovering { noteRecoveryFragment(bytes, detail: detail) }
             storageAnomaly(detail)
             reserved?.invalidate(StorageFreeingError.unexpectedDelivery(detail))
-            preserveUnexpected(bytes, index: 0, detail: detail)
+            if !recovering { preserveUnexpected(bytes, index: 0, detail: detail) }
             if endingBatch == nil { fail(detail) }
             return
         }
@@ -1312,6 +1334,9 @@ final class SyncEngine {
             // The STOP for downloads left on is confirmed by the same unchanged OFF check. Record it before the
             // ordinary preflight continues; a batch still needs its own journal entry first.
             downloadsOnRecovery = nil
+            // A page that began arriving before the STOP took effect must never be completed by fragments received
+            // after START. Drop every incomplete message before the ordinary preflight can start a batch.
+            radio.discardPartialMessages()
             do {
                 try store.recordDownloadsOnRecovery(.downloadsOnStopConfirmed, peripheral: target, requestID: request,
                                                     detail: "Downloads confirmed off after Keeper's stop.")
@@ -1370,8 +1395,9 @@ final class SyncEngine {
     }
 
     /// A preflight reply that the unchanged OFF check refused. A correlated, otherwise valid reply reporting a
-    /// known downloads-on mode, with no Keeper batch journaled, gets exactly one STOP per sync attempt. A correlated
-    /// refusal of the status sent after that STOP ends the attempt. Anything else waits for the status timeout.
+    /// known downloads-on mode, with no Keeper batch journaled, gets at most one recovery STOP per sync attempt
+    /// (separate from the normal STOP of a journaled batch). A correlated refusal of the status sent after that
+    /// STOP ends the attempt. Anything else waits for the status timeout.
     private func refusedPreflight(_ data: Data, request: UInt32, diagnosis: BatchStopDiagnosis) {
         if case .awaitingOff(let stopped) = downloadsOnRecovery {
             guard stopped == request, (try? StorageFreeingStatus.matchesResponse(data, requestID: request)) == true else { return }
@@ -1764,6 +1790,7 @@ final class SyncEngine {
         cancelTimer()
         if downloadsOnRecovery != nil {
             downloadsOnRecovery = nil
+            radio.discardPartialMessages()
             // Best effort: no gate depends on this record, and the next attempt checks the mode again.
             if let target {
                 try? store.recordDownloadsOnRecovery(.downloadsOnStopUnconfirmed, peripheral: target, requestID: nil, detail: text)

@@ -153,7 +153,17 @@ final class StatusDiagnosisTests: XCTestCase {
     }
 
     func testSummariesNameTheFailedCondition() {
-        XCTAssertEqual(BatchStopDiagnosis.downloadsOn(mode: 1).summary, "Pendant reported downloads on, mode 1.")
+        for mode: UInt64 in 1...3 {
+            XCTAssertEqual(BatchStopDiagnosis.downloadsOn(mode: mode).summary, "Pendant reported downloads on, mode \(mode).")
+            XCTAssertEqual(BatchStopDiagnosis.downloadsOn(mode: mode).code, "downloadsOn")
+        }
+        // Only modes 1–3 are downloading per the proto. Mode 4 and any other unknown value are never "downloads on".
+        for mode: UInt64 in [4, 5, 255, UInt64.max] {
+            let diagnosis = BatchStopDiagnosis.downloadsOn(mode: mode)
+            XCTAssertEqual(diagnosis.summary, "Pendant reported an unknown mode \(mode).")
+            XCTAssertFalse(diagnosis.summary.contains("downloads on"))
+            XCTAssertEqual(diagnosis.code, "unknownMode")
+        }
         XCTAssertEqual(BatchStopDiagnosis.requestIDMismatch(expected: 42, received: 41).summary, "The Pendant answered request 41, not 42.")
         XCTAssertEqual(BatchStopDiagnosis.requestIDMismatch(expected: 42, received: nil).summary,
                        "The Pendant's reply had no request ID (expected 42).")

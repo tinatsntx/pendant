@@ -47,7 +47,8 @@ public enum BatchStopDiagnosis: Equatable, Sendable {
     /// `received` is nil when the response carried no request ID.
     case requestIDMismatch(expected: UInt32, received: UInt64?)
     case extraResponseField(UInt64)
-    /// Status field 6 (sync mode) was present and not OFF (0).
+    /// Status field 6 (sync mode) was present and not OFF (0). Only `downloadModes` (1–3) mean downloads are on;
+    /// any other value is an unknown mode and is described as such, never as downloads on.
     case downloadsOn(mode: UInt64)
     /// An envelope field was duplicated, had the wrong wire type or could not be parsed.
     case malformedField(StatusFieldReport)
@@ -57,6 +58,10 @@ public enum BatchStopDiagnosis: Equatable, Sendable {
     case modeOmitted(hasAllFields: UInt64)
     case storageMissing
     case storageInvalid
+
+    /// The sync modes that mean downloads are on: pendant-cli `PendantSyncMode` 1 BLE batch, 2 BLE realtime and
+    /// 3 Wi-Fi (proto/server.proto:8-13 at the pinned revision). 0 is OFF; anything else is unknown.
+    public static let downloadModes: ClosedRange<UInt64> = 1...3
 
     /// A stable identifier for logs.
     public var code: String {
@@ -69,7 +74,7 @@ public enum BatchStopDiagnosis: Equatable, Sendable {
         case .noResponseMessage: "noResponseMessage"
         case .requestIDMismatch: "requestIDMismatch"
         case .extraResponseField: "extraResponseField"
-        case .downloadsOn: "downloadsOn"
+        case let .downloadsOn(mode): Self.downloadModes.contains(mode) ? "downloadsOn" : "unknownMode"
         case .malformedField: "malformedField"
         case .deviceStatusFieldRejected: "deviceStatusFieldRejected"
         case .modeOmitted: "modeOmitted"
@@ -90,7 +95,8 @@ public enum BatchStopDiagnosis: Equatable, Sendable {
         case let .requestIDMismatch(expected, received?): "The Pendant answered request \(received), not \(expected)."
         case let .requestIDMismatch(expected, nil): "The Pendant's reply had no request ID (expected \(expected))."
         case let .extraResponseField(number): "The Pendant's response carried unexpected field \(number)."
-        case let .downloadsOn(mode): "Pendant reported downloads on, mode \(mode)."
+        case let .downloadsOn(mode):
+            Self.downloadModes.contains(mode) ? "Pendant reported downloads on, mode \(mode)." : "Pendant reported an unknown mode \(mode)."
         case let .malformedField(report): "Pendant reply \(report.label)."
         case let .deviceStatusFieldRejected(report): "Pendant status \(report.label)."
         case let .modeOmitted(hasAllFields): "Pendant omitted the sync mode with has_all_fields = \(hasAllFields)."

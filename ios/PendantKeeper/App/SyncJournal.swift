@@ -485,24 +485,38 @@ struct KeeperDiagnostics: Codable, Equatable {
 /// durable way and excluded from backup. Holds at most `KeeperDiagnostics.limit` entries of each kind. It records
 /// field numbers, wire types, varint values and lengths, never payload bytes. Diagnostics never block a sync: a
 /// failed read starts empty and a failed write keeps the entry in memory.
+///
+/// Entries update `diagnostics` at once, on the main actor. Encoding and the durable write run on `work`, never on
+/// the main actor, so recording a refused reply cannot delay the radio handling that follows it, such as a STOP.
+/// Entries recorded before a queued write starts are coalesced into that one write.
+@MainActor
 final class KeeperDiagnosticsStore {
     let directory: URL
     let policy: any KeeperFilePolicy
     private let now: () -> Date
+    private let work: any ArchiveWork
+    private let pending = PendingDiagnosticsWrite()
     private(set) var diagnostics = KeeperDiagnostics()
-    private(set) var problem: String?
+    private(set) var problem: String? {
+        didSet { if problem != oldValue { onProblemChange?(problem) } }
+    }
+    /// Called on the main actor whenever `problem` changes, including when a background write completes.
+    var onProblemChange: ((String?) -> Void)?
     private var loaded = false
 
     var file: URL { directory.appending(path: "status-diagnostics.json") }
 
-    init(directory: URL, policy: any KeeperFilePolicy, now: @escaping () -> Date = Date.init) {
+    init(directory: URL, policy: any KeeperFilePolicy, now: @escaping () -> Date = Date.init,
+         work: any ArchiveWork = SerialArchiveWork(label: "PendantKeeper.diagnostics", qos: .utility)) {
         self.directory = directory
         self.policy = policy
         self.now = now
+        self.work = work
     }
 
     /// A missing or undecodable file starts empty. An unreadable one (before first unlock) is retried on the next
-    /// entry and is never overwritten until it has been read.
+    /// entry and is never overwritten until it has been read. Entries recorded while it was unreadable are kept
+    /// after the saved ones, and the result holds at most `KeeperDiagnostics.limit` of each kind, newest kept.
     func load() {
         let bytes: Data
         do { bytes = try Data(contentsOf: file) }
@@ -511,10 +525,10 @@ final class KeeperDiagnosticsStore {
         catch { return }
         loaded = true
         if let decoded = try? JSONDecoder.keeper.decode(KeeperDiagnostics.self, from: bytes), decoded.version == 1 {
-            let pending = diagnostics
-            diagnostics = decoded
-            diagnostics.statusRejections += pending.statusRejections
-            diagnostics.storageFreeing += pending.storageFreeing
+            var merged = decoded
+            merged.statusRejections.append(contentsOf: diagnostics.statusRejections)
+            merged.storageFreeing.append(contentsOf: diagnostics.storageFreeing)
+            diagnostics = Self.bounded(merged)
         }
     }
 
@@ -526,12 +540,14 @@ final class KeeperDiagnosticsStore {
     }
 
     /// Repeats of the latest notice update it in place, so a notice restored at every launch keeps one entry.
+    /// The repeat count saturates at `Int.max`.
     func recordQuietStorageFreeing(_ detail: String) {
         var next = current()
         let date = now()
         if let last = next.storageFreeing.indices.last, next.storageFreeing[last].detail == detail {
             next.storageFreeing[last].last = date
-            next.storageFreeing[last].repeats += 1
+            let (sum, overflow) = next.storageFreeing[last].repeats.addingReportingOverflow(1)
+            next.storageFreeing[last].repeats = overflow ? Int.max : sum
         } else {
             next.storageFreeing.append(StorageFreeingQuietNotice(first: date, last: date, repeats: 1, detail: detail))
         }
@@ -543,7 +559,7 @@ final class KeeperDiagnosticsStore {
         return diagnostics
     }
 
-    private func commit(_ next: KeeperDiagnostics) {
+    static func bounded(_ next: KeeperDiagnostics) -> KeeperDiagnostics {
         var trimmed = next
         if trimmed.statusRejections.count > KeeperDiagnostics.limit {
             trimmed.statusRejections.removeFirst(trimmed.statusRejections.count - KeeperDiagnostics.limit)
@@ -551,14 +567,52 @@ final class KeeperDiagnosticsStore {
         if trimmed.storageFreeing.count > KeeperDiagnostics.limit {
             trimmed.storageFreeing.removeFirst(trimmed.storageFreeing.count - KeeperDiagnostics.limit)
         }
+        return trimmed
+    }
+
+    private func commit(_ next: KeeperDiagnostics) {
+        let trimmed = Self.bounded(next)
         diagnostics = trimmed
         guard loaded else { problem = "Diagnostics are kept in memory until the saved file can be read."; return }
-        do {
+        // Only the first entry since the last write started queues one; later ones replace its snapshot.
+        guard pending.offer(trimmed) else { return }
+        let pending = pending, directory = directory, policy = policy, file = file
+        work.submit({ () throws -> Bool in
+            guard let snapshot = pending.take() else { return false }
+            let bytes = try JSONEncoder.keeper.encode(snapshot)
             try SyncJournalStore.prepare(directory, policy: policy)
-            try policy.writeSyncMetadata(JSONEncoder.keeper.encode(trimmed), to: file)
-            problem = nil
-        } catch {
-            problem = "Diagnostics could not be saved: \(error.localizedDescription)"
+            try policy.writeSyncMetadata(bytes, to: file)
+            return true
+        }) { [weak self] result in
+            switch result {
+            case .success(true): self?.problem = nil
+            case .success(false): break
+            case let .failure(error): self?.problem = "Diagnostics could not be saved: \(error.localizedDescription)"
+            }
         }
+    }
+}
+
+/// The newest diagnostics snapshot waiting for the background write. Shared between the main actor, which offers
+/// snapshots, and the write queue, which takes the latest one when the write starts.
+private final class PendingDiagnosticsWrite: @unchecked Sendable {
+    private let lock = NSLock()
+    private var latest: KeeperDiagnostics?
+
+    /// Stores the snapshot. Returns true when no write was waiting, so the caller must queue one.
+    func offer(_ snapshot: KeeperDiagnostics) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        let queue = latest == nil
+        latest = snapshot
+        return queue
+    }
+
+    func take() -> KeeperDiagnostics? {
+        lock.lock()
+        defer { lock.unlock() }
+        let snapshot = latest
+        latest = nil
+        return snapshot
     }
 }

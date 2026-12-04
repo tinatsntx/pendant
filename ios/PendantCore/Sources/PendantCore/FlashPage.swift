@@ -470,7 +470,7 @@ public struct TrialStorageSnapshot: Codable, Equatable {
     /// and a reply the strict check would throw on. It identifies downloads left on; it never confirms a stop.
     public static func correlatedDownloadsOnMode(_ payload: Data, requestID: UInt32) -> UInt64? {
         let (diagnosis, error) = evaluateBatchStopped(payload, requestID: requestID)
-        guard error == nil, case let .downloadsOn(mode) = diagnosis, (1...3).contains(mode),
+        guard error == nil, case let .downloadsOn(mode) = diagnosis, BatchStopDiagnosis.downloadModes.contains(mode),
               let top = try? Wire.fields(payload), let statusBytes = try? Wire.message(top, 5),
               let content = try? Wire.fields(statusBytes), deviceStatusRejection(content) == nil,
               let storage = try? Wire.message(content, 5), (try? Self(storage: storage)) != nil else { return nil }
