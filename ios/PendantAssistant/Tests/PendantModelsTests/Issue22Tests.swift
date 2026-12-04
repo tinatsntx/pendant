@@ -204,6 +204,26 @@ private let discoveringStub = #"{"schema":1,"providers":[{"id":"stub","kind":"op
         #expect(fallback.keyAccessibility(for: "spare", policies: policies) == .whenUnlockedThisDeviceOnly)
     }
 
+    @Test func theRouterChoosesNoOffPhoneModelFromADisplayOnlyCatalog() throws {
+        let library = try library()
+        defer { try? FileManager.default.removeItem(at: library.support) }
+        try library.saveRoute([ModelRef("spare/s1")!], for: .ask, defaults: Data(Self.config.utf8))
+        let policy = FeaturePolicy(allowCloud: true, allowOffDeviceInBackground: true)
+        var ceiling = Locality.cloud
+        let readable = try library.loadCatalog(defaults: Data(Self.config.utf8))
+        if case .skipped(let reason) = ModelRouter.eligibility(of: ModelRef("spare/s1")!, provider: readable.provider("spare"),
+            hasAdapter: true, policy: policy, background: false, budget: { _ in 10 }, now: nil, ceiling: &ceiling) {
+            Issue.record("readable catalog skipped: \(reason)")
+        }
+        try FileManager.default.removeItem(at: library.userConfigURL)
+        try FileManager.default.createDirectory(at: library.userConfigURL, withIntermediateDirectories: false)
+        let fallback = try library.loadCatalog(defaults: Data(Self.config.utf8))
+        ceiling = .cloud
+        let verdict = ModelRouter.eligibility(of: ModelRef("spare/s1")!, provider: fallback.provider("spare"),
+            hasAdapter: true, policy: policy, background: false, budget: { _ in 10 }, now: nil, ceiling: &ceiling)
+        guard case .skipped(.settingsUnreadable) = verdict else { Issue.record("display-only catalog offered \(verdict)"); return }
+    }
+
     @Test func aDiscoveryOnlyModelDisappearsWhenTheListIsReplaced() throws {
         let library = try library()
         defer { try? FileManager.default.removeItem(at: library.support) }

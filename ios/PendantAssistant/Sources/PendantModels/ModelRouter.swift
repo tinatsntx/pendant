@@ -94,6 +94,9 @@ public enum SkipReason: Sendable, Equatable {
     /// An off-phone model with no price in config. Unknown prices count as paid (§4.6).
     case priceUnknown
     case unreachable(String)
+    /// The owner's AI settings could not be read or were rejected, so the shipped defaults are shown for
+    /// display only and no off-phone model may answer until the settings read again.
+    case settingsUnreadable
 
     public var explanation: String {
         switch self {
@@ -109,6 +112,7 @@ public enum SkipReason: Sendable, Equatable {
         case .overBudget: "Monthly budget reached"
         case .priceUnknown: "No price set, so its spending cannot be counted against a budget"
         case .unreachable(let detail): detail
+        case .settingsUnreadable: "Your AI settings couldn't be read, so off-phone models are paused"
         }
     }
 }
@@ -232,6 +236,10 @@ public struct ModelRouter: Sendable {
         defer { ceiling = min(ceiling, provider.locality) }
         guard provider.locality <= ceiling else { return .skipped(.awayFromPhone) }
         guard let model = provider.model(ref.model) else { return .skipped(.unknownModel) }
+        // A display-only catalog shows the route but never lets an off-phone model answer.
+        if provider.locality.leavesPhone, provider.catalogRevision == ModelCatalog.unusableRevision {
+            return .skipped(.settingsUnreadable)
+        }
         guard hasAdapter else { return .skipped(.noAdapter) }
         if let now, provider.requiresCredential, !now.state.savedCredentials.contains(provider.id) {
             return .skipped(.notConfigured)
