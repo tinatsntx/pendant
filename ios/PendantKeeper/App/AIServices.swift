@@ -57,9 +57,11 @@ final class AIServices: Sendable {
         #endif
     }
 
-    /// The registry with every adapter this build has.
+    /// The registry with every adapter this build has. Its providers are bound to the settings revision
+    /// their model list was read under, so a request through one after the list or the switches have
+    /// changed is refused with `policyChanged` instead of using a model that may be gone (issue 22).
     func registry() throws -> ModelRegistry {
-        let catalog = try library.loadCatalog(discovered: library.loadDiscoveredModels())
+        let catalog = try library.loadCatalog()
         var factories = ModelRegistry.builtInFactories
         #if KEEPER_AI_NETWORK
         factories.merge(NetworkAdapters.factories(environment)) { _, network in network }

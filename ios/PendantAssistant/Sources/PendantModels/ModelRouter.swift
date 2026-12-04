@@ -321,11 +321,57 @@ public struct ModelRouter: Sendable {
                 try await commit()
                 return
             } catch let error as ModelError where !committed {
-                // Fallback happens before the first token only, and only to the next, closer model.
+                // Fallback happens before the first token only, only to the next, closer model, and
+                // only after an error that concerns this model alone (`fallback(after:)`). A refusal
+                // that undoes the whole decision goes back to the caller, and nothing else is sent.
+                guard Self.fallback(after: error) == .nextCandidate else { throw error }
                 try await pipe.send(.fellBack(from: candidate.ref, error: error))
                 lastError = error
             }
         }
         throw lastError
+    }
+
+    /// What the router does when a candidate fails before its first token.
+    public enum Fallback: Sendable, Equatable {
+        /// Try the next candidate, which is no farther from the phone.
+        case nextCandidate
+        /// End the request with this error. No other candidate is tried.
+        case stop
+    }
+
+    /// The fallback rule, for an error raised before the model's first token. Errors after output
+    /// never fall back, whatever they are, so no text is answered twice.
+    ///
+    /// A candidate may give way to the next one only when the failure belongs to that model or its
+    /// provider alone, so the next, closer model could succeed with the same decision: the network or
+    /// the server failed, the provider is rate limited, over its budget or has no usable key, the
+    /// model cannot take the request, or an on-device model is not ready. The gate refusals in this
+    /// group are about one provider's address, key, price or paid spending (`hostNotInConfig`,
+    /// `insecureScheme`, `keyNotForHost`, `priceUnknown`, `ledgerNotSaved`), which a closer model does
+    /// not share.
+    ///
+    /// The route stops when the refusal means the decision itself no longer holds. `policyChanged`
+    /// says the switches, the model list or the Private marks changed after the route was chosen, so
+    /// every later candidate was chosen on the old settings too. `featureNotAllowed`,
+    /// `backgroundNotAllowed` and `setupNotForeground` say the live switches or scene state forbid what
+    /// the router's snapshot allowed, and `privateMaterial` says the text is Private when the router
+    /// was told it was not. The caller must route again with the current settings and the request's
+    /// real sources.
+    ///
+    /// The switch lists every case, so a new error or refusal cannot fall back until it is classified.
+    public static func fallback(after error: ModelError) -> Fallback {
+        switch error {
+        case .offline, .server, .rateLimited, .invalidResponse, .responseTooLarge, .unavailable,
+             .notConfigured, .unauthorized, .overBudget, .contextTooLong:
+            return .nextCandidate
+        case .blocked(let refusal):
+            switch refusal {
+            case .hostNotInConfig, .insecureScheme, .keyNotForHost, .priceUnknown, .ledgerNotSaved:
+                return .nextCandidate
+            case .policyChanged, .featureNotAllowed, .backgroundNotAllowed, .setupNotForeground, .privateMaterial:
+                return .stop
+            }
+        }
     }
 }
