@@ -354,6 +354,10 @@ public struct AssistantLibrary: Sendable {
     /// Edits read a file, change it and replace it. Two edits at once could each start from the same
     /// file and one would be lost, so every edit in this process runs alone.
     private static let editLock = NSLock()
+    /// The marks and the AI notes are files of their own, so each has its own lock: writing a mark never
+    /// waits behind an AI-notes write of up to 8 MB, nor behind a settings edit.
+    private static let marksLock = NSLock()
+    private static let notesLock = NSLock()
 
     // MARK: Policy revision
 
@@ -641,34 +645,67 @@ extension AssistantLibrary {
         return try Self.decodeMarks(data)
     }
 
-    /// Marks or unmarks a day (`yyyy-MM-dd`). A mark records `timeZone`, the zone the owner sees the
-    /// day in, so it keeps covering the same hours after the iPhone changes zone. Marking a day already
-    /// marked in another zone adds this zone too; unmarking removes the day in every zone. Bumps
-    /// `settingsRevision` once the file is replaced.
-    public func setPrivate(_ isPrivate: Bool, day: String, timeZone: TimeZone = .current) throws {
+    /// Marks or unmarks a day (`yyyy-MM-dd`) as it is listed. `shown` is the absolute interval the
+    /// day's passages were grouped by on the screen the owner used, and `timeZone` the zone it was
+    /// listed in, kept for display. The mark covers exactly `shown`, wherever the iPhone is later.
+    /// Marking a day already marked with another interval adds this one; unmarking removes the day with
+    /// every interval. Bumps `settingsRevision` once the file is replaced.
+    public func setPrivate(_ isPrivate: Bool, day: String, shown: DateInterval, timeZone: String) throws {
         guard PrivateMarkSet.isDay(day) else { throw AssistantLibraryError("\(day) is not a day Keeper can mark.") }
-        let zone = timeZone.identifier
-        guard PrivateMarkSet.isTimeZoneID(zone) else { throw AssistantLibraryError("This iPhone's time zone cannot be recorded with the mark.") }
+        guard PrivateMarkSet.isTimeZoneID(timeZone) else { throw AssistantLibraryError("This iPhone's time zone cannot be recorded with the mark.") }
+        let mark = PrivateDayMark(day: day, timeZone: timeZone, shown: shown)
+        guard !isPrivate || mark.shown != nil else { throw AssistantLibraryError("\(day) cannot be marked with the hours it was listed with.") }
         try updateMarks { marks in
             if isPrivate {
-                marks.dayMarks.insert(PrivateDayMark(day: day, timeZone: zone))
+                marks.dayMarks.insert(mark)
             } else {
                 marks.dayMarks = marks.dayMarks.filter { $0.day != day }
             }
         }
     }
 
-    /// Marks or unmarks a recording by its Keeper ID. Bumps `settingsRevision` once the file is replaced.
-    public func setPrivate(_ isPrivate: Bool, recording id: String) throws {
-        guard PrivateMarkSet.isRecordingID(id) else { throw AssistantLibraryError("That recording cannot be marked.") }
+    /// Marks or unmarks a day as it is listed in `timeZone`.
+    public func setPrivate(_ isPrivate: Bool, day: String, timeZone: TimeZone) throws {
+        guard let shown = PrivateDayMark.interval(of: day, in: timeZone) else {
+            throw AssistantLibraryError("\(day) is not a day Keeper can mark.")
+        }
+        try setPrivate(isPrivate, day: day, shown: shown, timeZone: timeZone.identifier)
+    }
+
+    /// Unmarks a day with every interval it was marked with.
+    public func unmarkDay(_ day: String) throws {
+        guard PrivateMarkSet.isDay(day) else { throw AssistantLibraryError("\(day) is not a day Keeper can mark.") }
+        try updateMarks { marks in marks.dayMarks = marks.dayMarks.filter { $0.day != day } }
+    }
+
+    /// Marks or unmarks a recording by its Keeper ID. A mark keeps `lastPage`, the recording's last
+    /// archive page now, so it keeps covering those pages after Keeper regroups recordings. Unmarking
+    /// removes the ID's mark and every recording mark whose pages overlap `pages`, the recording's
+    /// pages now, since any of them would keep it Private. Bumps `settingsRevision` once the file is
+    /// replaced.
+    public func setPrivate(_ isPrivate: Bool, recording id: String, lastPage: UInt32? = nil, pages: RecordingPages? = nil) throws {
+        guard let own = RecordingPages(recordingID: id) else { throw AssistantLibraryError("That recording cannot be marked.") }
+        if let lastPage, lastPage < own.first { throw AssistantLibraryError("That recording cannot be marked.") }
         try updateMarks { marks in
-            if isPrivate { marks.recordings.insert(id) } else { marks.recordings.remove(id) }
+            if isPrivate {
+                marks.recordings.insert(id)
+                if let lastPage { marks.lastPages[id] = max(lastPage, marks.lastPages[id] ?? lastPage) }
+            } else {
+                let current = pages ?? own
+                let covering = marks.recordings.filter { marked in
+                    RecordingPages(recordingID: marked, lastPage: marks.lastPages[marked])?.overlaps(current) ?? false
+                }
+                for marked in covering.union([id]) {
+                    marks.recordings.remove(marked)
+                    marks.lastPages[marked] = nil
+                }
+            }
         }
     }
 
     private func updateMarks(_ change: (inout PrivateMarkSet) -> Void) throws {
-        Self.editLock.lock()
-        defer { Self.editLock.unlock() }
+        Self.marksLock.lock()
+        defer { Self.marksLock.unlock() }
         var marks: PrivateMarkSet
         do {
             marks = try loadPrivateMarks()
@@ -691,16 +728,32 @@ extension AssistantLibrary {
         var recordings: [String]
     }
 
+    /// Schema 2: days with their zone.
     struct MarksFileV2: Codable {
         var schema: Int
         var days: [PrivateDayMark]
         var recordings: [String]
     }
 
-    /// Always schema 2, sorted so the file is stable.
+    /// Schema 3: days with their listed interval, recordings with their last page.
+    struct MarksFileV3: Codable {
+        struct RecordingMark: Codable {
+            var id: String
+            var lastPage: UInt32?
+        }
+        var schema: Int
+        var days: [PrivateDayMark]
+        var recordings: [RecordingMark]
+    }
+
+    /// Always schema 3, sorted so the file is stable.
     static func encodeMarks(_ marks: PrivateMarkSet) throws -> Data {
-        let days = marks.dayMarks.sorted { ($0.day, $0.timeZone ?? "") < ($1.day, $1.timeZone ?? "") }
-        let file = MarksFileV2(schema: PrivateMarkSet.schema, days: days, recordings: marks.recordings.sorted())
+        let days = marks.dayMarks.sorted {
+            ($0.day, $0.timeZone ?? "", $0.start?.timeIntervalSinceReferenceDate ?? 0)
+                < ($1.day, $1.timeZone ?? "", $1.start?.timeIntervalSinceReferenceDate ?? 0)
+        }
+        let recordings = marks.recordings.sorted().map { MarksFileV3.RecordingMark(id: $0, lastPage: marks.lastPages[$0]) }
+        let file = MarksFileV3(schema: PrivateMarkSet.schema, days: days, recordings: recordings)
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys, .prettyPrinted]
         return try encoder.encode(file)
@@ -718,11 +771,21 @@ extension AssistantLibrary {
                 let file = try JSONDecoder().decode(MarksFileV1.self, from: data)
                 // No zone was stored: each day covers that date in every zone (`PrivateDayMark`).
                 marks = PrivateMarkSet(days: Set(file.days), recordings: Set(file.recordings))
-            case PrivateMarkSet.schema:
+            case 2:
                 let file = try JSONDecoder().decode(MarksFileV2.self, from: data)
+                guard file.days.allSatisfy({ $0.start == nil && $0.end == nil }) else {
+                    throw AssistantLibraryError("A schema 2 file holds no day intervals.")
+                }
                 marks = PrivateMarkSet(dayMarks: Set(file.days), recordings: Set(file.recordings))
+            case PrivateMarkSet.schema:
+                let file = try JSONDecoder().decode(MarksFileV3.self, from: data)
+                let ids = file.recordings.map(\.id)
+                guard Set(ids).count == ids.count else { throw AssistantLibraryError("A recording is listed twice.") }
+                var lastPages: [String: UInt32] = [:]
+                for mark in file.recordings { if let last = mark.lastPage { lastPages[mark.id] = last } }
+                marks = PrivateMarkSet(dayMarks: Set(file.days), recordings: Set(ids), lastPages: lastPages)
             default:
-                throw AssistantLibraryError("Schema \(schema) is not supported. This build reads schemas 1 and \(PrivateMarkSet.schema).")
+                throw AssistantLibraryError("Schema \(schema) is not supported. This build reads schemas 1 to \(PrivateMarkSet.schema).")
             }
         } catch let error as AssistantLibraryError {
             throw error
@@ -732,7 +795,7 @@ extension AssistantLibrary {
         // A value the write API would refuse, such as a day with a trailing newline, would match
         // nothing and silently unmark the day, so the whole file is refused instead.
         guard marks.isValid else {
-            throw AssistantLibraryError("The Private marks hold a day, time zone or recording Keeper does not write.")
+            throw AssistantLibraryError("The Private marks hold a day, time zone, interval, recording or page Keeper does not write.")
         }
         return marks
     }
@@ -817,8 +880,8 @@ extension AssistantLibrary {
     }
 
     private func updateNotes(_ change: (inout [AINote]) -> Void) throws {
-        Self.editLock.lock()
-        defer { Self.editLock.unlock() }
+        Self.notesLock.lock()
+        defer { Self.notesLock.unlock() }
         var notes: [AINote]
         do {
             notes = try loadAINotes()

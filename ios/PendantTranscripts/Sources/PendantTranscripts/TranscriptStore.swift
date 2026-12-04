@@ -42,13 +42,35 @@ public actor TranscriptStore {
 
     /// Names days and times in another zone, as when the iPhone changes time zone while the store is
     /// open, and rebuilds the day index and exports in it. Observers are told, so open screens reload.
+    /// The zone changes only once the rebuild has finished: if it fails or is cancelled, the store
+    /// keeps naming days in its old zone (its projections are rebuilt in that zone on next use) and a
+    /// later call tries again.
     public func setTimeZone(_ zone: TimeZone) throws {
         guard zone.identifier != timeZone.identifier else { return }
-        timeZone = zone
+        let previous = (timeZone, dayFormat, timeFormat, stampContents)
         dayFormat = Self.formatter("yyyy-MM-dd", timeZone: zone)
         timeFormat = Self.formatter("HH:mm:ss", timeZone: zone)
         stampContents = Data(("3 " + zone.identifier).utf8)
-        try rebuild()
+        do {
+            try rebuild()
+        } catch {
+            (timeZone, dayFormat, timeFormat, stampContents) = previous
+            throw error
+        }
+        timeZone = zone
+    }
+
+    /// A `yyyy-MM-dd` day from its first instant to the next day's first instant, in a zone. On a day
+    /// whose midnight a clock change skips, it starts at the first instant that exists.
+    static func interval(of day: String, in zone: TimeZone) -> DateInterval? {
+        let parts = day.split(separator: "-").compactMap { Int($0) }
+        guard parts.count == 3 else { return nil }
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = zone
+        guard let start = calendar.date(from: DateComponents(year: parts[0], month: parts[1], day: parts[2])) else { return nil }
+        let read = calendar.dateComponents([.year, .month, .day], from: start)
+        guard read.year == parts[0], read.month == parts[1], read.day == parts[2] else { return nil }
+        return calendar.dateInterval(of: .day, for: start)
     }
 
     /// Resolve audio offsets through the recording's timeline and persist the resulting dates
@@ -178,21 +200,6 @@ public actor TranscriptStore {
         return try TranscriptIndex(url: database).days(summarized: false)
     }
 
-    /// The wall-clock span of each recording's transcript (`Transcript.coveredSpan`), as absolute
-    /// times read from the saved JSON. It does not depend on this store's time zone or its day index,
-    /// so it stays right when the iPhone changes zone while the store is open. Keeper matches it
-    /// against the hours a Private day covers. A recording with no saved transcript, or one that cannot
-    /// be read, is left out; Keeper then counts it as Private whenever a day is marked.
-    public func spans(for recordingIDs: Set<String>) throws -> [String: DateInterval] {
-        var result: [String: DateInterval] = [:]
-        for id in recordingIDs {
-            try Task.checkCancellation()
-            guard let transcript = try? self.transcript(for: id) else { continue }
-            result[id] = transcript.coveredSpan
-        }
-        return result
-    }
-
     public func transcriptDay(_ day: String) throws -> TranscriptDay {
         guard day.wholeMatch(of: /[0-9]{4}-[0-9]{2}-[0-9]{2}/) != nil else {
             throw CocoaError(.fileReadInvalidFileName)
@@ -310,7 +317,7 @@ public actor TranscriptStore {
             saved = try JSONDecoder().decode(SavedDailySummary.self, from: Data(contentsOf: summaryFile(day)))
         } catch let error as CocoaError where error.code == .fileReadNoSuchFile { saved = nil }
         return TranscriptDay(day: day, passages: passages, summary: saved?.fingerprint == fingerprint ? saved?.summary : nil,
-                             fingerprint: fingerprint)
+                             fingerprint: fingerprint, shown: Self.interval(of: day, in: timeZone), timeZoneIdentifier: timeZone.identifier)
     }
 
     private func writeMarkdown(for day: String, using index: TranscriptIndex) throws {

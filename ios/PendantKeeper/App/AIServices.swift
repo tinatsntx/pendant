@@ -44,19 +44,17 @@ final class AIServices: Sendable {
         #endif
         ledger = UsageLedger(storage: library)
         activity = ActivityLog(storage: library)
-        // The owner's Private marks (phase 2b), read as they stand at each check. A recording is Private
-        // when it is marked or its transcript's absolute span overlaps the hours a marked day covers;
-        // while a day is marked, a recording the transcript library cannot place counts as Private. The
-        // revision changes with every write to the switches, the model list or the marks, so a request
-        // whose snapshot was overtaken by a change is refused at its last step.
-        // A tapped mark counts at once (`PendingPrivateMarks`), and moves the revision before its write
-        // lands. Days are judged in the zone the screens list them in (`KeeperTranscripts.displayZone`).
+        // The owner's Private marks (phase 2b), read as they stand at each check, with marks still being
+        // written (`PendingPrivateMarks`). A recording is Private when it is marked, when one of its
+        // archive pages is in a marked recording's pages, or when its coverage (from the audio archive,
+        // else its transcript plus an allowance) overlaps a marked day's stored interval. No time zone
+        // is read. The gate is bound to the persisted settings revision, the same one model lists are
+        // stamped with (`StoredPrivacyMarks.settingsRevision`); only hand-off text also moves with
+        // marks still being written (`handoffRevision`).
         let pending = PendingPrivateMarks()
         pendingMarks = pending
-        marks = StoredPrivacyMarks(library: library, recordingSpans: TranscriptStoreSpans(),
-                                   timeZone: { KeeperTranscripts.displayZone }, pending: pending)
-        gate = OutboundGate(policies: { library.loadFeatureSettings().policies }, marks: marks,
-                            revision: { library.settingsRevision &+ pending.generation })
+        marks = StoredPrivacyMarks(library: library, coverage: KeeperRecordingCoverage(), pending: pending)
+        gate = marks.outboundGate(policies: { library.loadFeatureSettings().policies })
         #if KEEPER_AI_NETWORK
         environment = TransportEnvironment(
             credentials: self.credentials, ledger: ledger, activity: activity, gate: gate,
@@ -76,7 +74,7 @@ final class AIServices: Sendable {
     var composer: HandoffComposer {
         // The revision also moves when a Private mark is tapped, before its write lands, so text
         // composed before the tap is stale at once.
-        HandoffComposer(marks: marks, revision: { [library, pendingMarks] in library.settingsRevision &+ pendingMarks.generation })
+        HandoffComposer(keeperMarks: marks)
     }
 
     /// The registry with every adapter this build has. Its providers are bound to the settings revision

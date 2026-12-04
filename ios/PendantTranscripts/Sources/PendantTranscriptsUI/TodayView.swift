@@ -3,7 +3,9 @@ import SwiftUI
 
 /// Daily notes by day. A host can add its own content: `extraDays` names further days to list for a
 /// search phrase (all of them for an empty phrase), such as days with notes the host keeps, and
-/// `dayAccessory` adds sections to the top of a day. Changing `extrasRevision` reloads the list.
+/// `dayAccessory` adds sections to the top of a day. Changing `extrasRevision` reloads the list. The
+/// `listedDayAccessory` form passes the day as it was read (`TranscriptDay`), with the absolute
+/// interval its passages were grouped by.
 public struct TodayView<DayAccessory: View>: View {
     private struct DaySelection: Hashable { let day: String }
     private struct Reload: Hashable { let query: String; let revision: Int }
@@ -11,7 +13,7 @@ public struct TodayView<DayAccessory: View>: View {
     private let onSelectPassage: (String, TimeInterval) -> Void
     private let extraDays: @Sendable (String) async -> [String]
     private let extrasRevision: Int
-    private let dayAccessory: (String) -> DayAccessory
+    private let dayAccessory: (TranscriptDay) -> DayAccessory
     @State private var query = ""
     @State private var days: [String]?
     @State private var problem: String?
@@ -20,11 +22,18 @@ public struct TodayView<DayAccessory: View>: View {
     public init(store: TranscriptStore, onSelectPassage: @escaping (String, TimeInterval) -> Void,
                 extraDays: @escaping @Sendable (String) async -> [String], extrasRevision: Int = 0,
                 @ViewBuilder dayAccessory: @escaping (String) -> DayAccessory) {
+        self.init(store: store, onSelectPassage: onSelectPassage, extraDays: extraDays, extrasRevision: extrasRevision,
+                  listedDayAccessory: { dayAccessory($0.day) })
+    }
+
+    public init(store: TranscriptStore, onSelectPassage: @escaping (String, TimeInterval) -> Void,
+                extraDays: @escaping @Sendable (String) async -> [String], extrasRevision: Int = 0,
+                @ViewBuilder listedDayAccessory: @escaping (TranscriptDay) -> DayAccessory) {
         self.store = store
         self.onSelectPassage = onSelectPassage
         self.extraDays = extraDays
         self.extrasRevision = extrasRevision
-        self.dayAccessory = dayAccessory
+        self.dayAccessory = listedDayAccessory
     }
 
     public var body: some View {
@@ -47,7 +56,7 @@ public struct TodayView<DayAccessory: View>: View {
         }
         .navigationTitle("Daily Notes")
         .navigationDestination(for: DaySelection.self) { selection in
-            DailySummaryView(day: selection.day, store: store, onSelectPassage: onSelectPassage, accessory: dayAccessory)
+            DailySummaryView(day: selection.day, store: store, onSelectPassage: onSelectPassage, listedAccessory: dayAccessory)
         }
         .searchable(text: $query, prompt: "Search daily notes")
         .task(id: Reload(query: query, revision: extrasRevision)) {
@@ -75,16 +84,22 @@ public struct DailySummaryView<Accessory: View>: View {
     private let day: String
     private let store: TranscriptStore
     private let onSelectPassage: (String, TimeInterval) -> Void
-    private let accessory: (String) -> Accessory
+    private let accessory: (TranscriptDay) -> Accessory
     @State private var detail: TranscriptDay?
     @State private var problem: String?
 
     public init(day: String, store: TranscriptStore, onSelectPassage: @escaping (String, TimeInterval) -> Void,
                 @ViewBuilder accessory: @escaping (String) -> Accessory) {
+        self.init(day: day, store: store, onSelectPassage: onSelectPassage, listedAccessory: { accessory($0.day) })
+    }
+
+    /// `listedAccessory` gets the day as it was read, with the interval its passages were grouped by.
+    public init(day: String, store: TranscriptStore, onSelectPassage: @escaping (String, TimeInterval) -> Void,
+                @ViewBuilder listedAccessory: @escaping (TranscriptDay) -> Accessory) {
         self.day = day
         self.store = store
         self.onSelectPassage = onSelectPassage
-        self.accessory = accessory
+        self.accessory = listedAccessory
     }
 
     public var body: some View {
@@ -94,7 +109,7 @@ public struct DailySummaryView<Accessory: View>: View {
                                        description: Text(problem))
             } else if let detail {
                 List {
-                    accessory(day)
+                    accessory(detail)
                     if detail.summary != nil || !detail.passages.isEmpty {
                         Section("Summary") {
                             if let summary = detail.summary {

@@ -48,11 +48,6 @@ public struct Transcript: Codable, Equatable, Sendable {
         segment.wallClockStart ?? recordingStart.addingTimeInterval(segment.startOffset)
     }
 
-    /// How far past its last known instant a transcript without `wallClockBounds` is taken to run.
-    /// Pages can have gaps the transcript does not record, so its own times can end before the audio
-    /// did; a day is the conservative allowance, covering the day after any day it reaches.
-    public static let unknownBoundsAllowance: TimeInterval = 24 * 3600
-
     /// Every instant this recording may cover, as one absolute span from its earliest to its latest:
     /// the recording's start; each segment from its wall-clock start to that plus its length, and from
     /// the recording's start plus its start offset to plus its end offset; the recorded audio's start
@@ -60,9 +55,9 @@ public struct Transcript: Codable, Equatable, Sendable {
     /// list of days, so it holds silence before the first words and after the last, a passage that runs
     /// past midnight, gaps between pages, and any time zone. Keeper's Private days are judged against it.
     ///
-    /// Without `wallClockBounds` (a transcript saved before they were kept, or by a caller that had no
-    /// page clock) the end is extended by `unknownBoundsAllowance`, so a gap between pages cannot carry
-    /// the audio past the span unnoticed.
+    /// Keeper's privacy check takes a recording's span from the audio archive and uses this only when
+    /// the archive cannot place the recording, widened then by an allowance for audio the transcript
+    /// does not know about (`RecordingCoverageResolver` in PendantModels).
     public var coveredSpan: DateInterval {
         var earliest = recordingStart
         var latest = recordingStart
@@ -86,8 +81,6 @@ public struct Transcript: Codable, Equatable, Sendable {
         if let bounds = wallClockBounds {
             include(bounds.start)
             include(bounds.end)
-        } else {
-            latest = latest.addingTimeInterval(Self.unknownBoundsAllowance)
         }
         return DateInterval(start: earliest, end: latest)
     }

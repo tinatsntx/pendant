@@ -67,18 +67,29 @@ private final class MarkingWhileRead: PrivacyMarks, @unchecked Sendable {
     }
 }
 
-/// Spans a test can change, as automatic transcription adds passages to a recording.
-private final class SpansBox: RecordingSpans, @unchecked Sendable {
+/// Coverage a test can change, as the archive shows a recording growing.
+private final class SpansBox: RecordingCoverageSource, @unchecked Sendable {
     private let lock = NSLock()
     private var value: [String: DateInterval]
     init(_ value: [String: DateInterval]) { self.value = value }
     func set(_ id: String, _ interval: DateInterval) {
-        lock.lock()
-        defer { lock.unlock() }
-        value[id] = interval
+        lock.withLock { value[id] = interval }
     }
-    func spans(of recordingIDs: Set<String>) async -> [String: DateInterval] {
-        lock.withLock { value.filter { recordingIDs.contains($0.key) } }
+    func coverage(of recordingIDs: Set<String>) async -> [String: RecordingCoverage] {
+        lock.withLock { value.filter { recordingIDs.contains($0.key) }.mapValues { RecordingCoverage(span: $0) } }
+    }
+}
+
+/// Transcripts that are retranscribed between reads: each search returns the current text.
+private final class ChangingTranscripts: TranscriptReading, @unchecked Sendable {
+    private let lock = NSLock()
+    private var current: [HandoffPassage]
+    init(_ passages: [HandoffPassage]) { current = passages }
+    func replace(_ passages: [HandoffPassage]) { lock.withLock { current = passages } }
+    func passages(onDay day: String) async throws -> [HandoffPassage] { lock.withLock { current } }
+    func dailyNote(onDay day: String) async throws -> HandoffNote? { nil }
+    func search(_ phrase: String, limit: Int) async throws -> [HandoffPassage] {
+        lock.withLock { Array(current.filter { $0.text.localizedCaseInsensitiveContains(phrase) }.prefix(limit)) }
     }
 }
 
@@ -116,27 +127,28 @@ private let staleError = ShortcutError(
         #expect(try await handlers.release(prepared) == prepared.payload.text)
     }
 
-    /// Codex P1-4: a Private toggle whose write is still queued already counts. The app holds the mark
-    /// in `PendingPrivateMarks` from the tap and adds its generation to the revision, so a payload
-    /// composed before the tap is stale and a payload composed after it leaves the recording out,
-    /// though `private-marks.json` has not changed yet.
+    /// Codex P1-4 and round 3, D: a Private toggle whose write is still queued already counts. The app
+    /// holds the mark in `PendingPrivateMarks` from the tap; the hand-off revision adds its generation,
+    /// so a payload composed before the tap is stale and a payload composed after it leaves the
+    /// recording out, though `private-marks.json` has not changed yet.
     @Test func aMarkStillBeingWrittenStopsTheText() async throws {
         let (library, support) = temporaryLibrary()
         defer { try? FileManager.default.removeItem(at: support) }
         let pending = PendingPrivateMarks()
-        let marks = StoredPrivacyMarks(library: library, recordingSpans: SpansBox([:]), timeZone: { utc }, pending: pending)
-        let composer = HandoffComposer(marks: marks, revision: { library.settingsRevision &+ pending.generation }, timeZone: utc)
+        let marks = StoredPrivacyMarks(library: library, coverage: SpansBox([:]), pending: pending)
+        let composer = HandoffComposer(keeperMarks: marks, timeZone: utc)
         let before = try await composer.compose(question: nil, passages: day1Passages)
         #expect(before.text.contains("Lease talk"))
-        let token = pending.begin(PrivateMarkSet(recordings: [rid("a")]))
+        pending.hold(PrivateMarkSet(recordings: [rid("a")]), key: "r:" + rid("a"))
         #expect(!(await composer.isReleasable(before)))
         await #expect(throws: HandoffRefusal.stale) { try await composer.release(before) }
         let during = try await composer.compose(question: nil, passages: day1Passages)
         #expect(!during.text.contains("Lease talk"))
         #expect(await composer.isReleasable(during))
-        // The write lands and the hold is dropped: the revision moves again and the mark stays.
+        // The write lands and a reload settles the hold: the revision moves with the write and the mark stays.
         try library.setPrivate(true, recording: rid("a"))
-        pending.finish(token)
+        pending.settle(with: try library.loadPrivateMarks())
+        #expect(pending.isEmpty)
         #expect(!(await composer.isReleasable(during)))
         let after = try await composer.compose(question: nil, passages: day1Passages)
         #expect(!after.text.contains("Lease talk"))
@@ -171,7 +183,7 @@ private let staleError = ShortcutError(
         defer { try? FileManager.default.removeItem(at: support) }
         try library.setPrivate(true, day: "2026-12-02", timeZone: utc)
         let spans = SpansBox([rid("a"): span("2026-12-01T09:41:00Z", "2026-12-01T09:45:00Z")])
-        let marks = StoredPrivacyMarks(library: library, recordingSpans: spans, timeZone: { utc })
+        let marks = StoredPrivacyMarks(library: library, coverage: spans)
         let composer = HandoffComposer(marks: marks, revision: { library.settingsRevision }, timeZone: utc)
         let payload = try await composer.compose(question: nil, passages: [passage("a", 0, "Open words.")])
         #expect(await composer.isReleasable(payload))
@@ -183,6 +195,35 @@ private let staleError = ShortcutError(
         await #expect(throws: HandoffRefusal.everythingPrivate(leftOut: 1)) {
             try await composer.compose(question: nil, passages: [passage("a", 0, "Open words.")])
         }
+    }
+}
+
+/// Codex round 3, P2-7: a search hand-off keeps its query, not its hits. Composed again after the
+/// transcript changed, it runs the query again and quotes the text as it is now.
+@Suite struct SearchHandoffTests {
+    @Test func aSearchIsRunAgainEveryTimeTheTextIsComposed() async throws {
+        let reader = ChangingTranscripts([passage("a", 0, "Synthetic lantern at the old offset."),
+                                          passage("b", 40, "Nothing to see.")])
+        let marks = FixedPrivacyMarks(privateIDs: [])
+        let composer = HandoffComposer(marks: marks, timeZone: utc)
+        let selection = HandoffSelection.search(query: "  lantern ")
+        #expect(selection.title == "Results for “lantern”")
+        #expect(!selection.offersDailyNote)
+        let first = try await selection.read(from: reader, marks: marks, includeDailyNote: true)
+        #expect(first.passages.map(\.text) == ["Synthetic lantern at the old offset."])
+        #expect(first.notes.isEmpty)
+        let firstPayload = try await composer.compose(question: nil, passages: first.passages, notes: first.notes)
+        #expect(firstPayload.text.contains("old offset"))
+        // The recording is retranscribed: the passage moves and its words change.
+        reader.replace([passage("a", 95, "Synthetic lantern, retranscribed."), passage("b", 40, "Nothing to see.")])
+        let again = try await selection.read(from: reader, marks: marks, includeDailyNote: false)
+        #expect(again.passages.map(\.offset) == [95])
+        let payload = try await composer.compose(question: nil, passages: again.passages, notes: again.notes)
+        #expect(payload.text.contains("retranscribed"))
+        #expect(!payload.text.contains("old offset"))
+        // A recording marked Private since is left out of the new results.
+        let marked = FixedPrivacyMarks(privateIDs: rids(["a"]))
+        #expect(try await selection.read(from: reader, marks: marked, includeDailyNote: false).passages.isEmpty)
     }
 }
 

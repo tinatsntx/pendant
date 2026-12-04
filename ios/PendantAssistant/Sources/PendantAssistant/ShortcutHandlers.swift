@@ -11,6 +11,13 @@ public protocol TranscriptReading: Sendable {
     func dailyNote(onDay day: String) async throws -> HandoffNote?
     /// Passages matching a phrase, best first.
     func search(_ phrase: String, limit: Int) async throws -> [HandoffPassage]
+    /// Every passage of one recording.
+    func passages(ofRecording id: String) async throws -> [HandoffPassage]
+}
+
+extension TranscriptReading {
+    /// A reader that cannot read one recording returns nothing for it.
+    public func passages(ofRecording id: String) async throws -> [HandoffPassage] { [] }
 }
 
 /// Which transcripts "Get Keeper transcripts" returns.
@@ -33,9 +40,9 @@ public struct ShortcutError: Error, Sendable, Equatable, CustomStringConvertible
 public struct ShortcutHandlers: Sendable {
     public static let maximumRangeDays = 31
     /// At most this many passages are returned for a search: distinct passages that may leave.
-    public static let searchLimit = 200
+    public static let searchLimit = TranscriptSearch.limit
     /// How many hits a search reads to find them, since repeats and Private hits do not count.
-    public static let searchScanLimit = 5_000
+    public static let searchScanLimit = TranscriptSearch.scanLimit
 
     public var reader: any TranscriptReading
     public var composer: HandoffComposer
@@ -71,10 +78,7 @@ public struct ShortcutHandlers: Sendable {
     /// limit is applied after repeats and Private passages are dropped, so they cannot use it up and
     /// hide a passage that may leave. The composer checks the result again.
     func eligibleSearchPassages(_ phrase: String) async throws -> [HandoffPassage] {
-        let found = HandoffComposer.distinct(try await reader.search(phrase, limit: Self.searchScanLimit))
-        let checked = await SourceCheck.filter(found.map { SourcedItem(sources: [$0.recordingID], value: $0) },
-                                               marks: composer.marks)
-        return Array(checked.allowed.prefix(Self.searchLimit).map(\.value))
+        try await TranscriptSearch.eligiblePassages(phrase, reader: reader, marks: composer.marks)
     }
 
     /// How many times a payload overtaken by a mark change is composed again before giving up.

@@ -234,10 +234,9 @@ func temporaryDirectory() throws -> URL {
         TranscriptSegment(startOffset: 0, endOffset: 15, text: "Across midnight."),
     ], engine: .speechAnalyzer, localeIdentifier: "en_US"))
     #expect(try await store.transcriptDay("2026-12-02").passages.isEmpty)
-    let spans = try await store.spans(for: ["night", "missing"])
-    // Saved without page-clock bounds, so the end carries the unknown-bounds allowance.
     let end = try #require(iso.date(from: "2026-12-02T00:00:10Z"))
-    #expect(spans == ["night": DateInterval(start: start, end: end.addingTimeInterval(Transcript.unknownBoundsAllowance))])
+    #expect(try await store.transcript(for: "night")?.coveredSpan == DateInterval(start: start, end: end))
+    #expect(try await store.transcript(for: "missing") == nil)
 }
 
 /// The span starts at the recording's start, before its first words, and runs to the end of the
@@ -248,13 +247,12 @@ func temporaryDirectory() throws -> URL {
     var transcript = Transcript(recordingID: "quiet", recordingStart: start, segments: [
         TranscriptSegment(startOffset: 360, endOffset: 370, text: "First words at 00:01."),
     ], engine: .speechAnalyzer, localeIdentifier: "en_US")
-    let allowance = Transcript.unknownBoundsAllowance
-    #expect(transcript.coveredSpan == DateInterval(start: start, end: start.addingTimeInterval(370 + allowance)))
+    #expect(transcript.coveredSpan == DateInterval(start: start, end: start.addingTimeInterval(370)))
     transcript.sourceRevision = RecordingRevision(start: start, duration: 7_200, revision: "r1")
-    #expect(transcript.coveredSpan == DateInterval(start: start, end: start.addingTimeInterval(7_200 + allowance)))
-    // With the page clock's bounds the span is exact again.
-    transcript.wallClockBounds = DateInterval(start: start, duration: 7_200)
     #expect(transcript.coveredSpan == DateInterval(start: start, end: start.addingTimeInterval(7_200)))
+    // The page clock's bounds reach past start plus duration when pages have gaps.
+    transcript.wallClockBounds = DateInterval(start: start, duration: 7_300)
+    #expect(transcript.coveredSpan == DateInterval(start: start, end: start.addingTimeInterval(7_300)))
 }
 
 /// Codex P1-1: pages can have gaps, so audio can end later than the start plus its duration. The
@@ -279,14 +277,11 @@ func temporaryDirectory() throws -> URL {
     let store = try TranscriptStore(directory: directory, timeZone: .gmt)
     let saved = try await store.save(transcript, wallClockAt: { start.addingTimeInterval($0) }, wallClockSpan: bounds)
     #expect(saved.wallClockBounds == bounds)
-    #expect(try await store.spans(for: ["gap"]) == ["gap": bounds])
+    #expect(try await store.transcript(for: "gap")?.coveredSpan == bounds)
     let reopened = try TranscriptStore(directory: directory, timeZone: .gmt)
     #expect(try await reopened.transcript(for: "gap")?.wallClockBounds == bounds)
-    #expect(try await reopened.spans(for: ["gap"])["gap"]?.contains(midnight.addingTimeInterval(12)) == true)
-    // An unusable span is not kept, and the transcript falls back to the allowance.
-    let fallback = try await store.save(transcript, wallClockAt: nil,
-                                        wallClockSpan: DateInterval(start: start, end: .distantFuture))
-    #expect(fallback.wallClockBounds?.end == .distantFuture || fallback.wallClockBounds == nil)
+    #expect(try await reopened.transcript(for: "gap")?.coveredSpan.contains(midnight.addingTimeInterval(12)) == true)
+
 }
 
 /// Codex P1-2: when the iPhone changes zone, the store names days in the new zone, so the day Keeper
@@ -301,9 +296,17 @@ func temporaryDirectory() throws -> URL {
     try await store.save(Transcript(recordingID: "trip", recordingStart: start, segments: [
         TranscriptSegment(startOffset: 0, endOffset: 30, text: "Late words."),
     ], engine: .speechAnalyzer, localeIdentifier: "en_US"))
-    #expect(try await store.transcriptDay("2026-12-02").passages.map(\.text) == ["Late words."])
+    let chicagoDay = try await store.transcriptDay("2026-12-02")
+    #expect(chicagoDay.passages.map(\.text) == ["Late words."])
+    // Codex round 3, A: the day carries the absolute interval its passages were grouped by.
+    let iso = ISO8601DateFormatter()
+    let chicagoStart = try #require(iso.date(from: "2026-12-02T06:00:00Z"))
+    let chicagoEnd = try #require(iso.date(from: "2026-12-03T06:00:00Z"))
+    #expect(chicagoDay.shown == DateInterval(start: chicagoStart, end: chicagoEnd))
+    #expect(chicagoDay.timeZoneIdentifier == "America/Chicago")
     #expect(try await store.transcriptDay("2026-12-01").passages.isEmpty)
     try await store.setTimeZone(losAngeles)
+    #expect(try await store.transcriptDay("2026-12-01").shown?.start == iso.date(from: "2026-12-01T08:00:00Z"))
     #expect(await store.timeZone.identifier == "America/Los_Angeles")
     #expect(try await store.transcriptDay("2026-12-01").passages.map(\.text) == ["Late words."])
     #expect(try await store.transcriptDay("2026-12-02").passages.isEmpty)
@@ -324,7 +327,7 @@ func temporaryDirectory() throws -> URL {
         TranscriptSegment(startOffset: 0, endOffset: 30, text: "Early words."),
     ], engine: .speechAnalyzer, localeIdentifier: "en_US"))
     let losAngeles = try TranscriptStore(directory: directory, timeZone: try #require(TimeZone(identifier: "America/Los_Angeles")))
-    let fromChicago = try await chicago.spans(for: ["trip"])
-    #expect(try await losAngeles.spans(for: ["trip"]) == fromChicago)
-    #expect(fromChicago["trip"] == DateInterval(start: start, end: start.addingTimeInterval(30 + Transcript.unknownBoundsAllowance)))
+    let fromChicago = try await chicago.transcript(for: "trip")?.coveredSpan
+    #expect(try await losAngeles.transcript(for: "trip")?.coveredSpan == fromChicago)
+    #expect(fromChicago == DateInterval(start: start, end: start.addingTimeInterval(30)))
 }

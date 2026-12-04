@@ -9,7 +9,13 @@ import UIKit
 /// The Private switch for a day or a recording (§4.3). A Private item is never sent off the iPhone or
 /// handed to another app.
 struct PrivateMarkSection: View {
-    enum Subject { case day(String), recording(String) }
+    enum Subject {
+        /// A day as it is listed: `shown` is the absolute interval its passages were grouped by, in
+        /// `timeZone`. A mark stores exactly that interval.
+        case day(String, shown: DateInterval?, timeZone: String)
+        /// A recording with its archive pages now.
+        case recording(String, pages: RecordingPages?)
+    }
     let subject: Subject
     @State private var state = KeeperAIState.shared
 
@@ -17,13 +23,21 @@ struct PrivateMarkSection: View {
         Section {
             Toggle("Private", isOn: Binding(get: { isPrivate }, set: { value in
                 switch subject {
-                case .day(let day): state.setPrivate(value, day: day)
-                case .recording(let id): state.setPrivate(value, recording: id)
+                case let .day(day, shown?, zone): state.setPrivate(value, day: day, shown: shown, timeZone: zone)
+                case .day: break
+                case let .recording(id, pages): state.setPrivate(value, recording: id, pages: pages)
                 }
             }))
-            .disabled(state.marksProblem != nil || !state.marksLoaded)
-            if let problem = state.marksProblem ?? state.changeProblem {
+            .disabled(state.marksProblem != nil || !state.marksLoaded || !canMark)
+            if let problem = state.marksProblem ?? markProblem {
                 Label(problem, systemImage: "exclamationmark.triangle").font(.footnote)
+            }
+            if case let .day(day, shown, _) = subject {
+                let zones = state.otherZonesMarked(day: day, shown: shown)
+                if !zones.isEmpty {
+                    Text("This date is also marked Private as listed in \(zones.joined(separator: ", ")). Recordings from those hours stay on this iPhone.")
+                        .font(.footnote)
+                }
             }
         } footer: {
             switch subject {
@@ -33,10 +47,22 @@ struct PrivateMarkSection: View {
         }
     }
 
+    private var canMark: Bool {
+        if case .day(_, nil, _) = subject { return false }
+        return true
+    }
+
+    private var markProblem: String? {
+        switch subject {
+        case .day(let day, _, _): state.markProblem(day: day)
+        case .recording(let id, _): state.markProblem(recording: id)
+        }
+    }
+
     private var isPrivate: Bool {
         switch subject {
-        case .day(let day): state.isPrivate(day: day)
-        case .recording(let id): state.isPrivate(recording: id)
+        case let .day(day, shown, _): state.isPrivate(day: day, shown: shown)
+        case let .recording(id, pages): state.isPrivate(recording: id, pages: pages)
         }
     }
 }
@@ -194,10 +220,13 @@ struct HandoffSheet: View {
             guard !Task.isCancelled else { return }
             payload = nil
             refusal = error.message
+            // No new text to check, so no "prepared again" notice: the refusal says what happened.
+            notice = nil
         } catch {
             guard !Task.isCancelled else { return }
             payload = nil
             refusal = "The transcripts could not be read."
+            notice = nil
         }
     }
 
@@ -211,7 +240,7 @@ struct HandoffSheet: View {
         guard await state.isReleasable(current) else {
             await compose()
             // Only when there is new text to check; otherwise the refusal alone says what happened.
-            notice = payload == nil ? nil
+            notice = payload == nil || refusal != nil ? nil
                 : "Private marks or transcripts changed, so the text was prepared again. Check it and share again."
             return
         }
@@ -243,9 +272,9 @@ struct AINotesSection: View {
 
     var body: some View {
         let notes = state.notes(on: day)
-        if !notes.isEmpty || state.notesProblem != nil {
+        if !notes.isEmpty || state.notesProblem != nil || state.noteChangeProblem != nil {
             Section {
-                if let problem = state.notesProblem {
+                if let problem = state.notesProblem ?? state.noteChangeProblem {
                     Label(problem, systemImage: "exclamationmark.triangle").font(.footnote)
                 }
                 ForEach(notes) { note in
@@ -266,13 +295,14 @@ struct AINotesSection: View {
     }
 }
 
-/// What Today adds to a day: its Private switch, the Ask actions and its AI notes.
+/// What Today adds to a day: its Private switch, the Ask actions and its AI notes. `listed` is the
+/// day as the screen read it, with the interval its passages were grouped by.
 struct KeeperDayAccessory: View {
-    let day: String
+    let listed: TranscriptDay
 
     var body: some View {
-        AINotesSection(day: day)
-        PrivateMarkSection(subject: .day(day))
-        AskAppsSection(selection: .day(day))
+        AINotesSection(day: listed.day)
+        PrivateMarkSection(subject: .day(listed.day, shown: listed.shown, timeZone: listed.timeZoneIdentifier))
+        AskAppsSection(selection: .day(listed.day))
     }
 }

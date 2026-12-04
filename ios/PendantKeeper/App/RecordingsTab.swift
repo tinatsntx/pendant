@@ -1,7 +1,9 @@
 import Foundation
 import Observation
+import PendantAssistant
 import PendantAudio
 import PendantAudioUI
+import PendantModels
 import PendantTranscripts
 import PendantTranscriptsUI
 import SwiftUI
@@ -46,6 +48,10 @@ final class KeeperMedia: ArchiveConsumer {
     func update(_ snapshot: RecordingIndex.Snapshot) {
         recordings = Dictionary(uniqueKeysWithValues: snapshot.recordings.map { ($0.id, $0) })
         hasIndexed = true
+        // The privacy check reads each recording's pages and span from the archive as it stands now.
+        KeeperArchiveRecordings.publish(snapshot.recordings.map {
+            ArchivedRecording(id: $0.id, pages: $0.archivePages, span: $0.wallClockSpan)
+        })
     }
 
     func recording(id: String) -> Recording? { recordings[id] }
@@ -76,8 +82,8 @@ struct KeeperLibraryTab: View {
                         switch destination {
                         case .search:
                             if let store = media.transcripts {
-                                TranscriptSearchView(store: store, onSelect: openPassage) { query, hits in
-                                    AskAppsMenu(selection: .search(query: query, hits: hits))
+                                TranscriptSearchView(store: store, onSelect: openPassage) { query, _ in
+                                    AskAppsMenu(selection: .search(query: query))
                                 }
                                 .navigationTitle("Search Transcripts")
                             } else {
@@ -124,9 +130,9 @@ struct KeeperLibraryTab: View {
         case .today:
             if let store = media.transcripts {
                 TodayView(store: store, onSelectPassage: openPassage, extraDays: { await KeeperAIState.noteDays($0) },
-                          extrasRevision: aiState.revision) { day in
-                    KeeperDayAccessory(day: day)
-                }
+                          extrasRevision: aiState.revision, listedDayAccessory: { listed in
+                    KeeperDayAccessory(listed: listed)
+                })
             } else {
                 transcriptsUnavailable
             }
@@ -171,7 +177,7 @@ private struct KeeperRecordingDetail: View {
                     Label(automation.problem ?? "Transcripts unavailable", systemImage: "exclamationmark.triangle")
                 }
             }
-            PrivateMarkSection(subject: .recording(recording.id))
+            PrivateMarkSection(subject: .recording(recording.id, pages: recording.archivePages))
             if transcripts != nil {
                 AskAppsSection(selection: .recording(recording.id))
             }
@@ -231,5 +237,12 @@ private struct KeeperTranscript: View {
 extension Recording {
     func transcriptDate(at offset: TimeInterval) -> Date {
         wallClockDate(atAudioOffset: min(max(0, offset), duration)) ?? start.addingTimeInterval(offset)
+    }
+}
+
+extension Recording {
+    /// The archive pages this recording is made of, for the Private marks.
+    var archivePages: RecordingPages {
+        RecordingPages(device: scope.device, session: scope.session, epoch: scope.epoch, first: firstIndex, last: lastIndex)
     }
 }

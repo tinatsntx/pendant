@@ -7,13 +7,16 @@ import PendantTranscripts
 /// The one `TranscriptStore` per process. The Today and Recordings tabs, the automatic transcription
 /// queue and the Shortcuts actions all share it, because the store must be the only writer of its
 /// folder (its own rule) and the Shortcuts actions run in the app's process.
+///
+/// The store names days in the iPhone's time zone and follows it when it changes, for display and for
+/// the days Shortcuts select. Privacy never depends on this: a day mark stores the absolute interval
+/// the owner saw (`PrivateDayMark`), and the check reads no zone.
 enum KeeperTranscripts {
     private static let lock = NSLock()
     nonisolated(unsafe) private static var opened: (path: String, store: TranscriptStore)?
-    /// The zone the open store names days in, which the screens show. A day is marked Private in this
-    /// zone, so the mark covers the hours the owner saw listed under that day.
-    nonisolated(unsafe) private static var storeZone: TimeZone?
     nonisolated(unsafe) private static var zoneObserver: (any NSObjectProtocol)?
+    /// The last zone-following run started. Runs are chained so two never move the store at once.
+    nonisolated(unsafe) private static var following: Task<Void, Never>?
 
     static var directory: URL? {
         (try? SyncJournalStore.defaultDirectory())?.appending(path: "Transcript Library", directoryHint: .isDirectory)
@@ -21,76 +24,98 @@ enum KeeperTranscripts {
 
     /// The store for `directory`, opened once. `prepare` runs before the first open only.
     static func store(at directory: URL, prepare: () throws -> Void) throws -> TranscriptStore {
-        lock.lock()
-        defer { lock.unlock() }
-        let path = directory.standardizedFileURL.path
-        if let opened, opened.path == path {
-            // The lock is held here, so compare directly rather than through `followIfZoneChanged`.
-            if let storeZone, storeZone.identifier != TimeZone.current.identifier {
-                Task { await followCurrentTimeZone() }
+        let (store, wasOpen) = try lock.withLock { () throws -> (TranscriptStore, Bool) in
+            let path = directory.standardizedFileURL.path
+            if let opened, opened.path == path { return (opened.store, true) }
+            try prepare()
+            let store = try TranscriptStore(directory: directory, timeZone: .current)
+            opened = (path, store)
+            if zoneObserver == nil {
+                zoneObserver = NotificationCenter.default.addObserver(forName: .NSSystemTimeZoneDidChange, object: nil, queue: nil) { _ in
+                    Task { await followCurrentTimeZone() }
+                }
             }
-            return opened.store
+            return (store, false)
         }
-        try prepare()
-        let zone = TimeZone.current
-        let store = try TranscriptStore(directory: directory, timeZone: zone)
-        opened = (path, store)
-        storeZone = zone
-        if zoneObserver == nil {
-            zoneObserver = NotificationCenter.default.addObserver(forName: .NSSystemTimeZoneDidChange, object: nil, queue: nil) { _ in
-                Task { await followCurrentTimeZone() }
-            }
-        }
+        // In case the change notification was missed.
+        if wasOpen { Task { await followCurrentTimeZone() } }
         return store
     }
 
     /// The store if the library exists. Never creates the folder: a Shortcut run before Keeper has
     /// transcribed anything finds no transcripts.
     static func existingStore() throws -> TranscriptStore? {
-        let current = lock.withLock { opened?.store }
-        if let current {
-            followIfZoneChanged()
+        if let current = lock.withLock({ opened?.store }) {
+            Task { await followCurrentTimeZone() }
             return current
         }
         guard let directory, FileManager.default.fileExists(atPath: directory.path) else { return nil }
         return try store(at: directory, prepare: {})
     }
 
-    /// Compares the store's zone with the iPhone's on each access, in case the change notification was
-    /// missed, and moves the store if they differ. Callers that select by day also await
-    /// `followCurrentTimeZone()` first.
-    private static func followIfZoneChanged() {
-        let stale = lock.withLock { storeZone.map { $0.identifier != TimeZone.current.identifier } ?? false }
-        if stale { Task { await followCurrentTimeZone() } }
-    }
-
-    /// The zone days are shown and selected in: the open store's, or the iPhone's before one is open.
-    static var displayZone: TimeZone {
-        lock.withLock { storeZone ?? .current }
-    }
-
-    /// Moves the open store to the iPhone's current zone, if it changed, so the days it lists, the
-    /// days Shortcuts select and the zone a new mark records all agree. Called when the system zone
-    /// changes and before each hand-off or Shortcuts run.
+    /// Moves the open store to the iPhone's current zone if it changed, after any run still going, so
+    /// the days it lists and the days Shortcuts select agree. Called when the system zone changes, when
+    /// the store is fetched, and before each hand-off or Shortcuts run. A failed move leaves the store
+    /// in its old zone (`TranscriptStore.setTimeZone`), and the next run tries again.
     static func followCurrentTimeZone() async {
+        let run: Task<Void, Never> = lock.withLock {
+            let previous = following
+            let next = Task {
+                await previous?.value
+                await followNow()
+            }
+            following = next
+            return next
+        }
+        await run.value
+    }
+
+    private static func followNow() async {
         guard let store = lock.withLock({ opened?.store }) else { return }
         NSTimeZone.resetSystemTimeZone()
         let zone = TimeZone.current
         guard await store.timeZone.identifier != zone.identifier else { return }
-        // If the change fails, the store still names days in its old zone; marks and selection follow it.
         try? await store.setTimeZone(zone)
-        let current = await store.timeZone
-        lock.withLock { storeZone = current }
     }
 }
 
-/// Recording spans for the Private marks, from the shared transcript store's saved JSON. They are
-/// absolute times, so the store's time zone plays no part. Until the store
-/// is open nothing is placed, so while any day is marked every recording counts as Private (§4.3).
-struct TranscriptStoreSpans: RecordingSpans {
-    func spans(of recordingIDs: Set<String>) async -> [String: DateInterval] {
-        guard let store = try? KeeperTranscripts.existingStore() else { return [:] }
-        return (try? await store.spans(for: recordingIDs)) ?? [:]
+/// The audio archive's recordings as of its last refresh (`KeeperMedia.update`), for the privacy
+/// check. Nil until the archive has been indexed in this run, and the check then falls back to the
+/// transcripts (`RecordingCoverageResolver`).
+enum KeeperArchiveRecordings {
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var current: [ArchivedRecording]?
+
+    static func publish(_ recordings: [ArchivedRecording]) {
+        lock.withLock { current = recordings }
+    }
+
+    static var recordings: [ArchivedRecording]? { lock.withLock { current } }
+}
+
+/// What each recording covers, for the Private marks: from the audio archive as last indexed, joined
+/// with what its saved transcript says, or from the transcript widened by an allowance when the archive
+/// cannot place it (`RecordingCoverageResolver`). Absolute times and page numbers only.
+struct KeeperRecordingCoverage: RecordingCoverageSource {
+    func coverage(of recordingIDs: Set<String>) async -> [String: RecordingCoverage] {
+        var transcripts: [String: TranscriptExtent] = [:]
+        if let store = try? KeeperTranscripts.existingStore() {
+            for id in recordingIDs {
+                guard let transcript = try? await store.transcript(for: id) else { continue }
+                transcripts[id] = TranscriptExtent(span: transcript.coveredSpan, lastPage: Self.lastPage(of: transcript))
+            }
+        }
+        return RecordingCoverageResolver.coverage(of: recordingIDs, archive: KeeperArchiveRecordings.recordings,
+                                                  transcripts: transcripts)
+    }
+
+    /// The last archive page a transcript was made from. Keeper writes the source revision as
+    /// `first:last:pageCount` (`KeeperAutoTranscription.input`).
+    static func lastPage(of transcript: Transcript) -> UInt32? {
+        guard let revision = transcript.sourceRevision?.revision else { return nil }
+        let parts = revision.split(separator: ":", omittingEmptySubsequences: false)
+        guard parts.count == 3 else { return nil }
+        return UInt32(parts[1])
     }
 }
 
@@ -164,25 +189,6 @@ struct KeeperTranscriptReader: TranscriptReading {
     }
 }
 
-/// What a hand-off is about.
-enum HandoffSelection: Sendable {
-    case day(String)
-    case recording(String)
-    case search(query: String, hits: [TranscriptSearchHit])
-
-    var title: String {
-        switch self {
-        case .day(let day): day
-        case .recording: "This recording"
-        case .search(let query, let hits): "\(hits.count) \(hits.count == 1 ? "result" : "results") for “\(query)”"
-        }
-    }
-
-    var offersDailyNote: Bool {
-        if case .day = self { true } else { false }
-    }
-}
-
 /// The Private marks and AI notes as the screens show them, kept in step with Assistant Library.
 /// `revision` changes after every change, including AI notes saved from Shortcuts, so Today reloads.
 @MainActor
@@ -196,7 +202,11 @@ final class KeeperAIState {
     /// Why the marks could not be read. Until fixed, every recording counts as Private.
     private(set) var marksProblem: String?
     private(set) var notesProblem: String?
-    var changeProblem: String?
+    /// Why a switch's last write failed, per switch ("d:" + day or "r:" + ID). Kept until a later write
+    /// for the same switch succeeds, so another change never hides it.
+    private(set) var markProblems: [String: String] = [:]
+    /// Why the last AI-note deletion failed.
+    private(set) var noteChangeProblem: String?
     private(set) var revision = 0
 
     init(services: AIServices?) {
@@ -210,15 +220,16 @@ final class KeeperAIState {
     private var reloading = false
     private var reloadAgain = false
     /// The last mark change started, so mark changes reach the file in the order the owner made them.
-    /// Marks have their own queue: a mark never waits behind an AI-notes write (up to 8 MB).
+    /// Marks have their own queue (and their own lock in Assistant Library), so a mark never waits
+    /// behind an AI-notes write of up to 8 MB.
     private var lastMarkChange: Task<Void, Never>?
     /// The last AI-notes change started.
     private var lastNoteChange: Task<Void, Never>?
-    /// What the owner last asked for, per day ("d:" + day) or recording ("r:" + ID), and the change
-    /// number that asked. The switches show it until a read made after that change has finished, so a
-    /// read that started earlier cannot flip a switch back.
+    /// What the owner last asked for, per switch, and the change number that asked. The switches show
+    /// it until a read made after that change has finished, so a read that started earlier cannot flip
+    /// a switch back.
     private var requested: [String: (value: Bool, change: Int)] = [:]
-    /// Numbers changes as they are made, and counts those whose write has finished.
+    /// Numbers mark changes as they are made, and counts those whose write has finished.
     private var changesMade = 0
     private var changesWritten = 0
 
@@ -272,7 +283,12 @@ final class KeeperAIState {
 
     private func apply(_ loaded: Loaded, written: Int) {
         requested = requested.filter { $0.value.change > written }
-        if let marks = loaded.marks { self.marks = marks }
+        if let marks = loaded.marks {
+            self.marks = marks
+            // A mark the file now holds no longer needs holding (`PendingPrivateMarks`), unless its
+            // switch's latest write had not finished when this read started.
+            services?.pendingMarks.settle(with: marks, waiting: Set(requested.keys))
+        }
         marksProblem = loaded.marksProblem
         if let notes = loaded.notes { self.notes = notes }
         notesProblem = loaded.notesProblem
@@ -280,28 +296,66 @@ final class KeeperAIState {
         revision += 1
     }
 
-    func isPrivate(day: String) -> Bool {
+    /// Whether the day as it is listed (`shown`, the interval its passages were grouped by) is Private:
+    /// a mark on that day name covers all of it, or a mark the owner made is still being written.
+    func isPrivate(day: String, shown: DateInterval?) -> Bool {
         if !marksLoaded || marksProblem != nil { return true }
-        return requested["d:" + day]?.value ?? marks.days.contains(day)
+        let key = Self.key(day: day)
+        if let asked = requested[key]?.value { return asked }
+        if services?.pendingMarks.isHeld(key: key) == true { return true }
+        guard let shown else { return marks.days.contains(day) }
+        return marks.covers(day: day, shown: shown)
     }
 
-    func isPrivate(recording id: String) -> Bool {
+    /// The zones the day is marked in other than as it is listed now, for the switch's footnote.
+    func otherZonesMarked(day: String, shown: DateInterval?) -> [String] {
+        guard let shown, marksLoaded, marksProblem == nil, !marks.covers(day: day, shown: shown) else { return [] }
+        return Set(marks.dayMarks.filter { $0.day == day }.map { $0.timeZone ?? "every time zone" }).sorted()
+    }
+
+    /// Whether a recording is Private: marked by its ID, or one of its pages is in a marked recording's
+    /// pages, or a mark the owner made is still being written.
+    func isPrivate(recording id: String, pages: RecordingPages?) -> Bool {
         if !marksLoaded || marksProblem != nil { return true }
-        return requested["r:" + id]?.value ?? marks.recordings.contains(id)
+        let key = Self.key(recording: id)
+        if let asked = requested[key]?.value { return asked }
+        if services?.pendingMarks.isHeld(key: key) == true { return true }
+        return marks.covers(recording: id, pages: pages)
     }
 
-    /// Marks or unmarks a day in the zone the day was listed in (`KeeperTranscripts.displayZone`), so
-    /// the mark covers the passages shown under it. A new mark counts for every export at once, before
-    /// its write lands (`PendingPrivateMarks`).
-    func setPrivate(_ value: Bool, day: String) {
-        let zone = KeeperTranscripts.displayZone
-        let mark = PrivateMarkSet(dayMarks: [PrivateDayMark(day: day, timeZone: zone.identifier)])
-        changeMark(key: "d:" + day, value: value, pending: value ? mark : nil) { try $0.setPrivate(value, day: day, timeZone: zone) }
+    func markProblem(day: String) -> String? { markProblems[Self.key(day: day)] }
+    func markProblem(recording id: String) -> String? { markProblems[Self.key(recording: id)] }
+
+    /// Marks or unmarks a day as it is listed: `shown` is the absolute interval its passages were
+    /// grouped by, from the day the screen read, and `timeZone` the zone it was listed in. The mark
+    /// covers exactly that interval. A new mark counts for every export at once, before its write
+    /// lands, and keeps counting if the write fails (`PendingPrivateMarks`).
+    func setPrivate(_ value: Bool, day: String, shown: DateInterval, timeZone: String) {
+        let key = Self.key(day: day)
+        let mark = PrivateMarkSet(dayMarks: [PrivateDayMark(day: day, timeZone: timeZone, shown: shown)])
+        changeMark(key: key, value: value, hold: value ? mark : nil) { library in
+            if value {
+                try library.setPrivate(true, day: day, shown: shown, timeZone: timeZone)
+            } else {
+                try library.unmarkDay(day)
+            }
+        }
     }
 
-    func setPrivate(_ value: Bool, recording id: String) {
-        let mark = PrivateMarkSet(recordings: [id])
-        changeMark(key: "r:" + id, value: value, pending: value ? mark : nil) { try $0.setPrivate(value, recording: id) }
+    /// Marks or unmarks a recording. `pages` are its archive pages now: a mark keeps its last page, so
+    /// it keeps covering them after Keeper regroups recordings, and unmarking also removes any other
+    /// recording's mark that covers them.
+    func setPrivate(_ value: Bool, recording id: String, pages: RecordingPages?) {
+        let key = Self.key(recording: id)
+        let lastPage = pages?.last
+        var mark = PrivateMarkSet(recordings: [id])
+        if let lastPage { mark.lastPages[id] = lastPage }
+        if !value, let current = pages ?? RecordingPages(recordingID: id) {
+            services?.pendingMarks.releaseRecordings(overlapping: current)
+        }
+        changeMark(key: key, value: value, hold: value ? mark : nil) { library in
+            try library.setPrivate(value, recording: id, lastPage: value ? lastPage : nil, pages: pages)
+        }
     }
 
     func deleteNote(_ id: String) {
@@ -309,7 +363,7 @@ final class KeeperAIState {
         let previous = lastNoteChange
         lastNoteChange = Task {
             await previous?.value
-            changeProblem = await Self.write({ try $0.deleteAINote(id: id) }, to: library)
+            noteChangeProblem = await Self.write({ try $0.deleteAINote(id: id) }, to: library)
             reload()
         }
     }
@@ -322,22 +376,29 @@ final class KeeperAIState {
         return phrase.isEmpty ? Array(Set(notes.map(\.day))) : AINoteRules.days(matching: phrase, in: notes)
     }
 
+    private static func key(day: String) -> String { "d:" + day }
+    private static func key(recording id: String) -> String { "r:" + id }
+
     /// Writes a mark change off the main actor, after any mark change still being written, then
-    /// reloads. A Private mark is held in `PendingPrivateMarks` from now until its write has finished.
-    private func changeMark(key: String, value: Bool, pending: PrivateMarkSet?,
+    /// reloads. Turning a switch on holds its mark in `PendingPrivateMarks` from now until a read of the
+    /// file shows it (or the owner turns the switch off); a failed write keeps the hold and the error.
+    /// Turning a switch off drops its hold at once: the owner asked for it.
+    private func changeMark(key: String, value: Bool, hold: PrivateMarkSet?,
                             _ edit: @escaping @Sendable (AssistantLibrary) throws -> Void) {
         guard let services else { return }
         let library = services.library
         changesMade += 1
         let number = changesMade
         requested[key] = (value, number)
-        let token = pending.map { services.pendingMarks.begin($0) }
+        if let hold {
+            services.pendingMarks.hold(hold, key: key)
+        } else {
+            services.pendingMarks.release(key: key)
+        }
         let previous = lastMarkChange
         lastMarkChange = Task {
             await previous?.value
-            changeProblem = await Self.write(edit, to: library)
-            // The file and the revision now hold the mark, or the write failed and says so.
-            if let token { services.pendingMarks.finish(token) }
+            markProblems[key] = await Self.write(edit, to: library)
             changesWritten = number
             reload()
         }
@@ -352,30 +413,20 @@ final class KeeperAIState {
         }
     }
 
-    /// Composes the text for a hand-off. Every passage goes through the shared source check.
+    /// Composes the text for a hand-off, reading the selection now (a search is run again). Every
+    /// passage goes through the shared source check.
     func compose(_ selection: HandoffSelection, question: String, includeDailyNote: Bool) async throws -> HandoffPayload {
         guard let services else { throw HandoffRefusal.nothingSelected }
         guard let store = try KeeperTranscripts.existingStore() else { throw HandoffRefusal.nothingSelected }
         await KeeperTranscripts.followCurrentTimeZone()
-        let reader = KeeperTranscriptReader(store: store)
-        let passages: [HandoffPassage]
-        var notes: [HandoffNote] = []
-        switch selection {
-        case .day(let day):
-            passages = try await reader.passages(onDay: day)
-            if includeDailyNote, let note = try await reader.dailyNote(onDay: day) { notes = [note] }
-        case .recording(let id):
-            passages = try await reader.passages(ofRecording: id)
-        case .search(_, let hits):
-            passages = try await reader.passages(for: hits)
-        }
-        return try await services.composer.compose(question: question, passages: passages, notes: notes)
+        let read = try await selection.read(from: KeeperTranscriptReader(store: store), marks: services.marks,
+                                            includeDailyNote: includeDailyNote)
+        return try await services.composer.compose(question: question, passages: read.passages, notes: read.notes)
     }
 
-    /// Whether a payload may leave now: composed under the settings revision that holds now, and none
-    /// of its recordings Private under the marks and transcripts as they stand now. A passage
-    /// transcribed on a marked day after the text was composed makes its recording Private without
-    /// moving the revision, so the sources are checked again (`HandoffComposer.isReleasable`).
+    /// Whether a payload may leave now: composed under the revision that holds now, and none of its
+    /// recordings Private under the marks and coverage as they stand now
+    /// (`HandoffComposer.isReleasable`).
     func isReleasable(_ payload: HandoffPayload) async -> Bool {
         guard let services else { return false }
         return await services.composer.isReleasable(payload)
