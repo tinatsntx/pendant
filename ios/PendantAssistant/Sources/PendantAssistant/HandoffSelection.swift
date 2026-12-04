@@ -47,16 +47,33 @@ public enum TranscriptSearch {
     /// How many hits are read to find them, since repeats and Private hits do not count.
     public static let scanLimit = 5_000
 
-    /// The first `limit` distinct passages matching a phrase that may leave, in hit order. The limit is
-    /// applied after repeats and Private passages are dropped, so they cannot use it up and hide a
-    /// passage that may leave. The composer checks the result again.
+    /// The first `limit` distinct passages matching a phrase that may leave, in hit order. The search
+    /// and the reading of each match's passages happen in one step (`TranscriptReading.searchMatches`),
+    /// and a match whose passages no longer hold every word of the phrase (its transcript changed since
+    /// it was indexed) is dropped. The limit is applied after repeats and Private passages are dropped,
+    /// so they cannot use it up and hide a passage that may leave. The composer checks the result again.
     public static func eligiblePassages(_ phrase: String, reader: any TranscriptReading,
                                         marks: any PrivacyMarks) async throws -> [HandoffPassage] {
         let trimmed = phrase.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return [] }
-        let found = HandoffComposer.distinct(try await reader.search(trimmed, limit: scanLimit))
+        let matches = try await reader.searchMatches(trimmed, limit: scanLimit)
+        let verified = matches.filter { contains(trimmed, in: $0.map(\.text).joined(separator: " ")) }
+        let found = HandoffComposer.distinct(verified.flatMap { $0 })
         let checked = await SourceCheck.filter(found.map { SourcedItem(sources: [$0.recordingID], value: $0) }, marks: marks)
         return Array(checked.allowed.prefix(limit).map(\.value))
+    }
+
+    /// Whether `text` holds every word of `phrase`, ignoring case and diacritics. Words are runs of
+    /// letters and digits, as the transcript index splits them.
+    public static func contains(_ phrase: String, in text: String) -> Bool {
+        let wanted = words(phrase)
+        guard !wanted.isEmpty else { return false }
+        return Set(wanted).isSubset(of: Set(words(text)))
+    }
+
+    static func words(_ text: String) -> [String] {
+        text.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: nil)
+            .split(whereSeparator: { !($0.isLetter || $0.isNumber) }).map(String.init)
     }
 }
 

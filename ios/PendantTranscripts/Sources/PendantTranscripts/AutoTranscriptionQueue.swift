@@ -19,14 +19,18 @@ public struct TranscriptionRecording: Sendable {
     let wallClockAt: (@Sendable (TimeInterval) -> Date)?
     /// The page clock's wall-clock bounds (`Recording.wallClockSpan`), saved with the transcript.
     let wallClockSpan: DateInterval?
+    /// The archive audio the recording is made of, saved with the transcript (`Transcript.sourceAudio`).
+    let sourceAudio: TranscriptAudioRange?
 
     public init(id: String, start: Date, duration: TimeInterval, revision: String, inICloudDrive: Bool = false,
-                wallClockAt: (@Sendable (TimeInterval) -> Date)? = nil, wallClockSpan: DateInterval? = nil) {
+                wallClockAt: (@Sendable (TimeInterval) -> Date)? = nil, wallClockSpan: DateInterval? = nil,
+                sourceAudio: TranscriptAudioRange? = nil) {
         self.id = id
         self.inICloudDrive = inICloudDrive
         self.source = RecordingRevision(start: start, duration: duration, revision: revision)
         self.wallClockAt = wallClockAt
         self.wallClockSpan = wallClockSpan
+        self.sourceAudio = sourceAudio
     }
 }
 

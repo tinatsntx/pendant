@@ -331,3 +331,120 @@ func temporaryDirectory() throws -> URL {
     #expect(try await losAngeles.transcript(for: "trip")?.coveredSpan == fromChicago)
     #expect(fromChicago == DateInterval(start: start, end: start.addingTimeInterval(30)))
 }
+
+/// Gemini round 4, 6: a time-zone change that fails (a transcript file that cannot be read) keeps the
+/// old zone, formatters and projection stamp: once the file is fixed, the store names days and writes
+/// its stamp in the old zone, and a later call can still move it.
+@Test func aFailedTimeZoneChangeKeepsTheOldZone() async throws {
+    let directory = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let chicago = try #require(TimeZone(identifier: "America/Chicago"))
+    let losAngeles = try #require(TimeZone(identifier: "America/Los_Angeles"))
+    let store = try TranscriptStore(directory: directory, timeZone: chicago)
+    let start = try #require(ISO8601DateFormatter().date(from: "2026-12-02T06:15:00Z"))
+    try await store.save(Transcript(recordingID: "trip", recordingStart: start, segments: [
+        TranscriptSegment(startOffset: 0, endOffset: 30, text: "Late words."),
+    ], engine: .speechAnalyzer, localeIdentifier: "en_US"))
+    let bad = directory.appending(path: "recordings/unreadable.json")
+    try Data("not json".utf8).write(to: bad)
+    await #expect(throws: (any Error).self) { try await store.setTimeZone(losAngeles) }
+    #expect(await store.timeZone.identifier == "America/Chicago")
+    try FileManager.default.removeItem(at: bad)
+    try await expectChicagoListing(store, directory: directory)
+    try await store.setTimeZone(losAngeles)
+    #expect(try await store.transcriptDay("2026-12-01").passages.map(\.text) == ["Late words."])
+}
+
+/// The same for a change that is cancelled before its rebuild finishes.
+@Test func aCancelledTimeZoneChangeKeepsTheOldZone() async throws {
+    let directory = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let chicago = try #require(TimeZone(identifier: "America/Chicago"))
+    let losAngeles = try #require(TimeZone(identifier: "America/Los_Angeles"))
+    let store = try TranscriptStore(directory: directory, timeZone: chicago)
+    let start = try #require(ISO8601DateFormatter().date(from: "2026-12-02T06:15:00Z"))
+    try await store.save(Transcript(recordingID: "trip", recordingStart: start, segments: [
+        TranscriptSegment(startOffset: 0, endOffset: 30, text: "Late words."),
+    ], engine: .speechAnalyzer, localeIdentifier: "en_US"))
+    let change = Task {
+        while !Task.isCancelled { await Task.yield() }
+        try await store.setTimeZone(losAngeles)
+    }
+    change.cancel()
+    await #expect(throws: CancellationError.self) { try await change.value }
+    #expect(await store.timeZone.identifier == "America/Chicago")
+    try await expectChicagoListing(store, directory: directory)
+}
+
+private func expectChicagoListing(_ store: TranscriptStore, directory: URL) async throws {
+    let iso = ISO8601DateFormatter()
+    let day = try await store.transcriptDay("2026-12-02")
+    #expect(day.passages.map(\.text) == ["Late words."])
+    #expect(day.timeZoneIdentifier == "America/Chicago")
+    let dayStart = try #require(iso.date(from: "2026-12-02T06:00:00Z"))
+    let dayEnd = try #require(iso.date(from: "2026-12-03T06:00:00Z"))
+    #expect(day.shown == DateInterval(start: dayStart, end: dayEnd))
+    #expect(try await store.transcriptDay("2026-12-01").passages.isEmpty)
+    let stamp = try Data(contentsOf: directory.appending(path: ".transcript-projections"))
+    #expect(String(decoding: stamp, as: UTF8.self) == "3 America/Chicago")
+}
+
+/// Codex round 4, 6: one actor call searches and reads each match's segments from the saved
+/// transcript, so a retranscribed recording is quoted as it is now, never by old offsets.
+@Test func searchMatchesReadTheTranscriptAsItIsNow() async throws {
+    let directory = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let store = try TranscriptStore(directory: directory, timeZone: .gmt)
+    let start = try #require(ISO8601DateFormatter().date(from: "2026-12-01T12:00:00Z"))
+    try await store.save(Transcript(recordingID: "dev:1:e1:0:0", recordingStart: start, segments: [
+        TranscriptSegment(startOffset: 0, endOffset: 5, text: "Synthetic lantern at the old offset."),
+        TranscriptSegment(startOffset: 5, endOffset: 9, text: "Something else."),
+    ], engine: .speechAnalyzer, localeIdentifier: "en_US"))
+    let first = try await store.searchMatches("lantern")
+    #expect(first.map { $0.segments.map(\.text) } == [["Synthetic lantern at the old offset."]])
+    try await store.save(Transcript(recordingID: "dev:1:e1:0:0", recordingStart: start, segments: [
+        TranscriptSegment(startOffset: 0, endOffset: 4, text: "Opening words."),
+        TranscriptSegment(startOffset: 40, endOffset: 48, text: "Synthetic lantern, retranscribed."),
+    ], engine: .speechAnalyzer, localeIdentifier: "en_US"))
+    let again = try await store.searchMatches("lantern")
+    #expect(again.count == 1)
+    #expect(again.first?.segments.map(\.startOffset) == [40])
+    #expect(again.first?.segments.map(\.text) == ["Synthetic lantern, retranscribed."])
+    #expect(again.first?.transcript.recordingID == "dev:1:e1:0:0")
+    #expect(try await store.searchMatches("old offset").isEmpty)
+}
+
+/// Codex round 4, F: every transcript keeps the archive audio it was made from, through a reopen.
+/// An older transcript without it gives what its ID and source revision say, its whole last page.
+@Test func aTranscriptKeepsItsSourceAudio() async throws {
+    let directory = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let store = try TranscriptStore(directory: directory, timeZone: .gmt)
+    let start = try #require(ISO8601DateFormatter().date(from: "2026-12-01T12:00:00Z"))
+    let audio = TranscriptAudioRange(device: "dev", session: 1, epoch: "e1", firstPage: 16, firstPacket: 37,
+                                     lastPage: 20, endPacket: 12)
+    let words = [TranscriptSegment(startOffset: 0, endOffset: 5, text: "Words.")]
+    try await store.save(Transcript(recordingID: "dev:1:e1:16:37", recordingStart: start, segments: words,
+                                    engine: .speechAnalyzer, localeIdentifier: "en_US"),
+                         sourceRevision: RecordingRevision(start: start, duration: 60, revision: "16:20:5"),
+                         wallClockAt: nil, sourceAudio: audio)
+    let reopened = try TranscriptStore(directory: directory, timeZone: .gmt)
+    #expect(try await reopened.transcript(for: "dev:1:e1:16:37")?.sourceAudio == audio)
+    #expect(try await reopened.transcript(for: "dev:1:e1:16:37")?.knownSourceAudio == audio)
+    // Saved without it: the ID's position, the revision's last page, no end packet.
+    try await store.save(Transcript(recordingID: "dev:1:e1:10:5", recordingStart: start, segments: words,
+                                    engine: .speechAnalyzer, localeIdentifier: "en_US"),
+                         sourceRevision: RecordingRevision(start: start, duration: 60, revision: "10:14:5"), wallClockAt: nil)
+    let older = try await store.transcript(for: "dev:1:e1:10:5")
+    #expect(older?.sourceAudio == nil)
+    #expect(older?.knownSourceAudio == TranscriptAudioRange(device: "dev", session: 1, epoch: "e1", firstPage: 10,
+                                                            firstPacket: 5, lastPage: 14, endPacket: nil))
+    // A revision that does not start at the ID's page, or no revision at all, says nothing.
+    try await store.save(Transcript(recordingID: "dev:1:e1:11:0", recordingStart: start, segments: words,
+                                    engine: .speechAnalyzer, localeIdentifier: "en_US"),
+                         sourceRevision: RecordingRevision(start: start, duration: 60, revision: "10:14:5"), wallClockAt: nil)
+    #expect(try await store.transcript(for: "dev:1:e1:11:0")?.knownSourceAudio == nil)
+    try await store.save(Transcript(recordingID: "dev:1:e1:12:0", recordingStart: start, segments: words,
+                                    engine: .speechAnalyzer, localeIdentifier: "en_US"))
+    #expect(try await store.transcript(for: "dev:1:e1:12:0")?.knownSourceAudio == nil)
+}

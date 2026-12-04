@@ -648,18 +648,19 @@ extension AssistantLibrary {
     /// Marks or unmarks a day (`yyyy-MM-dd`) as it is listed. `shown` is the absolute interval the
     /// day's passages were grouped by on the screen the owner used, and `timeZone` the zone it was
     /// listed in, kept for display. The mark covers exactly `shown`, wherever the iPhone is later.
-    /// Marking a day already marked with another interval adds this one; unmarking removes the day with
-    /// every interval. Bumps `settingsRevision` once the file is replaced.
+    /// Marking a day already marked with another interval adds this one; unmarking removes the marks
+    /// on that day name that cover `shown` (those that make its switch show on), and keeps marks made
+    /// as listed in another zone. Bumps `settingsRevision` once the file is replaced.
     public func setPrivate(_ isPrivate: Bool, day: String, shown: DateInterval, timeZone: String) throws {
         guard PrivateMarkSet.isDay(day) else { throw AssistantLibraryError("\(day) is not a day Keeper can mark.") }
         guard PrivateMarkSet.isTimeZoneID(timeZone) else { throw AssistantLibraryError("This iPhone's time zone cannot be recorded with the mark.") }
         let mark = PrivateDayMark(day: day, timeZone: timeZone, shown: shown)
-        guard !isPrivate || mark.shown != nil else { throw AssistantLibraryError("\(day) cannot be marked with the hours it was listed with.") }
+        guard mark.shown != nil else { throw AssistantLibraryError("\(day) cannot be marked with the hours it was listed with.") }
         try updateMarks { marks in
             if isPrivate {
                 marks.dayMarks.insert(mark)
             } else {
-                marks.dayMarks = marks.dayMarks.filter { $0.day != day }
+                marks.unmarkDay(day, covering: shown)
             }
         }
     }
@@ -678,29 +679,26 @@ extension AssistantLibrary {
         try updateMarks { marks in marks.dayMarks = marks.dayMarks.filter { $0.day != day } }
     }
 
-    /// Marks or unmarks a recording by its Keeper ID. A mark keeps `lastPage`, the recording's last
-    /// archive page now, so it keeps covering those pages after Keeper regroups recordings. Unmarking
-    /// removes the ID's mark and every recording mark whose pages overlap `pages`, the recording's
-    /// pages now, since any of them would keep it Private. Bumps `settingsRevision` once the file is
-    /// replaced.
-    public func setPrivate(_ isPrivate: Bool, recording id: String, lastPage: UInt32? = nil, pages: RecordingPages? = nil) throws {
-        guard let own = RecordingPages(recordingID: id) else { throw AssistantLibraryError("That recording cannot be marked.") }
-        if let lastPage, lastPage < own.first { throw AssistantLibraryError("That recording cannot be marked.") }
+    /// Marks or unmarks a recording's audio: `range` is the recording the owner toggled, as Keeper groups
+    /// recordings now, from its first position to its last (`RecordingRange`). Marking adds it;
+    /// unmarking removes exactly it from every mark, so a mark that also covers other audio keeps it
+    /// (pages 10 to 20 become 10 to 15 when 16 to 20 is unmarked, and a page shared with a neighbour
+    /// split mid-page keeps the neighbour's packets). Bumps `settingsRevision` once the file is replaced.
+    public func setPrivate(_ isPrivate: Bool, range: RecordingRange) throws {
+        guard range.isValid else { throw AssistantLibraryError("That recording cannot be marked.") }
         try updateMarks { marks in
-            if isPrivate {
-                marks.recordings.insert(id)
-                if let lastPage { marks.lastPages[id] = max(lastPage, marks.lastPages[id] ?? lastPage) }
-            } else {
-                let current = pages ?? own
-                let covering = marks.recordings.filter { marked in
-                    RecordingPages(recordingID: marked, lastPage: marks.lastPages[marked])?.overlaps(current) ?? false
-                }
-                for marked in covering.union([id]) {
-                    marks.recordings.remove(marked)
-                    marks.lastPages[marked] = nil
-                }
-            }
+            if isPrivate { marks.mark(range) } else { marks.unmark(range) }
         }
+    }
+
+    /// Marks or unmarks a recording by its Keeper ID, from the position it names through the end of
+    /// `lastPage` (the end of its first page when nil).
+    public func setPrivate(_ isPrivate: Bool, recording id: String, lastPage: UInt32? = nil) throws {
+        let end = lastPage.map { PagePosition(page: $0, packet: PagePosition.endOfPage) }
+        guard let range = RecordingRange(recordingID: id, end: end) else {
+            throw AssistantLibraryError("That recording cannot be marked.")
+        }
+        try setPrivate(isPrivate, range: range)
     }
 
     private func updateMarks(_ change: (inout PrivateMarkSet) -> Void) throws {
@@ -735,7 +733,7 @@ extension AssistantLibrary {
         var recordings: [String]
     }
 
-    /// Schema 3: days with their listed interval, recordings with their last page.
+    /// Schema 3: days with their listed interval, recordings by ID with their last page.
     struct MarksFileV3: Codable {
         struct RecordingMark: Codable {
             var id: String
@@ -746,17 +744,42 @@ extension AssistantLibrary {
         var recordings: [RecordingMark]
     }
 
-    /// Always schema 3, sorted so the file is stable.
+    /// Schema 4: days with their listed interval, recordings as ranges of audio positions.
+    struct MarksFileV4: Codable {
+        var schema: Int
+        var days: [PrivateDayMark]
+        var recordings: [RecordingRange]
+    }
+
+    /// Always schema 4, sorted so the file is stable.
     static func encodeMarks(_ marks: PrivateMarkSet) throws -> Data {
         let days = marks.dayMarks.sorted {
             ($0.day, $0.timeZone ?? "", $0.start?.timeIntervalSinceReferenceDate ?? 0)
                 < ($1.day, $1.timeZone ?? "", $1.start?.timeIntervalSinceReferenceDate ?? 0)
         }
-        let recordings = marks.recordings.sorted().map { MarksFileV3.RecordingMark(id: $0, lastPage: marks.lastPages[$0]) }
-        let file = MarksFileV3(schema: PrivateMarkSet.schema, days: days, recordings: recordings)
+        let recordings = marks.recordingRanges.sorted { ($0.device, $0.session, $0.epoch, $0.start) < ($1.device, $1.session, $1.epoch, $1.start) }
+        let file = MarksFileV4(schema: PrivateMarkSet.schema, days: days, recordings: recordings)
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys, .prettyPrinted]
         return try encoder.encode(file)
+    }
+
+    /// The audio an older file's recording mark covers: from the position its ID names through the end
+    /// of its last page, or through the end of its session when the last page was not stored. Nil for
+    /// an ID Keeper does not write, which makes the whole file unreadable.
+    private static func olderMark(_ id: String, lastPage: UInt32?) -> RecordingRange? {
+        guard let first = RecordingRange(recordingID: id) else { return nil }
+        guard let lastPage else { return first.throughEndOfSession }
+        return RecordingRange(recordingID: id, end: PagePosition(page: lastPage, packet: PagePosition.endOfPage))
+    }
+
+    private static func olderMarks(_ marks: [(String, UInt32?)]) throws -> [RecordingRange] {
+        guard Set(marks.map(\.0)).count == marks.count else { throw AssistantLibraryError("A recording is listed twice.") }
+        let pages = marks.compactMap { olderMark($0.0, lastPage: $0.1) }
+        guard pages.count == marks.count else {
+            throw AssistantLibraryError("The Private marks hold a day, time zone, interval, recording or page Keeper does not write.")
+        }
+        return pages
     }
 
     static func decodeMarks(_ data: Data) throws -> PrivateMarkSet {
@@ -770,20 +793,22 @@ extension AssistantLibrary {
             case 1:
                 let file = try JSONDecoder().decode(MarksFileV1.self, from: data)
                 // No zone was stored: each day covers that date in every zone (`PrivateDayMark`).
-                marks = PrivateMarkSet(days: Set(file.days), recordings: Set(file.recordings))
+                marks = PrivateMarkSet(days: Set(file.days), recordingRanges: try olderMarks(file.recordings.map { ($0, nil) }))
             case 2:
                 let file = try JSONDecoder().decode(MarksFileV2.self, from: data)
                 guard file.days.allSatisfy({ $0.start == nil && $0.end == nil }) else {
                     throw AssistantLibraryError("A schema 2 file holds no day intervals.")
                 }
-                marks = PrivateMarkSet(dayMarks: Set(file.days), recordings: Set(file.recordings))
-            case PrivateMarkSet.schema:
+                marks = PrivateMarkSet(dayMarks: Set(file.days), recordingRanges: try olderMarks(file.recordings.map { ($0, nil) }))
+            case 3:
                 let file = try JSONDecoder().decode(MarksFileV3.self, from: data)
-                let ids = file.recordings.map(\.id)
-                guard Set(ids).count == ids.count else { throw AssistantLibraryError("A recording is listed twice.") }
-                var lastPages: [String: UInt32] = [:]
-                for mark in file.recordings { if let last = mark.lastPage { lastPages[mark.id] = last } }
-                marks = PrivateMarkSet(dayMarks: Set(file.days), recordings: Set(ids), lastPages: lastPages)
+                marks = PrivateMarkSet(dayMarks: Set(file.days), recordingRanges: try olderMarks(file.recordings.map { ($0.id, $0.lastPage) }))
+            case PrivateMarkSet.schema:
+                let file = try JSONDecoder().decode(MarksFileV4.self, from: data)
+                guard file.recordings.allSatisfy(\.isValid) else {
+                    throw AssistantLibraryError("The Private marks hold a day, time zone, interval, recording or page Keeper does not write.")
+                }
+                marks = PrivateMarkSet(dayMarks: Set(file.days), recordingRanges: file.recordings)
             default:
                 throw AssistantLibraryError("Schema \(schema) is not supported. This build reads schemas 1 to \(PrivateMarkSet.schema).")
             }

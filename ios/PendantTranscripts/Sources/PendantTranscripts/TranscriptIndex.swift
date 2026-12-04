@@ -1,5 +1,12 @@
 import Foundation
 
+/// One search match with the transcript it is in and the segments it covers, read together
+/// (`TranscriptStore.searchMatches`).
+public struct TranscriptSearchMatch: Sendable {
+    public let transcript: Transcript
+    public let segments: [TranscriptSegment]
+}
+
 public struct TranscriptSearchHit: Equatable, Sendable {
     public let recordingID: String
     /// The start offset of the segment the match starts in.

@@ -7,6 +7,9 @@ import PendantModels
 import PendantTranscripts
 import PendantTranscriptsUI
 import SwiftUI
+#if canImport(UIKit)
+import UIKit
+#endif
 
 @MainActor
 @Observable
@@ -25,7 +28,12 @@ final class KeeperMedia: ArchiveConsumer {
         index = try RecordingIndex(archive: library.archive, derivedRoot: audio)
         transcriptDirectory = support.appending(path: "Transcript Library", directoryHint: .isDirectory)
         library.addConsumer(self)
+        Self.active = self
     }
+
+    /// The media for the open archive, if any, so a hand-off or Shortcut can bring the privacy index up
+    /// to date (`ensurePrivacyIndex`).
+    private(set) weak static var active: KeeperMedia?
 
     func openTranscriptStore() throws -> TranscriptStore {
         if let transcripts { return transcripts }
@@ -42,16 +50,65 @@ final class KeeperMedia: ArchiveConsumer {
     }
 
     func archiveDidChange(archive: KeeperArchive) {
+        // At once: until a scan that starts after this change publishes, exports are refused while a
+        // day is marked.
+        AIServices.shared?.archiveIndex.archiveDidChange()
         refreshID += 1
     }
 
     func update(_ snapshot: RecordingIndex.Snapshot) {
         recordings = Dictionary(uniqueKeysWithValues: snapshot.recordings.map { ($0.id, $0) })
         hasIndexed = true
-        // The privacy check reads each recording's pages and span from the archive as it stands now.
-        KeeperArchiveRecordings.publish(snapshot.recordings.map {
-            ArchivedRecording(id: $0.id, pages: $0.archivePages, span: $0.wallClockSpan)
+    }
+
+    /// Call before a scan of the archive starts. Returns what to do when it ends: with its snapshot,
+    /// which updates the lists and publishes each page's wall-clock span to the privacy index under the
+    /// scan's number, or with nil when it failed or was cancelled, which leaves the privacy index not
+    /// current. A snapshot taken while the iPhone is locked, with pages it could not read, counts as
+    /// failed for the privacy index.
+    func beginScan() -> @MainActor (RecordingIndex.Snapshot?) -> Void {
+        let privacy = AIServices.shared?.archiveIndex
+        let scan = privacy?.beginScan()
+        return { [weak self] snapshot in
+            guard let snapshot else {
+                if let privacy, let scan { privacy.scanFailed(scan) }
+                return
+            }
+            self?.update(snapshot)
+            guard let privacy, let scan else { return }
+            #if canImport(UIKit)
+            if !UIApplication.shared.isProtectedDataAvailable, snapshot.issues.contains(where: { $0.reason == .unreadablePage }) {
+                privacy.scanFailed(scan)
+                return
+            }
+            #endif
+            privacy.publish(Self.pageClock(snapshot), from: scan)
+        }
+    }
+
+    /// Every page's wall-clock span in a snapshot, for the privacy index.
+    nonisolated static func pageClock(_ snapshot: RecordingIndex.Snapshot) -> ArchivePageClock {
+        ArchivePageClock(pages: snapshot.recordings.flatMap { recording in
+            recording.pageSpans.map {
+                ArchivePageClock.Page(device: recording.scope.device, session: recording.scope.session,
+                                      epoch: recording.scope.epoch, page: $0.page, span: $0.span)
+            }
         })
+    }
+
+    /// Scans the archive now if the privacy index is not current, as automatic transcription does.
+    /// Read-only. Called before a hand-off or a Shortcut is composed or released while a day is marked.
+    static func ensurePrivacyIndex() async {
+        guard let media = active, AIServices.shared?.archiveIndex.current == nil else { return }
+        let finish = media.beginScan()
+        let index = media.index
+        let worker = Task.detached(priority: .userInitiated) { try index.refresh() }
+        do {
+            let snapshot = try await withTaskCancellationHandler { try await worker.value } onCancel: { worker.cancel() }
+            finish(snapshot)
+        } catch {
+            finish(nil)
+        }
     }
 
     func recording(id: String) -> Recording? { recordings[id] }
@@ -137,7 +194,7 @@ struct KeeperLibraryTab: View {
                 transcriptsUnavailable
             }
         case .recordings:
-            RecordingsView(index: media.index, refreshID: media.refreshID, onRefresh: media.update) { recording, index in
+            RecordingsView(index: media.index, refreshID: media.refreshID, beginRefresh: media.beginScan) { recording, index in
                 KeeperRecordingDetail(recording: recording, index: index, transcripts: media.transcripts)
             }
             .toolbar {
@@ -177,7 +234,7 @@ private struct KeeperRecordingDetail: View {
                     Label(automation.problem ?? "Transcripts unavailable", systemImage: "exclamationmark.triangle")
                 }
             }
-            PrivateMarkSection(subject: .recording(recording.id, pages: recording.archivePages))
+            PrivateMarkSection(subject: .recording(recording.id, range: recording.archiveRange))
             if transcripts != nil {
                 AskAppsSection(selection: .recording(recording.id))
             }
@@ -199,6 +256,7 @@ private struct KeeperTranscript: View {
                          sourceRevision: KeeperAutoTranscription.input(recording).source,
                          wallClockAt: { [recording] in recording.transcriptDate(at: $0) },
                          wallClockSpan: recording.wallClockSpan,
+                         sourceAudio: recording.sourceAudio,
                          onCommitted: automation.manualTranscriptSaved) {
             try await index.prepareDownload(recording)
             let export = Task.detached(priority: .userInitiated) { [index, recording] in
@@ -241,8 +299,19 @@ extension Recording {
 }
 
 extension Recording {
-    /// The archive pages this recording is made of, for the Private marks.
-    var archivePages: RecordingPages {
-        RecordingPages(device: scope.device, session: scope.session, epoch: scope.epoch, first: firstIndex, last: lastIndex)
+    /// This recording's audio in the archive, from its first position to just after its last packet,
+    /// for the Private marks. A recording split mid-page ends where the next one starts.
+    var archiveRange: RecordingRange? {
+        let range = RecordingRange(device: scope.device, session: scope.session, epoch: scope.epoch,
+                                   start: PagePosition(page: firstIndex, packet: UInt32(clamping: firstPacket)),
+                                   end: PagePosition(page: lastIndex, packet: UInt32(clamping: endPacket)))
+        return range.isValid ? range : nil
+    }
+
+    /// The same, saved with each transcript (`Transcript.sourceAudio`).
+    nonisolated var sourceAudio: TranscriptAudioRange {
+        TranscriptAudioRange(device: scope.device, session: scope.session, epoch: scope.epoch, firstPage: firstIndex,
+                             firstPacket: UInt32(clamping: firstPacket), lastPage: lastIndex,
+                             endPacket: UInt32(clamping: endPacket))
     }
 }

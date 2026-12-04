@@ -83,6 +83,9 @@ struct GetKeeperTranscriptsIntent: AppIntent {
         }
         // Days are selected in the zone the store names them in, after moving it to the current zone.
         await KeeperTranscripts.followCurrentTimeZone()
+        // While a day is marked, the check needs a current archive index. If Keeper has its archive open,
+        // check new recordings now; otherwise the action stops with "still checking".
+        if await services.marks.unavailable() != nil { await KeeperMedia.ensurePrivacyIndex() }
         let handlers = ShortcutHandlers(reader: KeeperTranscriptReader(store: store), composer: services.composer,
                                         timeZone: await store.timeZone)
         let prepared: ShortcutHandlers.PreparedTranscripts
@@ -99,6 +102,7 @@ struct GetKeeperTranscriptsIntent: AppIntent {
         }
         // The last check, at the moment of return: a mark made, or a passage transcribed on a marked
         // day, while the text was composed or the owner was asked, stops it here.
+        if await services.marks.unavailable() != nil { await KeeperMedia.ensurePrivacyIndex() }
         let text: String
         do {
             text = try await handlers.release(prepared)

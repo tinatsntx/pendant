@@ -13,8 +13,8 @@ struct PrivateMarkSection: View {
         /// A day as it is listed: `shown` is the absolute interval its passages were grouped by, in
         /// `timeZone`. A mark stores exactly that interval.
         case day(String, shown: DateInterval?, timeZone: String)
-        /// A recording with its archive pages now.
-        case recording(String, pages: RecordingPages?)
+        /// A recording with its audio's positions in the archive now. A mark stores exactly them.
+        case recording(String, range: RecordingRange?)
     }
     let subject: Subject
     @State private var state = KeeperAIState.shared
@@ -25,7 +25,8 @@ struct PrivateMarkSection: View {
                 switch subject {
                 case let .day(day, shown?, zone): state.setPrivate(value, day: day, shown: shown, timeZone: zone)
                 case .day: break
-                case let .recording(id, pages): state.setPrivate(value, recording: id, pages: pages)
+                case let .recording(_, range?): state.setPrivate(value, recording: range)
+                case .recording: break
                 }
             }))
             .disabled(state.marksProblem != nil || !state.marksLoaded || !canMark)
@@ -48,21 +49,23 @@ struct PrivateMarkSection: View {
     }
 
     private var canMark: Bool {
-        if case .day(_, nil, _) = subject { return false }
-        return true
+        switch subject {
+        case .day(_, nil, _), .recording(_, nil): return false
+        default: return true
+        }
     }
 
     private var markProblem: String? {
         switch subject {
-        case .day(let day, _, _): state.markProblem(day: day)
-        case .recording(let id, _): state.markProblem(recording: id)
+        case let .day(day, shown, _): state.markProblem(day: day, shown: shown)
+        case let .recording(_, range): state.markProblem(recording: range)
         }
     }
 
     private var isPrivate: Bool {
         switch subject {
         case let .day(day, shown, _): state.isPrivate(day: day, shown: shown)
-        case let .recording(id, pages): state.isPrivate(recording: id, pages: pages)
+        case let .recording(_, range): state.isPrivate(recording: range)
         }
     }
 }

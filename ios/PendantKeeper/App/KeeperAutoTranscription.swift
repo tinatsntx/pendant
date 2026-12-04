@@ -80,14 +80,24 @@ final class KeeperAutoTranscription {
 
     private func refresh() async throws -> RecordingIndex.Snapshot {
         let index = media.index
-        let snapshot = try await Self.background { try index.refresh() }
-        try Task.checkCancellation()
+        // Numbered before it reads, so an older scan never publishes over a newer one, and a failed or
+        // cancelled scan leaves the privacy index not current.
+        let finish = media.beginScan()
+        let snapshot: RecordingIndex.Snapshot
+        do {
+            snapshot = try await Self.background { try index.refresh() }
+            try Task.checkCancellation()
+        } catch {
+            finish(nil)
+            throw error
+        }
         // Closed, protected pages can look like a shorter recording while locked.
         if !UIApplication.shared.isProtectedDataAvailable,
            snapshot.issues.contains(where: { $0.reason == .unreadablePage }) {
+            finish(nil)
             throw CocoaError(.fileReadNoPermission)
         }
-        media.update(snapshot)
+        finish(snapshot)
         return snapshot
     }
 
@@ -96,7 +106,7 @@ final class KeeperAutoTranscription {
                                revision: "\(recording.firstIndex):\(recording.lastIndex):\(recording.pageCount)",
                                inICloudDrive: recording.inICloudDrive,
                                wallClockAt: { recording.transcriptDate(at: $0) },
-                               wallClockSpan: recording.wallClockSpan)
+                               wallClockSpan: recording.wallClockSpan, sourceAudio: recording.sourceAudio)
     }
 
     private nonisolated static func background<T: Sendable>(

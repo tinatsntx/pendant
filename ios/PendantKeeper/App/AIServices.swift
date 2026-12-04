@@ -31,6 +31,9 @@ final class AIServices: Sendable {
     let marks: StoredPrivacyMarks
     /// Private marks tapped but not yet written. Every privacy check counts them (§4.3).
     let pendingMarks: PendingPrivateMarks
+    /// Each archive page's wall-clock span from the newest finished scan, current only until the archive
+    /// changes. Day marks are judged by it; while it is not current, exports are refused (§4.3).
+    let archiveIndex: ArchivePageIndex
     #if KEEPER_AI_NETWORK
     let environment: TransportEnvironment
     #endif
@@ -45,15 +48,16 @@ final class AIServices: Sendable {
         ledger = UsageLedger(storage: library)
         activity = ActivityLog(storage: library)
         // The owner's Private marks (phase 2b), read as they stand at each check, with marks still being
-        // written (`PendingPrivateMarks`). A recording is Private when it is marked, when one of its
-        // archive pages is in a marked recording's pages, or when its coverage (from the audio archive,
-        // else its transcript plus an allowance) overlaps a marked day's stored interval. No time zone
-        // is read. The gate is bound to the persisted settings revision, the same one model lists are
+        // written (`PendingPrivateMarks`). A transcript is Private when its own source audio (archive
+        // positions) overlaps a marked recording's audio, or when its pages' wall-clock span, from the
+        // current archive index, overlaps a marked day's stored interval. No time zone is read. The gate is bound to the persisted settings revision, the same one model lists are
         // stamped with (`StoredPrivacyMarks.settingsRevision`); only hand-off text also moves with
         // marks still being written (`handoffRevision`).
         let pending = PendingPrivateMarks()
         pendingMarks = pending
-        marks = StoredPrivacyMarks(library: library, coverage: KeeperRecordingCoverage(), pending: pending)
+        let archive = ArchivePageIndex()
+        archiveIndex = archive
+        marks = StoredPrivacyMarks(library: library, transcripts: KeeperTranscriptSources(), archive: archive, pending: pending)
         gate = marks.outboundGate(policies: { library.loadFeatureSettings().policies })
         #if KEEPER_AI_NETWORK
         environment = TransportEnvironment(

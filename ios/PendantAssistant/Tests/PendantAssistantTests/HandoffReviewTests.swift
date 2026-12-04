@@ -67,17 +67,34 @@ private final class MarkingWhileRead: PrivacyMarks, @unchecked Sendable {
     }
 }
 
-/// Coverage a test can change, as the archive shows a recording growing.
-private final class SpansBox: RecordingCoverageSource, @unchecked Sendable {
+/// Saved transcripts' sources a test can change, as when a recording is transcribed again.
+private final class SourcesBox: TranscriptSourceReader, @unchecked Sendable {
     private let lock = NSLock()
-    private var value: [String: DateInterval]
-    init(_ value: [String: DateInterval]) { self.value = value }
-    func set(_ id: String, _ interval: DateInterval) {
-        lock.withLock { value[id] = interval }
+    private var value: [String: TranscriptSource]
+    init(_ value: [String: TranscriptSource]) { self.value = value }
+    func set(_ id: String, _ source: TranscriptSource) { lock.withLock { value[id] = source } }
+    func sources(of recordingIDs: Set<String>) async -> [String: TranscriptSource] {
+        lock.withLock { value.filter { recordingIDs.contains($0.key) } }
     }
-    func coverage(of recordingIDs: Set<String>) async -> [String: RecordingCoverage] {
-        lock.withLock { value.filter { recordingIDs.contains($0.key) }.mapValues { RecordingCoverage(span: $0) } }
-    }
+}
+
+/// Pages 0 up to `last` of `device`'s session 1, epoch e1, each `minutes` long from `base`.
+private func clock(_ device: String, last: UInt32, base: String, minutes: Double) -> ArchivePageClock {
+    let start = ISO8601DateFormatter().date(from: base)!
+    return ArchivePageClock(pages: (0...last).map { page in
+        ArchivePageClock.Page(device: device, session: 1, epoch: "e1", page: page,
+                              span: DateInterval(start: start.addingTimeInterval(Double(page) * minutes * 60), duration: minutes * 60))
+    })
+}
+
+/// Search matches as an index read them, some from a transcript changed since: a match whose text no
+/// longer holds the query is what `searchMatches` returns when offsets were read from an old index.
+private struct StaleMatches: TranscriptReading {
+    var matches: [[HandoffPassage]]
+    func passages(onDay day: String) async throws -> [HandoffPassage] { [] }
+    func dailyNote(onDay day: String) async throws -> HandoffNote? { nil }
+    func search(_ phrase: String, limit: Int) async throws -> [HandoffPassage] { matches.flatMap { $0 } }
+    func searchMatches(_ phrase: String, limit: Int) async throws -> [[HandoffPassage]] { matches }
 }
 
 /// Transcripts that are retranscribed between reads: each search returns the current text.
@@ -135,11 +152,11 @@ private let staleError = ShortcutError(
         let (library, support) = temporaryLibrary()
         defer { try? FileManager.default.removeItem(at: support) }
         let pending = PendingPrivateMarks()
-        let marks = StoredPrivacyMarks(library: library, coverage: SpansBox([:]), pending: pending)
+        let marks = StoredPrivacyMarks(library: library, transcripts: SourcesBox([:]), archive: ArchivePageIndex(), pending: pending)
         let composer = HandoffComposer(keeperMarks: marks, timeZone: utc)
         let before = try await composer.compose(question: nil, passages: day1Passages)
         #expect(before.text.contains("Lease talk"))
-        pending.hold(PrivateMarkSet(recordings: [rid("a")]), key: "r:" + rid("a"))
+        pending.hold(PrivateMarkSet(recordingRanges: [try #require(RecordingRange(recordingID: rid("a")))]), key: "r:" + rid("a"))
         #expect(!(await composer.isReleasable(before)))
         await #expect(throws: HandoffRefusal.stale) { try await composer.release(before) }
         let during = try await composer.compose(question: nil, passages: day1Passages)
@@ -176,19 +193,34 @@ private let staleError = ShortcutError(
         await #expect(throws: staleError) { try await handlers.release(prepared) }
     }
 
-    /// Item 4: automatic transcription adds a passage on a marked day to a recording in the preview.
-    /// The revision does not move, but the recording is now Private, so the text is not released.
+    /// Item 4: the recording in the preview grows past midnight onto a marked day and is transcribed
+    /// again. The revision does not move. While the archive index is out of date the text is refused
+    /// with "still checking"; once a new scan publishes, the recording is Private, so the text is not
+    /// released and composing again leaves it out.
     @Test func aRecordingThatBecamePrivateWithoutAMarkChangeIsNotReleased() async throws {
         let (library, support) = temporaryLibrary()
         defer { try? FileManager.default.removeItem(at: support) }
         try library.setPrivate(true, day: "2026-12-02", timeZone: utc)
-        let spans = SpansBox([rid("a"): span("2026-12-01T09:41:00Z", "2026-12-01T09:45:00Z")])
-        let marks = StoredPrivacyMarks(library: library, coverage: spans)
+        let a = try #require(RecordingRange(recordingID: rid("a")))
+        let sources = SourcesBox([rid("a"): TranscriptSource(range: a, endKnown: true, span: nil)])
+        let index = ArchivePageIndex()
+        index.publish(clock("a", last: 0, base: "2026-12-01T09:41:00Z", minutes: 4), from: index.beginScan())
+        let marks = StoredPrivacyMarks(library: library, transcripts: sources, archive: index)
         let composer = HandoffComposer(marks: marks, revision: { library.settingsRevision }, timeZone: utc)
         let payload = try await composer.compose(question: nil, passages: [passage("a", 0, "Open words.")])
         #expect(await composer.isReleasable(payload))
         let revision = library.settingsRevision
-        spans.set(rid("a"), span("2026-12-01T09:41:00Z", "2026-12-02T00:30:00Z"))
+        // A sync writes new pages: refused until a scan after it publishes.
+        index.archiveDidChange()
+        #expect(!(await composer.isReleasable(payload)))
+        await #expect(throws: HandoffRefusal.unavailable(StoredPrivacyMarks.stillChecking)) { try await composer.release(payload) }
+        await #expect(throws: HandoffRefusal.unavailable(StoredPrivacyMarks.stillChecking)) {
+            try await composer.compose(question: nil, passages: [passage("a", 0, "Open words.")])
+        }
+        #expect(HandoffRefusal.unavailable(StoredPrivacyMarks.stillChecking).message == StoredPrivacyMarks.stillChecking)
+        // The scan shows the recording ran to 00:30 on Dec 2, and it was transcribed again.
+        index.publish(clock("a", last: 9, base: "2026-12-01T23:00:00Z", minutes: 10), from: index.beginScan())
+        sources.set(rid("a"), TranscriptSource(range: .pages(device: "a", session: 1, epoch: "e1", first: 0, last: 9), endKnown: true, span: nil))
         #expect(library.settingsRevision == revision)
         #expect(!(await composer.isReleasable(payload)))
         // Composed again, the recording is left out.
@@ -196,11 +228,59 @@ private let staleError = ShortcutError(
             try await composer.compose(question: nil, passages: [passage("a", 0, "Open words.")])
         }
     }
+
+    /// Codex round 4, G: a Shortcut started, or released, while the archive index is out of date and a
+    /// day is marked stops with the "still checking" message and returns nothing.
+    @Test func aShortcutStopsWhileTheArchiveIsBeingChecked() async throws {
+        let (library, support) = temporaryLibrary()
+        defer { try? FileManager.default.removeItem(at: support) }
+        let ids = Dictionary(uniqueKeysWithValues: ["a", "p"].map { name in
+            (rid(name), TranscriptSource(range: RecordingRange(recordingID: rid(name))!, endKnown: true, span: nil))
+        })
+        let pageClock = ArchivePageClock(pages: ["a", "p"].map {
+            ArchivePageClock.Page(device: $0, session: 1, epoch: "e1", page: 0, span: span("2026-12-01T09:41:00Z", "2026-12-01T09:42:00Z"))
+        })
+        let index = ArchivePageIndex()
+        index.publish(pageClock, from: index.beginScan())
+        let marks = StoredPrivacyMarks(library: library, transcripts: SourcesBox(ids), archive: index)
+        try library.setPrivate(true, day: "2026-12-03", timeZone: utc)
+        let handlers = ShortcutHandlers(reader: Transcripts(byDay: ["2026-12-01": day1Passages]),
+                                        composer: HandoffComposer(keeperMarks: marks, timeZone: utc), timeZone: utc)
+        let prepared = try await handlers.prepareTranscripts(.today, now: morning)
+        #expect(prepared.payload.text.contains("Lease talk"))
+        index.archiveDidChange()
+        let stillChecking = ShortcutError(StoredPrivacyMarks.stillChecking)
+        await #expect(throws: stillChecking) { try await handlers.release(prepared) }
+        await #expect(throws: stillChecking) { try await handlers.prepareTranscripts(.today, now: morning) }
+        // A scan that started after the change publishes: the shortcut runs again.
+        index.publish(pageClock, from: index.beginScan())
+        let again = try await handlers.prepareTranscripts(.today, now: morning)
+        #expect(try await handlers.release(again) == again.payload.text)
+    }
 }
 
 /// Codex round 3, P2-7: a search hand-off keeps its query, not its hits. Composed again after the
 /// transcript changed, it runs the query again and quotes the text as it is now.
 @Suite struct SearchHandoffTests {
+    /// Codex round 4, 6: the search and the reading of each match's passages happen in one call, and a
+    /// match whose passages no longer hold the query (the transcript changed after it was indexed) is
+    /// dropped, so a hand-off never quotes text the query did not find.
+    @Test func aMatchWhoseTextNoLongerHoldsTheQueryIsDropped() async throws {
+        let reader = StaleMatches(matches: [
+            [passage("a", 0, "Synthetic Lantern, near the café.")],
+            [passage("b", 0, "Retranscribed: nothing about it now.")],
+            [passage("c", 0, "The lan"), passage("c", 5, "tern spans two segments.")],
+            [passage("d", 0, "Lanterns are not the word.")],
+        ])
+        let found = try await TranscriptSearch.eligiblePassages("lantern", reader: reader, marks: FixedPrivacyMarks(privateIDs: []))
+        #expect(found.map(\.recordingID) == [rid("a")])
+        // Words, case and diacritics, as the index splits them.
+        #expect(TranscriptSearch.contains("CAFE lantern", in: "Synthetic Lantern, near the café."))
+        #expect(TranscriptSearch.contains("near   the", in: "the café, near"))
+        #expect(!TranscriptSearch.contains("lantern", in: "lanterns"))
+        #expect(!TranscriptSearch.contains("  ", in: "anything"))
+    }
+
     @Test func aSearchIsRunAgainEveryTimeTheTextIsComposed() async throws {
         let reader = ChangingTranscripts([passage("a", 0, "Synthetic lantern at the old offset."),
                                           passage("b", 40, "Nothing to see.")])

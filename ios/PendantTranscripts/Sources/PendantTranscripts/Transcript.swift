@@ -17,6 +17,10 @@ public struct Transcript: Codable, Equatable, Sendable {
     /// page clock (`Recording.wallClockSpan`), so gaps between pages are included. Absent from older
     /// transcripts and from saves that did not supply it.
     public internal(set) var wallClockBounds: DateInterval?
+    /// The archive audio this transcript was made from (`TranscriptAudioRange`). Keeper saves it with
+    /// every transcript of a recording; older transcripts have none, and `knownSourceAudio` then reads
+    /// what it can from the recording ID and `sourceRevision`.
+    public internal(set) var sourceAudio: TranscriptAudioRange?
 
     public init(
         recordingID: String,
@@ -85,11 +89,50 @@ public struct Transcript: Codable, Equatable, Sendable {
         return DateInterval(start: earliest, end: latest)
     }
 
+    /// The archive audio this transcript was made from: `sourceAudio` when saved, else the recording ID's
+    /// start with the last page from `sourceRevision` (`first:last:pageCount`, as Keeper writes it) and
+    /// no end packet, so the whole last page counts. Nil when neither says where the audio ends.
+    public var knownSourceAudio: TranscriptAudioRange? {
+        if let sourceAudio { return sourceAudio }
+        let id = recordingID.split(separator: ":", omittingEmptySubsequences: false)
+        guard id.count == 5, let session = UInt32(id[1]), let firstPage = UInt32(id[3]), let firstPacket = UInt32(id[4]),
+              let revision = sourceRevision?.revision.split(separator: ":", omittingEmptySubsequences: false),
+              revision.count == 3, UInt32(revision[0]) == firstPage, let lastPage = UInt32(revision[1]), lastPage >= firstPage
+        else { return nil }
+        return TranscriptAudioRange(device: String(id[0]), session: session, epoch: String(id[2]), firstPage: firstPage,
+                                    firstPacket: firstPacket, lastPage: lastPage, endPacket: nil)
+    }
+
     /// The segments a search hit's match covers, from the segment it starts in to the one it ends in.
     /// A phrase can run across a segment boundary, so the starting segment alone may not hold all of it.
     public func segments(for hit: TranscriptSearchHit) -> [TranscriptSegment] {
         let last = max(hit.offsetSeconds, hit.endOffsetSeconds)
         return segments.filter { $0.startOffset >= hit.offsetSeconds && $0.startOffset <= last }
+    }
+}
+
+/// Where a transcript's audio sits in the archive: one device session and epoch, from a first position
+/// (page, packet) to a last page and the packet just after its last one. Positions never change when
+/// recordings are regrouped, so Keeper's Private marks judge a transcript by them.
+public struct TranscriptAudioRange: Codable, Equatable, Sendable {
+    public let device: String
+    public let session: UInt32
+    public let epoch: String
+    public let firstPage: UInt32
+    public let firstPacket: UInt32
+    public let lastPage: UInt32
+    /// The packet just after the last one on `lastPage`. Nil when not known: the whole page counts.
+    public let endPacket: UInt32?
+
+    public init(device: String, session: UInt32, epoch: String, firstPage: UInt32, firstPacket: UInt32,
+                lastPage: UInt32, endPacket: UInt32?) {
+        self.device = device
+        self.session = session
+        self.epoch = epoch
+        self.firstPage = firstPage
+        self.firstPacket = firstPacket
+        self.lastPage = lastPage
+        self.endPacket = endPacket
     }
 }
 

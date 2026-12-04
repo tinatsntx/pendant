@@ -109,6 +109,9 @@ public enum HandoffRefusal: Error, Sendable, Equatable {
     /// A Private mark or a recording's transcript changed after the text was composed, so it may now
     /// hold Private text. It was not released.
     case stale
+    /// The marks cannot judge recordings now, such as while Keeper is still checking new recordings
+    /// against the Private days (`PrivacyMarks.unavailable`). Nothing was composed or released.
+    case unavailable(String)
 
     public var message: String {
         switch self {
@@ -118,6 +121,7 @@ public enum HandoffRefusal: Error, Sendable, Equatable {
                 : "All \(count) selected items are Private, so they stay on this iPhone."
         case .tooLarge: "The selected text is larger than Keeper hands off at once. Choose less."
         case .stale: "Private marks or transcripts changed while Keeper prepared the text, so it was not sent. Try again."
+        case .unavailable(let reason): reason
         }
     }
 }
@@ -147,6 +151,7 @@ public struct HandoffComposer: Sendable {
     public func compose(question: String?, passages: [HandoffPassage], notes: [HandoffNote] = []) async throws(HandoffRefusal) -> HandoffPayload {
         // Read first: a mark change while the marks are read leaves the payload stale, never current.
         let revision = revision()
+        if let reason = await marks.unavailable() { throw .unavailable(reason) }
         let usable = Self.distinct(passages.filter { !Self.flatten($0.text).isEmpty })
         let usableNotes = notes.filter { !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
         guard !usable.isEmpty || !usableNotes.isEmpty else { throw .nothingSelected }
@@ -200,6 +205,7 @@ public struct HandoffComposer: Sendable {
     /// Shortcuts action returns.
     public func isReleasable(_ payload: HandoffPayload) async -> Bool {
         guard revision() == payload.revision, !payload.sourceRecordingIDs.isEmpty else { return false }
+        guard await marks.unavailable() == nil else { return false }
         let privateIDs = await marks.privateRecordings(among: payload.sourceRecordingIDs)
         // A mark changed while they were read leaves the answer unreliable.
         return privateIDs.isEmpty && revision() == payload.revision
@@ -207,6 +213,7 @@ public struct HandoffComposer: Sendable {
 
     /// The payload's text, if it may still leave now (`isReleasable`); otherwise throws `.stale`.
     public func release(_ payload: HandoffPayload) async throws(HandoffRefusal) -> String {
+        if let reason = await marks.unavailable() { throw .unavailable(reason) }
         guard await isReleasable(payload) else { throw .stale }
         return payload.text
     }

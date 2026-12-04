@@ -2,10 +2,12 @@ import Foundation
 
 // The Private marks (docs/keeper-ai-design.md §4.3, phase 2b).
 //
-// The check compares stable inputs only: absolute times stored with each day mark, the archive's page
-// numbers stored with each recording mark, and each recording's coverage as the audio archive reports
-// it when the check runs. It never reads the iPhone's time zone, the transcript store's zone, or
-// anything a screen happens to show at that moment.
+// The check compares stable inputs only: absolute times stored with each day mark, archive positions
+// (page, packet) stored with each recording mark, and for each transcript the archive audio it was made
+// from and the wall-clock span of its pages in the current archive index. It never reads a time zone, never maps
+// a transcript to the recording that holds its ID now, and never uses an archive index that may be out
+// of date: when an answer is uncertain, the transcript counts as Private, and while a day is marked and
+// the index is not current, exports are refused.
 
 /// One Private day: the absolute stretch of time the owner saw listed under that day, with the day's
 /// name and time zone for display.
@@ -14,7 +16,8 @@ import Foundation
 /// turned the switch on, so the mark keeps covering exactly those hours wherever the iPhone is later.
 /// Older marks have no interval: a mark with a zone covers the day in that zone, and a mark with no
 /// zone (schema 1) or a zone this iPhone does not know covers the date in every zone in use, from
-/// 14 hours before its UTC start to 14 hours after its UTC end.
+/// 14 hours before its UTC start to 14 hours after its UTC end. A mark with no zone always covers every
+/// zone; a stored interval on such a mark makes the whole file unreadable.
 public struct PrivateDayMark: Codable, Sendable, Hashable {
     public var day: String
     /// A time zone identifier, such as `America/Chicago`.
@@ -48,10 +51,10 @@ public struct PrivateDayMark: Codable, Sendable, Hashable {
         return DateInterval(start: utc.start.addingTimeInterval(-widestOffset), end: utc.end.addingTimeInterval(widestOffset))
     }
 
-    /// The listed interval, if this mark has one that is usable.
+    /// The listed interval, if this mark has a zone and an interval that is usable.
     public var shown: DateInterval? {
-        guard let start, let end, start.timeIntervalSinceReferenceDate.isFinite, end.timeIntervalSinceReferenceDate.isFinite,
-              end > start, end.timeIntervalSince(start) <= Self.longestDay,
+        guard timeZone != nil, let start, let end, start.timeIntervalSinceReferenceDate.isFinite,
+              end.timeIntervalSinceReferenceDate.isFinite, end > start, end.timeIntervalSince(start) <= Self.longestDay,
               let every = Self.everyZone(day), start >= every.start, end <= every.end else { return nil }
         return DateInterval(start: start, end: end)
     }
@@ -67,11 +70,12 @@ public struct PrivateDayMark: Codable, Sendable, Hashable {
         return Self.everyZone(day)
     }
 
-    /// Whether the stored interval, if any, is well formed: both ends or neither, and a usable interval.
+    /// Whether the stored interval, if any, is well formed: both ends or neither, a usable interval,
+    /// and only on a mark with a zone.
     var hasValidInterval: Bool {
         switch (start, end) {
         case (nil, nil): true
-        case (.some, .some): shown != nil
+        case (.some, .some): timeZone != nil && shown != nil
         default: false
         }
     }
@@ -93,118 +97,220 @@ public struct PrivateDayMark: Codable, Sendable, Hashable {
     }
 }
 
-/// A run of archive pages in one device session: what a recording is made of. Keeper's recording IDs
-/// (`PendantAudio.Recording.id`, `device:session:epoch:page:packet`) name the first page, and the
-/// archive knows the last. Pages, unlike IDs, survive regrouping: when a missing page arrives and two
-/// recordings become one under the first one's ID, the pages of both are still the same pages.
-public struct RecordingPages: Hashable, Sendable {
+/// A point in one device session's audio: an archive page and a packet within it. Keeper's recording
+/// IDs (`PendantAudio.Recording.id`, `device:session:epoch:page:packet`) name the position a recording
+/// starts at; a recording longer than an hour is split mid-page, so two recordings can share a page and
+/// only the packet tells them apart.
+public struct PagePosition: Codable, Hashable, Comparable, Sendable {
+    public var page: UInt32
+    public var packet: UInt32
+
+    /// A packet number after every packet of a page: `(page, endOfPage)` ends a range with the whole page.
+    public static let endOfPage = UInt32.max
+
+    public init(page: UInt32, packet: UInt32) {
+        self.page = page
+        self.packet = packet
+    }
+
+    public static func < (lhs: PagePosition, rhs: PagePosition) -> Bool {
+        (lhs.page, lhs.packet) < (rhs.page, rhs.packet)
+    }
+
+    /// The end of a page as the start of the next, which is the same boundary. The last page keeps its end.
+    var canonical: PagePosition {
+        packet == Self.endOfPage && page != .max ? PagePosition(page: page + 1, packet: 0) : self
+    }
+}
+
+/// A stretch of audio in one device session and sequence epoch, from `start` up to but not including
+/// `end`: what a recording or a transcript is made of. Positions, unlike IDs and recording boundaries,
+/// never change when Keeper regroups recordings, so the marks and the check use positions only. A
+/// range whose end packet was not recorded ends with its whole last page (`PagePosition.endOfPage`),
+/// which can only cover more.
+public struct RecordingRange: Codable, Hashable, Sendable {
     public let device: String
     public let session: UInt32
     public let epoch: String
-    public let first: UInt32
-    public let last: UInt32
+    public let start: PagePosition
+    public let end: PagePosition
 
-    public init(device: String, session: UInt32, epoch: String, first: UInt32, last: UInt32) {
+    /// The end of a page and the start of the next are the same boundary; both are kept as the start
+    /// of the next page, so the same audio is always the same range.
+    public init(device: String, session: UInt32, epoch: String, start: PagePosition, end: PagePosition) {
         self.device = device
         self.session = session
         self.epoch = epoch
-        self.first = min(first, last)
-        self.last = max(first, last)
+        self.start = start.canonical
+        self.end = end.canonical
     }
 
-    /// The pages a recording ID names: its first page, through `lastPage` when known. Nil for an ID
-    /// that is not a Keeper recording ID.
-    public init?(recordingID id: String, lastPage: UInt32? = nil) {
+    private enum CodingKeys: String, CodingKey { case device, session, epoch, start, end }
+
+    public init(from decoder: any Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(device: try values.decode(String.self, forKey: .device), session: try values.decode(UInt32.self, forKey: .session),
+                  epoch: try values.decode(String.self, forKey: .epoch), start: try values.decode(PagePosition.self, forKey: .start),
+                  end: try values.decode(PagePosition.self, forKey: .end))
+    }
+
+    /// Whole pages, from the start of `first` to the end of `last`.
+    public static func pages(device: String, session: UInt32, epoch: String, first: UInt32, last: UInt32) -> RecordingRange {
+        RecordingRange(device: device, session: session, epoch: epoch, start: PagePosition(page: first, packet: 0),
+                       end: PagePosition(page: last, packet: PagePosition.endOfPage))
+    }
+
+    /// From the position a recording ID names to `end`, or to the end of its first page when `end` is
+    /// nil. Nil for an ID that is not a Keeper recording ID, or an end before the start.
+    public init?(recordingID id: String, end: PagePosition? = nil) {
         guard PrivateMarkSet.isRecordingID(id) else { return nil }
         let parts = id.split(separator: ":", omittingEmptySubsequences: false)
-        guard let session = UInt32(parts[1]), let first = UInt32(parts[3]) else { return nil }
-        self.init(device: String(parts[0]), session: session, epoch: String(parts[2]), first: first, last: max(first, lastPage ?? first))
+        guard let session = UInt32(parts[1]), let page = UInt32(parts[3]), let packet = UInt32(parts[4]) else { return nil }
+        let start = PagePosition(page: page, packet: packet)
+        let end = end ?? PagePosition(page: page, packet: PagePosition.endOfPage)
+        guard start < end else { return nil }
+        self.init(device: String(parts[0]), session: session, epoch: String(parts[2]), start: start, end: end)
     }
 
-    public func sameScope(_ other: RecordingPages) -> Bool {
+    /// The same start through the end of the session: what a mark or transcript whose end is not known
+    /// may cover.
+    public var throughEndOfSession: RecordingRange {
+        RecordingRange(device: device, session: session, epoch: epoch, start: start,
+                       end: PagePosition(page: .max, packet: PagePosition.endOfPage))
+    }
+
+    /// The first and last pages holding any of this range's audio.
+    public var firstPage: UInt32 { start.page }
+    public var lastPage: UInt32 { end.packet == 0 && end.page > start.page ? end.page - 1 : end.page }
+
+    public func sameScope(_ other: RecordingRange) -> Bool {
         device == other.device && session == other.session && epoch == other.epoch
     }
 
-    public func overlaps(_ other: RecordingPages) -> Bool {
-        sameScope(other) && first <= other.last && other.first <= last
+    public func overlaps(_ other: RecordingRange) -> Bool {
+        sameScope(other) && start < other.end && other.start < end
     }
 
-    public func contains(_ page: UInt32, of scope: RecordingPages) -> Bool {
-        sameScope(scope) && first <= page && page <= last
+    public func contains(_ other: RecordingRange) -> Bool {
+        sameScope(other) && start <= other.start && other.end <= end
     }
 
-    /// Both runs as one, from the first page of either to the last. Only for runs in the same scope.
-    public func union(_ other: RecordingPages) -> RecordingPages {
-        RecordingPages(device: device, session: session, epoch: epoch, first: min(first, other.first), last: max(last, other.last))
+    /// This range without `other`'s audio: nothing, one range, or two either side of it.
+    public func subtracting(_ other: RecordingRange) -> [RecordingRange] {
+        guard overlaps(other) else { return [self] }
+        var parts: [RecordingRange] = []
+        if start < other.start {
+            parts.append(RecordingRange(device: device, session: session, epoch: epoch, start: start, end: other.start))
+        }
+        if other.end < end {
+            parts.append(RecordingRange(device: device, session: session, epoch: epoch, start: other.end, end: end))
+        }
+        return parts
+    }
+
+    /// Whether the device and epoch are names Keeper writes (`PageScope`) and the range is not empty.
+    public var isValid: Bool {
+        func isName(_ part: String) -> Bool {
+            !part.isEmpty && part.utf8.count <= 80 && part.utf8.allSatisfy {
+                (65...90).contains($0) || (97...122).contains($0) || (48...57).contains($0) || $0 == 45
+            }
+        }
+        return isName(device) && isName(epoch) && start < end
+    }
+
+    var scopeKey: String { "\(device):\(session):\(epoch)" }
+
+    /// The same audio as the fewest ranges: overlapping or touching ranges in one scope are joined.
+    public static func merged(_ ranges: some Sequence<RecordingRange>) -> Set<RecordingRange> {
+        var result: Set<RecordingRange> = []
+        for (_, scoped) in Dictionary(grouping: ranges, by: \.scopeKey) {
+            let sorted = scoped.sorted { ($0.start, $0.end) < ($1.start, $1.end) }
+            var current = sorted[0]
+            for range in sorted.dropFirst() {
+                if range.start <= current.end {
+                    current = RecordingRange(device: current.device, session: current.session, epoch: current.epoch,
+                                             start: current.start, end: max(current.end, range.end))
+                } else {
+                    result.insert(current)
+                    current = range
+                }
+            }
+            result.insert(current)
+        }
+        return result
     }
 }
 
 /// The owner's Private marks on days and recordings.
 ///
 /// Stored in `Assistant Library/private-marks.json`, which is backed up with the rest of the folder.
-/// A day mark keeps the interval it was listed with (`PrivateDayMark`). A recording mark is the
-/// recording's Keeper ID with the last archive page it had when marked (`lastPages`), so the mark keeps
-/// covering those pages after Keeper regroups recordings. Changing a mark bumps
-/// `AssistantLibrary.settingsRevision`, so a gate decision or a hand-off composed before the change is
-/// no longer current.
+/// A day mark keeps the interval it was listed with (`PrivateDayMark`). A recording mark is the page
+/// range of the recording the owner marked (`recordingRanges`, kept as the fewest runs), so it covers the
+/// same audio however Keeper groups recordings later. Turning a recording off removes only that
+/// recording's pages. Changing a mark bumps `AssistantLibrary.settingsRevision`.
 public struct PrivateMarkSet: Sendable, Equatable {
-    /// Schema 3 stores each day with its listed interval and each recording with its last page.
-    /// Schema 1 (bare day names) and schema 2 (days with zones) files are still read.
-    public static let schema = 3
+    /// Schema 4 stores recording marks as position ranges. Schemas 1 to 3 are still read.
+    public static let schema = 4
     public var dayMarks: Set<PrivateDayMark>
-    /// Marked recording IDs.
-    public var recordings: Set<String>
-    /// The last archive page of a marked recording when it was marked. Absent for marks from older files.
-    public var lastPages: [String: UInt32]
+    /// Marked audio, as the fewest ranges.
+    public private(set) var recordingRanges: Set<RecordingRange>
 
-    public init(dayMarks: Set<PrivateDayMark> = [], recordings: Set<String> = [], lastPages: [String: UInt32] = [:]) {
+    public init(dayMarks: Set<PrivateDayMark> = [], recordingRanges: [RecordingRange] = []) {
         self.dayMarks = dayMarks
-        self.recordings = recordings
-        self.lastPages = lastPages
+        self.recordingRanges = RecordingRange.merged(recordingRanges)
     }
 
     /// Days with no zone, as a schema 1 file holds them.
-    public init(days: Set<String>, recordings: Set<String> = []) {
-        self.init(dayMarks: Set(days.map { PrivateDayMark(day: $0, timeZone: nil) }), recordings: recordings)
+    public init(days: Set<String>, recordingRanges: [RecordingRange] = []) {
+        self.init(dayMarks: Set(days.map { PrivateDayMark(day: $0, timeZone: nil) }), recordingRanges: recordingRanges)
     }
 
     /// The marked day names, whatever interval each was marked with.
     public var days: Set<String> { Set(dayMarks.map(\.day)) }
 
-    public var isEmpty: Bool { dayMarks.isEmpty && recordings.isEmpty }
+    public var isEmpty: Bool { dayMarks.isEmpty && recordingRanges.isEmpty }
 
-    /// Adds every mark of `other`. A recording marked in both keeps the later last page.
+    /// Adds every mark of `other`.
     public mutating func formUnion(_ other: PrivateMarkSet) {
         dayMarks.formUnion(other.dayMarks)
-        recordings.formUnion(other.recordings)
-        lastPages.merge(other.lastPages) { max($0, $1) }
+        recordingRanges = RecordingRange.merged(recordingRanges.union(other.recordingRanges))
     }
 
-    /// Whether this set already holds every mark of `other`: each day mark, and each recording with at
-    /// least the pages `other` gives it.
+    /// Marks a recording's audio.
+    public mutating func mark(_ range: RecordingRange) {
+        recordingRanges = RecordingRange.merged(recordingRanges.union([range]))
+    }
+
+    /// Removes exactly this audio from every recording mark; the rest stays marked, a shared page included.
+    public mutating func unmark(_ range: RecordingRange) {
+        recordingRanges = RecordingRange.merged(recordingRanges.flatMap { $0.subtracting(range) })
+    }
+
+    /// Whether this set already holds every mark of `other`: each day mark, and all of each range.
     public func contains(_ other: PrivateMarkSet) -> Bool {
-        other.dayMarks.isSubset(of: dayMarks) && other.recordings.isSubset(of: recordings)
-            && other.lastPages.allSatisfy { id, last in (lastPages[id] ?? 0) >= last }
+        other.dayMarks.isSubset(of: dayMarks)
+            && other.recordingRanges.allSatisfy { run in recordingRanges.contains { $0.contains(run) } }
     }
 
-    /// The pages each recording mark covers: from its ID's first page to its stored last page.
-    public var markedPages: [RecordingPages] {
-        recordings.compactMap { RecordingPages(recordingID: $0, lastPage: lastPages[$0]) }
-    }
-
-    /// Whether the day as it is listed now (`shown`) is wholly covered by a mark on that day name. The
+    /// Whether the day as it is listed (`shown`) is wholly covered by a mark on that day name. The
     /// Private switch shows this, so it is on exactly when the listed hours are covered.
     public func covers(day: String, shown: DateInterval) -> Bool {
-        dayMarks.contains { $0.day == day && ($0.covered.map { $0.start <= shown.start && shown.end <= $0.end } ?? true) }
+        dayMarks.contains { Self.mark($0, onDay: day, covers: shown) }
     }
 
-    /// Whether a recording is marked: by its ID, or because one of its pages is in a marked recording's
-    /// pages. The Private switch shows this.
-    public func covers(recording id: String, pages: RecordingPages?) -> Bool {
-        if recordings.contains(id) { return true }
-        let own = pages ?? RecordingPages(recordingID: id)
-        guard let own else { return true }
-        return markedPages.contains { $0.overlaps(own) }
+    /// Removes the marks on a day name that cover the day as listed (`shown`): the marks that make its
+    /// switch show on. Marks on the same name made as listed in another zone stay.
+    public mutating func unmarkDay(_ day: String, covering shown: DateInterval) {
+        dayMarks = dayMarks.filter { !Self.mark($0, onDay: day, covers: shown) }
+    }
+
+    static func mark(_ mark: PrivateDayMark, onDay day: String, covers shown: DateInterval) -> Bool {
+        mark.day == day && (mark.covered.map { $0.start <= shown.start && shown.end <= $0.end } ?? true)
+    }
+
+    /// Whether any marked audio lies in `range`.
+    public func covers(range: RecordingRange) -> Bool {
+        recordingRanges.contains { $0.overlaps(range) }
     }
 
     /// Whether a day name is one Keeper writes: four, two and two ASCII digits naming a real date.
@@ -218,8 +324,8 @@ public struct PrivateMarkSet: Sendable, Equatable {
     /// Whether an ID has the form Keeper gives every recording (`PendantAudio.Recording.id`):
     /// `device:session:epoch:page:packet`, where the device and epoch are 1 to 80 ASCII letters, digits
     /// or hyphens (`PageScope`), the session and page are unsigned 32-bit numbers, and the packet offset
-    /// is a non-negative number, all written without signs, spaces or leading zeros. Anything else, a
-    /// trailing space included, names no recording, so a mark on it would protect nothing.
+    /// is an unsigned 32-bit number, all written without signs, spaces or leading zeros. Anything else, a
+    /// trailing space included, names no recording.
     public static func isRecordingID(_ id: String) -> Bool {
         guard id.utf8.count <= 512 else { return false }
         let parts = id.split(separator: ":", omittingEmptySubsequences: false)
@@ -234,7 +340,7 @@ public struct PrivateMarkSet: Sendable, Equatable {
             return String(value) == part
         }
         return isName(parts[0]) && isCanonical(parts[1], as: UInt32.self) && isName(parts[2])
-            && isCanonical(parts[3], as: UInt32.self) && isCanonical(parts[4], as: Int.self)
+            && isCanonical(parts[3], as: UInt32.self) && isCanonical(parts[4], as: UInt32.self)
     }
 
     /// Whether a stored zone name has the shape of a time zone identifier: 1 to 64 ASCII letters,
@@ -245,13 +351,10 @@ public struct PrivateMarkSet: Sendable, Equatable {
             && id.unicodeScalars.allSatisfy { $0.isASCII && (CharacterSet.alphanumerics.contains($0) || "/_+-".unicodeScalars.contains($0)) }
     }
 
-    /// Whether every day, zone, interval, recording and last page passes the rules the write API applies.
+    /// Whether every day, zone, interval and range passes the rules the write API applies.
     public var isValid: Bool {
         dayMarks.allSatisfy { Self.isDay($0.day) && ($0.timeZone.map(Self.isTimeZoneID) ?? true) && $0.hasValidInterval }
-            && recordings.allSatisfy(Self.isRecordingID)
-            && lastPages.allSatisfy { id, last in
-                recordings.contains(id) && (RecordingPages(recordingID: id).map { last >= $0.first } ?? false)
-            }
+            && recordingRanges.allSatisfy(\.isValid)
     }
 
     /// Every stretch of time the day marks cover. Nil when a mark cannot be read, which callers treat
@@ -266,123 +369,166 @@ public struct PrivateMarkSet: Sendable, Equatable {
     }
 }
 
-/// What a recording covers when the check runs: every wall-clock instant its audio may map to, and the
-/// archive pages it is made of. Either may be unknown.
-public struct RecordingCoverage: Sendable, Equatable {
+/// What a saved transcript says about its source: the archive audio it was made from
+/// (`Transcript.knownSourceAudio`) and the span of its own times (`Transcript.coveredSpan`).
+public struct TranscriptSource: Sendable, Equatable {
+    /// The audio the transcript was made from. When `endKnown` is false, only its start is known.
+    public var range: RecordingRange
+    /// False for a transcript saved without its last page. Such a transcript counts as covering
+    /// everything after its start in its session.
+    public var endKnown: Bool
     public var span: DateInterval?
-    public var pages: RecordingPages?
 
-    public init(span: DateInterval?, pages: RecordingPages? = nil) {
+    public init(range: RecordingRange, endKnown: Bool, span: DateInterval?) {
+        self.range = range
+        self.endKnown = endKnown
         self.span = span
-        self.pages = pages
+    }
+
+    /// What the ID alone says, for a transcript that cannot be read: its start, end unknown.
+    public static func unknown(_ id: String) -> TranscriptSource? {
+        RecordingRange(recordingID: id).map { TranscriptSource(range: $0, endKnown: false, span: nil) }
     }
 }
 
-/// Answers what each recording covers now. Keeper's answer comes from the audio archive, falling back
-/// to the transcript library (`RecordingCoverageResolver`). A recording left out of the answer counts
-/// as Private whenever any day is marked.
-public protocol RecordingCoverageSource: Sendable {
-    func coverage(of recordingIDs: Set<String>) async -> [String: RecordingCoverage]
+/// Reads what each saved transcript says about its source. Keeper's answer comes from the transcript
+/// library. A transcript left out of the answer is judged by its ID alone (`TranscriptSource.unknown`).
+public protocol TranscriptSourceReader: Sendable {
+    func sources(of recordingIDs: Set<String>) async -> [String: TranscriptSource]
 }
 
 /// A fixed answer, for tests and previews.
-public struct FixedRecordingCoverage: RecordingCoverageSource {
-    public var coverage: [String: RecordingCoverage]
-    public init(coverage: [String: RecordingCoverage]) { self.coverage = coverage }
-    /// Spans only, with each recording's pages taken from its ID.
-    public init(_ spans: [String: DateInterval]) {
-        coverage = spans.reduce(into: [:]) { $0[$1.key] = RecordingCoverage(span: $1.value) }
-    }
-    public func coverage(of recordingIDs: Set<String>) async -> [String: RecordingCoverage] {
-        coverage.filter { recordingIDs.contains($0.key) }
+public struct FixedTranscriptSources: TranscriptSourceReader {
+    public var sources: [String: TranscriptSource]
+    public init(_ sources: [String: TranscriptSource]) { self.sources = sources }
+    public func sources(of recordingIDs: Set<String>) async -> [String: TranscriptSource] {
+        sources.filter { recordingIDs.contains($0.key) }
     }
 }
 
-/// One recording as the audio archive lists it now: its ID, its pages, and the wall-clock span of its
-/// audio from the page clock (`Recording.wallClockSpan`), gaps between pages included.
-public struct ArchivedRecording: Sendable, Equatable {
-    public var id: String
-    public var pages: RecordingPages
-    public var span: DateInterval
+/// The wall-clock span of each archive page, from one scan of the archive (`Recording.pageSpans`).
+public struct ArchivePageClock: Sendable {
+    public struct Page: Sendable, Equatable {
+        public var device: String
+        public var session: UInt32
+        public var epoch: String
+        public var page: UInt32
+        public var span: DateInterval
 
-    public init(id: String, pages: RecordingPages, span: DateInterval) {
-        self.id = id
-        self.pages = pages
-        self.span = span
+        public init(device: String, session: UInt32, epoch: String, page: UInt32, span: DateInterval) {
+            self.device = device
+            self.session = session
+            self.epoch = epoch
+            self.page = page
+            self.span = span
+        }
+    }
+
+    private struct Entry: Sendable {
+        var page: UInt32
+        var span: DateInterval
+    }
+
+    private var byScope: [String: [Entry]] = [:]
+
+    public init(pages: [Page]) {
+        for page in pages {
+            byScope["\(page.device):\(page.session):\(page.epoch)", default: []].append(Entry(page: page.page, span: page.span))
+        }
+        for key in byScope.keys { byScope[key]?.sort { $0.page < $1.page } }
+    }
+
+    /// The span of every page holding audio of `range`, from the earliest start to the latest end. Nil unless the run's
+    /// first and last pages are both in the archive: a transcript's pages were all present when it was
+    /// made, so a missing end page means this scan cannot place it.
+    public func span(of range: RecordingRange) -> DateInterval? {
+        let first = range.firstPage
+        let last = range.lastPage
+        guard let entries = byScope[range.scopeKey], !entries.isEmpty else { return nil }
+        var low = 0
+        var high = entries.count
+        while low < high {
+            let middle = (low + high) / 2
+            if entries[middle].page < first { low = middle + 1 } else { high = middle }
+        }
+        guard low < entries.count, entries[low].page == first else { return nil }
+        var start = entries[low].span.start
+        var end = entries[low].span.end
+        var lastSeen = entries[low].page
+        var index = low
+        while index < entries.count, entries[index].page <= last {
+            start = min(start, entries[index].span.start)
+            end = max(end, entries[index].span.end)
+            lastSeen = entries[index].page
+            index += 1
+        }
+        guard lastSeen == last else { return nil }
+        return DateInterval(start: start, end: end)
     }
 }
 
-/// What a saved transcript says about the audio it came from: the span of its own times
-/// (`Transcript.coveredSpan`) and the last archive page it was made from, when recorded.
-public struct TranscriptExtent: Sendable, Equatable {
-    public var span: DateInterval
-    public var lastPage: UInt32?
-
-    public init(span: DateInterval, lastPage: UInt32? = nil) {
-        self.span = span
-        self.lastPage = lastPage
-    }
-}
-
-/// Works out what each recording covers from the audio archive as it stands, with the transcript as a
-/// fallback. Pure, so the rules are tested without an archive.
+/// The archive's page clock as of the latest scan, and whether it is current.
 ///
-/// - A recording the archive lists covers its archive span and pages, joined with what its transcript
-///   says (a transcript made before pages vanished can name more).
-/// - An ID the archive no longer lists, because a missing page arrived and its recording was merged
-///   into an earlier one, takes the coverage of every recording now holding its first page.
-/// - When the archive is unavailable, or holds no page of the recording, the transcript's span is
-///   used with its end widened by `unknownAudioAllowance`: the audio may have run on past what the
-///   transcript knows (gaps between pages, growth after it was made). Its pages run from the ID's first
-///   page to the transcript's last page, or to the first page alone when that is not recorded.
-/// - With no archive entry and no transcript, the span is unknown and the pages are the ID's first page.
-public enum RecordingCoverageResolver {
-    /// How far past a transcript's last known instant a recording the archive cannot place may run.
-    public static let unknownAudioAllowance: TimeInterval = 24 * 3600
-
-    public static func coverage(of ids: Set<String>, archive: [ArchivedRecording]?,
-                                transcripts: [String: TranscriptExtent]) -> [String: RecordingCoverage] {
-        var byID: [String: ArchivedRecording] = [:]
-        var byScope: [String: [ArchivedRecording]] = [:]
-        for recording in archive ?? [] {
-            byID[recording.id] = recording
-            byScope[scopeKey(recording.pages), default: []].append(recording)
-        }
-        var result: [String: RecordingCoverage] = [:]
-        for id in ids {
-            guard let own = RecordingPages(recordingID: id, lastPage: transcripts[id]?.lastPage) else { continue }
-            let transcript = transcripts[id]
-            var current: [ArchivedRecording] = []
-            if let listed = byID[id] {
-                current = [listed]
-            } else {
-                current = (byScope[scopeKey(own)] ?? []).filter { $0.pages.contains(own.first, of: own) }
-            }
-            if current.isEmpty {
-                let span = transcript.map {
-                    DateInterval(start: $0.span.start, end: $0.span.end.addingTimeInterval(unknownAudioAllowance))
-                }
-                result[id] = RecordingCoverage(span: span, pages: own)
-                continue
-            }
-            var span = current[0].span
-            var pages = own
-            for recording in current {
-                span = join(span, recording.span)
-                pages = pages.union(recording.pages)
-            }
-            if let transcript { span = join(span, transcript.span) }
-            result[id] = RecordingCoverage(span: span, pages: pages)
-        }
-        return result
+/// Each scan takes a number when it starts (`beginScan`), so a scan that started earlier can never
+/// publish over one that started later. `archiveDidChange` marks the clock out of date at once; only a
+/// scan that started after the last change makes it current again. A scan that fails or is cancelled
+/// (`scanFailed`) drops any clock from an earlier scan, so a failure never leaves older data current.
+/// Until a first scan has published, and whenever the clock is out of date, `current` is nil.
+public final class ArchivePageIndex: @unchecked Sendable {
+    public struct Scan: Sendable, Equatable {
+        public let generation: UInt64
+        let changes: UInt64
     }
 
-    private static func scopeKey(_ pages: RecordingPages) -> String {
-        "\(pages.device):\(pages.session):\(pages.epoch)"
+    private let lock = NSLock()
+    private var scans: UInt64 = 0
+    private var changes: UInt64 = 0
+    private var published: (scan: Scan, clock: ArchivePageClock)?
+    /// Scans numbered up to here may no longer publish: a scan at least this new failed.
+    private var failedThrough: UInt64 = 0
+
+    public init() {}
+
+    /// Call before a scan reads the archive.
+    public func beginScan() -> Scan {
+        lock.withLock {
+            scans += 1
+            return Scan(generation: scans, changes: changes)
+        }
     }
 
-    private static func join(_ a: DateInterval, _ b: DateInterval) -> DateInterval {
-        DateInterval(start: min(a.start, b.start), end: max(a.end, b.end))
+    /// Call as soon as the archive is known to have changed.
+    public func archiveDidChange() {
+        lock.withLock { changes += 1 }
+    }
+
+    /// Publishes a scan's clock unless a scan that started later has already published. Returns
+    /// whether it was taken.
+    @discardableResult
+    public func publish(_ clock: ArchivePageClock, from scan: Scan) -> Bool {
+        lock.withLock {
+            if scan.generation <= failedThrough { return false }
+            if let published, published.scan.generation >= scan.generation { return false }
+            published = (scan, clock)
+            return true
+        }
+    }
+
+    /// Call when a scan failed or was cancelled. A clock from an earlier scan is dropped, and no scan
+    /// that started before this one may publish, so the index is not current until a later scan does.
+    public func scanFailed(_ scan: Scan) {
+        lock.withLock {
+            failedThrough = max(failedThrough, scan.generation)
+            if let published, published.scan.generation < scan.generation { self.published = nil }
+        }
+    }
+
+    /// The clock, if a scan has published and the archive has not changed since that scan started.
+    public var current: ArchivePageClock? {
+        lock.withLock {
+            guard let published, published.scan.changes == changes else { return nil }
+            return published.clock
+        }
     }
 }
 
@@ -390,20 +536,27 @@ public enum RecordingCoverageResolver {
 /// they stand at that moment (§4.3), together with any mark the owner has made whose write has not
 /// yet landed (`PendingPrivateMarks`).
 ///
-/// A recording is Private when its ID is marked; when any of its current pages is in a marked
-/// recording's pages; or when any day is marked and its coverage span overlaps a day mark's stretch,
-/// or its span is unknown. An ID that is not a Keeper recording ID counts as Private. A marks file
-/// that cannot be read makes every recording Private, so a damaged file never lets text out. Coverage
-/// is read on every call too, so a recording that grew past midnight, or merged with another, after a
-/// hand-off was composed is judged as it is when the hand-off is released. No time zone is read.
+/// A transcript is Private when its own source audio overlaps any marked range (when its end is not
+/// known: when any marked range in its session reaches its first position or later), or when any day
+/// is marked and the wall-clock span of its pages in the current archive index, joined with its own
+/// times, overlaps a day mark's stretch. Whenever that span cannot be known (no current index, pages
+/// the index does not hold, an unknown last page) and a day is marked, it is Private, and
+/// `unavailable` tells callers to refuse with a message. An ID that is not a Keeper recording ID counts
+/// as Private. A marks file that cannot be read makes every recording Private. No time zone is read.
 public struct StoredPrivacyMarks: PrivacyMarks {
     public let library: AssistantLibrary
-    public let coverage: any RecordingCoverageSource
+    public let transcripts: any TranscriptSourceReader
+    public let archive: ArchivePageIndex
     public let pending: PendingPrivateMarks
 
-    public init(library: AssistantLibrary, coverage: any RecordingCoverageSource, pending: PendingPrivateMarks = PendingPrivateMarks()) {
+    /// The refusal while the archive index is not current and a day is marked.
+    public static let stillChecking = "Keeper is still checking new recordings. Try again in a moment."
+
+    public init(library: AssistantLibrary, transcripts: any TranscriptSourceReader, archive: ArchivePageIndex,
+                pending: PendingPrivateMarks = PendingPrivateMarks()) {
         self.library = library
-        self.coverage = coverage
+        self.transcripts = transcripts
+        self.archive = archive
         self.pending = pending
     }
 
@@ -411,32 +564,43 @@ public struct StoredPrivacyMarks: PrivacyMarks {
         let invalid = ids.filter { !PrivateMarkSet.isRecordingID($0) }
         guard var marks = try? library.loadPrivateMarks() else { return ids }
         marks.formUnion(pending.snapshot)
-        let found = await Self.privateRecordings(among: ids.subtracting(invalid), marks: marks, coverage: coverage)
-        return found.union(invalid)
+        let valid = ids.subtracting(invalid)
+        guard !marks.isEmpty, !valid.isEmpty else { return invalid }
+        let sources = await transcripts.sources(of: valid)
+        return Self.privateRecordings(among: valid, marks: marks, sources: sources, clock: archive.current).union(invalid)
     }
 
-    static func privateRecordings(among ids: Set<String>, marks: PrivateMarkSet,
-                                  coverage source: any RecordingCoverageSource) async -> Set<String> {
-        var result = ids.intersection(marks.recordings)
-        let rest = ids.subtracting(result)
-        guard !rest.isEmpty, !(marks.dayMarks.isEmpty && marks.recordings.isEmpty) else { return result }
+    public func unavailable() async -> String? {
+        guard var marks = try? library.loadPrivateMarks() else { return nil }
+        marks.formUnion(pending.snapshot)
+        return !marks.dayMarks.isEmpty && archive.current == nil ? Self.stillChecking : nil
+    }
+
+    /// The check itself, on what was read. `clock` is nil when the archive index is not current.
+    public static func privateRecordings(among ids: Set<String>, marks: PrivateMarkSet, sources: [String: TranscriptSource],
+                                         clock: ArchivePageClock?) -> Set<String> {
+        guard !marks.isEmpty else { return [] }
         let covered = marks.coveredIntervals
-        let marked = marks.markedPages
-        let known = await source.coverage(of: rest)
-        for id in rest {
-            let coverage = known[id]
-            let own = RecordingPages(recordingID: id)
-            let pages = [coverage?.pages, own].compactMap { $0 }
-            if pages.contains(where: { page in marked.contains { $0.overlaps(page) } }) {
+        var result: Set<String> = []
+        for id in ids {
+            guard let source = sources[id] ?? TranscriptSource.unknown(id) else {
+                result.insert(id)
+                continue
+            }
+            let range = source.endKnown ? source.range : source.range.throughEndOfSession
+            if marks.covers(range: range) {
                 result.insert(id)
                 continue
             }
             guard !marks.dayMarks.isEmpty else { continue }
-            guard let covered, let span = coverage?.span else {
+            guard source.endKnown, let covered, let clock, var span = clock.span(of: source.range) else {
                 result.insert(id)
                 continue
             }
-            if covered.contains(where: { Self.overlaps(span, $0) }) { result.insert(id) }
+            if let own = source.span {
+                span = DateInterval(start: min(span.start, own.start), end: max(span.end, own.end))
+            }
+            if covered.contains(where: { overlaps(span, $0) }) { result.insert(id) }
         }
         return result
     }
@@ -460,18 +624,20 @@ public struct StoredPrivacyMarks: PrivacyMarks {
         { [library, pending] in library.settingsRevision &+ pending.generation }
     }
 
-    /// The outbound gate for these marks, bound to `settingsRevision`.
+    /// The outbound gate for these marks, bound to `settingsRevision`, with the generation of marks still
+    /// being written as its holds counter, so a decision taken before a Private tap is no longer current.
     public func outboundGate(policies: @escaping @Sendable () async -> [Feature: FeaturePolicy]) -> OutboundGate {
-        OutboundGate(policies: policies, marks: self, revision: settingsRevision)
+        OutboundGate(policies: policies, marks: self, revision: settingsRevision, holds: { [pending] in pending.generation })
     }
 }
 
-/// Private marks the owner has made that the marks file may not hold yet. A tap queues the write; until
-/// it lands, the file and the revision are unchanged. The app holds each new mark here, under a key for
-/// the switch it came from, at the moment of the tap. A hold stays until a read of the file shows it
-/// holds the mark (`settle`), or the owner turns the same switch off (`release`). A failed write keeps
-/// its hold, so the recording stays Private while the owner is shown the error. Only marking is held:
-/// a hold can only make more recordings Private, never fewer.
+/// Private marks the owner has made that the marks file may not hold. A tap queues the write; until it
+/// lands, the file and the revision are unchanged. The app holds each new mark here, under a key for
+/// the switch it came from, at the moment of the tap. A hold stays until a read of the file, started
+/// after that switch's write finished, shows the file holds the mark (`settle`), or the owner turns the
+/// switch off (`release`, `releaseDay`, `subtract`). A failed write keeps its hold for the rest of the
+/// process, so the recording stays Private while the owner is told the mark was not saved. Holds are
+/// never written anywhere: they end with the process. Only marking is held.
 public final class PendingPrivateMarks: @unchecked Sendable {
     private let lock = NSLock()
     private var entries: [String: PrivateMarkSet] = [:]
@@ -495,15 +661,33 @@ public final class PendingPrivateMarks: @unchecked Sendable {
         }
     }
 
-    /// Drops every held recording mark whose pages overlap `pages`: the owner turned off the switch of a
-    /// recording those marks would keep Private.
-    public func releaseRecordings(overlapping pages: RecordingPages) {
+    /// Drops every held mark on a day name that covers the day as listed (`shown`): the owner turned
+    /// that listing's switch off. Holds for the same name listed in another zone stay.
+    public func releaseDay(_ day: String, covering shown: DateInterval) {
         lock.withLock {
-            let before = entries.count
-            entries = entries.filter { _, held in
-                held.dayMarks.isEmpty == false || !held.markedPages.contains { $0.overlaps(pages) }
+            var changed = false
+            for (key, held) in entries where held.covers(day: day, shown: shown) {
+                var kept = held
+                kept.unmarkDay(day, covering: shown)
+                entries[key] = kept.isEmpty ? nil : kept
+                changed = true
             }
-            if entries.count != before { counter &+= 1 }
+            if changed { counter &+= 1 }
+        }
+    }
+
+    /// Removes exactly this audio from every held recording mark: the owner turned off the switch of
+    /// the recording made of it.
+    public func subtract(_ range: RecordingRange) {
+        lock.withLock {
+            var changed = false
+            for (key, held) in entries where held.covers(range: range) {
+                var kept = held
+                kept.unmark(range)
+                entries[key] = kept.isEmpty ? nil : kept
+                changed = true
+            }
+            if changed { counter &+= 1 }
         }
     }
 

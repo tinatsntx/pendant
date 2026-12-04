@@ -79,43 +79,29 @@ enum KeeperTranscripts {
     }
 }
 
-/// The audio archive's recordings as of its last refresh (`KeeperMedia.update`), for the privacy
-/// check. Nil until the archive has been indexed in this run, and the check then falls back to the
-/// transcripts (`RecordingCoverageResolver`).
-enum KeeperArchiveRecordings {
-    private static let lock = NSLock()
-    nonisolated(unsafe) private static var current: [ArchivedRecording]?
-
-    static func publish(_ recordings: [ArchivedRecording]) {
-        lock.withLock { current = recordings }
-    }
-
-    static var recordings: [ArchivedRecording]? { lock.withLock { current } }
-}
-
-/// What each recording covers, for the Private marks: from the audio archive as last indexed, joined
-/// with what its saved transcript says, or from the transcript widened by an allowance when the archive
-/// cannot place it (`RecordingCoverageResolver`). Absolute times and page numbers only.
-struct KeeperRecordingCoverage: RecordingCoverageSource {
-    func coverage(of recordingIDs: Set<String>) async -> [String: RecordingCoverage] {
-        var transcripts: [String: TranscriptExtent] = [:]
-        if let store = try? KeeperTranscripts.existingStore() {
-            for id in recordingIDs {
-                guard let transcript = try? await store.transcript(for: id) else { continue }
-                transcripts[id] = TranscriptExtent(span: transcript.coveredSpan, lastPage: Self.lastPage(of: transcript))
-            }
+/// What each saved transcript says about its source, for the Private marks: the archive audio it was
+/// made from (`Transcript.knownSourceAudio`) and the span of its own times. A transcript that cannot be
+/// read is left out, and the check judges it by its ID alone, failing closed.
+struct KeeperTranscriptSources: TranscriptSourceReader {
+    func sources(of recordingIDs: Set<String>) async -> [String: TranscriptSource] {
+        guard let store = try? KeeperTranscripts.existingStore() else { return [:] }
+        var result: [String: TranscriptSource] = [:]
+        for id in recordingIDs {
+            guard let transcript = try? await store.transcript(for: id) else { continue }
+            if let source = Self.source(of: transcript) { result[id] = source }
         }
-        return RecordingCoverageResolver.coverage(of: recordingIDs, archive: KeeperArchiveRecordings.recordings,
-                                                  transcripts: transcripts)
+        return result
     }
 
-    /// The last archive page a transcript was made from. Keeper writes the source revision as
-    /// `first:last:pageCount` (`KeeperAutoTranscription.input`).
-    static func lastPage(of transcript: Transcript) -> UInt32? {
-        guard let revision = transcript.sourceRevision?.revision else { return nil }
-        let parts = revision.split(separator: ":", omittingEmptySubsequences: false)
-        guard parts.count == 3 else { return nil }
-        return UInt32(parts[1])
+    static func source(of transcript: Transcript) -> TranscriptSource? {
+        let span = transcript.coveredSpan
+        if let audio = transcript.knownSourceAudio {
+            let range = RecordingRange(device: audio.device, session: audio.session, epoch: audio.epoch,
+                                       start: PagePosition(page: audio.firstPage, packet: audio.firstPacket),
+                                       end: PagePosition(page: audio.lastPage, packet: audio.endPacket ?? PagePosition.endOfPage))
+            if range.isValid { return TranscriptSource(range: range, endKnown: true, span: span) }
+        }
+        return TranscriptSource.unknown(transcript.recordingID).map { TranscriptSource(range: $0.range, endKnown: false, span: span) }
     }
 }
 
@@ -153,26 +139,16 @@ struct KeeperTranscriptReader: TranscriptReading {
     }
 
     func search(_ phrase: String, limit: Int) async throws -> [HandoffPassage] {
-        let hits = try await store.search(phrase, limit: limit)
-        return try await passages(for: hits)
+        try await searchMatches(phrase, limit: limit).flatMap { $0 }
     }
 
-    /// The full passages behind search hits, in hit order. A search returns one hit per occurrence,
-    /// so a passage with several matches is listed once; a match across segments brings each of them.
-    func passages(for hits: [TranscriptSearchHit]) async throws -> [HandoffPassage] {
-        var transcripts: [String: Transcript?] = [:]
-        var result: [HandoffPassage] = []
-        var seen: Set<String> = []
-        for hit in hits {
-            if transcripts[hit.recordingID] == nil { transcripts[hit.recordingID] = try await store.transcript(for: hit.recordingID) }
-            guard let transcript = transcripts[hit.recordingID] ?? nil else { continue }
-            // A phrase can run across segments: every segment from the match's first to its last.
-            for segment in transcript.segments(for: hit) {
-                guard seen.insert("\(segment.startOffset)|\(hit.recordingID)").inserted else { continue }
-                result.append(Self.passage(segment, in: transcript))
-            }
+    /// Each match's passages, in hit order, from one store call that searches and reads the matching
+    /// segments together (`TranscriptStore.searchMatches`), so a transcript saved meanwhile cannot pair
+    /// old offsets with new text. A match across segments brings each of them.
+    func searchMatches(_ phrase: String, limit: Int) async throws -> [[HandoffPassage]] {
+        try await store.searchMatches(phrase, limit: limit).map { match in
+            match.segments.map { Self.passage($0, in: match.transcript) }
         }
-        return result
     }
 
     /// Every passage of one recording.
@@ -202,9 +178,10 @@ final class KeeperAIState {
     /// Why the marks could not be read. Until fixed, every recording counts as Private.
     private(set) var marksProblem: String?
     private(set) var notesProblem: String?
-    /// Why a switch's last write failed, per switch ("d:" + day or "r:" + ID). Kept until a later write
-    /// for the same switch succeeds, so another change never hides it.
-    private(set) var markProblems: [String: String] = [:]
+    /// Why a switch's last write failed, per switch (`key(day:shown:)`, `key(recording:)`), with the
+    /// day or recording audio it was for. Kept until a later write for the same day or audio succeeds,
+    /// so another change never hides it.
+    private var markProblems: [String: MarkProblem] = [:]
     /// Why the last AI-note deletion failed.
     private(set) var noteChangeProblem: String?
     private(set) var revision = 0
@@ -232,6 +209,12 @@ final class KeeperAIState {
     /// Numbers mark changes as they are made, and counts those whose write has finished.
     private var changesMade = 0
     private var changesWritten = 0
+
+    private struct MarkProblem {
+        var message: String
+        var day: (name: String, shown: DateInterval)?
+        var range: RecordingRange?
+    }
 
     /// What one read of Assistant Library found.
     private struct Loaded: Sendable {
@@ -296,14 +279,15 @@ final class KeeperAIState {
         revision += 1
     }
 
-    /// Whether the day as it is listed (`shown`, the interval its passages were grouped by) is Private:
-    /// a mark on that day name covers all of it, or a mark the owner made is still being written.
+    /// Whether the switch for the day as it is listed (`shown`, the interval its passages were grouped
+    /// by) shows on: what the owner asked for while that write is under way, else what the marks file
+    /// holds for exactly those hours. A mark held only in this process (a failed write) never shows
+    /// as on, so the switch never claims a protection that would not survive Keeper closing; the
+    /// switch's message says it is protected until then.
     func isPrivate(day: String, shown: DateInterval?) -> Bool {
         if !marksLoaded || marksProblem != nil { return true }
-        let key = Self.key(day: day)
-        if let asked = requested[key]?.value { return asked }
-        if services?.pendingMarks.isHeld(key: key) == true { return true }
         guard let shown else { return marks.days.contains(day) }
+        if let asked = requested[Self.key(day: day, shown: shown)]?.value { return asked }
         return marks.covers(day: day, shown: shown)
     }
 
@@ -313,48 +297,50 @@ final class KeeperAIState {
         return Set(marks.dayMarks.filter { $0.day == day }.map { $0.timeZone ?? "every time zone" }).sorted()
     }
 
-    /// Whether a recording is Private: marked by its ID, or one of its pages is in a marked recording's
-    /// pages, or a mark the owner made is still being written.
-    func isPrivate(recording id: String, pages: RecordingPages?) -> Bool {
+    /// Whether a recording's switch shows on: what the owner asked for while that write is under way,
+    /// else whether the marks file holds any of its audio (`range`, its positions in the archive now).
+    func isPrivate(recording range: RecordingRange?) -> Bool {
         if !marksLoaded || marksProblem != nil { return true }
-        let key = Self.key(recording: id)
-        if let asked = requested[key]?.value { return asked }
-        if services?.pendingMarks.isHeld(key: key) == true { return true }
-        return marks.covers(recording: id, pages: pages)
+        guard let range else { return true }
+        if let asked = requested[Self.key(recording: range)]?.value { return asked }
+        return marks.covers(range: range)
     }
 
-    func markProblem(day: String) -> String? { markProblems[Self.key(day: day)] }
-    func markProblem(recording id: String) -> String? { markProblems[Self.key(recording: id)] }
+    func markProblem(day: String, shown: DateInterval?) -> String? {
+        guard let shown else { return nil }
+        return markProblems[Self.key(day: day, shown: shown)]?.message
+    }
+
+    /// The failure of any write for this recording's audio, including one made through another switch
+    /// before Keeper regrouped the recordings.
+    func markProblem(recording range: RecordingRange?) -> String? {
+        guard let range else { return nil }
+        return markProblems.values.first { $0.range?.overlaps(range) == true }?.message
+    }
 
     /// Marks or unmarks a day as it is listed: `shown` is the absolute interval its passages were
     /// grouped by, from the day the screen read, and `timeZone` the zone it was listed in. The mark
     /// covers exactly that interval. A new mark counts for every export at once, before its write
-    /// lands, and keeps counting if the write fails (`PendingPrivateMarks`).
+    /// lands, and for the rest of this process if the write fails (`PendingPrivateMarks`). Turning it
+    /// off removes the marks on that day name that cover `shown`, held or saved; a mark made as listed
+    /// in another zone stays.
     func setPrivate(_ value: Bool, day: String, shown: DateInterval, timeZone: String) {
-        let key = Self.key(day: day)
+        let key = Self.key(day: day, shown: shown)
         let mark = PrivateMarkSet(dayMarks: [PrivateDayMark(day: day, timeZone: timeZone, shown: shown)])
-        changeMark(key: key, value: value, hold: value ? mark : nil) { library in
-            if value {
-                try library.setPrivate(true, day: day, shown: shown, timeZone: timeZone)
-            } else {
-                try library.unmarkDay(day)
-            }
+        if !value { services?.pendingMarks.releaseDay(day, covering: shown) }
+        changeMark(key: key, value: value, hold: value ? mark : nil, day: (day, shown), range: nil) { library in
+            try library.setPrivate(value, day: day, shown: shown, timeZone: timeZone)
         }
     }
 
-    /// Marks or unmarks a recording. `pages` are its archive pages now: a mark keeps its last page, so
-    /// it keeps covering them after Keeper regroups recordings, and unmarking also removes any other
-    /// recording's mark that covers them.
-    func setPrivate(_ value: Bool, recording id: String, pages: RecordingPages?) {
-        let key = Self.key(recording: id)
-        let lastPage = pages?.last
-        var mark = PrivateMarkSet(recordings: [id])
-        if let lastPage { mark.lastPages[id] = lastPage }
-        if !value, let current = pages ?? RecordingPages(recordingID: id) {
-            services?.pendingMarks.releaseRecordings(overlapping: current)
-        }
-        changeMark(key: key, value: value, hold: value ? mark : nil) { library in
-            try library.setPrivate(value, recording: id, lastPage: value ? lastPage : nil, pages: pages)
+    /// Marks or unmarks a recording's audio: `range` is its positions in the archive now. Turning it
+    /// off removes exactly that audio from every mark, held or saved, so a mark that also covers
+    /// another recording, a page shared with a neighbour split mid-page included, keeps that audio.
+    func setPrivate(_ value: Bool, recording range: RecordingRange) {
+        let key = Self.key(recording: range)
+        if !value { services?.pendingMarks.subtract(range) }
+        changeMark(key: key, value: value, hold: value ? PrivateMarkSet(recordingRanges: [range]) : nil, day: nil, range: range) { library in
+            try library.setPrivate(value, range: range)
         }
     }
 
@@ -376,15 +362,22 @@ final class KeeperAIState {
         return phrase.isEmpty ? Array(Set(notes.map(\.day))) : AINoteRules.days(matching: phrase, in: notes)
     }
 
-    private static func key(day: String) -> String { "d:" + day }
-    private static func key(recording id: String) -> String { "r:" + id }
+    /// A day switch is the day as listed with those exact hours; a recording switch is its exact audio.
+    private static func key(day: String, shown: DateInterval) -> String {
+        "d:\(day)|\(shown.start.timeIntervalSinceReferenceDate)|\(shown.end.timeIntervalSinceReferenceDate)"
+    }
+    private static func key(recording range: RecordingRange) -> String {
+        "r:\(range.device):\(range.session):\(range.epoch)|\(range.start.page).\(range.start.packet)-\(range.end.page).\(range.end.packet)"
+    }
 
     /// Writes a mark change off the main actor, after any mark change still being written, then
     /// reloads. Turning a switch on holds its mark in `PendingPrivateMarks` from now until a read of the
-    /// file shows it (or the owner turns the switch off); a failed write keeps the hold and the error.
-    /// Turning a switch off drops its hold at once: the owner asked for it.
-    private func changeMark(key: String, value: Bool, hold: PrivateMarkSet?,
-                            _ edit: @escaping @Sendable (AssistantLibrary) throws -> Void) {
+    /// file shows it (or the owner turns it off). A failed write keeps the hold for the rest of this
+    /// process, the switch goes back to what the file holds, and its message says the mark was not
+    /// saved and is protected only until Keeper closes. Holds are never written anywhere else, so a
+    /// full disk cannot fail a second time. Turning a switch off drops its holds at once.
+    private func changeMark(key: String, value: Bool, hold: PrivateMarkSet?, day: (String, DateInterval)?,
+                            range: RecordingRange?, _ edit: @escaping @Sendable (AssistantLibrary) throws -> Void) {
         guard let services else { return }
         let library = services.library
         changesMade += 1
@@ -398,7 +391,23 @@ final class KeeperAIState {
         let previous = lastMarkChange
         lastMarkChange = Task {
             await previous?.value
-            markProblems[key] = await Self.write(edit, to: library)
+            if let reason = await Self.write(edit, to: library) {
+                let because = reason.hasSuffix(".") ? reason : reason + "."
+                let message = value
+                    ? "Private wasn't saved: \(because) It's protected until Keeper closes. Try again."
+                    : "Private wasn't turned off: \(because) Try again."
+                markProblems[key] = MarkProblem(message: message, day: day, range: range)
+            } else {
+                markProblems[key] = nil
+                // A successful change settles earlier failures for the same hours or audio.
+                if !value, let range { markProblems = markProblems.filter { $0.value.range?.overlaps(range) != true } }
+                if !value, let day {
+                    markProblems = markProblems.filter { problem in
+                        guard let failed = problem.value.day else { return true }
+                        return !(failed.name == day.0 && failed.shown.start >= day.1.start && failed.shown.end <= day.1.end)
+                    }
+                }
+            }
             changesWritten = number
             reload()
         }
@@ -419,6 +428,8 @@ final class KeeperAIState {
         guard let services else { throw HandoffRefusal.nothingSelected }
         guard let store = try KeeperTranscripts.existingStore() else { throw HandoffRefusal.nothingSelected }
         await KeeperTranscripts.followCurrentTimeZone()
+        // While a day is marked, the check needs a current archive index; check new recordings first.
+        if await services.marks.unavailable() != nil { await KeeperMedia.ensurePrivacyIndex() }
         let read = try await selection.read(from: KeeperTranscriptReader(store: store), marks: services.marks,
                                             includeDailyNote: includeDailyNote)
         return try await services.composer.compose(question: question, passages: read.passages, notes: read.notes)

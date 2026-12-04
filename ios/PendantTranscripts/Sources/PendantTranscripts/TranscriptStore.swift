@@ -77,10 +77,11 @@ public actor TranscriptStore {
     /// in JSON, so later saves, rebuilds and time-zone changes can regenerate daily exports.
     /// `wallClockSpan` is the page clock's bounds (`Recording.wallClockSpan`), kept as
     /// `Transcript.wallClockBounds` so Private days are judged against the audio's real extent.
+    /// `sourceAudio` is the archive audio the transcript was made from, kept as `Transcript.sourceAudio`.
     @discardableResult
     public func save(_ input: Transcript, sourceRevision: RecordingRevision? = nil,
                      wallClockAt: (@Sendable (TimeInterval) -> Date)?,
-                     wallClockSpan: DateInterval? = nil) throws -> Transcript {
+                     wallClockSpan: DateInterval? = nil, sourceAudio: TranscriptAudioRange? = nil) throws -> Transcript {
         try Task.checkCancellation()
         guard !input.recordingID.isEmpty, input.recordingStart.timeIntervalSinceReferenceDate.isFinite,
               input.segments.allSatisfy({
@@ -95,6 +96,7 @@ public actor TranscriptStore {
            wallClockSpan.end.timeIntervalSinceReferenceDate.isFinite {
             transcript.wallClockBounds = wallClockSpan
         }
+        if let sourceAudio { transcript.sourceAudio = sourceAudio }
         let data = try JSONEncoder().encode(transcript)
         try ensureProjections()
         let index = try TranscriptIndex(url: database)
@@ -137,7 +139,7 @@ public actor TranscriptStore {
         let current = try transcript(for: recording.id)
         guard current == previous else { return current?.sourceRevision == recording.source }
         try save(input, sourceRevision: recording.source, wallClockAt: recording.wallClockAt,
-                 wallClockSpan: recording.wallClockSpan)
+                 wallClockSpan: recording.wallClockSpan, sourceAudio: recording.sourceAudio)
         return true
     }
 
@@ -181,6 +183,24 @@ public actor TranscriptStore {
         try Task.checkCancellation()
         try ensureProjections()
         return try TranscriptIndex(url: database).search(query, limit: limit)
+    }
+
+    /// Searches like `search` and reads each match's segments from the saved transcript in the same
+    /// actor call, so a transcript saved meanwhile cannot pair old match offsets with new text. A match
+    /// whose transcript is gone, or whose offsets no longer start a segment, is left out.
+    public func searchMatches(_ phrase: String, limit: Int = 50) throws -> [TranscriptSearchMatch] {
+        let hits = try search(phrase, limit: limit)
+        var transcripts: [String: Transcript?] = [:]
+        var matches: [TranscriptSearchMatch] = []
+        for hit in hits {
+            try Task.checkCancellation()
+            if transcripts[hit.recordingID] == nil { transcripts[hit.recordingID] = try transcript(for: hit.recordingID) }
+            guard let transcript = transcripts[hit.recordingID] ?? nil else { continue }
+            let segments = transcript.segments(for: hit)
+            guard !segments.isEmpty else { continue }
+            matches.append(TranscriptSearchMatch(transcript: transcript, segments: segments))
+        }
+        return matches
     }
 
     public func searchSummaries(_ phrase: String, limit: Int = 50) throws -> [DailySummaryMatch] {

@@ -31,6 +31,22 @@ final class RecordingClockTests: XCTestCase {
         XCTAssertLessThan(clock.start.addingTimeInterval(clock.duration), midnight)
     }
 
+    /// Each slice's span runs from its own page start for its own length, so Keeper can place any run
+    /// of pages in time (`Recording.pageSpans`).
+    func testSliceSpansFollowEachPage() throws {
+        let midnight = Date(timeIntervalSinceReferenceDate: 86_400)
+        var clock = RecordingClock(packetsPerSecond: 50)
+        XCTAssertTrue(clock.sliceSpans.isEmpty)
+        clock.append(pageStart: midnight.addingTimeInterval(-1), packets: 0..<35)
+        clock.append(pageStart: midnight.addingTimeInterval(12), packets: 0..<4)
+        let spans = clock.sliceSpans
+        XCTAssertEqual(spans.count, 2)
+        XCTAssertEqual(spans[0].start, midnight.addingTimeInterval(-1))
+        XCTAssertEqual(spans[0].duration, 0.7, accuracy: 1e-8)
+        XCTAssertEqual(spans[1].start, midnight.addingTimeInterval(12))
+        XCTAssertEqual(spans[1].duration, 0.08, accuracy: 1e-8)
+    }
+
     func testWallClockSpanWhenTheClockStepsBack() throws {
         let base = Date(timeIntervalSinceReferenceDate: 0)
         var clock = RecordingClock(packetsPerSecond: 50)

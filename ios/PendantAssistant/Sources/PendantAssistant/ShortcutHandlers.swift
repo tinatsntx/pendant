@@ -11,6 +11,9 @@ public protocol TranscriptReading: Sendable {
     func dailyNote(onDay day: String) async throws -> HandoffNote?
     /// Passages matching a phrase, best first.
     func search(_ phrase: String, limit: Int) async throws -> [HandoffPassage]
+    /// The same search with each match's passages together (a match can run across passages), read in
+    /// one step so a transcript saved meanwhile cannot pair old match offsets with new text.
+    func searchMatches(_ phrase: String, limit: Int) async throws -> [[HandoffPassage]]
     /// Every passage of one recording.
     func passages(ofRecording id: String) async throws -> [HandoffPassage]
 }
@@ -18,6 +21,10 @@ public protocol TranscriptReading: Sendable {
 extension TranscriptReading {
     /// A reader that cannot read one recording returns nothing for it.
     public func passages(ofRecording id: String) async throws -> [HandoffPassage] { [] }
+    /// Each passage found as a match of its own.
+    public func searchMatches(_ phrase: String, limit: Int) async throws -> [[HandoffPassage]] {
+        try await search(phrase, limit: limit).map { [$0] }
+    }
 }
 
 /// Which transcripts "Get Keeper transcripts" returns.
@@ -102,6 +109,9 @@ public struct ShortcutHandlers: Sendable {
     /// unless "Let Shortcuts get transcripts without asking" is on, then releases.
     public func prepareTranscripts(_ selection: TranscriptSelection, includeDailyNotes: Bool = false,
                                    now: Date) async throws -> PreparedTranscripts {
+        // Nothing is read while the marks cannot judge recordings, such as while Keeper is still
+        // checking new recordings: the result would be empty for a reason the owner can fix by waiting.
+        if let reason = await composer.marks.unavailable() { throw ShortcutError(reason) }
         let passages: [HandoffPassage]
         var notes: [HandoffNote] = []
         let scope: String
@@ -133,6 +143,8 @@ public struct ShortcutHandlers: Sendable {
                 throw ShortcutError(HandoffRefusal.tooLarge.message)
             } catch .stale {
                 continue
+            } catch .unavailable(let reason) {
+                throw ShortcutError(reason)
             }
             if await composer.isReleasable(payload) { return PreparedTranscripts(payload: payload, scope: scope) }
         }
@@ -146,6 +158,8 @@ public struct ShortcutHandlers: Sendable {
     public func release(_ prepared: PreparedTranscripts) async throws -> String {
         do {
             return try await composer.release(prepared.payload)
+        } catch .unavailable(let reason) {
+            throw ShortcutError(reason)
         } catch {
             throw Self.staleMessage
         }
