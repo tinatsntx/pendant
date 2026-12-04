@@ -148,6 +148,33 @@ final class WireTests: XCTestCase {
         XCTAssertThrowsError(try Fragment(packet: packet(0, Data(), count: 257)))
     }
 
+    /// PR #30 re-review: dropping unfinished messages reports each one, with the page indices its leading pieces name,
+    /// and leaves the reassembler as a new one would be: a later piece of a dropped message never completes it, and
+    /// a poisoned group ID is usable again.
+    func testDiscardUnfinishedReportsEachDroppedMessage() throws {
+        func packet(_ index: UInt64, _ seq: UInt64, _ count: UInt64, _ bytes: Data) -> Data {
+            Wire.integer(1, index) + Wire.integer(2, seq) + Wire.integer(3, count) + Wire.bytes(4, bytes)
+        }
+        let message = Wire.bytes(2, synthetic(7)) + Wire.bytes(2, synthetic(8))
+        let cut = message.count - 3 // The second buffer is truncated; its identity fields are intact.
+        var assembler = FragmentReassembler()
+        XCTAssertNil(try assembler.receive(packet(4, 0, 2, Data(message.prefix(cut)))))
+        XCTAssertNil(try assembler.receive(packet(6, 1, 3, Data([1, 2])))) // No leading piece: no page index.
+        XCTAssertNil(try assembler.receive(packet(9, 0, 2, Data([1]))))
+        XCTAssertThrowsError(try assembler.receive(packet(9, 0, 3, Data([1])))) // Poisons group 9.
+        let dropped = assembler.discardUnfinished()
+        XCTAssertEqual(dropped, [
+            FragmentReassembler.Unfinished(index: 4, received: 1, count: 2, bytes: cut, pageIndices: [7, 8]),
+            FragmentReassembler.Unfinished(index: 6, received: 1, count: 3, bytes: 2, pageIndices: []),
+        ])
+        XCTAssertEqual(assembler.discardUnfinished(), [])
+        XCTAssertNil(try assembler.receive(packet(4, 1, 2, Data(message.suffix(from: message.startIndex + cut)))),
+                     "the dropped message's last piece completes nothing")
+        XCTAssertEqual(try assembler.receive(packet(9, 0, 1, Data([5]))), Data([5]), "group 9 is no longer poisoned")
+        XCTAssertEqual(FlashPage.leadingPageIndices(in: Data()), [])
+        XCTAssertEqual(FlashPage.leadingPageIndices(in: Data(message.prefix(4))), [], "too short to name a page")
+    }
+
     func testFragmentCountMismatchAndMessageCapacity() throws {
         var assembler = FragmentReassembler()
         func packet(_ index: UInt64, _ count: UInt64) -> Data {

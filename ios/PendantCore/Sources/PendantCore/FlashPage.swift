@@ -188,6 +188,36 @@ public struct FlashPage {
         return try trialIndex(in: parsed.fields, allowImplicitZero: parsed.complete)
     }
 
+    /// Page indices named by the storage buffers (field 2) at the start of a message prefix, including the identity
+    /// fields at the start of a truncated last buffer. Only for describing bytes that were dropped unexamined; never
+    /// for verification or coverage.
+    public static func leadingPageIndices(in prefix: Data) -> [UInt32] {
+        guard prefix.count <= 4 * 1024 * 1024 else { return [] }
+        var indices: [UInt32] = []
+        var offset = 0
+        while offset < prefix.count, indices.count < 256 {
+            guard let tag = try? Wire.readVarint(prefix, &offset) else { break }
+            let length: Int
+            switch tag & 7 {
+            case 0: guard (try? Wire.readVarint(prefix, &offset)) != nil else { return indices }; continue
+            case 1: length = 8
+            case 5: length = 4
+            case 2:
+                guard let declared = try? Wire.readVarint(prefix, &offset) else { return indices }
+                length = Int(min(declared, UInt64(prefix.count)))
+            default: return indices
+            }
+            let available = min(length, prefix.count - offset)
+            if tag >> 3 == 2, tag & 7 == 2 {
+                let start = prefix.startIndex + offset
+                indices += trialIndexCandidates(of: Data(prefix[start..<start + available]))
+            }
+            guard available == length else { break }
+            offset += length
+        }
+        return indices
+    }
+
     /// Candidates from the same parsed prefix, solely for routing unverified evidence.
     public static func trialIndexCandidates(of buffer: Data) -> [UInt32] {
         Wire.prefix(buffer).fields.compactMap { field in

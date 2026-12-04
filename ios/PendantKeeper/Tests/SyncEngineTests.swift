@@ -98,15 +98,21 @@ private final class FakeRadio: KeeperRadio {
     /// The connection's fragment reassembler, as in `KeeperBluetooth`. Only `notify` feeds it.
     private var assembler = FragmentReassembler(allowUnindexedSingle: true)
     private(set) var partialDiscards = 0
-    func discardPartialMessages() {
+    private(set) var droppedPartials: [FragmentReassembler.Unfinished] = []
+    @discardableResult func discardPartialMessages() -> [FragmentReassembler.Unfinished] {
         partialDiscards += 1
-        assembler = FragmentReassembler(allowUnindexedSingle: true)
+        let dropped = assembler.discardUnfinished()
+        droppedPartials += dropped
+        return dropped
     }
-    /// One GATT notification through the connection's reassembler, mirroring `KeeperBluetooth`.
+    /// One GATT notification through the connection's reassembler, mirroring `KeeperBluetooth`: the raw
+    /// `.notified` count first, then whatever the reassembler made of it.
     func notify(_ packet: Data) {
         deliverDueStartResponse()
+        let received = Result { try assembler.receive(packet) }
+        event?(.notified(packet.count))
         do {
-            guard let message = try assembler.receive(packet) else { return }
+            guard let message = try received.get() else { return }
             event?(.payload(message))
         } catch {
             event?(.invalidPayload(packet, "Invalid Pendant fragment (\(error)). \(Fragment.headerDescription(packet))"))
@@ -4130,12 +4136,122 @@ final class StorageSyncIntegrationTests: XCTestCase, @unchecked Sendable {
         return scalar(2, 3) + scalar(4, UInt64(index)) + scalar(5, UInt64(index)) + message(6, scalar(1, 1_750_000_000_000) + audio)
     }
 
-    private func malformedFragment() -> Data {
+    private func malformedFragment(_ last: UInt8 = 0xEF) -> Data {
         var fragment = scalar(1, 9)
         fragment.append(scalar(2, 5))
         fragment.append(scalar(3, 2))
-        fragment.append(message(4, Data([0xDE, 0xAD, 0xBE, 0xEF])))
+        fragment.append(message(4, Data([0xDE, 0xAD, 0xBE, last])))
         return fragment
+    }
+
+    private func fragment(_ group: UInt64, _ sequence: UInt64, _ count: UInt64, _ payload: Data) -> Data {
+        var packet = scalar(1, group)
+        packet.append(scalar(2, sequence))
+        packet.append(scalar(3, count))
+        packet.append(message(4, payload))
+        return packet
+    }
+
+    // MARK: PR #30 re-review
+
+    /// Re-review finding 1 (Codex's first probe): a conflicting copy of page 1 whose first fragment arrives before
+    /// START and whose last arrives after it. The unfinished message is dropped at START and reported, naming page 1,
+    /// so the batch is disqualified: no storage-free command, no trial pass, and the reason is recorded.
+    func testUnfinishedConflictSplitAcrossStartDisqualifiesTheBatch() async throws {
+        let f = try StorageSyncFixture()
+        defer { f.h.close(); try? FileManager.default.removeItem(at: f.h.root) }
+        let h = f.h
+        try await f.initialSync()
+        let archived = h.engine.library?.storageEntries.count
+        h.engine.startStorageTrial()
+        f.connect()
+        let different = notification([archivePage(1, fill: 0xEE)])
+        h.radio.notify(fragment(901, 0, 2, Data(different.dropLast())))
+        f.reply(oldest: 1)
+        XCTAssertEqual(h.radio.commands.last, .startBatch)
+        XCTAssertEqual(h.radio.droppedPartials.map(\.index), [901])
+        XCTAssertEqual(h.radio.droppedPartials.first?.pageIndices, [1], "the dropped message names page 1")
+        h.radio.respondToStart(.success)
+        h.radio.notify(fragment(901, 1, 2, Data(different.suffix(1))))
+        f.deliverAndStop(oldest: 1)
+        let base = h.radio.commands.count
+        try await f.until("decision") { h.engine.phase == .idle || h.radio.commands.count > base }
+        if h.engine.phase != .idle { // A storage check would mean the batch was used; answer it so a write would show.
+            h.radio.send(.statusWritten(h.radio.lastRequest))
+            f.reply(oldest: 1)
+            try await f.until("write decision") { h.engine.phase == .idle || !f.writes.isEmpty }
+        }
+        XCTAssertTrue(f.writes.isEmpty, "no storage-free command over a dropped, unexamined page")
+        XCTAssertFalse(h.engine.storageTrialPassed)
+        XCTAssertEqual(h.engine.library?.storageEntries.count, archived, "the dropped bytes cover nothing")
+        XCTAssertTrue(h.engine.storageFreeingNotice?.contains("dropped unexamined") == true, h.engine.storageFreeingNotice ?? "nil")
+        XCTAssertTrue(h.engine.storageFreeingNotice?.contains("page 1") == true)
+    }
+
+    /// Re-review finding 1 (Codex's second probe): a redelivery of page 5, already covered by the trial's write
+    /// through 32, split across the follow-up observation's START. The follow-up observation is disqualified, so the
+    /// trial does not pass and no further storage-free command is sent.
+    func testUnfinishedRedeliverySplitAcrossFollowUpStartFailsTheTrial() async throws {
+        let f = try StorageSyncFixture()
+        defer { f.h.close(); try? FileManager.default.removeItem(at: f.h.root) }
+        let h = f.h
+        try await f.initialSync()
+        let pre = try await f.reachPrewrite(oldest: 1, trial: true)
+        h.radio.send(.statusWritten(pre))
+        f.reply(oldest: 1)
+        try await f.until("trial submission") { f.writes == [32] }
+        h.radio.send(.storageFreeWritten)
+        let post = try await f.waitForGET(after: Int(pre))
+        h.radio.send(.statusWritten(post))
+        let unexpected = notification([archivePage(5)])
+        h.radio.notify(fragment(902, 0, 2, Data(unexpected.dropLast())))
+        f.reply(oldest: 33)
+        try await f.until("follow-up observation") { h.engine.phase == .receiving }
+        XCTAssertEqual(h.radio.droppedPartials.last?.pageIndices, [5])
+        h.radio.respondToStart(.success)
+        h.radio.notify(fragment(902, 1, 2, Data(unexpected.suffix(1))))
+        f.deliverAndStop(oldest: 33)
+        try await f.until("trial conclusion") { h.engine.phase == .idle }
+        XCTAssertFalse(h.engine.storageTrialPassed, "a dropped redelivery across the follow-up START fails the trial")
+        XCTAssertEqual(f.writes, [32])
+        XCTAssertTrue(h.engine.storageFreeingNotice?.contains("page 5") == true, h.engine.storageFreeingNotice ?? "nil")
+    }
+
+    /// Re-review finding 2 (Codex's replay probe): held malformed fragments replayed after the confirmation. The
+    /// first stops the batch, the second fails the stop and schedules the cleanup reconnect; anything after that is
+    /// dropped, and nothing replaces the scheduled cleanup, not even a live malformed fragment that fails the attempt
+    /// again while disconnecting. STOP is sent once, the cleanup lookup starts after the link closes, and no page is
+    /// archived. A fragment replayed while the confirmed batch receives or stops is kept as evidence, as live
+    /// traffic is; a dropped one is not.
+    func testReplayNeverCancelsTheScheduledCleanupReconnect() async throws {
+        for (held, live) in [(2, false), (3, false), (2, true)] {
+            let f = try StorageSyncFixture()
+            defer { f.h.close(); try? FileManager.default.removeItem(at: f.h.root) }
+            let h = f.h
+            let name = "\(held) held, live fragment while disconnecting: \(live)"
+            h.radio.startResponse = .held
+            h.radio.delaysDisconnect = true
+            h.engine.syncNow()
+            f.connect()
+            f.reply(oldest: 1, newest: 10)
+            let lookups = h.radio.lookups.count
+            for n in 0..<held { h.radio.notify(malformedFragment(UInt8(n))) } // Distinct bytes, distinct evidence.
+            XCTAssertEqual(h.engine.phase, .receiving, name)
+            h.radio.respondToStart(.success)
+            XCTAssertEqual(h.engine.phase, .disconnecting, name)
+            XCTAssertEqual(h.engine.journal.active?.batchMayBeActive, true, name)
+            if live { // A second `end` while the cleanup reconnect is scheduled.
+                h.radio.notify(malformedFragment(9))
+                XCTAssertEqual(h.engine.phase, .disconnecting, name)
+            }
+            XCTAssertEqual(h.radio.commands.filter { $0 == .stopBatch }.count, 1, "\(name): STOP sent once")
+            XCTAssertEqual(evidence(h).filter { $0.hasPrefix("unverified/") }.count, live ? 3 : 2,
+                           "\(name): a dropped held item kept nothing")
+            h.radio.drop()
+            XCTAssertEqual(h.engine.phase, .finding, "\(name): the scheduled cleanup reconnect runs")
+            XCTAssertEqual(h.radio.lookups.count, lookups + 1, name)
+            XCTAssertEqual(h.engine.library?.storageEntries.count, 0, name)
+        }
     }
 
     private func evidence(_ h: Harness) -> [String] {
@@ -6556,6 +6672,62 @@ final class DownloadsOnRecoveryTests: XCTestCase, @unchecked Sendable {
         let unverified = h.archiveRoot.appending(path: "unverified").path
         XCTAssertEqual((try? FileManager.default.contentsOfDirectory(atPath: unverified)) ?? [], [])
         XCTAssertNil(h.engine.journal.active)
+    }
+
+    /// PR #30 re-review finding 3: the early-traffic limits count raw notifications and bytes before reassembly, so
+    /// fragments of messages that never complete count as well as completed ones. The batch stays receiving while
+    /// both counts are within the limits and stops on the first notification over either. The overflow clears the
+    /// reassembler's partial messages and the held ones, keeps nothing, and a later write response confirms nothing.
+    func testEarlyTrafficLimitsCountRawFragmentsAndCompletedMessages() async throws {
+        let limit = SyncEngine.earlyTrafficLimit
+        func fragment(_ group: UInt64, _ sequence: UInt64, _ count: UInt64, _ payload: Data) -> Data {
+            var packet = scalar(1, group)
+            packet.append(scalar(2, sequence))
+            packet.append(scalar(3, count))
+            packet.append(message(4, payload))
+            return packet
+        }
+        for mode in ["unfinished ATT-sized fragments", "unfinished large fragments", "completed notifications", "completed bytes"] {
+            let h = try Harness()
+            defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+            h.radio.startResponse = .held
+            startSync(h, oldest: 1, newest: 10)
+            var count = 0, bytes = 0, stopped = false
+            for n in 0..<(limit.notifications + 1) {
+                let group = UInt64(n % 32) + 1, piece = UInt64(n / 32)
+                var raw: Data?
+                var completed: Data?
+                switch mode {
+                case "unfinished ATT-sized fragments": raw = fragment(group, piece, 201, Data(repeating: 0x10, count: 170))
+                case "unfinished large fragments": raw = fragment(group, piece, 201, Data(repeating: 0x10, count: 1000))
+                case "completed notifications": raw = fragment(UInt64(n) + 1, 0, 1, Data(repeating: 0, count: 40))
+                default: completed = Data(repeating: 0, count: 16 << 10) // Completed messages delivered whole.
+                }
+                let size = raw?.count ?? completed?.count ?? 0
+                let over = count + 1 > limit.notifications || bytes + size > limit.bytes
+                if let raw { h.radio.notify(raw) } else if let completed { h.radio.send(.payload(completed)) }
+                count += 1
+                bytes += size
+                if over {
+                    XCTAssertEqual(h.engine.phase, .stopping, "\(mode): stops on the first notification over a limit")
+                    stopped = true
+                    break
+                }
+                XCTAssertEqual(h.engine.phase, .receiving, "\(mode): within both limits after \(count)")
+                if h.engine.phase != .receiving { break }
+            }
+            XCTAssertTrue(stopped, mode)
+            XCTAssertEqual(h.radio.commands.last, .stopBatch, mode)
+            if mode.hasPrefix("unfinished") {
+                XCTAssertEqual(h.radio.droppedPartials.count, 32, "\(mode): the overflow cleared every partial message")
+            }
+            h.radio.respondToStart(.success)
+            XCTAssertNotEqual(h.engine.journal.active?.startConfirmed, true, mode)
+            confirmStop(h)
+            XCTAssertEqual(h.engine.library?.storageEntries.count, 0, mode)
+            XCTAssertNil(h.engine.journal.active, mode)
+            XCTAssertTrue(h.engine.lastOutcome?.note.contains("more than Keeper holds") == true, mode)
+        }
     }
 
     /// PR #30 Gemini 3: `startConfirmed` is durable. A store reloaded from disk sees it after a confirmed START and

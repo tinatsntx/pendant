@@ -273,8 +273,8 @@ final class KeeperBluetooth: NSObject, KeeperRadio, @preconcurrency CBCentralMan
         pending.append(.storageFree)
     }
 
-    func discardPartialMessages() {
-        assembler = FragmentReassembler(allowUnindexedSingle: true)
+    @discardableResult func discardPartialMessages() -> [FragmentReassembler.Unfinished] {
+        assembler.discardUnfinished()
     }
 
     func peripheral(_ p: CBPeripheral, didWriteValueFor c: CBCharacteristic, error: Error?) {
@@ -293,8 +293,12 @@ final class KeeperBluetooth: NSObject, KeeperRadio, @preconcurrency CBCentralMan
         guard error == nil, let bytes = c.value else { event?(.failed("Pendant notification failed.")); return }
         inboundBytes += bytes.count
         guard inboundBytes <= receiveLimit else { event?(.failed("Receive limit reached for this connection.")); return }
+        let received = Result { try assembler.receive(bytes) }
+        // Counted before anything it completes, so unfinished messages count too.
+        event?(.notified(bytes.count))
+        guard !closing, target === p else { return }
         do {
-            guard let message = try assembler.receive(bytes) else { return }
+            guard let message = try received.get() else { return }
             if let id = statusRequest, let generation,
                (try? StorageFreeingStatus.matchesResponse(message, requestID: id)) == true {
                 statusRequest = nil

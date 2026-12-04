@@ -37,6 +37,9 @@ extension KeeperWriteBoundary {
 enum KeeperRadioEvent {
     /// `linked` is the physical connection. `ready` follows once service discovery and notifications succeed.
     case found(UUID, String), linked, ready, payload(Data), invalidPayload(Data, String), wrote(KeeperCommand), statusWritten(UInt32), storageFreeWritten, disconnected(String?), failed(String)
+    /// One raw GATT notification of this many bytes. Sent for every notification after the reassembler has taken it
+    /// and before any `payload` or `invalidPayload` it produces, so traffic that completes no message still counts.
+    case notified(Int)
     /// The system ended a connect request before the physical link because the recorder never answered.
     case unreachable(String)
 }
@@ -118,8 +121,8 @@ protocol KeeperRadio: AnyObject {
     func write(_ command: KeeperCommand) throws -> UInt32
     func writeStorageFree(_ token: AckBoundary.Token) throws
     /// Drops every incomplete multipart message on this connection, so no fragment received before now can complete
-    /// a later message. Complete messages already delivered are unaffected.
-    func discardPartialMessages()
+    /// a later message, and reports each one dropped. Complete messages already delivered are unaffected.
+    @discardableResult func discardPartialMessages() -> [FragmentReassembler.Unfinished]
     func disconnect()
     /// Detach a closing central and its peripheral callbacks before starting a new search.
     func retire()

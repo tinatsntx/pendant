@@ -230,15 +230,23 @@ final class SyncEngine {
     /// START was submitted and its write response has not arrived. ATT lets notifications arrive before the response
     /// (Core spec Vol 3 Part F §3.3.2), so they are held in `earlyTraffic` instead of being dropped or persisted.
     private var startResponsePending = false
-    /// Notifications received while `startResponsePending`, in arrival order, in memory only. After `confirmStart` has
+    /// Messages received while `startResponsePending`, in arrival order, in memory only. After `confirmStart` has
     /// journaled the confirmation they are replayed through `receive`, exactly as live notifications. A write error,
     /// a STOP, a disconnect or the end of the attempt discards them unread.
     private var earlyTraffic: [KeeperRadioEvent] = []
     private var earlyTrafficBytes = 0
-    /// The write response normally follows START within a connection event or two (tens of milliseconds). 128
-    /// notifications or 1 MiB is several seconds of traffic even at the 2M PHY's ~175 kB/s, while bounding memory.
-    /// Exceeding either stops the batch, unconfirmed, with nothing persisted and storage freeing disqualified.
-    static let earlyTrafficLimit = (notifications: 128, bytes: 1 << 20)
+    /// Raw GATT notifications (`KeeperRadioEvent.notified`) while `startResponsePending`, counted before reassembly,
+    /// so fragments of messages that never complete count as well.
+    private var earlyNotifications = (count: 0, bytes: 0)
+    /// Applies to the raw notifications and, separately, to the held messages. The write response is due at the next
+    /// connection event (15–30 ms on iOS). The fastest link iOS offers, the 2M PHY with data length extension, carries
+    /// at most about 175 kB/s, roughly 960 notifications of 182 bytes or 720 of 244 bytes per second. 1024
+    /// notifications therefore cover at least about one second of delay at any rate the Pendant can reach, and several
+    /// seconds at ordinary connection intervals. 512 KiB is 1024 notifications of 512 bytes, just under the ATT
+    /// maximum, so it binds only for oversized notifications. Together they bound what is held unexamined, partial
+    /// messages included, to about 1 MiB. Exceeding either stops the batch, unconfirmed, keeps nothing, and
+    /// disqualifies it from storage freeing; its pages stay on the Pendant for the next sync.
+    static let earlyTrafficLimit = (notifications: 1024, bytes: 512 << 10)
     static let earlyTrafficOverflow = "The Pendant sent more than Keeper holds before it confirmed the download request. "
         + "Nothing from this batch is kept and storage freeing will not use it. Tap Sync now to try again."
     /// The batch stopped because every required index arrived but some only as unverified evidence.
@@ -248,6 +256,8 @@ final class SyncEngine {
     /// Every in-window index the Pendant delivered, including pages kept only as evidence.
     private var deliveredIndices = Set<UInt32>()
     private var afterDisconnect: (() -> Void)?
+    /// `afterDisconnect` is the automatic cleanup reconnect. `end` never replaces it.
+    private var cleanupScheduled = false
     private var automaticCleanupUsed = false
     private var launched = false
     private var archiveChanged = false
@@ -1197,6 +1207,10 @@ final class SyncEngine {
 
     private func receive(_ event: KeeperRadioEvent) {
         guard phase != .idle else { return }
+        if case let .notified(size) = event {
+            if startResponsePending, phase == .receiving { countEarlyNotification(size) }
+            return
+        }
         if startResponsePending, phase == .receiving {
             switch event {
             case let .payload(bytes), let .invalidPayload(bytes, _):
@@ -1250,7 +1264,7 @@ final class SyncEngine {
         }
         do {
             switch event {
-            case .invalidPayload: break // Preserved before the phase-specific routing.
+            case .invalidPayload, .notified: break // Handled before the phase-specific routing.
             case let .found(id, name):
                 if phase == .choosing { candidates[id] = name }
                 else if phase == .finding, id == target { connect() }
@@ -1486,12 +1500,13 @@ final class SyncEngine {
         // Every batch, including a storage-freeing follow-up: no fragment received before START can complete a later
         // message. No radio event can arrive between here and the START write below, so this is immediately before
         // it, and it also covers every exit before START. Fragments that begin after START are reassembled normally.
-        radio.discardPartialMessages()
+        let dropped = radio.discardPartialMessages()
         // Recovery exclusion ends here, after archive readiness and the durable journal entry. An invalid fragment
         // from now on is the batch's.
         if downloadsOnRecovery == .offConfirmed { downloadsOnRecovery = nil }
         batchProblem = nil
         batch = StorageFreeingBatch(scope: scope, connection: connection, startingAt: state)
+        if !dropped.isEmpty { disqualify(droppedAtStart: dropped) }
         recoveryNeeded = true
         receivedIndices = []
         deliveredIndices = []
@@ -1514,12 +1529,42 @@ final class SyncEngine {
         startResponsePending = true
     }
 
+    /// Unfinished messages dropped at START were never examined, and one may have been a conflicting or unexpected
+    /// page. This batch, or this storage-freeing follow-up observation, therefore cannot vouch for the Pendant's
+    /// storage: it opens no reservation, finishes no observation and cannot pass the trial. The dropped bytes never
+    /// reach capture or the ledger, so they cover nothing in the archive; the batch's own delivery must bring each
+    /// page whole.
+    private func disqualify(droppedAtStart dropped: [FragmentReassembler.Unfinished]) {
+        let pages = Set(dropped.flatMap(\.pageIndices)).sorted()
+        let named = pages.isEmpty ? "" : ", naming page " + pages.prefix(8).map { String($0) }.joined(separator: ", ")
+        let bytes = dropped.reduce(0) { $0 + $1.bytes }
+        let reason = "\(dropped.count) unfinished message(s) (\(bytes) bytes\(named)) arrived before this batch's START and "
+            + "were dropped unexamined. Storage freeing will not use this batch."
+        batchProblem = reason
+        suppressStorageWork = true
+        if makeFreeing != nil { storageFreeingNotice = reason }
+    }
+
+    private func countEarlyNotification(_ size: Int) {
+        earlyNotifications.count += 1
+        earlyNotifications.bytes += size
+        if earlyNotifications.count > Self.earlyTrafficLimit.notifications || earlyNotifications.bytes > Self.earlyTrafficLimit.bytes {
+            overflowEarlyTraffic()
+        }
+    }
+
     private func holdEarly(_ event: KeeperRadioEvent, size: Int) {
         earlyTraffic.append(event)
         earlyTrafficBytes += size
-        guard earlyTraffic.count > Self.earlyTrafficLimit.notifications || earlyTrafficBytes > Self.earlyTrafficLimit.bytes
-        else { return }
-        // Never dropped silently: the batch stops unconfirmed, keeps nothing, and is not used for storage freeing.
+        if earlyTraffic.count > Self.earlyTrafficLimit.notifications || earlyTrafficBytes > Self.earlyTrafficLimit.bytes {
+            overflowEarlyTraffic()
+        }
+    }
+
+    /// Never dropped silently: the partial messages and the held ones are cleared, and the batch stops unconfirmed,
+    /// keeps nothing, and is not used for storage freeing. Nothing is lost: the pages stay on the Pendant.
+    private func overflowEarlyTraffic() {
+        radio.discardPartialMessages()
         discardEarlyTraffic()
         batchProblem = Self.earlyTrafficOverflow
         suppressStorageWork = true
@@ -1530,6 +1575,7 @@ final class SyncEngine {
         startResponsePending = false
         earlyTraffic = []
         earlyTrafficBytes = 0
+        earlyNotifications = (0, 0)
     }
 
     /// The GATT write response for START succeeded. A write error arrives as `.failed` instead and leaves the batch
@@ -1546,10 +1592,17 @@ final class SyncEngine {
             return
         }
         // Durable first, then everything held, in arrival order, through the live path: observation, conflict
-        // detection, batch receive and capture.
+        // detection, batch receive and capture. Each item is delivered only while this confirmed batch is still
+        // receiving, or stopping, on this connection, exactly as live trailing traffic would be. Once a disconnect
+        // begins or the batch ends, the rest is dropped.
+        let id = record.id, generation = connection
         let held = earlyTraffic
         discardEarlyTraffic()
-        for event in held { receive(event) }
+        for event in held {
+            guard connection == generation, confirmedBatch == id, journal.active?.id == id,
+                  phase == .receiving || phase == .stopping else { break }
+            receive(event)
+        }
     }
 
     private func capture(_ data: Data) {
@@ -1842,10 +1895,11 @@ final class SyncEngine {
         return outcome
     }
 
-    private func disconnect(then next: @escaping () -> Void, onTimeout: (() -> Void)? = nil) {
+    private func disconnect(then next: @escaping () -> Void, onTimeout: (() -> Void)? = nil, cleanup: Bool = false) {
         if radioClosed { next(); return }
         phase = .disconnecting
         afterDisconnect = next
+        cleanupScheduled = cleanup
         arm(timing.disconnect) { [weak self] in
             guard let self, self.phase == .disconnecting, self.afterDisconnect != nil else { return }
             self.connection = UUID()
@@ -1853,6 +1907,7 @@ final class SyncEngine {
             self.radio.retire()
             self.radioClosed = true
             self.afterDisconnect = nil
+            self.cleanupScheduled = false
             self.automaticCleanupUsed = true
             if let onTimeout { onTimeout() }
             else {
@@ -1867,6 +1922,7 @@ final class SyncEngine {
     private func runAfterDisconnect() {
         guard phase == .disconnecting, let next = afterDisconnect else { return }
         afterDisconnect = nil
+        cleanupScheduled = false
         cancelTimer()
         next()
     }
@@ -1882,6 +1938,9 @@ final class SyncEngine {
     }
 
     private func end(_ text: String) {
+        // A cleanup reconnect is already scheduled for when this link closes. A second end (a replayed or trailing
+        // error, a failure while disconnecting) neither replaces nor cancels it, nor its disconnect timeout.
+        if cleanupScheduled, phase == .disconnecting { return }
         cancelTimer()
         if let recovery = downloadsOnRecovery {
             downloadsOnRecovery = nil
@@ -1911,7 +1970,7 @@ final class SyncEngine {
         if gate && purpose != .freshStatus && !automaticCleanupUsed {
             automaticCleanupUsed = true
             message = text + " Reconnecting to make sure the Pendant stopped sending…"
-            disconnect(then: { [weak self] in self?.begin(.cleanup(thenSync: false)) })
+            disconnect(then: { [weak self] in self?.begin(.cleanup(thenSync: false)) }, cleanup: true)
             return
         }
         if !radioClosed {
