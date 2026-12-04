@@ -100,7 +100,9 @@ import PendantModelsTesting
     #endif
 }
 
-func waitUntil(_ condition: @Sendable () -> Bool, seconds: Double = 5) async throws {
+/// Waits for a condition, up to `seconds`. The deadline only matters when the test fails, so it is
+/// generous: a loaded machine can take seconds to schedule a task.
+func waitUntil(_ condition: @Sendable () -> Bool, seconds: Double = 30) async throws {
     let deadline = Date().addingTimeInterval(seconds)
     while !condition() {
         guard Date() < deadline else { throw CancellationError() }

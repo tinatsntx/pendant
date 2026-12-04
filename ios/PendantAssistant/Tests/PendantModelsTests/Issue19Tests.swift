@@ -116,7 +116,8 @@ import PendantModelsTesting
             pipe.finish()
         }
         // Two 40-byte events fit; the third waits without being queued.
-        for _ in 0..<200 where started.count < 3 { try await Task.sleep(nanoseconds: 5_000_000) }
+        // Up to 10 s: a loaded machine can be slow to start the producer.
+        for _ in 0..<2_000 where started.count < 3 { try await Task.sleep(nanoseconds: 5_000_000) }
         try await Task.sleep(nanoseconds: 50_000_000)
         #expect(started.count == 3)
         #expect(pipe.pendingBytes <= 100, "queued \(pipe.pendingBytes)")
@@ -229,39 +230,44 @@ import PendantModelsTesting
             default: "\(reason)"
             }
         }
+        // Each route is also probed through a display-only catalog (the owner's settings unreadable),
+        // which widens nothing and lets no off-phone model answer, so the probe reaches `.settingsUnreadable`.
         for route in Set(routes.map { $0.joined(separator: ",") }) where !route.isEmpty {
-            let catalog = try catalog(route.split(separator: ",").map(String.init))
-            for factories in [allKinds, noOpenAI] {
-                for policy in policies {
-                    let widened = ModelRegistry(catalog: catalog, factories: factories).providersUsedInBackground(policies: policy)
-                    // Every changeable input allows: the same set.
-                    let permissive = RoutingState(policies: policy, savedCredentials: ["cloud", "unpriced", "mac"])
-                    let open = await ModelRouter(registry: ModelRegistry(catalog: catalog, factories: factories), state: permissive)
-                        .decide(RoutingContext(feature: .ask, background: true))
-                    open.skipped.forEach { seen.insert(name($0.reason)) }
-                    let routed = Set(open.candidates.filter { $0.locality.leavesPhone }.map(\.provider.id))
-                    #expect(widened == routed, "\(route) \(policy)")
-                    // Every changeable input refuses: a subset.
-                    var refusing = restrictive
-                    refusing.policies = policy
-                    // Keys saved, but the priced cloud model is past its budget.
-                    var spent = permissive
-                    spent.monthlySpendUSD = ["cloud": 50]
-                    for (context, unreachable) in [
-                        (RoutingContext(feature: .ask, background: true), ["cloud": "down", "unpriced": "down", "mac": "asleep"]),
-                        (RoutingContext(feature: .ask, background: true, includesPrivateMaterial: true), [:]),
-                        (RoutingContext(feature: .ask, background: true, requirements: ModelRequirements(tools: true, minContextTokens: 1_000_000)), [:]),
-                    ] {
-                        var restricted = factories
-                        if !unreachable.isEmpty {
-                            for (kind, factory) in scriptedFactories(unavailable: unreachable) where restricted[kind] != nil { restricted[kind] = factory }
-                        }
-                        for state in [refusing, spent, permissive] {
-                            let decision = await ModelRouter(registry: ModelRegistry(catalog: catalog, factories: restricted), state: state)
-                                .decide(context)
-                            decision.skipped.forEach { seen.insert(name($0.reason)) }
-                            let used = Set(decision.candidates.filter { $0.locality.leavesPhone }.map(\.provider.id))
-                            #expect(used.isSubset(of: widened), "\(route) \(policy) \(context)")
+            for displayOnly in [false, true] {
+                let readable = try catalog(route.split(separator: ",").map(String.init))
+                let catalog = displayOnly ? readable.boundForDisplayOnly(readUnder: 0) : readable
+                for factories in [allKinds, noOpenAI] {
+                    for policy in policies {
+                        let widened = ModelRegistry(catalog: catalog, factories: factories).providersUsedInBackground(policies: policy)
+                        // Every changeable input allows: the same set.
+                        let permissive = RoutingState(policies: policy, savedCredentials: ["cloud", "unpriced", "mac"])
+                        let open = await ModelRouter(registry: ModelRegistry(catalog: catalog, factories: factories), state: permissive)
+                            .decide(RoutingContext(feature: .ask, background: true))
+                        open.skipped.forEach { seen.insert(name($0.reason)) }
+                        let routed = Set(open.candidates.filter { $0.locality.leavesPhone }.map(\.provider.id))
+                        #expect(widened == routed, "\(route) \(policy)")
+                        // Every changeable input refuses: a subset.
+                        var refusing = restrictive
+                        refusing.policies = policy
+                        // Keys saved, but the priced cloud model is past its budget.
+                        var spent = permissive
+                        spent.monthlySpendUSD = ["cloud": 50]
+                        for (context, unreachable) in [
+                            (RoutingContext(feature: .ask, background: true), ["cloud": "down", "unpriced": "down", "mac": "asleep"]),
+                            (RoutingContext(feature: .ask, background: true, includesPrivateMaterial: true), [:]),
+                            (RoutingContext(feature: .ask, background: true, requirements: ModelRequirements(tools: true, minContextTokens: 1_000_000)), [:]),
+                        ] {
+                            var restricted = factories
+                            if !unreachable.isEmpty {
+                                for (kind, factory) in scriptedFactories(unavailable: unreachable) where restricted[kind] != nil { restricted[kind] = factory }
+                            }
+                            for state in [refusing, spent, permissive] {
+                                let decision = await ModelRouter(registry: ModelRegistry(catalog: catalog, factories: restricted), state: state)
+                                    .decide(context)
+                                decision.skipped.forEach { seen.insert(name($0.reason)) }
+                                let used = Set(decision.candidates.filter { $0.locality.leavesPhone }.map(\.provider.id))
+                                #expect(used.isSubset(of: widened), "\(route) \(policy) \(context)")
+                            }
                         }
                     }
                 }
@@ -269,7 +275,7 @@ import PendantModelsTesting
         }
         // The probe reached every skip reason the router has.
         #expect(seen == ["unknownModel", "awayFromPhone", "noAdapter", "notConfigured", "privateMaterial", "localityNotAllowed",
-                         "backgroundNotAllowed", "notCapable", "overBudget", "priceUnknown", "unreachable"])
+                         "backgroundNotAllowed", "notCapable", "overBudget", "priceUnknown", "unreachable", "settingsUnreadable"])
     }
 }
 

@@ -17,7 +17,22 @@ public struct Recording: Identifiable, Sendable {
     /// Page-anchored wall clock for a position in the concatenated audio, including
     /// its end. Returns nil for nonfinite positions and positions outside the recording.
     public func wallClockDate(atAudioOffset offset: TimeInterval) -> Date? { clock.date(at: offset) }
+    /// Every wall-clock instant the audio covers, from the earliest page start to the latest page end.
+    /// With gaps between pages this ends later than `start + duration`.
+    public var wallClockSpan: DateInterval { clock.wallClockSpan ?? DateInterval(start: start, duration: duration) }
     public var pageCount: Int { slices.count }
+    /// The packet the recording starts at on its first page (the last part of `id`).
+    public var firstPacket: Int { slices[0].packets.lowerBound }
+    /// The packet just after the recording's last one, on its last page. A recording split mid-page
+    /// shares that page with the next one, which starts at this packet.
+    public var endPacket: Int { slices[slices.count - 1].packets.upperBound }
+    /// Whether the recording holds the rest of its last page: no later recording starts on that page.
+    /// False only for a recording split mid-page at its length limit.
+    public var ownsRestOfLastPage: Bool { slices[slices.count - 1].reachesPageEnd }
+    /// The wall-clock span of the recording's audio on each of its pages, in page order.
+    public var pageSpans: [RecordingPageSpan] {
+        zip(slices, clock.sliceSpans).map { RecordingPageSpan(page: $0.entry.index, span: $1) }
+    }
     public var inICloudDrive: Bool { slices.contains(where: \.inCloud) }
     /// Gaps or unavailable pages bordering this recording within the same scope.
     public internal(set) var issues: [RecordingIssue] = []
@@ -53,6 +68,12 @@ public struct Recording: Identifiable, Sendable {
     }
 }
 
+/// The wall-clock span of one page's audio in a recording.
+public struct RecordingPageSpan: Hashable, Sendable {
+    public let page: UInt32
+    public let span: DateInterval
+}
+
 /// Missing or unusable source indices discovered during a refresh.
 public struct RecordingIssue: Identifiable, Hashable, Sendable {
     public enum Reason: String, Sendable {
@@ -69,6 +90,8 @@ struct PageSlice: Sendable {
     let entry: LedgerEntry
     let packets: Range<Int>
     var inCloud = false
+    /// Whether the slice runs to the last packet of its page.
+    var reachesPageEnd = true
 }
 
 enum PendantOpus {

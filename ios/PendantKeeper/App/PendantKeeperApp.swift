@@ -52,18 +52,26 @@ final class KeeperAppDelegate: NSObject, UIApplicationDelegate {
 
     func application(_ application: UIApplication,
                      didFinishLaunchingWithOptions options: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
+        // The privacy epoch's writers are wired before any archive commit or transcript save.
+        _ = AIServices.shared
         engine.onArchiveNeedsScheduling = automation.schedule(in:)
         services.register(engine: engine, automation: automation)
+        // A Shortcut can run while Keeper is still opening its archive after a cold launch.
+        KeeperMedia.opener = { [automation, engine] in try await automation.openMedia(engine: engine) }
         if options?[.bluetoothCentrals] != nil { radio.openForRestoration() }
         engine.launch()
         return true
     }
 
     func applicationProtectedDataWillBecomeUnavailable(_ application: UIApplication) {
+        // Synchronously, on the main actor, before the sync engine hears of it: text judged before a
+        // lock is refused at its last check, and a scan spanning it is rejected.
+        KeeperMedia.protectedDataChanged()
         engine.setProtectedDataAvailable(false)
     }
 
     func applicationProtectedDataDidBecomeAvailable(_ application: UIApplication) {
+        KeeperMedia.protectedDataChanged()
         engine.setProtectedDataAvailable(true)
     }
 }

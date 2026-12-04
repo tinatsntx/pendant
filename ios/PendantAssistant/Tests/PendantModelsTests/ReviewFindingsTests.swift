@@ -30,8 +30,11 @@ private let shippedOpen = RoutingState(policies: [.ask: FeaturePolicy(allowHomeN
 @Test func anUnknownProviderIsTreatedAsTheNearestDestination() async throws {
     // A stale one-chat choice names a provider that no longer exists. Where it would have sent text is
     // unknown, so nothing after it may be farther than the phone.
+    // The shipped Ask route is on device only (owner decision 2026-12-04), so the owner's layer puts a
+    // cloud model first to show it is skipped after the unknown one.
+    let user = Data(#"{ "schema": 1, "routes": { "ask": ["anthropic/claude-sonnet-5-5", "apple/system"] } }"#.utf8)
     let context = RoutingContext(feature: .ask, override: ref("gone/model"))
-    let decision = await router(try ModelCatalog.resolveShippedDefaults(user: nil), state: shippedOpen).decide(context)
+    let decision = await router(try ModelCatalog.resolveShippedDefaults(user: user), state: shippedOpen).decide(context)
     #expect(decision.candidates.map(\.ref) == [ref("apple/system")])
     #expect(decision.skipped.map(\.ref) == [ref("gone/model"), ref("anthropic/claude-sonnet-5-5")])
 }

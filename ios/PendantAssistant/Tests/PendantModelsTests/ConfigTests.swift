@@ -14,8 +14,9 @@ import Testing
     #expect(catalog.provider("anthropic")?.auth == .xAPIKey)
     #expect(catalog.provider("anthropic")?.headers["anthropic-version"] == "2023-06-01")
     #expect(catalog.provider("openai")?.maxTokensField == "max_completion_tokens")
-    // Ask on Claude defaults to Sonnet 5.5, with the phone as fallback. Suggestions stay on device.
-    #expect(catalog.route(for: .ask) == [ref("anthropic/claude-sonnet-5-5"), ref("apple/system")])
+    // Owner decision 2026-12-04: Ask starts on Apple's on-device model; a cloud model is the owner's
+    // choice in AI settings. Suggestions stay on device.
+    #expect(catalog.route(for: .ask) == [ref("apple/system")])
     #expect(catalog.route(for: .suggestions) == [ref("apple/system")])
     // $10 a month per provider.
     #expect(catalog.monthlyBudgetUSD == 10)

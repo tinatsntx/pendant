@@ -1,9 +1,28 @@
 import Foundation
 
+/// One search match with the transcript it is in and the segments it covers, read together
+/// (`TranscriptStore.searchMatches`).
+public struct TranscriptSearchMatch: Sendable {
+    public let transcript: Transcript
+    public let segments: [TranscriptSegment]
+    /// The version of the saved transcript the segments were read from (`TranscriptSnapshot.version`).
+    public let version: String
+}
+
 public struct TranscriptSearchHit: Equatable, Sendable {
     public let recordingID: String
+    /// The start offset of the segment the match starts in.
     public let offsetSeconds: TimeInterval
     public let snippet: String
+    /// The start offset of the segment the match ends in. A phrase can run across segments.
+    public let endOffsetSeconds: TimeInterval
+
+    init(recordingID: String, offsetSeconds: TimeInterval, snippet: String, endOffsetSeconds: TimeInterval? = nil) {
+        self.recordingID = recordingID
+        self.offsetSeconds = offsetSeconds
+        self.snippet = snippet
+        self.endOffsetSeconds = endOffsetSeconds ?? offsetSeconds
+    }
 }
 
 struct TranscriptIndex {
@@ -174,7 +193,14 @@ struct TranscriptIndex {
             var snippet = (String(before) + String(match) + String(after)).trimmingCharacters(in: .whitespaces)
             if marked[..<start].suffix(56).count > 55 { snippet = "…" + snippet }
             if marked[marked.index(after: end)...].prefix(56).count > 55 { snippet += "…" }
-            hits.append(TranscriptSearchHit(recordingID: id, offsetSeconds: anchors[anchorIndex].seconds, snippet: snippet))
+            // The segment holding the match's last byte.
+            let lastByte = byteOffset + max(0, match.utf8.count - 1)
+            var endIndex = anchorIndex
+            while endIndex + 1 < anchors.count, anchors[endIndex + 1].byteOffset <= lastByte {
+                endIndex += 1
+            }
+            hits.append(TranscriptSearchHit(recordingID: id, offsetSeconds: anchors[anchorIndex].seconds, snippet: snippet,
+                                            endOffsetSeconds: anchors[endIndex].seconds))
             byteOffset += match.utf8.count
             cursor = marked.index(after: end)
         }

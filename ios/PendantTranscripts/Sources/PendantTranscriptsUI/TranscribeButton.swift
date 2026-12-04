@@ -10,6 +10,8 @@ public struct TranscribeButton: View {
     private let store: TranscriptStore
     private let sourceRevision: RecordingRevision?
     private let wallClockAt: (@Sendable (TimeInterval) -> Date)?
+    private let wallClockSpan: DateInterval?
+    private let sourceAudio: TranscriptAudioRange?
     private let onSaved: (Transcript) -> Void
     // Archive follow-up still runs when the view disappears during the atomic save.
     private let onCommitted: @MainActor () -> Void
@@ -29,6 +31,8 @@ public struct TranscribeButton: View {
         store: TranscriptStore,
         sourceRevision: RecordingRevision? = nil,
         wallClockAt: (@Sendable (TimeInterval) -> Date)? = nil,
+        wallClockSpan: DateInterval? = nil,
+        sourceAudio: TranscriptAudioRange? = nil,
         onCommitted: @escaping @MainActor () -> Void = {},
         onSaved: @escaping (Transcript) -> Void
     ) {
@@ -41,6 +45,8 @@ public struct TranscribeButton: View {
         self.store = store
         self.sourceRevision = sourceRevision
         self.wallClockAt = wallClockAt
+        self.wallClockSpan = wallClockSpan
+        self.sourceAudio = sourceAudio
         self.onSaved = onSaved
     }
 
@@ -50,6 +56,8 @@ public struct TranscribeButton: View {
         transcriber: any Transcriber = OnDeviceTranscriber(), store: TranscriptStore,
         sourceRevision: RecordingRevision? = nil,
         wallClockAt: (@Sendable (TimeInterval) -> Date)? = nil,
+        wallClockSpan: DateInterval? = nil,
+        sourceAudio: TranscriptAudioRange? = nil,
         onCommitted: @escaping @MainActor () -> Void = {},
         prepareAudio: @escaping () async throws -> URL, onSaved: @escaping (Transcript) -> Void
     ) {
@@ -62,6 +70,8 @@ public struct TranscribeButton: View {
         self.store = store
         self.sourceRevision = sourceRevision
         self.wallClockAt = wallClockAt
+        self.wallClockSpan = wallClockSpan
+        self.sourceAudio = sourceAudio
         self.onSaved = onSaved
     }
 
@@ -135,7 +145,8 @@ public struct TranscribeButton: View {
                 try Task.checkCancellation()
                 switch result {
                 case .transcribed(let transcript):
-                    let saved = try await store.save(transcript, sourceRevision: sourceRevision, wallClockAt: wallClockAt)
+                    let saved = try await store.save(transcript, sourceRevision: sourceRevision, wallClockAt: wallClockAt,
+                                                wallClockSpan: wallClockSpan, sourceAudio: sourceAudio)
                     onCommitted()
                     if operation == id { onSaved(saved) }
                 case .unavailable(let reason):

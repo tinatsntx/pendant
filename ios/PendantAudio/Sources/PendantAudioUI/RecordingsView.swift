@@ -12,14 +12,14 @@ public struct RecordingsView: View {
     }
     private let libraryID: LibraryID?
     private let refreshID: Int
-    private let onRefresh: (RecordingIndex.Snapshot) -> Void
+    private let beginRefresh: @MainActor () -> @MainActor (RecordingIndex.Snapshot?) -> Bool
     private let detail: (Recording, RecordingIndex) -> AnyView
     private let makeIndex: @Sendable () throws -> RecordingIndex
 
     /// Uses the app's open archive. Put regenerable files in a separate app-owned directory.
     public init(archive: Archive, derivedRoot: URL, maximumGap: TimeInterval = 30) {
         refreshID = 0
-        onRefresh = { _ in }
+        beginRefresh = { { snapshot in snapshot != nil } }
         detail = { AnyView(RecordingDetailView(recording: $0, index: $1)) }
         libraryID = LibraryID(archive: ObjectIdentifier(archive), derivedRoot: derivedRoot, maximumGap: maximumGap)
         makeIndex = RecordingIndex.loader(archive: archive, derivedRoot: derivedRoot, maximumGap: maximumGap)
@@ -33,12 +33,33 @@ public struct RecordingsView: View {
         libraryID = nil
         makeIndex = { index }
         self.refreshID = refreshID
-        self.onRefresh = onRefresh
+        beginRefresh = { { snapshot in
+            guard let snapshot else { return false }
+            onRefresh(snapshot)
+            return true
+        } }
+        self.detail = { AnyView(detail($0, $1)) }
+    }
+
+    /// Like `init(index:refreshID:onRefresh:detail:)`, with a call before each scan starts. It returns
+    /// what to do when that scan ends: with its snapshot, or with nil when it failed or was cancelled.
+    /// That call says whether the host accepts the scan; the list shows a scan's recordings only once
+    /// it is accepted, and otherwise keeps what it showed. A scan replaced by a newer one before it
+    /// ends calls nothing.
+    public init<Detail: View>(
+        index: RecordingIndex, refreshID: Int,
+        beginRefresh: @escaping @MainActor () -> @MainActor (RecordingIndex.Snapshot?) -> Bool,
+        @ViewBuilder detail: @escaping (Recording, RecordingIndex) -> Detail
+    ) {
+        libraryID = nil
+        makeIndex = { index }
+        self.refreshID = refreshID
+        self.beginRefresh = beginRefresh
         self.detail = { AnyView(detail($0, $1)) }
     }
 
     public var body: some View {
-        RecordingLibrary(makeIndex: makeIndex, refreshID: refreshID, onRefresh: onRefresh, detail: detail)
+        RecordingLibrary(makeIndex: makeIndex, refreshID: refreshID, beginRefresh: beginRefresh, detail: detail)
             .id(libraryID)
     }
 }
@@ -46,7 +67,7 @@ public struct RecordingsView: View {
 private struct RecordingLibrary: View {
     let makeIndex: @Sendable () throws -> RecordingIndex
     let refreshID: Int
-    let onRefresh: (RecordingIndex.Snapshot) -> Void
+    let beginRefresh: @MainActor () -> @MainActor (RecordingIndex.Snapshot?) -> Bool
     let detail: (Recording, RecordingIndex) -> AnyView
     @Environment(\.calendar) private var calendar
     @Environment(\.timeZone) private var timeZone
@@ -56,11 +77,11 @@ private struct RecordingLibrary: View {
     @State private var failure: String?
 
     init(makeIndex: @escaping @Sendable () throws -> RecordingIndex, refreshID: Int,
-         onRefresh: @escaping (RecordingIndex.Snapshot) -> Void,
+         beginRefresh: @escaping @MainActor () -> @MainActor (RecordingIndex.Snapshot?) -> Bool,
          detail: @escaping (Recording, RecordingIndex) -> AnyView) {
         self.makeIndex = makeIndex
         self.refreshID = refreshID
-        self.onRefresh = onRefresh
+        self.beginRefresh = beginRefresh
         self.detail = detail
     }
 
@@ -130,6 +151,7 @@ private struct RecordingLibrary: View {
         refreshAttempt = attempt
         failure = nil
         defer { if refreshAttempt == attempt { refreshAttempt = nil } }
+        let finish = beginRefresh()
         do {
             let makeIndex = self.makeIndex
             let updated = try await performAudioWork {
@@ -137,12 +159,17 @@ private struct RecordingLibrary: View {
                 return (index, try index.refresh())
             }
             guard refreshAttempt == attempt else { return }
-            library = updated
-            loadedRefreshID = refreshID
-            onRefresh(updated.1)
+            // Shown only once the host accepts it: a scan made while the iPhone locked can miss pages.
+            if finish(updated.1) {
+                library = updated
+                loadedRefreshID = refreshID
+            } else {
+                failure = "Keeper couldn't read every recording just now. Unlock your iPhone and pull to refresh."
+            }
         } catch is CancellationError {
-            return
+            _ = finish(nil)
         } catch {
+            _ = finish(nil)
             if refreshAttempt == attempt { failure = error.localizedDescription }
         }
     }

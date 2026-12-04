@@ -39,8 +39,10 @@ private let networkPattern = #"\b(?:NS)?URLSession\w*\b|\bURLRequest\b|\bURLProt
         (try sources(under: "Sources/PendantModels", excluding: "Transport"), ["Foundation", "FoundationModels", "Security", "os"]),
         (try swiftFiles(under: "Sources/PendantModels/Transport"), ["Foundation", "FoundationNetworking", "PendantModels"]),
         (try swiftFiles(under: "Sources/PendantModelsTesting"), ["Foundation", "PendantModels"]),
+        // Hand-offs and Shortcuts leave through another app; this target has no network code (§2.2).
+        (try swiftFiles(under: "Sources/PendantAssistant"), ["Foundation", "PendantModels"]),
         (try swiftFiles(under: "Tests"), ["Foundation", "FoundationNetworking", "Security", "Testing", "PendantModels",
-                                          "PendantModelsTesting", "PendantModelsTransport"]),
+                                          "PendantModelsTesting", "PendantModelsTransport", "PendantAssistant"]),
     ]
     for rule in rules {
         for file in rule.files {
@@ -55,7 +57,8 @@ private let networkPattern = #"\b(?:NS)?URLSession\w*\b|\bURLRequest\b|\bURLProt
 /// §4.1: network code appears only under PendantModels/Transport, which is its own module.
 @Test func networkCodeIsOnlyInTransport() throws {
     let forbidden = try NSRegularExpression(pattern: networkPattern)
-    for file in try sources(under: "Sources/PendantModels", excluding: "Transport") + swiftFiles(under: "Sources/PendantModelsTesting") {
+    for file in try sources(under: "Sources/PendantModels", excluding: "Transport") + swiftFiles(under: "Sources/PendantModelsTesting")
+        + swiftFiles(under: "Sources/PendantAssistant") {
         let source = try String(contentsOf: file, encoding: .utf8)
         let match = forbidden.firstMatch(in: source, range: NSRange(source.startIndex..., in: source))
         #expect(match == nil, "\(file.lastPathComponent) contains network code")

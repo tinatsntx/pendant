@@ -1,4 +1,5 @@
 import Foundation
+import PendantAssistant
 import PendantModels
 #if KEEPER_AI_NETWORK
 import PendantModelsTransport
@@ -13,7 +14,9 @@ import UIKit
 /// model only and links no networking at all.
 final class AIServices: Sendable {
     /// Nil when the support folder cannot be found.
-    static let shared: AIServices? = (try? SyncJournalStore.defaultDirectory()).map { AIServices(library: AssistantLibrary(support: $0)) }
+    static let shared: AIServices? = (try? SyncJournalStore.defaultDirectory()).map {
+        AIServices(library: AssistantLibrary(support: $0, privacyEpoch: .shared))
+    }
 
     #if KEEPER_AI_NETWORK
     static let networkEnabled = true
@@ -26,6 +29,13 @@ final class AIServices: Sendable {
     let ledger: UsageLedger
     let activity: ActivityLog
     let gate: OutboundGate
+    /// The owner's Private marks, read from Assistant Library on every check (§4.3).
+    let marks: StoredPrivacyMarks
+    /// Private marks tapped but not yet written. Every privacy check counts them (§4.3).
+    let pendingMarks: PendingPrivateMarks
+    /// Each archive page's wall-clock span from the newest finished scan, current only until the archive
+    /// changes. Day marks are judged by it; while it is not current, exports are refused (§4.3).
+    let archiveIndex: ArchivePageIndex
     #if KEEPER_AI_NETWORK
     let environment: TransportEnvironment
     #endif
@@ -39,12 +49,24 @@ final class AIServices: Sendable {
         #endif
         ledger = UsageLedger(storage: library)
         activity = ActivityLog(storage: library)
-        // Private marks arrive in phase 2b. Until then every recording counts as Private, so no
-        // recording text can leave the phone; no 1b feature sends any (§4.3). The revision changes
-        // with every write to the switches or the model list, so a request whose policy snapshot
-        // was overtaken by a change is refused at its last step (phase 2b adds mark changes to it).
-        gate = OutboundGate(policies: { library.loadFeatureSettings().policies }, marks: EveryRecordingPrivate(),
-                            revision: { library.settingsRevision })
+        // The owner's Private marks (phase 2b), read as they stand at each check, with marks still being
+        // written (`PendingPrivateMarks`). A transcript is Private when its own source audio (archive
+        // positions) overlaps a marked recording's audio, or when its pages' wall-clock span, from the
+        // current archive index, overlaps a marked day's stored interval. No time zone is read. The gate is bound to the persisted settings revision, the same one model lists are
+        // stamped with (`StoredPrivacyMarks.settingsRevision`); only hand-off text also moves with
+        // marks still being written (`handoffRevision`).
+        // One privacy epoch for every writer and every last check (`PrivacyEpoch.shared`): the marks
+        // file (Assistant Library), the holds, the accepted scan, the archive's commits and lock changes
+        // (`KeeperArchive.observePrivacyChanges`) and transcript saves (`KeeperTranscripts.store`).
+        KeeperArchive.observePrivacyChanges { PrivacyEpoch.shared.advance() }
+        let pending = PendingPrivateMarks(epoch: .shared)
+        pendingMarks = pending
+        // Stale the moment the archive commits a page, before any screen hears of it.
+        let archive = ArchivePageIndex(archiveGeneration: { KeeperArchive.privacyGeneration }, epoch: .shared)
+        archiveIndex = archive
+        marks = StoredPrivacyMarks(library: library, transcripts: KeeperTranscriptSources(), archive: archive, pending: pending,
+                                   epoch: .shared)
+        gate = marks.outboundGate(policies: { library.loadFeatureSettings().policies })
         #if KEEPER_AI_NETWORK
         environment = TransportEnvironment(
             credentials: self.credentials, ledger: ledger, activity: activity, gate: gate,
@@ -57,6 +79,14 @@ final class AIServices: Sendable {
             },
             inForeground: Self.appInForeground)
         #endif
+    }
+
+    /// Builds hand-off and Shortcuts text through the shared source check, bound to the settings
+    /// revision so text composed before a mark change is composed again before it is sent.
+    var composer: HandoffComposer {
+        // The revision also moves when a Private mark is tapped, before its write lands, so text
+        // composed before the tap is stale at once.
+        HandoffComposer(keeperMarks: marks, versions: KeeperTranscriptVersions())
     }
 
     /// The registry with every adapter this build has. Its providers are bound to the settings revision

@@ -70,7 +70,7 @@ struct RecordingGroups {
         while offset < count {
             let length = min(maximumPackets - clock.packetCount, count - offset)
             let packets = offset..<(offset + length)
-            slices.append(PageSlice(entry: entry, packets: packets, inCloud: inCloud))
+            slices.append(PageSlice(entry: entry, packets: packets, inCloud: inCloud, reachesPageEnd: packets.upperBound == count))
             clock.append(pageStart: pageStart, packets: packets)
             offset += length
             previousTime = timestamp
