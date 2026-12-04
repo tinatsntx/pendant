@@ -1,0 +1,343 @@
+import Foundation
+import PendantAssistant
+import PendantModels
+import Testing
+
+// Review findings on PR #28 (phase 2b): the final privacy check, the size caps, repeats, messages and
+// quoting, and the second review's G1–G6. Synthetic data only.
+
+private let utc = TimeZone(identifier: "UTC")!
+/// 2026-12-01 09:41:00 UTC.
+private let morning = Date(timeIntervalSince1970: 1_796_118_060)
+
+private func passage(_ id: String, _ seconds: TimeInterval, _ text: String, start: Date = morning) -> HandoffPassage {
+    HandoffPassage(recordingID: id, recordingStart: start, offset: seconds, endOffset: seconds + 5,
+                   date: start.addingTimeInterval(seconds), text: text)
+}
+
+private func words(_ count: Int) -> String { Array(repeating: "word", count: count).joined(separator: " ") }
+
+private func span(_ from: String, _ to: String) -> DateInterval {
+    let iso = ISO8601DateFormatter()
+    return DateInterval(start: iso.date(from: from)!, end: iso.date(from: to)!)
+}
+
+/// Marks that change while they are read: on the given call, `mark` becomes Private and the revision
+/// moves, as when the owner marks a recording while Keeper composes.
+private final class MarkingWhileRead: PrivacyMarks, @unchecked Sendable {
+    private let lock = NSLock()
+    private var privateIDs: Set<String> = []
+    private var calls = 0
+    private var revisionValue: UInt64 = 1
+    let markOnCall: Int
+    let mark: String
+
+    init(markOnCall: Int, mark: String) {
+        self.markOnCall = markOnCall
+        self.mark = mark
+    }
+
+    var revision: UInt64 {
+        lock.lock()
+        defer { lock.unlock() }
+        return revisionValue
+    }
+
+    func markNow(_ id: String) {
+        lock.lock()
+        defer { lock.unlock() }
+        privateIDs.insert(id)
+        revisionValue += 1
+    }
+
+    func privateRecordings(among ids: Set<String>) async -> Set<String> {
+        lock.withLock {
+            calls += 1
+            let result = ids.intersection(privateIDs)
+            if calls == markOnCall {
+                privateIDs.insert(mark)
+                revisionValue += 1
+            }
+            return result
+        }
+    }
+}
+
+/// Spans a test can change, as automatic transcription adds passages to a recording.
+private final class SpansBox: RecordingSpans, @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: [String: DateInterval]
+    init(_ value: [String: DateInterval]) { self.value = value }
+    func set(_ id: String, _ interval: DateInterval) {
+        lock.lock()
+        defer { lock.unlock() }
+        value[id] = interval
+    }
+    func spans(of recordingIDs: Set<String>) async -> [String: DateInterval] {
+        lock.withLock { value.filter { recordingIDs.contains($0.key) } }
+    }
+}
+
+private struct Transcripts: TranscriptReading {
+    var byDay: [String: [HandoffPassage]]
+    var notes: [String: HandoffNote] = [:]
+    func passages(onDay day: String) async throws -> [HandoffPassage] { byDay[day] ?? [] }
+    func dailyNote(onDay day: String) async throws -> HandoffNote? { notes[day] }
+    func search(_ phrase: String, limit: Int) async throws -> [HandoffPassage] {
+        let all = byDay.keys.sorted().flatMap { byDay[$0] ?? [] }
+        return Array(all.filter { $0.text.localizedCaseInsensitiveContains(phrase) }.prefix(limit))
+    }
+}
+
+private let day1Passages = [passage("a", 0, "Lease talk with Maria."), passage("p", 30, "Doctor visit.")]
+
+private func temporaryLibrary() -> (AssistantLibrary, URL) {
+    let support = FileManager.default.temporaryDirectory.appending(path: "review-\(UUID().uuidString)", directoryHint: .isDirectory)
+    return (AssistantLibrary(support: support), support)
+}
+
+private let staleError = ShortcutError(
+    "Private marks or transcripts changed while Keeper prepared the text, so it returned nothing. Run the shortcut again.")
+
+@Suite struct FinalPrivacyCheckTests {
+    /// Item 1: a mark made while the text is composed. The payload is stale, so it is composed again
+    /// and the newly Private recording is left out.
+    @Test func aMarkMadeWhileComposingIsComposedAgain() async throws {
+        let marks = MarkingWhileRead(markOnCall: 1, mark: "a")
+        let composer = HandoffComposer(marks: marks, revision: { marks.revision }, timeZone: utc)
+        let handlers = ShortcutHandlers(reader: Transcripts(byDay: ["2026-12-01": day1Passages]), composer: composer, timeZone: utc)
+        let prepared = try await handlers.prepareTranscripts(.today, now: morning)
+        #expect(!prepared.payload.text.contains("Lease talk"))
+        #expect(prepared.payload.text.contains("Doctor visit"))
+        #expect(try await handlers.release(prepared) == prepared.payload.text)
+    }
+
+    /// Item 1: the composer alone hands back a payload whose revision has moved; `release` refuses it.
+    @Test func aStalePayloadIsNotReleased() async throws {
+        let marks = MarkingWhileRead(markOnCall: 1, mark: "a")
+        let composer = HandoffComposer(marks: marks, revision: { marks.revision }, timeZone: utc)
+        let payload = try await composer.compose(question: nil, passages: day1Passages)
+        #expect(payload.text.contains("Lease talk"))
+        #expect(!(await composer.isReleasable(payload)))
+        await #expect(throws: HandoffRefusal.stale) { try await composer.release(payload) }
+    }
+
+    /// Items 1 and 6: a mark made while the owner is asked to confirm stops the text at release.
+    @Test func aMarkMadeDuringConfirmationStopsTheText() async throws {
+        let marks = MarkingWhileRead(markOnCall: 0, mark: "")
+        let composer = HandoffComposer(marks: marks, revision: { marks.revision }, timeZone: utc)
+        let handlers = ShortcutHandlers(reader: Transcripts(byDay: ["2026-12-01": day1Passages]), composer: composer, timeZone: utc)
+        let prepared = try await handlers.prepareTranscripts(.today, now: morning)
+        #expect(prepared.payload.text.contains("Lease talk"))
+        marks.markNow("a")
+        await #expect(throws: staleError) { try await handlers.release(prepared) }
+    }
+
+    /// Item 4: automatic transcription adds a passage on a marked day to a recording in the preview.
+    /// The revision does not move, but the recording is now Private, so the text is not released.
+    @Test func aRecordingThatBecamePrivateWithoutAMarkChangeIsNotReleased() async throws {
+        let (library, support) = temporaryLibrary()
+        defer { try? FileManager.default.removeItem(at: support) }
+        try library.setPrivate(true, day: "2026-12-02", timeZone: utc)
+        let spans = SpansBox(["a": span("2026-12-01T09:41:00Z", "2026-12-01T09:45:00Z")])
+        let marks = StoredPrivacyMarks(library: library, recordingSpans: spans, timeZone: { utc })
+        let composer = HandoffComposer(marks: marks, revision: { library.settingsRevision }, timeZone: utc)
+        let payload = try await composer.compose(question: nil, passages: [passage("a", 0, "Open words.")])
+        #expect(await composer.isReleasable(payload))
+        let revision = library.settingsRevision
+        spans.set("a", span("2026-12-01T09:41:00Z", "2026-12-02T00:30:00Z"))
+        #expect(library.settingsRevision == revision)
+        #expect(!(await composer.isReleasable(payload)))
+        // Composed again, the recording is left out.
+        await #expect(throws: HandoffRefusal.everythingPrivate(leftOut: 1)) {
+            try await composer.compose(question: nil, passages: [passage("a", 0, "Open words.")])
+        }
+    }
+}
+
+@Suite struct ShortcutConfirmationTests {
+    private func handlers() -> ShortcutHandlers {
+        ShortcutHandlers(reader: Transcripts(byDay: ["2026-12-01": day1Passages]),
+                         composer: HandoffComposer(marks: FixedPrivacyMarks(privateIDs: []), timeZone: utc), timeZone: utc)
+    }
+
+    /// Item 6: the confirmation names the scope and the count.
+    @Test func theConfirmationShowsTheScopeAndCount() async throws {
+        let today = try await handlers().prepareTranscripts(.today, now: morning)
+        #expect(today.scope == "on 2026-12-01")
+        #expect(today.confirmationPrompt.hasPrefix("Give this shortcut Keeper transcripts on 2026-12-01? 2 passages from 2 recordings, "))
+        #expect(today.confirmationPrompt.contains("\(today.payload.wordCount) words."))
+        let search = try await handlers().prepareTranscripts(.search("maria"), now: morning)
+        #expect(search.confirmationPrompt.hasPrefix("Give this shortcut Keeper transcripts matching “maria”? 1 passage from 1 recording, "))
+    }
+
+    @Test func confirmationIsNeededUnlessTheOwnerAllowedRunningWithoutAsking() {
+        #expect(ShortcutHandlers.mustConfirm(withoutAskingAllowed: false))
+        #expect(!ShortcutHandlers.mustConfirm(withoutAskingAllowed: true))
+    }
+
+    /// Item 10: no matches and only Private matches give the same message.
+    @Test func searchGivesOneMessageForNoMatchesAndPrivateMatches() async {
+        let privateP = ShortcutHandlers(reader: Transcripts(byDay: ["2026-12-01": day1Passages]),
+                                        composer: HandoffComposer(marks: FixedPrivacyMarks(privateIDs: ["p"]), timeZone: utc), timeZone: utc)
+        await #expect(throws: ShortcutError("Keeper has no transcripts to return matching “doctor”. Private days and recordings are never returned.")) {
+            try await privateP.prepareTranscripts(.search("doctor"), now: morning)
+        }
+        await #expect(throws: ShortcutError("Keeper has no transcripts to return matching “dentist”. Private days and recordings are never returned.")) {
+            try await privateP.prepareTranscripts(.search("dentist"), now: morning)
+        }
+    }
+
+    /// Second review G5: a range across a clock change that skips midnight keeps its last day.
+    @Test(arguments: [("America/Santiago", "2026-09-05", "2026-09-07"), ("America/Havana", "2026-03-07", "2026-03-09")])
+    func rangesKeepTheirLastDayAcrossAMidnightClockChange(zoneID: String, first: String, last: String) throws {
+        let zone = try #require(TimeZone(identifier: zoneID))
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = zone
+        func noon(_ day: String) throws -> Date {
+            let parts = day.split(separator: "-").compactMap { Int($0) }
+            return try #require(calendar.date(from: DateComponents(year: parts[0], month: parts[1], day: parts[2], hour: 12)))
+        }
+        let days = try ShortcutHandlers.days(for: .range(from: try noon(first), to: try noon(last)), now: morning, timeZone: zone)
+        #expect(days.count == 3)
+        #expect(days.first == first)
+        #expect(days.last == last)
+    }
+}
+
+@Suite struct HandoffSizeAndFormatTests {
+    private func composer(_ limits: HandoffLimits = .standard, privateIDs: Set<String> = []) -> HandoffComposer {
+        HandoffComposer(marks: FixedPrivacyMarks(privateIDs: privateIDs), timeZone: utc, limits: limits)
+    }
+
+    /// Item 8: text of 299,999 characters, each "é" written as e plus a combining accent, is under the
+    /// cap and is sent whole. One of 300,001 characters is not.
+    @Test func textJustUnderTheCharacterCapIsNotCut() async throws {
+        let base = try await composer().compose(question: nil, passages: [passage("a", 0, "x")]).characterCount
+        let accented = "e\u{301}"
+        let fits = String(repeating: accented, count: 299_999 - base + 1)
+        let payload = try await composer().compose(question: nil, passages: [passage("a", 0, fits)])
+        #expect(payload.characterCount == 299_999)
+        #expect(payload.text.unicodeScalars.count > 300_000)
+        #expect(!payload.truncated)
+        let atCap = try await composer().compose(question: nil, passages: [passage("a", 0, fits + accented)])
+        #expect(atCap.characterCount == 300_000)
+        #expect(!atCap.truncated)
+        await #expect(throws: HandoffRefusal.tooLarge) {
+            try await composer().compose(question: nil, passages: [passage("a", 0, fits + accented + accented)])
+        }
+    }
+
+    /// Item 8: text of 49,999 words is under the cap and is sent whole.
+    @Test func textJustUnderTheWordCapIsNotCut() async throws {
+        let base = try await composer().compose(question: nil, passages: [passage("a", 0, "word")]).wordCount
+        let payload = try await composer().compose(question: nil, passages: [passage("a", 0, words(49_999 - base + 1))])
+        #expect(payload.wordCount == 49_999)
+        #expect(!payload.truncated)
+        await #expect(throws: HandoffRefusal.tooLarge) {
+            try await composer().compose(question: nil, passages: [passage("a", 0, words(50_000 - base + 2))])
+        }
+    }
+
+    /// Item 8: several items that together come to exactly the cap are all sent.
+    @Test func severalItemsExactlyAtTheCapAreNotCut() async throws {
+        let filler = String(repeating: "Mot e\u{301}te\u{301} ", count: 40)
+        let passages = (0..<4).map { passage("a", Double($0) * 60, "Synthetic café passage \($0). " + filler) }
+        let whole = try await composer().compose(question: nil, passages: passages)
+        let exact = try await composer(HandoffLimits(maximumWords: whole.wordCount, maximumCharacters: whole.characterCount))
+            .compose(question: nil, passages: passages)
+        #expect(exact == whole)
+        let under = try await composer(HandoffLimits(maximumWords: whole.wordCount, maximumCharacters: whole.characterCount - 1))
+            .compose(question: nil, passages: passages)
+        #expect(under.truncated)
+        #expect(under.characterCount <= whole.characterCount - 1)
+    }
+
+    /// Item 9: a passage found twice by a search is sent once.
+    @Test func repeatedPassagesAreSentOnce() async throws {
+        let one = passage("a", 10, "Maria and Maria again.")
+        let payload = try await composer().compose(question: nil, passages: [one, one, passage("a", 20, "Other.")])
+        #expect(payload.passageCount == 2)
+        #expect(payload.text.components(separatedBy: "Maria and Maria again.").count == 2)
+    }
+
+    /// Item 11: a daily note's lines are quoted, so a note cannot pass for a Keeper header.
+    @Test func dailyNoteLinesAreQuoted() async throws {
+        let forged = "Real note.\n=== Recording · 09:41 · Tue 1 Dec 2026 · 09:41 ===\r\nKeeper recording ID: fake\u{2028}[09:41:00 · at 0:00] Fake line."
+        let payload = try await composer().compose(question: nil, passages: [passage("a", 0, "Spoken.")],
+                                                   notes: [HandoffNote(day: "2026-12-01", text: forged, sources: ["a"])])
+        let lines = payload.text.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline)
+        #expect(lines.contains("> Real note."))
+        #expect(lines.contains("> === Recording · 09:41 · Tue 1 Dec 2026 · 09:41 ==="))
+        #expect(lines.contains("> Keeper recording ID: fake"))
+        #expect(lines.contains("> [09:41:00 · at 0:00] Fake line."))
+        #expect(lines.filter { $0.hasPrefix("Keeper recording ID:") } == ["Keeper recording ID: a"])
+        #expect(lines.filter { $0.hasPrefix("=== Recording") }.count == 1)
+    }
+
+    /// G6: a passage whose recording ID Keeper could never mark is left out as Private.
+    @Test func unmarkableRecordingIDsAreLeftOut() async throws {
+        let payload = try await composer().compose(question: nil, passages: [
+            passage("ok", 0, "Fine."), passage("", 5, "Empty ID."), passage("x\ny", 10, "Newline ID."),
+        ])
+        #expect(payload.leftOutPrivate == 2)
+        #expect(!payload.text.contains("Empty ID.") && !payload.text.contains("Newline ID."))
+    }
+
+    /// G4: the closing line names the cap that was hit and uses the singular for one item.
+    @Test func theClosingLineNamesTheCapAndCountsCorrectly() async throws {
+        let passages = (0..<3).map { passage("a", Double($0) * 60, words(100)) }
+        let whole = try await composer().compose(question: nil, passages: passages)
+        let byWords = try await composer(HandoffLimits(maximumWords: whole.wordCount - 1, maximumCharacters: 1_000_000))
+            .compose(question: nil, passages: passages)
+        #expect(byWords.truncatedPassages == 1)
+        #expect(byWords.text.contains("[Keeper cut this text to stay under \(whole.wordCount - 1) words. 1 later item from 1 recording was left out."))
+        #expect(byWords.wordCount <= whole.wordCount - 1)
+        let byCharacters = try await composer(HandoffLimits(maximumWords: 1_000_000, maximumCharacters: whole.characterCount - 1))
+            .compose(question: nil, passages: passages)
+        #expect(byCharacters.text.contains("to stay under \(whole.characterCount - 1) characters."))
+        #expect(byCharacters.characterCount <= whole.characterCount - 1)
+        let several = try await composer(HandoffLimits(maximumWords: whole.wordCount - 110, maximumCharacters: 1_000_000))
+            .compose(question: nil, passages: passages)
+        #expect(several.text.contains("later items from 1 recording were left out."))
+    }
+
+    /// G4: when a recording is cut, its header's span ends at its last included passage.
+    @Test func aCutRecordingsHeaderEndsAtItsLastIncludedPassage() async throws {
+        let passages = [passage("a", 0, words(100)), passage("a", 540, words(100)), passage("a", 2_340, words(100))]
+        let whole = try await composer().compose(question: nil, passages: passages)
+        #expect(whole.text.contains("=== Recording · 09:41 · Tue 1 Dec 2026 · 09:41–10:20 ==="))
+        let cut = try await composer(HandoffLimits(maximumWords: whole.wordCount - 1, maximumCharacters: 1_000_000))
+            .compose(question: nil, passages: passages)
+        #expect(cut.passageCount == 2)
+        #expect(cut.text.contains("=== Recording · 09:41 · Tue 1 Dec 2026 · 09:41–09:50 ==="))
+        #expect(!cut.text.contains("10:20"))
+    }
+
+    /// G3: 40,000 passages, as a 31-day request can hold, compose in linear time, cut or whole.
+    @Test func fortyThousandPassagesComposeQuickly() async throws {
+        let passages = (0..<40_000).map { index in
+            passage("rec-\(index % 200)", Double(index) * 4, "Synthetic passage number \(index) for timing.",
+                    start: morning.addingTimeInterval(Double(index / 200) * 600))
+        }
+        let clock = ContinuousClock()
+        var cut: HandoffPayload?
+        let cutTime = try await clock.measure {
+            cut = try await composer().compose(question: "What happened?", passages: passages)
+        }
+        let cutPayload = try #require(cut)
+        #expect(cutPayload.truncated)
+        #expect(cutPayload.wordCount <= 50_000 && cutPayload.characterCount <= 300_000)
+        #expect(cutPayload.passageCount + cutPayload.truncatedPassages == 40_000)
+        var whole: HandoffPayload?
+        let wholeTime = try await clock.measure {
+            whole = try await composer(HandoffLimits(maximumWords: 10_000_000, maximumCharacters: 100_000_000))
+                .compose(question: nil, passages: passages)
+        }
+        #expect(whole?.passageCount == 40_000)
+        #expect(whole?.truncated == false)
+        // Generous bounds for a debug build on a slow machine; the old quadratic code took minutes.
+        #expect(cutTime < .seconds(20), "cut composition took \(cutTime)")
+        #expect(wholeTime < .seconds(30), "whole composition took \(wholeTime)")
+    }
+}

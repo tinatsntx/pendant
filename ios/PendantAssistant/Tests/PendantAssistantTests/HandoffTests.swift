@@ -158,15 +158,16 @@ private struct FixedTranscripts: TranscriptReading {
         // The day's note lists the Private recording as a source, so it is left out too.
         #expect(!result.text.contains("Day note."))
         #expect(result.leftOutPrivate == 2)
-        await #expect(throws: ShortcutError("Every transcript on 2026-12-01 is Private, so Keeper returned nothing.")) {
+        // The same message as for a day with no transcripts, so it does not tell Private matches apart.
+        await #expect(throws: ShortcutError("Keeper has no transcripts to return on 2026-12-01. Private days and recordings are never returned.")) {
             try await handlers(["a", "p"]).getTranscripts(.today, now: day1)
         }
         let withNote = try await handlers().getTranscripts(.today, includeDailyNotes: true, now: day1)
-        #expect(withNote.text.contains("=== Daily note · 2026-12-01 ===\nDay note."))
+        #expect(withNote.text.contains("=== Daily note · 2026-12-01 ===\n> Day note."))
     }
 
     @Test func nothingToReturnIsAClearError() async {
-        await #expect(throws: ShortcutError("Keeper has no transcripts on 2026-11-20.")) {
+        await #expect(throws: ShortcutError("Keeper has no transcripts to return on 2026-11-20. Private days and recordings are never returned.")) {
             try await handlers().getTranscripts(.day(morning.addingTimeInterval(-11 * 86_400)), now: day1)
         }
         await #expect(throws: ShortcutError("Enter words to search for.")) {

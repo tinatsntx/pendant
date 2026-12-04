@@ -21,7 +21,7 @@ struct PrivateMarkSection: View {
                 case .recording(let id): state.setPrivate(value, recording: id)
                 }
             }))
-            .disabled(state.marksProblem != nil)
+            .disabled(state.marksProblem != nil || !state.marksLoaded)
             if let problem = state.marksProblem ?? state.changeProblem {
                 Label(problem, systemImage: "exclamationmark.triangle").font(.footnote)
             }
@@ -192,14 +192,20 @@ struct HandoffSheet: View {
         }
     }
 
-    /// Composes again if a Private mark changed since the text was made, then opens the share sheet.
+    /// Checks the text once more just before the share sheet opens: the settings revision, and each
+    /// source recording against the Private marks and its transcript as they stand now. A passage
+    /// transcribed on a marked day while the preview was open makes its recording Private without a
+    /// mark change. If anything changed, composes again and asks the owner to check the text.
     private func share() async {
         guard let current = payload else { return }
-        if !state.isCurrent(current) {
+        let from = composedFrom
+        guard await state.isReleasable(current) else {
             await compose()
-            notice = "Private marks changed, so the text was prepared again. Check it and share again."
+            notice = "Private marks or transcripts changed, so the text was prepared again. Check it and share again."
             return
         }
+        // The owner may have edited the question, or the text been composed again, during the check.
+        guard payload == current, composedFrom == from, from == inputs else { return }
         notice = nil
         sharing = ShareItem(text: current.text)
     }

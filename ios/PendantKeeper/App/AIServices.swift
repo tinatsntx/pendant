@@ -43,11 +43,11 @@ final class AIServices: Sendable {
         ledger = UsageLedger(storage: library)
         activity = ActivityLog(storage: library)
         // The owner's Private marks (phase 2b), read as they stand at each check. A recording is Private
-        // when it or a day it covers is marked; while a day is marked, a recording the transcript library
-        // cannot place counts as Private. The revision changes with every write to the switches, the
-        // model list or the marks, so a request whose snapshot was overtaken by a change is refused at
-        // its last step.
-        marks = StoredPrivacyMarks(library: library, recordingDays: TranscriptStoreDays())
+        // when it is marked or its transcript's absolute span overlaps the hours a marked day covers;
+        // while a day is marked, a recording the transcript library cannot place counts as Private. The
+        // revision changes with every write to the switches, the model list or the marks, so a request
+        // whose snapshot was overtaken by a change is refused at its last step.
+        marks = StoredPrivacyMarks(library: library, recordingSpans: TranscriptStoreSpans())
         gate = OutboundGate(policies: { library.loadFeatureSettings().policies }, marks: marks,
                             revision: { library.settingsRevision })
         #if KEEPER_AI_NETWORK

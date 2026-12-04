@@ -156,17 +156,17 @@ public actor TranscriptStore {
         return try TranscriptIndex(url: database).days(summarized: false)
     }
 
-    /// The days (`yyyy-MM-dd`, in this store's time zone) on which each recording's transcript has
-    /// text. A recording with no saved transcript, or no text, is left out. Keeper uses this to apply
-    /// a Private day to the recordings it covers.
-    public func days(for recordingIDs: Set<String>) throws -> [String: Set<String>] {
-        try ensureProjections()
-        let index = try TranscriptIndex(url: database)
-        var result: [String: Set<String>] = [:]
+    /// The wall-clock span of each recording's transcript (`Transcript.coveredSpan`), as absolute
+    /// times read from the saved JSON. It does not depend on this store's time zone or its day index,
+    /// so it stays right when the iPhone changes zone while the store is open. Keeper matches it
+    /// against the hours a Private day covers. A recording with no saved transcript, or one that cannot
+    /// be read, is left out; Keeper then counts it as Private whenever a day is marked.
+    public func spans(for recordingIDs: Set<String>) throws -> [String: DateInterval] {
+        var result: [String: DateInterval] = [:]
         for id in recordingIDs {
             try Task.checkCancellation()
-            let days = try index.days(for: id)
-            if !days.isEmpty { result[id] = days }
+            guard let transcript = try? self.transcript(for: id) else { continue }
+            result[id] = transcript.coveredSpan
         }
         return result
     }

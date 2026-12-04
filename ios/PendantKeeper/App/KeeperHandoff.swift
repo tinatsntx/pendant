@@ -39,12 +39,13 @@ enum KeeperTranscripts {
     }
 }
 
-/// Recording days for the Private marks, from the shared transcript store. Until the store is open
-/// nothing is placed, so while any day is marked every recording counts as Private (§4.3).
-struct TranscriptStoreDays: RecordingDays {
-    func days(of recordingIDs: Set<String>) async -> [String: Set<String>] {
+/// Recording spans for the Private marks, from the shared transcript store's saved JSON. They are
+/// absolute times, so the store's time zone, fixed when it was opened, plays no part. Until the store
+/// is open nothing is placed, so while any day is marked every recording counts as Private (§4.3).
+struct TranscriptStoreSpans: RecordingSpans {
+    func spans(of recordingIDs: Set<String>) async -> [String: DateInterval] {
         guard let store = try? KeeperTranscripts.existingStore() else { return [:] }
-        return (try? await store.days(for: recordingIDs)) ?? [:]
+        return (try? await store.spans(for: recordingIDs)) ?? [:]
     }
 }
 
@@ -81,11 +82,14 @@ struct KeeperTranscriptReader: TranscriptReading {
         return try await passages(for: hits)
     }
 
-    /// The full passages behind search hits, in hit order.
+    /// The full passages behind search hits, in hit order. A search returns one hit per occurrence,
+    /// so a passage with several matches is listed once.
     func passages(for hits: [TranscriptSearchHit]) async throws -> [HandoffPassage] {
         var transcripts: [String: Transcript?] = [:]
         var result: [HandoffPassage] = []
+        var seen: Set<String> = []
         for hit in hits {
+            guard seen.insert("\(hit.offsetSeconds)|\(hit.recordingID)").inserted else { continue }
             if transcripts[hit.recordingID] == nil { transcripts[hit.recordingID] = try await store.transcript(for: hit.recordingID) }
             guard let transcript = transcripts[hit.recordingID] ?? nil,
                   let segment = transcript.segments.first(where: { $0.startOffset == hit.offsetSeconds }) else { continue }
@@ -148,31 +152,75 @@ final class KeeperAIState {
         reload()
     }
 
+    /// Whether the marks have been read once. Until then every day and recording shows as Private and
+    /// the switches wait, so a switch is never shown off for a day that is marked.
+    private(set) var marksLoaded = false
+    private var reloading = false
+    private var reloadAgain = false
+    /// The last change started, so changes reach the file in the order the owner made them.
+    private var lastChange: Task<Void, Never>?
+
+    /// What one read of Assistant Library found.
+    private struct Loaded: Sendable {
+        var marks: PrivateMarkSet?
+        var marksProblem: String?
+        var notes: [AINote]?
+        var notesProblem: String?
+    }
+
+    /// Reads the marks and AI notes off the main actor (the AI notes may be up to 8 MB). Calls made
+    /// while a read is running are coalesced into one more read after it.
     func reload() {
         guard let library = services?.library else {
             marksProblem = "Keeper's support folder could not be found, so every recording stays on this iPhone."
+            marksLoaded = true
             return
         }
+        if reloading {
+            reloadAgain = true
+            return
+        }
+        reloading = true
+        Task {
+            repeat {
+                reloadAgain = false
+                let loaded = await Self.load(library)
+                apply(loaded)
+            } while reloadAgain
+            reloading = false
+        }
+    }
+
+    private nonisolated static func load(_ library: AssistantLibrary) async -> Loaded {
+        var loaded = Loaded()
         do {
-            marks = try library.loadPrivateMarks()
-            marksProblem = nil
+            loaded.marks = try library.loadPrivateMarks()
         } catch {
-            marksProblem = "Private marks could not be read, so every recording stays on this iPhone. \(AssistantLibrary.describe(error))"
+            loaded.marksProblem = "Private marks could not be read, so every recording stays on this iPhone. \(AssistantLibrary.describe(error))"
         }
         do {
-            notes = try library.loadAINotes()
-            notesProblem = nil
+            loaded.notes = try library.loadAINotes()
         } catch {
-            notesProblem = "AI notes could not be read. \(AssistantLibrary.describe(error))"
+            loaded.notesProblem = "AI notes could not be read. \(AssistantLibrary.describe(error))"
         }
+        return loaded
+    }
+
+    private func apply(_ loaded: Loaded) {
+        if let marks = loaded.marks { self.marks = marks }
+        marksProblem = loaded.marksProblem
+        if let notes = loaded.notes { self.notes = notes }
+        notesProblem = loaded.notesProblem
+        marksLoaded = true
         revision += 1
     }
 
-    func isPrivate(day: String) -> Bool { marksProblem != nil || marks.days.contains(day) }
-    func isPrivate(recording id: String) -> Bool { marksProblem != nil || marks.recordings.contains(id) }
+    func isPrivate(day: String) -> Bool { !marksLoaded || marksProblem != nil || marks.days.contains(day) }
+    func isPrivate(recording id: String) -> Bool { !marksLoaded || marksProblem != nil || marks.recordings.contains(id) }
 
     func setPrivate(_ value: Bool, day: String) {
-        change { try $0.setPrivate(value, day: day) }
+        let zone = TimeZone.current
+        change { try $0.setPrivate(value, day: day, timeZone: zone) }
     }
 
     func setPrivate(_ value: Bool, recording id: String) {
@@ -191,15 +239,24 @@ final class KeeperAIState {
         return phrase.isEmpty ? Array(Set(notes.map(\.day))) : AINoteRules.days(matching: phrase, in: notes)
     }
 
-    private func change(_ edit: (AssistantLibrary) throws -> Void) {
+    /// Writes a change off the main actor, after any change still being written, then reloads.
+    private func change(_ edit: @escaping @Sendable (AssistantLibrary) throws -> Void) {
         guard let library = services?.library else { return }
+        let previous = lastChange
+        lastChange = Task {
+            await previous?.value
+            changeProblem = await Self.write(edit, to: library)
+            reload()
+        }
+    }
+
+    private nonisolated static func write(_ edit: @Sendable (AssistantLibrary) throws -> Void, to library: AssistantLibrary) async -> String? {
         do {
             try edit(library)
-            changeProblem = nil
+            return nil
         } catch {
-            changeProblem = AssistantLibrary.describe(error)
+            return AssistantLibrary.describe(error)
         }
-        reload()
     }
 
     /// Composes the text for a hand-off. Every passage goes through the shared source check.
@@ -221,6 +278,12 @@ final class KeeperAIState {
         return try await services.composer.compose(question: question, passages: passages, notes: notes)
     }
 
-    /// Whether a payload was composed under the Private marks that hold now.
-    func isCurrent(_ payload: HandoffPayload) -> Bool { services?.library.settingsRevision == payload.revision }
+    /// Whether a payload may leave now: composed under the settings revision that holds now, and none
+    /// of its recordings Private under the marks and transcripts as they stand now. A passage
+    /// transcribed on a marked day after the text was composed makes its recording Private without
+    /// moving the revision, so the sources are checked again (`HandoffComposer.isReleasable`).
+    func isReleasable(_ payload: HandoffPayload) async -> Bool {
+        guard let services else { return false }
+        return await services.composer.isReleasable(payload)
+    }
 }

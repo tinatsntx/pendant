@@ -215,17 +215,47 @@ func temporaryDirectory() throws -> URL {
     #expect(decoded.startDate(for: segment) == Date(timeIntervalSinceReferenceDate: 107))
 }
 
-/// Phase 2b: Keeper applies a Private day to every recording whose transcript has text on it.
-@Test func daysForRecordingsCoverMidnightAndSkipUnknown() async throws {
+/// Phase 2b: Keeper judges Private days against each recording's absolute span, not the day index.
+@Test func spansCoverAPassageAcrossMidnightAndSkipUnknown() async throws {
     let directory = try temporaryDirectory()
     defer { try? FileManager.default.removeItem(at: directory) }
     let store = try TranscriptStore(directory: directory, timeZone: .gmt)
-    let late = try #require(ISO8601DateFormatter().date(from: "2026-12-01T23:59:00Z"))
-    try await store.save(Transcript(recordingID: "night", recordingStart: late, segments: [
-        TranscriptSegment(startOffset: 0, endOffset: 30, text: "Before midnight."),
-        TranscriptSegment(startOffset: 120, endOffset: 150, text: "After midnight."),
-        TranscriptSegment(startOffset: 90_000, endOffset: 90_010, text: "   "),
+    let iso = ISO8601DateFormatter()
+    let start = try #require(iso.date(from: "2026-12-01T23:59:55Z"))
+    // One passage from 23:59:55 to 00:00:10: the index files it under Dec 1 only.
+    try await store.save(Transcript(recordingID: "night", recordingStart: start, segments: [
+        TranscriptSegment(startOffset: 0, endOffset: 15, text: "Across midnight."),
     ], engine: .speechAnalyzer, localeIdentifier: "en_US"))
-    let days = try await store.days(for: ["night", "missing"])
-    #expect(days == ["night": ["2026-12-01", "2026-12-02"]])
+    #expect(try await store.transcriptDay("2026-12-02").passages.isEmpty)
+    let spans = try await store.spans(for: ["night", "missing"])
+    #expect(spans == ["night": DateInterval(start: start, end: try #require(iso.date(from: "2026-12-02T00:00:10Z")))])
+}
+
+/// The span starts at the recording's start, before its first words, and runs to the end of the
+/// recorded audio when the source is known.
+@Test func spanIncludesSilenceBeforeTheFirstWordsAndAfterTheLast() async throws {
+    let iso = ISO8601DateFormatter()
+    let start = try #require(iso.date(from: "2026-12-01T23:55:00Z"))
+    var transcript = Transcript(recordingID: "quiet", recordingStart: start, segments: [
+        TranscriptSegment(startOffset: 360, endOffset: 370, text: "First words at 00:01."),
+    ], engine: .speechAnalyzer, localeIdentifier: "en_US")
+    #expect(transcript.coveredSpan == DateInterval(start: start, end: start.addingTimeInterval(370)))
+    transcript.sourceRevision = RecordingRevision(start: start, duration: 7_200, revision: "r1")
+    #expect(transcript.coveredSpan == DateInterval(start: start, end: start.addingTimeInterval(7_200)))
+}
+
+/// A store opened in one zone reports the same absolute spans after the iPhone moves to another, so a
+/// long-lived store never judges Private days in a stale zone.
+@Test func spansDoNotDependOnTheStoreTimeZone() async throws {
+    let directory = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let start = try #require(ISO8601DateFormatter().date(from: "2026-12-02T06:15:00Z"))
+    let chicago = try TranscriptStore(directory: directory, timeZone: try #require(TimeZone(identifier: "America/Chicago")))
+    try await chicago.save(Transcript(recordingID: "trip", recordingStart: start, segments: [
+        TranscriptSegment(startOffset: 0, endOffset: 30, text: "Early words."),
+    ], engine: .speechAnalyzer, localeIdentifier: "en_US"))
+    let losAngeles = try TranscriptStore(directory: directory, timeZone: try #require(TimeZone(identifier: "America/Los_Angeles")))
+    let fromChicago = try await chicago.spans(for: ["trip"])
+    #expect(try await losAngeles.spans(for: ["trip"]) == fromChicago)
+    #expect(fromChicago["trip"] == DateInterval(start: start, end: start.addingTimeInterval(30)))
 }

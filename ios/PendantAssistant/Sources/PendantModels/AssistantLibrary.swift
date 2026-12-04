@@ -361,7 +361,10 @@ public struct AssistantLibrary: Sendable {
     /// the discovered model lists that make up the model list. The usage ledger and activity log are
     /// not among them, so recording a request never invalidates its own decision.
     /// The Private marks are among them (phase 2b): a mark change invalidates every decision made before it.
-    static let policyFileNames: Set<String> = [featureSettingsName, userConfigName, discoveredModelsName, privateMarksName]
+    /// So is "Let Shortcuts get transcripts without asking", which decides whether transcript text leaves
+    /// through Shortcuts without the owner's confirmation.
+    static let policyFileNames: Set<String> = [featureSettingsName, userConfigName, discoveredModelsName, privateMarksName,
+                                               shortcutSettingsName]
 
     /// A counter that changes after every write to a file the outbound gate's decisions depend on
     /// (`policyFileNames`), for `OutboundGate.revision`. It is per folder and per process, read without
@@ -630,18 +633,28 @@ extension AssistantLibrary {
     static let maximumAINotesSize = 8 << 20
 
     /// The owner's Private marks. A missing file means nothing is marked. A file that cannot be read,
-    /// repeats a key or has another schema throws; callers then treat every recording as Private, and
-    /// the file is never rewritten until it is fixed or removed.
+    /// repeats a key, has another schema or holds a day, zone or recording the write API would refuse
+    /// throws; callers then treat every recording as Private, and the file is never rewritten until it
+    /// is fixed or removed.
     public func loadPrivateMarks() throws -> PrivateMarkSet {
         guard let data = try read(Self.privateMarksName) else { return PrivateMarkSet() }
         return try Self.decodeMarks(data)
     }
 
-    /// Marks or unmarks a day (`yyyy-MM-dd`). Bumps `settingsRevision` once the file is replaced.
-    public func setPrivate(_ isPrivate: Bool, day: String) throws {
+    /// Marks or unmarks a day (`yyyy-MM-dd`). A mark records `timeZone`, the zone the owner sees the
+    /// day in, so it keeps covering the same hours after the iPhone changes zone. Marking a day already
+    /// marked in another zone adds this zone too; unmarking removes the day in every zone. Bumps
+    /// `settingsRevision` once the file is replaced.
+    public func setPrivate(_ isPrivate: Bool, day: String, timeZone: TimeZone = .current) throws {
         guard PrivateMarkSet.isDay(day) else { throw AssistantLibraryError("\(day) is not a day Keeper can mark.") }
+        let zone = timeZone.identifier
+        guard PrivateMarkSet.isTimeZoneID(zone) else { throw AssistantLibraryError("This iPhone's time zone cannot be recorded with the mark.") }
         try updateMarks { marks in
-            if isPrivate { marks.days.insert(day) } else { marks.days.remove(day) }
+            if isPrivate {
+                marks.dayMarks.insert(PrivateDayMark(day: day, timeZone: zone))
+            } else {
+                marks.dayMarks = marks.dayMarks.filter { $0.day != day }
+            }
         }
     }
 
@@ -665,12 +678,32 @@ extension AssistantLibrary {
         let before = marks
         change(&marks)
         guard marks != before else { return }
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.sortedKeys, .prettyPrinted]
-        let data = try encoder.encode(marks)
+        let data = try Self.encodeMarks(marks)
         try Self.requireSize(data, name: Self.privateMarksName)
         guard (try? Self.decodeMarks(data)) == marks else { throw Self.roundTripError(Self.privateMarksName) }
         try write(data, named: Self.privateMarksName)
+    }
+
+    /// Schema 1, written before day marks kept their time zone.
+    struct MarksFileV1: Codable {
+        var schema: Int
+        var days: [String]
+        var recordings: [String]
+    }
+
+    struct MarksFileV2: Codable {
+        var schema: Int
+        var days: [PrivateDayMark]
+        var recordings: [String]
+    }
+
+    /// Always schema 2, sorted so the file is stable.
+    static func encodeMarks(_ marks: PrivateMarkSet) throws -> Data {
+        let days = marks.dayMarks.sorted { ($0.day, $0.timeZone ?? "") < ($1.day, $1.timeZone ?? "") }
+        let file = MarksFileV2(schema: PrivateMarkSet.schema, days: days, recordings: marks.recordings.sorted())
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys, .prettyPrinted]
+        return try encoder.encode(file)
     }
 
     static func decodeMarks(_ data: Data) throws -> PrivateMarkSet {
@@ -678,14 +711,91 @@ extension AssistantLibrary {
         guard let schema = try? JSONDecoder().decode(SchemaOnly.self, from: data).schema else {
             throw AssistantLibraryError("Has no schema number.")
         }
-        guard schema == PrivateMarkSet.schema else {
-            throw AssistantLibraryError("Schema \(schema) is not supported. This build reads schema \(PrivateMarkSet.schema).")
-        }
+        let marks: PrivateMarkSet
         do {
-            return try JSONDecoder().decode(PrivateMarkSet.self, from: data)
+            switch schema {
+            case 1:
+                let file = try JSONDecoder().decode(MarksFileV1.self, from: data)
+                // No zone was stored: each day covers that date in every zone (`PrivateDayMark`).
+                marks = PrivateMarkSet(days: Set(file.days), recordings: Set(file.recordings))
+            case PrivateMarkSet.schema:
+                let file = try JSONDecoder().decode(MarksFileV2.self, from: data)
+                marks = PrivateMarkSet(dayMarks: Set(file.days), recordings: Set(file.recordings))
+            default:
+                throw AssistantLibraryError("Schema \(schema) is not supported. This build reads schemas 1 and \(PrivateMarkSet.schema).")
+            }
+        } catch let error as AssistantLibraryError {
+            throw error
         } catch {
             throw AssistantLibraryError("The Private marks could not be read.")
         }
+        // A value the write API would refuse, such as a day with a trailing newline, would match
+        // nothing and silently unmark the day, so the whole file is refused instead.
+        guard marks.isValid else {
+            throw AssistantLibraryError("The Private marks hold a day, time zone or recording Keeper does not write.")
+        }
+        return marks
+    }
+
+    // MARK: Shortcuts settings
+
+    static let shortcutSettingsName = "shortcut-settings.json"
+
+    /// How the Shortcuts actions behave. A policy file: a change bumps `settingsRevision`.
+    public struct ShortcutSettings: Codable, Sendable, Equatable {
+        public static let schema = 1
+        public var schema: Int
+        /// "Let Shortcuts get transcripts without asking". Off by default: "Get Keeper transcripts"
+        /// then asks the owner to confirm before it returns any text, so an automation cannot export
+        /// transcripts silently.
+        public var getTranscriptsWithoutAsking: Bool
+
+        public init(getTranscriptsWithoutAsking: Bool = false) {
+            schema = Self.schema
+            self.getTranscriptsWithoutAsking = getTranscriptsWithoutAsking
+        }
+    }
+
+    /// The Shortcuts settings. A missing file is the defaults. A damaged one throws and is never rewritten.
+    public func loadShortcutSettings() throws -> ShortcutSettings {
+        guard let data = try read(Self.shortcutSettingsName) else { return ShortcutSettings() }
+        if let problem = Self.loadProblem(data) { throw AssistantLibraryError(problem) }
+        guard let schema = try? JSONDecoder().decode(SchemaOnly.self, from: data).schema else {
+            throw AssistantLibraryError("Has no schema number.")
+        }
+        guard schema == ShortcutSettings.schema else {
+            throw AssistantLibraryError("Schema \(schema) is not supported. This build reads schema \(ShortcutSettings.schema).")
+        }
+        do {
+            return try JSONDecoder().decode(ShortcutSettings.self, from: data)
+        } catch {
+            throw AssistantLibraryError("The Shortcuts settings could not be read.")
+        }
+    }
+
+    /// Whether "Get Keeper transcripts" may return text without asking. False when the file cannot be
+    /// read, so a damaged file means asking.
+    public var shortcutsMayGetTranscriptsWithoutAsking: Bool {
+        (try? loadShortcutSettings())?.getTranscriptsWithoutAsking ?? false
+    }
+
+    /// Sets "Let Shortcuts get transcripts without asking". Bumps `settingsRevision` once the file is replaced.
+    public func setShortcutsGetTranscriptsWithoutAsking(_ value: Bool) throws {
+        Self.editLock.lock()
+        defer { Self.editLock.unlock() }
+        var settings: ShortcutSettings
+        do {
+            settings = try loadShortcutSettings()
+        } catch {
+            throw AssistantLibraryError("\(Self.shortcutSettingsName): \(Self.describe(error)) Fix or remove the file before changing this setting.")
+        }
+        guard settings.getTranscriptsWithoutAsking != value else { return }
+        settings.getTranscriptsWithoutAsking = value
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys, .prettyPrinted]
+        let data = try encoder.encode(settings)
+        try Self.requireSize(data, name: Self.shortcutSettingsName)
+        try write(data, named: Self.shortcutSettingsName)
     }
 
     // MARK: AI notes

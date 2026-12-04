@@ -44,20 +44,56 @@ public struct ShortcutHandlers: Sendable {
         self.timeZone = timeZone
     }
 
-    /// "Get Keeper transcripts": text with a header per recording, never Private text. Throws a
-    /// message for Shortcuts to show when there is nothing to return, so an automation stops there
-    /// instead of passing empty text on.
-    public func getTranscripts(_ selection: TranscriptSelection, includeDailyNotes: Bool = false,
-                               now: Date) async throws -> HandoffPayload {
+    /// Transcripts composed for "Get Keeper transcripts", not yet released.
+    public struct PreparedTranscripts: Sendable, Equatable {
+        public var payload: HandoffPayload
+        /// What was asked for, as the confirmation shows it: "on 2026-12-01", "from 2026-12-01 to
+        /// 2026-12-03" or "matching “lease”".
+        public var scope: String
+
+        /// The question shown before the text is returned while "Let Shortcuts get transcripts without
+        /// asking" is off.
+        public var confirmationPrompt: String {
+            let passages = payload.passageCount
+            let recordings = payload.sourceRecordingIDs.count
+            var prompt = "Give this shortcut Keeper transcripts \(scope)? "
+            prompt += "\(passages) \(passages == 1 ? "passage" : "passages") from \(recordings) "
+            prompt += "\(recordings == 1 ? "recording" : "recordings"), \(payload.wordCount) words. "
+            prompt += "The shortcut can pass the text to other apps. Private days and recordings are never included."
+            return prompt
+        }
+    }
+
+    /// How many times a payload overtaken by a mark change is composed again before giving up.
+    static let composeAttempts = 3
+
+    /// The one message for an empty result, whatever the reason: no transcripts, or only Private ones.
+    /// A different message for Private matches would tell the shortcut that Private text matched.
+    static func nothingToReturn(_ scope: String) -> ShortcutError {
+        ShortcutError("Keeper has no transcripts to return \(scope). Private days and recordings are never returned.")
+    }
+
+    static let staleMessage = ShortcutError(
+        "Private marks or transcripts changed while Keeper prepared the text, so it returned nothing. Run the shortcut again.")
+
+    /// "Get Keeper transcripts", first step: reads and composes the text, with a header per recording
+    /// and no Private text. A payload overtaken by a mark change while it was composed is composed
+    /// again. Throws a message for Shortcuts to show when there is nothing to return, so an automation
+    /// stops there instead of passing empty text on.
+    ///
+    /// Nothing leaves until `release` passes: the App Intent asks the owner first (`confirmationPrompt`)
+    /// unless "Let Shortcuts get transcripts without asking" is on, then releases.
+    public func prepareTranscripts(_ selection: TranscriptSelection, includeDailyNotes: Bool = false,
+                                   now: Date) async throws -> PreparedTranscripts {
         let passages: [HandoffPassage]
         var notes: [HandoffNote] = []
-        let description: String
+        let scope: String
         switch selection {
         case .search(let phrase):
             let trimmed = phrase.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty else { throw ShortcutError("Enter words to search for.") }
             passages = try await reader.search(trimmed, limit: Self.searchLimit)
-            description = "matching “\(trimmed)”"
+            scope = "matching “\(HandoffComposer.flatten(trimmed))”"
         case .today, .day, .range:
             let days = try Self.days(for: selection, now: now, timeZone: timeZone)
             var collected: [HandoffPassage] = []
@@ -67,17 +103,48 @@ public struct ShortcutHandlers: Sendable {
                 if includeDailyNotes, let note = try await reader.dailyNote(onDay: day) { notes.append(note) }
             }
             passages = collected
-            description = days.count == 1 ? "on \(days[0])" : "from \(days[0]) to \(days[days.count - 1])"
+            scope = days.count == 1 ? "on \(days[0])" : "from \(days[0]) to \(days[days.count - 1])"
         }
+        for _ in 0..<Self.composeAttempts {
+            try Task.checkCancellation()
+            let payload: HandoffPayload
+            do {
+                payload = try await composer.compose(question: nil, passages: passages, notes: notes)
+            } catch .nothingSelected, .everythingPrivate {
+                throw Self.nothingToReturn(scope)
+            } catch .tooLarge {
+                throw ShortcutError(HandoffRefusal.tooLarge.message)
+            } catch .stale {
+                continue
+            }
+            if await composer.isReleasable(payload) { return PreparedTranscripts(payload: payload, scope: scope) }
+        }
+        throw Self.staleMessage
+    }
+
+    /// "Get Keeper transcripts", last step: the text, if it may still leave at this moment. Run just
+    /// before the action returns, after any confirmation, so a mark made, or a passage transcribed on
+    /// a marked day, while the text was composed or the owner was asked is never released. A stale
+    /// payload is refused, not composed again: the owner confirmed this text, not a new one.
+    public func release(_ prepared: PreparedTranscripts) async throws -> String {
         do {
-            return try await composer.compose(question: nil, passages: passages, notes: notes)
-        } catch .nothingSelected {
-            throw ShortcutError("Keeper has no transcripts \(description).")
-        } catch .everythingPrivate {
-            throw ShortcutError("Every transcript \(description) is Private, so Keeper returned nothing.")
-        } catch .tooLarge {
-            throw ShortcutError(HandoffRefusal.tooLarge.message)
+            return try await composer.release(prepared.payload)
+        } catch {
+            throw Self.staleMessage
         }
+    }
+
+    /// Whether the App Intent must ask before releasing: unless the owner turned on "Let Shortcuts get
+    /// transcripts without asking".
+    public static func mustConfirm(withoutAskingAllowed: Bool) -> Bool { !withoutAskingAllowed }
+
+    /// Both steps without a confirmation, for callers that ask nothing: the composed text, checked at
+    /// the end like the App Intent's.
+    public func getTranscripts(_ selection: TranscriptSelection, includeDailyNotes: Bool = false,
+                               now: Date) async throws -> HandoffPayload {
+        let prepared = try await prepareTranscripts(selection, includeDailyNotes: includeDailyNotes, now: now)
+        _ = try await release(prepared)
+        return prepared.payload
     }
 
     /// The days a selection covers, oldest first, in `timeZone`.
@@ -89,15 +156,21 @@ public struct ShortcutHandlers: Sendable {
         case .day(let date): return [dayName(date, timeZone: timeZone)]
         case .search: return []
         case .range(let from, let to):
-            let start = calendar.startOfDay(for: min(from, to))
-            let end = calendar.startOfDay(for: max(from, to))
+            // Step by calendar day from noon, not from midnight: where a clock change skips midnight
+            // (America/Santiago, America/Havana), adding a day to a midnight lands an hour late and the
+            // last day would be lost.
+            let last = dayName(max(from, to), timeZone: timeZone)
+            guard var day = calendar.date(bySettingHour: 12, minute: 0, second: 0, of: calendar.startOfDay(for: min(from, to))) else {
+                return [dayName(min(from, to), timeZone: timeZone)]
+            }
             var days: [String] = []
-            var day = start
-            while day <= end {
+            while true {
+                let name = dayName(day, timeZone: timeZone)
+                guard name <= last else { break }
                 guard days.count < maximumRangeDays else {
                     throw ShortcutError("Choose a range of \(maximumRangeDays) days or fewer.")
                 }
-                days.append(dayName(day, timeZone: timeZone))
+                days.append(name)
                 guard let next = calendar.date(byAdding: .day, value: 1, to: day) else { break }
                 day = next
             }

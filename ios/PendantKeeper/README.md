@@ -56,16 +56,18 @@ Out-of-range checks never delay the return sync or the check that starts when Ke
 
 ## Hand-offs, Private marks and Shortcuts
 
-**Private.** A day or recording marked Private stays on this iPhone: it is never handed to another app, returned by a Shortcut, or sent to a model off the iPhone. A recording is also Private when any day its transcript covers is marked.
+**Private.** A day or recording marked Private stays on this iPhone: it is never handed to another app, returned by a Shortcut, or sent to a model off the iPhone. A recording is also Private when any part of it falls on a marked day: from its start, through silence and passages that run past midnight, to its end. A day stays marked for the hours it had where you marked it, so travelling to another time zone does not make it shareable.
 
 **Ask ChatGPT, Gemini or Claude.** On a day, a recording or search results, choose an app. The sheet takes an optional question, shows how many recordings and passages, the word and character counts, how many Private items stay behind, and whether the text had to be cut (the cap is 50,000 words), and previews the text. **Share…** opens the system share sheet: choose the app there, or choose **Copy** and paste into it. The app answers under your own subscription. Keeper makes no network request for a hand-off and never uses any app's sign-in. None of these apps documents a way for another app to open it with text, so Keeper cannot pick the app for you; whether it appears in the share sheet depends on that app.
 
-**Shortcuts.** Keeper adds two actions to the Shortcuts app. Both need the iPhone unlocked, run on the iPhone and never return Private text.
+**Shortcuts.** Keeper adds two actions to the Shortcuts app. Both need this iPhone unlocked (an unlocked Apple Watch is not enough), run on the iPhone and never return Private text.
 
-- **Get Keeper transcripts**: today, a date, a date range (up to 31 days) or matching a search, optionally with daily notes. Each recording is headed with its date, time and Keeper recording ID. When there is nothing to return, the action stops with a message.
+- **Get Keeper transcripts**: today, a date, a date range (up to 31 days) or matching a search, optionally with daily notes. Each recording is headed with its date, time and Keeper recording ID. When there is nothing to return, the action stops with a message. Before it gives a shortcut any text, Keeper asks you, showing the dates or search and how many passages and recordings, unless **Let Shortcuts get transcripts without asking** is on (see below). Just before it returns, it checks the text against your Private marks once more.
 - **Save AI result to Keeper**: text, with an optional date (today if empty), title and source (shown as "AI note · from ChatGPT"). It appears on that day in Today and is found by Today's search. AI notes are never handed off.
 
-Example automation, nightly (Shortcuts › Automation › Time of Day, 22:00, Run Immediately):
+**Automatic round trips.** **Archive › AI settings › Shortcuts › Let Shortcuts get transcripts without asking** is off by default. While it is off, every run of Get Keeper transcripts, including one in a personal automation set to Run Immediately, stops to ask you before it returns text, so an automation cannot export transcripts without you seeing it. Turn it on for automations that should run unattended; the shortcut can then pass transcripts to other apps without asking. Private days and recordings are left out either way.
+
+Example automation, nightly (Shortcuts › Automation › Time of Day, 22:00, Run Immediately; turn on Let Shortcuts get transcripts without asking for it to run without a prompt):
 
 1. **Get Keeper transcripts** · Transcripts: Today.
 2. **Text**: "What did I promise people today, and what should I follow up on?" followed by the Keeper transcripts variable.

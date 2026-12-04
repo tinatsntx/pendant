@@ -6,8 +6,12 @@ import PendantModels
 
 // The Shortcuts actions (docs/keeper-ai-design.md §2.2, phase 2b). They run on the iPhone, in Keeper's
 // process, make no network request, and never return Private text: the work is done by
-// `ShortcutHandlers`, which runs every passage through the shared source check. They need the iPhone
-// unlocked. Keeper offers no App Shortcuts and donates nothing to Siri; the owner adds them in Shortcuts.
+// `ShortcutHandlers`, which runs every passage through the shared source check. They need this iPhone
+// itself unlocked (`requiresLocalDeviceAuthentication`): `requiresAuthentication` would also accept an
+// unlocked paired Apple Watch while the iPhone is locked. "Get Keeper transcripts" asks the owner before
+// returning text unless "Let Shortcuts get transcripts without asking" is on in AI settings, and checks
+// the text against the Private marks once more just before it returns. Keeper offers no App Shortcuts
+// and donates nothing to Siri; the owner adds them in Shortcuts.
 
 /// A message Shortcuts shows when an action stops.
 struct KeeperShortcutError: Error, CustomLocalizedStringResourceConvertible {
@@ -30,9 +34,9 @@ enum KeeperTranscriptScope: String, AppEnum {
 struct GetKeeperTranscriptsIntent: AppIntent {
     static let title: LocalizedStringResource = "Get Keeper transcripts"
     static let description = IntentDescription(
-        "Returns transcript text from Pendant Keeper with the date, time and recording ID of each recording. Private days and recordings are never included.")
+        "Returns transcript text from Pendant Keeper with the date, time and recording ID of each recording. Private days and recordings are never included. Keeper asks before returning text unless Let Shortcuts get transcripts without asking is on in AI settings.")
     static let openAppWhenRun = false
-    static let authenticationPolicy: IntentAuthenticationPolicy = .requiresAuthentication
+    static let authenticationPolicy: IntentAuthenticationPolicy = .requiresLocalDeviceAuthentication
 
     @Parameter(title: "Transcripts", default: .today)
     var scope: KeeperTranscriptScope
@@ -78,12 +82,27 @@ struct GetKeeperTranscriptsIntent: AppIntent {
             throw KeeperShortcutError(message: "Keeper has no transcripts yet.")
         }
         let handlers = ShortcutHandlers(reader: KeeperTranscriptReader(store: store), composer: services.composer)
+        let prepared: ShortcutHandlers.PreparedTranscripts
         do {
-            let payload = try await handlers.getTranscripts(selection, includeDailyNotes: includeDailyNotes, now: Date())
-            return .result(value: payload.text)
+            prepared = try await handlers.prepareTranscripts(selection, includeDailyNotes: includeDailyNotes, now: Date())
         } catch let error as ShortcutError {
             throw KeeperShortcutError(message: error.message)
         }
+        // Read when it is needed, so a change to the setting applies to the next run.
+        if ShortcutHandlers.mustConfirm(withoutAskingAllowed: services.library.shortcutsMayGetTranscriptsWithoutAsking) {
+            // Throws when the owner declines, and nothing is returned.
+            let dialog = IntentDialog(LocalizedStringResource(stringLiteral: prepared.confirmationPrompt))
+            try await requestConfirmation(result: .result(dialog: dialog), confirmationActionName: .send)
+        }
+        // The last check, at the moment of return: a mark made, or a passage transcribed on a marked
+        // day, while the text was composed or the owner was asked, stops it here.
+        let text: String
+        do {
+            text = try await handlers.release(prepared)
+        } catch let error as ShortcutError {
+            throw KeeperShortcutError(message: error.message)
+        }
+        return .result(value: text)
     }
 }
 
@@ -92,7 +111,7 @@ struct SaveAIResultIntent: AppIntent {
     static let description = IntentDescription(
         "Saves text, such as an answer from the ChatGPT, Gemini or Claude app, as an AI note on a day in Keeper's Today view.")
     static let openAppWhenRun = false
-    static let authenticationPolicy: IntentAuthenticationPolicy = .requiresAuthentication
+    static let authenticationPolicy: IntentAuthenticationPolicy = .requiresLocalDeviceAuthentication
 
     @Parameter(title: "Text", inputOptions: String.IntentInputOptions(multiline: true))
     var text: String
