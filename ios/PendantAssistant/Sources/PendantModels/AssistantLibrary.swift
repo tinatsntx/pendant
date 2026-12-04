@@ -360,7 +360,8 @@ public struct AssistantLibrary: Sendable {
     /// The files the outbound gate's decisions depend on: the switches, and the owner's config and
     /// the discovered model lists that make up the model list. The usage ledger and activity log are
     /// not among them, so recording a request never invalidates its own decision.
-    static let policyFileNames: Set<String> = [featureSettingsName, userConfigName, discoveredModelsName]
+    /// The Private marks are among them (phase 2b): a mark change invalidates every decision made before it.
+    static let policyFileNames: Set<String> = [featureSettingsName, userConfigName, discoveredModelsName, privateMarksName]
 
     /// A counter that changes after every write to a file the outbound gate's decisions depend on
     /// (`policyFileNames`), for `OutboundGate.revision`. It is per folder and per process, read without
@@ -488,11 +489,16 @@ public struct AssistantLibrary: Sendable {
     private static func requireOrdinaryFile(_ info: stat, name: String) throws {
         guard info.st_mode & S_IFMT == S_IFREG else { throw AssistantLibraryError("\(name) is not a regular file.") }
         guard info.st_nlink == 1 else { throw AssistantLibraryError("\(name) has other links, so it may live outside this folder.") }
-        guard info.st_size <= maximumFileSize else { throw AssistantLibraryError("\(name) is too large.") }
+        guard info.st_size <= sizeLimit(name) else { throw AssistantLibraryError("\(name) is too large.") }
     }
 
     private static func requireSize(_ data: Data, name: String) throws {
-        guard data.count <= maximumFileSize else { throw AssistantLibraryError("\(name) is too large.") }
+        guard data.count <= sizeLimit(name) else { throw AssistantLibraryError("\(name) is too large.") }
+    }
+
+    /// Every file is at most 1 MB except the AI notes, which grow with each saved result.
+    static func sizeLimit(_ name: String) -> Int {
+        name == aiNotesName ? maximumAINotesSize : maximumFileSize
     }
 
     // MARK: Helpers
@@ -612,5 +618,130 @@ extension AssistantLibrary: UsageStorage {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
         try save(try encoder.encode(lists), name: Self.discoveredModelsName)
+    }
+}
+
+// MARK: - Private marks and AI notes (phase 2b)
+
+extension AssistantLibrary {
+    static let privateMarksName = "private-marks.json"
+    static let aiNotesName = "ai-notes.json"
+    /// About 400 notes of the longest kind, and thousands of typical ones.
+    static let maximumAINotesSize = 8 << 20
+
+    /// The owner's Private marks. A missing file means nothing is marked. A file that cannot be read,
+    /// repeats a key or has another schema throws; callers then treat every recording as Private, and
+    /// the file is never rewritten until it is fixed or removed.
+    public func loadPrivateMarks() throws -> PrivateMarkSet {
+        guard let data = try read(Self.privateMarksName) else { return PrivateMarkSet() }
+        return try Self.decodeMarks(data)
+    }
+
+    /// Marks or unmarks a day (`yyyy-MM-dd`). Bumps `settingsRevision` once the file is replaced.
+    public func setPrivate(_ isPrivate: Bool, day: String) throws {
+        guard PrivateMarkSet.isDay(day) else { throw AssistantLibraryError("\(day) is not a day Keeper can mark.") }
+        try updateMarks { marks in
+            if isPrivate { marks.days.insert(day) } else { marks.days.remove(day) }
+        }
+    }
+
+    /// Marks or unmarks a recording by its Keeper ID. Bumps `settingsRevision` once the file is replaced.
+    public func setPrivate(_ isPrivate: Bool, recording id: String) throws {
+        guard PrivateMarkSet.isRecordingID(id) else { throw AssistantLibraryError("That recording cannot be marked.") }
+        try updateMarks { marks in
+            if isPrivate { marks.recordings.insert(id) } else { marks.recordings.remove(id) }
+        }
+    }
+
+    private func updateMarks(_ change: (inout PrivateMarkSet) -> Void) throws {
+        Self.editLock.lock()
+        defer { Self.editLock.unlock() }
+        var marks: PrivateMarkSet
+        do {
+            marks = try loadPrivateMarks()
+        } catch {
+            throw AssistantLibraryError("\(Self.privateMarksName): \(Self.describe(error)) Fix or remove the file before changing Private marks.")
+        }
+        let before = marks
+        change(&marks)
+        guard marks != before else { return }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys, .prettyPrinted]
+        let data = try encoder.encode(marks)
+        try Self.requireSize(data, name: Self.privateMarksName)
+        guard (try? Self.decodeMarks(data)) == marks else { throw Self.roundTripError(Self.privateMarksName) }
+        try write(data, named: Self.privateMarksName)
+    }
+
+    static func decodeMarks(_ data: Data) throws -> PrivateMarkSet {
+        if let problem = loadProblem(data) { throw AssistantLibraryError(problem) }
+        guard let schema = try? JSONDecoder().decode(SchemaOnly.self, from: data).schema else {
+            throw AssistantLibraryError("Has no schema number.")
+        }
+        guard schema == PrivateMarkSet.schema else {
+            throw AssistantLibraryError("Schema \(schema) is not supported. This build reads schema \(PrivateMarkSet.schema).")
+        }
+        do {
+            return try JSONDecoder().decode(PrivateMarkSet.self, from: data)
+        } catch {
+            throw AssistantLibraryError("The Private marks could not be read.")
+        }
+    }
+
+    // MARK: AI notes
+
+    /// Every saved AI note, oldest first. A missing file is an empty list; a damaged one throws and is
+    /// never rewritten.
+    public func loadAINotes() throws -> [AINote] {
+        guard let data = try read(Self.aiNotesName) else { return [] }
+        return try Self.decodeNotes(data).notes
+    }
+
+    /// Adds a note. Refuses, keeping the file as it is, when the file cannot be read or would grow past its limit.
+    public func addAINote(_ note: AINote) throws {
+        try updateNotes { $0.append(note) }
+    }
+
+    public func deleteAINote(id: String) throws {
+        try updateNotes { $0.removeAll { $0.id == id } }
+    }
+
+    private func updateNotes(_ change: (inout [AINote]) -> Void) throws {
+        Self.editLock.lock()
+        defer { Self.editLock.unlock() }
+        var notes: [AINote]
+        do {
+            notes = try loadAINotes()
+        } catch {
+            throw AssistantLibraryError("\(Self.aiNotesName): \(Self.describe(error)) Fix or remove the file before saving AI notes.")
+        }
+        let before = notes
+        change(&notes)
+        guard notes != before else { return }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        encoder.dateEncodingStrategy = .iso8601
+        let data = try encoder.encode(AINoteFile(notes: notes))
+        guard data.count <= Self.maximumAINotesSize else {
+            throw AssistantLibraryError("AI notes are full. Delete older AI notes in Today to save more.")
+        }
+        try write(data, named: Self.aiNotesName)
+    }
+
+    static func decodeNotes(_ data: Data) throws -> AINoteFile {
+        if let problem = loadProblem(data) { throw AssistantLibraryError(problem) }
+        guard let schema = try? JSONDecoder().decode(SchemaOnly.self, from: data).schema else {
+            throw AssistantLibraryError("Has no schema number.")
+        }
+        guard schema == AINoteFile.schema else {
+            throw AssistantLibraryError("Schema \(schema) is not supported. This build reads schema \(AINoteFile.schema).")
+        }
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        do {
+            return try decoder.decode(AINoteFile.self, from: data)
+        } catch {
+            throw AssistantLibraryError("The AI notes could not be read.")
+        }
     }
 }
