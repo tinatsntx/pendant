@@ -26,10 +26,15 @@ public struct AssistantLibrary: Sendable {
 
     public let support: URL
     public let directory: URL
+    /// Advanced synchronously at every write of the Private marks, before and after the file is
+    /// replaced (`PrivacyEpoch`). Keeper passes `PrivacyEpoch.shared`; each library made without one has
+    /// its own.
+    public let privacyEpoch: PrivacyEpoch
 
     /// `support` is the app's support folder, the parent of `Transcript Library`.
-    public init(support: URL) {
+    public init(support: URL, privacyEpoch: PrivacyEpoch = PrivacyEpoch()) {
         self.support = support
+        self.privacyEpoch = privacyEpoch
         directory = support.appending(path: Self.folderName, directoryHint: .isDirectory)
     }
 
@@ -718,6 +723,10 @@ extension AssistantLibrary {
         let data = try Self.encodeMarks(marks)
         try Self.requireSize(data, name: Self.privateMarksName)
         guard (try? Self.decodeMarks(data)) == marks else { throw Self.roundTripError(Self.privateMarksName) }
+        // At the write itself: text judged before it is refused at the last check, whether the write
+        // lands or fails half way.
+        privacyEpoch.advance()
+        defer { privacyEpoch.advance() }
         try write(data, named: Self.privateMarksName)
     }
 

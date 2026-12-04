@@ -28,7 +28,9 @@ enum KeeperTranscripts {
             let path = directory.standardizedFileURL.path
             if let opened, opened.path == path { return (opened.store, true) }
             try prepare()
-            let store = try TranscriptStore(directory: directory, timeZone: .current)
+            // Every transcript save advances the privacy epoch at the write itself.
+            let store = try TranscriptStore(directory: directory, timeZone: .current,
+                                            privacyChanged: { PrivacyEpoch.shared.advance() })
             opened = (path, store)
             if zoneObserver == nil {
                 zoneObserver = NotificationCenter.default.addObserver(forName: .NSSystemTimeZoneDidChange, object: nil, queue: nil) { _ in
@@ -95,7 +97,7 @@ struct KeeperTranscriptSources: TranscriptSourceReader {
         return result
     }
 
-    /// A snapshot's source, with its version. Contradictory provenance counts as unknown.
+    /// A snapshot's source, with its version. Contradictory provenance is untrusted and never leaves.
     static func source(of snapshot: TranscriptSnapshot) -> TranscriptSource? {
         let transcript = snapshot.transcript
         let audio = transcript.sourceAudio.map {
@@ -410,9 +412,12 @@ final class KeeperAIState {
         await KeeperTranscripts.followCurrentTimeZone()
         // While a day is marked, the check needs a current archive index; check new recordings first.
         if await services.marks.unavailable() != nil { await KeeperMedia.ensurePrivacyIndex() }
+        let composer = services.composer
+        // Before the read: any change from here on refuses the text at its last check.
+        let readAt = composer.epoch()
         let read = try await selection.read(from: KeeperTranscriptReader(store: store), marks: services.marks,
                                             includeDailyNote: includeDailyNote)
-        return try await services.composer.compose(question: question, passages: read.passages, notes: read.notes)
+        return try await composer.compose(question: question, passages: read.passages, notes: read.notes, readAt: readAt)
     }
 
     /// Whether a payload may leave now: composed under the revision that holds now, and none of its
@@ -424,9 +429,24 @@ final class KeeperAIState {
     }
 
     /// The last check before the text goes to the share sheet, synchronous so nothing changes between
-    /// it and the hand-over: no mark and, while a day is marked, no archive change since it was composed
+    /// it and the hand-over: the privacy epoch has not moved since the text was read, so no transcript
+    /// save, mark, hold, archive commit, lock change or scan change came between
     /// (`HandoffComposer.isCurrent`).
     func isCurrent(_ payload: HandoffPayload) -> Bool {
         services?.composer.isCurrent(payload) ?? false
+    }
+
+    /// Counts shares refused at the moment an app asked for the text, so the sheet can say so.
+    private(set) var shareRefusals = 0
+
+    /// What the share sheet hands the app the owner picked (Copy included), asked for at that moment
+    /// (`CheckedShareText`): the payload's text if `isCurrent` holds now; otherwise nil, nothing is
+    /// shared, and `shareRefusals` moves so the sheet composes again and tells the owner.
+    func releaseForShare(_ payload: HandoffPayload) -> String? {
+        guard isCurrent(payload) else {
+            shareRefusals += 1
+            return nil
+        }
+        return payload.text
     }
 }

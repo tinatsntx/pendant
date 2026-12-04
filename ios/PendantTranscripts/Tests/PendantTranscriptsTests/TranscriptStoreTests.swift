@@ -511,3 +511,102 @@ private func expectChicagoListing(_ store: TranscriptStore, directory: URL) asyn
     #expect(try String(contentsOf: file, encoding: .utf8) != text)
     await #expect(throws: (any Error).self) { try await store.snapshot(for: "dev:1:e1:10:0") }
 }
+
+// MARK: Round 6 review findings on PR #28 (Codex 1, 4 and 8). Synthetic data only.
+
+/// Counts calls, standing in for Keeper's privacy epoch.
+private final class EpochCounter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var count = 0
+    var value: Int { lock.withLock { count } }
+    func advance() { lock.withLock { count += 1 } }
+}
+
+private func words(_ id: String, _ text: String, at start: Date) -> Transcript {
+    Transcript(recordingID: id, recordingStart: start, segments: [TranscriptSegment(startOffset: 0, endOffset: 5, text: text)],
+               engine: .speechAnalyzer, localeIdentifier: "en_US")
+}
+
+/// Codex 1: the store moves the privacy epoch at the transcript's JSON write itself, so a save whose
+/// projections then fail still refuses text read before it.
+@Test func everySaveMovesThePrivacyEpochAtTheWriteEvenWhenProjectionsFail() async throws {
+    let directory = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let epoch = EpochCounter()
+    let store = try TranscriptStore(directory: directory, timeZone: .gmt, privacyChanged: { epoch.advance() })
+    let start = try #require(ISO8601DateFormatter().date(from: "2026-12-01T12:00:00Z"))
+    try await store.save(words("dev:1:e1:10:0", "First synthetic words.", at: start))
+    let afterFirst = epoch.value
+    #expect(afterFirst >= 1)
+    // The day's export cannot be written: a folder stands where the file goes.
+    let blocker = directory.appending(path: "transcripts/2026-12-01.md", directoryHint: .isDirectory)
+    try? FileManager.default.removeItem(at: blocker)
+    try FileManager.default.createDirectory(at: blocker, withIntermediateDirectories: true)
+    try Data("x".utf8).write(to: blocker.appending(path: "keep"))
+    await #expect(throws: (any Error).self) {
+        try await store.save(words("dev:1:e1:10:0", "Second synthetic words.", at: start))
+    }
+    #expect(epoch.value > afterFirst)
+    // The JSON, the authoritative copy, was replaced.
+    #expect(try await store.snapshot(for: "dev:1:e1:10:0")?.transcript.segments.first?.text == "Second synthetic words.")
+}
+
+/// Codex minor 8: a transcript saved before Keeper refused huge offsets no longer blocks the rebuild. Its
+/// JSON stays as it is, it is left out of the index and exports, the rest is rebuilt, and the stamp is set.
+@Test func aRebuildLeavesAMalformedTranscriptOutAndIndexesTheRest() async throws {
+    let directory = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let store = try TranscriptStore(directory: directory, timeZone: .gmt)
+    let start = try #require(ISO8601DateFormatter().date(from: "2026-12-01T12:00:00Z"))
+    try await store.save(words("dev:1:e1:10:0", "Bluebird synthetic words.", at: start))
+    try await store.save(words("dev:1:e1:20:0", "Kestrel synthetic words.", at: start.addingTimeInterval(600)))
+    let records = directory.appending(path: "recordings", directoryHint: .isDirectory)
+    var damaged: URL?
+    for file in try FileManager.default.contentsOfDirectory(at: records, includingPropertiesForKeys: nil) {
+        let text = try String(contentsOf: file, encoding: .utf8)
+        guard text.contains("Bluebird") else { continue }
+        try Data(text.replacingOccurrences(of: #""endOffset":5"#, with: #""endOffset":1e300"#).utf8).write(to: file)
+        damaged = file
+    }
+    let file = try #require(damaged)
+    let before = try Data(contentsOf: file)
+    try await store.rebuild()
+    #expect(await store.recordsLeftOut == 1)
+    #expect(try Data(contentsOf: file) == before)
+    #expect(try await store.search("Kestrel").map(\.recordingID) == ["dev:1:e1:20:0"])
+    #expect(try await store.search("Bluebird").isEmpty)
+    let day = try await store.daySnapshot("2026-12-01")
+    #expect(Set(day.transcripts.keys) == ["dev:1:e1:20:0"])
+    #expect(day.day.passages.map(\.recordingID) == ["dev:1:e1:20:0"])
+    #expect(try await store.searchMatches("Bluebird").isEmpty)
+    // The stamp is set, so the next read does not rebuild again.
+    let stamp = directory.appending(path: ".transcript-projections")
+    #expect(FileManager.default.fileExists(atPath: stamp.path))
+}
+
+/// Codex major 4: a scan that could not read some pages makes a recording look shorter. Automatic
+/// transcription never replaces a transcript with one made from fewer of the same recording's pages.
+@Test func aTranscriptIsNeverReplacedByOneFromFewerPages() async throws {
+    let full = RecordingRevision(start: .distantPast, duration: 60, revision: "10:20:11")
+    #expect(RecordingRevision(start: .distantPast, duration: 30, revision: "10:15:6").coversFewerPages(than: full))
+    #expect(RecordingRevision(start: .distantPast, duration: 50, revision: "10:20:10").coversFewerPages(than: full))
+    #expect(!RecordingRevision(start: .distantPast, duration: 70, revision: "10:22:13").coversFewerPages(than: full))
+    #expect(!RecordingRevision(start: .distantPast, duration: 30, revision: "11:15:5").coversFewerPages(than: full))
+    #expect(!RecordingRevision(start: .distantPast, duration: 30, revision: "3").coversFewerPages(than: full))
+
+    let directory = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let store = try TranscriptStore(directory: directory, timeZone: .gmt)
+    let start = try #require(ISO8601DateFormatter().date(from: "2026-12-01T12:00:00Z"))
+    let id = "dev:1:e1:10:0"
+    try await store.save(words(id, "Complete synthetic words.", at: start), sourceRevision: full, wallClockAt: nil)
+    let queue = AutoTranscriptionQueue(store: store, transcriber: FakeTranscriber(segments: [])) { nil }
+    let shorter = TranscriptionRecording(id: id, start: start, duration: 30, revision: "10:15:6")
+    let longer = TranscriptionRecording(id: id, start: start, duration: 70, revision: "10:22:13")
+    #expect(try await queue.pending(in: [shorter]).isEmpty)
+    #expect(try await queue.pending(in: [longer]).map(\.id) == [id])
+    // Even when asked directly, the save is refused and the complete transcript stays.
+    let saved = try await store.transcript(for: id)
+    #expect(try await !store.saveAutomatically(words(id, "Partial.", at: start), recording: shorter, replacing: saved))
+    #expect(try await store.transcript(for: id)?.segments.first?.text == "Complete synthetic words.")
+}

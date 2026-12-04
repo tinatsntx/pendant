@@ -103,15 +103,14 @@ struct GetKeeperTranscriptsIntent: AppIntent {
         // The last check, at the moment of return: a mark made, or a passage transcribed on a marked
         // day, while the text was composed or the owner was asked, stops it here.
         if await services.marks.unavailable() != nil { await KeeperMedia.ensurePrivacyIndex() }
-        let text: String
         do {
-            text = try await handlers.release(prepared)
-            // Synchronously, right before the text is returned: nothing changed since the check above.
-            try handlers.checkCurrent(prepared)
+            let text = try await handlers.release(prepared)
+            // The result is built only if the privacy epoch has not moved since the text was read,
+            // checked synchronously in the same expression, with nothing between it and the return.
+            return .result(value: try handlers.checkCurrent(prepared, returning: text))
         } catch let error as ShortcutError {
             throw KeeperShortcutError(message: error.message)
         }
-        return .result(value: text)
     }
 }
 

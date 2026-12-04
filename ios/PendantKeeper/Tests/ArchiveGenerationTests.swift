@@ -41,4 +41,29 @@ final class ArchiveGenerationTests: XCTestCase {
         try keeper.setProtectedDataAvailable(true)
         XCTAssertNotEqual(KeeperArchive.privacyGeneration, stored)
     }
+
+    /// Round 6, Codex 5: the privacy epoch is told at the commit itself, synchronously, before
+    /// `ingest` returns; a replay commits nothing and tells it nothing; a lock or unlock tells it too.
+    func testTheCommitTellsThePrivacyEpochSynchronously() throws {
+        final class Count: @unchecked Sendable {
+            private let lock = NSLock()
+            private var count = 0
+            var value: Int { lock.withLock { count } }
+            func add() { lock.withLock { count += 1 } }
+        }
+        let told = Count()
+        KeeperArchive.observePrivacyChanges { told.add() }
+        addTeardownBlock { KeeperArchive.observePrivacyChanges(nil) }
+        let keeper = try KeeperArchive(root: try sandbox().appending(path: "Archive"), protectedDataAvailable: true, policy: Policy())
+        let device = UUID()
+        let bytes = Data([16, 3, 40, 1, 50, 2, 8, 1])
+        let before = told.value
+        XCTAssertEqual(try keeper.ingest(bytes, device: device), .stored(1, audioSeconds: 0))
+        let stored = told.value
+        XCTAssertGreaterThan(stored, before)
+        XCTAssertEqual(try keeper.ingest(bytes, device: device), .replay(1))
+        XCTAssertEqual(told.value, stored)
+        try keeper.setProtectedDataAvailable(false)
+        XCTAssertGreaterThan(told.value, stored)
+    }
 }

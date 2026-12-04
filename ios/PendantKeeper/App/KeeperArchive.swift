@@ -126,6 +126,7 @@ public final class KeeperArchive: @unchecked Sendable {
 
     private static let generationLock = NSLock()
     nonisolated(unsafe) private static var generation: UInt64 = 0
+    nonisolated(unsafe) private static var privacyObserver: (@Sendable () -> Void)?
 
     /// Moves synchronously at every change to what an archive scan reads: a page stored, restored or
     /// conflicting (on the ingest queue, the moment it commits), the archive opening or reindexing, the
@@ -134,8 +135,18 @@ public final class KeeperArchive: @unchecked Sendable {
     /// consumers (`notifyConsumers`) does not move it, so a scan started after the changes stays current.
     static var privacyGeneration: UInt64 { generationLock.withLock { generation } }
 
+    /// Called synchronously at every change, right after `privacyGeneration` moves. Keeper advances its
+    /// privacy epoch here (`PrivacyEpoch`), which this package does not know of.
+    static func observePrivacyChanges(_ observer: (@Sendable () -> Void)?) {
+        generationLock.withLock { privacyObserver = observer }
+    }
+
     static func archiveChanged() {
-        generationLock.withLock { generation &+= 1 }
+        let observer = generationLock.withLock { () -> (@Sendable () -> Void)? in
+            generation &+= 1
+            return privacyObserver
+        }
+        observer?()
     }
 
     @MainActor func notifyConsumers() {
@@ -465,6 +476,8 @@ public final class KeeperArchive: @unchecked Sendable {
                 let present = FileManager.default.fileExists(atPath: root.appending(path: existing.rawPath).path)
                 do { try archive.verifyOrRestorePrimary(bytes, for: existing) }
                 catch { throw KeeperArchiveError.unreadablePrimary(index, error.localizedDescription) }
+                // A restored page is back in what a scan reads: at the restore itself.
+                if !present { Self.archiveChanged() }
                 return present ? .replay(index) : .restored(index)
             }
             let original: Data
@@ -484,7 +497,15 @@ public final class KeeperArchive: @unchecked Sendable {
             epoch = Self.repairEpoch
         }
         let scope = try PageScope(device: key.device, session: session, epoch: epoch)
-        try archive.capture(storageBuffer: bytes, scope: scope, index: index, day: day(for: bytes))
+        do {
+            try archive.capture(storageBuffer: bytes, scope: scope, index: index, day: day(for: bytes))
+        } catch {
+            // A capture can fail after its page landed.
+            Self.archiveChanged()
+            throw error
+        }
+        // At the commit itself, before the ledger lookup or anything else can fail or suspend.
+        Self.archiveChanged()
         guard let entry = try archive.committedEntry(scope: scope, index: index) else { throw CoreError.corruptLedger }
         known[key] = entry
         // Omi fab07e226686d94f8ae506f5f83c64de947f53b6

@@ -140,9 +140,11 @@ struct HandoffSheet: View {
 
     private var inputs: String { "\(question)|\(includeDailyNote)" }
 
+    /// What the share sheet offers. It holds the payload, not its text: the text is handed over only
+    /// when an app asks for it, after the last check (`KeeperAIState.releaseForShare`).
     private struct ShareItem: Identifiable {
         let id = UUID()
-        let text: String
+        let payload: HandoffPayload
     }
 
     var body: some View {
@@ -208,9 +210,18 @@ struct HandoffSheet: View {
             await compose()
         }
         .sheet(item: $sharing) { item in
-            ShareSheet(text: item.text).ignoresSafeArea()
+            ShareSheet(source: CheckedShareText(release: { [state, payload = item.payload] in state.releaseForShare(payload) }))
+                .ignoresSafeArea()
+        }
+        .onChange(of: state.shareRefusals) {
+            // Refused as the app took it: nothing was shared. Compose again for the owner to check.
+            sharing = nil
+            notice = Self.changedNotice
+            Task { await compose() }
         }
     }
+
+    static let changedNotice = "Something changed, so nothing was shared. Check the text again, then share."
 
     private func compose() async {
         let from = inputs
@@ -250,27 +261,50 @@ struct HandoffSheet: View {
         }
         // The owner may have edited the question, or the text been composed again, during the check.
         guard payload == current, composedFrom == from, from == inputs else { return }
-        // Synchronously, with nothing between it and the hand-over: a mark, or while a day is marked an
-        // archive change, since the check above refuses the text.
+        // Synchronously, before the sheet opens. The same check runs again when the app the owner picks
+        // asks for the text (`releaseForShare`), which is the hand-over itself.
         guard state.isCurrent(current) else {
             await compose()
+            notice = Self.changedNotice
             return
         }
         notice = nil
-        sharing = ShareItem(text: current.text)
+        sharing = ShareItem(payload: current)
     }
 }
 
 #if canImport(UIKit)
 /// The system share sheet with plain text. The owner picks the app; Keeper cannot choose it for them.
 struct ShareSheet: UIViewControllerRepresentable {
-    let text: String
+    let source: CheckedShareText
 
     func makeUIViewController(context: Context) -> UIActivityViewController {
-        UIActivityViewController(activityItems: [text], applicationActivities: nil)
+        UIActivityViewController(activityItems: [source], applicationActivities: nil)
     }
 
     func updateUIViewController(_ controller: UIActivityViewController, context: Context) {}
+}
+
+/// The share sheet's text, handed over only when the app the owner picked asks for it (Copy, which
+/// writes it to the pasteboard, included): `release` runs the last synchronous check at that moment
+/// and gives the text, or nil, in which case nothing is shared.
+final class CheckedShareText: NSObject, UIActivityItemSource {
+    private let release: @MainActor @Sendable () -> String?
+
+    init(release: @escaping @MainActor @Sendable () -> String?) {
+        self.release = release
+        super.init()
+    }
+
+    nonisolated func activityViewControllerPlaceholderItem(_ activityViewController: UIActivityViewController) -> Any {
+        ""
+    }
+
+    nonisolated func activityViewController(_ activityViewController: UIActivityViewController,
+                                            itemForActivityType activityType: UIActivity.ActivityType?) -> Any? {
+        let release = self.release
+        return MainActor.assumeIsolated { release() }
+    }
 }
 #endif
 
@@ -290,7 +324,8 @@ struct AINotesSection: View {
                 ForEach(notes) { note in
                     VStack(alignment: .leading, spacing: 4) {
                         if let title = note.title { Text(verbatim: title).font(.headline) }
-                        Text(verbatim: note.text).textSelection(.enabled)
+                        // Not selectable: AI notes never leave Keeper, not even by Copy.
+                        Text(verbatim: note.text)
                         Text(verbatim: "\(note.sourceLabel) · \(note.created.formatted(date: .omitted, time: .shortened))")
                             .font(.footnote).foregroundStyle(.secondary)
                     }

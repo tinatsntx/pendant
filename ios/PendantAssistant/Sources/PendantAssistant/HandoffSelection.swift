@@ -51,15 +51,20 @@ public enum TranscriptSearch {
     /// and a match whose passages no longer hold every word of the phrase (its transcript changed since
     /// it was indexed) is dropped. The limit is applied after repeats and Private passages are dropped,
     /// so they cannot use it up and hide a passage that may leave. The composer checks the result again.
+    ///
+    /// Throws `HandoffRefusal.stale` when two hits of one recording carry different snapshots (its
+    /// transcript was saved while the search read it). The snapshots are compared before repeats are
+    /// dropped, so a repeat can never hide the disagreement.
     public static func eligiblePassages(_ phrase: String, reader: any TranscriptReading,
                                         marks: any PrivacyMarks) async throws -> [HandoffPassage] {
         let trimmed = phrase.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return [] }
         let matches = try await reader.searchMatches(trimmed, limit: scanLimit)
         let verified = matches.filter { contains(trimmed, in: $0.map(\.text).joined(separator: " ")) }
-        let found = HandoffComposer.distinct(verified.flatMap { $0 })
+        let hits = verified.flatMap { $0 }
         // Judged on the snapshots the matches were read with, when the reader has them.
-        let snapshots = (try? HandoffComposer.snapshots(found, [])) ?? [:]
+        let snapshots = try HandoffComposer.snapshots(hits, [])
+        let found = HandoffComposer.distinct(hits)
         let checked = await SourceCheck.filter(found.map { SourcedItem(sources: [$0.recordingID], value: $0) }, marks: marks,
                                                snapshots: snapshots.isEmpty ? nil : snapshots)
         return Array(checked.allowed.prefix(limit).map(\.value))
@@ -80,12 +85,16 @@ public enum TranscriptSearch {
 }
 
 extension HandoffComposer {
-    /// The composer for Keeper's stored marks, bound to their hand-off revision (the settings revision
-    /// plus marks still being written), so text composed before a Private tap is stale at once, and to
-    /// the archive index's generation. `versions` reads saved transcript versions at release.
+    /// The composer for Keeper's stored marks, bound to their privacy epoch (`StoredPrivacyMarks.epoch`),
+    /// to their hand-off revision (the settings revision plus marks still being written), so text
+    /// composed before a Private tap is stale at once, and to the archive index's generation and
+    /// acceptance. `versions` reads saved transcript versions at release.
     public init(keeperMarks marks: StoredPrivacyMarks, versions: (any TranscriptVersionReading)? = nil,
                 timeZone: TimeZone = .current, limits: HandoffLimits = .standard) {
+        let epoch = marks.epoch
+        let archive = marks.archive
         self.init(marks: marks, revision: marks.handoffRevision, timeZone: timeZone, limits: limits,
-                  archiveGeneration: marks.archiveGeneration, versions: versions)
+                  archiveGeneration: marks.archiveGeneration, versions: versions,
+                  epoch: { epoch.value }, archiveIsCurrent: { archive.current != nil })
     }
 }

@@ -4,7 +4,8 @@ import Foundation
 ///
 /// A switch shows what the owner asked for while that change's write is under way, then what the marks
 /// file holds: for a day, its own mark (made from exactly that listing, `PrivateMarkSet.owns`); for a
-/// recording, a mark covering all its audio. A failed write never leaves
+/// recording, on when any of its audio overlaps a mark (`PrivateMarkSet.covers(range:)`), since any
+/// marked audio keeps its transcript on the iPhone. A failed write never leaves
 /// a switch claiming a protection the file does not hold: once a read made after the write has finished
 /// arrives, the switch shows the file's state, and its message says the mark was not saved. The mark
 /// itself stays held in `PendingPrivateMarks` for the rest of the process, which the message says.

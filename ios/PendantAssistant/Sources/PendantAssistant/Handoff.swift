@@ -129,6 +129,9 @@ public struct HandoffPayload: Sendable, Equatable {
     /// The archive index's generation when composed, when a day mark made the judgement depend on the
     /// archive; nil otherwise. Release is refused if it has moved.
     public var archiveGeneration: UInt64?
+    /// The privacy epoch (`PrivacyEpoch`) read before the text was read. The last check before the text
+    /// leaves is that it has not moved (`HandoffComposer.isCurrent`).
+    public var epoch: UInt64 = 0
 }
 
 public enum HandoffRefusal: Error, Sendable, Equatable {
@@ -166,8 +169,11 @@ public enum HandoffRefusal: Error, Sendable, Equatable {
 /// The text and every fact used to judge it come from one read: each passage carries the snapshot of
 /// the transcript it was read from (`HandoffPassage.source`), and the check judges those snapshots,
 /// never a transcript looked up again by ID. Release refuses the payload if anything it depended on
-/// changed: the marks' revision, the archive's generation (while a day is marked), or any quoted
-/// transcript's version (`versions`).
+/// changed: the privacy epoch (`PrivacyEpoch`, which every transcript save, mark write, hold, archive
+/// commit, lock change and accepted-scan change advances), the marks' revision, the archive's
+/// generation (while a day is marked), or any quoted transcript's version (`versions`). The epoch is
+/// what closes the gaps between the asynchronous checks: the last check, `isCurrent`, is one
+/// synchronous comparison, made where the text is handed over.
 public struct HandoffComposer: Sendable {
     public var marks: any PrivacyMarks
     public var revision: @Sendable () -> UInt64
@@ -179,17 +185,26 @@ public struct HandoffComposer: Sendable {
     /// Reads transcript versions at release. When set, every included recording must have a snapshot
     /// whose version is still current.
     public var versions: (any TranscriptVersionReading)?
+    /// The privacy epoch's value now (`PrivacyEpoch.value`).
+    public var epoch: @Sendable () -> UInt64
+    /// Whether an accepted scan is current (`ArchivePageIndex.current`), checked at the last moment
+    /// while a day is marked.
+    public var archiveIsCurrent: @Sendable () -> Bool
 
     public init(marks: any PrivacyMarks, revision: @escaping @Sendable () -> UInt64 = { 0 },
                 timeZone: TimeZone = .current, limits: HandoffLimits = .standard,
                 archiveGeneration: @escaping @Sendable () -> UInt64 = { 0 },
-                versions: (any TranscriptVersionReading)? = nil) {
+                versions: (any TranscriptVersionReading)? = nil,
+                epoch: @escaping @Sendable () -> UInt64 = { 0 },
+                archiveIsCurrent: @escaping @Sendable () -> Bool = { true }) {
         self.marks = marks
         self.revision = revision
         self.timeZone = timeZone
         self.limits = limits
         self.archiveGeneration = archiveGeneration
         self.versions = versions
+        self.epoch = epoch
+        self.archiveIsCurrent = archiveIsCurrent
     }
 
     /// No audio offset beyond this is quoted: about three years, as `Transcript.maximumOffset`.
@@ -200,21 +215,26 @@ public struct HandoffComposer: Sendable {
         case note(HandoffNote)
     }
 
-    public func compose(question: String?, passages: [HandoffPassage], notes: [HandoffNote] = []) async throws(HandoffRefusal) -> HandoffPayload {
-        // Read first: a mark or archive change while the marks are read leaves the payload stale, never
-        // current.
+    /// Composes the text from passages and notes already read. `readAt` is the privacy epoch read before
+    /// they were read (`epoch`); without it, the epoch is read now. Every snapshot is compared before
+    /// repeats are dropped, so two disagreeing snapshots of one passage are stale, never hidden.
+    public func compose(question: String?, passages: [HandoffPassage], notes: [HandoffNote] = [],
+                        readAt: UInt64? = nil) async throws(HandoffRefusal) -> HandoffPayload {
+        // Read first: a change while the marks are read leaves the payload stale, never current.
+        let epoch = readAt ?? epoch()
         let revision = revision()
         let generation = archiveGeneration()
         if let reason = await marks.unavailable() { throw .unavailable(reason) }
         let readable = passages.filter { !Self.flatten($0.text).isEmpty }
-        let usable = Self.distinct(readable.filter(\.isWellFormed))
-        let malformed = readable.count - readable.filter(\.isWellFormed).count
+        let wellFormed = readable.filter(\.isWellFormed)
+        let malformed = readable.count - wellFormed.count
         let usableNotes = notes.filter { !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        let snapshots = try Self.snapshots(wellFormed, usableNotes)
+        let usable = Self.distinct(wellFormed)
         guard !usable.isEmpty || !usableNotes.isEmpty else {
             if malformed > 0 { throw .everythingPrivate(leftOut: malformed) }
             throw .nothingSelected
         }
-        let snapshots = try Self.snapshots(usable, usableNotes)
         let useSnapshots = versions != nil || !snapshots.isEmpty
         var items: [SourcedItem<Item>] = usable.map { SourcedItem(sources: [$0.recordingID], value: .passage($0)) }
         items += usableNotes.map { SourcedItem(sources: $0.sources, value: .note($0)) }
@@ -260,6 +280,7 @@ public struct HandoffComposer: Sendable {
                                      revision: revision)
         if useSnapshots { payload.snapshots = snapshots.filter { layout.sources.contains($0.key) } }
         payload.archiveGeneration = dependsOnArchive ? generation : nil
+        payload.epoch = epoch
         return payload
     }
 
@@ -280,14 +301,15 @@ public struct HandoffComposer: Sendable {
         return result
     }
 
-    /// Whether nothing the payload depended on has moved since it was composed, checked synchronously:
-    /// the marks' revision and, while a day was marked, the archive's generation. Call it right before
-    /// handing the text to the system (the share sheet, the pasteboard) or returning it from a Shortcut,
-    /// with no suspension in between.
+    /// Whether nothing the payload depended on has moved since its text was read, checked
+    /// synchronously: the privacy epoch, the marks' revision and, while a day was marked, the archive's
+    /// generation and an accepted scan being current. Call it where the text is handed over (the share
+    /// sheet giving the text to the app the owner picked, Copy included) and where a Shortcut's result is
+    /// built, with no suspension in between.
     public func isCurrent(_ payload: HandoffPayload) -> Bool {
-        guard revision() == payload.revision else { return false }
+        guard epoch() == payload.epoch, revision() == payload.revision else { return false }
         guard let composedAt = payload.archiveGeneration else { return true }
-        return archiveGeneration() == composedAt
+        return archiveGeneration() == composedAt && archiveIsCurrent()
     }
 
     /// Whether a payload may still leave now: nothing it depended on has moved (`isCurrent`), none of
@@ -470,7 +492,8 @@ public struct HandoffComposer: Sendable {
     }
 
     /// Passages without repeats: a search returns one hit per occurrence, so a passage with two
-    /// matches would otherwise appear twice. The first of each recording and offset is kept.
+    /// matches would otherwise appear twice. The first of each recording and offset is kept. Compare
+    /// their snapshots first (`snapshots`): dropping a repeat must never hide a disagreement.
     static func distinct(_ passages: [HandoffPassage]) -> [HandoffPassage] {
         struct Key: Hashable { let recordingID: String; let offset: TimeInterval }
         var seen: Set<Key> = []

@@ -14,7 +14,9 @@ import UIKit
 /// model only and links no networking at all.
 final class AIServices: Sendable {
     /// Nil when the support folder cannot be found.
-    static let shared: AIServices? = (try? SyncJournalStore.defaultDirectory()).map { AIServices(library: AssistantLibrary(support: $0)) }
+    static let shared: AIServices? = (try? SyncJournalStore.defaultDirectory()).map {
+        AIServices(library: AssistantLibrary(support: $0, privacyEpoch: .shared))
+    }
 
     #if KEEPER_AI_NETWORK
     static let networkEnabled = true
@@ -53,12 +55,17 @@ final class AIServices: Sendable {
         // current archive index, overlaps a marked day's stored interval. No time zone is read. The gate is bound to the persisted settings revision, the same one model lists are
         // stamped with (`StoredPrivacyMarks.settingsRevision`); only hand-off text also moves with
         // marks still being written (`handoffRevision`).
-        let pending = PendingPrivateMarks()
+        // One privacy epoch for every writer and every last check (`PrivacyEpoch.shared`): the marks
+        // file (Assistant Library), the holds, the accepted scan, the archive's commits and lock changes
+        // (`KeeperArchive.observePrivacyChanges`) and transcript saves (`KeeperTranscripts.store`).
+        KeeperArchive.observePrivacyChanges { PrivacyEpoch.shared.advance() }
+        let pending = PendingPrivateMarks(epoch: .shared)
         pendingMarks = pending
         // Stale the moment the archive commits a page, before any screen hears of it.
-        let archive = ArchivePageIndex(archiveGeneration: { KeeperArchive.privacyGeneration })
+        let archive = ArchivePageIndex(archiveGeneration: { KeeperArchive.privacyGeneration }, epoch: .shared)
         archiveIndex = archive
-        marks = StoredPrivacyMarks(library: library, transcripts: KeeperTranscriptSources(), archive: archive, pending: pending)
+        marks = StoredPrivacyMarks(library: library, transcripts: KeeperTranscriptSources(), archive: archive, pending: pending,
+                                   epoch: .shared)
         gate = marks.outboundGate(policies: { library.loadFeatureSettings().policies })
         #if KEEPER_AI_NETWORK
         environment = TransportEnvironment(

@@ -78,27 +78,24 @@ final class KeeperAutoTranscription {
         try await summarizer.regenerateChangedDays(in: store)
     }
 
+    /// A scan of the archive that was accepted (`KeeperMedia.beginScan`). A rejected one throws, so it
+    /// changes neither the lists nor the transcription queue: closed, protected pages read while the
+    /// iPhone is locked can look like a shorter recording, which must never be transcribed over a
+    /// complete transcript.
     private func refresh() async throws -> RecordingIndex.Snapshot {
         let index = media.index
         // Numbered before it reads, so an older scan never publishes over a newer one, and a failed or
-        // cancelled scan leaves the privacy index not current. `finish` also refuses a scan that started
-        // or ended locked, or met an unreadable page, for the lists and the privacy index.
+        // cancelled scan leaves the privacy index not current.
         let finish = media.beginScan()
         let snapshot: RecordingIndex.Snapshot
         do {
             snapshot = try await Self.background { try index.refresh() }
             try Task.checkCancellation()
         } catch {
-            finish(nil)
+            _ = finish(nil)
             throw error
         }
-        // Closed, protected pages can look like a shorter recording while locked.
-        if !UIApplication.shared.isProtectedDataAvailable,
-           snapshot.issues.contains(where: { $0.reason == .unreadablePage }) {
-            finish(nil)
-            throw CocoaError(.fileReadNoPermission)
-        }
-        finish(snapshot)
+        guard finish(snapshot) else { throw CocoaError(.fileReadNoPermission) }
         return snapshot
     }
 

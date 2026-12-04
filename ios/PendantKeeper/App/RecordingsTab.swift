@@ -20,6 +20,8 @@ final class KeeperMedia: ArchiveConsumer {
     private(set) var refreshID = 0
     private(set) var hasIndexed = false
     private(set) var recordings: [String: Recording] = [:]
+    /// The pages the last accepted scan could not use, as whole-page ranges.
+    private(set) var issuePages: [RecordingRange] = []
 
     init(library: KeeperArchive) throws {
         let support = library.root.deletingLastPathComponent()
@@ -58,52 +60,75 @@ final class KeeperMedia: ArchiveConsumer {
         refreshID += 1
     }
 
-    func update(_ snapshot: RecordingIndex.Snapshot) {
+    private func update(_ snapshot: RecordingIndex.Snapshot) {
         recordings = Dictionary(uniqueKeysWithValues: snapshot.recordings.map { ($0.id, $0) })
+        issuePages = Self.problemPages(snapshot)
         hasIndexed = true
     }
 
-    /// Call before a scan of the archive starts. Returns what to do when it ends: with its snapshot,
-    /// which updates the lists and publishes each page's wall-clock span to the privacy index under the
-    /// scan's number, or with nil when it failed or was cancelled, which leaves the privacy index not
-    /// current. A scan that started or ended while the iPhone was locked, or found a page it could not
-    /// read, counts as failed: it changes neither the lists nor the privacy index.
-    func beginScan() -> @MainActor (RecordingIndex.Snapshot?) -> Void {
+    /// Whether the iPhone is unlocked now.
+    static var isUnlocked: Bool {
         #if canImport(UIKit)
-        let startedUnlocked = UIApplication.shared.isProtectedDataAvailable
+        UIApplication.shared.isProtectedDataAvailable
         #else
-        let startedUnlocked = true
+        true
         #endif
+    }
+
+    /// Counts locks and unlocks (`protectedDataChanged`), so a scan that spans one is rejected even if
+    /// the iPhone is unlocked again by the time it ends.
+    private(set) static var protectedDataChanges = 0
+
+    /// Call synchronously when the iPhone locks or unlocks, before anything else hears of it: pages
+    /// become readable or unreadable, so an earlier scan may have missed some. Moves the archive's
+    /// generation and with it the privacy epoch (`KeeperArchive.archiveChanged`).
+    static func protectedDataChanged() {
+        protectedDataChanges += 1
+        KeeperArchive.archiveChanged()
+    }
+
+    /// Call before a scan of the archive starts. Returns what to do when it ends, with its snapshot or
+    /// with nil when it failed or was cancelled; that call returns whether the scan was accepted. It is
+    /// accepted only when it read to the end with the iPhone unlocked from start to end, with no lock or
+    /// unlock between, and no newer scan published or failed first (`ArchivePageIndex.finish`). Pages
+    /// it could not read do not reject it: the privacy index records them, and only transcripts that
+    /// touch them are refused. Only an accepted scan updates the lists, and only one may feed automatic
+    /// transcription; a rejected scan leaves both as they were.
+    func beginScan() -> @MainActor (RecordingIndex.Snapshot?) -> Bool {
+        let startedUnlocked = Self.isUnlocked
+        let changesAtStart = Self.protectedDataChanges
         let privacy = AIServices.shared?.archiveIndex
         let scan = privacy?.beginScan()
         return { [weak self] snapshot in
-            guard let snapshot else {
-                if let privacy, let scan { privacy.scanFailed(scan) }
-                return
+            let unlockedThroughout = startedUnlocked && Self.isUnlocked && Self.protectedDataChanges == changesAtStart
+            let accepted: Bool
+            if let privacy, let scan {
+                accepted = privacy.finish(scan, clock: snapshot.map(Self.pageClock), unlockedThroughout: unlockedThroughout)
+            } else {
+                accepted = snapshot != nil && unlockedThroughout
             }
-            #if canImport(UIKit)
-            let endedUnlocked = UIApplication.shared.isProtectedDataAvailable
-            #else
-            let endedUnlocked = true
-            #endif
-            if !startedUnlocked || !endedUnlocked || snapshot.issues.contains(where: { $0.reason == .unreadablePage }) {
-                if let privacy, let scan { privacy.scanFailed(scan) }
-                return
-            }
+            guard accepted, let snapshot else { return false }
             self?.update(snapshot)
-            guard let privacy, let scan else { return }
-            privacy.publish(Self.pageClock(snapshot), from: scan)
+            return true
         }
     }
 
-    /// Every page's wall-clock span in a snapshot, for the privacy index.
+    /// Every page's wall-clock span in a snapshot, and the pages it could not use, for the privacy index.
     nonisolated static func pageClock(_ snapshot: RecordingIndex.Snapshot) -> ArchivePageClock {
         ArchivePageClock(pages: snapshot.recordings.flatMap { recording in
             recording.pageSpans.map {
                 ArchivePageClock.Page(device: recording.scope.device, session: recording.scope.session,
                                       epoch: recording.scope.epoch, page: $0.page, span: $0.span)
             }
-        })
+        }, unreadable: problemPages(snapshot))
+    }
+
+    /// The pages a snapshot reports a problem with, any problem, as whole-page ranges.
+    nonisolated static func problemPages(_ snapshot: RecordingIndex.Snapshot) -> [RecordingRange] {
+        snapshot.issues.map {
+            RecordingRange.pages(device: $0.scope.device, session: $0.scope.session, epoch: $0.scope.epoch,
+                                 first: $0.indices.lowerBound, last: $0.indices.upperBound)
+        }
     }
 
     /// How long a hand-off or Shortcut waits for the archive to open on a cold launch.
@@ -120,9 +145,14 @@ final class KeeperMedia: ArchiveConsumer {
                                              open: { try await openForPrivacy() }, scan: { await scanForPrivacy() })
     }
 
+    /// Waits for the archive to be ready to read, even when its media is already open (a launch while
+    /// locked opens the media before the ledger can be read): the opener waits for the archive as a
+    /// charging wake does (`SyncEngine.archiveForProcessing`), within `ensurePrivacyIndex`'s timeout.
     private static func openForPrivacy() async throws {
-        if active != nil { return }
-        guard let opener else { throw KeeperArchiveError.notIndexed }
+        guard let opener else {
+            if active != nil { return }
+            throw KeeperArchiveError.notIndexed
+        }
         _ = try await opener()
     }
 
@@ -133,9 +163,9 @@ final class KeeperMedia: ArchiveConsumer {
         let worker = Task.detached(priority: .userInitiated) { try index.refresh() }
         do {
             let snapshot = try await withTaskCancellationHandler { try await worker.value } onCancel: { worker.cancel() }
-            finish(snapshot)
+            _ = finish(snapshot)
         } catch {
-            finish(nil)
+            _ = finish(nil)
         }
     }
 
@@ -328,13 +358,14 @@ extension Recording {
 }
 
 extension Recording {
-    /// This recording's audio in the archive, from its first position to just after its last packet,
-    /// for the Private marks. A recording split mid-page ends where the next one starts.
-    /// Whether no later recording of its session is listed, so turning it off may also clear an older
-    /// mark running to the end of the session (`PrivateMarkSet.unmark`). False when the list is not open.
+    /// Whether this is, for certain, the last recording listed in its session, so turning it off may
+    /// also clear the older mark it started that runs to the end of the session
+    /// (`PrivateMarkSet.unmark`). Fails closed (`SessionListing.isLast`): false until a scan has been
+    /// accepted, when this recording is not in it, when a later recording of its session is listed, or
+    /// when the scan had a problem with a page of its session after its last page.
     @MainActor var isLastListedInSession: Bool {
-        guard let listed = KeeperMedia.active?.recordings.values else { return false }
-        return !listed.contains { $0.scope == scope && ($0.firstIndex, $0.firstPacket) > (firstIndex, firstPacket) }
+        guard let media = KeeperMedia.active, media.hasIndexed, let range = archiveRange else { return false }
+        return SessionListing.isLast(range, listed: media.recordings.values.compactMap(\.archiveRange), issues: media.issuePages)
     }
 
     /// A recording that holds the rest of its last page ends at that page's end

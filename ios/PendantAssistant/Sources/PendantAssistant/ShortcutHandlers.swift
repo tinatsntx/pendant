@@ -109,9 +109,11 @@ public struct ShortcutHandlers: Sendable {
         "Private marks or transcripts changed while Keeper prepared the text, so it returned nothing. Run the shortcut again.")
 
     /// "Get Keeper transcripts", first step: reads and composes the text, with a header per recording
-    /// and no Private text. A payload overtaken by a mark change while it was composed is composed
-    /// again. Throws a message for Shortcuts to show when there is nothing to return, so an automation
-    /// stops there instead of passing empty text on.
+    /// and no Private text. Each attempt reads the transcripts afresh, after reading the privacy epoch
+    /// (`HandoffComposer.epoch`), so a payload overtaken by a change while it was read or composed is
+    /// read and composed again from new snapshots (a search runs again and is checked again). Throws a
+    /// message for Shortcuts to show when there is nothing to return, so an automation stops there
+    /// instead of passing empty text on.
     ///
     /// Nothing leaves until `release` passes: the App Intent asks the owner first (`confirmationPrompt`)
     /// unless "Let Shortcuts get transcripts without asking" is on, then releases.
@@ -120,32 +122,41 @@ public struct ShortcutHandlers: Sendable {
         // Nothing is read while the marks cannot judge recordings, such as while Keeper is still
         // checking new recordings: the result would be empty for a reason the owner can fix by waiting.
         if let reason = await composer.marks.unavailable() { throw ShortcutError(reason) }
-        let passages: [HandoffPassage]
-        var notes: [HandoffNote] = []
         let scope: String
+        var phrase: String?
+        var days: [String] = []
         switch selection {
-        case .search(let phrase):
-            let trimmed = phrase.trimmingCharacters(in: .whitespacesAndNewlines)
+        case .search(let text):
+            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty else { throw ShortcutError("Enter words to search for.") }
-            passages = try await eligibleSearchPassages(trimmed)
+            phrase = trimmed
             scope = "matching “\(HandoffComposer.flatten(trimmed))”"
         case .today, .day, .range:
-            let days = try Self.days(for: selection, now: now, timeZone: timeZone)
-            var collected: [HandoffPassage] = []
-            for day in days {
-                try Task.checkCancellation()
-                let read = try await reader.day(day, includeNote: includeDailyNotes)
-                collected += read.passages
-                if let note = read.note { notes.append(note) }
-            }
-            passages = collected
+            days = try Self.days(for: selection, now: now, timeZone: timeZone)
             scope = days.count == 1 ? "on \(days[0])" : "from \(days[0]) to \(days[days.count - 1])"
         }
         for _ in 0..<Self.composeAttempts {
             try Task.checkCancellation()
+            let readAt = composer.epoch()
+            var passages: [HandoffPassage] = []
+            var notes: [HandoffNote] = []
+            do {
+                if let phrase {
+                    passages = try await eligibleSearchPassages(phrase)
+                } else {
+                    for day in days {
+                        try Task.checkCancellation()
+                        let read = try await reader.day(day, includeNote: includeDailyNotes)
+                        passages += read.passages
+                        if let note = read.note { notes.append(note) }
+                    }
+                }
+            } catch HandoffRefusal.stale {
+                continue
+            }
             let payload: HandoffPayload
             do {
-                payload = try await composer.compose(question: nil, passages: passages, notes: notes)
+                payload = try await composer.compose(question: nil, passages: passages, notes: notes, readAt: readAt)
             } catch .nothingSelected, .everythingPrivate {
                 throw Self.nothingToReturn(scope)
             } catch .tooLarge {
@@ -177,9 +188,17 @@ public struct ShortcutHandlers: Sendable {
     }
 
     /// The last check before the released text is returned, synchronous so nothing can change between
-    /// it and the return: throws the stale message if a mark or the archive moved after `release`.
+    /// it and the return: throws the stale message if the privacy epoch, a mark or the archive moved
+    /// since the text was read (`HandoffComposer.isCurrent`).
     public func checkCurrent(_ prepared: PreparedTranscripts) throws {
         guard composer.isCurrent(prepared.payload) else { throw Self.staleMessage }
+    }
+
+    /// The same check, as the action's result is built: `text`, the text `release` handed back, if
+    /// nothing moved since; otherwise throws the stale message.
+    public func checkCurrent(_ prepared: PreparedTranscripts, returning text: String) throws -> String {
+        try checkCurrent(prepared)
+        return text
     }
 
     /// Whether the App Intent must ask before releasing: unless the owner turned on "Let Shortcuts get

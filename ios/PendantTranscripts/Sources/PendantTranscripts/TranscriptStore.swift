@@ -36,8 +36,17 @@ public actor TranscriptStore {
     /// The zone days and times are named in. `setTimeZone` changes it.
     public private(set) var timeZone: TimeZone
     private var observers: [UUID: AsyncStream<Void>.Continuation] = [:]
+    /// Called synchronously at every write that changes what a transcript or a day's note says (a
+    /// transcript's JSON, a daily summary) or which day a passage is on (a zone change), before the
+    /// write and after it, before any projection work. Keeper advances its privacy epoch here, so text
+    /// read before a save is refused at the last check before it leaves.
+    private let privacyChanged: @Sendable () -> Void
+    /// How many saved transcripts the last rebuild left out of the search index and the daily exports
+    /// because they no longer pass `Transcript.isWellFormed` (an offset Keeper now refuses). Their JSON
+    /// is kept as it is.
+    public private(set) var recordsLeftOut = 0
 
-    public init(directory: URL, timeZone: TimeZone = .current) throws {
+    public init(directory: URL, timeZone: TimeZone = .current, privacyChanged: @escaping @Sendable () -> Void = {}) throws {
         guard directory.isFileURL else { throw CocoaError(.fileWriteUnsupportedScheme) }
         records = directory.appending(path: "recordings", directoryHint: .isDirectory)
         markdown = directory.appending(path: "transcripts", directoryHint: .isDirectory)
@@ -49,6 +58,7 @@ public actor TranscriptStore {
         dayFormat = Self.formatter("yyyy-MM-dd", timeZone: timeZone)
         timeFormat = Self.formatter("HH:mm:ss", timeZone: timeZone)
         self.timeZone = timeZone
+        self.privacyChanged = privacyChanged
         try FileManager.default.createDirectory(at: records, withIntermediateDirectories: true)
         try FileManager.default.createDirectory(at: markdown, withIntermediateDirectories: true)
         try FileManager.default.createDirectory(at: summaries, withIntermediateDirectories: true)
@@ -67,6 +77,9 @@ public actor TranscriptStore {
     /// later call tries again.
     public func setTimeZone(_ zone: TimeZone) throws {
         guard zone.identifier != timeZone.identifier else { return }
+        // Days now hold other passages.
+        privacyChanged()
+        defer { privacyChanged() }
         let previous = (timeZone, dayFormat, timeFormat, stampContents)
         dayFormat = Self.formatter("yyyy-MM-dd", timeZone: zone)
         timeFormat = Self.formatter("HH:mm:ss", timeZone: zone)
@@ -118,6 +131,10 @@ public actor TranscriptStore {
         let newDays = days(in: transcript)
         try Task.checkCancellation()
         try invalidateProjections()
+        // At the authoritative write, before any projection work: a save whose projections then fail
+        // has still changed the transcript.
+        privacyChanged()
+        defer { privacyChanged() }
         try data.write(to: file(for: transcript.recordingID), options: .atomic)
         // An error closes this connection and rolls back its transaction. The dirty
         // projection stamp remains absent so the next operation can replay the JSON.
@@ -174,11 +191,13 @@ public actor TranscriptStore {
     }
 
     /// A manual transcription can complete while the queue is exporting or recognizing.
-    /// Compare and save in one actor turn so the older operation cannot overwrite it.
+    /// Compare and save in one actor turn so the older operation cannot overwrite it. Never replaces a
+    /// transcript made from more of the recording's pages (`RecordingRevision.coversFewerPages`).
     func saveAutomatically(_ input: Transcript, recording: TranscriptionRecording,
                            replacing previous: Transcript?) throws -> Bool {
         let current = try transcript(for: recording.id)
         guard current == previous else { return current?.sourceRevision == recording.source }
+        if let old = current?.sourceRevision, recording.source.coversFewerPages(than: old) { return false }
         try save(input, sourceRevision: recording.source, wallClockAt: recording.wallClockAt,
                  wallClockSpan: recording.wallClockSpan, sourceAudio: recording.sourceAudio)
         return true
@@ -235,7 +254,14 @@ public actor TranscriptStore {
         var matches: [TranscriptSearchMatch] = []
         for hit in hits {
             try Task.checkCancellation()
-            if transcripts[hit.recordingID] == nil { transcripts[hit.recordingID] = try snapshot(for: hit.recordingID) }
+            if transcripts[hit.recordingID] == nil {
+                // A malformed transcript is left out, as the rebuild leaves it out of the index.
+                do {
+                    transcripts[hit.recordingID] = try snapshot(for: hit.recordingID)
+                } catch let error as CocoaError where error.code == .fileReadCorruptFile {
+                    transcripts[hit.recordingID] = .some(nil)
+                }
+            }
             guard let snapshot = transcripts[hit.recordingID] ?? nil else { continue }
             let segments = snapshot.transcript.segments(for: hit)
             guard !segments.isEmpty else { continue }
@@ -278,6 +304,8 @@ public actor TranscriptStore {
         try Task.checkCancellation()
         try invalidateProjections()
         let saved = SavedDailySummary(fingerprint: current.fingerprint, summary: summary)
+        privacyChanged()
+        defer { privacyChanged() }
         try JSONEncoder().encode(saved).write(to: summaryFile(current.day), options: .atomic)
         let index = try TranscriptIndex(url: database)
         try writeMarkdown(for: current.day, using: index)
@@ -297,16 +325,24 @@ public actor TranscriptStore {
         let index = try TranscriptIndex(url: database)
         try index.createSchema()
         var allDays: Set<String> = []
+        var leftOut = 0
         let files = try FileManager.default.contentsOfDirectory(at: records, includingPropertiesForKeys: nil)
         try index.beginUpdates()
         for url in files where url.pathExtension == "json" {
             try Task.checkCancellation()
-            let transcript = try decode(url)
+            // A transcript saved before Keeper refused its offsets stays on disk as it is, but is left
+            // out of the index and exports (so out of search, days and hand-offs) instead of failing
+            // the whole rebuild.
+            guard let transcript = try wellFormed(url) else {
+                leftOut += 1
+                continue
+            }
             let days = days(in: transcript)
             try index.update(transcript, days: days)
             allDays.formUnion(days)
         }
         try index.commitUpdates()
+        recordsLeftOut = leftOut
         for day in allDays {
             try Task.checkCancellation()
             try writeMarkdown(for: day, using: index)
@@ -342,8 +378,18 @@ public actor TranscriptStore {
         return records.appending(path: name + ".json")
     }
 
-    private func decode(_ url: URL) throws -> Transcript {
-        try decodeSnapshot(url).transcript
+    /// A saved transcript, or nil when it decodes but is malformed (`Transcript.isWellFormed`). Other
+    /// read errors, such as a protected file, still throw.
+    private func wellFormed(_ url: URL) throws -> Transcript? {
+        try wellFormedSnapshot(url)?.transcript
+    }
+
+    private func wellFormedSnapshot(_ url: URL) throws -> TranscriptSnapshot? {
+        do {
+            return try decodeSnapshot(url)
+        } catch let error as CocoaError where error.code == .fileReadCorruptFile {
+            return nil
+        }
     }
 
     /// Reads a saved transcript and refuses one that is malformed, as `save` would have.
@@ -376,7 +422,8 @@ public actor TranscriptStore {
         var snapshots: [String: TranscriptSnapshot] = [:]
         for id in try index.recordings(for: day) {
             try Task.checkCancellation()
-            let snapshot = try decodeSnapshot(file(for: id))
+            // Left out, as the rebuild leaves it out, if an index made before still lists it.
+            guard let snapshot = try wellFormedSnapshot(file(for: id)) else { continue }
             snapshots[id] = snapshot
             let transcript = snapshot.transcript
             for segment in transcript.segments {

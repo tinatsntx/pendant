@@ -10,6 +10,22 @@ public struct RecordingRevision: Codable, Equatable, Sendable {
         self.duration = duration
         self.revision = revision
     }
+
+    /// The pages a revision names, as Keeper writes it (`first:last:pageCount`), or nil for any other form.
+    var pages: (first: UInt32, last: UInt32, count: UInt32)? {
+        let parts = revision.split(separator: ":", omittingEmptySubsequences: false)
+        guard parts.count == 3, let first = UInt32(parts[0]), let last = UInt32(parts[1]), let count = UInt32(parts[2]),
+              last >= first else { return nil }
+        return (first, last, count)
+    }
+
+    /// Whether this revision holds fewer of the same recording's pages than `saved`: same first page,
+    /// and an earlier last page or fewer pages. A scan that could not read some pages makes a recording
+    /// look shorter; transcribing it then would replace a complete transcript with a partial one.
+    public func coversFewerPages(than saved: RecordingRevision) -> Bool {
+        guard let new = pages, let old = saved.pages, new.first == old.first else { return false }
+        return new.last < old.last || new.count < old.count
+    }
 }
 
 public struct TranscriptionRecording: Sendable {
@@ -87,12 +103,15 @@ public actor AutoTranscriptionQueue {
         self.unavailableReason = unavailableReason
     }
 
-    /// Each entry describes one distinct recording in the same immutable index snapshot.
+    /// Each entry describes one distinct recording in the same immutable index snapshot. A recording
+    /// whose saved transcript was made from more of its pages than it has now is never queued
+    /// (`RecordingRevision.coversFewerPages`): a transcript is never replaced by one from fewer pages.
     public func pending(in recordings: [TranscriptionRecording]) async throws -> [TranscriptionRecording] {
         let saved = try await store.indexedRevisions()
         let status = try await store.autoTranscriptionStatus()
         let eligible = recordings.filter { recording in
             guard !recording.inICloudDrive, saved[recording.id] != recording.source else { return false }
+            if let old = saved[recording.id], recording.source.coversFewerPages(than: old) { return false }
             let prior = status.attempts?[recording.id]
             return prior?.revision != recording.source || (prior?.count ?? 0) < Self.attemptLimit
         }.sorted { ($0.source.start, $0.id) < ($1.source.start, $1.id) }
