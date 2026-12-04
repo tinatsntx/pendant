@@ -227,6 +227,20 @@ final class SyncEngine {
         if let record = journal.active { return record.startConfirmed == true }
         return confirmedBatch != nil
     }
+    /// START was submitted and its write response has not arrived. ATT lets notifications arrive before the response
+    /// (Core spec Vol 3 Part F §3.3.2), so they are held in `earlyTraffic` instead of being dropped or persisted.
+    private var startResponsePending = false
+    /// Notifications received while `startResponsePending`, in arrival order, in memory only. After `confirmStart` has
+    /// journaled the confirmation they are replayed through `receive`, exactly as live notifications. A write error,
+    /// a STOP, a disconnect or the end of the attempt discards them unread.
+    private var earlyTraffic: [KeeperRadioEvent] = []
+    private var earlyTrafficBytes = 0
+    /// The write response normally follows START within a connection event or two (tens of milliseconds). 128
+    /// notifications or 1 MiB is several seconds of traffic even at the 2M PHY's ~175 kB/s, while bounding memory.
+    /// Exceeding either stops the batch, unconfirmed, with nothing persisted and storage freeing disqualified.
+    static let earlyTrafficLimit = (notifications: 128, bytes: 1 << 20)
+    static let earlyTrafficOverflow = "The Pendant sent more than Keeper holds before it confirmed the download request. "
+        + "Nothing from this batch is kept and storage freeing will not use it. Tap Sync now to try again."
     /// The batch stopped because every required index arrived but some only as unverified evidence.
     /// A valid copy arriving before OFF supersedes that evidence when the sync finishes.
     private var stoppedForUnverified = false
@@ -1183,6 +1197,14 @@ final class SyncEngine {
 
     private func receive(_ event: KeeperRadioEvent) {
         guard phase != .idle else { return }
+        if startResponsePending, phase == .receiving {
+            switch event {
+            case let .payload(bytes), let .invalidPayload(bytes, _):
+                holdEarly(event, size: bytes.count)
+                return
+            default: break
+            }
+        }
         if case let .invalidPayload(bytes, detail) = event {
             // Evidence only under `mayPersistBatchTraffic`, which is false during recovery from downloads left on;
             // recovery keeps only a structural diagnostic, never the fragment's bytes. The storage-freeing anomaly
@@ -1460,14 +1482,14 @@ final class SyncEngine {
         try store.begin(record)
         // A new batch, such as a storage-freeing follow-up, is unconfirmed until its own START is acknowledged.
         confirmedBatch = nil
-        if downloadsOnRecovery == .offConfirmed {
-            // Recovery exclusion ends here: after archive readiness and the durable journal entry, with no radio event
-            // possible before START. Every exit from here on, including a stop before START is written, has a
-            // journaled batch, an empty reassembler and no recovery state, so no earlier fragment can complete a
-            // later message and an invalid fragment is classified as the batch's.
-            radio.discardPartialMessages()
-            downloadsOnRecovery = nil
-        }
+        discardEarlyTraffic()
+        // Every batch, including a storage-freeing follow-up: no fragment received before START can complete a later
+        // message. No radio event can arrive between here and the START write below, so this is immediately before
+        // it, and it also covers every exit before START. Fragments that begin after START are reassembled normally.
+        radio.discardPartialMessages()
+        // Recovery exclusion ends here, after archive readiness and the durable journal entry. An invalid fragment
+        // from now on is the batch's.
+        if downloadsOnRecovery == .offConfirmed { downloadsOnRecovery = nil }
         batchProblem = nil
         batch = StorageFreeingBatch(scope: scope, connection: connection, startingAt: state)
         recoveryNeeded = true
@@ -1486,21 +1508,48 @@ final class SyncEngine {
         }
         if let remaining = background?.remainingBackgroundTime { sceneBackgroundTimeChanged(remaining: remaining) }
         guard phase == .receiving else { return }
-        // Nothing is persisted until the Pendant acknowledges this write (`confirmStart`).
+        // Nothing is persisted until the Pendant acknowledges this write (`confirmStart`); what arrives before then is
+        // held in `earlyTraffic`.
         try send(.startBatch)
+        startResponsePending = true
+    }
+
+    private func holdEarly(_ event: KeeperRadioEvent, size: Int) {
+        earlyTraffic.append(event)
+        earlyTrafficBytes += size
+        guard earlyTraffic.count > Self.earlyTrafficLimit.notifications || earlyTrafficBytes > Self.earlyTrafficLimit.bytes
+        else { return }
+        // Never dropped silently: the batch stops unconfirmed, keeps nothing, and is not used for storage freeing.
+        discardEarlyTraffic()
+        batchProblem = Self.earlyTrafficOverflow
+        suppressStorageWork = true
+        stopBatch(reason: Self.earlyTrafficOverflow)
+    }
+
+    private func discardEarlyTraffic() {
+        startResponsePending = false
+        earlyTraffic = []
+        earlyTrafficBytes = 0
     }
 
     /// The GATT write response for START succeeded. A write error arrives as `.failed` instead and leaves the batch
     /// unconfirmed.
     private func confirmStart() {
-        guard phase == .receiving || phase == .stopping, batch != nil, let record = journal.active,
+        // A response after STOP, a write error or a disconnect confirms nothing: that batch was only cleanup.
+        guard startResponsePending, phase == .receiving, batch != nil, let record = journal.active,
               record.batchMayBeActive, record.startConfirmed != true else { return }
         do {
             try store.confirmStart(record.id)
             confirmedBatch = record.id
         } catch {
             fail("The sync record could not be saved (\(error)). Nothing from this batch is kept.")
+            return
         }
+        // Durable first, then everything held, in arrival order, through the live path: observation, conflict
+        // detection, batch receive and capture.
+        let held = earlyTraffic
+        discardEarlyTraffic()
+        for event in held { receive(event) }
     }
 
     private func capture(_ data: Data) {
@@ -1618,6 +1667,7 @@ final class SyncEngine {
 
     private func stopBatch(reason: String?) {
         guard phase == .receiving else { return }
+        discardEarlyTraffic()
         stopReason = reason
         stopStatusRequest = nil
         stopRejection = ""
@@ -1672,7 +1722,8 @@ final class SyncEngine {
                 }
             }
             batch = nil
-            if reserved != nil, confirmed {
+            // `.freeing` needs every one of these; anything else is the plain cleanup path.
+            if confirmed, let reserved, reserved.failure == nil, !suppressStorageWork, stoppedWitness != nil {
                 phase = .freeing
                 cancelTimer()
                 drain()
@@ -1848,6 +1899,7 @@ final class SyncEngine {
         freeingJob = nil
         batch = nil
         confirmedBatch = nil
+        discardEarlyTraffic()
         stoppedWitness = nil
         trialRecorder = nil
         endingBatch = nil
