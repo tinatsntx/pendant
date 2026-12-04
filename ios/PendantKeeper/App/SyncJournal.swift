@@ -157,6 +157,14 @@ struct JournalEvent: Codable, Equatable {
     enum Action: String, Codable {
         case rememberedPendant, batchRequested, correlatedStopStatus, correlatedFreshStatus
         case completed, interruptedAfterStop, unreadableJournalPreserved
+        /// Preflight found downloads on with no Keeper batch journaled; Keeper sends its one STOP next.
+        case foundDownloadsOn
+        /// A correlated reply to the status sent after that STOP confirmed downloads OFF.
+        case downloadsOnStopConfirmed
+        /// That STOP was not confirmed OFF before the attempt ended.
+        case downloadsOnStopUnconfirmed
+
+        static let downloadsOnRecovery: Set<Action> = [.foundDownloadsOn, .downloadsOnStopConfirmed, .downloadsOnStopUnconfirmed]
     }
     let action: Action
     let sync: UUID?
@@ -321,6 +329,16 @@ final class SyncJournalStore {
         next.active = record
         next.events.append(.init(action: .batchRequested, sync: record.id, peripheral: record.peripheral,
                                  detail: record.window.map { "\($0.oldest)-\($0.newest)" }, date: now()))
+        try commit(next)
+    }
+
+    /// Records Keeper's recovery from downloads left on with no Keeper batch. Allowed only while no batch is
+    /// journaled, so this stop can never clear, replace or stand in for a batch gate.
+    func recordDownloadsOnRecovery(_ action: JournalEvent.Action, peripheral: UUID, requestID: UInt32?, detail: String) throws {
+        guard JournalEvent.Action.downloadsOnRecovery.contains(action) else { throw JournalError.wrongSync }
+        guard journal.active == nil else { throw JournalError.batchAlreadyActive }
+        var next = journal
+        next.events.append(.init(action: action, sync: nil, peripheral: peripheral, requestID: requestID, detail: detail, date: now()))
         try commit(next)
     }
 

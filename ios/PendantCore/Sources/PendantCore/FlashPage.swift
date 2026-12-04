@@ -463,6 +463,20 @@ public struct TrialStorageSnapshot: Codable, Equatable {
         return (try? Self(storage: storage)) != nil ? (.confirmed, nil) : (.storageInvalid, nil)
     }
 
+    /// The sync mode of a status reply that would pass every condition of `confirmsBatchStopped` except OFF:
+    /// the same envelope, response and request-ID correlation, a known non-OFF mode (pendant-cli
+    /// `PendantSyncMode` 1 BLE batch, 2 BLE realtime, 3 Wi-Fi; proto/server.proto:8-13 at the pinned revision),
+    /// the device-status schema and a valid storage status. Nil for anything else, including OFF, an unknown mode
+    /// and a reply the strict check would throw on. It identifies downloads left on; it never confirms a stop.
+    public static func correlatedDownloadsOnMode(_ payload: Data, requestID: UInt32) -> UInt64? {
+        let (diagnosis, error) = evaluateBatchStopped(payload, requestID: requestID)
+        guard error == nil, case let .downloadsOn(mode) = diagnosis, (1...3).contains(mode),
+              let top = try? Wire.fields(payload), let statusBytes = try? Wire.message(top, 5),
+              let content = try? Wire.fields(statusBytes), deviceStatusRejection(content) == nil,
+              let storage = try? Wire.message(content, 5), (try? Self(storage: storage)) != nil else { return nil }
+        return mode
+    }
+
     private enum StatusField {
         case unsigned(UInt64), signed32, string
 

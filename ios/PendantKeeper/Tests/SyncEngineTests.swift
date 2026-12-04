@@ -64,11 +64,17 @@ private final class FakeRadio: KeeperRadio {
         adoptRestored(wanted: previous, fresh: fresh)
     }
     func connect(_ id: UUID) { connects.append(id); connecting = true }
+    /// Added to every request ID, so a test can reproduce the IDs a real recorder echoed.
+    var requestBase: UInt32 = 0
+    var lastRequest: UInt32 { requestBase + UInt32(commands.count) }
+    /// A command whose GATT write throws once, as when the link fails mid-write.
+    var failingWrite: KeeperCommand?
     func write(_ command: KeeperCommand) throws -> UInt32 {
         guard connected else { throw CoreError.conflict }
+        if command == failingWrite { failingWrite = nil; throw CoreError.conflict }
         beforeWrite?(command)
         commands.append(command)
-        return UInt32(commands.count)
+        return lastRequest
     }
     func disconnect() {
         closeLink(poweredOn: poweredOn, connecting: connecting, connected: connected,
@@ -609,7 +615,8 @@ final class SyncEngineTests: XCTestCase, @unchecked Sendable {
     @MainActor
     func testStatusWithoutCorrelatedOffNeverStartsBatch() async throws {
         let refused: [(String, (UInt32) -> Data)] = [
-            ("downloads on", { status(oldest: 0, newest: 9, request: $0, mode: 1) }),
+            // A known downloads-on mode gets one STOP (DownloadsOnRecoveryTests). An unknown mode is refused as before.
+            ("downloads on, unknown mode", { status(oldest: 0, newest: 9, request: $0, mode: 4) }),
             ("wrong request", { status(oldest: 0, newest: 9, request: $0 + 7) }),
             ("no request", { _ in status(oldest: 0, newest: 9, request: nil) }),
             ("omitted mode, partial status", { status(oldest: 0, newest: 9, request: $0, mode: nil, hasAllFields: false) }),
@@ -1590,7 +1597,7 @@ final class AutoSyncTests: XCTestCase, @unchecked Sendable {
             policy.decision(trigger, now: date, busy: busy, ready: ready, recovery: recovery, diskFull: diskFull)
         }
         for trigger in AutoSyncScheduler.Trigger.allCases { XCTAssertEqual(decide(trigger, at: now), .wait) }
-        policy.observe(sample)
+        policy.observe(sample, at: Date())
         policy.succeeded(automatic: false, snapshot: sample, recorder: device, now: now, skipped: false)
         for trigger in AutoSyncScheduler.Trigger.allCases {
             XCTAssertEqual(decide(trigger, at: now), trigger == .interval ? .wait : .start)
@@ -1614,11 +1621,11 @@ final class AutoSyncTests: XCTestCase, @unchecked Sendable {
         let policy = AutoSyncScheduler(services: services)
         let now = Date()
         let sample = try snapshot(free: 26)
-        policy.observe(sample)
+        policy.observe(sample, at: Date())
         XCTAssertTrue(services.notifications.isEmpty)
         policy.succeeded(automatic: false, snapshot: sample, recorder: device, now: now, skipped: false)
         for (free, delay) in [(26, 1200), (25, 600), (24, 600), (10, 300), (9, 300), (11, 600), (10, 300)] {
-            policy.observe(try snapshot(free: UInt64(free)))
+            policy.observe(try snapshot(free: UInt64(free)), at: Date())
             XCTAssertEqual(policy.nextExpected, now + Double(delay))
         }
         XCTAssertEqual(services.notifications, [.storage75, .storage90, .storage90])
@@ -4790,8 +4797,8 @@ final class StatusDiagnosticsTests: XCTestCase {
     func testPreflightRejectionRecordsDiagnosisAndStructuralDump() async throws {
         let storage = scalar(1, 0) + scalar(2, 9) + scalar(3, 3) + scalar(4, 99_990) + scalar(5, 100_000)
         let cases: [(String, (UInt32) -> Data, String, String)] = [
-            ("(c) downloads on", { status(oldest: 0, newest: 9, request: $0, mode: 1) }, "downloadsOn",
-             "(Pendant reported downloads on, mode 1.)"),
+            ("(c) downloads on, unknown mode", { status(oldest: 0, newest: 9, request: $0, mode: 4) }, "downloadsOn",
+             "(Pendant reported downloads on, mode 4.)"),
             ("(b) wrong request", { status(oldest: 0, newest: 9, request: $0 + 7) }, "requestIDMismatch", "(The Pendant answered request"),
             ("(b) no response", { _ in status(oldest: 0, newest: 9, request: nil) }, "noResponseMessage",
              "(The Pendant's reply had no response message.)"),
@@ -4991,5 +4998,379 @@ final class StatusDiagnosticsTests: XCTestCase {
         let alert = try XCTUnwrap(h.engine.storageFreeingAlert)
         XCTAssertTrue(alert.contains("locked"), alert)
         XCTAssertTrue(h.engine.diagnostics.storageFreeing.isEmpty)
+    }
+}
+
+// MARK: - Downloads left on outside a Keeper batch
+
+/// The refused preflight reply recorded on the owner's phone on Dec 3 (Diagnostics structural dump), rebuilt from
+/// its field numbers and values. Field 5.9 (battery status, 21 bytes) was not expanded in the report: its members
+/// here are synthetic values of the same length and types. No payload bytes or audio from the recorder are used.
+private func ownerDownloadsOnReply(request: UInt32 = 571_422_364, mode: UInt64 = 1, extra: Data = Data()) -> Data {
+    let storage = scalar(1, 2_801_689) + scalar(2, 2_824_690) + scalar(3, 272_740) + scalar(4, 72_231) + scalar(5, 95_232)
+    let battery = scalar(1, 1) + scalar(2, 4_012) + scalar(3, 87) + scalar(4, 250) + scalar(5, 310) + scalar(6, 25)
+        + scalar(7, 1) + scalar(8, 0) + scalar(9, 1)
+    let content = message(2, Data()) + message(3, scalar(1, 5_000)) + scalar(4, 20) + message(5, storage) + scalar(6, mode)
+        + message(7, scalar(1, 2)) + scalar(8, 1) + message(9, battery) + extra
+    return message(5, content) + message(6, scalar(1, UInt64(request)))
+}
+
+@MainActor
+final class DownloadsOnRecoveryTests: XCTestCase, @unchecked Sendable {
+    private let ownerRequest: UInt32 = 571_422_364
+
+    /// Opens a manual sync to the status request. The first request ID is the one the owner's recorder echoed.
+    private func preflight(_ h: Harness, file: StaticString = #filePath, line: UInt = #line) {
+        h.radio.requestBase = ownerRequest - 1
+        h.engine.syncNow()
+        h.radio.send(.found(device, "Test Pendant"))
+        h.engine.choose(device)
+        h.radio.ready()
+        XCTAssertEqual(h.radio.commands, [.status], file: file, line: line)
+        XCTAssertEqual(h.radio.lastRequest, ownerRequest, file: file, line: line)
+    }
+
+    private func recoveryEvents(_ h: Harness) -> [JournalEvent.Action] {
+        h.engine.journal.events.map(\.action).filter { JournalEvent.Action.downloadsOnRecovery.contains($0) || $0 == .batchRequested }
+    }
+
+    private func forbidStorageWrites(_ h: Harness, file: StaticString = #filePath, line: UInt = #line) {
+        h.radio.storageWriter = { _ in XCTFail("No storage-free or ACK write may be submitted", file: file, line: line) }
+    }
+
+    func testOwnerReplyFixtureMatchesTheReportedDump() async {
+        let reply = ownerDownloadsOnReply()
+        let dump = StatusPayloadDump(payload: reply).compact
+        XCTAssertTrue(dump.hasPrefix("74 bytes: 5:len 64 {5.2:len 0 5.3:len 3 {5.3.1=5000} 5.4=20 5.5:len 22 {5.5.1=2801689 "
+            + "5.5.2=2824690 5.5.3=272740 5.5.4=72231 5.5.5=95232} 5.6=1 5.7:len 2 {5.7.1=2} 5.8=1 5.9:len 21 {"), dump)
+        XCTAssertTrue(dump.hasSuffix("}} 6:len 6 {6.1=571422364}"), dump)
+        XCTAssertEqual(TrialStorageSnapshot.batchStoppedDiagnosis(reply, requestID: ownerRequest), .downloadsOn(mode: 1))
+        XCTAssertEqual(try TrialStorageSnapshot.confirmsBatchStopped(reply, requestID: ownerRequest), false)
+        XCTAssertEqual(TrialStorageSnapshot.correlatedDownloadsOnMode(reply, requestID: ownerRequest), 1)
+        for mode: UInt64 in [2, 3] {
+            XCTAssertEqual(TrialStorageSnapshot.correlatedDownloadsOnMode(ownerDownloadsOnReply(mode: mode), requestID: ownerRequest), mode)
+        }
+        // Not correlated, unknown mode, OFF, or otherwise invalid: never treated as downloads left on.
+        XCTAssertNil(TrialStorageSnapshot.correlatedDownloadsOnMode(reply, requestID: ownerRequest + 1))
+        XCTAssertNil(TrialStorageSnapshot.correlatedDownloadsOnMode(ownerDownloadsOnReply(mode: 4), requestID: ownerRequest))
+        XCTAssertNil(TrialStorageSnapshot.correlatedDownloadsOnMode(ownerDownloadsOnReply(mode: 0), requestID: ownerRequest))
+        XCTAssertNil(TrialStorageSnapshot.correlatedDownloadsOnMode(ownerDownloadsOnReply(extra: scalar(10, 4)), requestID: ownerRequest))
+        XCTAssertNil(TrialStorageSnapshot.correlatedDownloadsOnMode(message(5, scalar(6, 1)) + message(6, scalar(1, UInt64(ownerRequest))),
+                                                                     requestID: ownerRequest), "storage status is required")
+        XCTAssertNil(TrialStorageSnapshot.correlatedDownloadsOnMode(ownerDownloadsOnReply() + scalar(7, 1), requestID: ownerRequest))
+        // The same reply with OFF passes the unchanged check.
+        XCTAssertEqual(try TrialStorageSnapshot.confirmsBatchStopped(ownerDownloadsOnReply(mode: 0), requestID: ownerRequest), true)
+        let snapshot = try? TrialStorageSnapshot(payload: reply)
+        XCTAssertEqual(snapshot?.freePages, 72_231)
+        XCTAssertEqual(snapshot?.totalPages, 95_232)
+    }
+
+    func testDownloadsLeftOnGetsOneStopThenConfirmedOffThenTheSyncCompletes() async throws {
+        let services = AutomationSpy()
+        let h = try Harness(services: services)
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        forbidStorageWrites(h)
+        preflight(h)
+        h.radio.send(.payload(ownerDownloadsOnReply(request: ownerRequest)))
+        XCTAssertEqual(h.radio.commands, [.status, .stopBatch])
+        XCTAssertEqual(h.engine.phase, .checkingStatus)
+        XCTAssertNil(h.engine.journal.active)
+        XCTAssertFalse(h.engine.recoveryNeeded)
+        let found = try XCTUnwrap(h.engine.journal.events.last)
+        XCTAssertEqual(found.action, .foundDownloadsOn)
+        XCTAssertEqual(found.requestID, ownerRequest)
+        XCTAssertEqual(found.peripheral, device)
+        XCTAssertTrue(h.engine.message.hasPrefix(SyncEngine.downloadsLeftOn), h.engine.message)
+        // The refused but correlated reply still updates the displayed storage use, with its time.
+        XCTAssertEqual(try XCTUnwrap(services.state.storageFraction), 23_001.0 / 95_232, accuracy: 1e-9)
+        XCTAssertEqual(services.state.storageObserved, h.clock.date)
+        XCTAssertEqual(h.engine.diagnostics.statusRejections.last?.code, "downloadsOn")
+
+        // Repeats of the refused reply, an unsolicited battery message and status without a response send nothing.
+        h.radio.send(.payload(ownerDownloadsOnReply(request: ownerRequest)))
+        h.radio.send(.payload(scalar(7, 1)))
+        h.radio.send(.payload(message(5, scalar(6, 1))))
+        XCTAssertEqual(h.radio.commands, [.status, .stopBatch])
+
+        h.radio.send(.wrote(.stopBatch))
+        XCTAssertEqual(h.radio.commands, [.status, .stopBatch, .status])
+        let confirming = h.radio.lastRequest
+        // OFF for the earlier request can no longer satisfy the preflight.
+        h.radio.send(.payload(status(oldest: 10, newest: 13, request: ownerRequest)))
+        XCTAssertEqual(h.engine.phase, .checkingStatus)
+        XCTAssertEqual(h.radio.commands.count, 3)
+        h.radio.send(.payload(status(oldest: 10, newest: 13, request: confirming)))
+        XCTAssertEqual(h.engine.phase, .receiving)
+        XCTAssertEqual(h.radio.commands, [.status, .stopBatch, .status, .startBatch])
+        XCTAssertEqual(recoveryEvents(h), [.foundDownloadsOn, .downloadsOnStopConfirmed, .batchRequested])
+        XCTAssertEqual(h.engine.journal.events.first { $0.action == .downloadsOnStopConfirmed }?.requestID, confirming)
+        XCTAssertEqual(h.engine.journal.active?.batchMayBeActive, true)
+
+        deliver(h, Array(10...13))
+        XCTAssertEqual(h.radio.commands.last, .stopBatch)
+        h.radio.send(.wrote(.stopBatch))
+        h.radio.send(.payload(offStatus(request: h.radio.lastRequest)))
+        XCTAssertEqual(h.engine.phase, .idle)
+        XCTAssertEqual(h.engine.lastOutcome?.result, .complete)
+        XCTAssertEqual(h.engine.lastOutcome?.newPages, 4)
+        XCTAssertNil(h.engine.journal.active)
+        XCTAssertEqual(h.radio.commands, [.status, .stopBatch, .status, .startBatch, .stopBatch, .status])
+    }
+
+    func testUnconfirmedStopFailsCleanlyWithBackoffAndOnlyOneStop() async throws {
+        let services = AutomationSpy()
+        let h = try Harness(services: services)
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        forbidStorageWrites(h)
+        h.engine.launch()
+        startSync(h, oldest: 1, newest: 1)
+        deliver(h, [1])
+        confirmStop(h)
+        XCTAssertEqual(services.state.failures, 0)
+        let before = h.radio.commands.count
+
+        // An automatic attempt: the STOP is written but no matching OFF reply arrives.
+        h.clock.date += 3600
+        h.engine.wakeAutomatic(.refresh)
+        h.radio.send(.found(device, "Test Pendant"))
+        h.radio.ready()
+        h.radio.send(.payload(ownerDownloadsOnReply(request: h.radio.lastRequest)))
+        XCTAssertEqual(Array(h.radio.commands.dropFirst(before)), [.status, .stopBatch])
+        h.radio.send(.wrote(.stopBatch))
+        h.radio.send(.payload(ownerDownloadsOnReply(request: h.radio.lastRequest - 1)))
+        XCTAssertEqual(Array(h.radio.commands.dropFirst(before)), [.status, .stopBatch, .status])
+        XCTAssertEqual(h.scheduler.live?.seconds, h.engine.timing.stop)
+        h.scheduler.fire()
+        XCTAssertEqual(h.engine.phase, .idle)
+        XCTAssertEqual(Array(h.radio.commands.dropFirst(before)), [.status, .stopBatch, .status])
+        XCTAssertTrue(h.engine.message.hasPrefix(SyncEngine.downloadsLeftOn + " Keeper sent one stop, but the Pendant didn’t confirm "
+                                                 + "that downloads are off."), h.engine.message)
+        XCTAssertNil(h.engine.journal.active)
+        XCTAssertFalse(h.engine.recoveryNeeded)
+        XCTAssertEqual(recoveryEvents(h).suffix(2), [.foundDownloadsOn, .downloadsOnStopUnconfirmed])
+        XCTAssertEqual(services.state.failures, 1)
+        XCTAssertEqual(services.state.retryAt, h.clock.date + 300)
+
+        // The next attempt waits for the backoff, then gets its own single STOP. A matching reply still reporting
+        // downloads on ends that attempt at once.
+        h.engine.wakeAutomatic(.interval)
+        XCTAssertEqual(h.engine.phase, .idle)
+        h.clock.date += 301
+        let second = h.radio.commands.count
+        h.engine.wakeAutomatic(.refresh)
+        h.radio.send(.found(device, "Test Pendant"))
+        h.radio.ready()
+        h.radio.send(.payload(ownerDownloadsOnReply(request: h.radio.lastRequest)))
+        h.radio.send(.wrote(.stopBatch))
+        h.radio.send(.payload(ownerDownloadsOnReply(request: h.radio.lastRequest)))
+        XCTAssertEqual(h.engine.phase, .idle)
+        XCTAssertEqual(Array(h.radio.commands.dropFirst(second)), [.status, .stopBatch, .status])
+        XCTAssertTrue(h.engine.message.contains("(Pendant reported downloads on, mode 1.)"), h.engine.message)
+        XCTAssertEqual(services.state.failures, 2)
+        XCTAssertEqual(services.state.retryAt, h.clock.date + 600)
+        XCTAssertEqual(h.engine.journal.events.filter { $0.action == .foundDownloadsOn }.count, 2)
+        XCTAssertEqual(h.engine.journal.events.filter { $0.action == .downloadsOnStopUnconfirmed }.count, 2)
+    }
+
+    func testUnknownOrInvalidDownloadsOnReplyIsRefusedWithoutStop() async throws {
+        let replies: [(String, (UInt32) -> Data)] = [
+            ("unknown mode", { ownerDownloadsOnReply(request: $0, mode: 4) }),
+            ("unknown status field", { ownerDownloadsOnReply(request: $0, extra: scalar(10, 4)) }),
+            ("other request", { ownerDownloadsOnReply(request: $0 + 1) }),
+            ("no response", { _ in message(5, scalar(6, 1)) }),
+        ]
+        for (name, reply) in replies {
+            let h = try Harness()
+            defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+            preflight(h)
+            h.radio.send(.payload(reply(ownerRequest)))
+            XCTAssertEqual(h.engine.phase, .checkingStatus, name)
+            h.scheduler.fire()
+            XCTAssertEqual(h.engine.phase, .idle, name)
+            XCTAssertEqual(h.radio.commands, [.status], name)
+            XCTAssertTrue(h.engine.message.hasPrefix("The Pendant didn’t confirm that downloads are off."), name)
+            XCTAssertTrue(recoveryEvents(h).isEmpty, name)
+        }
+    }
+
+    func testPagesArrivingDuringTheStopAreIgnoredAndNeverAcknowledged() async throws {
+        let h = try Harness()
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        forbidStorageWrites(h)
+        preflight(h)
+        h.radio.send(.payload(ownerDownloadsOnReply(request: ownerRequest)))
+        // A batch someone else started keeps streaming until the STOP lands.
+        deliver(h, [2_801_689, 2_801_690, 2_801_691])
+        h.radio.send(.wrote(.stopBatch))
+        deliver(h, [2_801_692])
+        XCTAssertEqual(h.engine.phase, .checkingStatus)
+        XCTAssertEqual(h.radio.commands, [.status, .stopBatch, .status])
+        XCTAssertNil(h.engine.journal.active)
+        XCTAssertNil(h.engine.progress)
+        XCTAssertEqual(h.engine.library?.storageEntries.count, 0)
+        // The unexamined replies are logged, bounded, for diagnostics only.
+        XCTAssertFalse(h.engine.diagnostics.statusRejections.filter { $0.code.hasPrefix("unexamined") }.isEmpty)
+
+        // After OFF, the ordinary batch delivers and archives them under the journal.
+        h.radio.send(.payload(status(oldest: 2_801_689, newest: 2_801_692, request: h.radio.lastRequest)))
+        XCTAssertEqual(h.radio.commands.last, .startBatch)
+        deliver(h, Array(2_801_689...2_801_692))
+        h.radio.send(.wrote(.stopBatch))
+        h.radio.send(.payload(offStatus(request: h.radio.lastRequest)))
+        XCTAssertEqual(h.engine.lastOutcome?.result, .complete)
+        XCTAssertEqual(h.engine.lastOutcome?.newPages, 4)
+        XCTAssertEqual(h.radio.commands, [.status, .stopBatch, .status, .startBatch, .stopBatch, .status])
+    }
+
+    func testDisconnectDuringTheStopIsRecordedUnconfirmedAndLeavesNoGate() async throws {
+        let h = try Harness()
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        preflight(h)
+        h.radio.send(.payload(ownerDownloadsOnReply(request: ownerRequest)))
+        h.radio.drop()
+        XCTAssertEqual(h.engine.phase, .idle)
+        XCTAssertEqual(h.radio.commands, [.status, .stopBatch])
+        XCTAssertNil(h.engine.journal.active)
+        XCTAssertFalse(h.engine.recoveryNeeded)
+        XCTAssertEqual(recoveryEvents(h), [.foundDownloadsOn, .downloadsOnStopUnconfirmed])
+
+        // A new attempt checks again from the start and has its own single STOP.
+        preflightAgain(h)
+        h.radio.send(.payload(ownerDownloadsOnReply(request: h.radio.lastRequest)))
+        XCTAssertEqual(h.radio.commands, [.status, .stopBatch, .status, .stopBatch])
+    }
+
+    private func preflightAgain(_ h: Harness) {
+        h.engine.syncNow()
+        h.radio.send(.found(device, "Test Pendant"))
+        h.radio.ready()
+        XCTAssertEqual(h.radio.commands.last, .status)
+    }
+
+    func testJournalRefusesRecoveryEventsWhileABatchIsJournaled() async throws {
+        let h = try Harness()
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        startSync(h, oldest: 1, newest: 2)
+        let store = SyncJournalStore(directory: h.engine.journalURL.deletingLastPathComponent(), policy: TestFilePolicy())
+        _ = try store.load()
+        XCTAssertThrowsError(try store.recordDownloadsOnRecovery(.foundDownloadsOn, peripheral: device, requestID: 1, detail: "x")) {
+            XCTAssertEqual($0 as? JournalError, .batchAlreadyActive)
+        }
+        XCTAssertThrowsError(try store.recordDownloadsOnRecovery(.completed, peripheral: device, requestID: 1, detail: "x"))
+    }
+
+    /// Root-cause audit: a Keeper batch whose first page belongs to an older recording session, as in the saved
+    /// "Unexpected page 2800364, session 270135" notice, locks storage freeing but is still stopped with STOP and a
+    /// correlated OFF. Nothing is freed.
+    func testStorageFreeingLockDuringABatchStillStopsWithCorrelatedOff() async throws {
+        let h = try Harness()
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        forbidStorageWrites(h)
+        h.engine.makeFreeing = { library, notify in
+            try KeeperFreeing(archive: library.archive, verifyAudio: { _ in false }, prepareBackup: {}, notify: notify)
+        }
+        h.engine.setStorageForeground(true)
+        h.engine.setProtectedDataAvailable(true)
+        startSync(h, oldest: 2_800_364, newest: 2_800_372, session: 270_140)
+        let older = scalar(2, 270_135) + scalar(5, 2_800_364) + message(6, scalar(1, 1_767_225_600_000))
+        deliver(h, Array(2_800_364...2_800_372), override: [2_800_364: older])
+        let notice = try XCTUnwrap(h.engine.storageFreeingNotice)
+        XCTAssertTrue(notice.contains("Unexpected page 2800364, session 270135"), notice)
+        confirmStop(h)
+        XCTAssertEqual(h.engine.phase, .idle)
+        XCTAssertNil(h.engine.journal.active)
+        XCTAssertFalse(h.engine.recoveryNeeded)
+        XCTAssertEqual(h.radio.commands, [.status, .startBatch, .stopBatch, .status])
+        XCTAssertEqual(h.engine.journal.events.map(\.action).suffix(3), [.batchRequested, .correlatedStopStatus, .completed])
+    }
+
+    /// Root-cause audit: every exit from a running Keeper batch writes STOP, including a failed start write.
+    func testEveryBatchExitSendsStop() async throws {
+        let exits: [(String, (Harness) -> Void)] = [
+            ("radio failure", { $0.radio.send(.failed("Synthetic failure")) }),
+            ("owner stop", { $0.engine.cancel() }),
+            ("background expiry", { $0.engine.backgroundTimeExpiring() }),
+            ("protected data lost", { $0.engine.setProtectedDataAvailable(false) }),
+            ("malformed notification", { $0.radio.send(.invalidPayload(Data([1]), "Synthetic malformed notification")) }),
+            ("no first page", { $0.scheduler.fire() }),
+        ]
+        for (name, exit) in exits {
+            let h = try Harness()
+            defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+            startSync(h, oldest: 0, newest: 9)
+            exit(h)
+            XCTAssertEqual(h.radio.commands, [.status, .startBatch, .stopBatch], name)
+            XCTAssertEqual(h.engine.journal.active?.batchMayBeActive, true, name)
+        }
+        // A start write that throws after the journal entry is still followed by STOP.
+        let h = try Harness()
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        h.radio.failingWrite = .startBatch
+        h.engine.syncNow()
+        h.radio.send(.found(device, "Test Pendant"))
+        h.engine.choose(device)
+        h.radio.ready()
+        h.radio.send(.payload(status(oldest: 0, newest: 9, request: h.radio.lastRequest)))
+        XCTAssertEqual(h.radio.commands, [.status, .stopBatch])
+        XCTAssertEqual(h.engine.phase, .stopping)
+        XCTAssertEqual(h.engine.journal.active?.batchMayBeActive, true)
+        confirmStop(h)
+        XCTAssertNil(h.engine.journal.active)
+    }
+
+    /// The Dec 3 10:19:55 pm quiet notice: a relaunch that installs storage freeing re-reports the lock saved by an
+    /// earlier batch, stamped with the relaunch time, without any radio command or batch.
+    func testSavedLockIsReReportedAtLaunchWithoutAnyBatch() async throws {
+        let root = FileManager.default.temporaryDirectory.resolvingSymlinksInPath().appending(path: "PendantKeeper-" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        func installFreeing(_ engine: SyncEngine) {
+            engine.makeFreeing = { library, notify in
+                try KeeperFreeing(archive: library.archive, verifyAudio: { _ in false }, prepareBackup: {}, notify: notify)
+            }
+            engine.setProtectedDataAvailable(true)
+        }
+        do {
+            let h = try Harness(root: root)
+            defer { h.close() }
+            installFreeing(h.engine)
+            startSync(h, oldest: 2_800_364, newest: 2_800_365, session: 270_140)
+            deliver(h, [2_800_364, 2_800_365],
+                    override: [2_800_364: scalar(2, 270_135) + scalar(5, 2_800_364) + message(6, scalar(1, 1_767_225_600_000))])
+            confirmStop(h)
+        }
+        // A build without the diagnostics file: the first diagnostics build starts with none.
+        try FileManager.default.removeItem(at: root.appending(path: "Support/status-diagnostics.json"))
+        let next = try Harness(root: root)
+        defer { next.close() }
+        next.clock.date += 26 * 3600
+        installFreeing(next.engine)
+        let entry = try XCTUnwrap(next.engine.diagnostics.storageFreeing.last)
+        XCTAssertTrue(entry.detail.contains("Unexpected page 2800364, session 270135"), entry.detail)
+        XCTAssertEqual(entry.first, next.clock.date)
+        XCTAssertTrue(next.radio.commands.isEmpty)
+        XCTAssertFalse(next.engine.journal.events.contains { $0.date == next.clock.date })
+    }
+
+    func testStorageUsedLabelAlwaysNamesItsTime() async {
+        XCTAssertEqual(AutoSyncScheduler.storageUsedLabel(fraction: nil, observed: nil), "Awaiting status")
+        XCTAssertEqual(AutoSyncScheduler.storageUsedLabel(fraction: 23_001.0 / 95_232, observed: nil), "24% as of the last completed sync")
+        let label = AutoSyncScheduler.storageUsedLabel(fraction: 23_001.0 / 95_232, observed: Date(timeIntervalSince1970: 1_796_366_400))
+        XCTAssertTrue(label.hasPrefix("24% as of "), label)
+        XCTAssertGreaterThan(label.count, "24% as of ".count)
+    }
+
+    func testStopConfirmationRepliesAlsoUpdateStorageUse() async throws {
+        let services = AutomationSpy()
+        let h = try Harness(services: services)
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        startSync(h, oldest: 0, newest: 9)
+        deliver(h, Array(0...9))
+        h.radio.send(.wrote(.stopBatch))
+        h.clock.date += 60
+        // Refused (downloads still on) but correlated: storage is still read.
+        h.radio.send(.payload(status(oldest: 0, newest: 49_999, request: h.radio.lastRequest, mode: 1)))
+        XCTAssertEqual(try XCTUnwrap(services.state.storageFraction), 0.5, accuracy: 1e-9)
+        XCTAssertEqual(services.state.storageObserved, h.clock.date)
+        XCTAssertEqual(h.engine.journal.active?.batchMayBeActive, true)
     }
 }

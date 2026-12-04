@@ -32,6 +32,9 @@ final class AutoSyncScheduler {
         var verifiedRecorder: UUID?
         var verifiedSnapshot: TrialStorageSnapshot?
         var storageFraction: Double?
+        /// When `storageFraction` was last read from a correlated status reply. Nil for a value migrated from an
+        /// older build's sync history.
+        var storageObserved: Date?
         var failures = 0
         var retryAt: Date?
         /// The last automatic attempt that could not reach the recorder, cleared once it is reached.
@@ -103,9 +106,23 @@ final class AutoSyncScheduler {
         return Double(total - free) / Double(total)
     }
 
-    func observe(_ snapshot: TrialStorageSnapshot) {
-        state.storageFraction = Self.used(free: snapshot.freePages, total: snapshot.totalPages)
+    /// Every status reply correlated with Keeper's request reports storage, including one whose downloads-off
+    /// check refused it. Presentation and cadence only: no gate reads this.
+    func observe(_ snapshot: TrialStorageSnapshot, at date: Date) {
+        guard let used = Self.used(free: snapshot.freePages, total: snapshot.totalPages) else { return }
+        var next = state
+        next.storageFraction = used
+        next.storageObserved = date
+        state = next
         checkStorageAlerts()
+    }
+
+    /// The Sync tab's "Pendant storage used" value, always naming when it was read.
+    static func storageUsedLabel(fraction: Double?, observed: Date?) -> String {
+        guard let fraction else { return "Awaiting status" }
+        let percent = "\(Int((min(1, max(0, fraction)) * 100).rounded()))%"
+        guard let observed else { return percent + " as of the last completed sync" }
+        return percent + " as of " + observed.formatted(date: .abbreviated, time: .shortened)
     }
 
     private func checkStorageAlerts() {

@@ -202,6 +202,12 @@ final class SyncEngine {
     /// The latest refused stop or fresh-status reply, appended to the matching timeout message.
     private var stopRejection = ""
     private var stopReason: String?
+    /// Recovery from downloads left on with no Keeper batch journaled, such as by another app or an earlier
+    /// session. `stopSent` waits for the STOP write; `awaitingOff` holds the status request sent after it.
+    private enum DownloadsOnRecovery: Equatable { case stopSent, awaitingOff(UInt32) }
+    private var downloadsOnRecovery: DownloadsOnRecovery?
+    /// At most one such STOP per sync attempt. Reset only when the attempt ends.
+    private var downloadsOnStopUsed = false
     /// The batch stopped because every required index arrived but some only as unverified evidence.
     /// A valid copy arriving before OFF supersedes that evidence when the sync finishes.
     private var stoppedForUnverified = false
@@ -1126,6 +1132,7 @@ final class SyncEngine {
         statusRejection = ""
         unexaminedRepliesRecorded = 0
         stopRejection = ""
+        downloadsOnRecovery = nil
         phase = .connecting
         message = "Connecting…"
         linked = false
@@ -1244,6 +1251,12 @@ final class SyncEngine {
             case let .wrote(command):
                 if (phase == .stopping || phase == .stoppingInterrupted), purpose != .freshStatus, command == .stopBatch, stopStatusRequest == nil {
                     stopStatusRequest = try send(.status)
+                } else if phase == .checkingStatus, command == .stopBatch, downloadsOnRecovery == .stopSent {
+                    // The one STOP for downloads left on was written. Only a correlated reply to this new request
+                    // with downloads OFF lets the preflight continue.
+                    let request = try send(.status)
+                    preflightRequest = request
+                    downloadsOnRecovery = .awaitingOff(request)
                 }
             case let .disconnected(reason):
                 radioClosed = true
@@ -1272,6 +1285,7 @@ final class SyncEngine {
             noteUnexaminedReply(data, phase: .preflight, request: preflightRequest)
             return
         }
+        observeStorage(data, request: preflightRequest)
         guard let request = preflightRequest,
               (try? TrialStorageSnapshot.confirmsBatchStopped(data, requestID: request)) == true else {
             // Diagnostics only. The gate above is unchanged and decides alone.
@@ -1279,6 +1293,9 @@ final class SyncEngine {
             statusRejection = " A matching reply with downloads off is required before a sync can start."
                 + Self.rejectionSuffix(diagnosis)
             recordStatusRejection(data, phase: .preflight, request: preflightRequest, diagnosis: diagnosis)
+            if let request = preflightRequest, let diagnosis {
+                refusedPreflight(data, request: request, diagnosis: diagnosis)
+            }
             return
         }
         let snapshot: TrialStorageSnapshot
@@ -1291,8 +1308,23 @@ final class SyncEngine {
         }
         preflightRequest = nil
         guard let target else { throw JournalError.wrongRecorder }
+        if case .awaitingOff(let stopped) = downloadsOnRecovery, stopped == request {
+            // The STOP for downloads left on is confirmed by the same unchanged OFF check. Record it before the
+            // ordinary preflight continues; a batch still needs its own journal entry first.
+            downloadsOnRecovery = nil
+            do {
+                try store.recordDownloadsOnRecovery(.downloadsOnStopConfirmed, peripheral: target, requestID: request,
+                                                    detail: "Downloads confirmed off after Keeper's stop.")
+            } catch {
+                end("The Pendant confirmed downloads are off, but the sync journal could not record it (\(error)). Nothing was downloaded.")
+                return
+            }
+            arm(timing.status) { [weak self] in
+                guard let self else { return }
+                self.fail("The Pendant didn’t confirm that downloads are off." + self.statusRejection)
+            }
+        }
         checkedSnapshot = snapshot
-        automation?.observe(snapshot)
         if attempt == .automatic, automation?.recentlyVerified(snapshot, recorder: target, now: now()) == true {
             skippedRecent = true
             end("Checked the Pendant. Its recently synced page range is unchanged.")
@@ -1329,6 +1361,49 @@ final class SyncEngine {
             }
         }
     }
+
+    /// Presentation only: storage usage from any status reply correlated with Keeper's request, refused or not.
+    private func observeStorage(_ data: Data, request: UInt32?) {
+        guard let automation, let request, (try? StorageFreeingStatus.matchesResponse(data, requestID: request)) == true,
+              let snapshot = try? TrialStorageSnapshot(payload: data) else { return }
+        automation.observe(snapshot, at: now())
+    }
+
+    /// A preflight reply that the unchanged OFF check refused. A correlated, otherwise valid reply reporting a
+    /// known downloads-on mode, with no Keeper batch journaled, gets exactly one STOP per sync attempt. A correlated
+    /// refusal of the status sent after that STOP ends the attempt. Anything else waits for the status timeout.
+    private func refusedPreflight(_ data: Data, request: UInt32, diagnosis: BatchStopDiagnosis) {
+        if case .awaitingOff(let stopped) = downloadsOnRecovery {
+            guard stopped == request, (try? StorageFreeingStatus.matchesResponse(data, requestID: request)) == true else { return }
+            fail(Self.downloadsLeftOn + " Keeper sent one stop, but the Pendant didn’t confirm that downloads are off"
+                 + Self.rejectionSuffix(diagnosis) + " Nothing was downloaded. Keeper will try again later.")
+            return
+        }
+        guard downloadsOnRecovery == nil, !downloadsOnStopUsed, purpose == .sync, phase == .checkingStatus,
+              journal.active == nil, !recoveryNeeded, batch == nil, reserved == nil, let target,
+              let mode = TrialStorageSnapshot.correlatedDownloadsOnMode(data, requestID: request) else { return }
+        downloadsOnStopUsed = true
+        // Durable before the command, like every other batch-mode write.
+        do {
+            try store.recordDownloadsOnRecovery(.foundDownloadsOn, peripheral: target, requestID: request,
+                                                detail: "Mode \(mode), no Keeper batch journaled. Sending one stop.")
+        } catch {
+            fail(Self.downloadsLeftOn + " The sync journal could not record the stop (\(error)), so none was sent.")
+            return
+        }
+        downloadsOnRecovery = .stopSent
+        // A late reply to the first request can no longer satisfy the preflight.
+        preflightRequest = nil
+        message = Self.downloadsLeftOn + " Sending one stop and confirming downloads are off…"
+        arm(timing.stop) { [weak self] in
+            self?.fail(Self.downloadsLeftOn + " Keeper sent one stop, but the Pendant didn’t confirm that downloads are off. "
+                       + "Nothing was downloaded. Keeper will try again later.")
+        }
+        do { try send(.stopBatch) }
+        catch { fail(Self.downloadsLeftOn + " The stop command could not be sent (\(error)). Nothing was downloaded.") }
+    }
+
+    static let downloadsLeftOn = "The Pendant was left downloading outside a Pendant Keeper sync."
 
     private func startBatch(state: StorageState, target: UUID) throws {
         let window = SyncWindow(state)
@@ -1489,6 +1564,7 @@ final class SyncEngine {
     }
 
     private func confirmStop(_ data: Data) throws {
+        observeStorage(data, request: stopStatusRequest)
         noteStopRejection(data)
         if let request = stopStatusRequest, batch != nil,
            (try? StorageFreeingStatus.matchesResponse(data, requestID: request)) == true,
@@ -1686,6 +1762,13 @@ final class SyncEngine {
 
     private func end(_ text: String) {
         cancelTimer()
+        if downloadsOnRecovery != nil {
+            downloadsOnRecovery = nil
+            // Best effort: no gate depends on this record, and the next attempt checks the mode again.
+            if let target {
+                try? store.recordDownloadsOnRecovery(.downloadsOnStopUnconfirmed, peripheral: target, requestID: nil, detail: text)
+            }
+        }
         if let batchProblem { reserved?.invalidate(StorageFreeingError.unexpectedDelivery(batchProblem)) }
         else { reserved?.invalidate(CancellationError()) }
         reserved = nil
@@ -1736,6 +1819,7 @@ final class SyncEngine {
             }
         }
         attempt = nil
+        downloadsOnStopUsed = false
         checkedSnapshot = nil
         verified = false
         skippedRecent = false

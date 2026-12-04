@@ -129,6 +129,29 @@ final class StatusDiagnosisTests: XCTestCase {
         }
     }
 
+    func testCorrelatedDownloadsOnModeRequiresAnOtherwiseValidReply() {
+        for mode: UInt64 in 1...3 {
+            XCTAssertEqual(TrialStorageSnapshot.correlatedDownloadsOnMode(reply(storage + Wire.integer(6, mode)), requestID: 42), mode)
+        }
+        let refused: [(String, Data, UInt32)] = [
+            ("OFF", reply(storage + Wire.integer(6, 0)), 42),
+            ("unknown mode", reply(storage + Wire.integer(6, 4)), 42),
+            ("omitted mode", reply(storage + Wire.integer(8, 1)), 42),
+            ("other request", reply(storage + Wire.integer(6, 1)), 41),
+            ("no request ID", reply(storage + Wire.integer(6, 1)), 0),
+            ("no response", reply(storage + Wire.integer(6, 1), request: nil), 42),
+            ("no storage", reply(Wire.integer(6, 1)), 42),
+            ("invalid storage", reply(Wire.bytes(5, Wire.integer(9, 1)) + Wire.integer(6, 1)), 42),
+            ("unknown status field", reply(storage + Wire.integer(6, 1) + Wire.integer(10, 1)), 42),
+            ("duplicate mode", reply(storage + Wire.integer(6, 1) + Wire.integer(6, 1)), 42),
+            ("extra top-level field", reply(storage + Wire.integer(6, 1)) + Wire.integer(7, 1), 42),
+            ("extra response field", Wire.bytes(5, storage + Wire.integer(6, 1)) + Wire.bytes(6, Wire.integer(1, 42) + Wire.integer(2, 1)), 42),
+        ]
+        for (name, payload, request) in refused {
+            XCTAssertNil(TrialStorageSnapshot.correlatedDownloadsOnMode(payload, requestID: request), name)
+        }
+    }
+
     func testSummariesNameTheFailedCondition() {
         XCTAssertEqual(BatchStopDiagnosis.downloadsOn(mode: 1).summary, "Pendant reported downloads on, mode 1.")
         XCTAssertEqual(BatchStopDiagnosis.requestIDMismatch(expected: 42, received: 41).summary, "The Pendant answered request 41, not 42.")
@@ -174,6 +197,13 @@ final class StatusDiagnosisTests: XCTestCase {
 
     private func assertAgreement(_ payload: Data, _ request: UInt32, _ name: String) throws {
         let diagnosis = TrialStorageSnapshot.batchStoppedDiagnosis(payload, requestID: request)
+        // Downloads left on is only ever a refused, correlated reply with a known non-OFF mode.
+        if let mode = TrialStorageSnapshot.correlatedDownloadsOnMode(payload, requestID: request) {
+            XCTAssertTrue((1...3).contains(mode), name)
+            XCTAssertEqual(diagnosis, .downloadsOn(mode: mode), name)
+            XCTAssertEqual(try? LegacyStopCheck.confirms(payload, requestID: request), false, name)
+            XCTAssertEqual(try? StorageFreeingStatus.matchesResponse(payload, requestID: request), true, name)
+        }
         let legacy = Result { try LegacyStopCheck.confirms(payload, requestID: request) }
         let current = Result { try TrialStorageSnapshot.confirmsBatchStopped(payload, requestID: request) }
         switch (legacy, current) {

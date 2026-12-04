@@ -91,6 +91,18 @@ Keeper saves each finished recording and retries unfinished work on a later char
 
 Relaunch Keeper with the original Pendant nearby and the iPhone unlocked. Keeper reads its journal and attempts to stop a possibly active batch on a fresh connection. If the warning persists, tap **Stop interrupted sync**. **Check on a fresh connection** requests the recorder’s status. If asked to identify the original recorder, select it only if you recognize it. Once Keeper confirms downloads are off, tap **Sync now** again. It verifies pages already saved and shows any ranges still outstanding. After a storage error, free space and use **Retry after freeing space**.
 
+## If the Pendant was left downloading
+
+Another app, such as Limitless, or an earlier session can leave the Pendant in a download mode with no Keeper sync in the journal. If the preflight status reply matches Keeper's request, is otherwise valid, and reports a known download mode (1 BLE batch, 2 BLE realtime or 3 Wi-Fi), Keeper does the following:
+
+1. It records `foundDownloadsOn` in the journal.
+2. It sends one stop, the same command it uses for cleanup.
+3. It asks for status again.
+
+Keeper continues only when a matching reply confirms downloads are off; it then records `downloadsOnStopConfirmed`. The ordinary sync follows, with its own journal entry before the batch. If the Pendant doesn't confirm, the attempt ends and records `downloadsOnStopUnconfirmed`, and automatic sync backs off as for any other failure. Each sync attempt sends at most one such stop. An unknown mode, or a reply that is otherwise invalid, is refused as before and gets no stop. Pages that arrive while the stop takes effect are not saved; the following batch delivers them again. Nothing is acknowledged or freed.
+
+**Pendant storage used** is updated from every status reply that matches Keeper's request, including refused ones, and shows when it was read.
+
 ## Diagnostics
 
 When Keeper refuses a status reply, the Sync message ends with the reason in parentheses, for example “(Pendant reported downloads on, mode 1.)”. **Archive → Diagnostics** lists the last 20 refused replies and the storage-freeing notices kept off screen.
