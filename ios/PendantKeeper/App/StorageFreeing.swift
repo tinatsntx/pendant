@@ -10,6 +10,7 @@ final class KeeperFreeing {
     var pendingScope: PageScope? { core.pendingScope }
     var needsReconciliation: Bool { core.needsReconciliation }
     var notice: String? { core.notice }
+    var hasConfirmedFrees: Bool { core.hasConfirmedFrees }
 
     init(archive: Archive, verifyAudio: @escaping (FlashPage) -> Bool,
          prepareBackup: @escaping () throws -> Void, notify: @escaping (String) -> Void) throws {

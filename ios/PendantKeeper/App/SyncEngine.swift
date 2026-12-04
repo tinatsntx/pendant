@@ -140,6 +140,21 @@ final class SyncEngine {
     private(set) var ownerWantsStorageFreeing = false
     private(set) var storageFreeingNotice: String?
     var storageFreeingAlert: String?
+    /// Storage freeing is in use once a supervised trial passed or was started in this session, a storage-free
+    /// request awaits its status check, or the recorder confirmed an earlier one. The automatic preference alone
+    /// does not count: it defaults to on and frees nothing before a trial passes. Until then its locks and
+    /// rejections are recorded in Diagnostics and Archive → Pendant storage without an alert.
+    var storageFreeingInUse: Bool {
+        storageTrialPassed || storageTrialStarted || trialRecorder != nil || storagePending || freeing?.hasConfirmedFrees == true
+    }
+    /// The owner started a supervised trial in this session. Kept after the attempt ends, so a lock that the
+    /// trial's own failure reports afterwards still alerts.
+    private var storageTrialStarted = false
+    /// Refused status replies and quiet storage-freeing notices, mirrored from `diagnosticsStore` for the views.
+    private(set) var diagnostics = KeeperDiagnostics()
+    private let diagnosticsStore: KeeperDiagnosticsStore
+    var diagnosticsURL: URL { diagnosticsStore.file }
+    var diagnosticsProblem: String? { diagnosticsStore.problem }
     var canStartStorageTrial: Bool {
         foreground && freeingAvailable && !storageTrialPassed && pendant != nil && !isBusy && !recoveryNeeded &&
             !storagePending && !exporting && protectedDataAvailable && canSync
@@ -181,6 +196,8 @@ final class SyncEngine {
     private var preflightRequest: UInt32?
     private var stopStatusRequest: UInt32?
     private var statusRejection = ""
+    /// The latest refused stop or fresh-status reply, appended to the matching timeout message.
+    private var stopRejection = ""
     private var stopReason: String?
     /// The batch stopped because every required index arrived but some only as unverified evidence.
     /// A valid copy arriving before OFF supersedes that evidence when the sync finishes.
@@ -228,6 +245,9 @@ final class SyncEngine {
         self.libraryProblem = libraryProblem
         self.scheduler = scheduler
         self.timing = timing
+        diagnosticsStore = KeeperDiagnosticsStore(directory: store.directory, policy: store.policy, now: { scheduler.now })
+        diagnosticsStore.load()
+        diagnostics = diagnosticsStore.diagnostics
         reloadJournal()
         refreshSummary()
     }
@@ -800,13 +820,13 @@ final class SyncEngine {
         do {
             let coordinator = try makeFreeing(library) { [weak self] detail in
                 self?.storageFreeingNotice = detail
-                self?.storageFreeingAlert = detail
+                self?.alertStorageFreeing(detail)
                 self?.refreshFreeingState()
             }
             freeing = coordinator
             refreshFreeingState()
             storageFreeingNotice = coordinator.notice
-            if coordinator.notice?.contains("locked") == true { storageFreeingAlert = coordinator.notice }
+            if let notice = coordinator.notice, notice.contains("locked") { alertStorageFreeing(notice) }
             reconciliationRequested = coordinator.needsReconciliation
         } catch {
             storageFreeingNotice = "Storage freeing unavailable: \(error.localizedDescription)"
@@ -835,7 +855,7 @@ final class SyncEngine {
         guard canStartStorageTrial, let id = pendant?.id else { return }
         trialRecorder = id
         syncNow()
-        if phase == .idle { trialRecorder = nil }
+        if phase == .idle { trialRecorder = nil } else { storageTrialStarted = true }
     }
 
     func setStorageForeground(_ active: Bool) {
@@ -954,12 +974,42 @@ final class SyncEngine {
         batchProblem = detail
         suppressStorageWork = true
         guard let freeing else {
-            if makeFreeing != nil { storageFreeingNotice = detail; storageFreeingAlert = detail }
+            if makeFreeing != nil { storageFreeingNotice = detail; alertStorageFreeing(detail) }
             return
         }
         do { try freeing.reportAnomaly(detail) }
-        catch { storageFreeingNotice = "Storage freeing locked: \(detail) (\(error))"; storageFreeingAlert = storageFreeingNotice }
+        catch {
+            let notice = "Storage freeing locked: \(detail) (\(error))"
+            storageFreeingNotice = notice
+            alertStorageFreeing(notice)
+        }
         refreshFreeingState()
+    }
+
+    /// Presentation only: the notice is already saved and shown in Archive → Pendant storage. While freeing
+    /// is not in use the alert is replaced by a quiet Diagnostics entry. No freeing or ACK gate reads this.
+    private func alertStorageFreeing(_ detail: String) {
+        if storageFreeingInUse {
+            storageFreeingAlert = detail
+        } else {
+            diagnosticsStore.recordQuietStorageFreeing(detail)
+            diagnostics = diagnosticsStore.diagnostics
+        }
+    }
+
+    private func recordStatusRejection(_ data: Data, phase: StatusRejectionEvent.Phase, request: UInt32?,
+                                       diagnosis: BatchStopDiagnosis?, note: String? = nil) {
+        let code = note == nil ? diagnosis?.code ?? "noOutstandingRequest" : "storageUnreadable"
+        let text = note ?? diagnosis?.summary ?? Self.noOutstandingRequest
+        diagnosticsStore.recordStatusRejection(phase: phase, requestID: request, code: code, diagnosis: text, payload: data)
+        diagnostics = diagnosticsStore.diagnostics
+    }
+
+    static let noOutstandingRequest = "Keeper had no status request outstanding."
+
+    /// The owner-facing suffix for a refused reply, such as " (Pendant reported downloads on, mode 1.)".
+    static func rejectionSuffix(_ diagnosis: BatchStopDiagnosis?) -> String {
+        " (\(diagnosis?.summary ?? noOutstandingRequest))"
     }
 
     private func quiescentDelivery(_ data: Data, on link: KeeperFreeingConnection) -> Bool {
@@ -1058,6 +1108,7 @@ final class SyncEngine {
         preflightRequest = nil
         stopStatusRequest = nil
         statusRejection = ""
+        stopRejection = ""
         phase = .connecting
         message = "Connecting…"
         linked = false
@@ -1146,12 +1197,18 @@ final class SyncEngine {
                 case .cleanup:
                     phase = .stoppingInterrupted
                     message = "Stopping the interrupted download…"
-                    arm(timing.stop) { [weak self] in self?.fail("The Pendant didn’t confirm that the interrupted download stopped.") }
+                    arm(timing.stop) { [weak self] in
+                        guard let self else { return }
+                        self.fail("The Pendant didn’t confirm that the interrupted download stopped." + self.stopRejection)
+                    }
                     try send(.stopBatch)
                 case .freshStatus:
                     phase = .stoppingInterrupted
                     message = "Checking whether downloads are off on this fresh connection…"
-                    arm(timing.stop) { [weak self] in self?.fail("The Pendant didn’t confirm that downloads are off.") }
+                    arm(timing.stop) { [weak self] in
+                        guard let self else { return }
+                        self.fail("The Pendant didn’t confirm that downloads are off." + self.stopRejection)
+                    }
                     stopStatusRequest = try send(.status)
                 }
             case let .payload(data):
@@ -1196,12 +1253,21 @@ final class SyncEngine {
         guard fields.contains(5) else { return }
         guard let request = preflightRequest,
               (try? TrialStorageSnapshot.confirmsBatchStopped(data, requestID: request)) == true else {
+            // Diagnostics only. The gate above is unchanged and decides alone.
+            let diagnosis = preflightRequest.map { TrialStorageSnapshot.batchStoppedDiagnosis(data, requestID: $0) }
             statusRejection = " A matching reply with downloads off is required before a sync can start."
+                + Self.rejectionSuffix(diagnosis)
+            recordStatusRejection(data, phase: .preflight, request: preflightRequest, diagnosis: diagnosis)
             return
         }
         let snapshot: TrialStorageSnapshot
         do { snapshot = try TrialStorageSnapshot(payload: data) }
-        catch { statusRejection = " The storage status could not be read (\(error))."; return }
+        catch {
+            statusRejection = " The storage status could not be read (\(error))."
+            recordStatusRejection(data, phase: .preflight, request: request, diagnosis: nil,
+                                  note: "The storage status could not be read (\(error)).")
+            return
+        }
         preflightRequest = nil
         guard let target else { throw JournalError.wrongRecorder }
         checkedSnapshot = snapshot
@@ -1369,18 +1435,34 @@ final class SyncEngine {
         }
     }
 
+    /// Diagnostics only: records a status reply to the outstanding stop or fresh-status request that the
+    /// unchanged check in `confirmStop` will refuse. It never clears or holds the gate.
+    private func noteStopRejection(_ data: Data) {
+        guard let request = stopStatusRequest, ((try? TrialStorageSnapshot.fieldNumbers(in: data)) ?? []).contains(5),
+              (try? TrialStorageSnapshot.confirmsBatchStopped(data, requestID: request)) != true else { return }
+        let diagnosis = TrialStorageSnapshot.batchStoppedDiagnosis(data, requestID: request)
+        stopRejection = Self.rejectionSuffix(diagnosis)
+        let stage: StatusRejectionEvent.Phase = phase == .stopping ? .stopConfirmation : purpose == .freshStatus ? .freshStatus : .cleanupStop
+        recordStatusRejection(data, phase: stage, request: request, diagnosis: diagnosis)
+    }
+
     private func stopBatch(reason: String?) {
         guard phase == .receiving else { return }
         stopReason = reason
         stopStatusRequest = nil
+        stopRejection = ""
         phase = .stopping
         message = "Stopping the download and confirming the Pendant is idle…"
-        arm(timing.stop) { [weak self] in self?.fail("The Pendant didn’t confirm that the download stopped.") }
+        arm(timing.stop) { [weak self] in
+            guard let self else { return }
+            self.fail("The Pendant didn’t confirm that the download stopped." + self.stopRejection)
+        }
         do { try send(.stopBatch) }
         catch { fail("Could not send the stop command (\(error)).") }
     }
 
     private func confirmStop(_ data: Data) throws {
+        noteStopRejection(data)
         if let request = stopStatusRequest, batch != nil,
            (try? StorageFreeingStatus.matchesResponse(data, requestID: request)) == true,
            (try? TrialStorageSnapshot.confirmsBatchStopped(data, requestID: request)) != true {

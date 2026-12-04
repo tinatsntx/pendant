@@ -5,7 +5,7 @@ Pendant Keeper copies recordings from an already-paired Limitless Pendant to the
 - **Today** lists daily notes. Open a day for its summary and passages. Tap a passage to open its recording at the matching playback offset.
 - **Recordings** groups playable audio by day. Open a recording to play, seek, change speed, share audio or transcribe. Search a transcript to jump to a passage.
 - **Sync** shows automatic sync settings, transfer progress, the last result and outstanding page ranges.
-- **Archive** shows saved pages, evidence needing review, the transcription queue, speech model status on iOS 26, and the export to Files. **AI settings** lists the model providers and models from config, the preferred model and fallback order for Ask and Suggestions, and where text would go. Each provider's page takes an API key (kept in the iPhone Keychain for that endpoint), tests it, refreshes a discoverable model list, and shows this month's spending against the $10 budget. The activity log lists each request off the iPhone with no text. Every feature starts on the iPhone; text leaves only for a feature switched to home-network or cloud models. **Diagnostics** shows recent journal events and the synthetic storage test.
+- **Archive** shows saved pages, evidence needing review, the transcription queue, speech model status on iOS 26, and the export to Files. **AI settings** lists the model providers and models from config, the preferred model and fallback order for Ask and Suggestions, and where text would go. Each provider's page takes an API key (kept in the iPhone Keychain for that endpoint), tests it, refreshes a discoverable model list, and shows this month's spending against the $10 budget. The activity log lists each request off the iPhone with no text. Every feature starts on the iPhone; text leaves only for a feature switched to home-network or cloud models. **Diagnostics** shows recent journal events, refused status replies, storage-freeing notices that were not shown as alerts, and the synthetic storage test.
 
 Local raw pages, the ledger, the offload index and `Assistant Library` (AI settings now; chats and kept suggestions later) in Application Support are eligible for iCloud device backup. Derived audio, transcripts, exports and the storage-freeing journal are excluded. Recognition runs on the iPhone. On iOS 26, tapping **Download speech model** asks Apple’s system service to install the language model. Viewing model status does not start the download.
 
@@ -62,6 +62,8 @@ Complete a sync and allow 24 hours for the verified copies to age. **First stora
 
 A pending request is checked against the original recorder after any interrupted batch has stopped. Keeper does not resend that request. If Keeper reports an anomaly, read its notice in Archive before considering another supervised trial.
 
+Until storage freeing is in use (automatic freeing on, a supervised trial passed or running, or a request pending), a storage-freeing lock or rejected page does not raise an alert. The notice still appears in **Archive → Pendant storage** and is listed in **Archive → Diagnostics**.
+
 ## Recording storage on the iPhone
 
 Archive shows original audio on this iPhone and in iCloud Drive. Keeper trims the least recently used derived audio when its cache exceeds 1 GB or free space falls below 2 GB. The two Personal Team schemes keep raw recordings on the phone.
@@ -88,6 +90,24 @@ Keeper saves each finished recording and retries unfinished work on a later char
 ## If sync stops midway
 
 Relaunch Keeper with the original Pendant nearby and the iPhone unlocked. Keeper reads its journal and attempts to stop a possibly active batch on a fresh connection. If the warning persists, tap **Stop interrupted sync**. **Check on a fresh connection** requests the recorder’s status. If asked to identify the original recorder, select it only if you recognize it. Once Keeper confirms downloads are off, tap **Sync now** again. It verifies pages already saved and shows any ranges still outstanding. After a storage error, free space and use **Retry after freeing space**.
+
+## Diagnostics
+
+When Keeper refuses a status reply, the Sync message ends with the reason in parentheses, for example “(Pendant reported downloads on, mode 1.)”. **Archive → Diagnostics** lists the last 20 refused replies and the storage-freeing notices kept off screen.
+
+Both are saved in `Library/Application Support/Pendant Keeper/status-diagnostics.json` in Keeper’s data container, beside `sync-journal.json`. The file is excluded from backup and readable after first unlock. Copy it from a connected iPhone with:
+
+```sh
+xcrun devicectl device copy from --device <device-id> --domain-type appDataContainer \
+  --domain-identifier com.tinatsntx.pendantkeeper \
+  --source "Library/Application Support/Pendant Keeper/status-diagnostics.json" --destination status-diagnostics.json
+```
+
+The JSON has `statusRejections` (at most 20, oldest first) and `storageFreeing` (at most 20; a repeated notice updates `last` and `repeats`). Each status rejection has:
+
+- `date`, `phase` (`preflight`, `stopConfirmation`, `cleanupStop` or `freshStatus`) and `requestID`, the ID Keeper sent.
+- `code` and `diagnosis`: the first check that failed, such as `unexpectedTopLevelField`, `noResponseMessage`, `requestIDMismatch`, `extraResponseField`, `downloadsOn`, `deviceStatusFieldRejected`, `malformedField`, `modeOmitted`, `storageMissing` or `storageInvalid`.
+- `payload`: `byteCount`, `complete`, `truncated`, `unparsed`, and `fields`. Each field has a dotted `path` (`5.6` is status field 6), `wireType`, a `value` for varints and a `length` otherwise. Top-level fields, the members of status (5) and response (6), and the members of status's nested messages (including storage, `5.5`) are listed. No payload bytes are recorded.
 
 ## Verification limits
 

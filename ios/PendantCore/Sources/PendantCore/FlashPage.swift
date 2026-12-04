@@ -398,26 +398,69 @@ public struct TrialStorageSnapshot: Codable, Equatable {
     }
 
     public static func confirmsBatchStopped(_ payload: Data, requestID: UInt32) throws -> Bool {
+        let (diagnosis, error) = evaluateBatchStopped(payload, requestID: requestID)
+        if let error { throw error }
+        return diagnosis == .confirmed
+    }
+
+    /// The condition that decided `confirmsBatchStopped`, without throwing. A refused reply that the strict check
+    /// throws on is reported as `.malformedPayload`, `.malformedField` or `.deviceStatusFieldRejected`.
+    public static func batchStoppedDiagnosis(_ payload: Data, requestID: UInt32) -> BatchStopDiagnosis {
+        evaluateBatchStopped(payload, requestID: requestID).diagnosis
+    }
+
+    /// The single implementation of the stop check. Each step runs in the original order, so a reply that
+    /// returned false still returns false and one that threw still throws the same error.
+    static func evaluateBatchStopped(_ payload: Data, requestID: UInt32) -> (diagnosis: BatchStopDiagnosis, error: Error?) {
         // pendant-cli@5e0eace94042096a74944861cc4d60060cd3aa8f proto/server.proto:8-13,
         // 90-100 (sync mode 6; OFF = 0), 117-130 (status 5, response 6), 148-151 (ID and error).
         // Proto3 omits default-valued enums with implicit presence (protobuf.dev/programming-guides/field_presence/).
         // UNVERIFIED: whether firmware echoes the request ID and omits OFF in this status layout.
         // Require both fields in the same reassembled reply. Separate messages cannot establish correlation.
-        let top = try Wire.fields(payload)
-        guard requestID != 0, top.allSatisfy({ $0.number == 5 || $0.number == 6 }),
-              let status = try Wire.message(top, 5), let response = try Wire.message(top, 6) else { return false }
-        let fields = try Wire.fields(response)
-        guard fields.allSatisfy({ $0.number == 1 }),
-              try Wire.scalar(fields, 1, default: 0) == UInt64(requestID) else { return false }
-        let content = try Wire.fields(status)
-        guard try Wire.scalar(content, 6, default: 0) == 0 else { return false }
-        try validateDeviceStatus(content)
-        if try Wire.unique(content, 6) != nil { return true }
+        func malformed(_ path: String, _ fields: [Wire.Field], _ number: UInt64, _ error: Error) -> (BatchStopDiagnosis, Error?) {
+            // `Wire.message` and `Wire.scalar` throw only for a repeated field or the wrong wire type.
+            let matches = fields.filter { $0.number == number }
+            let problem = matches.count > 1 ? "duplicate" : "wrong wire type"
+            return (.malformedField(StatusFieldReport(path: path, field: matches.first, problem: problem)), error)
+        }
+        let top: [Wire.Field]
+        do { top = try Wire.fields(payload) } catch { return (.malformedPayload, error) }
+        guard requestID != 0 else { return (.noRequestID, nil) }
+        if let other = top.first(where: { $0.number != 5 && $0.number != 6 }) { return (.unexpectedTopLevelField(other.number), nil) }
+        let statusBytes: Data?
+        do { statusBytes = try Wire.message(top, 5) } catch { return malformed("5", top, 5, error) }
+        guard let status = statusBytes else { return (.noStatusMessage, nil) }
+        let responseBytes: Data?
+        do { responseBytes = try Wire.message(top, 6) } catch { return malformed("6", top, 6, error) }
+        guard let response = responseBytes else { return (.noResponseMessage, nil) }
+        let fields: [Wire.Field]
+        do { fields = try Wire.fields(response) } catch {
+            return (.malformedField(StatusFieldReport(path: "6", field: top.first { $0.number == 6 }, problem: "unparseable")), error)
+        }
+        if let extra = fields.first(where: { $0.number != 1 }) { return (.extraResponseField(extra.number), nil) }
+        let echoed: UInt64
+        do { echoed = try Wire.scalar(fields, 1, default: 0) } catch { return malformed("6.1", fields, 1, error) }
+        guard echoed == UInt64(requestID) else {
+            return (.requestIDMismatch(expected: requestID, received: fields.first?.value), nil)
+        }
+        let content: [Wire.Field]
+        do { content = try Wire.fields(status) } catch {
+            return (.malformedField(StatusFieldReport(path: "5", field: top.first { $0.number == 5 }, problem: "unparseable")), error)
+        }
+        let mode: UInt64
+        do { mode = try Wire.scalar(content, 6, default: 0) } catch { return malformed("5.6", content, 6, error) }
+        guard mode == 0 else { return (.downloadsOn(mode: mode), nil) }
+        if let rejection = deviceStatusRejection(content) { return (.deviceStatusFieldRejected(rejection.report), rejection.error) }
+        if content.contains(where: { $0.number == 6 }) { return (.confirmed, nil) }
         // UNVERIFIED: use has_all_fields (field 8) and valid storage to distinguish
         // omitted default OFF from an omitted mode in a partial firmware update.
-        guard try Wire.scalar(content, 8, default: 0) == 1,
-              let storage = try Wire.message(content, 5) else { return false }
-        return (try? Self(storage: storage)) != nil
+        let hasAllFields: UInt64
+        do { hasAllFields = try Wire.scalar(content, 8, default: 0) } catch { return malformed("5.8", content, 8, error) }
+        guard hasAllFields == 1 else { return (.modeOmitted(hasAllFields: hasAllFields), nil) }
+        let storageBytes: Data?
+        do { storageBytes = try Wire.message(content, 5) } catch { return malformed("5.5", content, 5, error) }
+        guard let storage = storageBytes else { return (.storageMissing, nil) }
+        return (try? Self(storage: storage)) != nil ? (.confirmed, nil) : (.storageInvalid, nil)
     }
 
     private enum StatusField {
@@ -430,9 +473,18 @@ public struct TrialStorageSnapshot: Codable, Equatable {
             case .string: return field.type == 2 && field.bytes.flatMap { String(data: $0, encoding: .utf8) } != nil
             }
         }
+
+        /// Why `accepts` refused a field, for diagnostics.
+        func problem(with field: Wire.Field) -> String {
+            switch self {
+            case .unsigned, .signed32: return field.type == 0 ? "out of range" : "wrong wire type"
+            case .string: return field.type == 2 ? "invalid UTF-8" : "wrong wire type"
+            }
+        }
     }
 
-    private static func validateDeviceStatus(_ fields: [Wire.Field]) throws {
+    /// The first device-status field the schema refuses, and the error the strict check throws for it.
+    private static func deviceStatusRejection(_ fields: [Wire.Field]) -> (report: StatusFieldReport, error: CoreError)? {
         // Same pinned revision, proto/server.proto:90-100, 250-259, 278-284;
         // proto/shared.proto:5-13, 24-32, 59-74, 87-91, 107-112.
         let u32 = StatusField.unsigned(UInt64(UInt32.max))
@@ -445,20 +497,41 @@ public struct TrialStorageSnapshot: Codable, Equatable {
             7: [.unsigned(2), .unsigned(1), u32],
             9: [.unsigned(2), .signed32, .signed32, .signed32, .signed32, .signed32, bool, bool, .unsigned(1)]
         ]
-        guard Set(fields.map(\.number)).count == fields.count else { throw CoreError.conflict }
+        func duplicate(_ fields: [Wire.Field]) -> Wire.Field? {
+            var seen = Set<UInt64>()
+            return fields.first { !seen.insert($0.number).inserted }
+        }
+        if let repeated = duplicate(fields) {
+            return (StatusFieldReport(path: "5.\(repeated.number)", field: repeated, problem: "duplicate"), .conflict)
+        }
         for field in fields {
+            let path = "5.\(field.number)"
             switch field.number {
             case 4 where u32.accepts(field), 6 where StatusField.unsigned(3).accepts(field), 8 where bool.accepts(field):
                 continue
+            case 4, 6, 8:
+                let problem = field.type == 0 ? "out of range" : "wrong wire type"
+                return (StatusFieldReport(path: path, field: field, problem: problem), .malformed)
             default:
-                guard let schema = nested[field.number], field.type == 2, let bytes = field.bytes else { throw CoreError.malformed }
-                let members = try Wire.fields(bytes)
-                guard Set(members.map(\.number)).count == members.count,
-                      members.allSatisfy({ $0.number <= schema.count && schema[Int($0.number) - 1].accepts($0) }) else {
-                    throw CoreError.malformed
+                guard let schema = nested[field.number] else {
+                    return (StatusFieldReport(path: path, field: field, problem: "unknown field"), .malformed)
+                }
+                guard field.type == 2, let bytes = field.bytes else {
+                    return (StatusFieldReport(path: path, field: field, problem: "wrong wire type"), .malformed)
+                }
+                guard let members = try? Wire.fields(bytes) else {
+                    return (StatusFieldReport(path: path, field: field, problem: "unparseable"), .malformed)
+                }
+                if let repeated = duplicate(members) {
+                    return (StatusFieldReport(path: "\(path).\(repeated.number)", field: repeated, problem: "duplicate"), .malformed)
+                }
+                for member in members where !(member.number <= schema.count && schema[Int(member.number) - 1].accepts(member)) {
+                    let problem = member.number > schema.count ? "unknown field" : schema[Int(member.number) - 1].problem(with: member)
+                    return (StatusFieldReport(path: "\(path).\(member.number)", field: member, problem: problem), .malformed)
                 }
             }
         }
+        return nil
     }
 
     public init(payload: Data) throws {

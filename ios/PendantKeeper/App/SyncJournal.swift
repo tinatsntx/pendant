@@ -422,3 +422,125 @@ extension JSONDecoder {
         return decoder
     }
 }
+
+/// A status reply Keeper refused before or after a batch, described by structure only.
+struct StatusRejectionEvent: Codable, Equatable {
+    enum Phase: String, Codable {
+        /// The reply to the status request sent before a batch.
+        case preflight
+        /// The reply to the status request sent after STOP at the end of a batch.
+        case stopConfirmation
+        /// The reply after STOP on a reconnection that cleans up an interrupted batch.
+        case cleanupStop
+        /// The reply to a status request on a fresh connection that checks downloads are off.
+        case freshStatus
+    }
+    let date: Date
+    let phase: Phase
+    /// The request ID Keeper sent and expected echoed, when one was outstanding.
+    let requestID: UInt32?
+    /// `BatchStopDiagnosis.code`, or "noOutstandingRequest" / "storageUnreadable".
+    let code: String
+    let diagnosis: String
+    let payload: StatusPayloadDump
+
+    var label: String { "\(phase.rawValue)" + (requestID.map { " · request \($0)" } ?? "") + " · \(diagnosis)" }
+}
+
+/// A storage-freeing notice Keeper recorded instead of presenting, because freeing is not in use.
+struct StorageFreeingQuietNotice: Codable, Equatable {
+    let first: Date
+    var last: Date
+    var repeats: Int
+    let detail: String
+}
+
+struct KeeperDiagnostics: Codable, Equatable {
+    var version = 1
+    var statusRejections: [StatusRejectionEvent] = []
+    var storageFreeing: [StorageFreeingQuietNotice] = []
+
+    static let limit = 20
+}
+
+/// Library/Application Support/Pendant Keeper/status-diagnostics.json, beside the sync journal, written the same
+/// durable way and excluded from backup. Holds at most `KeeperDiagnostics.limit` entries of each kind. It records
+/// field numbers, wire types, varint values and lengths, never payload bytes. Diagnostics never block a sync: a
+/// failed read starts empty and a failed write keeps the entry in memory.
+final class KeeperDiagnosticsStore {
+    let directory: URL
+    let policy: any KeeperFilePolicy
+    private let now: () -> Date
+    private(set) var diagnostics = KeeperDiagnostics()
+    private(set) var problem: String?
+    private var loaded = false
+
+    var file: URL { directory.appending(path: "status-diagnostics.json") }
+
+    init(directory: URL, policy: any KeeperFilePolicy, now: @escaping () -> Date = Date.init) {
+        self.directory = directory
+        self.policy = policy
+        self.now = now
+    }
+
+    /// A missing or undecodable file starts empty. An unreadable one (before first unlock) is retried on the next
+    /// entry and is never overwritten until it has been read.
+    func load() {
+        let bytes: Data
+        do { bytes = try Data(contentsOf: file) }
+        catch let error as NSError where error.domain == NSCocoaErrorDomain &&
+            [NSFileNoSuchFileError, NSFileReadNoSuchFileError].contains(error.code) { loaded = true; return }
+        catch { return }
+        loaded = true
+        if let decoded = try? JSONDecoder.keeper.decode(KeeperDiagnostics.self, from: bytes), decoded.version == 1 {
+            let pending = diagnostics
+            diagnostics = decoded
+            diagnostics.statusRejections += pending.statusRejections
+            diagnostics.storageFreeing += pending.storageFreeing
+        }
+    }
+
+    func recordStatusRejection(phase: StatusRejectionEvent.Phase, requestID: UInt32?, code: String, diagnosis: String, payload: Data) {
+        var next = current()
+        next.statusRejections.append(StatusRejectionEvent(date: now(), phase: phase, requestID: requestID, code: code,
+                                                          diagnosis: diagnosis, payload: StatusPayloadDump(payload: payload)))
+        commit(next)
+    }
+
+    /// Repeats of the latest notice update it in place, so a notice restored at every launch keeps one entry.
+    func recordQuietStorageFreeing(_ detail: String) {
+        var next = current()
+        let date = now()
+        if let last = next.storageFreeing.indices.last, next.storageFreeing[last].detail == detail {
+            next.storageFreeing[last].last = date
+            next.storageFreeing[last].repeats += 1
+        } else {
+            next.storageFreeing.append(StorageFreeingQuietNotice(first: date, last: date, repeats: 1, detail: detail))
+        }
+        commit(next)
+    }
+
+    private func current() -> KeeperDiagnostics {
+        if !loaded { load() }
+        return diagnostics
+    }
+
+    private func commit(_ next: KeeperDiagnostics) {
+        var trimmed = next
+        if trimmed.statusRejections.count > KeeperDiagnostics.limit {
+            trimmed.statusRejections.removeFirst(trimmed.statusRejections.count - KeeperDiagnostics.limit)
+        }
+        if trimmed.storageFreeing.count > KeeperDiagnostics.limit {
+            trimmed.storageFreeing.removeFirst(trimmed.storageFreeing.count - KeeperDiagnostics.limit)
+        }
+        diagnostics = trimmed
+        guard loaded else { problem = "Diagnostics are kept in memory until the saved file can be read."; return }
+        do {
+            try SyncJournalStore.prepare(directory, policy: policy)
+            try policy.writeSyncMetadata(JSONEncoder.keeper.encode(trimmed), to: file)
+            problem = nil
+        } catch {
+            problem = "Diagnostics could not be saved: \(error.localizedDescription)"
+        }
+    }
+}

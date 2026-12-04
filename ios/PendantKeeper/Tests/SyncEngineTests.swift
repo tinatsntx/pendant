@@ -4769,3 +4769,227 @@ final class AutoSyncOwnerFollowupTests: XCTestCase, @unchecked Sendable {
     }
 }
 #endif
+
+// MARK: - Status rejection diagnostics and quiet storage-freeing notices
+
+@MainActor
+final class StatusDiagnosticsTests: XCTestCase {
+    private func diagnosticsJSON(_ h: Harness) throws -> [String: Any] {
+        let bytes = try Data(contentsOf: h.engine.diagnosticsURL)
+        return try XCTUnwrap(JSONSerialization.jsonObject(with: bytes) as? [String: Any])
+    }
+
+    private func installFreeing(_ h: Harness) {
+        h.engine.makeFreeing = { library, notify in
+            try KeeperFreeing(archive: library.archive, verifyAudio: { _ in false }, prepareBackup: {}, notify: notify)
+        }
+        h.engine.setStorageForeground(true)
+        h.engine.setProtectedDataAvailable(true)
+    }
+
+    func testPreflightRejectionRecordsDiagnosisAndStructuralDump() async throws {
+        let storage = scalar(1, 0) + scalar(2, 9) + scalar(3, 3) + scalar(4, 99_990) + scalar(5, 100_000)
+        let cases: [(String, (UInt32) -> Data, String, String)] = [
+            ("(c) downloads on", { status(oldest: 0, newest: 9, request: $0, mode: 1) }, "downloadsOn",
+             "(Pendant reported downloads on, mode 1.)"),
+            ("(b) wrong request", { status(oldest: 0, newest: 9, request: $0 + 7) }, "requestIDMismatch", "(The Pendant answered request"),
+            ("(b) no response", { _ in status(oldest: 0, newest: 9, request: nil) }, "noResponseMessage",
+             "(The Pendant's reply had no response message.)"),
+            ("(e) omitted mode", { status(oldest: 0, newest: 9, request: $0, mode: nil, hasAllFields: false) }, "modeOmitted",
+             "(Pendant omitted the sync mode with has_all_fields = 0.)"),
+            ("(a) top-level field", { status(oldest: 0, newest: 9, request: $0) + scalar(3, 1) }, "unexpectedTopLevelField",
+             "(The Pendant's reply carried unexpected field 3.)"),
+            ("(d) unknown status field", { message(5, message(5, storage) + scalar(6, 0) + scalar(10, 4)) + message(6, scalar(1, UInt64($0))) },
+             "deviceStatusFieldRejected", "(Pendant status field 5.10: unknown field, wire type 0, value 4.)"),
+        ]
+        for (name, reply, code, suffix) in cases {
+            let h = try Harness()
+            defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+            h.engine.syncNow()
+            h.radio.send(.found(device, "Test Pendant"))
+            h.engine.choose(device)
+            h.radio.ready()
+            let request = UInt32(h.radio.commands.count)
+            let payload = reply(request)
+            h.radio.send(.payload(payload))
+            h.scheduler.fire()
+            XCTAssertEqual(h.engine.phase, .idle, name)
+            XCTAssertEqual(h.radio.commands, [.status], name)
+            XCTAssertNil(h.engine.journal.active, name)
+            XCTAssertTrue(h.engine.message.contains("The Pendant didn’t confirm that downloads are off. A matching reply with "
+                                                    + "downloads off is required before a sync can start. " + suffix), "\(name): \(h.engine.message)")
+            let event = try XCTUnwrap(h.engine.diagnostics.statusRejections.last, name)
+            XCTAssertEqual(h.engine.diagnostics.statusRejections.count, 1, name)
+            XCTAssertEqual(event.phase, .preflight, name)
+            XCTAssertEqual(event.requestID, request, name)
+            XCTAssertEqual(event.code, code, name)
+            XCTAssertEqual(event.payload, StatusPayloadDump(payload: payload), name)
+            XCTAssertEqual(event.payload.byteCount, payload.count, name)
+
+            // The durable copy holds structure only: no field can carry bytes.
+            let saved = try diagnosticsJSON(h)
+            let rejections = try XCTUnwrap(saved["statusRejections"] as? [[String: Any]], name)
+            XCTAssertEqual(rejections.count, 1, name)
+            XCTAssertEqual(Set(rejections[0].keys), ["date", "phase", "requestID", "code", "diagnosis", "payload"], name)
+            let dump = try XCTUnwrap(rejections[0]["payload"] as? [String: Any], name)
+            XCTAssertEqual(Set(dump.keys), ["byteCount", "complete", "fields", "unparsed", "truncated"], name)
+            for field in try XCTUnwrap(dump["fields"] as? [[String: Any]], name) {
+                XCTAssertTrue(Set(field.keys).isSubset(of: ["path", "wireType", "value", "length"]), name)
+                XCTAssertTrue(field["path"] is String && field["wireType"] is Int, name)
+            }
+            XCTAssertTrue(event.payload.fields.contains { $0.path == "5.5.2" && $0.value == 9 }, name)
+        }
+    }
+
+    func testStopConfirmationRejectionIsRecordedAndNamedInTheMessage() async throws {
+        let h = try Harness()
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        startSync(h, oldest: 1, newest: 2)
+        deliver(h, [1, 2])
+        XCTAssertEqual(h.engine.phase, .stopping)
+        h.radio.send(.wrote(.stopBatch))
+        let request = UInt32(h.radio.commands.count)
+        h.radio.send(.payload(offStatus(request: request, mode: 1)))
+        XCTAssertEqual(h.engine.journal.active?.batchMayBeActive, true)
+        let event = try XCTUnwrap(h.engine.diagnostics.statusRejections.last)
+        XCTAssertEqual(event.phase, .stopConfirmation)
+        XCTAssertEqual(event.requestID, request)
+        XCTAssertEqual(event.diagnosis, "Pendant reported downloads on, mode 1.")
+        XCTAssertEqual(event.payload.compact, "8 bytes: 5:len 2 {5.6=1} 6:len 2 {6.1=\(request)}")
+        h.scheduler.fire()
+        XCTAssertTrue(h.engine.recoveryNeeded)
+
+        // Automatic cleanup reconnects and stops again. A refused reply there is recorded and named too.
+        XCTAssertEqual(h.engine.phase, .finding)
+        h.radio.send(.found(device, "Test Pendant"))
+        h.radio.ready()
+        XCTAssertEqual(h.radio.commands.last, .stopBatch)
+        h.radio.send(.wrote(.stopBatch))
+        let cleanup = UInt32(h.radio.commands.count)
+        h.radio.send(.payload(offStatus(request: cleanup + 1, mode: 0)))
+        let mismatch = try XCTUnwrap(h.engine.diagnostics.statusRejections.last)
+        XCTAssertEqual(mismatch.phase, .cleanupStop)
+        XCTAssertEqual(mismatch.code, "requestIDMismatch")
+        h.scheduler.fire()
+        XCTAssertEqual(h.engine.phase, .idle)
+        XCTAssertTrue(h.engine.message.hasPrefix("The Pendant didn’t confirm that the interrupted download stopped. "
+                                                 + "(The Pendant answered request \(cleanup + 1), not \(cleanup).)"), h.engine.message)
+        XCTAssertEqual(h.engine.journal.active?.batchMayBeActive, true)
+        XCTAssertEqual(h.engine.diagnostics.statusRejections.map(\.phase), [.stopConfirmation, .cleanupStop])
+    }
+
+    func testAcceptedRepliesRecordNothing() async throws {
+        let h = try Harness()
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        startSync(h, oldest: 1, newest: 2)
+        deliver(h, [1, 2])
+        confirmStop(h)
+        XCTAssertEqual(h.engine.phase, .idle)
+        XCTAssertEqual(h.engine.lastOutcome?.result, .complete)
+        XCTAssertTrue(h.engine.diagnostics.statusRejections.isEmpty)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: h.engine.diagnosticsURL.path))
+    }
+
+    func testDiagnosticsRetentionIsBoundedAndDurable() async throws {
+        let root = FileManager.default.temporaryDirectory.resolvingSymlinksInPath().appending(path: "PendantKeeper-" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let date = Date(timeIntervalSince1970: 1_796_000_000) // Whole seconds survive the ISO 8601 journal encoding.
+        let store = KeeperDiagnosticsStore(directory: root, policy: TestFilePolicy(), now: { date })
+        for request in UInt32(1)...25 {
+            store.recordStatusRejection(phase: .preflight, requestID: request, code: "downloadsOn", diagnosis: "d",
+                                        payload: offStatus(request: request, mode: 1))
+        }
+        for _ in 0..<3 { store.recordQuietStorageFreeing("Storage freeing locked. A") }
+        for n in 0..<24 { store.recordQuietStorageFreeing("Storage freeing locked. \(n)") }
+        XCTAssertNil(store.problem)
+        XCTAssertEqual(store.file.lastPathComponent, "status-diagnostics.json")
+        let reloaded = KeeperDiagnosticsStore(directory: root, policy: TestFilePolicy())
+        reloaded.load()
+        XCTAssertEqual(reloaded.diagnostics, store.diagnostics)
+        XCTAssertEqual(reloaded.diagnostics.statusRejections.count, KeeperDiagnostics.limit)
+        XCTAssertEqual(reloaded.diagnostics.statusRejections.map(\.requestID), Array(UInt32(6)...25).map(Optional.some))
+        XCTAssertEqual(reloaded.diagnostics.storageFreeing.count, KeeperDiagnostics.limit)
+        XCTAssertEqual(reloaded.diagnostics.storageFreeing.first?.detail, "Storage freeing locked. 4")
+
+        let repeated = KeeperDiagnosticsStore(directory: root.appending(path: "other"), policy: TestFilePolicy())
+        for _ in 0..<3 { repeated.recordQuietStorageFreeing("Storage freeing locked. A") }
+        XCTAssertEqual(repeated.diagnostics.storageFreeing.count, 1)
+        XCTAssertEqual(repeated.diagnostics.storageFreeing.first?.repeats, 3)
+
+        // An unreadable file never blocks: it starts empty and is replaced on the next entry.
+        try Data("{not json".utf8).write(to: store.file)
+        let damaged = KeeperDiagnosticsStore(directory: root, policy: TestFilePolicy())
+        damaged.load()
+        XCTAssertEqual(damaged.diagnostics, KeeperDiagnostics())
+
+        // A file that cannot be read yet (before first unlock) is never overwritten; entries wait in memory.
+        let lockedRoot = root.appending(path: "locked")
+        let locked = KeeperDiagnosticsStore(directory: lockedRoot, policy: TestFilePolicy(), now: { date })
+        try FileManager.default.createDirectory(at: locked.file, withIntermediateDirectories: true)
+        locked.load()
+        locked.recordQuietStorageFreeing("Storage freeing locked. B")
+        XCTAssertNotNil(locked.problem)
+        XCTAssertEqual(locked.diagnostics.storageFreeing.count, 1)
+        try FileManager.default.removeItem(at: locked.file)
+        try JSONEncoder.keeper.encode(reloaded.diagnostics).write(to: locked.file)
+        locked.recordQuietStorageFreeing("Storage freeing locked. C")
+        XCTAssertNil(locked.problem)
+        XCTAssertEqual(locked.diagnostics.statusRejections.count, KeeperDiagnostics.limit)
+        XCTAssertEqual(locked.diagnostics.storageFreeing.suffix(2).map(\.detail), ["Storage freeing locked. B", "Storage freeing locked. C"])
+        XCTAssertEqual(locked.diagnostics.storageFreeing.count, KeeperDiagnostics.limit)
+    }
+
+    func testRejectionSuffixText() async {
+        XCTAssertEqual(SyncEngine.rejectionSuffix(.downloadsOn(mode: 1)), " (Pendant reported downloads on, mode 1.)")
+        XCTAssertEqual(SyncEngine.rejectionSuffix(nil), " (Keeper had no status request outstanding.)")
+    }
+
+    func testStorageFreeingLockIsQuietWhileFreeingIsUnused() async throws {
+        let root = FileManager.default.temporaryDirectory.resolvingSymlinksInPath().appending(path: "PendantKeeper-" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let notice: String
+        do {
+            let h = try Harness(root: root)
+            defer { h.close() }
+            installFreeing(h)
+            XCTAssertFalse(h.engine.storageFreeingInUse)
+            XCTAssertTrue(h.engine.ownerWantsStorageFreeing) // The default preference alone is not use.
+            startSync(h, oldest: 1, newest: 2)
+            deliver(h, [1], override: [1: scalar(2, 4) + scalar(5, 1) + message(6, scalar(1, 1_767_225_600_000))])
+            XCTAssertNil(h.engine.storageFreeingAlert)
+            notice = try XCTUnwrap(h.engine.storageFreeingNotice)
+            XCTAssertTrue(notice.contains("locked"), notice)
+            XCTAssertEqual(h.engine.diagnostics.storageFreeing.map(\.detail), [notice])
+        }
+
+        // Relaunch: the saved locked notice is restored to Archive and Diagnostics without an alert.
+        let next = try Harness(root: root)
+        defer { next.close() }
+        installFreeing(next)
+        XCTAssertFalse(next.engine.storageFreeingInUse)
+        XCTAssertNil(next.engine.storageFreeingAlert)
+        XCTAssertEqual(next.engine.storageFreeingNotice, notice)
+        XCTAssertEqual(next.engine.diagnostics.storageFreeing.count, 1)
+        XCTAssertEqual(next.engine.diagnostics.storageFreeing.last?.repeats, 2)
+    }
+
+    func testStorageFreeingLockStillAlertsDuringASupervisedTrial() async throws {
+        let h = try Harness()
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        startSync(h, oldest: 1, newest: 1)
+        deliver(h, [1])
+        confirmStop(h)
+        installFreeing(h)
+        XCTAssertTrue(h.engine.canStartStorageTrial)
+        h.engine.startStorageTrial()
+        XCTAssertTrue(h.engine.storageFreeingInUse)
+        h.radio.send(.found(device, "Test Pendant"))
+        h.radio.ready()
+        h.radio.send(.payload(status(oldest: 1, newest: 2, request: UInt32(h.radio.commands.count))))
+        XCTAssertEqual(h.engine.phase, .receiving)
+        deliver(h, [2], override: [2: scalar(2, 4) + scalar(5, 2) + message(6, scalar(1, 1_767_225_600_000))])
+        let alert = try XCTUnwrap(h.engine.storageFreeingAlert)
+        XCTAssertTrue(alert.contains("locked"), alert)
+        XCTAssertTrue(h.engine.diagnostics.storageFreeing.isEmpty)
+    }
+}
