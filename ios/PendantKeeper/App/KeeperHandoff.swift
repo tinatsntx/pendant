@@ -178,10 +178,8 @@ final class KeeperAIState {
     /// Why the marks could not be read. Until fixed, every recording counts as Private.
     private(set) var marksProblem: String?
     private(set) var notesProblem: String?
-    /// Why a switch's last write failed, per switch (`key(day:shown:)`, `key(recording:)`), with the
-    /// day or recording audio it was for. Kept until a later write for the same day or audio succeeds,
-    /// so another change never hides it.
-    private var markProblems: [String: MarkProblem] = [:]
+    /// What the switches show while writes are under way and after one fails (`PrivateSwitches`).
+    private var switches = PrivateSwitches()
     /// Why the last AI-note deletion failed.
     private(set) var noteChangeProblem: String?
     private(set) var revision = 0
@@ -202,19 +200,6 @@ final class KeeperAIState {
     private var lastMarkChange: Task<Void, Never>?
     /// The last AI-notes change started.
     private var lastNoteChange: Task<Void, Never>?
-    /// What the owner last asked for, per switch, and the change number that asked. The switches show
-    /// it until a read made after that change has finished, so a read that started earlier cannot flip
-    /// a switch back.
-    private var requested: [String: (value: Bool, change: Int)] = [:]
-    /// Numbers mark changes as they are made, and counts those whose write has finished.
-    private var changesMade = 0
-    private var changesWritten = 0
-
-    private struct MarkProblem {
-        var message: String
-        var day: (name: String, shown: DateInterval)?
-        var range: RecordingRange?
-    }
 
     /// What one read of Assistant Library found.
     private struct Loaded: Sendable {
@@ -241,7 +226,7 @@ final class KeeperAIState {
             repeat {
                 reloadAgain = false
                 // Every change written before this read started is in what it reads.
-                let written = changesWritten
+                let written = switches.changesWritten
                 let loaded = await Self.load(library)
                 apply(loaded, written: written)
             } while reloadAgain
@@ -265,12 +250,12 @@ final class KeeperAIState {
     }
 
     private func apply(_ loaded: Loaded, written: Int) {
-        requested = requested.filter { $0.value.change > written }
+        switches.loaded(written: written)
         if let marks = loaded.marks {
             self.marks = marks
             // A mark the file now holds no longer needs holding (`PendingPrivateMarks`), unless its
             // switch's latest write had not finished when this read started.
-            services?.pendingMarks.settle(with: marks, waiting: Set(requested.keys))
+            services?.pendingMarks.settle(with: marks, waiting: switches.waiting)
         }
         marksProblem = loaded.marksProblem
         if let notes = loaded.notes { self.notes = notes }
@@ -287,8 +272,7 @@ final class KeeperAIState {
     func isPrivate(day: String, shown: DateInterval?) -> Bool {
         if !marksLoaded || marksProblem != nil { return true }
         guard let shown else { return marks.days.contains(day) }
-        if let asked = requested[Self.key(day: day, shown: shown)]?.value { return asked }
-        return marks.covers(day: day, shown: shown)
+        return switches.isOn(.day(day, shown: shown), marks: marks)
     }
 
     /// The zones the day is marked in other than as it is listed now, for the switch's footnote.
@@ -302,20 +286,19 @@ final class KeeperAIState {
     func isPrivate(recording range: RecordingRange?) -> Bool {
         if !marksLoaded || marksProblem != nil { return true }
         guard let range else { return true }
-        if let asked = requested[Self.key(recording: range)]?.value { return asked }
-        return marks.covers(range: range)
+        return switches.isOn(.recording(range), marks: marks)
     }
 
     func markProblem(day: String, shown: DateInterval?) -> String? {
         guard let shown else { return nil }
-        return markProblems[Self.key(day: day, shown: shown)]?.message
+        return switches.problem(.day(day, shown: shown))
     }
 
     /// The failure of any write for this recording's audio, including one made through another switch
     /// before Keeper regrouped the recordings.
     func markProblem(recording range: RecordingRange?) -> String? {
         guard let range else { return nil }
-        return markProblems.values.first { $0.range?.overlaps(range) == true }?.message
+        return switches.problem(.recording(range))
     }
 
     /// Marks or unmarks a day as it is listed: `shown` is the absolute interval its passages were
@@ -325,10 +308,9 @@ final class KeeperAIState {
     /// off removes the marks on that day name that cover `shown`, held or saved; a mark made as listed
     /// in another zone stays.
     func setPrivate(_ value: Bool, day: String, shown: DateInterval, timeZone: String) {
-        let key = Self.key(day: day, shown: shown)
         let mark = PrivateMarkSet(dayMarks: [PrivateDayMark(day: day, timeZone: timeZone, shown: shown)])
         if !value { services?.pendingMarks.releaseDay(day, covering: shown) }
-        changeMark(key: key, value: value, hold: value ? mark : nil, day: (day, shown), range: nil) { library in
+        changeMark(.day(day, shown: shown), value: value, hold: value ? mark : nil) { library in
             try library.setPrivate(value, day: day, shown: shown, timeZone: timeZone)
         }
     }
@@ -337,9 +319,8 @@ final class KeeperAIState {
     /// off removes exactly that audio from every mark, held or saved, so a mark that also covers
     /// another recording, a page shared with a neighbour split mid-page included, keeps that audio.
     func setPrivate(_ value: Bool, recording range: RecordingRange) {
-        let key = Self.key(recording: range)
         if !value { services?.pendingMarks.subtract(range) }
-        changeMark(key: key, value: value, hold: value ? PrivateMarkSet(recordingRanges: [range]) : nil, day: nil, range: range) { library in
+        changeMark(.recording(range), value: value, hold: value ? PrivateMarkSet(recordingRanges: [range]) : nil) { library in
             try library.setPrivate(value, range: range)
         }
     }
@@ -362,53 +343,27 @@ final class KeeperAIState {
         return phrase.isEmpty ? Array(Set(notes.map(\.day))) : AINoteRules.days(matching: phrase, in: notes)
     }
 
-    /// A day switch is the day as listed with those exact hours; a recording switch is its exact audio.
-    private static func key(day: String, shown: DateInterval) -> String {
-        "d:\(day)|\(shown.start.timeIntervalSinceReferenceDate)|\(shown.end.timeIntervalSinceReferenceDate)"
-    }
-    private static func key(recording range: RecordingRange) -> String {
-        "r:\(range.device):\(range.session):\(range.epoch)|\(range.start.page).\(range.start.packet)-\(range.end.page).\(range.end.packet)"
-    }
-
     /// Writes a mark change off the main actor, after any mark change still being written, then
     /// reloads. Turning a switch on holds its mark in `PendingPrivateMarks` from now until a read of the
     /// file shows it (or the owner turns it off). A failed write keeps the hold for the rest of this
     /// process, the switch goes back to what the file holds, and its message says the mark was not
     /// saved and is protected only until Keeper closes. Holds are never written anywhere else, so a
     /// full disk cannot fail a second time. Turning a switch off drops its holds at once.
-    private func changeMark(key: String, value: Bool, hold: PrivateMarkSet?, day: (String, DateInterval)?,
-                            range: RecordingRange?, _ edit: @escaping @Sendable (AssistantLibrary) throws -> Void) {
+    private func changeMark(_ subject: PrivateSwitches.Subject, value: Bool, hold: PrivateMarkSet?,
+                            _ edit: @escaping @Sendable (AssistantLibrary) throws -> Void) {
         guard let services else { return }
         let library = services.library
-        changesMade += 1
-        let number = changesMade
-        requested[key] = (value, number)
+        let number = switches.request(value, subject)
         if let hold {
-            services.pendingMarks.hold(hold, key: key)
+            services.pendingMarks.hold(hold, key: subject.key)
         } else {
-            services.pendingMarks.release(key: key)
+            services.pendingMarks.release(key: subject.key)
         }
         let previous = lastMarkChange
         lastMarkChange = Task {
             await previous?.value
-            if let reason = await Self.write(edit, to: library) {
-                let because = reason.hasSuffix(".") ? reason : reason + "."
-                let message = value
-                    ? "Private wasn't saved: \(because) It's protected until Keeper closes. Try again."
-                    : "Private wasn't turned off: \(because) Try again."
-                markProblems[key] = MarkProblem(message: message, day: day, range: range)
-            } else {
-                markProblems[key] = nil
-                // A successful change settles earlier failures for the same hours or audio.
-                if !value, let range { markProblems = markProblems.filter { $0.value.range?.overlaps(range) != true } }
-                if !value, let day {
-                    markProblems = markProblems.filter { problem in
-                        guard let failed = problem.value.day else { return true }
-                        return !(failed.name == day.0 && failed.shown.start >= day.1.start && failed.shown.end <= day.1.end)
-                    }
-                }
-            }
-            changesWritten = number
+            let failure = await Self.write(edit, to: library)
+            switches.written(number, value, subject, failure: failure)
             reload()
         }
     }

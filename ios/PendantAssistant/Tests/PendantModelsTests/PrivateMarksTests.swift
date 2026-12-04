@@ -726,6 +726,88 @@ private func oneScanWorld(_ items: [String: DateInterval]) -> (FixedTranscriptSo
         #expect(saved.dayMarks == [inChicago])
     }
 
+    /// Codex round 4, I (Codex 5): a failed write keeps the mark held for this process, so exports
+    /// leave the recording out, but once a read after the write arrives the switch shows the file's
+    /// state, with a message that the mark was not saved and is protected only until Keeper closes. A
+    /// later successful write clears the message.
+    @Test func aFailedWriteShowsTheDiskStateWithAMessage() async throws {
+        let (library, support) = library()
+        defer { try? FileManager.default.removeItem(at: support) }
+        let pending = PendingPrivateMarks()
+        let id = "dev:1:e1:16:37"
+        let two = run(at(16, 37), at(20, PagePosition.endOfPage))
+        let marks = StoredPrivacyMarks(library: library, transcripts: FixedTranscriptSources([id: known(two)]),
+                                       archive: ArchivePageIndex(), pending: pending)
+        var switches = PrivateSwitches()
+        let subject = PrivateSwitches.Subject.recording(two)
+        // The tap: the switch shows on and the mark is held before anything is written.
+        let change = switches.request(true, subject)
+        pending.hold(PrivateMarkSet(recordingRanges: [two]), key: subject.key)
+        var disk = try library.loadPrivateMarks()
+        #expect(switches.isOn(subject, marks: disk))
+        #expect(await marks.privateRecordings(among: [id]) == [id])
+        // The write fails. A read that started before it finished changes nothing.
+        switches.written(change, true, subject, failure: "The disk is full")
+        switches.loaded(written: change - 1)
+        #expect(switches.isOn(subject, marks: disk))
+        // A read after it: the switch shows the file, which holds no mark, and says why.
+        disk = try library.loadPrivateMarks()
+        switches.loaded(written: switches.changesWritten)
+        pending.settle(with: disk, waiting: switches.waiting)
+        #expect(!switches.isOn(subject, marks: disk))
+        #expect(switches.problem(subject) == "Private wasn't saved: The disk is full. It's protected until Keeper closes. Try again.")
+        // The neighbour sharing page 16 shares neither the message nor the switch state.
+        let one = PrivateSwitches.Subject.recording(run(at(10), at(16, 37)))
+        #expect(switches.problem(one) == nil)
+        #expect(!switches.isOn(one, marks: disk))
+        // Still protected in this process.
+        #expect(pending.isHeld(key: subject.key))
+        #expect(await marks.privateRecordings(among: [id]) == [id])
+        // Trying again succeeds: the message goes, the file holds the mark, the hold settles.
+        let retry = switches.request(true, subject)
+        try library.setPrivate(true, range: two)
+        switches.written(retry, true, subject, failure: nil)
+        disk = try library.loadPrivateMarks()
+        switches.loaded(written: switches.changesWritten)
+        pending.settle(with: disk, waiting: switches.waiting)
+        #expect(switches.isOn(subject, marks: disk))
+        #expect(switches.problem(subject) == nil)
+        #expect(pending.isEmpty)
+        // A failed turn-off says so; a saved turn-off over the same audio clears it.
+        let off = switches.request(false, subject)
+        switches.written(off, false, subject, failure: "The disk is full.")
+        #expect(switches.problem(subject) == "Private wasn't turned off: The disk is full. Try again.")
+        let offAgain = switches.request(false, .recording(pages(10, 20)))
+        switches.written(offAgain, false, .recording(pages(10, 20)), failure: nil)
+        #expect(switches.problem(subject) == nil)
+    }
+
+    /// Codex 7 (round 4, I) and Gemini round 4, 4: a day switch is keyed by its exact listed hours. A
+    /// day held or failed as listed in Chicago does not show the same day name listed in Los Angeles as
+    /// on, and its message stays with the Chicago listing.
+    @Test func aDaySwitchShowsItsOwnIntervalOnly() throws {
+        let (library, support) = library()
+        defer { try? FileManager.default.removeItem(at: support) }
+        var switches = PrivateSwitches()
+        let inChicago = PrivateSwitches.Subject.day("2026-12-02", shown: day("2026-12-02", in: chicago))
+        let inLA = PrivateSwitches.Subject.day("2026-12-02", shown: day("2026-12-02", in: losAngeles))
+        let change = switches.request(true, inChicago)
+        let disk = try library.loadPrivateMarks()
+        #expect(switches.isOn(inChicago, marks: disk))
+        #expect(!switches.isOn(inLA, marks: disk))
+        switches.written(change, true, inChicago, failure: "The disk is full.")
+        switches.loaded(written: switches.changesWritten)
+        #expect(!switches.isOn(inChicago, marks: disk))
+        #expect(switches.problem(inChicago) != nil)
+        #expect(switches.problem(inLA) == nil)
+        // Saved in Chicago: only the Chicago listing shows on.
+        try library.setPrivate(true, day: "2026-12-02", shown: day("2026-12-02", in: chicago), timeZone: "America/Chicago")
+        let saved = try library.loadPrivateMarks()
+        #expect(switches.isOn(inChicago, marks: saved))
+        #expect(!switches.isOn(inLA, marks: saved))
+        #expect(inChicago.key != inLA.key)
+    }
+
     @Test func theStoredMarksTreatIDsNotInKeepersFormAsPrivate() async throws {
         let (library, support) = library()
         defer { try? FileManager.default.removeItem(at: support) }
