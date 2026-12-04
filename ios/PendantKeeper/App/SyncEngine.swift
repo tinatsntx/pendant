@@ -259,7 +259,7 @@ final class SyncEngine {
             outstanding = journal.outstanding ?? []
             recoveryNeeded = journal.active?.batchMayBeActive == true
             message = recoveryNeeded
-                ? "The last sync was interrupted. Pendant Keeper must first stop the Pendant’s download on a fresh connection."
+                ? "The last sync was interrupted. \(KeeperAppName.display) must first stop the Pendant’s download on a fresh connection."
                 : Self.idleHint
         } catch {
             journalProblem = "The sync journal could not be read. Unlock the iPhone and tap Retry. Syncing is blocked until then."
@@ -671,7 +671,7 @@ final class SyncEngine {
                 else if self.reconciliationRequested { _ = self.beginReconciliationIfReady() }
                 do {
                     let folder = try result.get()
-                    self.exportMessage = "Exported to Files › On My iPhone › Pendant Keeper › Exports › \(folder.lastPathComponent)."
+                    self.exportMessage = "Exported to Files › On My iPhone › \(KeeperAppName.display) › Exports › \(folder.lastPathComponent)."
                 } catch { self.exportMessage = "Export failed: \(error.localizedDescription)" }
             }
         } catch { exportMessage = "Export failed: \(error.localizedDescription)" }
@@ -1032,7 +1032,7 @@ final class SyncEngine {
         phase = .choosing
         message = recoveryNeeded
             ? "Identify the original recorder used for the interrupted download. Select it only if you recognize it."
-            : "Choose your Pendant. It appears here when this iPhone is already paired with it. Pendant Keeper syncs it right away."
+            : "Choose your Pendant. It appears here when this iPhone is already paired with it. \(KeeperAppName.display) syncs it right away."
         arm(timing.choose) { [weak self] in self?.end("No Pendant was chosen.") }
         find(previous: nil)
     }

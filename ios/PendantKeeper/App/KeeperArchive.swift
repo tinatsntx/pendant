@@ -50,7 +50,7 @@ enum KeeperArchiveError: LocalizedError, Equatable {
     var errorDescription: String? {
         switch self {
         case .unavailable(let state): "The archive is not ready (\(state))."
-        case .notIndexed: "Unlock the iPhone so Pendant Keeper can open its archive."
+        case .notIndexed: "Unlock the iPhone so \(KeeperAppName.display) can open its archive."
         case .emptyArchive: "The archive has no pages to export yet."
         case .damagedPage(let path): "An archived page failed its hash check: \(path). Nothing was exported."
         case let .unreadablePrimary(index, reason): "The primary copy of page \(index) could not be verified (\(reason))."
