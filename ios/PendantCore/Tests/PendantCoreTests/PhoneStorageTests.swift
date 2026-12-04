@@ -124,6 +124,99 @@ final class PhoneStorageTests: XCTestCase, @unchecked Sendable {
         XCTAssertTrue(r.coordinator.automaticEnabled(for: r.scope))
     }
 
+    private struct Refused: Error {}
+
+    /// The caller's last check runs with the fresh status before any intent is saved. Refused there, nothing was or
+    /// could have been submitted, so nothing is left pending to reconcile.
+    func testRefusalBeforeTheIntentLeavesNothingPending() async throws {
+        let r = try PhoneRig()
+        let plan = try await r.plan()
+        var checked: UInt32?
+        do {
+            try await r.coordinator.perform(plan, readStatus: { try r.status() }, eligible: { latest in
+                checked = latest.requestID
+                throw Refused()
+            }, write: { _, _ in XCTFail("refused write submitted") }, observeBatch: { _ in throw Refused() })
+            XCTFail("refused write performed")
+        } catch is Refused {}
+        XCTAssertEqual(checked, r.request)
+        XCTAssertEqual(r.writes, 0)
+        XCTAssertFalse(r.coordinator.needsReconciliation)
+        XCTAssertNil(r.coordinator.pendingScope)
+        XCTAssertFalse(r.coordinator.qualified(for: r.scope))
+    }
+
+    /// The caller's commit check runs after the post-write status, and for a trial after the follow-up observation
+    /// returns, in the same step as the commit. Refused there, the trial does not pass and an automatic write is not
+    /// recorded as confirmed; either way storage freeing locks until a new trial.
+    func testRefusalAtTheCommitPassesNoTrialAndConfirmsNoWrite() async throws {
+        let trial = try PhoneRig()
+        var observed = false
+        do {
+            try await trial.coordinator.perform(trial.plan(), readStatus: { try trial.status(oldest: trial.writes == 0 ? 10 : 12) },
+                write: { try trial.submit($0, $1) }, observeBatch: { after in
+                    observed = true
+                    return try trial.batch(oldest: after.state.oldest)
+                }, confirm: { after in
+                    XCTAssertTrue(observed)
+                    XCTAssertEqual(after.state.oldest, 12)
+                    throw Refused()
+                })
+            XCTFail("refused trial passed")
+        } catch is Refused {}
+        XCTAssertEqual(trial.writes, 1)
+        XCTAssertFalse(trial.coordinator.qualified(for: trial.scope))
+        XCTAssertFalse(trial.coordinator.needsReconciliation)
+        XCTAssertFalse(trial.coordinator.hasConfirmedFrees)
+
+        let r = try PhoneRig(newest: 109, margin: 64)
+        r.elapsed = 0
+        assertNilValue(try await r.coordinator.planAfterSync(r.batch(), supervisedTrial: true))
+        r.elapsed = 86_400
+        try await r.finish(requiredPlan(try await r.coordinator.planAfterSync(r.batch(), supervisedTrial: true)))
+        XCTAssertTrue(r.coordinator.automaticEnabled(for: r.scope))
+        let automatic = try requiredPlan(try await r.coordinator.planAfterSync(r.batch(oldest: 42)))
+        var reads = 0
+        do {
+            try await r.coordinator.perform(automatic, readStatus: {
+                reads += 1
+                return try r.status(oldest: reads == 1 ? 42 : 46)
+            }, write: { try r.submit($0, $1) }, observeBatch: { _ in throw StorageFreeingError.unexpectedBatch },
+               confirm: { _ in throw Refused() })
+            XCTFail("refused automatic write recorded")
+        } catch is Refused {}
+        XCTAssertEqual(r.writes, 2)
+        XCTAssertFalse(r.coordinator.qualified(for: r.scope))
+        XCTAssertFalse(r.coordinator.needsReconciliation)
+    }
+
+    /// Gemini 3: the same commit check applies when a pending trial settles on a later connection.
+    func testRefusalAtTheCommitAlsoAppliesToReconciliation() async throws {
+        let r = try PhoneRig()
+        let plan = try await r.plan()
+        var reads = 0
+        do {
+            try await r.coordinator.perform(plan, readStatus: {
+                reads += 1
+                if reads == 2 { throw CancellationError() } // The link is lost after the write.
+                return try r.status()
+            }, write: { try r.submit($0, $1) }, observeBatch: { _ in throw Refused() })
+            XCTFail("settled without a post-write status")
+        } catch is CancellationError {}
+        XCTAssertEqual(r.writes, 1)
+        XCTAssertTrue(r.coordinator.needsReconciliation)
+        do {
+            try await r.coordinator.reconcile(readStatus: { try r.status(oldest: plan.upTo + 1) },
+                                              observeBatch: { after in try r.batch(oldest: after.state.oldest) },
+                                              confirm: { _ in throw Refused() })
+            XCTFail("refused reconciliation passed the trial")
+        } catch is Refused {}
+        XCTAssertEqual(r.writes, 1)
+        XCTAssertFalse(r.coordinator.needsReconciliation)
+        XCTAssertFalse(r.coordinator.qualified(for: r.scope))
+        XCTAssertFalse(r.coordinator.hasConfirmedFrees)
+    }
+
     func testInterruptedAgeReplacementStartsFreshDayAtNextVerification() async throws {
         let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }

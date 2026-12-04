@@ -122,6 +122,10 @@ struct SyncRecord: Codable, Equatable {
     let window: SyncWindow?
     let started: Date
     var batchMayBeActive: Bool
+    /// The Pendant acknowledged this batch's START write with a successful GATT write response. Until then, and for
+    /// any cleanup connection of a batch that never got one (nil for records from earlier builds), nothing that
+    /// arrives on the radio may be persisted.
+    var startConfirmed: Bool?
 }
 
 struct SyncOutcome: Codable, Equatable, Identifiable {
@@ -339,6 +343,16 @@ final class SyncJournalStore {
         guard journal.active == nil else { throw JournalError.batchAlreadyActive }
         var next = journal
         next.events.append(.init(action: action, sync: nil, peripheral: peripheral, requestID: requestID, detail: detail, date: now()))
+        try commit(next)
+    }
+
+    /// Records that the active batch's START write succeeded. Durable before any page of the batch is persisted.
+    func confirmStart(_ id: UUID) throws {
+        guard var record = journal.active, record.id == id, record.batchMayBeActive else { throw JournalError.wrongSync }
+        guard record.startConfirmed != true else { return }
+        record.startConfirmed = true
+        var next = journal
+        next.active = record
         try commit(next)
     }
 
