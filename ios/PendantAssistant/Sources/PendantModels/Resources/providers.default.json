@@ -55,7 +55,7 @@
     }
   ],
   "routes": {
-    "ask": ["anthropic/claude-sonnet-5-5", "apple/system"],
+    "ask": ["apple/system"],
     "suggestions": ["apple/system"]
   }
 }
