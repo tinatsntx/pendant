@@ -48,7 +48,10 @@ final class SyncEngine {
         let started: Date
         var firstPage: Date?
         var lastPage: Date?
+        /// Required stored pages covered by a verified archive copy.
         var received = 0
+        /// Required stored pages delivered at least once, verified or kept as unverified evidence.
+        var delivered = 0
         var newPages = 0
         var replayed = 0
         var conflicts = 0
@@ -78,6 +81,9 @@ final class SyncEngine {
         var stall: Double = 20
         var stop: Double = 10
         var disconnect: Double = 8
+        /// The shortest background search worth starting. Less than this says nothing about range and would
+        /// spend the recorder's return on a search that expires before it can find the link.
+        var minimumSearch: Double = 5
     }
 
     private(set) var phase = Phase.idle
@@ -122,6 +128,8 @@ final class SyncEngine {
     private var suppressStorageWork = false
     private var foreground = false
     private var reconciliationRequested = false
+    /// The owner asked for the pending storage request to be checked. A real fault's backoff does not hold that.
+    private var ownerRequestedReconciliation = false
     private var nextReconciliation: Date?
     private var qualifiedStorageDevice: String?
     var storageTrialPassed: Bool {
@@ -144,9 +152,16 @@ final class SyncEngine {
     private var verified = false
     private var skippedRecent = false
     private var deferredForNewPages = false
+    /// This attempt gave up before the recorder's physical link: out of range, not a failure.
+    private enum OutOfRange { case timedOut, expired }
+    private var outOfRange: OutOfRange?
+    /// The radio confirmed the physical connection. A later timeout is a real failure.
+    private var linked = false
     private var requestedCharging = false
     private var autoTimer: (any SyncTimer)?
-    private var pendingWake: AutoSyncScheduler.Trigger?
+    /// Wakes that could not start an attempt yet. Each is kept on its own until a search is dispatched or a
+    /// verified check satisfies it, so one wake's expiry cannot erase another's.
+    private var pendingWakes: Set<AutoSyncScheduler.Trigger> = []
     private var refreshCompletion: ((Bool) -> Void)?
     private let openArchive: (@Sendable (Bool) throws -> KeeperArchive)?
     private let work: any ArchiveWork
@@ -167,7 +182,12 @@ final class SyncEngine {
     private var stopStatusRequest: UInt32?
     private var statusRejection = ""
     private var stopReason: String?
+    /// The batch stopped because every required index arrived but some only as unverified evidence.
+    /// A valid copy arriving before OFF supersedes that evidence when the sync finishes.
+    private var stoppedForUnverified = false
     private var receivedIndices = Set<UInt32>()
+    /// Every in-window index the Pendant delivered, including pages kept only as evidence.
+    private var deliveredIndices = Set<UInt32>()
     private var afterDisconnect: (() -> Void)?
     private var automaticCleanupUsed = false
     private var launched = false
@@ -175,6 +195,22 @@ final class SyncEngine {
     private var endingBatch: UUID?
 
     static let idleHint = "Close the Limitless app, keep the Pendant near this iPhone, then tap Sync now."
+    static let notInRange = "Pendant not in range. Automatic sync resumes when it reconnects."
+
+    /// A status whose occupied-slot count fits neither the open nor the inclusive reading of its bounds.
+    /// Such a sync never counts as complete or empty, so it cannot qualify or advance automatic sync.
+    /// An automatic attempt counts it as an ordinary failure: the exponential backoff spares the battery while
+    /// the contradiction lasts, and the failures alert after four in a row tells the owner automatic sync is
+    /// not verifying anything. One transient contradiction costs a five-minute retry and no alert.
+    static func contradictoryStatus(oldest: Int64, newest: Int64, occupied: UInt64) -> String {
+        "The Pendant reported pages \(oldest)–\(newest) with \(occupied.formatted()) occupied "
+            + (occupied == 1 ? "slot" : "slots") + ". Those don't agree, so this sync can't be confirmed complete."
+    }
+
+    static func unverifiedDelivery(_ kept: Int) -> String {
+        "The Pendant sent every page, but \(kept.formatted()) could not be verified. "
+            + "Their bytes are kept for review; tap Sync now to try again."
+    }
 
     init(radio: any KeeperRadio, store: SyncJournalStore, library: KeeperArchive?, libraryProblem: String? = nil,
          work: any ArchiveWork = SerialArchiveWork(), protectedDataAvailable: Bool = true,
@@ -383,16 +419,37 @@ final class SyncEngine {
         configureAutomation()
         if value { wakeAutomatic(.foreground) }
         else {
-            pendingWake = nil
+            pendingWakes = []
             if attempt == .automatic { cancel() }
             completeRefresh(false)
         }
     }
 
-    func wakeAutomatic(_ trigger: AutoSyncScheduler.Trigger) {
-        if activeFreeingJobs > 0 || maintainingStorage { pendingWake = trigger; return }
+    func wakeAutomatic(_ requested: AutoSyncScheduler.Trigger) {
+        wake(pendingWakes.union([requested]))
+    }
+
+    /// Deferred wakes are honored together by the next one. Only `.interval` waits for spacing, so any other
+    /// pending wake, such as the recorder's return, lets the attempt start. A deferral keeps every wake.
+    private func wake(_ wakes: Set<AutoSyncScheduler.Trigger>) {
+        guard let trigger = AutoSyncScheduler.Trigger.allCases.first(where: { $0 != .interval && wakes.contains($0) })
+                ?? wakes.first else { return }
+        if activeFreeingJobs > 0 || maintainingStorage { pendingWakes = wakes; return }
         if storagePending, !recoveryNeeded {
-            if !isBusy, nextReconciliation.map({ $0 <= now() }) ?? true { _ = requestReconciliation() }
+            // Reconciliation stays ahead of any sync. A wake with too little time to search keeps itself and the
+            // reconciliation schedule, so the next wake with enough time, such as the recorder's return, checks.
+            // Like a sync, an automatic check waits out the spacing and a real fault's backoff; the timer is set
+            // for the later of the two. The owner's queued Sync now waits for neither.
+            guard !isBusy, ownerRequestedReconciliation
+                    || (nextReconciliation.map({ $0 <= now() }) ?? true) && !backoffPending else { return }
+            reconciliationRequested = true
+            switch beginReconciliationIfReady() {
+            case .deferred: pendingWakes = wakes
+            case .started:
+                // The search is dispatched with its grant, so the wakes are spent on it.
+                pendingWakes = []
+            case .unavailable: break
+            }
             return
         }
         guard let automation, launched else { return }
@@ -401,12 +458,14 @@ final class SyncEngine {
             recovery: recoveryNeeded || journalProblem != nil, diskFull: diskFull)
         switch decision {
         case .start:
-            pendingWake = nil
+            guard let grant = backgroundGrant() else { pendingWakes = wakes; return }
+            // The search is dispatched below with this grant, so the wakes are spent on it.
+            pendingWakes = []
             attempt = .automatic
             automaticCleanupUsed = false
-            begin(.sync)
+            begin(.sync, grant: grant)
         case .wait:
-            if automation.state.enabled && (!automaticArchiveReady || exporting) { pendingWake = trigger }
+            if automation.state.enabled && (!automaticArchiveReady || exporting) { pendingWakes = wakes }
         case .recovery: automation.alert(.recovery, active: true)
         case .diskFull: automation.alert(.diskFull, active: true)
         case .busy: break
@@ -418,14 +477,16 @@ final class SyncEngine {
         refreshCompletion = completion
         launch()
         wakeAutomatic(.refresh)
-        let deferred = pendingWake != nil && (archiveOpening || activeFreeingJobs > 0 || maintainingStorage)
+        let deferred = !pendingWakes.isEmpty && (archiveOpening || activeFreeingJobs > 0 || maintainingStorage)
         if attempt != .automatic, !(purpose == .reconcile && isBusy), !deferred { completeRefresh(true) }
     }
 
     func expireRefresh() {
         guard let completion = refreshCompletion else { return }
         refreshCompletion = nil
-        pendingWake = nil
+        // Expiry withdraws only this refresh's own wake. A launch, unlock or return wake that was waiting,
+        // such as for the archive to open, is independent of it and stays pending.
+        pendingWakes.remove(.refresh)
         if attempt == .automatic || purpose == .reconcile { backgroundTimeExpiring() }
         completion(false)
     }
@@ -447,16 +508,30 @@ final class SyncEngine {
         let pendingRecorder = freeing?.pendingScope.flatMap { UUID(uuidString: $0.device) }
         let original = recoveryNeeded ? journal.active?.peripheral : (pendingRecorder ?? pendant?.id)
         let id = enabled && journalProblem == nil ? original : nil
-        radio.standby(id) { [weak self] recorder, returned in
+        radio.standby(id) { [weak self] recorder, link in
             guard let self, recorder == id else { return }
-            self.wakeAutomatic(returned ? .reconnect : .interval)
+            // Re-arming after an unreachable attempt clears the radio's loss flag. A pending connect that then
+            // completes is still the recorder's return, however soon, and the idle link gives no later wake.
+            // A link that was already up when re-armed is not a return, so it cannot restart the attempt.
+            let back = link == .returned || (link == .connected && automation.state.lastUnreachable != nil)
+            self.wakeAutomatic(back ? .reconnect : .interval)
         }
+        // A pending storage check waits for both its own spacing and a real fault's retry.
+        let reconciliation = [nextReconciliation, backoffPending ? automation.state.retryAt : nil].compactMap { $0 }.max()
         guard id != nil, !isBusy, !recoveryNeeded, automaticArchiveReady, !diskFull,
-              let date = storagePending ? nextReconciliation : automation.nextExpected else { return }
+              let date = storagePending ? reconciliation : automation.nextExpected else { return }
         // This timer only runs while iOS grants execution. BG refresh and BLE are independent wakes.
         autoTimer = scheduler.after(max(1, date.timeIntervalSince(now()))) { [weak self] in
             self?.wakeAutomatic(.interval)
         }
+    }
+
+    /// A real fault's retry that automatic work waits for. An owner's action is not held.
+    /// Turning automatic sync off does not cancel a saved retry: a pending storage check still runs on launch,
+    /// foreground, unlock and refresh wakes while it is off, so those implicit checks wait for the retry too.
+    private var backoffPending: Bool {
+        guard let retry = automation?.state.retryAt else { return false }
+        return retry > now()
     }
 
     func setProtectedDataAvailable(_ available: Bool,
@@ -465,7 +540,7 @@ final class SyncEngine {
         protectedDataAvailable = available
         if unlocked {
             waitForUnlock = false
-            pendingWake = .unlock
+            pendingWakes.insert(.unlock)
             if library == nil && journalProblem == nil { launch() }
         }
         if !available {
@@ -534,12 +609,24 @@ final class SyncEngine {
             self.diskFull = state == .faulted(.diskFull)
             if self.phase == .idle {
                 guard self.activeFreeingJobs == 0 else { return }
-                if self.reconciliationRequested && self.beginReconciliationIfReady() { return }
+                // One reading of the remaining time per callback. A deferral keeps the wakes for a later run.
+                var deferred = false
+                if self.reconciliationRequested {
+                    switch self.beginReconciliationIfReady() {
+                    case .started:
+                        // As in `wake`, the search is dispatched with its grant, so the deferred wakes are spent on it.
+                        self.pendingWakes = []
+                        return
+                    case .deferred: deferred = true
+                    case .unavailable: break
+                    }
+                }
                 self.startDueMaintenance()
                 if self.maintainingStorage { return }
-                if let wake = self.pendingWake, self.automaticArchiveReady {
-                    self.pendingWake = nil
-                    self.wakeAutomatic(wake)
+                if !deferred, !self.pendingWakes.isEmpty, self.automaticArchiveReady {
+                    let wakes = self.pendingWakes
+                    self.pendingWakes = []
+                    self.wake(wakes)
                 }
                 self.configureAutomation()
                 if self.attempt != .automatic { self.completeRefresh(!self.diskFull && self.automaticArchiveReady) }
@@ -577,7 +664,11 @@ final class SyncEngine {
                 guard let self else { return }
                 self.exporting = false
                 self.startDueMaintenance()
-                if let wake = self.pendingWake { self.wakeAutomatic(wake) }
+                // The export held the archive. Deferred wakes retry through `wake`. Otherwise a storage check
+                // queued meanwhile, such as the owner's Sync now, retries once here through the same gates and
+                // grant; with automatic sync off no later wake or timer would check it.
+                if !self.pendingWakes.isEmpty { self.wake(self.pendingWakes) }
+                else if self.reconciliationRequested { _ = self.beginReconciliationIfReady() }
                 do {
                     let folder = try result.get()
                     self.exportMessage = "Exported to Files › On My iPhone › Pendant Keeper › Exports › \(folder.lastPathComponent)."
@@ -591,18 +682,41 @@ final class SyncEngine {
         if phase == .receiving {
             stopBatch(reason: "Background time expired. Tap Sync now to resume.")
         } else if (purpose == .sync || purpose == .reconcile) && [.finding, .choosing, .connecting, .checkingStatus].contains(phase) {
+            if (phase == .finding || (phase == .connecting && !linked)) && radio.unavailable == nil { outOfRange = .expired }
             cancel()
         }
+    }
+
+    /// The time left before `backgroundTimeExpiring` must stop the attempt, if iOS limits it.
+    private func searchTime(_ remaining: TimeInterval?) -> TimeInterval? {
+        guard let remaining, remaining.isFinite, remaining < 86_400 else { return nil }
+        // Reserve the normal handshake timeout while iOS still grants execution time.
+        return remaining - timing.stop - 1
+    }
+
+    /// The background time for an automatic search, read once. The decision to search and the search's
+    /// deadline both use this reading. `remaining` is nil when iOS does not limit execution.
+    private struct BackgroundGrant { let remaining: TimeInterval? }
+
+    /// iOS can wake Keeper with too little time left to search. Spending that wake would say nothing about
+    /// range and would consume the recorder's return, so the wake stays pending for the next execution.
+    private func backgroundGrant() -> BackgroundGrant? {
+        guard let background else { return BackgroundGrant(remaining: nil) }
+        background.begin { [weak self] in self?.backgroundTimeExpiring() }
+        let remaining = background.remainingBackgroundTime
+        if let time = searchTime(remaining), time < timing.minimumSearch {
+            background.end()
+            return nil
+        }
+        return BackgroundGrant(remaining: remaining)
     }
 
     func sceneBackgroundTimeChanged(remaining: TimeInterval?) {
         backgroundDeadline?.cancel()
         backgroundDeadline = nil
-        guard let remaining, remaining.isFinite, remaining < 86_400,
+        guard let delay = searchTime(remaining),
               phase == .receiving || phase == .checkingStatus || phase == .connecting
                 || phase == .freeing || (phase == .finding && (attempt == .automatic || purpose == .reconcile)) else { return }
-        // Reserve the normal handshake timeout while iOS still grants execution time.
-        let delay = remaining - timing.stop - 1
         if delay <= 0 { backgroundTimeExpiring() }
         else {
             backgroundDeadline = scheduler.after(delay) { [weak self] in self?.backgroundTimeExpiring() }
@@ -702,7 +816,7 @@ final class SyncEngine {
     private func refreshFreeingState() {
         qualifiedStorageDevice = freeing?.qualifiedDevice
         storagePending = freeing?.needsReconciliation == true
-        if !storagePending { nextReconciliation = nil; reconciliationRequested = false }
+        if !storagePending { nextReconciliation = nil; reconciliationRequested = false; ownerRequestedReconciliation = false }
         ownerWantsStorageFreeing = freeing?.ownerWantsAutomatic == true
     }
 
@@ -741,19 +855,36 @@ final class SyncEngine {
     private func requestReconciliation() -> Bool {
         guard storagePending, !recoveryNeeded else { return false }
         reconciliationRequested = true
+        ownerRequestedReconciliation = true
         _ = beginReconciliationIfReady()
         return true
     }
 
-    private func beginReconciliationIfReady() -> Bool {
+    private enum ReconciliationStart {
+        case started
+        /// Too little background time to search. The request and the reconciliation schedule are unchanged.
+        case deferred
+        /// Not possible now, such as while the archive is unavailable or an automatic check waits out a real
+        /// fault's backoff. The request waits.
+        case unavailable
+    }
+
+    private func beginReconciliationIfReady() -> ReconciliationStart {
         guard phase == .idle, activeFreeingJobs == 0, !maintainingStorage, storagePending, freeingAvailable, !recoveryNeeded, journalProblem == nil, archiveReady,
               protectedDataAvailable, !exporting, let scope = freeing?.pendingScope,
-              UUID(uuidString: scope.device) != nil else { return false }
+              UUID(uuidString: scope.device) != nil else { return .unavailable }
+        guard ownerRequestedReconciliation || !backoffPending else { return .unavailable }
+        // The same minimum search window as an automatic sync, from a single reading. A search that expires
+        // before it can find the link says nothing, and it must not push back the next reconciliation.
+        guard let grant = backgroundGrant() else { return .deferred }
+        // Every path that dispatches the search spends the pending wakes on it, including the owner's.
+        pendingWakes = []
         reconciliationRequested = false
+        ownerRequestedReconciliation = false
         nextReconciliation = now().addingTimeInterval(300)
         automaticCleanupUsed = false
-        begin(.reconcile)
-        return true
+        begin(.reconcile, grant: grant)
+        return .started
     }
 
     private func reserve(_ scope: PageScope) -> KeeperFreeingConnection {
@@ -854,7 +985,9 @@ final class SyncEngine {
 
     // MARK: Connection flow
 
-    private func begin(_ next: Purpose) {
+    /// An automatic sync passes the grant its wake was checked against. A second reading could fall below the
+    /// reserve and expire the attempt before any search, after its wake was spent.
+    private func begin(_ next: Purpose, grant: BackgroundGrant? = nil) {
         purpose = next
         suppressStorageWork = false
         batchProblem = nil
@@ -874,14 +1007,23 @@ final class SyncEngine {
         case .reconcile: message = "Checking the previous storage-free request…"
         case .freshStatus: message = "Opening a fresh connection to check the original recorder’s status…"
         }
+        outOfRange = nil
+        linked = false
         arm(timing.find) { [weak self] in
-            self?.fail("Couldn’t find the Pendant. Keep it close to the iPhone and make sure the Limitless app is closed.")
+            self?.giveUp("Couldn’t find the Pendant. Keep it close to the iPhone and make sure the Limitless app is closed.")
         }
         if attempt == .automatic || next == .reconcile {
-            background?.begin { [weak self] in self?.backgroundTimeExpiring() }
-            if let remaining = background?.remainingBackgroundTime { sceneBackgroundTimeChanged(remaining: remaining) }
+            let remaining: TimeInterval?
+            if let grant { remaining = grant.remaining }
+            else {
+                background?.begin { [weak self] in self?.backgroundTimeExpiring() }
+                remaining = background?.remainingBackgroundTime
+            }
+            if let remaining { sceneBackgroundTimeChanged(remaining: remaining) }
             guard phase == .finding else { return }
         }
+        // Bluetooth that is already off or unauthorized is the owner's problem, not the recorder's range.
+        if let problem = radio.unavailable { fail(problem); return }
         find(previous: wanted)
     }
 
@@ -918,8 +1060,16 @@ final class SyncEngine {
         statusRejection = ""
         phase = .connecting
         message = "Connecting…"
-        arm(timing.connect) { [weak self] in self?.fail("The Pendant didn’t finish connecting.") }
+        linked = false
+        arm(timing.connect) { [weak self] in self?.giveUp("The Pendant didn’t finish connecting.") }
         radio.connect(target)
+    }
+
+    /// A find or connect timeout. Only an attempt that never reached the physical link is out of range.
+    private func giveUp(_ reason: String) {
+        if let problem = radio.unavailable { fail(problem); return }
+        if !linked { outOfRange = .timedOut }
+        fail(reason)
     }
 
     private func receive(_ event: KeeperRadioEvent) {
@@ -950,7 +1100,10 @@ final class SyncEngine {
         }
         if endingBatch != nil {
             if case .disconnected = event { radioClosed = true; reserved?.invalidate(CancellationError()) }
-            if case .failed = event { reserved?.invalidate(CancellationError()) }
+            switch event {
+            case .failed, .unreachable: reserved?.invalidate(CancellationError())
+            default: break
+            }
             return
         }
         if phase == .disconnecting {
@@ -965,8 +1118,11 @@ final class SyncEngine {
             case let .found(id, name):
                 if phase == .choosing { candidates[id] = name }
                 else if phase == .finding, id == target { connect() }
+            case .linked:
+                if phase == .connecting { linked = true }
             case .ready:
                 guard phase == .connecting else { return }
+                linked = true
                 radio.beginGeneration(connection)
                 switch purpose {
                 case .reconcile:
@@ -1021,6 +1177,9 @@ final class SyncEngine {
                 end(reason ?? "The Pendant disconnected.")
             case let .failed(reason):
                 fail(reason)
+            case let .unreachable(reason):
+                // The system gave up on the connect request before the physical link, like a connect timeout.
+                giveUp(reason)
             }
         } catch {
             fail("Sync stopped: \(error)")
@@ -1052,12 +1211,19 @@ final class SyncEngine {
             end("Checked the Pendant. Its recently synced page range is unchanged.")
             return
         }
-        guard !snapshot.isEmpty else {
+        // The parser guarantees free <= total. Reversed or wrapped bounds are empty only with no occupied slot.
+        let occupied = snapshot.totalPages - snapshot.freePages
+        if snapshot.isEmpty && occupied > 0 {
+            end(Self.contradictoryStatus(oldest: Int64(snapshot.oldest), newest: snapshot.newest, occupied: occupied)
+                + " Nothing was downloaded. Saved pages are kept; tap Sync now to try again.")
+            return
+        }
+        let state = snapshot.isEmpty ? nil : try StorageState(snapshot: snapshot)
+        guard let state, SyncWindow(state).count > 0 else {
             verified = true
             end("The Pendant has no stored pages to sync.")
             return
         }
-        let state = try StorageState(snapshot: snapshot)
         guard canStartArchive, let library else { end("The archive is unavailable."); return }
         let generation = connection
         let allowOpenFiles = attempt == .automatic
@@ -1078,17 +1244,21 @@ final class SyncEngine {
     }
 
     private func startBatch(state: StorageState, target: UUID) throws {
-        let window = SyncWindow(oldest: state.oldest, newest: state.newest, session: state.session,
-                                freePages: state.freePages, totalPages: state.totalPages)
+        let window = SyncWindow(state)
         let record = SyncRecord(id: UUID(), peripheral: target, window: window, started: now(), batchMayBeActive: true)
         // The journal entry is durable before the batch request is written.
         let scope = try PageScope(device: target.uuidString, session: window.session, epoch: KeeperArchive.epoch)
+        // So is the sync's provenance mark, written first: its window is never mistaken for an earlier build's.
+        guard let library else { throw KeeperArchiveError.notIndexed }
+        try library.writeProvenanceMark(of: record.id, device: target)
         try store.begin(record)
         batchProblem = nil
         batch = StorageFreeingBatch(scope: scope, connection: connection, startingAt: state)
         recoveryNeeded = true
         receivedIndices = []
+        deliveredIndices = []
         stopReason = nil
+        stoppedForUnverified = false
         progress = Progress(window: window, started: now())
         phase = .receiving
         message = "Downloading \(window.count.formatted()) pages…"
@@ -1131,6 +1301,8 @@ final class SyncEngine {
         guard var current = progress else { return }
         let time = now()
         let previousCount = current.received
+        // An identifiable page kept only as evidence still shows the Pendant is sending.
+        var delivering = false
         var newAudioSeconds: TimeInterval = 0
         if malformed { current.malformedNotifications += 1 }
         for result in results {
@@ -1149,9 +1321,14 @@ final class SyncEngine {
             }
             if let index = result.index {
                 if current.window.contains(index) {
+                    if deliveredIndices.insert(index).inserted {
+                        delivering = true
+                        if current.window.requires(index) { current.delivered += 1 }
+                    }
                     if case .unverified = result { continue }
                     if receivedIndices.insert(index).inserted {
-                        current.received += 1
+                        // A sealed open page is archived and covered, but this window never required it.
+                        if current.window.requires(index) { current.received += 1 }
                         if current.firstPage == nil { current.firstPage = time }
                         current.lastPage = time
                     }
@@ -1164,7 +1341,9 @@ final class SyncEngine {
             automation?.addedAudio(seconds: newAudioSeconds, now: time, firstInBatch: !requestedCharging)
             requestedCharging = true
         }
-        if let invalidated, receivedIndices.remove(invalidated) != nil { current.received -= 1 }
+        if let invalidated, receivedIndices.remove(invalidated) != nil, current.window.requires(invalidated) {
+            current.received -= 1
+        }
         progress = current
         if let failure {
             if !protectedDataAvailable { waitForUnlock = true }
@@ -1173,13 +1352,17 @@ final class SyncEngine {
                 stopBatch(reason: reason)
             } else {
                 stopReason = reason
+                stoppedForUnverified = false
             }
             return
         }
         guard phase == .receiving else { return }
         if current.received == current.window.count {
             stopBatch(reason: nil)
-        } else if current.received > previousCount {
+        } else if current.delivered == current.window.count {
+            stopBatch(reason: Self.unverifiedDelivery(current.window.count - current.received))
+            stoppedForUnverified = phase == .stopping
+        } else if current.received > previousCount || delivering {
             arm(timing.stall) { [weak self] in
                 self?.stopBatch(reason: "The Pendant stopped sending pages. Tap Sync now to continue; saved pages are kept.")
             }
@@ -1251,7 +1434,9 @@ final class SyncEngine {
             disconnect(then: { [weak self] in
                 guard let self else { return }
                 if self.storagePending {
+                    // Still the owner's Sync now, so a backoff does not hold it.
                     self.reconciliationRequested = true
+                    self.ownerRequestedReconciliation = true
                     self.end("Interrupted download stopped. Checking the pending storage request.")
                 } else {
                     self.purpose = .sync
@@ -1269,9 +1454,18 @@ final class SyncEngine {
 
     private func finishSync(for id: UUID) {
         guard endingBatch == id, let record = journal.active, record.id == id, let current = progress else { return }
-        let missing = max(0, current.window.count - current.received)
-        let complete = stopReason == nil && missing == 0
-        var result = outcome(for: record, result: complete ? .complete : .incomplete, note: stopReason ?? "")
+        let covered = receivedIndices.sorted()
+        let missingRanges = current.window.stored.map { $0.removing(covered) } ?? []
+        let missing = missingRanges.reduce(0) { $0 + $1.count }
+        // Every required index was delivered. Count only those still lacking a verified copy now.
+        if stoppedForUnverified { stopReason = missing == 0 ? nil : Self.unverifiedDelivery(missing) }
+        let window = current.window
+        let contradiction = window.agreesWithOccupiedSlots ? nil
+            : Self.contradictoryStatus(oldest: Int64(window.oldest), newest: Int64(window.newest),
+                                       occupied: window.totalPages &- window.freePages) + " Pages it sent are saved."
+        let complete = stopReason == nil && missing == 0 && contradiction == nil
+        let note = [stopReason, contradiction].compactMap { $0 }.joined(separator: " ")
+        var result = outcome(for: record, result: complete ? .complete : .incomplete, note: note)
         result.received = current.received
         result.newPages = current.newPages
         result.replayed = current.replayed
@@ -1279,8 +1473,7 @@ final class SyncEngine {
         result.unverified = current.unverified + current.malformedNotifications
         result.outsideWindow = current.outsideWindow
         result.missing = missing
-        let covered = receivedIndices.sorted()
-        result.missingRanges = PageGap(first: current.window.oldest, last: current.window.newest).removing(covered)
+        result.missingRanges = missingRanges
         do { try commit(result, covered: covered) }
         catch { end("The sync stopped cleanly but its record could not be saved (\(error))."); return }
         verified = result.isClean
@@ -1288,9 +1481,15 @@ final class SyncEngine {
         if verified { maintenanceDue = true }
         lastOutcome = result
         outstanding = journal.outstanding ?? []
+        // The journal clears saved windows of this status's session. Windows saved under an earlier session
+        // (a recording started since) are checked against the archive, which knows each page's own session.
+        if archiveReady, reserved == nil, outstanding.contains(where: { $0.window.session != record.window?.session }) {
+            reconcileHistory()
+        }
         var text = complete
             ? "Synced. \(current.newPages.formatted()) new pages saved; \(current.replayed.formatted()) were already archived."
-            : (stopReason ?? "The sync ended early.") + " \(missing.formatted()) of \(current.window.count.formatted()) pages still to download."
+            : stopReason == nil && missing == 0 ? note
+            : (note.isEmpty ? "The sync ended early." : note) + " \(missing.formatted()) of \(current.window.count.formatted()) pages still to download."
         if current.conflicts > 0 {
             text += " \(current.conflicts) page(s) differed from the archived copy and were kept separately for review."
         }
@@ -1332,7 +1531,7 @@ final class SyncEngine {
         if let window = record.window {
             outcome.needsCoverageReconciliation = result == .interrupted
             outcome.missing = window.count
-            outcome.missingRanges = [PageGap(first: window.oldest, last: window.newest)]
+            outcome.missingRanges = window.stored.map { [$0] } ?? []
         }
         return outcome
     }
@@ -1410,13 +1609,21 @@ final class SyncEngine {
         backgroundDeadline = nil
         background?.end()
         let success = !gate && (verified || skippedRecent)
+        // A verified check satisfies any wake deferred while it ran or before it.
+        if success { pendingWakes = [] }
+        // A completed check that found no recorder is not a failed refresh. An expired one did not complete.
+        var checkedOutOfRange = false
         if let automation, let attempt {
             if success, let snapshot = checkedSnapshot, let target {
                 automation.succeeded(automatic: attempt == .automatic, snapshot: snapshot,
                                      recorder: target, now: now(), skipped: skippedRecent)
             } else if attempt == .automatic && !waitForUnlock && automation.state.enabled {
                 if !gate && deferredForNewPages { automation.deferredForNewPages(now: now()) }
-                else { automation.failed(now: now()) }
+                else if !gate, let outOfRange {
+                    automation.unreachable(now: now())
+                    message = Self.notInRange
+                    checkedOutOfRange = outOfRange == .timedOut
+                } else { automation.failed(now: now()) }
             }
         }
         attempt = nil
@@ -1424,8 +1631,10 @@ final class SyncEngine {
         verified = false
         skippedRecent = false
         deferredForNewPages = false
+        outOfRange = nil
+        linked = false
         requestedCharging = false
-        completeRefresh(success || (purpose == .reconcile && !storagePending && !gate))
+        completeRefresh(success || checkedOutOfRange || (purpose == .reconcile && !storagePending && !gate))
         connection = UUID()
         radio.event = nil
         phase = .idle

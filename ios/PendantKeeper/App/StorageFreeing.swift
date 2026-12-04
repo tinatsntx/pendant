@@ -141,7 +141,11 @@ struct KeeperArchiveBackupPolicy: KeeperFilePolicy {
             guard try child.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink != true else {
                 throw CoreError.unsafePath
             }
-            try flags.setExcluded(true, at: child)
+            // Owner decision 2026-12-02: AI chats, kept suggestions and the owner's model config are
+            // her own input and go into the device backup. Rebuildable AI caches stay excluded.
+            let isDirectory = try child.resourceValues(forKeys: [.isDirectoryKey]).isDirectory == true
+            let assistant = isDirectory && child.lastPathComponent == "Assistant Library"
+            try flags.setExcluded(!assistant, at: child)
         }
         if files.fileExists(atPath: archive.path) {
             guard archive.standardizedFileURL.path == archive.resolvingSymlinksInPath().path else {

@@ -56,6 +56,9 @@ struct SyncTab: View {
                             Text("Complete a manual sync to turn on automatic sync.").font(.footnote)
                         }
                         LabeledContent("Last automatic sync", value: auto.state.lastAutomatic?.formatted() ?? "None yet")
+                        if auto.state.enabled, let missed = auto.state.lastUnreachable {
+                            LabeledContent("Pendant not in range", value: missed.formatted())
+                        }
                         if auto.state.enabled {
                             LabeledContent("Next expected", value: engine.automaticExpectation)
                         }
@@ -235,6 +238,7 @@ struct ArchiveTab: View {
                         .font(.footnote).foregroundStyle(.secondary)
                 }
                 Section {
+                    NavigationLink("AI settings") { AISettingsView() }
                     NavigationLink("Diagnostics") { DiagnosticsView() }
                 }
             }

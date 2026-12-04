@@ -37,6 +37,23 @@ Pendant that pages survive for a second download; see
 - `FlashPage.raw` retains the complete StorageBuffer bytes, not just extracted
   frames. Unknown, malformed, empty and encrypted-looking pages block the boundary.
   Extraction and eligibility are separate: salvaged frames never excuse ambiguity.
+- A chunk whose audio record holds only `did_start_recording` (8) and/or
+  `did_stop_recording` (9), each once as varint 0 or 1, is a recording boundary
+  (pendant-cli `proto/flash_page.proto:32-35`). Real pages carry one as the first
+  or last record of a recording beside ordinary packets. It adds no frame and does
+  not make the page malformed. `FlashPage.didStartRecording` and
+  `didStopRecording` report it. Until reviewed for ACK, a boundary keeps its page
+  out of the narrow `.audio` class, like the status chunks real pages also carry.
+  `PendantAudioData` declares packets (4) and flags (8, 9) as independent fields
+  (pendant-cli `proto/flash_page.proto:23-46`; the one-field rule at :42 is about
+  `Chunk`), so a record may also hold packets beside well-formed flags. Those
+  packets are kept, and the flag still keeps the page out of `.audio`. Flags are
+  checked before packet salvage: a duplicate flag, another wire type, a value
+  other than 0 or 1, or a truncated record makes the page malformed, with or
+  without packets, and that record's packets are not salvaged.
+- A recorded structural failure (truncated bytes, an invalid flag, or a
+  non-encrypted audio record with no packet) always classifies the page
+  `malformed`. The encryption and entropy heuristics never override it.
 - Omi's synthetic fixtures use a recursive TOC heuristic, including fields that
   pendant-cli labels PCM. Both pinned interpretations are cited in the code. All
   such ambiguous fixtures are **ineligible** even when their expected frames are

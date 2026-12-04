@@ -1,0 +1,598 @@
+import Foundation
+
+/// Files under `Assistant Library`, beside `Transcript Library` (§5.1).
+///
+/// The folder is eligible for iCloud device backup (owner decision, 2026-12-02) and uses
+/// `completeUnlessOpen` protection on iOS. It holds no keys. Phase 1a writes only the owner's
+/// config layer and the per-feature switches; chats and suggestions arrive with `assistant.sqlite3`.
+///
+/// Every read and write first resolves the support folder and opens `Assistant Library` directly
+/// inside it without following links. Files are then opened, checked and atomically replaced
+/// relative to that folder's descriptor, and each must be a regular file with one link. Symlinks are
+/// never followed, so the files cannot be redirected outside the container. The support folder's own
+/// path is resolved by name; it is the app's container, which only Keeper can change.
+///
+/// Keeper never rewrites a file it could not fully read. Edits splice the new value into the file
+/// and keep every other byte. A file the catalog rejected, a newer schema, a file that repeats a
+/// key, or an edit whose result loading would reject is kept byte for byte, the write is refused,
+/// and the reason is reported for the settings screen.
+public struct AssistantLibrary: Sendable {
+    public static let folderName = "Assistant Library"
+    static let userConfigName = "providers.user.json"
+    static let featureSettingsName = "feature-settings.json"
+    static let featureSettingsSchema = 1
+    /// Both files are small. Anything larger is not read.
+    static let maximumFileSize = 1 << 20
+
+    public let support: URL
+    public let directory: URL
+
+    /// `support` is the app's support folder, the parent of `Transcript Library`.
+    public init(support: URL) {
+        self.support = support
+        directory = support.appending(path: Self.folderName, directoryHint: .isDirectory)
+    }
+
+    public var userConfigURL: URL { directory.appending(path: Self.userConfigName) }
+    public var featureSettingsURL: URL { directory.appending(path: Self.featureSettingsName) }
+
+    /// How a settings file was used.
+    public enum FileState: Sendable, Equatable {
+        case absent
+        case applied
+        /// The file was not used and will not be rewritten until it is fixed or removed.
+        case rejected([ConfigIssue])
+    }
+
+    public struct FeatureSettings: Sendable, Equatable {
+        public var policies: [Feature: FeaturePolicy]
+        public var state: FileState
+    }
+
+    public func readUserConfig() throws -> Data? {
+        try read(Self.userConfigName)
+    }
+
+    /// The merged catalog. A missing user file is normal. A bad or unreadable one is reported in `userLayer`.
+    public func loadCatalog(defaults: Data? = nil, discovered: DiscoveredModels = [:]) throws -> ModelCatalog {
+        let defaults = try defaults ?? ShippedConfig.defaultData()
+        let user: Data?
+        do {
+            user = try readUserConfig()
+        } catch {
+            var catalog = try ModelCatalog.resolve(defaults: defaults, user: nil, discovered: discovered)
+            catalog.userLayer = .rejected([Self.issue(Self.userConfigName, "Could not be read: \(Self.describe(error))")])
+            return catalog
+        }
+        // A repeated key loads as whichever value the decoder keeps, so such a file is not used at all.
+        if let user, let problem = Self.loadProblem(user) {
+            var catalog = try ModelCatalog.resolve(defaults: defaults, user: nil, discovered: discovered)
+            catalog.userLayer = .rejected([Self.issue(Self.userConfigName, "Not used: \(problem)")])
+            return catalog
+        }
+        return try ModelCatalog.resolve(defaults: defaults, user: user, discovered: discovered)
+    }
+
+    /// Sets one feature's route in the owner's file and leaves every other byte as written.
+    /// Refuses, keeping the file byte for byte, when the catalog rejected the file or would reject the result.
+    public func saveRoute(_ route: [ModelRef], for feature: Feature, defaults: Data? = nil) throws {
+        let value = Self.jsonText(route.map(\.description))
+        try updateUserConfig(feature: feature, route: route.map(\.description), defaults: defaults, createIfMissing: true) { source in
+            try source.setting(["routes", feature.rawValue], to: value)
+        }
+    }
+
+    /// Removes the owner's route for a feature so the shipped default applies again.
+    public func resetRoute(for feature: Feature, defaults: Data? = nil) throws {
+        try updateUserConfig(feature: feature, route: nil, defaults: defaults, createIfMissing: false) { source in
+            try source.removing(["routes", feature.rawValue])
+        }
+    }
+
+    /// Edits the owner's file in place: only the bytes of `routes[feature]` change. The result must
+    /// pass the same checks as loading, and every other value must compare exactly as before.
+    private func updateUserConfig(feature: Feature, route: [String]?, defaults: Data?, createIfMissing: Bool,
+                                  _ change: (JSONSource) throws -> Data?) throws {
+        Self.editLock.lock()
+        defer { Self.editLock.unlock() }
+        let layer = Self.userConfigName
+        let defaults = try defaults ?? ShippedConfig.defaultData()
+        let existing = try readUserConfig()
+        guard existing != nil || createIfMissing else { return }
+        var before: ModelConfigFile?
+        if let existing {
+            if case .rejected(let issues) = try ModelCatalog.resolve(defaults: defaults, user: existing).userLayer {
+                throw ConfigError(issues: issues + [Self.issue(layer, "Fix or remove the file before changing routes here.")])
+            }
+            before = try ConfigRules.decode(existing, layer: layer)
+        }
+        let original = existing ?? Self.emptyFile
+        let source = try Self.editableSource(original, layer: layer, action: "changing routes here")
+        // An accepted file has an object or nothing under `routes`.
+        guard let data = try Self.edit(source, layer: layer, change) else { return }
+
+        // The new file must load exactly as `loadCatalog` would load it.
+        try Self.requireLoadable(data, layer: layer)
+        if case .rejected(let issues) = try ModelCatalog.resolve(defaults: defaults, user: data).userLayer {
+            throw ConfigError(issues: issues + [Self.issue(layer, "The change was not saved, so the file still works.")])
+        }
+        // It must say everything the old one said except this route, as this build reads it...
+        var after = try ConfigRules.decode(data, layer: layer)
+        guard after.routes?[feature.rawValue] == route else { throw Self.roundTripError(layer) }
+        if var before {
+            before.routes?[feature.rawValue] = nil
+            after.routes?[feature.rawValue] = nil
+            if before.routes?.isEmpty == true { before.routes = nil }
+            if after.routes?.isEmpty == true { after.routes = nil }
+            guard before == after else { throw Self.roundTripError(layer) }
+        }
+        // ...and exactly, in the raw JSON, which also covers keys this build does not know.
+        let unchanged: (inout [String: JSONSource.Exact]) -> Void = { top in
+            Self.remove(keys: [feature.rawValue], under: ["routes"], in: &top)
+        }
+        guard Self.exact(source, without: unchanged) == Self.exact(try? JSONSource(data), without: unchanged) else {
+            throw Self.roundTripError(layer)
+        }
+        try write(data, named: layer)
+    }
+
+    // MARK: Feature switches
+
+    struct FeatureSettingsFile: Codable {
+        var schema: Int
+        var features: [String: FeaturePolicy]?
+    }
+
+    private struct SchemaOnly: Decodable { var schema: Int }
+
+    /// The switches, and whether the file was used. Unreadable or unknown settings fall back to on
+    /// device for every feature, and the reason is reported.
+    public func loadFeatureSettings() -> FeatureSettings {
+        do {
+            guard let data = try read(Self.featureSettingsName) else { return FeatureSettings(policies: [:], state: .absent) }
+            return FeatureSettings(policies: try Self.decodePolicies(data), state: .applied)
+        } catch {
+            return FeatureSettings(policies: [:], state: .rejected([Self.issue(Self.featureSettingsName, Self.describe(error))]))
+        }
+    }
+
+    public func loadPolicies() -> [Feature: FeaturePolicy] {
+        loadFeatureSettings().policies
+    }
+
+    /// Sets the listed features' switches. Other features and any key this build does not know are
+    /// kept byte for byte. A file that was not used is never rewritten.
+    public func savePolicies(_ policies: [Feature: FeaturePolicy]) throws {
+        Self.editLock.lock()
+        defer { Self.editLock.unlock() }
+        let layer = Self.featureSettingsName
+        var expected: [Feature: FeaturePolicy] = [:]
+        let existing = try read(layer)
+        if let existing {
+            do {
+                expected = try Self.decodePolicies(existing)
+            } catch {
+                throw ConfigError(issues: [Self.issue(layer, Self.describe(error)),
+                                           Self.issue(layer, "Fix or remove the file before changing these switches.")])
+            }
+        }
+        let original = existing ?? Self.emptyFile
+        let source = try Self.editableSource(original, layer: layer, action: "changing these switches")
+        let known = ["allowHomeNetwork", "allowCloud", "allowOffDeviceInBackground"]
+        var data = original
+        for (feature, policy) in policies.sorted(by: { $0.key.rawValue < $1.key.rawValue }) {
+            let values = [policy.allowHomeNetwork, policy.allowCloud, policy.allowOffDeviceInBackground]
+            for (key, value) in zip(known, values) {
+                let step = try JSONSource(data)
+                data = try Self.edit(step, layer: layer) { try $0.setting(["features", feature.rawValue, key], to: value ? "true" : "false") }!
+            }
+            expected[feature] = policy
+        }
+        guard data != original else { return }
+
+        // The new file must load exactly as `loadFeatureSettings` would load it.
+        try Self.requireLoadable(data, layer: layer)
+        let unchanged: (inout [String: JSONSource.Exact]) -> Void = { top in
+            for feature in policies.keys { Self.remove(keys: known, under: ["features", feature.rawValue], in: &top) }
+        }
+        guard (try? Self.decodePolicies(data)) == expected,
+              Self.exact(source, without: unchanged) == Self.exact(try? JSONSource(data), without: unchanged) else {
+            throw Self.roundTripError(layer)
+        }
+        try write(data, named: layer)
+    }
+
+    static func decodePolicies(_ data: Data) throws -> [Feature: FeaturePolicy] {
+        // No repeated key: a switch written twice must not load as whichever value wins.
+        if let problem = loadProblem(data) { throw AssistantLibraryError(problem) }
+        guard let schema = try? JSONDecoder().decode(SchemaOnly.self, from: data).schema else {
+            throw AssistantLibraryError("Has no schema number.")
+        }
+        guard schema == featureSettingsSchema else {
+            throw AssistantLibraryError("Schema \(schema) is not supported. This build reads schema \(featureSettingsSchema).")
+        }
+        let file: FeatureSettingsFile
+        do {
+            file = try JSONDecoder().decode(FeatureSettingsFile.self, from: data)
+        } catch {
+            throw AssistantLibraryError("A feature's switches could not be read.")
+        }
+        return Dictionary(uniqueKeysWithValues: (file.features ?? [:]).map { (Feature($0.key), $0.value) })
+    }
+
+    /// Why bytes are not a strict JSON object Keeper can read exactly, or nil when they are.
+    static func strictProblem(_ data: Data) -> String? {
+        let source: JSONSource
+        do { source = try JSONSource(data) } catch let error as JSONSource.ParseError {
+            return "It is not strict JSON or repeats a key: \(error.message)"
+        } catch { return "It is not strict JSON." }
+        guard case .object = source.root.value else { return "Not a JSON object." }
+        return nil
+    }
+
+    /// Why a settings file cannot be used, or nil when it can. The decoder reads any JSON encoding and
+    /// depth, and the loaders report anything it cannot read. This adds the one check the decoder lacks:
+    /// an object that names the same key twice, which it would silently collapse to one value. Keys
+    /// compare by Unicode scalar after escapes are decoded, as the decoder compares them, so a
+    /// precomposed letter and the same letter followed by a combining mark are different keys. Editing
+    /// is stricter (`JSONSource`); a file Keeper loads but cannot edit is used and left as written.
+    static func loadProblem(_ data: Data) -> String? {
+        guard let text = decodedText(data) else { return "Its text encoding could not be read to check for repeated keys." }
+        if let key = repeatedKey(in: text) { return "The key \"\(key)\" appears more than once in one object." }
+        return nil
+    }
+
+    /// The text of JSON bytes in the encodings JSON allows. A byte-order mark decides first. Without
+    /// one, JSON text starts with two ASCII characters, so the pattern of zero bytes in the first four
+    /// shows UTF-32 or UTF-16 and their byte order, and only then is the text read as UTF-8. Reading
+    /// UTF-8 first would accept UTF-16 text as UTF-8 with zero characters and misread its keys.
+    static func decodedText(_ data: Data) -> String? {
+        let b = [UInt8](data)
+        func has(_ prefix: [UInt8]) -> Bool { b.starts(with: prefix) }
+        func text(_ bytes: ArraySlice<UInt8>, _ encoding: String.Encoding) -> String? {
+            String(data: Data(bytes), encoding: encoding)
+        }
+        if has([0x00, 0x00, 0xFE, 0xFF]) { return text(b.dropFirst(4), .utf32BigEndian) }
+        if has([0xFF, 0xFE, 0x00, 0x00]) { return text(b.dropFirst(4), .utf32LittleEndian) }
+        if has([0xFE, 0xFF]) { return text(b.dropFirst(2), .utf16BigEndian) }
+        if has([0xFF, 0xFE]) { return text(b.dropFirst(2), .utf16LittleEndian) }
+        if has([0xEF, 0xBB, 0xBF]) { return text(b.dropFirst(3), .utf8) }
+        if b.count >= 4 {
+            switch (b[0], b[1], b[2], b[3]) {
+            case (0, 0, 0, let x) where x != 0: return text(b[...], .utf32BigEndian)
+            case (let x, 0, 0, 0) where x != 0: return text(b[...], .utf32LittleEndian)
+            case (0, let x, 0, let y) where x != 0 && y != 0: return text(b[...], .utf16BigEndian)
+            case (let x, 0, let y, 0) where x != 0 && y != 0: return text(b[...], .utf16LittleEndian)
+            default: break
+            }
+        } else if b.count >= 2 {
+            if b[0] == 0, b[1] != 0 { return text(b[...], .utf16BigEndian) }
+            if b[0] != 0, b[1] == 0 { return text(b[...], .utf16LittleEndian) }
+        }
+        return text(b[...], .utf8)
+    }
+
+    /// The first key named twice in one object, in text the decoder already accepted. Iterative, so
+    /// nesting depth is not limited.
+    static func repeatedKey(in text: String) -> String? {
+        let scalars = Array(text.unicodeScalars)
+        var containers: [(isObject: Bool, keys: Set<[UInt32]>, expectKey: Bool)] = []
+        var i = 0
+        while i < scalars.count {
+            switch scalars[i] {
+            case "{": containers.append((true, [], true))
+            case "[": containers.append((false, [], false))
+            case "}", "]": _ = containers.popLast()
+            case ",": if containers.last?.isObject == true { containers[containers.count - 1].expectKey = true }
+            case "\"":
+                let (value, end) = decodedString(scalars, from: i + 1)
+                i = end
+                if containers.last?.isObject == true, containers[containers.count - 1].expectKey {
+                    containers[containers.count - 1].expectKey = false
+                    guard containers[containers.count - 1].keys.insert(value).inserted else {
+                        return String(String.UnicodeScalarView(value.compactMap(Unicode.Scalar.init)))
+                    }
+                }
+            default: break
+            }
+            i += 1
+        }
+        return nil
+    }
+
+    /// A string's code points after escapes, and the index of its closing quote. Surrogate pairs combine;
+    /// a lone surrogate keeps its own value, so it still compares exactly.
+    private static func decodedString(_ s: [Unicode.Scalar], from start: Int) -> ([UInt32], Int) {
+        var out: [UInt32] = []
+        var i = start
+        func hex(_ at: Int) -> UInt32? {
+            guard at + 4 <= s.count else { return nil }
+            return UInt32(String(String.UnicodeScalarView(s[at..<at + 4])), radix: 16)
+        }
+        while i < s.count, s[i] != "\"" {
+            guard s[i] == "\\", i + 1 < s.count else { out.append(s[i].value); i += 1; continue }
+            let c = s[i + 1]
+            switch c {
+            case "b": out.append(0x08); i += 2
+            case "f": out.append(0x0C); i += 2
+            case "n": out.append(0x0A); i += 2
+            case "r": out.append(0x0D); i += 2
+            case "t": out.append(0x09); i += 2
+            case "u":
+                guard let high = hex(i + 2) else { out.append(c.value); i += 2; continue }
+                i += 6
+                if (0xD800...0xDBFF).contains(high), i + 1 < s.count, s[i] == "\\", s[i + 1] == "u",
+                   let low = hex(i + 2), (0xDC00...0xDFFF).contains(low) {
+                    out.append(0x10000 + ((high - 0xD800) << 10) + (low - 0xDC00)); i += 6
+                } else {
+                    out.append(high)
+                }
+            default: out.append(c.value); i += 2
+            }
+        }
+        return (out, i)
+    }
+
+    /// Edits read a file, change it and replace it. Two edits at once could each start from the same
+    /// file and one would be lost, so every edit in this process runs alone.
+    private static let editLock = NSLock()
+
+    // MARK: Policy revision
+
+    /// The files the outbound gate's decisions depend on: the switches, and the owner's config and
+    /// the discovered model lists that make up the model list. The usage ledger and activity log are
+    /// not among them, so recording a request never invalidates its own decision.
+    static let policyFileNames: Set<String> = [featureSettingsName, userConfigName, discoveredModelsName]
+
+    /// A counter that changes after every write to a file the outbound gate's decisions depend on
+    /// (`policyFileNames`), for `OutboundGate.revision`. It is per folder and per process, read without
+    /// touching the disk, so the gate can check it on the main actor at the last step before a request
+    /// starts. Only Keeper writes these files: on iOS no other process can reach the app's container.
+    /// A write bumps it after the file is replaced, so a reader that sees the new value reads the new file.
+    public var settingsRevision: UInt64 { Self.revisions.value(for: directory) }
+
+    private static let revisions = Revisions()
+
+    private final class Revisions: @unchecked Sendable {
+        private let lock = NSLock()
+        private var values: [String: UInt64] = [:]
+
+        func value(for directory: URL) -> UInt64 {
+            lock.lock()
+            defer { lock.unlock() }
+            return values[directory.standardizedFileURL.path, default: 0]
+        }
+
+        func bump(_ directory: URL) {
+            lock.lock()
+            defer { lock.unlock() }
+            values[directory.standardizedFileURL.path, default: 0] &+= 1
+        }
+    }
+
+    // MARK: Contained file access
+
+    /// Opens `Assistant Library` inside the resolved support folder without following a link, and
+    /// returns its descriptor. Every file is then opened, checked and replaced relative to that
+    /// descriptor, so swapping the folder or a file for a link after the check redirects nothing.
+    /// Returns nil when the folder does not exist and `create` is false.
+    private func openDirectory(create: Bool) throws -> Int32? {
+        let files = FileManager.default
+        if create, !files.fileExists(atPath: support.path) {
+            try files.createDirectory(at: support, withIntermediateDirectories: true)
+        }
+        let container = support.resolvingSymlinksInPath()
+        let parent = open(container.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+        guard parent >= 0 else {
+            if errno == ENOENT, !create { return nil }
+            throw AssistantLibraryError("Keeper's support folder could not be opened.")
+        }
+        defer { close(parent) }
+        var folder = openat(parent, Self.folderName, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        if folder < 0, errno == ENOENT {
+            guard create else { return nil }
+            // Created by path for its protection class, then opened through the parent's descriptor
+            // without following links. If anything replaced it in between, the open fails.
+            do {
+                #if os(iOS)
+                try files.createDirectory(at: container.appending(path: Self.folderName, directoryHint: .isDirectory),
+                                          withIntermediateDirectories: false,
+                                          attributes: [.protectionKey: FileProtectionType.completeUnlessOpen])
+                #else
+                try files.createDirectory(at: container.appending(path: Self.folderName, directoryHint: .isDirectory),
+                                          withIntermediateDirectories: false)
+                #endif
+            } catch CocoaError.fileWriteFileExists {}
+            folder = openat(parent, Self.folderName, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        }
+        guard folder >= 0 else {
+            if errno == ELOOP || errno == ENOTDIR {
+                throw AssistantLibraryError("\(Self.folderName) is not a folder inside Keeper's support folder.")
+            }
+            throw AssistantLibraryError("\(Self.folderName) could not be checked.")
+        }
+        return folder
+    }
+
+    /// Reads a file without following links: the file is opened relative to the folder's
+    /// descriptor with `O_NOFOLLOW`, and the open file must be a regular file with one link.
+    private func read(_ name: String) throws -> Data? {
+        guard let folder = try openDirectory(create: false) else { return nil }
+        defer { close(folder) }
+        let descriptor = openat(folder, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        guard descriptor >= 0 else {
+            if errno == ENOENT { return nil }
+            throw AssistantLibraryError(errno == ELOOP ? "\(name) is a link, not a file." : "\(name) could not be opened.")
+        }
+        defer { close(descriptor) }
+        var info = stat()
+        guard fstat(descriptor, &info) == 0 else { throw AssistantLibraryError("\(name) could not be checked.") }
+        try Self.requireOrdinaryFile(info, name: name)
+        let handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: false)
+        let data = try handle.readToEnd() ?? Data()
+        try Self.requireSize(data, name: name)
+        return data
+    }
+
+    /// Writes a temporary file in the folder and renames it over `name`, both relative to the
+    /// folder's descriptor. The rename replaces the name in this folder; it never writes through a link.
+    private func write(_ data: Data, named name: String) throws {
+        // After the file is replaced, or after a failed attempt, which may have replaced it.
+        defer { if Self.policyFileNames.contains(name) { Self.revisions.bump(directory) } }
+        guard let folder = try openDirectory(create: true) else { return }
+        defer { close(folder) }
+        var info = stat()
+        if fstatat(folder, name, &info, AT_SYMLINK_NOFOLLOW) == 0 {
+            try Self.requireOrdinaryFile(info, name: name)
+        } else if errno != ENOENT {
+            throw AssistantLibraryError("\(name) could not be checked.")
+        }
+        let temporary = ".\(name).\(UUID().uuidString).tmp"
+        let descriptor = openat(folder, temporary, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        guard descriptor >= 0 else { throw AssistantLibraryError("\(name) could not be written.") }
+        var renamed = false
+        defer { if !renamed { unlinkat(folder, temporary, 0) } }
+        do {
+            defer { close(descriptor) }
+            #if os(iOS)
+            // Class B, the same as `completeUnlessOpen`.
+            guard fcntl(descriptor, F_SETPROTECTIONCLASS, 2) != -1 else {
+                throw AssistantLibraryError("\(name) could not be protected, so it was not written.")
+            }
+            #endif
+            try FileHandle(fileDescriptor: descriptor, closeOnDealloc: false).write(contentsOf: data)
+            guard fsync(descriptor) == 0 else { throw AssistantLibraryError("\(name) could not be written.") }
+        }
+        guard renameat(folder, temporary, folder, name) == 0 else { throw AssistantLibraryError("\(name) could not be written.") }
+        renamed = true
+    }
+
+    private static func requireOrdinaryFile(_ info: stat, name: String) throws {
+        guard info.st_mode & S_IFMT == S_IFREG else { throw AssistantLibraryError("\(name) is not a regular file.") }
+        guard info.st_nlink == 1 else { throw AssistantLibraryError("\(name) has other links, so it may live outside this folder.") }
+        guard info.st_size <= maximumFileSize else { throw AssistantLibraryError("\(name) is too large.") }
+    }
+
+    private static func requireSize(_ data: Data, name: String) throws {
+        guard data.count <= maximumFileSize else { throw AssistantLibraryError("\(name) is too large.") }
+    }
+
+    // MARK: Helpers
+
+    /// What a missing file starts from.
+    private static let emptyFile = Data("{\n  \"schema\" : 1\n}\n".utf8)
+
+    /// The file as an editable source. A file Keeper cannot represent exactly, such as one that
+    /// repeats a key, is refused before anything is written.
+    private static func editableSource(_ data: Data, layer: String, action: String) throws -> JSONSource {
+        let source: JSONSource
+        do {
+            source = try JSONSource(data)
+        } catch let error as JSONSource.ParseError {
+            throw ConfigError(issues: [issue(layer, "Keeper cannot edit this file without risking other settings: \(error.message)"),
+                                       issue(layer, "Fix the file by hand before \(action).")])
+        }
+        guard case .object = source.root.value else {
+            throw ConfigError(issues: [issue(layer, "Could not be read as a JSON object.")])
+        }
+        return source
+    }
+
+    private static func edit(_ source: JSONSource, layer: String, _ change: (JSONSource) throws -> Data?) throws -> Data? {
+        do {
+            return try change(source)
+        } catch let error as JSONSource.ParseError {
+            throw ConfigError(issues: [issue(layer, "Keeper could not change the file: \(error.message)")])
+        }
+    }
+
+    /// The checks loading applies to a file's bytes, for a file about to be written. Loading would
+    /// discard a file over the size limit, so such a change is refused instead of saved.
+    private static func requireLoadable(_ data: Data, layer: String) throws {
+        do {
+            try requireSize(data, name: layer)
+        } catch {
+            throw ConfigError(issues: [issue(layer, "The change would make the file larger than Keeper reads (\(maximumFileSize / 1024) KB), so it was not saved.")])
+        }
+    }
+
+    /// Compact JSON for a value Keeper writes, with slashes left as they are.
+    private static func jsonText(_ strings: [String]) -> String {
+        "[" + strings.map(JSONSource.quoted).joined(separator: ", ") + "]"
+    }
+
+    /// The file as exact values with the edited part taken out, to compare a file before and after a
+    /// write: everything else must read back identically, number literals included.
+    private static func exact(_ source: JSONSource?, without edit: (inout [String: JSONSource.Exact]) -> Void) -> JSONSource.Exact? {
+        guard case .object(var top)? = source?.exact else { return nil }
+        edit(&top)
+        return .object(top)
+    }
+
+    /// Removes `keys` from the object at `path`, then drops objects that the removal left empty.
+    private static func remove(keys: [String], under path: [String], in object: inout [String: JSONSource.Exact]) {
+        guard let first = path.first else {
+            for key in keys { object[key] = nil }
+            return
+        }
+        guard case .object(var child)? = object[first] else { return }
+        remove(keys: keys, under: Array(path.dropFirst()), in: &child)
+        object[first] = child.isEmpty ? nil : .object(child)
+    }
+
+    private static func roundTripError(_ layer: String) -> ConfigError {
+        ConfigError(issues: [issue(layer, "Keeper could not rewrite the file without changing other settings, so it was left as is.")])
+    }
+
+    private static func issue(_ layer: String, _ message: String) -> ConfigIssue {
+        ConfigIssue(severity: .error, layer: layer, message: message)
+    }
+
+    /// A sentence for the settings screen saying why a file was not read or written.
+    public static func describe(_ error: Error) -> String {
+        switch error {
+        case let error as AssistantLibraryError: error.message
+        case let error as ConfigError: error.issues.map(\.message).joined(separator: " ")
+        default: "The file could not be read."
+        }
+    }
+}
+
+/// A file under `Assistant Library` that Keeper will not read or write, and why.
+public struct AssistantLibraryError: Error, Sendable, Equatable, CustomStringConvertible {
+    public var message: String
+    public init(_ message: String) { self.message = message }
+    public var description: String { message }
+}
+
+// MARK: - Usage ledger, activity log and live model lists (phase 1b)
+
+extension AssistantLibrary: UsageStorage {
+    static let discoveredModelsName = "discovered-models.json"
+    /// The only other files the ledger, activity log and discovery may write. None holds a key or text.
+    static let storeNames: Set<String> = [UsageLedger.fileName, ActivityLog.fileName, discoveredModelsName]
+
+    public func load(_ name: String) throws -> Data? {
+        guard Self.storeNames.contains(name) else { throw AssistantLibraryError("\(name) is not a file Keeper keeps here.") }
+        return try read(name)
+    }
+
+    public func save(_ data: Data, name: String) throws {
+        guard Self.storeNames.contains(name) else { throw AssistantLibraryError("\(name) is not a file Keeper keeps here.") }
+        try Self.requireSize(data, name: name)
+        try write(data, named: name)
+    }
+
+    /// The last live model lists fetched from AI settings. A cache: a missing or bad file is an empty list.
+    public func loadDiscoveredModels() -> DiscoveredModels {
+        guard let data = try? load(Self.discoveredModelsName),
+              let lists = try? JSONDecoder().decode(DiscoveredModels.self, from: data) else { return [:] }
+        return lists
+    }
+
+    public func saveDiscoveredModels(_ lists: DiscoveredModels) throws {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        try save(try encoder.encode(lists), name: Self.discoveredModelsName)
+    }
+}

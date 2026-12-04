@@ -1,0 +1,8 @@
+// The build without AI networking (docs/keeper-ai-design.md §4.1):
+//   xcodebuild ... -xcconfig Config/NoAINetwork.xcconfig
+// It turns KEEPER_AI_NETWORK off for the app and compiles the AI networking module,
+// PendantModelsTransport, empty, so the app links no networking at all and the build runs the
+// original no-network linkage check. Setting KEEPER_AI_NETWORK = NO without this file still links the
+// module's networking code, and that check then fails the build.
+KEEPER_AI_NETWORK = NO
+SWIFT_ACTIVE_COMPILATION_CONDITIONS = $(inherited) KEEPER_AI_NETWORK_DISABLED

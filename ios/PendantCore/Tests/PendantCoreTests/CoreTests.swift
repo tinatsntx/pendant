@@ -291,9 +291,13 @@ final class WireTests: XCTestCase {
         XCTAssertEqual(page.raw, raw)
         XCTAssertEqual(page.classification, .audio)
         XCTAssertEqual(page.frames.count, 1)
-        let encrypted = Wire.bytes(3, Wire.bytes(2, Wire.bytes(13, Data(repeating: 0xff, count: 40))))
+        let encrypted = Wire.bytes(3, Wire.bytes(2, Wire.bytes(13, Wire.bytes(2, Data(repeating: 0xff, count: 40)))))
         let storage = Wire.integer(2, 7) + Wire.integer(5, 42) + Wire.bytes(6, encrypted)
         XCTAssertEqual(FlashPage(storageBuffer: storage).classification, .suspectedEncrypted)
+        // Field 13 is an EncryptedBytes message (pinned flash_page.proto:14-20). Opaque bytes there are malformed.
+        let opaque = Wire.bytes(3, Wire.bytes(2, Wire.bytes(13, Data(repeating: 0xff, count: 40))))
+        XCTAssertEqual(FlashPage(storageBuffer: Wire.integer(2, 7) + Wire.integer(5, 42) + Wire.bytes(6, opaque)).classification,
+                       .malformed)
         XCTAssertNotEqual(FlashPage(storageBuffer: synthetic(1, packet: Data([0xb0]) + Data(repeating: 0, count: 39))).classification, .audio)
         let unknown = raw + Wire.integer(99, 1)
         XCTAssertEqual(FlashPage(storageBuffer: unknown).classification, .unverified)
@@ -620,7 +624,7 @@ final class FormatAndSafetyTests: XCTestCase {
         let keeper = packageRoot.deletingLastPathComponent().appendingPathComponent("PendantKeeper/App")
         try assertSafeSources(at: keeper, imports: ["Foundation", "CoreBluetooth", "Combine", "CryptoKit", "Observation",
                                                    "SwiftUI", "UIKit", "PendantCore", "PendantAudio", "PendantAudioUI",
-                                                   "PendantTranscripts", "PendantTranscriptsUI"], probe: false, keeper: true)
+                                                   "PendantTranscripts", "PendantTranscriptsUI", "PendantModels"], probe: false, keeper: true)
         let manifest = try String(contentsOf: packageRoot.appendingPathComponent("Package.swift"), encoding: .utf8)
         XCTAssertFalse(manifest.contains(".package("))
         let command = try String(contentsOf: sources.appendingPathComponent("PendantCore/CommandPolicy.swift"), encoding: .utf8)
@@ -701,6 +705,8 @@ final class FormatAndSafetyTests: XCTestCase {
             var permitted = imports
             if keeperFile == "KeeperAutomation.swift" { permitted += ["BackgroundTasks", "UserNotifications"] }
             if keeperFile == "StorageFreeingDecoder.swift" { permitted += ["AudioToolbox", "AVFoundation"] }
+            // The AI networking module (rule 4, keeper-ai-design.md §4.1) is reached from one file only.
+            if keeperFile == "AIServices.swift" { permitted.append("PendantModelsTransport") }
             if file.path == receiptKeyStore.path { permitted.append("Security") }
             for line in source.components(separatedBy: .newlines) {
                 let declaration = line.trimmingCharacters(in: .whitespaces)

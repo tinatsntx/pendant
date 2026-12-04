@@ -15,7 +15,7 @@
         INFOPLIST_KEY_UILaunchScreen_Generation = YES;
         INFOPLIST_FILE = "App/Info-iCloud.plist";
         CODE_SIGN_ENTITLEMENTS = "App/PendantKeeper-iCloud.entitlements";
-        SWIFT_ACTIVE_COMPILATION_CONDITIONS = "$(inherited) KEEPER_ICLOUD";
+        SWIFT_ACTIVE_COMPILATION_CONDITIONS = "$(inherited) KEEPER_ICLOUD $(KEEPER_AI_NETWORK_CONDITION_$(KEEPER_AI_NETWORK))";
         PRODUCT_NAME = "$(TARGET_NAME)";
         PRODUCT_BUNDLE_IDENTIFIER = com.tinatsntx.pendantkeeper;
         CURRENT_PROJECT_VERSION = 1;
@@ -47,6 +47,8 @@
         SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
         SWIFT_VERSION = 6.0;
         ENABLE_USER_SCRIPT_SANDBOXING = YES;
+        KEEPER_AI_NETWORK = YES;
+        KEEPER_AI_NETWORK_CONDITION_YES = KEEPER_AI_NETWORK;
         CLANG_ENABLE_MODULES = YES;
         SWIFT_OPTIMIZATION_LEVEL = "-Onone";
         ENABLE_TESTABILITY = YES;
@@ -311,6 +313,67 @@
       isa = PBXBuildFile;
       fileRef = 00000000000000000000005E;
     };
+    000000000000000000000060 = {
+      isa = PBXFileReference;
+      lastKnownFileType = sourcecode.swift;
+      path = AISettingsView.swift;
+      sourceTree = "<group>";
+    };
+    000000000000000000000061 = {
+      isa = PBXBuildFile;
+      fileRef = 000000000000000000000060;
+    };
+    000000000000000000000062 = {
+      isa = XCLocalSwiftPackageReference;
+      relativePath = "../PendantAssistant";
+    };
+    000000000000000000000063 = {
+      isa = XCSwiftPackageProductDependency;
+      package = 000000000000000000000062;
+      productName = PendantModels;
+    };
+    000000000000000000000064 = {
+      isa = PBXBuildFile;
+      productRef = 000000000000000000000063;
+    };
+    000000000000000000000065 = {
+      isa = XCSwiftPackageProductDependency;
+      package = 000000000000000000000062;
+      productName = PendantModelsTransport;
+    };
+    000000000000000000000066 = {
+      isa = PBXBuildFile;
+      productRef = 000000000000000000000065;
+    };
+    000000000000000000000067 = {
+      isa = XCSwiftPackageProductDependency;
+      package = 000000000000000000000062;
+      productName = PendantModels;
+    };
+    000000000000000000000068 = {
+      isa = PBXBuildFile;
+      productRef = 000000000000000000000067;
+    };
+    000000000000000000000069 = {
+      isa = PBXFileReference;
+      lastKnownFileType = sourcecode.swift;
+      path = KeychainCredentialTests.swift;
+      sourceTree = "<group>";
+    };
+    00000000000000000000006A = {
+      isa = PBXBuildFile;
+      fileRef = 000000000000000000000069;
+    };
+    00000000000000000000006B = {
+      isa = PBXFileReference;
+      lastKnownFileType = sourcecode.swift;
+      path = AIServices.swift;
+      sourceTree = "<group>";
+    };
+    00000000000000000000006C = {
+      isa = PBXBuildFile;
+      fileRef = 00000000000000000000006B;
+    };
     000000000000000000000001 = {
       isa = PBXFileReference;
       lastKnownFileType = sourcecode.swift;
@@ -381,6 +444,8 @@
         000000000000000000000C24,
         000000000000000000000C22,
         000000000000000000000C20,
+        000000000000000000000060,
+        00000000000000000000006B,
       );
       path = App;
       sourceTree = "<group>";
@@ -392,6 +457,7 @@
         00000000000000000000003A,
         00000000000000000000005E,
         000000000000000000000C2A,
+        000000000000000000000069,
       );
       path = Tests;
       sourceTree = "<group>";
@@ -477,6 +543,8 @@
         000000000000000000000C25,
         000000000000000000000C23,
         000000000000000000000C21,
+        000000000000000000000061,
+        00000000000000000000006C,
       );
       runOnlyForDeploymentPostprocessing = 0;
     };
@@ -492,6 +560,7 @@
         00000000000000000000003B,
         00000000000000000000005F,
         000000000000000000000C2B,
+        00000000000000000000006A,
       );
       runOnlyForDeploymentPostprocessing = 0;
     };
@@ -504,6 +573,8 @@
         000000000000000000000045,
         000000000000000000000046,
         000000000000000000000047,
+        000000000000000000000064,
+        000000000000000000000066,
       );
       runOnlyForDeploymentPostprocessing = 0;
     };
@@ -512,6 +583,7 @@
       buildActionMask = 2147483647;
       files = (
         000000000000000000000010,
+        000000000000000000000068,
       );
       runOnlyForDeploymentPostprocessing = 0;
     };
@@ -526,14 +598,24 @@
       alwaysOutOfDate = 1;
       buildActionMask = 2147483647;
       files = ();
+      inputFileListPaths = ();
       inputPaths = (
         "$(TARGET_BUILD_DIR)/$(EXECUTABLE_PATH)",
         "$(SRCROOT)/Scripts/check-network-linkage.sh",
+        "$(SRCROOT)/Scripts/check-ai-network-linkage.sh",
+        "$(SRCROOT)/Scripts/check-network-sources.sh",
+        "$(OBJECT_FILE_DIR_normal)",
+        "$(BUILT_PRODUCTS_DIR)",
+        "$(SRCROOT)/App",
+        "$(SRCROOT)/../PendantCore/Sources",
+        "$(SRCROOT)/../PendantAudio/Sources",
+        "$(SRCROOT)/../PendantTranscripts/Sources",
+        "$(SRCROOT)/../PendantAssistant/Sources",
       );
       name = "Check app networking linkage";
       runOnlyForDeploymentPostprocessing = 0;
       shellPath = "/bin/sh";
-      shellScript = "/bin/bash \"${SRCROOT}/Scripts/check-network-linkage.sh\" \"${TARGET_BUILD_DIR}/${EXECUTABLE_PATH}\"\n";
+      shellScript = "# Without KEEPER_AI_NETWORK=YES the app may link no networking at all (the unchanged 1a check).\n# With it, only the AI networking module, PendantModelsTransport, may (docs/keeper-ai-design.md 4.1).\n# In both builds, no source outside that module may use a runtime lookup or name a networking class.\n/bin/bash \"${SRCROOT}/Scripts/check-network-sources.sh\" --allow \"${SRCROOT}/../PendantAssistant/Sources/PendantModels/Transport\" \"${SRCROOT}/App\" \"${SRCROOT}/../PendantCore/Sources\" \"${SRCROOT}/../PendantAudio/Sources\" \"${SRCROOT}/../PendantTranscripts/Sources\" \"${SRCROOT}/../PendantAssistant/Sources\" || exit 1\nif [ \"${KEEPER_AI_NETWORK}\" = \"YES\" ]; then\n  for arch in ${ARCHS}; do\n    KEEPER_AI_NETWORK_MODULE_OBJECT=\"${BUILT_PRODUCTS_DIR}/PendantModelsTransport.o\" /bin/bash \"${SRCROOT}/Scripts/check-ai-network-linkage.sh\" \"${TARGET_BUILD_DIR}/${EXECUTABLE_PATH}\" \"${OBJECT_FILE_DIR_normal}/${arch}/${PRODUCT_NAME}.LinkFileList\" || exit 1\n  done\nelse\n  /bin/bash \"${SRCROOT}/Scripts/check-network-linkage.sh\" \"${TARGET_BUILD_DIR}/${EXECUTABLE_PATH}\"\nfi\n";
     };
     00000000000000000000001E = {
       isa = PBXContainerItemProxy;
@@ -555,6 +637,7 @@
         INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
         INFOPLIST_KEY_UILaunchScreen_Generation = YES;
         INFOPLIST_FILE = "App/Info.plist";
+        SWIFT_ACTIVE_COMPILATION_CONDITIONS = "$(inherited) $(KEEPER_AI_NETWORK_CONDITION_$(KEEPER_AI_NETWORK))";
         PRODUCT_NAME = "$(TARGET_NAME)";
         PRODUCT_BUNDLE_IDENTIFIER = com.tinatsntx.pendantkeeper;
         CURRENT_PROJECT_VERSION = 1;
@@ -573,6 +656,7 @@
         INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
         INFOPLIST_KEY_UILaunchScreen_Generation = YES;
         INFOPLIST_FILE = "App/Info-Provisioning.plist";
+        SWIFT_ACTIVE_COMPILATION_CONDITIONS = "$(inherited) $(KEEPER_AI_NETWORK_CONDITION_$(KEEPER_AI_NETWORK))";
         PRODUCT_NAME = "$(TARGET_NAME)";
         PRODUCT_BUNDLE_IDENTIFIER = com.tinatsntx.pendantkeeper;
         CURRENT_PROJECT_VERSION = 1;
@@ -591,6 +675,7 @@
         INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
         INFOPLIST_KEY_UILaunchScreen_Generation = YES;
         INFOPLIST_FILE = "App/Info.plist";
+        SWIFT_ACTIVE_COMPILATION_CONDITIONS = "$(inherited) $(KEEPER_AI_NETWORK_CONDITION_$(KEEPER_AI_NETWORK))";
         PRODUCT_NAME = "$(TARGET_NAME)";
         PRODUCT_BUNDLE_IDENTIFIER = com.tinatsntx.pendantkeeper;
         CURRENT_PROJECT_VERSION = 1;
@@ -630,6 +715,8 @@
         000000000000000000000041,
         000000000000000000000042,
         000000000000000000000043,
+        000000000000000000000063,
+        000000000000000000000065,
       );
       productName = PendantKeeper;
       productReference = 000000000000000000000006;
@@ -699,6 +786,7 @@
       name = PendantKeeperTests;
       packageProductDependencies = (
         00000000000000000000000F,
+        000000000000000000000067,
       );
       productName = PendantKeeperTests;
       productReference = 000000000000000000000007;
@@ -712,6 +800,8 @@
         SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
         SWIFT_VERSION = 6.0;
         ENABLE_USER_SCRIPT_SANDBOXING = YES;
+        KEEPER_AI_NETWORK = YES;
+        KEEPER_AI_NETWORK_CONDITION_YES = KEEPER_AI_NETWORK;
         CLANG_ENABLE_MODULES = YES;
         SWIFT_OPTIMIZATION_LEVEL = "-Onone";
         ENABLE_TESTABILITY = YES;
@@ -728,6 +818,8 @@
         SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
         SWIFT_VERSION = 6.0;
         ENABLE_USER_SCRIPT_SANDBOXING = YES;
+        KEEPER_AI_NETWORK = YES;
+        KEEPER_AI_NETWORK_CONDITION_YES = KEEPER_AI_NETWORK;
         CLANG_ENABLE_MODULES = YES;
         SWIFT_OPTIMIZATION_LEVEL = "-Onone";
         ENABLE_TESTABILITY = YES;
@@ -743,6 +835,8 @@
         SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
         SWIFT_VERSION = 6.0;
         ENABLE_USER_SCRIPT_SANDBOXING = YES;
+        KEEPER_AI_NETWORK = YES;
+        KEEPER_AI_NETWORK_CONDITION_YES = KEEPER_AI_NETWORK;
         CLANG_ENABLE_MODULES = YES;
       };
       name = Release;
@@ -786,6 +880,7 @@
         00000000000000000000000C,
         00000000000000000000003E,
         00000000000000000000003F,
+        000000000000000000000062,
       );
       productRefGroup = 00000000000000000000000A;
       projectDirPath = "";
