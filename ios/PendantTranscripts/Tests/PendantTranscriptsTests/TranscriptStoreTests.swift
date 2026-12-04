@@ -214,3 +214,18 @@ func temporaryDirectory() throws -> URL {
     #expect(segment.wallClockStart == nil)
     #expect(decoded.startDate(for: segment) == Date(timeIntervalSinceReferenceDate: 107))
 }
+
+/// Phase 2b: Keeper applies a Private day to every recording whose transcript has text on it.
+@Test func daysForRecordingsCoverMidnightAndSkipUnknown() async throws {
+    let directory = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let store = try TranscriptStore(directory: directory, timeZone: .gmt)
+    let late = try #require(ISO8601DateFormatter().date(from: "2026-12-01T23:59:00Z"))
+    try await store.save(Transcript(recordingID: "night", recordingStart: late, segments: [
+        TranscriptSegment(startOffset: 0, endOffset: 30, text: "Before midnight."),
+        TranscriptSegment(startOffset: 120, endOffset: 150, text: "After midnight."),
+        TranscriptSegment(startOffset: 90_000, endOffset: 90_010, text: "   "),
+    ], engine: .speechAnalyzer, localeIdentifier: "en_US"))
+    let days = try await store.days(for: ["night", "missing"])
+    #expect(days == ["night": ["2026-12-01", "2026-12-02"]])
+}

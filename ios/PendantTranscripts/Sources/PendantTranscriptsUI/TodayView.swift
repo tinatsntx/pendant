@@ -1,18 +1,30 @@
 import PendantTranscripts
 import SwiftUI
 
-public struct TodayView: View {
+/// Daily notes by day. A host can add its own content: `extraDays` names further days to list for a
+/// search phrase (all of them for an empty phrase), such as days with notes the host keeps, and
+/// `dayAccessory` adds sections to the top of a day. Changing `extrasRevision` reloads the list.
+public struct TodayView<DayAccessory: View>: View {
     private struct DaySelection: Hashable { let day: String }
+    private struct Reload: Hashable { let query: String; let revision: Int }
     private let store: TranscriptStore
     private let onSelectPassage: (String, TimeInterval) -> Void
+    private let extraDays: @Sendable (String) async -> [String]
+    private let extrasRevision: Int
+    private let dayAccessory: (String) -> DayAccessory
     @State private var query = ""
     @State private var days: [String]?
     @State private var problem: String?
 
     /// Embed in the host's navigation stack. The callback opens the recording at its audio offset.
-    public init(store: TranscriptStore, onSelectPassage: @escaping (String, TimeInterval) -> Void) {
+    public init(store: TranscriptStore, onSelectPassage: @escaping (String, TimeInterval) -> Void,
+                extraDays: @escaping @Sendable (String) async -> [String], extrasRevision: Int = 0,
+                @ViewBuilder dayAccessory: @escaping (String) -> DayAccessory) {
         self.store = store
         self.onSelectPassage = onSelectPassage
+        self.extraDays = extraDays
+        self.extrasRevision = extrasRevision
+        self.dayAccessory = dayAccessory
     }
 
     public var body: some View {
@@ -35,18 +47,19 @@ public struct TodayView: View {
         }
         .navigationTitle("Daily Notes")
         .navigationDestination(for: DaySelection.self) { selection in
-            DailySummaryView(day: selection.day, store: store, onSelectPassage: onSelectPassage)
+            DailySummaryView(day: selection.day, store: store, onSelectPassage: onSelectPassage, accessory: dayAccessory)
         }
-        .searchable(text: $query, prompt: "Search summaries")
-        .task(id: query) {
+        .searchable(text: $query, prompt: "Search daily notes")
+        .task(id: Reload(query: query, revision: extrasRevision)) {
             let phrase = query.trimmingCharacters(in: .whitespacesAndNewlines)
             for await _ in await store.updates() {
                 do {
-                    let result: [String]
-                    if phrase.isEmpty { result = try await store.daysWithSummaries() }
-                    else { result = try await store.searchSummaries(phrase).map(\.day).sorted(by: >) }
+                    let noted: [String]
+                    if phrase.isEmpty { noted = try await store.daysWithSummaries() }
+                    else { noted = try await store.searchSummaries(phrase).map(\.day) }
+                    let extra = await extraDays(phrase)
                     try Task.checkCancellation()
-                    days = result
+                    days = Array(Set(noted).union(extra)).sorted(by: >)
                     problem = nil
                 } catch {
                     if Task.isCancelled { return }
@@ -57,17 +70,21 @@ public struct TodayView: View {
     }
 }
 
-public struct DailySummaryView: View {
+/// One day's summary and passages, with the host's `accessory` sections first.
+public struct DailySummaryView<Accessory: View>: View {
     private let day: String
     private let store: TranscriptStore
     private let onSelectPassage: (String, TimeInterval) -> Void
+    private let accessory: (String) -> Accessory
     @State private var detail: TranscriptDay?
     @State private var problem: String?
 
-    public init(day: String, store: TranscriptStore, onSelectPassage: @escaping (String, TimeInterval) -> Void) {
+    public init(day: String, store: TranscriptStore, onSelectPassage: @escaping (String, TimeInterval) -> Void,
+                @ViewBuilder accessory: @escaping (String) -> Accessory) {
         self.day = day
         self.store = store
         self.onSelectPassage = onSelectPassage
+        self.accessory = accessory
     }
 
     public var body: some View {
@@ -77,24 +94,27 @@ public struct DailySummaryView: View {
                                        description: Text(problem))
             } else if let detail {
                 List {
-                    Section("Summary") {
-                        if let summary = detail.summary {
-                            Text(summary.text)
-                            Text(summary.engine.rawValue).font(.footnote).foregroundStyle(.secondary)
-                        } else {
-                            Text("Awaiting summary").foregroundStyle(.secondary)
-                        }
-                    }
-                    Section("Passages") {
-                        ForEach(detail.passages.indices, id: \.self) { index in
-                            let passage = detail.passages[index]
-                            Button { onSelectPassage(passage.recordingID, passage.offset) } label: {
-                                VStack(alignment: .leading) {
-                                    Text(passage.date, style: .time).font(.caption).foregroundStyle(.secondary)
-                                    Text(passage.text)
-                                }
+                    accessory(day)
+                    if detail.summary != nil || !detail.passages.isEmpty {
+                        Section("Summary") {
+                            if let summary = detail.summary {
+                                Text(summary.text)
+                                Text(summary.engine.rawValue).font(.footnote).foregroundStyle(.secondary)
+                            } else {
+                                Text("Awaiting summary").foregroundStyle(.secondary)
                             }
-                            .buttonStyle(.plain)
+                        }
+                        Section("Passages") {
+                            ForEach(detail.passages.indices, id: \.self) { index in
+                                let passage = detail.passages[index]
+                                Button { onSelectPassage(passage.recordingID, passage.offset) } label: {
+                                    VStack(alignment: .leading) {
+                                        Text(passage.date, style: .time).font(.caption).foregroundStyle(.secondary)
+                                        Text(passage.text)
+                                    }
+                                }
+                                .buttonStyle(.plain)
+                            }
                         }
                     }
                 }
@@ -116,5 +136,18 @@ public struct DailySummaryView: View {
                 }
             }
         }
+    }
+}
+
+extension TodayView where DayAccessory == EmptyView {
+    /// Embed in the host's navigation stack. The callback opens the recording at its audio offset.
+    public init(store: TranscriptStore, onSelectPassage: @escaping (String, TimeInterval) -> Void) {
+        self.init(store: store, onSelectPassage: onSelectPassage, extraDays: { _ in [] }, dayAccessory: { _ in EmptyView() })
+    }
+}
+
+extension DailySummaryView where Accessory == EmptyView {
+    public init(day: String, store: TranscriptStore, onSelectPassage: @escaping (String, TimeInterval) -> Void) {
+        self.init(day: day, store: store, onSelectPassage: onSelectPassage, accessory: { _ in EmptyView() })
     }
 }

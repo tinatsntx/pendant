@@ -156,6 +156,21 @@ public actor TranscriptStore {
         return try TranscriptIndex(url: database).days(summarized: false)
     }
 
+    /// The days (`yyyy-MM-dd`, in this store's time zone) on which each recording's transcript has
+    /// text. A recording with no saved transcript, or no text, is left out. Keeper uses this to apply
+    /// a Private day to the recordings it covers.
+    public func days(for recordingIDs: Set<String>) throws -> [String: Set<String>] {
+        try ensureProjections()
+        let index = try TranscriptIndex(url: database)
+        var result: [String: Set<String>] = [:]
+        for id in recordingIDs {
+            try Task.checkCancellation()
+            let days = try index.days(for: id)
+            if !days.isEmpty { result[id] = days }
+        }
+        return result
+    }
+
     public func transcriptDay(_ day: String) throws -> TranscriptDay {
         guard day.wholeMatch(of: /[0-9]{4}-[0-9]{2}-[0-9]{2}/) != nil else {
             throw CocoaError(.fileReadInvalidFileName)
