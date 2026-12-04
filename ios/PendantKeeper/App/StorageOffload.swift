@@ -217,11 +217,18 @@ struct KeeperStorageOffload: Sendable {
                 guard Date() < deadline, shouldContinue() else { return }
                 try Task.checkCancellation()
                 defer { defaults.set(entry.rawPath, forKey: cursorKey) }
+                // A page whose local copy moved, or may have, changes what an archive scan reads.
                 do {
-                    _ = try library.archive.offload(entry, olderThan: days) {
+                    let outcome = try library.archive.offload(entry, olderThan: days) {
                         try Date() < deadline && shouldContinue() && journalAllowsRemoval(entry) && deletion.permitsRemoval()
                     }
-                } catch ArchiveOffloadError.downloading { continue }
+                    if outcome != .kept { KeeperArchive.archiveChanged() }
+                } catch ArchiveOffloadError.downloading {
+                    continue
+                } catch {
+                    KeeperArchive.archiveChanged()
+                    throw error
+                }
             }
         }
     }

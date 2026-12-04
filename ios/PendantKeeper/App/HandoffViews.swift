@@ -14,7 +14,8 @@ struct PrivateMarkSection: View {
         /// `timeZone`. A mark stores exactly that interval.
         case day(String, shown: DateInterval?, timeZone: String)
         /// A recording with its audio's positions in the archive now. A mark stores exactly them.
-        case recording(String, range: RecordingRange?)
+        /// `endsSession`: no later recording of its session is listed.
+        case recording(String, range: RecordingRange?, endsSession: Bool)
     }
     let subject: Subject
     @State private var state = KeeperAIState.shared
@@ -25,7 +26,7 @@ struct PrivateMarkSection: View {
                 switch subject {
                 case let .day(day, shown?, zone): state.setPrivate(value, day: day, shown: shown, timeZone: zone)
                 case .day: break
-                case let .recording(_, range?): state.setPrivate(value, recording: range)
+                case let .recording(_, range?, endsSession): state.setPrivate(value, recording: range, endsSession: endsSession)
                 case .recording: break
                 }
             }))
@@ -33,8 +34,8 @@ struct PrivateMarkSection: View {
             if let problem = state.marksProblem ?? markProblem {
                 Label(problem, systemImage: "exclamationmark.triangle").font(.footnote)
             }
-            if case let .day(day, shown, _) = subject {
-                let zones = state.otherZonesMarked(day: day, shown: shown)
+            if case let .day(day, shown, zone) = subject {
+                let zones = state.otherZonesMarked(day: day, shown: shown, timeZone: zone)
                 if !zones.isEmpty {
                     Text("This date is also marked Private as listed in \(zones.joined(separator: ", ")). Recordings from those hours stay on this iPhone.")
                         .font(.footnote)
@@ -50,22 +51,22 @@ struct PrivateMarkSection: View {
 
     private var canMark: Bool {
         switch subject {
-        case .day(_, nil, _), .recording(_, nil): return false
+        case .day(_, nil, _), .recording(_, nil, _): return false
         default: return true
         }
     }
 
     private var markProblem: String? {
         switch subject {
-        case let .day(day, shown, _): state.markProblem(day: day, shown: shown)
-        case let .recording(_, range): state.markProblem(recording: range)
+        case let .day(day, shown, zone): state.markProblem(day: day, shown: shown, timeZone: zone)
+        case let .recording(_, range, _): state.markProblem(recording: range)
         }
     }
 
     private var isPrivate: Bool {
         switch subject {
-        case let .day(day, shown, _): state.isPrivate(day: day, shown: shown)
-        case let .recording(_, range): state.isPrivate(recording: range)
+        case let .day(day, shown, zone): state.isPrivate(day: day, shown: shown, timeZone: zone)
+        case let .recording(_, range, _): state.isPrivate(recording: range)
         }
     }
 }
@@ -249,6 +250,12 @@ struct HandoffSheet: View {
         }
         // The owner may have edited the question, or the text been composed again, during the check.
         guard payload == current, composedFrom == from, from == inputs else { return }
+        // Synchronously, with nothing between it and the hand-over: a mark, or while a day is marked an
+        // archive change, since the check above refuses the text.
+        guard state.isCurrent(current) else {
+            await compose()
+            return
+        }
         notice = nil
         sharing = ShareItem(text: current.text)
     }

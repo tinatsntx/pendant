@@ -29,9 +29,8 @@ public enum HandoffSelection: Sendable, Equatable {
                      includeDailyNote: Bool) async throws -> (passages: [HandoffPassage], notes: [HandoffNote]) {
         switch self {
         case .day(let day):
-            let passages = try await reader.passages(onDay: day)
-            guard includeDailyNote, let note = try await reader.dailyNote(onDay: day) else { return (passages, []) }
-            return (passages, [note])
+            let read = try await reader.day(day, includeNote: includeDailyNote)
+            return (read.passages, read.note.map { [$0] } ?? [])
         case .recording(let id):
             return (try await reader.passages(ofRecording: id), [])
         case .search(let query):
@@ -59,7 +58,10 @@ public enum TranscriptSearch {
         let matches = try await reader.searchMatches(trimmed, limit: scanLimit)
         let verified = matches.filter { contains(trimmed, in: $0.map(\.text).joined(separator: " ")) }
         let found = HandoffComposer.distinct(verified.flatMap { $0 })
-        let checked = await SourceCheck.filter(found.map { SourcedItem(sources: [$0.recordingID], value: $0) }, marks: marks)
+        // Judged on the snapshots the matches were read with, when the reader has them.
+        let snapshots = (try? HandoffComposer.snapshots(found, [])) ?? [:]
+        let checked = await SourceCheck.filter(found.map { SourcedItem(sources: [$0.recordingID], value: $0) }, marks: marks,
+                                               snapshots: snapshots.isEmpty ? nil : snapshots)
         return Array(checked.allowed.prefix(limit).map(\.value))
     }
 
@@ -79,8 +81,11 @@ public enum TranscriptSearch {
 
 extension HandoffComposer {
     /// The composer for Keeper's stored marks, bound to their hand-off revision (the settings revision
-    /// plus marks still being written), so text composed before a Private tap is stale at once.
-    public init(keeperMarks marks: StoredPrivacyMarks, timeZone: TimeZone = .current, limits: HandoffLimits = .standard) {
-        self.init(marks: marks, revision: marks.handoffRevision, timeZone: timeZone, limits: limits)
+    /// plus marks still being written), so text composed before a Private tap is stale at once, and to
+    /// the archive index's generation. `versions` reads saved transcript versions at release.
+    public init(keeperMarks marks: StoredPrivacyMarks, versions: (any TranscriptVersionReading)? = nil,
+                timeZone: TimeZone = .current, limits: HandoffLimits = .standard) {
+        self.init(marks: marks, revision: marks.handoffRevision, timeZone: timeZone, limits: limits,
+                  archiveGeneration: marks.archiveGeneration, versions: versions)
     }
 }

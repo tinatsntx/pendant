@@ -16,6 +16,9 @@ public protocol TranscriptReading: Sendable {
     func searchMatches(_ phrase: String, limit: Int) async throws -> [[HandoffPassage]]
     /// Every passage of one recording.
     func passages(ofRecording id: String) async throws -> [HandoffPassage]
+    /// A day's passages and, when asked, its note, read in one step so both come from the same
+    /// transcripts.
+    func day(_ day: String, includeNote: Bool) async throws -> (passages: [HandoffPassage], note: HandoffNote?)
 }
 
 extension TranscriptReading {
@@ -24,6 +27,11 @@ extension TranscriptReading {
     /// Each passage found as a match of its own.
     public func searchMatches(_ phrase: String, limit: Int) async throws -> [[HandoffPassage]] {
         try await search(phrase, limit: limit).map { [$0] }
+    }
+    /// The passages, then the note, in two reads.
+    public func day(_ day: String, includeNote: Bool) async throws -> (passages: [HandoffPassage], note: HandoffNote?) {
+        let passages = try await passages(onDay: day)
+        return (passages, includeNote ? try await dailyNote(onDay: day) : nil)
     }
 }
 
@@ -126,8 +134,9 @@ public struct ShortcutHandlers: Sendable {
             var collected: [HandoffPassage] = []
             for day in days {
                 try Task.checkCancellation()
-                collected += try await reader.passages(onDay: day)
-                if includeDailyNotes, let note = try await reader.dailyNote(onDay: day) { notes.append(note) }
+                let read = try await reader.day(day, includeNote: includeDailyNotes)
+                collected += read.passages
+                if let note = read.note { notes.append(note) }
             }
             passages = collected
             scope = days.count == 1 ? "on \(days[0])" : "from \(days[0]) to \(days[days.count - 1])"
@@ -155,6 +164,8 @@ public struct ShortcutHandlers: Sendable {
     /// before the action returns, after any confirmation, so a mark made, or a passage transcribed on
     /// a marked day, while the text was composed or the owner was asked is never released. A stale
     /// payload is refused, not composed again: the owner confirmed this text, not a new one.
+    ///
+    /// The caller hands the text over right after, after one last synchronous check (`isCurrent`).
     public func release(_ prepared: PreparedTranscripts) async throws -> String {
         do {
             return try await composer.release(prepared.payload)
@@ -163,6 +174,12 @@ public struct ShortcutHandlers: Sendable {
         } catch {
             throw Self.staleMessage
         }
+    }
+
+    /// The last check before the released text is returned, synchronous so nothing can change between
+    /// it and the return: throws the stale message if a mark or the archive moved after `release`.
+    public func checkCurrent(_ prepared: PreparedTranscripts) throws {
+        guard composer.isCurrent(prepared.payload) else { throw Self.staleMessage }
     }
 
     /// Whether the App Intent must ask before releasing: unless the owner turned on "Let Shortcuts get
@@ -175,6 +192,7 @@ public struct ShortcutHandlers: Sendable {
                                now: Date) async throws -> HandoffPayload {
         let prepared = try await prepareTranscripts(selection, includeDailyNotes: includeDailyNotes, now: now)
         _ = try await release(prepared)
+        try checkCurrent(prepared)
         return prepared.payload
     }
 

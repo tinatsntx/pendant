@@ -448,3 +448,66 @@ private func expectChicagoListing(_ store: TranscriptStore, directory: URL) asyn
                                     engine: .speechAnalyzer, localeIdentifier: "en_US"))
     #expect(try await store.transcript(for: "dev:1:e1:12:0")?.knownSourceAudio == nil)
 }
+
+/// Round 5, Codex 5: a revision whose page count does not match its pages says nothing.
+@Test func aRevisionWithAWrongPageCountSaysNothing() async throws {
+    let directory = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let store = try TranscriptStore(directory: directory, timeZone: .gmt)
+    let start = try #require(ISO8601DateFormatter().date(from: "2026-12-01T12:00:00Z"))
+    let words = [TranscriptSegment(startOffset: 0, endOffset: 5, text: "Words.")]
+    try await store.save(Transcript(recordingID: "dev:1:e1:10:0", recordingStart: start, segments: words,
+                                    engine: .speechAnalyzer, localeIdentifier: "en_US"),
+                         sourceRevision: RecordingRevision(start: start, duration: 60, revision: "10:14:3"), wallClockAt: nil)
+    #expect(try await store.transcript(for: "dev:1:e1:10:0")?.knownSourceAudio == nil)
+}
+
+/// Round 5, Codex 1: a transcript's text and its version are read together, the version changes when
+/// it is saved again, and a day is read with a snapshot of each transcript in one call.
+@Test func snapshotsCarryAVersionThatMovesWithEachSave() async throws {
+    let directory = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let store = try TranscriptStore(directory: directory, timeZone: .gmt)
+    let start = try #require(ISO8601DateFormatter().date(from: "2026-12-01T12:00:00Z"))
+    func save(_ text: String) async throws {
+        try await store.save(Transcript(recordingID: "dev:1:e1:10:0", recordingStart: start,
+                                        segments: [TranscriptSegment(startOffset: 0, endOffset: 5, text: text)],
+                                        engine: .speechAnalyzer, localeIdentifier: "en_US"))
+    }
+    try await save("First words.")
+    let first = try #require(try await store.snapshot(for: "dev:1:e1:10:0"))
+    #expect(first.transcript.segments.map(\.text) == ["First words."])
+    #expect(await store.versions(of: ["dev:1:e1:10:0", "dev:1:e1:99:0"]) == ["dev:1:e1:10:0": first.version])
+    let day = try await store.daySnapshot("2026-12-01")
+    #expect(day.day.passages.map(\.text) == ["First words."])
+    #expect(day.transcripts["dev:1:e1:10:0"] == first)
+    try await save("Second words.")
+    let second = try #require(try await store.snapshot(for: "dev:1:e1:10:0"))
+    #expect(second.version != first.version)
+    #expect(await store.versions(of: ["dev:1:e1:10:0"]) == ["dev:1:e1:10:0": second.version])
+    let matches = try await store.searchMatches("second", limit: 5)
+    #expect(matches.map(\.version) == [second.version])
+}
+
+/// Round 5, Codex 8: an offset too large to show is refused on save, and a saved file holding one is
+/// refused on read.
+@Test func hugeOffsetsAreRefusedOnSaveAndOnRead() async throws {
+    let directory = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let store = try TranscriptStore(directory: directory, timeZone: .gmt)
+    let start = try #require(ISO8601DateFormatter().date(from: "2026-12-01T12:00:00Z"))
+    let huge = Transcript(recordingID: "dev:1:e1:10:0", recordingStart: start,
+                          segments: [TranscriptSegment(startOffset: 0, endOffset: 1e300, text: "Words.")],
+                          engine: .speechAnalyzer, localeIdentifier: "en_US")
+    #expect(!huge.isWellFormed)
+    await #expect(throws: (any Error).self) { try await store.save(huge) }
+    try await store.save(Transcript(recordingID: "dev:1:e1:10:0", recordingStart: start,
+                                    segments: [TranscriptSegment(startOffset: 0, endOffset: 5, text: "Words.")],
+                                    engine: .speechAnalyzer, localeIdentifier: "en_US"))
+    let records = directory.appending(path: "recordings", directoryHint: .isDirectory)
+    let file = try #require(try FileManager.default.contentsOfDirectory(at: records, includingPropertiesForKeys: nil).first)
+    let text = try String(contentsOf: file, encoding: .utf8)
+    try Data(text.replacingOccurrences(of: #""endOffset":5"#, with: #""endOffset":1e300"#).utf8).write(to: file)
+    #expect(try String(contentsOf: file, encoding: .utf8) != text)
+    await #expect(throws: (any Error).self) { try await store.snapshot(for: "dev:1:e1:10:0") }
+}

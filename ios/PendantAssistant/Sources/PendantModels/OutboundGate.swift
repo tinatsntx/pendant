@@ -48,6 +48,12 @@ public enum OutboundRefusal: String, Sendable, Codable, Equatable, CaseIterable 
 public protocol PrivacyMarks: Sendable {
     /// The recordings among `ids` that are Private now, either themselves or through their day.
     func privateRecordings(among ids: Set<String>) async -> Set<String>
+    /// The same check on sources read in the same step as the text being judged, never looked up again
+    /// by ID. Marks that do not read transcript sources answer as `privateRecordings(among:)`.
+    func privateRecordings(among ids: Set<String>, snapshots: [String: TranscriptSource]) async -> Set<String>
+    /// Whether the answer depends on the archive's page clock now, as when a day is marked, so a change
+    /// to the archive can change it. Default false.
+    func dependsOnArchive() async -> Bool
     /// Why the marks cannot judge recordings now, such as an archive Keeper is still checking; nil when
     /// they can. Meanwhile `privateRecordings` counts every recording it cannot judge as Private, so
     /// callers that show a message refuse with this one instead of "everything is Private".
@@ -56,6 +62,10 @@ public protocol PrivacyMarks: Sendable {
 
 extension PrivacyMarks {
     public func unavailable() async -> String? { nil }
+    public func privateRecordings(among ids: Set<String>, snapshots: [String: TranscriptSource]) async -> Set<String> {
+        await privateRecordings(among: ids)
+    }
+    public func dependsOnArchive() async -> Bool { false }
 }
 
 /// Treats every recording as Private. Keeper uses this until phase 2b stores real marks, so no

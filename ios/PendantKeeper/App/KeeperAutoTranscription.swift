@@ -81,7 +81,8 @@ final class KeeperAutoTranscription {
     private func refresh() async throws -> RecordingIndex.Snapshot {
         let index = media.index
         // Numbered before it reads, so an older scan never publishes over a newer one, and a failed or
-        // cancelled scan leaves the privacy index not current.
+        // cancelled scan leaves the privacy index not current. `finish` also refuses a scan that started
+        // or ended locked, or met an unreadable page, for the lists and the privacy index.
         let finish = media.beginScan()
         let snapshot: RecordingIndex.Snapshot
         do {

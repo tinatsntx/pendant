@@ -124,12 +124,28 @@ public final class KeeperArchive: @unchecked Sendable {
         consumers.append(Weak(consumer))
     }
 
+    private static let generationLock = NSLock()
+    nonisolated(unsafe) private static var generation: UInt64 = 0
+
+    /// Moves synchronously at every change to what an archive scan reads: a page stored, restored or
+    /// conflicting (on the ingest queue, the moment it commits), the archive opening or reindexing, the
+    /// iPhone unlocking, and storage maintenance moving pages. The privacy index compares it, so text
+    /// judged before a change is refused at release while a day is marked (`ArchivePageIndex`). Telling
+    /// consumers (`notifyConsumers`) does not move it, so a scan started after the changes stays current.
+    static var privacyGeneration: UInt64 { generationLock.withLock { generation } }
+
+    static func archiveChanged() {
+        generationLock.withLock { generation &+= 1 }
+    }
+
     @MainActor func notifyConsumers() {
         consumers.removeAll { $0.value == nil }
         for consumer in consumers { consumer.value?.archiveDidChange(archive: self) }
     }
 
     func setProtectedDataAvailable(_ available: Bool) throws {
+        // Pages become readable or unreadable: an earlier scan may have missed some.
+        defer { Self.archiveChanged() }
         try archive.setProtectedDataAvailable(available)
         if available && !indexed { try buildIndex() }
         if available, indexed, !backupMigrated, let backup = policy as? KeeperArchiveBackupPolicy {
@@ -205,6 +221,8 @@ public final class KeeperArchive: @unchecked Sendable {
     private static let repairEpoch = "keeper-repaired"
 
     func retryAfterFreeingSpace() throws {
+        Self.archiveChanged()
+        defer { Self.archiveChanged() }
         indexed = false
         try archive.retryAfterFreeingSpace()
         try buildIndex()
@@ -416,8 +434,20 @@ public final class KeeperArchive: @unchecked Sendable {
         indexed && (archive.state == .ready || archive.state == .paused)
     }
 
-    /// Persists one storage buffer. Throws only when the archive itself cannot store anything.
+    /// Persists one storage buffer. Throws only when the archive itself cannot store anything. Moves
+    /// `privacyGeneration` before returning whenever the archive may have changed, a failure included.
     func ingest(_ bytes: Data, device: UUID) throws -> IngestResult {
+        do {
+            let result = try ingestPage(bytes, device: device)
+            if result.changesArchive { Self.archiveChanged() }
+            return result
+        } catch {
+            Self.archiveChanged()
+            throw error
+        }
+    }
+
+    private func ingestPage(_ bytes: Data, device: UUID) throws -> IngestResult {
         guard indexed else { throw KeeperArchiveError.notIndexed }
         guard canCapture else { throw KeeperArchiveError.unavailable(String(describing: archive.state)) }
         guard let page = Self.validPage(bytes), let index = page.index, let session = page.session else {

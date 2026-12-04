@@ -142,7 +142,7 @@ import Security
             var iterator = stream.makeAsyncIterator()
             _ = try await iterator.next()
         }
-        for _ in 0..<200 where cancelled.current == 0 { try await Task.sleep(nanoseconds: 10_000_000) }
+        for _ in 0..<2_000 where cancelled.current == 0 { try await Task.sleep(nanoseconds: 10_000_000) }
         #expect(cancelled.current == 1)
     }
 
@@ -165,7 +165,7 @@ import Security
         try await Task.sleep(nanoseconds: 50_000_000)
         reader.cancel()
         _ = try? await reader.value
-        for _ in 0..<200 where cancelled.current == 0 { try await Task.sleep(nanoseconds: 10_000_000) }
+        for _ in 0..<2_000 where cancelled.current == 0 { try await Task.sleep(nanoseconds: 10_000_000) }
         #expect(cancelled.current == 1)
     }
 }

@@ -1,6 +1,26 @@
 import CryptoKit
 import Foundation
 
+/// A saved transcript as read in one step, with its version: a digest of the saved file, which changes
+/// whenever the transcript is saved again with any difference. Keeper reads a transcript's text and
+/// what it says about its source from one snapshot, and checks the version again before the text leaves
+/// (`TranscriptStore.versions`).
+public struct TranscriptSnapshot: Sendable, Equatable {
+    public let transcript: Transcript
+    public let version: String
+
+    public init(transcript: Transcript, version: String) {
+        self.transcript = transcript
+        self.version = version
+    }
+}
+
+/// A day's passages and summary with a snapshot of each transcript they were read from, in one step.
+public struct TranscriptDaySnapshot: Sendable {
+    public let day: TranscriptDay
+    public let transcripts: [String: TranscriptSnapshot]
+}
+
 /// Use a single store per directory. JSON is authoritative. Markdown and the search index
 /// are regenerated if a projection update was interrupted.
 public actor TranscriptStore {
@@ -83,13 +103,7 @@ public actor TranscriptStore {
                      wallClockAt: (@Sendable (TimeInterval) -> Date)?,
                      wallClockSpan: DateInterval? = nil, sourceAudio: TranscriptAudioRange? = nil) throws -> Transcript {
         try Task.checkCancellation()
-        guard !input.recordingID.isEmpty, input.recordingStart.timeIntervalSinceReferenceDate.isFinite,
-              input.segments.allSatisfy({
-                  $0.startOffset.isFinite && $0.endOffset.isFinite && $0.startOffset >= 0
-                      && $0.endOffset >= $0.startOffset && ($0.confidence?.isFinite ?? true)
-              }) else {
-            throw CocoaError(.fileWriteInapplicableStringEncoding)
-        }
+        guard input.isWellFormed else { throw CocoaError(.fileWriteInapplicableStringEncoding) }
         var transcript = try wallClockAt.map { try input.mappingWallClock($0) } ?? input
         if let sourceRevision { transcript.sourceRevision = sourceRevision }
         if let wallClockSpan, wallClockSpan.start.timeIntervalSinceReferenceDate.isFinite,
@@ -119,12 +133,39 @@ public actor TranscriptStore {
     }
 
     public func transcript(for recordingID: String) throws -> Transcript? {
-        let url = file(for: recordingID)
+        try snapshot(for: recordingID)?.transcript
+    }
+
+    /// The saved transcript and its version, read together. Nil when none is saved. Throws for a file
+    /// that cannot be read or holds a malformed transcript (`Transcript.isWellFormed`).
+    public func snapshot(for recordingID: String) throws -> TranscriptSnapshot? {
         do {
-            return try decode(url)
+            return try decodeSnapshot(file(for: recordingID))
         } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
             return nil
         }
+    }
+
+    /// The current version of each saved transcript among `recordingIDs`, read in one actor call. A
+    /// recording with no saved transcript, or one that cannot be read, is left out, so it never matches
+    /// a version read earlier.
+    public func versions(of recordingIDs: Set<String>) -> [String: String] {
+        var result: [String: String] = [:]
+        for id in recordingIDs {
+            guard let data = try? Data(contentsOf: file(for: id)) else { continue }
+            result[id] = Self.version(of: data)
+        }
+        return result
+    }
+
+    /// A day as `transcriptDay` reads it, with the snapshot of each transcript its passages came from,
+    /// in one actor call.
+    public func daySnapshot(_ day: String) throws -> TranscriptDaySnapshot {
+        guard day.wholeMatch(of: /[0-9]{4}-[0-9]{2}-[0-9]{2}/) != nil else {
+            throw CocoaError(.fileReadInvalidFileName)
+        }
+        try ensureProjections()
+        return try read(day, using: TranscriptIndex(url: database))
     }
 
     func indexedRevisions() throws -> [String: RecordingRevision] {
@@ -190,15 +231,15 @@ public actor TranscriptStore {
     /// whose transcript is gone, or whose offsets no longer start a segment, is left out.
     public func searchMatches(_ phrase: String, limit: Int = 50) throws -> [TranscriptSearchMatch] {
         let hits = try search(phrase, limit: limit)
-        var transcripts: [String: Transcript?] = [:]
+        var transcripts: [String: TranscriptSnapshot?] = [:]
         var matches: [TranscriptSearchMatch] = []
         for hit in hits {
             try Task.checkCancellation()
-            if transcripts[hit.recordingID] == nil { transcripts[hit.recordingID] = try transcript(for: hit.recordingID) }
-            guard let transcript = transcripts[hit.recordingID] ?? nil else { continue }
-            let segments = transcript.segments(for: hit)
+            if transcripts[hit.recordingID] == nil { transcripts[hit.recordingID] = try snapshot(for: hit.recordingID) }
+            guard let snapshot = transcripts[hit.recordingID] ?? nil else { continue }
+            let segments = snapshot.transcript.segments(for: hit)
             guard !segments.isEmpty else { continue }
-            matches.append(TranscriptSearchMatch(transcript: transcript, segments: segments))
+            matches.append(TranscriptSearchMatch(transcript: snapshot.transcript, segments: segments, version: snapshot.version))
         }
         return matches
     }
@@ -302,7 +343,19 @@ public actor TranscriptStore {
     }
 
     private func decode(_ url: URL) throws -> Transcript {
-        try JSONDecoder().decode(Transcript.self, from: Data(contentsOf: url))
+        try decodeSnapshot(url).transcript
+    }
+
+    /// Reads a saved transcript and refuses one that is malformed, as `save` would have.
+    private func decodeSnapshot(_ url: URL) throws -> TranscriptSnapshot {
+        let data = try Data(contentsOf: url)
+        let transcript = try JSONDecoder().decode(Transcript.self, from: data)
+        guard transcript.isWellFormed else { throw CocoaError(.fileReadCorruptFile) }
+        return TranscriptSnapshot(transcript: transcript, version: Self.version(of: data))
+    }
+
+    static func version(of data: Data) -> String {
+        SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
     }
 
     private func days(in transcript: Transcript) -> Set<String> {
@@ -315,10 +368,17 @@ public actor TranscriptStore {
     private func summaryFile(_ day: String) -> URL { summaries.appending(path: day + ".json") }
 
     private func snapshot(_ day: String, using index: TranscriptIndex) throws -> TranscriptDay {
+        try read(day, using: index).day
+    }
+
+    private func read(_ day: String, using index: TranscriptIndex) throws -> TranscriptDaySnapshot {
         var passages: [DailyPassage] = []
+        var snapshots: [String: TranscriptSnapshot] = [:]
         for id in try index.recordings(for: day) {
             try Task.checkCancellation()
-            let transcript = try decode(file(for: id))
+            let snapshot = try decodeSnapshot(file(for: id))
+            snapshots[id] = snapshot
+            let transcript = snapshot.transcript
             for segment in transcript.segments {
                 let date = transcript.startDate(for: segment)
                 let text = segment.text.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
@@ -336,8 +396,10 @@ public actor TranscriptStore {
         do {
             saved = try JSONDecoder().decode(SavedDailySummary.self, from: Data(contentsOf: summaryFile(day)))
         } catch let error as CocoaError where error.code == .fileReadNoSuchFile { saved = nil }
-        return TranscriptDay(day: day, passages: passages, summary: saved?.fingerprint == fingerprint ? saved?.summary : nil,
-                             fingerprint: fingerprint, shown: Self.interval(of: day, in: timeZone), timeZoneIdentifier: timeZone.identifier)
+        let detail = TranscriptDay(day: day, passages: passages, summary: saved?.fingerprint == fingerprint ? saved?.summary : nil,
+                                   fingerprint: fingerprint, shown: Self.interval(of: day, in: timeZone),
+                                   timeZoneIdentifier: timeZone.identifier)
+        return TranscriptDaySnapshot(day: detail, transcripts: snapshots)
     }
 
     private func writeMarkdown(for day: String, using index: TranscriptIndex) throws {

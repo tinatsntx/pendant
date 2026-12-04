@@ -708,21 +708,22 @@ private func oneScanWorld(_ items: [String: DateInterval]) -> (FixedTranscriptSo
         #expect(pending.isHeld(key: "r:other"))
     }
 
-    /// Gemini round 4, 4: day holds are matched by the hours they cover. Turning the day off as listed
-    /// in Chicago drops the Chicago hold and keeps a hold for the same day name listed in Los Angeles.
+    /// Gemini round 4, 4, and Codex round 5, 2: day holds are matched by exact identity. Turning the day
+    /// off as listed in Chicago drops the Chicago hold and keeps a hold for the same day name listed in
+    /// Los Angeles.
     @Test func turningADayOffKeepsAHoldForTheSameNameInAnotherZone() {
         let pending = PendingPrivateMarks()
         let inChicago = PrivateDayMark(day: "2026-12-02", timeZone: "America/Chicago", shown: day("2026-12-02", in: chicago))
         let inLA = PrivateDayMark(day: "2026-12-02", timeZone: "America/Los_Angeles", shown: day("2026-12-02", in: losAngeles))
         pending.hold(PrivateMarkSet(dayMarks: [inChicago]), key: "d:chicago")
         pending.hold(PrivateMarkSet(dayMarks: [inLA]), key: "d:la")
-        pending.releaseDay("2026-12-02", covering: day("2026-12-02", in: chicago))
+        pending.releaseDay("2026-12-02", shown: day("2026-12-02", in: chicago), timeZone: "America/Chicago")
         #expect(pending.snapshot.dayMarks == [inLA])
         #expect(pending.snapshot.covers(day: "2026-12-02", shown: day("2026-12-02", in: losAngeles)))
         #expect(!pending.snapshot.covers(day: "2026-12-02", shown: day("2026-12-02", in: chicago)))
         // The library does the same for saved marks.
         var saved = PrivateMarkSet(dayMarks: [inChicago, inLA])
-        saved.unmarkDay("2026-12-02", covering: day("2026-12-02", in: losAngeles))
+        saved.unmarkDay("2026-12-02", shown: day("2026-12-02", in: losAngeles), timeZone: "America/Los_Angeles")
         #expect(saved.dayMarks == [inChicago])
     }
 
@@ -789,8 +790,8 @@ private func oneScanWorld(_ items: [String: DateInterval]) -> (FixedTranscriptSo
         let (library, support) = library()
         defer { try? FileManager.default.removeItem(at: support) }
         var switches = PrivateSwitches()
-        let inChicago = PrivateSwitches.Subject.day("2026-12-02", shown: day("2026-12-02", in: chicago))
-        let inLA = PrivateSwitches.Subject.day("2026-12-02", shown: day("2026-12-02", in: losAngeles))
+        let inChicago = PrivateSwitches.Subject.day("2026-12-02", shown: day("2026-12-02", in: chicago), timeZone: "America/Chicago")
+        let inLA = PrivateSwitches.Subject.day("2026-12-02", shown: day("2026-12-02", in: losAngeles), timeZone: "America/Los_Angeles")
         let change = switches.request(true, inChicago)
         let disk = try library.loadPrivateMarks()
         #expect(switches.isOn(inChicago, marks: disk))

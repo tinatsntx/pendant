@@ -59,9 +59,9 @@ public struct Transcript: Codable, Equatable, Sendable {
     /// list of days, so it holds silence before the first words and after the last, a passage that runs
     /// past midnight, gaps between pages, and any time zone. Keeper's Private days are judged against it.
     ///
-    /// Keeper's privacy check takes a recording's span from the audio archive and uses this only when
-    /// the archive cannot place the recording, widened then by an allowance for audio the transcript
-    /// does not know about (`RecordingCoverageResolver` in PendantModels).
+    /// Keeper's privacy check takes a recording's span from the audio archive's page clock. It uses
+    /// this span as well, and a transcript the archive cannot place counts as Private while any day is
+    /// marked (`StoredPrivacyMarks` in PendantModels).
     public var coveredSpan: DateInterval {
         var earliest = recordingStart
         var latest = recordingStart
@@ -90,17 +90,35 @@ public struct Transcript: Codable, Equatable, Sendable {
     }
 
     /// The archive audio this transcript was made from: `sourceAudio` when saved, else the recording ID's
-    /// start with the last page from `sourceRevision` (`first:last:pageCount`, as Keeper writes it) and
-    /// no end packet, so the whole last page counts. Nil when neither says where the audio ends.
+    /// start with the last page from `sourceRevision` (`first:last:pageCount`, as Keeper writes it, with
+    /// a page count that matches) and no end packet, so the whole last page counts. Nil when neither
+    /// says where the audio ends. Keeper's privacy check also checks saved audio against the ID and the
+    /// revision (`TranscriptSource.checked` in PendantModels), and treats a contradiction as unknown.
     public var knownSourceAudio: TranscriptAudioRange? {
         if let sourceAudio { return sourceAudio }
         let id = recordingID.split(separator: ":", omittingEmptySubsequences: false)
         guard id.count == 5, let session = UInt32(id[1]), let firstPage = UInt32(id[3]), let firstPacket = UInt32(id[4]),
               let revision = sourceRevision?.revision.split(separator: ":", omittingEmptySubsequences: false),
-              revision.count == 3, UInt32(revision[0]) == firstPage, let lastPage = UInt32(revision[1]), lastPage >= firstPage
+              revision.count == 3, UInt32(revision[0]) == firstPage, let lastPage = UInt32(revision[1]), lastPage >= firstPage,
+              let count = UInt32(revision[2]), UInt64(count) == UInt64(lastPage) - UInt64(firstPage) + 1
         else { return nil }
         return TranscriptAudioRange(device: String(id[0]), session: session, epoch: String(id[2]), firstPage: firstPage,
                                     firstPacket: firstPacket, lastPage: lastPage, endPacket: nil)
+    }
+
+    /// No audio offset beyond this is accepted, on save or on read: about three years.
+    public static let maximumOffset: TimeInterval = 100_000_000
+
+    /// Whether every segment's offsets are finite, from zero to `maximumOffset`, and end at or after
+    /// they start, and the recording's start and any wall-clock times are finite. A saved transcript
+    /// that fails this is refused on read as well as on save.
+    public var isWellFormed: Bool {
+        guard !recordingID.isEmpty, recordingStart.timeIntervalSinceReferenceDate.isFinite else { return false }
+        return segments.allSatisfy {
+            $0.startOffset.isFinite && $0.endOffset.isFinite && $0.startOffset >= 0 && $0.endOffset >= $0.startOffset
+                && $0.endOffset <= Self.maximumOffset && ($0.confidence?.isFinite ?? true)
+                && ($0.wallClockStart?.timeIntervalSinceReferenceDate.isFinite ?? true)
+        }
     }
 
     /// The segments a search hit's match covers, from the segment it starts in to the one it ends in.

@@ -36,18 +36,34 @@ public struct HandoffPassage: Sendable, Equatable {
     /// The passage's wall-clock start.
     public var date: Date
     public var text: String
+    /// What the saved transcript the text was read from says about its source, read in the same step
+    /// as the text, with that transcript's version. Nil when the reader has none: the check then judges
+    /// the recording by its ID alone.
+    public var source: TranscriptSource?
 
     /// The passage's wall-clock end: its start plus its length, or its start when the end is unknown.
     public var endDate: Date { date.addingTimeInterval(max(0, (endOffset ?? offset) - offset)) }
 
     public init(recordingID: String, recordingStart: Date, offset: TimeInterval, endOffset: TimeInterval? = nil,
-                date: Date, text: String) {
+                date: Date, text: String, source: TranscriptSource? = nil) {
         self.recordingID = recordingID
         self.recordingStart = recordingStart
         self.offset = offset
         self.endOffset = endOffset
         self.date = date
         self.text = text
+        self.source = source
+    }
+
+    /// Whether the passage's times can be shown and checked: finite offsets from zero to
+    /// `HandoffComposer.maximumOffset`, an end at or after the start, and finite dates. A passage that
+    /// fails this is left out, never quoted with a time Keeper cannot write.
+    public var isWellFormed: Bool {
+        func valid(_ seconds: TimeInterval) -> Bool {
+            seconds.isFinite && seconds >= 0 && seconds <= HandoffComposer.maximumOffset
+        }
+        return valid(offset) && (endOffset.map { valid($0) && $0 >= offset } ?? true)
+            && date.timeIntervalSinceReferenceDate.isFinite && recordingStart.timeIntervalSinceReferenceDate.isFinite
     }
 }
 
@@ -56,12 +72,22 @@ public struct HandoffNote: Sendable, Equatable {
     public var day: String
     public var text: String
     public var sources: Set<String>
+    /// Each source's snapshot (`HandoffPassage.source`), read in the same step as the note.
+    public var snapshots: [String: TranscriptSource]
 
-    public init(day: String, text: String, sources: Set<String>) {
+    public init(day: String, text: String, sources: Set<String>, snapshots: [String: TranscriptSource] = [:]) {
         self.day = day
         self.text = text
         self.sources = sources
+        self.snapshots = snapshots
     }
+}
+
+/// The current version of saved transcripts (`TranscriptSource.version`), read in one step, so a
+/// hand-off can check at release that the transcripts it quotes have not changed since they were read.
+public protocol TranscriptVersionReading: Sendable {
+    /// Each recording's saved transcript version. A recording without a readable transcript is absent.
+    func versions(of recordingIDs: Set<String>) async -> [String: String]
 }
 
 public struct HandoffLimits: Sendable, Equatable {
@@ -97,6 +123,12 @@ public struct HandoffPayload: Sendable, Equatable {
     /// the text is released, a mark may have changed, so the text is not released
     /// (`HandoffComposer.release`).
     public var revision: UInt64
+    /// The snapshot each included recording was judged by: its source and transcript version, read
+    /// with the text. Release judges these again and checks the versions have not moved.
+    public var snapshots: [String: TranscriptSource] = [:]
+    /// The archive index's generation when composed, when a day mark made the judgement depend on the
+    /// archive; nil otherwise. Release is refused if it has moved.
+    public var archiveGeneration: UInt64?
 }
 
 public enum HandoffRefusal: Error, Sendable, Equatable {
@@ -106,8 +138,9 @@ public enum HandoffRefusal: Error, Sendable, Equatable {
     case everythingPrivate(leftOut: Int)
     /// The first item alone is larger than the size cap.
     case tooLarge
-    /// A Private mark or a recording's transcript changed after the text was composed, so it may now
-    /// hold Private text. It was not released.
+    /// A Private mark, a recording's transcript or the archive changed after the text was composed, so
+    /// it may now hold Private text. It was not released. (The hand-off counterpart of the gate's
+    /// `policyChanged`: compose again and retry.)
     case stale
     /// The marks cannot judge recordings now, such as while Keeper is still checking new recordings
     /// against the Private days (`PrivacyMarks.unavailable`). Nothing was composed or released.
@@ -129,19 +162,38 @@ public enum HandoffRefusal: Error, Sendable, Equatable {
 /// Builds hand-off text: an optional question, then each recording's passages under a header with
 /// its date, time and Keeper recording ID, and each passage with its time and audio offset. Every
 /// passage and note passes the shared source check first, so Private text never appears.
+///
+/// The text and every fact used to judge it come from one read: each passage carries the snapshot of
+/// the transcript it was read from (`HandoffPassage.source`), and the check judges those snapshots,
+/// never a transcript looked up again by ID. Release refuses the payload if anything it depended on
+/// changed: the marks' revision, the archive's generation (while a day is marked), or any quoted
+/// transcript's version (`versions`).
 public struct HandoffComposer: Sendable {
     public var marks: any PrivacyMarks
     public var revision: @Sendable () -> UInt64
     public var timeZone: TimeZone
     public var limits: HandoffLimits
+    /// The archive index's generation (`ArchivePageIndex.generation`), which moves synchronously
+    /// whenever the archive commits a page.
+    public var archiveGeneration: @Sendable () -> UInt64
+    /// Reads transcript versions at release. When set, every included recording must have a snapshot
+    /// whose version is still current.
+    public var versions: (any TranscriptVersionReading)?
 
     public init(marks: any PrivacyMarks, revision: @escaping @Sendable () -> UInt64 = { 0 },
-                timeZone: TimeZone = .current, limits: HandoffLimits = .standard) {
+                timeZone: TimeZone = .current, limits: HandoffLimits = .standard,
+                archiveGeneration: @escaping @Sendable () -> UInt64 = { 0 },
+                versions: (any TranscriptVersionReading)? = nil) {
         self.marks = marks
         self.revision = revision
         self.timeZone = timeZone
         self.limits = limits
+        self.archiveGeneration = archiveGeneration
+        self.versions = versions
     }
+
+    /// No audio offset beyond this is quoted: about three years, as `Transcript.maximumOffset`.
+    public static let maximumOffset: TimeInterval = 100_000_000
 
     private enum Item: Sendable {
         case passage(HandoffPassage)
@@ -149,16 +201,26 @@ public struct HandoffComposer: Sendable {
     }
 
     public func compose(question: String?, passages: [HandoffPassage], notes: [HandoffNote] = []) async throws(HandoffRefusal) -> HandoffPayload {
-        // Read first: a mark change while the marks are read leaves the payload stale, never current.
+        // Read first: a mark or archive change while the marks are read leaves the payload stale, never
+        // current.
         let revision = revision()
+        let generation = archiveGeneration()
         if let reason = await marks.unavailable() { throw .unavailable(reason) }
-        let usable = Self.distinct(passages.filter { !Self.flatten($0.text).isEmpty })
+        let readable = passages.filter { !Self.flatten($0.text).isEmpty }
+        let usable = Self.distinct(readable.filter(\.isWellFormed))
+        let malformed = readable.count - readable.filter(\.isWellFormed).count
         let usableNotes = notes.filter { !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
-        guard !usable.isEmpty || !usableNotes.isEmpty else { throw .nothingSelected }
+        guard !usable.isEmpty || !usableNotes.isEmpty else {
+            if malformed > 0 { throw .everythingPrivate(leftOut: malformed) }
+            throw .nothingSelected
+        }
+        let snapshots = try Self.snapshots(usable, usableNotes)
+        let useSnapshots = versions != nil || !snapshots.isEmpty
         var items: [SourcedItem<Item>] = usable.map { SourcedItem(sources: [$0.recordingID], value: .passage($0)) }
         items += usableNotes.map { SourcedItem(sources: $0.sources, value: .note($0)) }
-        let checked = await SourceCheck.filter(items, marks: marks)
-        guard !checked.allowed.isEmpty else { throw .everythingPrivate(leftOut: checked.leftOut) }
+        let checked = await SourceCheck.filter(items, marks: marks, snapshots: useSnapshots ? snapshots : nil)
+        let dependsOnArchive = await marks.dependsOnArchive()
+        guard !checked.allowed.isEmpty else { throw .everythingPrivate(leftOut: checked.leftOut + malformed) }
 
         var allowedPassages: [HandoffPassage] = []
         var allowedNotes: [HandoffNote] = []
@@ -192,23 +254,66 @@ public struct HandoffComposer: Sendable {
                                         limit: layout.limitHit ?? .words))
         }
         let text = layout.chunks.joined()
-        return HandoffPayload(text: text, wordCount: Self.wordCount(text), characterCount: text.count,
-                              passageCount: layout.included, sourceRecordingIDs: layout.sources,
-                              leftOutPrivate: checked.leftOut, truncatedPassages: layout.truncatedItems, revision: revision)
+        var payload = HandoffPayload(text: text, wordCount: Self.wordCount(text), characterCount: text.count,
+                                     passageCount: layout.included, sourceRecordingIDs: layout.sources,
+                                     leftOutPrivate: checked.leftOut + malformed, truncatedPassages: layout.truncatedItems,
+                                     revision: revision)
+        if useSnapshots { payload.snapshots = snapshots.filter { layout.sources.contains($0.key) } }
+        payload.archiveGeneration = dependsOnArchive ? generation : nil
+        return payload
     }
 
-    /// Whether a payload may still leave now: the settings revision it was composed under is still
-    /// current, and none of its recordings is Private under the marks and the transcripts as they
-    /// stand now. A recording can become Private without the revision moving, when automatic
-    /// transcription adds a passage on a marked day, so the sources are checked again as well. Call it
-    /// at the moment the text is released: just before the share sheet opens, or just before a
-    /// Shortcuts action returns.
+    /// Every snapshot the passages and notes carry, by recording. Two different snapshots of one
+    /// recording mean its transcript changed while it was read, so the read is stale.
+    static func snapshots(_ passages: [HandoffPassage], _ notes: [HandoffNote]) throws(HandoffRefusal) -> [String: TranscriptSource] {
+        var result: [String: TranscriptSource] = [:]
+        func add(_ id: String, _ source: TranscriptSource) throws(HandoffRefusal) {
+            if let earlier = result[id], earlier != source { throw .stale }
+            result[id] = source
+        }
+        for passage in passages {
+            if let source = passage.source { try add(passage.recordingID, source) }
+        }
+        for note in notes {
+            for (id, source) in note.snapshots { try add(id, source) }
+        }
+        return result
+    }
+
+    /// Whether nothing the payload depended on has moved since it was composed, checked synchronously:
+    /// the marks' revision and, while a day was marked, the archive's generation. Call it right before
+    /// handing the text to the system (the share sheet, the pasteboard) or returning it from a Shortcut,
+    /// with no suspension in between.
+    public func isCurrent(_ payload: HandoffPayload) -> Bool {
+        guard revision() == payload.revision else { return false }
+        guard let composedAt = payload.archiveGeneration else { return true }
+        return archiveGeneration() == composedAt
+    }
+
+    /// Whether a payload may still leave now: nothing it depended on has moved (`isCurrent`), none of
+    /// its recordings is Private under the marks as they stand now, judged on the snapshots the text
+    /// was read with, and every quoted transcript is still the version read, checked in one call.
+    /// A recording can become Private without the revision moving, when automatic transcription adds a
+    /// passage on a marked day, so the sources are judged again and the versions compared. Call it at
+    /// the moment the text is released: just before the share sheet opens, or just before a Shortcuts
+    /// action returns, and then `isCurrent` with no suspension before the text is handed over.
     public func isReleasable(_ payload: HandoffPayload) async -> Bool {
-        guard revision() == payload.revision, !payload.sourceRecordingIDs.isEmpty else { return false }
+        guard isCurrent(payload), !payload.sourceRecordingIDs.isEmpty else { return false }
         guard await marks.unavailable() == nil else { return false }
-        let privateIDs = await marks.privateRecordings(among: payload.sourceRecordingIDs)
-        // A mark changed while they were read leaves the answer unreliable.
-        return privateIDs.isEmpty && revision() == payload.revision
+        let ids = payload.sourceRecordingIDs
+        let useSnapshots = versions != nil || !payload.snapshots.isEmpty
+        let privateIDs = useSnapshots
+            ? await marks.privateRecordings(among: ids, snapshots: payload.snapshots)
+            : await marks.privateRecordings(among: ids)
+        guard privateIDs.isEmpty else { return false }
+        if let versions {
+            let current = await versions.versions(of: ids)
+            for id in ids {
+                guard let read = payload.snapshots[id]?.version, current[id] == read else { return false }
+            }
+        }
+        // A mark or the archive changed while they were read leaves the answer unreliable.
+        return isCurrent(payload)
     }
 
     /// The payload's text, if it may still leave now (`isReleasable`); otherwise throws `.stale`.
@@ -415,8 +520,11 @@ public struct HandoffComposer: Sendable {
         }
     }
 
+    /// An audio offset as minutes and seconds, or hours, minutes and seconds. Never traps: an offset
+    /// that is not finite or is out of range (which `compose` leaves out) is written as "0:00".
     static func offset(_ seconds: TimeInterval) -> String {
-        let total = max(0, Int(seconds.rounded(.down)))
+        let clamped = seconds.isFinite ? min(max(0, seconds), maximumOffset) : 0
+        let total = Int(exactly: clamped.rounded(.down)) ?? 0
         let hours = total / 3600, minutes = total / 60 % 60, rest = total % 60
         func two(_ value: Int) -> String { value < 10 ? "0\(value)" : "\(value)" }
         return hours > 0 ? "\(hours):\(two(minutes)):\(two(rest))" : "\(minutes):\(two(rest))"

@@ -51,12 +51,23 @@ public struct PrivateDayMark: Codable, Sendable, Hashable {
         return DateInterval(start: utc.start.addingTimeInterval(-widestOffset), end: utc.end.addingTimeInterval(widestOffset))
     }
 
-    /// The listed interval, if this mark has a zone and an interval that is usable.
+    /// The listed interval: the stored one, only when it is exactly the day in the mark's zone, from
+    /// its first instant to the next day's (23, 24 or 25 hours across a clock change). Nil for a mark
+    /// without an interval, and for a zone this iPhone does not know (such a mark covers every zone).
     public var shown: DateInterval? {
-        guard timeZone != nil, let start, let end, start.timeIntervalSinceReferenceDate.isFinite,
-              end.timeIntervalSinceReferenceDate.isFinite, end > start, end.timeIntervalSince(start) <= Self.longestDay,
-              let every = Self.everyZone(day), start >= every.start, end <= every.end else { return nil }
-        return DateInterval(start: start, end: end)
+        guard let identifier = timeZone, let zone = TimeZone(identifier: identifier), let start, let end,
+              let listed = Self.interval(of: day, in: zone), listed.start == start, listed.end == end else { return nil }
+        return listed
+    }
+
+    /// For a zone this iPhone does not know, whether the stored interval could be the date listed in
+    /// some zone: 22.5 to 25.5 hours, on quarter-hour boundaries, inside every zone's version of the date.
+    private var plausibleInUnknownZone: Bool {
+        guard let start, let end, let every = Self.everyZone(day) else { return false }
+        let length = end.timeIntervalSince(start)
+        func onQuarterHour(_ date: Date) -> Bool { date.timeIntervalSince1970.truncatingRemainder(dividingBy: 900) == 0 }
+        return length >= 22.5 * 3600 && length <= 25.5 * 3600 && start >= every.start && end <= every.end
+            && onQuarterHour(start) && onQuarterHour(end)
     }
 
     /// The stretch of time this mark covers. It depends only on what is stored: the listed interval,
@@ -64,19 +75,24 @@ public struct PrivateDayMark: Codable, Sendable, Hashable {
     /// be read, which callers treat as covering everything.
     public var covered: DateInterval? {
         if let shown { return shown }
-        if let identifier = timeZone, let zone = TimeZone(identifier: identifier), let day = Self.interval(of: day, in: zone) {
+        if start == nil, end == nil, let identifier = timeZone, let zone = TimeZone(identifier: identifier),
+           let day = Self.interval(of: day, in: zone) {
             return day
         }
         return Self.everyZone(day)
     }
 
-    /// Whether the stored interval, if any, is well formed: both ends or neither, a usable interval,
-    /// and only on a mark with a zone.
+    /// Whether the stored interval, if any, is well formed: both ends or neither, only on a mark with
+    /// a zone, and exactly the listed day in that zone (a damaged file holding, say, one second of the
+    /// day is refused, never trusted to protect less). For a zone this iPhone does not know, the
+    /// interval must be plausible (`plausibleInUnknownZone`), and the mark covers every zone anyway.
     var hasValidInterval: Bool {
         switch (start, end) {
-        case (nil, nil): true
-        case (.some, .some): timeZone != nil && shown != nil
-        default: false
+        case (nil, nil): return true
+        case (.some, .some):
+            guard let identifier = timeZone else { return false }
+            return TimeZone(identifier: identifier) == nil ? plausibleInUnknownZone : shown != nil
+        default: return false
         }
     }
 
@@ -177,6 +193,24 @@ public struct RecordingRange: Codable, Hashable, Sendable {
     public var throughEndOfSession: RecordingRange {
         RecordingRange(device: device, session: session, epoch: epoch, start: start,
                        end: PagePosition(page: .max, packet: PagePosition.endOfPage))
+    }
+
+    /// Whether the range runs to the end of its session: an older mark saved without its last page.
+    public var reachesEndOfSession: Bool {
+        end == PagePosition(page: .max, packet: PagePosition.endOfPage)
+    }
+
+    /// A recording's audio in the archive: from its first position to just after its last packet, or,
+    /// when the recording holds the rest of its last page (no later recording starts on that page), to
+    /// the end of that page. Ending at the page's end, not at its packet count, keeps the marks of
+    /// recordings regrouped on page boundaries exact, so turning off the recordings a mark covered
+    /// leaves nothing behind. Nil when the result is empty or names something Keeper cannot mark.
+    public static func recording(device: String, session: UInt32, epoch: String, firstPage: UInt32, firstPacket: UInt32,
+                                 lastPage: UInt32, endPacket: UInt32, ownsRestOfLastPage: Bool) -> RecordingRange? {
+        let end = PagePosition(page: lastPage, packet: ownsRestOfLastPage ? PagePosition.endOfPage : endPacket)
+        let range = RecordingRange(device: device, session: session, epoch: epoch,
+                                   start: PagePosition(page: firstPage, packet: firstPacket), end: end)
+        return range.isValid ? range : nil
     }
 
     /// The first and last pages holding any of this range's audio.
@@ -282,8 +316,17 @@ public struct PrivateMarkSet: Sendable, Equatable {
     }
 
     /// Removes exactly this audio from every recording mark; the rest stays marked, a shared page included.
-    public mutating func unmark(_ range: RecordingRange) {
-        recordingRanges = RecordingRange.merged(recordingRanges.flatMap { $0.subtracting(range) })
+    ///
+    /// `endingSession` is true when `range` is the last recording Keeper lists in its session. Then a
+    /// mark left running to the end of the session from this recording's start or later (an older mark
+    /// saved without its last page) goes too: it covers no recording the owner can see, so no switch
+    /// could ever turn it off. Audio before this recording stays marked.
+    public mutating func unmark(_ range: RecordingRange, endingSession: Bool = false) {
+        var rest = recordingRanges.flatMap { $0.subtracting(range) }
+        if endingSession {
+            rest.removeAll { $0.sameScope(range) && $0.reachesEndOfSession && $0.start >= range.start }
+        }
+        recordingRanges = RecordingRange.merged(rest)
     }
 
     /// Whether this set already holds every mark of `other`: each day mark, and all of each range.
@@ -298,10 +341,32 @@ public struct PrivateMarkSet: Sendable, Equatable {
         dayMarks.contains { Self.mark($0, onDay: day, covers: shown) }
     }
 
-    /// Removes the marks on a day name that cover the day as listed (`shown`): the marks that make its
-    /// switch show on. Marks on the same name made as listed in another zone stay.
+    /// Whether the day as listed (`day` in `timeZone`, grouped by `shown`) has a mark of its own: the
+    /// mark made from exactly that listing, or an older mark on that name with no interval in that zone
+    /// or in none. This is what its switch shows and what turning it off removes. A mark made as listed
+    /// in another zone is never its own, even when it covers these hours (London's 25-hour Oct 25
+    /// contains Reykjavík's).
+    public func owns(day: String, shown: DateInterval, timeZone: String) -> Bool {
+        dayMarks.contains { Self.mark($0, owns: day, shown: shown, timeZone: timeZone) }
+    }
+
+    /// Removes the day as listed's own marks (`owns`), by exact identity, never by containment, so a
+    /// longer or overlapping mark made as listed in another zone stays.
+    public mutating func unmarkDay(_ day: String, shown: DateInterval, timeZone: String) {
+        dayMarks = dayMarks.filter { !Self.mark($0, owns: day, shown: shown, timeZone: timeZone) }
+    }
+
+    /// Removes the marks on a day name stored with exactly this interval, in whatever zone. A mark with
+    /// another interval stays, even one that contains it. Kept for callers that have no zone; the app
+    /// uses `unmarkDay(_:shown:timeZone:)`.
     public mutating func unmarkDay(_ day: String, covering shown: DateInterval) {
-        dayMarks = dayMarks.filter { !Self.mark($0, onDay: day, covers: shown) }
+        dayMarks = dayMarks.filter { !($0.day == day && $0.start == shown.start && $0.end == shown.end) }
+    }
+
+    static func mark(_ mark: PrivateDayMark, owns day: String, shown: DateInterval, timeZone: String) -> Bool {
+        guard mark.day == day else { return false }
+        if mark.start == nil, mark.end == nil { return mark.timeZone == nil || mark.timeZone == timeZone }
+        return mark.timeZone == timeZone && mark.start == shown.start && mark.end == shown.end
     }
 
     static func mark(_ mark: PrivateDayMark, onDay day: String, covers shown: DateInterval) -> Bool {
@@ -369,25 +434,89 @@ public struct PrivateMarkSet: Sendable, Equatable {
     }
 }
 
-/// What a saved transcript says about its source: the archive audio it was made from
-/// (`Transcript.knownSourceAudio`) and the span of its own times (`Transcript.coveredSpan`).
+/// What a saved transcript says about its source, read in the same step as its text: the archive
+/// audio it was made from, the span of its own times (`Transcript.coveredSpan`), and the version of
+/// the saved transcript it came from, so a hand-off can check at release that the words it quotes are
+/// still the ones judged (`HandoffComposer.release`).
 public struct TranscriptSource: Sendable, Equatable {
     /// The audio the transcript was made from. When `endKnown` is false, only its start is known.
     public var range: RecordingRange
-    /// False for a transcript saved without its last page. Such a transcript counts as covering
-    /// everything after its start in its session.
+    /// False for a transcript whose end is not known or whose saved provenance contradicts itself.
+    /// Such a transcript counts as covering everything after its start in its session.
     public var endKnown: Bool
     public var span: DateInterval?
+    /// The saved transcript's version (a digest of its saved file). Nil when not read from a file.
+    public var version: String?
 
-    public init(range: RecordingRange, endKnown: Bool, span: DateInterval?) {
+    public init(range: RecordingRange, endKnown: Bool, span: DateInterval?, version: String? = nil) {
         self.range = range
         self.endKnown = endKnown
         self.span = span
+        self.version = version
     }
 
     /// What the ID alone says, for a transcript that cannot be read: its start, end unknown.
     public static func unknown(_ id: String) -> TranscriptSource? {
         RecordingRange(recordingID: id).map { TranscriptSource(range: $0, endKnown: false, span: nil) }
+    }
+
+    /// A transcript's saved archive audio (`Transcript.sourceAudio`).
+    public struct SavedAudio: Sendable, Equatable {
+        public var device: String
+        public var session: UInt32
+        public var epoch: String
+        public var firstPage: UInt32
+        public var firstPacket: UInt32
+        public var lastPage: UInt32
+        public var endPacket: UInt32?
+
+        public init(device: String, session: UInt32, epoch: String, firstPage: UInt32, firstPacket: UInt32,
+                    lastPage: UInt32, endPacket: UInt32?) {
+            self.device = device
+            self.session = session
+            self.epoch = epoch
+            self.firstPage = firstPage
+            self.firstPacket = firstPacket
+            self.lastPage = lastPage
+            self.endPacket = endPacket
+        }
+    }
+
+    /// What a saved transcript's provenance says, checked against its ID: `audio` is its saved archive
+    /// audio, `revision` its source revision (`first:last:pageCount`, as Keeper writes it). Saved audio
+    /// must name the ID's device, session, epoch and start position; a revision must start at the ID's
+    /// page, end at or after it, count exactly its pages, and agree with saved audio when both are
+    /// there. Anything contradictory counts as unknown (end unknown, so wider), never as the narrower
+    /// claim. Nil for an ID that is not a Keeper recording ID.
+    public static func checked(recordingID id: String, audio: SavedAudio?, revision: String?, span: DateInterval?,
+                               version: String?) -> TranscriptSource? {
+        guard let start = RecordingRange(recordingID: id) else { return nil }
+        let unknown = TranscriptSource(range: start, endKnown: false, span: span, version: version)
+        var lastFromRevision: UInt32?
+        if let revision {
+            let parts = revision.split(separator: ":", omittingEmptySubsequences: false)
+            func number(_ part: Substring) -> UInt32? {
+                guard !part.isEmpty, part.utf8.allSatisfy({ (48...57).contains($0) }), let value = UInt32(part),
+                      String(value) == part else { return nil }
+                return value
+            }
+            guard parts.count == 3, let first = number(parts[0]), let last = number(parts[1]), let count = number(parts[2]),
+                  first == start.start.page, last >= first, UInt64(count) == UInt64(last) - UInt64(first) + 1 else { return unknown }
+            lastFromRevision = last
+        }
+        if let audio {
+            guard audio.device == start.device, audio.session == start.session, audio.epoch == start.epoch,
+                  start.start.page == audio.firstPage, start.start.packet == audio.firstPacket,
+                  audio.lastPage >= audio.firstPage, lastFromRevision.map({ $0 == audio.lastPage }) ?? true else { return unknown }
+            let range = RecordingRange(device: audio.device, session: audio.session, epoch: audio.epoch, start: start.start,
+                                       end: PagePosition(page: audio.lastPage, packet: audio.endPacket ?? PagePosition.endOfPage))
+            guard range.isValid else { return unknown }
+            return TranscriptSource(range: range, endKnown: true, span: span, version: version)
+        }
+        guard let last = lastFromRevision else { return unknown }
+        let range = RecordingRange(device: start.device, session: start.session, epoch: start.epoch, start: start.start,
+                                   end: PagePosition(page: last, packet: PagePosition.endOfPage))
+        return range.isValid ? TranscriptSource(range: range, endKnown: true, span: span, version: version) : unknown
     }
 }
 
@@ -438,9 +567,10 @@ public struct ArchivePageClock: Sendable {
         for key in byScope.keys { byScope[key]?.sort { $0.page < $1.page } }
     }
 
-    /// The span of every page holding audio of `range`, from the earliest start to the latest end. Nil unless the run's
-    /// first and last pages are both in the archive: a transcript's pages were all present when it was
-    /// made, so a missing end page means this scan cannot place it.
+    /// The span of every page holding audio of `range`, from the earliest start to the latest end. Nil
+    /// unless every page from its first to its last is in this scan: a page that could not be read is
+    /// unknown time, so the range's coverage is unknown (and the transcript Private while a day is
+    /// marked). A page listed twice, as when a recording is split mid-page, counts once with both spans.
     public func span(of range: RecordingRange) -> DateInterval? {
         let first = range.firstPage
         let last = range.lastPage
@@ -454,15 +584,17 @@ public struct ArchivePageClock: Sendable {
         guard low < entries.count, entries[low].page == first else { return nil }
         var start = entries[low].span.start
         var end = entries[low].span.end
-        var lastSeen = entries[low].page
+        var expected = UInt64(first)
         var index = low
         while index < entries.count, entries[index].page <= last {
+            let page = UInt64(entries[index].page)
+            if page > expected { return nil }
+            if page == expected { expected += 1 }
             start = min(start, entries[index].span.start)
             end = max(end, entries[index].span.end)
-            lastSeen = entries[index].page
             index += 1
         }
-        guard lastSeen == last else { return nil }
+        guard expected == UInt64(last) + 1 else { return nil }
         return DateInterval(start: start, end: end)
     }
 }
@@ -486,14 +618,27 @@ public final class ArchivePageIndex: @unchecked Sendable {
     private var published: (scan: Scan, clock: ArchivePageClock)?
     /// Scans numbered up to here may no longer publish: a scan at least this new failed.
     private var failedThrough: UInt64 = 0
+    /// The archive's own change counter, which the archive moves synchronously each time it commits
+    /// a page (`KeeperArchive.privacyGeneration`), before any screen or consumer hears of it.
+    private let archiveGeneration: @Sendable () -> UInt64
 
-    public init() {}
+    public init(archiveGeneration: @escaping @Sendable () -> UInt64 = { 0 }) {
+        self.archiveGeneration = archiveGeneration
+    }
+
+    /// Every change known: those reported here (`archiveDidChange`) and the archive's own. A hand-off
+    /// records it when composed and is refused at release if it moved (`HandoffComposer`).
+    public var generation: UInt64 {
+        let own = archiveGeneration()
+        return lock.withLock { changes &+ own }
+    }
 
     /// Call before a scan reads the archive.
     public func beginScan() -> Scan {
-        lock.withLock {
+        let own = archiveGeneration()
+        return lock.withLock {
             scans += 1
-            return Scan(generation: scans, changes: changes)
+            return Scan(generation: scans, changes: changes &+ own)
         }
     }
 
@@ -525,10 +670,64 @@ public final class ArchivePageIndex: @unchecked Sendable {
 
     /// The clock, if a scan has published and the archive has not changed since that scan started.
     public var current: ArchivePageClock? {
-        lock.withLock {
-            guard let published, published.scan.changes == changes else { return nil }
+        let own = archiveGeneration()
+        return lock.withLock {
+            guard let published, published.scan.changes == changes &+ own else { return nil }
             return published.clock
         }
+    }
+}
+
+/// Brings the archive index up to date before a hand-off or a Shortcut is judged while a day is
+/// marked, as on a cold launch, when a Shortcut can run before the archive has opened: waits up to
+/// `timeout` for the archive to open (`open`), then scans (`scan`). Refuses only when the archive does
+/// not open in time, the scan fails, or the scan leaves the index not current (a locked iPhone).
+public enum PrivacyIndexRefresh {
+    public enum Outcome: Sendable, Equatable {
+        /// The index was already current.
+        case current
+        /// A scan made it current.
+        case refreshed
+        /// The archive did not open in time.
+        case timedOut
+        /// The archive could not be opened, or the scan left the index not current.
+        case failed
+    }
+
+    public static func ensure(index: ArchivePageIndex, timeout: Duration,
+                              open: @escaping @Sendable () async throws -> Void,
+                              scan: @escaping @Sendable () async -> Void) async -> Outcome {
+        guard index.current == nil else { return .current }
+        enum Opened: Sendable { case opened, failed, timedOut }
+        let opened = await withTaskGroup(of: Opened.self) { group in
+            group.addTask {
+                do {
+                    try await open()
+                    return .opened
+                } catch {
+                    return .failed
+                }
+            }
+            group.addTask {
+                do {
+                    try await Task.sleep(for: timeout)
+                    return .timedOut
+                } catch {
+                    return .failed
+                }
+            }
+            let first = await group.next() ?? .failed
+            group.cancelAll()
+            return first
+        }
+        switch opened {
+        case .timedOut: return .timedOut
+        case .failed: return .failed
+        case .opened: break
+        }
+        if index.current != nil { return .current }
+        await scan()
+        return index.current != nil ? .refreshed : .failed
     }
 }
 
@@ -560,14 +759,41 @@ public struct StoredPrivacyMarks: PrivacyMarks {
         self.pending = pending
     }
 
+    /// The check with each transcript's source looked up by its ID, for the outbound gate.
     public func privateRecordings(among ids: Set<String>) async -> Set<String> {
+        await judge(ids) { await transcripts.sources(of: $0) }
+    }
+
+    /// The check on sources read in the same step as the text being judged (hand-offs and Shortcuts):
+    /// no transcript is looked up again. A recording without a snapshot is judged by its ID alone, end
+    /// unknown, so it is Private while any mark is in its session or any day is marked.
+    public func privateRecordings(among ids: Set<String>, snapshots: [String: TranscriptSource]) async -> Set<String> {
+        await judge(ids) { valid in snapshots.filter { valid.contains($0.key) } }
+    }
+
+    private func judge(_ ids: Set<String>,
+                       sources: (Set<String>) async -> [String: TranscriptSource]) async -> Set<String> {
         let invalid = ids.filter { !PrivateMarkSet.isRecordingID($0) }
         guard var marks = try? library.loadPrivateMarks() else { return ids }
         marks.formUnion(pending.snapshot)
         let valid = ids.subtracting(invalid)
         guard !marks.isEmpty, !valid.isEmpty else { return invalid }
-        let sources = await transcripts.sources(of: valid)
-        return Self.privateRecordings(among: valid, marks: marks, sources: sources, clock: archive.current).union(invalid)
+        let read = await sources(valid)
+        return Self.privateRecordings(among: valid, marks: marks, sources: read, clock: archive.current).union(invalid)
+    }
+
+    /// The archive index's generation (`ArchivePageIndex.generation`), which a hand-off records when it
+    /// is composed and checks again right before its text leaves.
+    public var archiveGeneration: @Sendable () -> UInt64 {
+        { [archive] in archive.generation }
+    }
+
+    /// True while any day is marked (or the marks cannot be read): the check then reads the archive's
+    /// page clock, so an archive change can change the answer.
+    public func dependsOnArchive() async -> Bool {
+        guard var marks = try? library.loadPrivateMarks() else { return true }
+        marks.formUnion(pending.snapshot)
+        return !marks.dayMarks.isEmpty
     }
 
     public func unavailable() async -> String? {
@@ -661,14 +887,15 @@ public final class PendingPrivateMarks: @unchecked Sendable {
         }
     }
 
-    /// Drops every held mark on a day name that covers the day as listed (`shown`): the owner turned
-    /// that listing's switch off. Holds for the same name listed in another zone stay.
-    public func releaseDay(_ day: String, covering shown: DateInterval) {
+    /// Drops the held marks that are the day as listed's own (`PrivateMarkSet.owns`), by exact
+    /// identity: the owner turned that listing's switch off. Holds for the same name listed in another
+    /// zone stay, even when they cover these hours.
+    public func releaseDay(_ day: String, shown: DateInterval, timeZone: String) {
         lock.withLock {
             var changed = false
-            for (key, held) in entries where held.covers(day: day, shown: shown) {
+            for (key, held) in entries where held.owns(day: day, shown: shown, timeZone: timeZone) {
                 var kept = held
-                kept.unmarkDay(day, covering: shown)
+                kept.unmarkDay(day, shown: shown, timeZone: timeZone)
                 entries[key] = kept.isEmpty ? nil : kept
                 changed = true
             }
@@ -744,11 +971,23 @@ public enum SourceCheck {
     /// An item is left out when it has no source, when any source is Private, or when any source is
     /// not a recording ID Keeper could mark (`PrivateMarkSet.isRecordingID`). Such an ID could never
     /// be marked, so it is treated as Private.
-    public static func filter<Value: Sendable>(_ items: [SourcedItem<Value>], marks: any PrivacyMarks) async -> Result<Value> {
+    ///
+    /// `snapshots`, when given, are the sources read in the same step as the items' text, and the marks
+    /// judge only those (`PrivacyMarks.privateRecordings(among:snapshots:)`); without them, each
+    /// recording's source is looked up by its ID.
+    public static func filter<Value: Sendable>(_ items: [SourcedItem<Value>], marks: any PrivacyMarks,
+                                               snapshots: [String: TranscriptSource]? = nil) async -> Result<Value> {
         let everySource = items.reduce(into: Set<String>()) { $0.formUnion($1.sources) }
         let invalid = everySource.filter { !PrivateMarkSet.isRecordingID($0) }
         let valid = everySource.subtracting(invalid)
-        let privateIDs = (valid.isEmpty ? [] : await marks.privateRecordings(among: valid)).union(invalid)
+        var privateIDs = invalid
+        if !valid.isEmpty {
+            if let snapshots {
+                privateIDs.formUnion(await marks.privateRecordings(among: valid, snapshots: snapshots))
+            } else {
+                privateIDs.formUnion(await marks.privateRecordings(among: valid))
+            }
+        }
         var allowed: [SourcedItem<Value>] = []
         var leftOut = 0
         for item in items {

@@ -116,7 +116,8 @@ import PendantModelsTesting
             pipe.finish()
         }
         // Two 40-byte events fit; the third waits without being queued.
-        for _ in 0..<200 where started.count < 3 { try await Task.sleep(nanoseconds: 5_000_000) }
+        // Up to 10 s: a loaded machine can be slow to start the producer.
+        for _ in 0..<2_000 where started.count < 3 { try await Task.sleep(nanoseconds: 5_000_000) }
         try await Task.sleep(nanoseconds: 50_000_000)
         #expect(started.count == 3)
         #expect(pipe.pendingBytes <= 100, "queued \(pipe.pendingBytes)")

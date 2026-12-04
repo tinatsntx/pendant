@@ -5,6 +5,8 @@ import Foundation
 public struct TranscriptSearchMatch: Sendable {
     public let transcript: Transcript
     public let segments: [TranscriptSegment]
+    /// The version of the saved transcript the segments were read from (`TranscriptSnapshot.version`).
+    public let version: String
 }
 
 public struct TranscriptSearchHit: Equatable, Sendable {

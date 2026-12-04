@@ -54,6 +54,8 @@ final class KeeperAppDelegate: NSObject, UIApplicationDelegate {
                      didFinishLaunchingWithOptions options: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
         engine.onArchiveNeedsScheduling = automation.schedule(in:)
         services.register(engine: engine, automation: automation)
+        // A Shortcut can run while Keeper is still opening its archive after a cold launch.
+        KeeperMedia.opener = { [automation, engine] in try await automation.openMedia(engine: engine) }
         if options?[.bluetoothCentrals] != nil { radio.openForRestoration() }
         engine.launch()
         return true

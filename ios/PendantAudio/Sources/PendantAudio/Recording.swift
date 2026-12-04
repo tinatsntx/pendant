@@ -26,6 +26,9 @@ public struct Recording: Identifiable, Sendable {
     /// The packet just after the recording's last one, on its last page. A recording split mid-page
     /// shares that page with the next one, which starts at this packet.
     public var endPacket: Int { slices[slices.count - 1].packets.upperBound }
+    /// Whether the recording holds the rest of its last page: no later recording starts on that page.
+    /// False only for a recording split mid-page at its length limit.
+    public var ownsRestOfLastPage: Bool { slices[slices.count - 1].reachesPageEnd }
     /// The wall-clock span of the recording's audio on each of its pages, in page order.
     public var pageSpans: [RecordingPageSpan] {
         zip(slices, clock.sliceSpans).map { RecordingPageSpan(page: $0.entry.index, span: $1) }
@@ -87,6 +90,8 @@ struct PageSlice: Sendable {
     let entry: LedgerEntry
     let packets: Range<Int>
     var inCloud = false
+    /// Whether the slice runs to the last packet of its page.
+    var reachesPageEnd = true
 }
 
 enum PendantOpus {

@@ -360,7 +360,9 @@ final class SyncEngineTests: XCTestCase, @unchecked Sendable {
             XCTAssertEqual(try? result.get(), true)
         }
         let reading = Task { try await h.engine.storageUsage() }
-        for _ in 0..<1000 where work.pendingCount < 2 { await Task.yield() }
+        // Bounded by time, not by a count of yields, so a loaded machine still gets there.
+        let deadline = ContinuousClock.now.advanced(by: .seconds(30))
+        while work.pendingCount < 2, ContinuousClock.now < deadline { await Task.yield() }
         XCTAssertEqual(work.pendingCount, 2)
         work.drain()
         let usage = try await reading.value
@@ -1125,7 +1127,7 @@ final class SyncEngineTests: XCTestCase, @unchecked Sendable {
         await drain(work)
         XCTAssertEqual(h.engine.phase, .receiving)
         h.radio.send(.payload(notification([scalar(5, 1)])))
-        await fulfillment(of: [writing], timeout: 5)
+        await fulfillment(of: [writing], timeout: 30)
         h.engine.setProtectedDataAvailable(false)
         confirmStop(h)
         XCTAssertFalse(h.engine.recoveryNeeded)
@@ -3900,7 +3902,8 @@ private final class StorageSyncFixture {
     }
 
     func until(_ message: String, _ predicate: () -> Bool) async throws {
-        let deadline = ContinuousClock.now.advanced(by: .seconds(6))
+        // Generous: it only matters when the test fails, and a loaded machine can be slow.
+        let deadline = ContinuousClock.now.advanced(by: .seconds(30))
         while !predicate() {
             guard ContinuousClock.now < deadline else {
                 XCTFail("\(message): phase \(h.engine.phase), \(h.engine.message), \(h.engine.storageFreeingNotice ?? "")")

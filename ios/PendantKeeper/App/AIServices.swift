@@ -55,7 +55,8 @@ final class AIServices: Sendable {
         // marks still being written (`handoffRevision`).
         let pending = PendingPrivateMarks()
         pendingMarks = pending
-        let archive = ArchivePageIndex()
+        // Stale the moment the archive commits a page, before any screen hears of it.
+        let archive = ArchivePageIndex(archiveGeneration: { KeeperArchive.privacyGeneration })
         archiveIndex = archive
         marks = StoredPrivacyMarks(library: library, transcripts: KeeperTranscriptSources(), archive: archive, pending: pending)
         gate = marks.outboundGate(policies: { library.loadFeatureSettings().policies })
@@ -78,7 +79,7 @@ final class AIServices: Sendable {
     var composer: HandoffComposer {
         // The revision also moves when a Private mark is tapped, before its write lands, so text
         // composed before the tap is stale at once.
-        HandoffComposer(keeperMarks: marks)
+        HandoffComposer(keeperMarks: marks, versions: KeeperTranscriptVersions())
     }
 
     /// The registry with every adapter this build has. Its providers are bound to the settings revision

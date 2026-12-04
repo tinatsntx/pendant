@@ -19,7 +19,7 @@ final class KeeperMedia: ArchiveConsumer {
     private(set) var transcripts: TranscriptStore?
     private(set) var refreshID = 0
     private(set) var hasIndexed = false
-    private var recordings: [String: Recording] = [:]
+    private(set) var recordings: [String: Recording] = [:]
 
     init(library: KeeperArchive) throws {
         let support = library.root.deletingLastPathComponent()
@@ -34,6 +34,9 @@ final class KeeperMedia: ArchiveConsumer {
     /// The media for the open archive, if any, so a hand-off or Shortcut can bring the privacy index up
     /// to date (`ensurePrivacyIndex`).
     private(set) weak static var active: KeeperMedia?
+    /// Opens the shared archive and its media, waiting for an open already under way, as a cold-launch
+    /// charging wake does (`KeeperAutomation.openMedia`). Set at launch.
+    static var opener: (@MainActor () async throws -> KeeperMedia)?
 
     func openTranscriptStore() throws -> TranscriptStore {
         if let transcripts { return transcripts }
@@ -50,9 +53,8 @@ final class KeeperMedia: ArchiveConsumer {
     }
 
     func archiveDidChange(archive: KeeperArchive) {
-        // At once: until a scan that starts after this change publishes, exports are refused while a
-        // day is marked.
-        AIServices.shared?.archiveIndex.archiveDidChange()
+        // The privacy index already went stale when the archive changed (`KeeperArchive.privacyGeneration`
+        // moves at each commit, before anyone is told), so a scan started since stays current.
         refreshID += 1
     }
 
@@ -64,9 +66,14 @@ final class KeeperMedia: ArchiveConsumer {
     /// Call before a scan of the archive starts. Returns what to do when it ends: with its snapshot,
     /// which updates the lists and publishes each page's wall-clock span to the privacy index under the
     /// scan's number, or with nil when it failed or was cancelled, which leaves the privacy index not
-    /// current. A snapshot taken while the iPhone is locked, with pages it could not read, counts as
-    /// failed for the privacy index.
+    /// current. A scan that started or ended while the iPhone was locked, or found a page it could not
+    /// read, counts as failed: it changes neither the lists nor the privacy index.
     func beginScan() -> @MainActor (RecordingIndex.Snapshot?) -> Void {
+        #if canImport(UIKit)
+        let startedUnlocked = UIApplication.shared.isProtectedDataAvailable
+        #else
+        let startedUnlocked = true
+        #endif
         let privacy = AIServices.shared?.archiveIndex
         let scan = privacy?.beginScan()
         return { [weak self] snapshot in
@@ -74,14 +81,17 @@ final class KeeperMedia: ArchiveConsumer {
                 if let privacy, let scan { privacy.scanFailed(scan) }
                 return
             }
-            self?.update(snapshot)
-            guard let privacy, let scan else { return }
             #if canImport(UIKit)
-            if !UIApplication.shared.isProtectedDataAvailable, snapshot.issues.contains(where: { $0.reason == .unreadablePage }) {
-                privacy.scanFailed(scan)
+            let endedUnlocked = UIApplication.shared.isProtectedDataAvailable
+            #else
+            let endedUnlocked = true
+            #endif
+            if !startedUnlocked || !endedUnlocked || snapshot.issues.contains(where: { $0.reason == .unreadablePage }) {
+                if let privacy, let scan { privacy.scanFailed(scan) }
                 return
             }
-            #endif
+            self?.update(snapshot)
+            guard let privacy, let scan else { return }
             privacy.publish(Self.pageClock(snapshot), from: scan)
         }
     }
@@ -96,10 +106,28 @@ final class KeeperMedia: ArchiveConsumer {
         })
     }
 
-    /// Scans the archive now if the privacy index is not current, as automatic transcription does.
-    /// Read-only. Called before a hand-off or a Shortcut is composed or released while a day is marked.
+    /// How long a hand-off or Shortcut waits for the archive to open on a cold launch.
+    static let archiveOpenTimeout: Duration = .seconds(20)
+
+    /// Scans the archive now if the privacy index is not current, as automatic transcription does,
+    /// first waiting for the archive to open if Keeper was just launched (a Shortcut run by an
+    /// automation). Read-only. Called before a hand-off or a Shortcut is composed or released while a
+    /// day is marked. The action is refused afterwards only if the archive did not open in time, the
+    /// iPhone is locked, or the scan failed (`PrivacyIndexRefresh`).
     static func ensurePrivacyIndex() async {
-        guard let media = active, AIServices.shared?.archiveIndex.current == nil else { return }
+        guard let index = AIServices.shared?.archiveIndex else { return }
+        _ = await PrivacyIndexRefresh.ensure(index: index, timeout: archiveOpenTimeout,
+                                             open: { try await openForPrivacy() }, scan: { await scanForPrivacy() })
+    }
+
+    private static func openForPrivacy() async throws {
+        if active != nil { return }
+        guard let opener else { throw KeeperArchiveError.notIndexed }
+        _ = try await opener()
+    }
+
+    private static func scanForPrivacy() async {
+        guard let media = active else { return }
         let finish = media.beginScan()
         let index = media.index
         let worker = Task.detached(priority: .userInitiated) { try index.refresh() }
@@ -234,7 +262,8 @@ private struct KeeperRecordingDetail: View {
                     Label(automation.problem ?? "Transcripts unavailable", systemImage: "exclamationmark.triangle")
                 }
             }
-            PrivateMarkSection(subject: .recording(recording.id, range: recording.archiveRange))
+            PrivateMarkSection(subject: .recording(recording.id, range: recording.archiveRange,
+                                                   endsSession: recording.isLastListedInSession))
             if transcripts != nil {
                 AskAppsSection(selection: .recording(recording.id))
             }
@@ -301,17 +330,26 @@ extension Recording {
 extension Recording {
     /// This recording's audio in the archive, from its first position to just after its last packet,
     /// for the Private marks. A recording split mid-page ends where the next one starts.
-    var archiveRange: RecordingRange? {
-        let range = RecordingRange(device: scope.device, session: scope.session, epoch: scope.epoch,
-                                   start: PagePosition(page: firstIndex, packet: UInt32(clamping: firstPacket)),
-                                   end: PagePosition(page: lastIndex, packet: UInt32(clamping: endPacket)))
-        return range.isValid ? range : nil
+    /// Whether no later recording of its session is listed, so turning it off may also clear an older
+    /// mark running to the end of the session (`PrivateMarkSet.unmark`). False when the list is not open.
+    @MainActor var isLastListedInSession: Bool {
+        guard let listed = KeeperMedia.active?.recordings.values else { return false }
+        return !listed.contains { $0.scope == scope && ($0.firstIndex, $0.firstPacket) > (firstIndex, firstPacket) }
     }
 
-    /// The same, saved with each transcript (`Transcript.sourceAudio`).
+    /// A recording that holds the rest of its last page ends at that page's end
+    /// (`RecordingRange.recording`), so marks stay exact when recordings are regrouped.
+    var archiveRange: RecordingRange? {
+        RecordingRange.recording(device: scope.device, session: scope.session, epoch: scope.epoch, firstPage: firstIndex,
+                                 firstPacket: UInt32(clamping: firstPacket), lastPage: lastIndex,
+                                 endPacket: UInt32(clamping: endPacket), ownsRestOfLastPage: ownsRestOfLastPage)
+    }
+
+    /// The same, saved with each transcript (`Transcript.sourceAudio`): no end packet when the
+    /// recording holds the rest of its last page, so the whole page counts.
     nonisolated var sourceAudio: TranscriptAudioRange {
         TranscriptAudioRange(device: scope.device, session: scope.session, epoch: scope.epoch, firstPage: firstIndex,
                              firstPacket: UInt32(clamping: firstPacket), lastPage: lastIndex,
-                             endPacket: UInt32(clamping: endPacket))
+                             endPacket: ownsRestOfLastPage ? nil : UInt32(clamping: endPacket))
     }
 }

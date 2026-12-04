@@ -648,9 +648,9 @@ extension AssistantLibrary {
     /// Marks or unmarks a day (`yyyy-MM-dd`) as it is listed. `shown` is the absolute interval the
     /// day's passages were grouped by on the screen the owner used, and `timeZone` the zone it was
     /// listed in, kept for display. The mark covers exactly `shown`, wherever the iPhone is later.
-    /// Marking a day already marked with another interval adds this one; unmarking removes the marks
-    /// on that day name that cover `shown` (those that make its switch show on), and keeps marks made
-    /// as listed in another zone. Bumps `settingsRevision` once the file is replaced.
+    /// Marking a day already marked with another interval adds this one; unmarking removes only the
+    /// listing's own marks by exact identity (`PrivateMarkSet.owns`), and keeps marks made as listed in
+    /// another zone, even ones that cover these hours. Bumps `settingsRevision` once the file is replaced.
     public func setPrivate(_ isPrivate: Bool, day: String, shown: DateInterval, timeZone: String) throws {
         guard PrivateMarkSet.isDay(day) else { throw AssistantLibraryError("\(day) is not a day Keeper can mark.") }
         guard PrivateMarkSet.isTimeZoneID(timeZone) else { throw AssistantLibraryError("This iPhone's time zone cannot be recorded with the mark.") }
@@ -660,7 +660,7 @@ extension AssistantLibrary {
             if isPrivate {
                 marks.dayMarks.insert(mark)
             } else {
-                marks.unmarkDay(day, covering: shown)
+                marks.unmarkDay(day, shown: shown, timeZone: timeZone)
             }
         }
     }
@@ -684,10 +684,12 @@ extension AssistantLibrary {
     /// unmarking removes exactly it from every mark, so a mark that also covers other audio keeps it
     /// (pages 10 to 20 become 10 to 15 when 16 to 20 is unmarked, and a page shared with a neighbour
     /// split mid-page keeps the neighbour's packets). Bumps `settingsRevision` once the file is replaced.
-    public func setPrivate(_ isPrivate: Bool, range: RecordingRange) throws {
+    /// `endingSession`: the recording is the last one listed in its session, so turning it off also
+    /// clears a mark left running to the end of the session after it (`PrivateMarkSet.unmark`).
+    public func setPrivate(_ isPrivate: Bool, range: RecordingRange, endingSession: Bool = false) throws {
         guard range.isValid else { throw AssistantLibraryError("That recording cannot be marked.") }
         try updateMarks { marks in
-            if isPrivate { marks.mark(range) } else { marks.unmark(range) }
+            if isPrivate { marks.mark(range) } else { marks.unmark(range, endingSession: endingSession) }
         }
     }
 
