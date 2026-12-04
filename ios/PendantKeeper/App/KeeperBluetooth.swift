@@ -169,7 +169,7 @@ final class KeeperBluetooth: NSObject, KeeperRadio, @preconcurrency CBCentralMan
         central.stopScan()
         closing = false
         pending = []
-        assembler = FragmentReassembler(allowUnindexedSingle: true)
+        resetAssembler()
         inboundBytes = 0
         target = p
         p.delegate = self
@@ -274,10 +274,18 @@ final class KeeperBluetooth: NSObject, KeeperRadio, @preconcurrency CBCentralMan
     }
 
     @discardableResult func discardPartialMessages() -> [FragmentReassembler.Unfinished] {
-        assembler.discardUnfinished()
+        defer { closedPartials = [] }
+        return closedPartials + assembler.discardUnfinished()
     }
 
-    var unfinishedMessages: [FragmentReassembler.Unfinished] { assembler.unfinished }
+    var unfinishedMessages: [FragmentReassembler.Unfinished] { closedPartials + assembler.unfinished }
+
+    /// Open messages a closed link or a new connection dropped, kept until the engine is told of them.
+    private var closedPartials: [FragmentReassembler.Unfinished] = []
+    private func resetAssembler() {
+        closedPartials += assembler.discardUnfinished()
+        assembler = FragmentReassembler(allowUnindexedSingle: true)
+    }
 
     /// Set while `.notified` is handled; the rest of that notification is then not delivered.
     private var currentNotificationConsumed = false
@@ -365,7 +373,7 @@ final class KeeperBluetooth: NSObject, KeeperRadio, @preconcurrency CBCentralMan
         tx = nil
         rx = nil
         pending = []
-        assembler = FragmentReassembler(allowUnindexedSingle: true)
+        resetAssembler()
     }
 
     func centralManager(_ central: CBCentralManager, didFailToConnect p: CBPeripheral, error: Error?) {

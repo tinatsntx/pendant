@@ -121,10 +121,11 @@ protocol KeeperRadio: AnyObject {
     func write(_ command: KeeperCommand) throws -> UInt32
     func writeStorageFree(_ token: AckBoundary.Token) throws
     /// Drops every incomplete multipart message on this connection, so no fragment received before now can complete
-    /// a later message, and reports each one dropped. Complete messages already delivered are unaffected.
+    /// a later message, and reports each one dropped, including any the radio dropped itself when a link closed or a
+    /// new one began since the last call. Complete messages already delivered are unaffected.
     @discardableResult func discardPartialMessages() -> [FragmentReassembler.Unfinished]
-    /// The incomplete multipart messages on this connection, unchanged. Storage freeing proceeds only while this is
-    /// empty.
+    /// The incomplete multipart messages, unchanged: those still open and those a closed link dropped that no
+    /// `discardPartialMessages` has reported yet. Storage freeing proceeds only while this is empty.
     var unfinishedMessages: [FragmentReassembler.Unfinished] { get }
     /// Called while handling `.notified`: the radio delivers nothing more from that notification, neither the message
     /// it completed nor its error.

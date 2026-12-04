@@ -129,6 +129,10 @@ final class SyncEngine {
     /// `storageAnomaly` already ran this attempt. Only this gates the one-shot anomaly reports; `suppressStorageWork`
     /// (this attempt cannot be used for freeing) never silences them.
     private var anomalyReported = false
+    /// This attempt's reassembler held a message that did not complete through the normal path: one discarded (at
+    /// START, at STOP, at the early-traffic limit, at the end of the attempt or by a closed link) or found still open
+    /// at a storage-freeing decision. Set together with a storage anomaly; every commit point refuses while it is set.
+    private var sawUnresolvedFragment = false
     private var foreground = false
     private var reconciliationRequested = false
     /// The owner asked for the pending storage request to be checked. A real fault's backoff does not hold that.
@@ -975,6 +979,12 @@ final class SyncEngine {
         return link
     }
 
+    private func requireResolvedFragments(at decision: String) throws {
+        guard fragmentsResolved(at: decision) else {
+            throw StorageFreeingError.unexpectedDelivery(batchProblem ?? "Unfinished message at \(decision).")
+        }
+    }
+
     private func checkReservation(_ link: KeeperFreeingConnection, supervised: Bool = false) throws {
         try Task.checkCancellation()
         guard !maintainingStorage, reserved === link, link.generation == connection, target?.uuidString == link.scope.device,
@@ -1123,6 +1133,7 @@ final class SyncEngine {
         purpose = next
         suppressStorageWork = false
         anomalyReported = false
+        sawUnresolvedFragment = false
         batchProblem = nil
         progress = next == .sync ? nil : progress
         let wanted: UUID?
@@ -1288,7 +1299,9 @@ final class SyncEngine {
                     }
                     let link = reserve(scope)
                     runFreeing(link) {
-                        try await freeing.reconcile(on: link, observe: { after in
+                        try await freeing.reconcile(on: link, confirm: {
+                            try self.requireResolvedFragments(at: "the pending write's settlement")
+                        }, observe: { after in
                             try await self.observeFollowingBatch(after, on: link)
                         })
                     }
@@ -1513,7 +1526,7 @@ final class SyncEngine {
         if downloadsOnRecovery == .offConfirmed { downloadsOnRecovery = nil }
         batchProblem = nil
         batch = StorageFreeingBatch(scope: scope, connection: connection, startingAt: state)
-        if !dropped.isEmpty { disqualify(droppedAtStart: dropped, window: window) }
+        unresolvedFragments(dropped, "dropped unexamined at this batch's START")
         recoveryNeeded = true
         receivedIndices = []
         deliveredIndices = []
@@ -1536,52 +1549,29 @@ final class SyncEngine {
         startResponsePending = true
     }
 
-    /// Unfinished messages dropped at START were never examined, and one may have been a conflicting or unexpected
-    /// page. This batch, or this storage-freeing follow-up observation, therefore cannot vouch for the Pendant's
-    /// storage: it opens no reservation, finishes no observation and cannot pass the trial. The dropped bytes never
-    /// reach capture or the ledger, so they cover nothing in the archive; the batch's own delivery must bring each
-    /// page whole.
-    private func disqualify(droppedAtStart dropped: [FragmentReassembler.Unfinished], window: SyncWindow) {
-        disqualify(dropped, Self.describe(dropped) + " arrived before this batch's START and were dropped unexamined. "
-                   + "Storage freeing will not use this batch.", window: window)
-    }
-
     /// The rule every delivered page gets: below the batch window, or above it during a follow-up observation.
     private func isOutside(_ index: UInt32, _ window: SyncWindow) -> Bool {
         index < window.oldest || (reserved?.observing == true && index > window.newest)
     }
 
-    /// Storage freeing proceeds only while the reassembler holds no unfinished message at the moment of each decision:
-    /// accepting the stopped observation at stop status, letting a follow-up observation pass, and the storage-free
-    /// write itself, in the same synchronous step. An open message may be a conflicting or unexpected page that was
-    /// never examined. Returns false, having disqualified this observation or reservation and recorded why.
-    private func noUnfinishedMessages(at decision: String) -> Bool {
-        let open = radio.unfinishedMessages
-        guard !open.isEmpty else { return true }
-        disqualify(open, Self.describe(open) + " still incomplete at \(decision). Storage freeing will not use this batch.",
-                   window: progress?.window)
-        return false
-    }
-
-    private static func describe(_ messages: [FragmentReassembler.Unfinished]) -> String {
-        let pages = Set(messages.flatMap(\.pageIndices)).sorted()
-        let named = pages.isEmpty ? "" : ", naming page " + pages.prefix(8).map { String($0) }.joined(separator: ", ")
+    /// The fragment rule (docs/keeper-downloads-on-recovery.md, "Unresolved fragments"). A message the reassembler held
+    /// that did not complete through the normal path was never examined, and it may hold any page, even a whole
+    /// conflicting one or a redelivery of freed pages. Nothing in it is parsed: it is a storage anomaly, which locks
+    /// storage freeing until a new trial. The report is never skipped because this attempt is already disqualified or
+    /// an anomaly was already reported; locking again is harmless.
+    private func unresolvedFragments(_ messages: [FragmentReassembler.Unfinished], _ event: String) {
+        guard !messages.isEmpty else { return }
+        sawUnresolvedFragment = true
         let bytes = messages.reduce(0) { $0 + $1.bytes }
-        return "\(messages.count) unfinished message(s) (\(bytes) bytes\(named))"
+        storageAnomaly("\(messages.count) unfinished message(s) (\(bytes) bytes) \(event) on \(target?.uuidString ?? "?").")
     }
 
-    /// An unfinished message only disqualifies this attempt: it was never examined, and the next sync delivers the
-    /// page again whole. It is also an anomaly, which locks storage freeing until a new trial, when it names a page
-    /// outside the window, the same rule a delivered page gets: a redelivery of freed pages is evidence that the
-    /// Pendant did not free what it confirmed.
-    private func disqualify(_ messages: [FragmentReassembler.Unfinished], _ reason: String, window: SyncWindow?) {
-        batchProblem = reason
-        suppressStorageWork = true
-        if makeFreeing != nil { storageFreeingNotice = reason }
-        guard !anomalyReported, let window,
-              let page = Set(messages.flatMap(\.pageIndices)).sorted().first(where: { isOutside($0, window) }) else { return }
-        storageAnomaly("Page \(page) outside \(window.oldest)–\(window.newest), session \(window.session), named by an unfinished "
-                       + "message on \(target?.uuidString ?? "?").")
+    /// Every storage-freeing commit point calls this in the same synchronous step as its commit: accepting the stopped
+    /// observation at stop status, the trial pass and the record of a confirmed write (Core's `confirm`), and the
+    /// storage-free write before Core saves its intent (Core's `eligible`).
+    private func fragmentsResolved(at decision: String) -> Bool {
+        unresolvedFragments(radio.unfinishedMessages, "still open at \(decision)")
+        return !sawUnresolvedFragment
     }
 
     /// True when this notification overflowed the limits.
@@ -1605,7 +1595,7 @@ final class SyncEngine {
     /// Never dropped silently: the partial messages and the held ones are cleared, and the batch stops unconfirmed,
     /// keeps nothing, and is not used for storage freeing. Nothing is lost: the pages stay on the Pendant.
     private func overflowEarlyTraffic() {
-        radio.discardPartialMessages()
+        unresolvedFragments(radio.discardPartialMessages(), "dropped at the early-traffic limit")
         discardEarlyTraffic()
         batchProblem = Self.earlyTrafficOverflow
         suppressStorageWork = true
@@ -1763,7 +1753,7 @@ final class SyncEngine {
         guard phase == .receiving else { return }
         // Unconfirmed: nothing open in the reassembler can belong to a usable batch, and 64 open groups would make
         // the reassembler refuse the OFF status itself.
-        if startResponsePending { radio.discardPartialMessages() }
+        if startResponsePending { unresolvedFragments(radio.discardPartialMessages(), "dropped at STOP of an unconfirmed batch") }
         discardEarlyTraffic()
         stopReason = reason
         stopStatusRequest = nil
@@ -1805,8 +1795,9 @@ final class SyncEngine {
             }
             // A batch whose START was never confirmed is only cleanup: no observation, no reservation, no `.freeing`.
             let confirmed = mayPersistBatchTraffic
-            if let witness = batch, confirmed, freeingAvailable, protectedDataAvailable, !suppressStorageWork,
-               noUnfinishedMessages(at: "the stop status") {
+            // Before any other condition, so an earlier disqualification never skips it.
+            let resolved = fragmentsResolved(at: "the stop status")
+            if let witness = batch, confirmed, resolved, freeingAvailable, protectedDataAvailable, !suppressStorageWork {
                 do {
                     let stop = try StorageFreeingStatus(payload: data, scope: witness.scope, connection: connection, requestID: request)
                     try batch?.finish(stop)
@@ -1821,7 +1812,7 @@ final class SyncEngine {
             }
             batch = nil
             // `.freeing` needs every one of these; anything else is the plain cleanup path.
-            if confirmed, let reserved, reserved.failure == nil, !suppressStorageWork, stoppedWitness != nil {
+            if confirmed, resolved, let reserved, reserved.failure == nil, !suppressStorageWork, stoppedWitness != nil {
                 phase = .freeing
                 cancelTimer()
                 drain()
@@ -1906,10 +1897,7 @@ final class SyncEngine {
                 return
             }
             if link.observing {
-                guard noUnfinishedMessages(at: "the end of the follow-up observation") else {
-                    end(text)
-                    return
-                }
+                // Core's `confirm` checks for unresolved fragments when the trial would pass.
                 phase = .freeing
                 link.finishObservation(witness)
                 return
@@ -1918,10 +1906,10 @@ final class SyncEngine {
             runFreeing(link) {
                 let performed = try await freeing.afterSync(witness, supervised: supervised, on: link, validate: {
                     try self.checkReservation(link, supervised: supervised)
-                    // Also run synchronously immediately before the storage-free write is submitted.
-                    guard self.noUnfinishedMessages(at: "the storage-free write") else {
-                        throw StorageFreeingError.unexpectedDelivery(self.batchProblem ?? "Unfinished message")
-                    }
+                    // Also run with the fresh pre-write status, before Core saves its intent.
+                    try self.requireResolvedFragments(at: "the storage-free write")
+                }, confirm: {
+                    try self.requireResolvedFragments(at: supervised ? "the trial pass" : "the confirmed storage-free write")
                 }, submitted: self.refreshFreeingState, observe: { after in
                     try await self.observeFollowingBatch(after, on: link)
                 })
@@ -1991,13 +1979,16 @@ final class SyncEngine {
     }
 
     private func end(_ text: String) {
+        // Before anything else, even a repeated end: an open or link-dropped message is reported, never lost.
+        if downloadsOnRecovery != nil || !radio.unfinishedMessages.isEmpty {
+            unresolvedFragments(radio.discardPartialMessages(), "dropped when the attempt ended")
+        }
         // A cleanup reconnect is already scheduled for when this link closes. A second end (a replayed or trailing
         // error, a failure while disconnecting) neither replaces nor cancels it, nor its disconnect timeout.
         if cleanupScheduled, phase == .disconnecting { return }
         cancelTimer()
         if let recovery = downloadsOnRecovery {
             downloadsOnRecovery = nil
-            radio.discardPartialMessages()
             // Best effort: no gate depends on this record, and the next attempt checks the mode again. A STOP already
             // confirmed OFF (`offConfirmed`) is not recorded again as unconfirmed.
             if recovery != .offConfirmed, let target {

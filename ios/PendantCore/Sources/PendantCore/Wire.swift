@@ -191,26 +191,20 @@ public struct FragmentReassembler {
         return (0..<group.count).reduce(into: Data()) { $0.append(group.pieces[$1]!) }
     }
 
-    /// An unfinished multipart message that `discardUnfinished` dropped. Structural only: no payload bytes.
+    /// An unfinished multipart message. Structural only: no payload bytes, and nothing in it is parsed. An
+    /// unfinished message may hold any page, even a whole one, so a caller treats it as unexamined data.
     public struct Unfinished: Equatable, Sendable {
         public let index: UInt32
         public let received: Int
         public let count: Int
         public let bytes: Int
-        /// Page indices named in the contiguous leading pieces (`FlashPage.leadingPageIndices`). Empty when the
-        /// first piece is missing or names none. For describing what was dropped, never for verification.
-        public let pageIndices: [UInt32]
     }
 
     /// Every group still waiting for pieces, without changing anything.
     public var unfinished: [Unfinished] {
         groups.keys.sorted().map { index -> Unfinished in
             let group = groups[index]!
-            var leading = Data()
-            var next = 0
-            while let piece = group.pieces[next] { leading.append(piece); next += 1 }
-            return Unfinished(index: index, received: group.pieces.count, count: group.count, bytes: group.size,
-                              pageIndices: FlashPage.leadingPageIndices(in: leading))
+            return Unfinished(index: index, received: group.pieces.count, count: group.count, bytes: group.size)
         }
     }
 

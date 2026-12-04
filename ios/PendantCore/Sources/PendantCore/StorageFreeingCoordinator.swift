@@ -8,6 +8,11 @@ public final class StorageFreeingCoordinator {
     public typealias ReadStatus = @MainActor () async throws -> StorageFreeingStatus
     public typealias ObserveBatch = @MainActor (StorageFreeingStatus) async throws -> StorageFreeingBatch
     public typealias Write = @MainActor (AckBoundary.Token, StorageFreeingStatus) throws -> Void
+    /// The caller's last refusal before a durable step. `perform` calls `eligible` with the fresh pre-write status
+    /// before it saves any intent; `settle` calls `confirm` with the post-write status immediately before it records
+    /// a confirmed write or a passed trial. Each runs in the same synchronous step as what it guards: nothing can
+    /// arrive between the check and the commit. A refusal before the intent leaves nothing pending.
+    public typealias Eligible = @MainActor (StorageFreeingStatus) throws -> Void
 
     public struct Plan {
         public let upTo: UInt32
@@ -269,7 +274,8 @@ public final class StorageFreeingCoordinator {
         }
     }
 
-    public func perform(_ plan: Plan, readStatus: ReadStatus, write: Write, observeBatch: ObserveBatch) async throws {
+    public func perform(_ plan: Plan, readStatus: ReadStatus, eligible: Eligible = { _ in }, write: Write,
+                        observeBatch: ObserveBatch, confirm: Eligible = { _ in }) async throws {
         guard !busy, !journalFault, state.pending == nil, offered == plan.id else { throw StorageFreeingError.unavailable }
         busy = true
         defer { offered = nil; busy = false }
@@ -303,6 +309,8 @@ public final class StorageFreeingCoordinator {
             }
             try prepareBackup()
             try archive.requirePhoneArchiveHealthy()
+            // Before the intent: a refusal here submits nothing, so it must leave nothing to reconcile.
+            try eligible(latest)
             let before = latest.state
             let intent = Intent(id: plan.id, scope: latest.scope, connection: latest.connection,
                                 statusRequestID: latest.requestID, time: date(), oldest: before.oldest,
@@ -329,19 +337,20 @@ public final class StorageFreeingCoordinator {
             try lockForReview(error)
             throw error
         }
-        try await settle(readStatus: readStatus, observeBatch: observeBatch, reconnectAllowed: false)
+        try await settle(readStatus: readStatus, observeBatch: observeBatch, confirm: confirm, reconnectAllowed: false)
     }
 
     /// The relaunch path deliberately has no write capability.
-    public func reconcile(readStatus: ReadStatus, observeBatch: ObserveBatch) async throws {
+    public func reconcile(readStatus: ReadStatus, observeBatch: ObserveBatch, confirm: Eligible = { _ in }) async throws {
         guard !busy, !journalFault else { throw StorageFreeingError.busy }
         guard state.pending != nil else { return }
         busy = true
         defer { busy = false }
-        try await settle(readStatus: readStatus, observeBatch: observeBatch, reconnectAllowed: true)
+        try await settle(readStatus: readStatus, observeBatch: observeBatch, confirm: confirm, reconnectAllowed: true)
     }
 
-    private func settle(readStatus: ReadStatus, observeBatch: ObserveBatch, reconnectAllowed: Bool) async throws {
+    private func settle(readStatus: ReadStatus, observeBatch: ObserveBatch, confirm: Eligible,
+                        reconnectAllowed: Bool) async throws {
         guard let intent = state.pending else { throw StorageFreeingError.damagedJournal }
         let final = directory.appending(path: "\(intent.id.uuidString).json")
         if try LocalFiles.exists(final) {
@@ -397,6 +406,8 @@ public final class StorageFreeingCoordinator {
                 }
                 try archive.requirePhoneArchiveHealthy()
             }
+            // No suspension point from here to `finish`: the caller's refusal and the commit are one step.
+            try confirm(after)
             outcome = Outcome(intent: intent, confirmed: true, detail: "Confirmed at oldest \(s.oldest), free \(s.freePages).", time: date())
         } catch {
             let detail = "Storage freeing locked. Expected oldest \(intent.upTo + 1); observed \(after.state.oldest), free \(after.state.freePages), request \(after.requestID). \(error)"
