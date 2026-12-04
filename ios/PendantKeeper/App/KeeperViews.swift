@@ -62,8 +62,8 @@ struct SyncTab: View {
                         if auto.state.enabled {
                             LabeledContent("Next expected", value: engine.automaticExpectation)
                         }
-                        LabeledContent("Pendant storage used", value: auto.state.storageFraction?.formatted(
-                            .percent.precision(.fractionLength(0))) ?? "Awaiting status")
+                        LabeledContent("Pendant storage used", value: AutoSyncScheduler.storageUsedLabel(
+                            fraction: auto.state.storageFraction, observed: auto.state.storageObserved))
                         Toggle("Daily audio summary", isOn: Binding(get: { auto.state.dailyEnabled },
                             set: { auto.setDailyEnabled($0, now: Date()) }))
                             .disabled(!auto.state.qualified)

@@ -5,7 +5,7 @@ Pendant Keeper copies recordings from an already-paired Limitless Pendant to the
 - **Today** lists daily notes. Open a day for its summary and passages. Tap a passage to open its recording at the matching playback offset.
 - **Recordings** groups playable audio by day. Open a recording to play, seek, change speed, share audio or transcribe. Search a transcript to jump to a passage.
 - **Sync** shows automatic sync settings, transfer progress, the last result and outstanding page ranges.
-- **Archive** shows saved pages, evidence needing review, the transcription queue, speech model status on iOS 26, and the export to Files. **AI settings** lists the model providers and models from config, the preferred model and fallback order for Ask and Suggestions, and where text would go. Each provider's page takes an API key (kept in the iPhone Keychain for that endpoint), tests it, refreshes a discoverable model list, and shows this month's spending against the $10 budget. The activity log lists each request off the iPhone with no text. Every feature starts on the iPhone; text leaves only for a feature switched to home-network or cloud models. **Diagnostics** shows recent journal events and the synthetic storage test.
+- **Archive** shows saved pages, evidence needing review, the transcription queue, speech model status on iOS 26, and the export to Files. **AI settings** lists the model providers and models from config, the preferred model and fallback order for Ask and Suggestions, and where text would go. Each provider's page takes an API key (kept in the iPhone Keychain for that endpoint), tests it, refreshes a discoverable model list, and shows this month's spending against the $10 budget. The activity log lists each request off the iPhone with no text. Every feature starts on the iPhone; text leaves only for a feature switched to home-network or cloud models. **Diagnostics** shows recent journal events, refused status replies, storage-freeing notices that were not shown as alerts, and the synthetic storage test.
 
 Local raw pages, the ledger, the offload index and `Assistant Library` (AI settings now; chats and kept suggestions later) in Application Support are eligible for iCloud device backup. Derived audio, transcripts, exports and the storage-freeing journal are excluded. Recognition runs on the iPhone. On iOS 26, tapping **Download speech model** asks Apple’s system service to install the language model. Viewing model status does not start the download.
 
@@ -62,6 +62,8 @@ Complete a sync and allow 24 hours for the verified copies to age. **First stora
 
 A pending request is checked against the original recorder after any interrupted batch has stopped. Keeper does not resend that request. If Keeper reports an anomaly, read its notice in Archive before considering another supervised trial.
 
+Until storage freeing is in use, a storage-freeing lock or rejected page does not raise an alert. Storage freeing is in use once a supervised trial has passed or was started in this session, a storage-free request awaits its status check, or any recorder has confirmed an earlier request. The last condition is app-wide: a confirmed request from any recorder counts, not only the selected one. The **Automatic storage freeing** preference alone does not count: it is on by default and frees nothing before a trial passes. The notice still appears in **Archive → Pendant storage** and is listed in **Archive → Diagnostics**.
+
 ## Recording storage on the iPhone
 
 Archive shows original audio on this iPhone and in iCloud Drive. Keeper trims the least recently used derived audio when its cache exceeds 1 GB or free space falls below 2 GB. The two Personal Team schemes keep raw recordings on the phone.
@@ -88,6 +90,42 @@ Keeper saves each finished recording and retries unfinished work on a later char
 ## If sync stops midway
 
 Relaunch Keeper with the original Pendant nearby and the iPhone unlocked. Keeper reads its journal and attempts to stop a possibly active batch on a fresh connection. If the warning persists, tap **Stop interrupted sync**. **Check on a fresh connection** requests the recorder’s status. If asked to identify the original recorder, select it only if you recognize it. Once Keeper confirms downloads are off, tap **Sync now** again. It verifies pages already saved and shows any ranges still outstanding. After a storage error, free space and use **Retry after freeing space**.
+
+## If the Pendant was left downloading
+
+Another app, such as Limitless, or an earlier session can leave the Pendant in a download mode with no Keeper sync in the journal. If the preflight status reply matches Keeper's request, is otherwise valid, reports consistent storage values (the same check the ordinary preflight applies), and reports a known download mode (1 BLE batch, 2 BLE realtime or 3 Wi-Fi), Keeper does the following:
+
+1. It records `foundDownloadsOn` in the journal.
+2. It sends one stop, the same command it uses for cleanup.
+3. It asks for status again.
+
+Keeper continues only when a matching reply confirms downloads are off; it then records `downloadsOnStopConfirmed`. The ordinary sync follows, with its own journal entry before the batch. If the Pendant doesn't confirm, the attempt ends and records `downloadsOnStopUnconfirmed`, and automatic sync backs off as for any other failure. An unknown mode, or a reply that is otherwise invalid, is refused as before and gets no stop.
+
+Each sync attempt sends at most one recovery stop. That limit is separate from the normal stop that ends a batch Keeper journaled, which it never counts. A recovered attempt that goes on to sync therefore sends two stops: the recovery stop before any batch, then its own batch's stop.
+
+Pages that arrive during recovery are never saved, acknowledged or freed; the following batch delivers them again. Recovery lasts until Keeper journals the batch, including the wait for the archive to be ready after downloads are confirmed off. Keeper then discards any partly received message, so later fragments cannot complete it. Nothing is saved for a batch until its START has been written: if background time runs out or the START write fails, the batch is stopped and nothing that arrives during that stop is kept. That stop only cleans up: it frees no Pendant storage. A malformed fragment during recovery ends the attempt and its bytes are never written to the archive. Diagnostics list only its header values (index, sequence and count) and, for every other field, the field number, wire type and length.
+
+**Downgrade risk.** Builds before this change cannot read a journal that contains `foundDownloadsOn`, `downloadsOnStopConfirmed` or `downloadsOnStopUnconfirmed`. Such a build keeps a copy as `sync-journal-unreadable-<UUID>.json`, starts a new journal with only a possibly active batch to stop, and loses the sync history and outstanding ranges from view. Reinstalling the newer build does not bring them back automatically. After a recovery event is written, do not install an older build.
+
+**Pendant storage used** is updated from every status reply that matches Keeper's request, including refused ones, and shows when it was read.
+
+## Diagnostics
+
+When Keeper refuses a status reply, the Sync message ends with the reason in parentheses, for example “(Pendant reported downloads on, mode 1.)”. **Archive → Diagnostics** lists the last 20 refused replies and the storage-freeing notices kept off screen.
+
+Both are saved in `Library/Application Support/Pendant Keeper/Diagnostics/status-diagnostics.json` in Keeper’s data container, in a folder beside `sync-journal.json`. Builds before this change kept it beside the journal. Keeper reads that file only while the new one is missing or damaged, and the first write copies its entries to the new folder. It never deletes the old file. If `Diagnostics` is not a plain folder, for example a symbolic link, or the file cannot be read, Keeper says so in **Archive → Diagnostics** as soon as it starts, and reads and writes nothing there until that is fixed. The file is excluded from backup and readable after first unlock. It is written in the background, never on the main thread, and entries recorded in quick succession share one write, so recording a refused reply never delays the radio. Its temporary files stay inside the Diagnostics folder. A file with more than 20 entries of a kind is trimmed to the newest 20 when read. Keeper never holds background time for diagnostics: if iOS suspends Keeper while a write is queued, the newest entries can be lost, and the file keeps its earlier contents. Copy it from a connected iPhone with:
+
+```sh
+xcrun devicectl device copy from --device <device-id> --domain-type appDataContainer \
+  --domain-identifier com.tinatsntx.pendantkeeper \
+  --source "Library/Application Support/Pendant Keeper/Diagnostics/status-diagnostics.json" --destination status-diagnostics.json
+```
+
+The JSON has `statusRejections` (at most 20, oldest first) and `storageFreeing` (at most 20; a repeated notice updates `last` and `repeats`). Each status rejection has:
+
+- `date`, `phase` (`preflight`, `stopConfirmation`, `cleanupStop` or `freshStatus`) and `requestID`, the ID Keeper sent.
+- `code` and `diagnosis`: the first check that failed, such as `unexpectedTopLevelField`, `noResponseMessage`, `requestIDMismatch`, `extraResponseField`, `downloadsOn` (modes 1–3 only), `unknownMode` (any other non-OFF mode, described as “Pendant reported an unknown mode N.”), `deviceStatusFieldRejected`, `malformedField`, `modeOmitted`, `storageMissing` or `storageInvalid`. A malformed fragment during recovery is `recoveryInvalidFragment`, and its `payload` keeps only the fragment header values; a reply the check never examined starts with `unexamined:`.
+- `payload`: `byteCount`, `complete`, `truncated`, `unparsed`, and `fields`. Each field has a dotted `path` (`5.6` is status field 6), `wireType`, a `value` for varints and a `length` otherwise. Top-level fields, the members of status (5) and response (6), and the members of status's nested messages (including storage, `5.5`) are listed. No payload bytes are recorded.
 
 ## Verification limits
 

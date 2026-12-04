@@ -10,6 +10,7 @@ final class KeeperFreeing {
     var pendingScope: PageScope? { core.pendingScope }
     var needsReconciliation: Bool { core.needsReconciliation }
     var notice: String? { core.notice }
+    var hasConfirmedFrees: Bool { core.hasConfirmedFrees }
 
     init(archive: Archive, verifyAudio: @escaping (FlashPage) -> Bool,
          prepareBackup: @escaping () throws -> Void, notify: @escaping (String) -> Void) throws {
@@ -123,6 +124,35 @@ struct KeeperArchiveBackupPolicy: KeeperFilePolicy {
         }
     }
 
+    /// True only when `error` is a not-found error and a no-follow lookup confirms nothing exists at `url` any more.
+    /// Every other error, such as permission denied, propagates; an entry that still exists keeps every check,
+    /// including the symbolic-link refusal.
+    static func vanished(_ url: URL, after error: Error) -> Bool {
+        // `attributesOfItem` is an lstat: it never follows a final link.
+        vanished(after: error) { _ = try FileManager.default.attributesOfItem(atPath: url.path) }
+    }
+
+    /// `lstat` throws only if the no-follow lookup fails. A lookup that fails for any reason but not-found, such as
+    /// permission denied on the parent, does not show the entry is gone.
+    static func vanished(after error: Error, lstat: () throws -> Void) -> Bool {
+        guard isNotFound(error) else { return false }
+        do {
+            try lstat()
+            return false
+        } catch {
+            return isNotFound(error)
+        }
+    }
+
+    static func isNotFound(_ error: Error) -> Bool {
+        let error = error as NSError
+        switch error.domain {
+        case NSCocoaErrorDomain: return error.code == NSFileNoSuchFileError || error.code == NSFileReadNoSuchFileError
+        case NSPOSIXErrorDomain: return error.code == Int(ENOENT)
+        default: return false
+        }
+    }
+
     func apply() throws {
         let files = FileManager.default
         let support = self.support.resolvingSymlinksInPath().standardizedFileURL
@@ -138,14 +168,20 @@ struct KeeperArchiveBackupPolicy: KeeperFilePolicy {
             try files.contentsOfDirectory(at: directory, includingPropertiesForKeys: [.isSymbolicLinkKey])
         }
         for child in try children(support) where child.lastPathComponent != "Archive" {
-            guard try child.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink != true else {
-                throw CoreError.unsafePath
+            do {
+                guard try child.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink != true else {
+                    throw CoreError.unsafePath
+                }
+                // Owner decision 2026-12-02: AI chats, kept suggestions and the owner's model config are
+                // her own input and go into the device backup. Rebuildable AI caches stay excluded.
+                let isDirectory = try child.resourceValues(forKeys: [.isDirectoryKey]).isDirectory == true
+                let assistant = isDirectory && child.lastPathComponent == "Assistant Library"
+                try flags.setExcluded(!assistant, at: child)
+            } catch let error where Self.vanished(child, after: error) {
+                // Another writer's durable replacement renamed or removed its `.pending-*` temporary (or any other
+                // entry) after the listing. A file that no longer exists needs no flag; its replacement inherits.
+                continue
             }
-            // Owner decision 2026-12-02: AI chats, kept suggestions and the owner's model config are
-            // her own input and go into the device backup. Rebuildable AI caches stay excluded.
-            let isDirectory = try child.resourceValues(forKeys: [.isDirectoryKey]).isDirectory == true
-            let assistant = isDirectory && child.lastPathComponent == "Assistant Library"
-            try flags.setExcluded(!assistant, at: child)
         }
         if files.fileExists(atPath: archive.path) {
             guard archive.standardizedFileURL.path == archive.resolvingSymlinksInPath().path else {
@@ -154,15 +190,20 @@ struct KeeperArchiveBackupPolicy: KeeperFilePolicy {
             let journal = archive.appending(path: "storage-freeing")
             try files.createDirectory(at: journal, withIntermediateDirectories: true)
             for child in try children(archive) {
-                guard try child.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink != true else {
-                    throw CoreError.unsafePath
-                }
                 let included = ["raw", "ledger", "offload-index"].contains(child.lastPathComponent)
-                if included {
-                    guard try child.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey]).isDirectory == true,
-                          child.standardizedFileURL.path == child.resolvingSymlinksInPath().path else { throw CoreError.unsafePath }
+                do {
+                    guard try child.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink != true else {
+                        throw CoreError.unsafePath
+                    }
+                    if included {
+                        guard try child.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey]).isDirectory == true,
+                              child.standardizedFileURL.path == child.resolvingSymlinksInPath().path else { throw CoreError.unsafePath }
+                    }
+                    try flags.setExcluded(!included, at: child)
+                } catch let error where !included && Self.vanished(child, after: error) {
+                    // A transient entry, such as a `.pending-*` temporary, disappeared after the listing.
+                    continue
                 }
-                try flags.setExcluded(!included, at: child)
             }
             try flags.setExcluded(false, at: archive)
         }

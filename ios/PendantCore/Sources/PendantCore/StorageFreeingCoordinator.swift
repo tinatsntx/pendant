@@ -100,6 +100,8 @@ public final class StorageFreeingCoordinator {
     }
     public var pendingScope: PageScope? { state.pending?.scope }
     public var needsReconciliation: Bool { state.pending != nil }
+    /// The recorder confirmed at least one earlier storage-free request. Presentation only.
+    public var hasConfirmedFrees: Bool { !state.confirmedThrough.isEmpty }
     public var notice: String? { state.message }
 
     public convenience init(archive: Archive, policy: PhoneStoragePolicy = .init(),
