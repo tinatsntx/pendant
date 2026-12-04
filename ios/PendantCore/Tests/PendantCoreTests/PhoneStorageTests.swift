@@ -190,6 +190,33 @@ final class PhoneStorageTests: XCTestCase, @unchecked Sendable {
         XCTAssertFalse(r.coordinator.needsReconciliation)
     }
 
+    /// Gemini 3: the same commit check applies when a pending trial settles on a later connection.
+    func testRefusalAtTheCommitAlsoAppliesToReconciliation() async throws {
+        let r = try PhoneRig()
+        let plan = try await r.plan()
+        var reads = 0
+        do {
+            try await r.coordinator.perform(plan, readStatus: {
+                reads += 1
+                if reads == 2 { throw CancellationError() } // The link is lost after the write.
+                return try r.status()
+            }, write: { try r.submit($0, $1) }, observeBatch: { _ in throw Refused() })
+            XCTFail("settled without a post-write status")
+        } catch is CancellationError {}
+        XCTAssertEqual(r.writes, 1)
+        XCTAssertTrue(r.coordinator.needsReconciliation)
+        do {
+            try await r.coordinator.reconcile(readStatus: { try r.status(oldest: plan.upTo + 1) },
+                                              observeBatch: { after in try r.batch(oldest: after.state.oldest) },
+                                              confirm: { _ in throw Refused() })
+            XCTFail("refused reconciliation passed the trial")
+        } catch is Refused {}
+        XCTAssertEqual(r.writes, 1)
+        XCTAssertFalse(r.coordinator.needsReconciliation)
+        XCTAssertFalse(r.coordinator.qualified(for: r.scope))
+        XCTAssertFalse(r.coordinator.hasConfirmedFrees)
+    }
+
     func testInterruptedAgeReplacementStartsFreshDayAtNextVerification() async throws {
         let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }

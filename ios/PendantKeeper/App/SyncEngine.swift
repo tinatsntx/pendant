@@ -1231,7 +1231,14 @@ final class SyncEngine {
         }
         if startResponsePending, phase == .receiving {
             switch event {
-            case let .payload(bytes), let .invalidPayload(bytes, _):
+            case let .invalidPayload(bytes, detail):
+                // Reported now, as live traffic is; only its evidence and the attempt's failure wait for the START
+                // response, so nothing is persisted before then.
+                sawUnresolvedFragment = true
+                storageAnomaly(detail)
+                holdEarly(event, size: bytes.count)
+                return
+            case let .payload(bytes):
                 holdEarly(event, size: bytes.count)
                 return
             default: break
@@ -1243,6 +1250,9 @@ final class SyncEngine {
             // report below is unchanged.
             let recovering = downloadsOnRecovery != nil
             if recovering { noteRecoveryFragment(bytes, detail: detail) }
+            // A fragment the reassembler refused, or a group it dropped itself on a conflicting piece, was never
+            // examined: the fragment rule applies.
+            sawUnresolvedFragment = true
             storageAnomaly(detail)
             reserved?.invalidate(StorageFreeingError.unexpectedDelivery(detail))
             if mayPersistBatchTraffic { preserveUnexpected(bytes, index: 0, detail: detail) }
@@ -1516,7 +1526,7 @@ final class SyncEngine {
         try store.begin(record)
         // A new batch, such as a storage-freeing follow-up, is unconfirmed until its own START is acknowledged.
         confirmedBatch = nil
-        discardEarlyTraffic()
+        abandonEarlyTraffic("left from an earlier batch")
         // Every batch, including a storage-freeing follow-up: no fragment received before START can complete a later
         // message. No radio event can arrive between here and the START write below, so this is immediately before
         // it, and it also covers every exit before START. Fragments that begin after START are reassembled normally.
@@ -1561,9 +1571,23 @@ final class SyncEngine {
     /// an anomaly was already reported; locking again is harmless.
     private func unresolvedFragments(_ messages: [FragmentReassembler.Unfinished], _ event: String) {
         guard !messages.isEmpty else { return }
-        sawUnresolvedFragment = true
         let bytes = messages.reduce(0) { $0 + $1.bytes }
-        storageAnomaly("\(messages.count) unfinished message(s) (\(bytes) bytes) \(event) on \(target?.uuidString ?? "?").")
+        unresolvedTraffic("\(messages.count) unfinished message(s) (\(bytes) bytes) \(event)")
+    }
+
+    /// The same rule for anything else that reached Keeper and was never examined: early traffic an unconfirmed batch
+    /// abandons (held messages and held fragment errors, among them a group the reassembler dropped itself on a
+    /// conflicting piece), and the notification an overflow consumes.
+    private func unresolvedTraffic(_ detail: String) {
+        sawUnresolvedFragment = true
+        storageAnomaly("\(detail) on \(target?.uuidString ?? "?").")
+    }
+
+    /// Discards held early traffic; anything held was never examined and is reported.
+    private func abandonEarlyTraffic(_ event: String) {
+        let held = (count: earlyTraffic.count, bytes: earlyTrafficBytes)
+        discardEarlyTraffic()
+        if held.count > 0 { unresolvedTraffic("\(held.count) held message(s) or fragment error(s) (\(held.bytes) bytes) \(event)") }
     }
 
     /// Every storage-freeing commit point calls this in the same synchronous step as its commit: accepting the stopped
@@ -1592,11 +1616,15 @@ final class SyncEngine {
         }
     }
 
-    /// Never dropped silently: the partial messages and the held ones are cleared, and the batch stops unconfirmed,
-    /// keeps nothing, and is not used for storage freeing. Nothing is lost: the pages stay on the Pendant.
+    /// Never dropped silently: the partial messages, the held ones and the crossing notification are dropped unexamined,
+    /// which is a storage anomaly; the batch stops unconfirmed, keeps nothing, and is not used for storage freeing.
+    /// Nothing is lost: the pages stay on the Pendant.
     private func overflowEarlyTraffic() {
-        unresolvedFragments(radio.discardPartialMessages(), "dropped at the early-traffic limit")
+        let open = radio.discardPartialMessages()
+        let held = earlyTraffic.count
         discardEarlyTraffic()
+        unresolvedTraffic("\(open.count) unfinished message(s), \(held) held message(s) or fragment error(s) and the "
+                          + "crossing notification dropped at the early-traffic limit")
         batchProblem = Self.earlyTrafficOverflow
         suppressStorageWork = true
         stopBatch(reason: Self.earlyTrafficOverflow)
@@ -1629,9 +1657,12 @@ final class SyncEngine {
         let id = record.id, generation = connection
         let held = earlyTraffic
         discardEarlyTraffic()
-        for event in held {
+        for (replayed, event) in held.enumerated() {
             guard connection == generation, confirmedBatch == id, journal.active?.id == id,
-                  phase == .receiving || phase == .stopping else { break }
+                  phase == .receiving || phase == .stopping else {
+                unresolvedTraffic("\(held.count - replayed) held message(s) or fragment error(s) dropped unreplayed")
+                break
+            }
             receive(event)
         }
     }
@@ -1754,7 +1785,7 @@ final class SyncEngine {
         // Unconfirmed: nothing open in the reassembler can belong to a usable batch, and 64 open groups would make
         // the reassembler refuse the OFF status itself.
         if startResponsePending { unresolvedFragments(radio.discardPartialMessages(), "dropped at STOP of an unconfirmed batch") }
-        discardEarlyTraffic()
+        abandonEarlyTraffic("dropped at STOP of an unconfirmed batch")
         stopReason = reason
         stopStatusRequest = nil
         stopRejection = ""
@@ -1983,6 +2014,7 @@ final class SyncEngine {
         if downloadsOnRecovery != nil || !radio.unfinishedMessages.isEmpty {
             unresolvedFragments(radio.discardPartialMessages(), "dropped when the attempt ended")
         }
+        abandonEarlyTraffic("dropped when the attempt ended")
         // A cleanup reconnect is already scheduled for when this link closes. A second end (a replayed or trailing
         // error, a failure while disconnecting) neither replaces nor cancels it, nor its disconnect timeout.
         if cleanupScheduled, phase == .disconnecting { return }

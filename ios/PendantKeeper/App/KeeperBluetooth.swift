@@ -307,13 +307,13 @@ final class KeeperBluetooth: NSObject, KeeperRadio, @preconcurrency CBCentralMan
         guard error == nil, let bytes = c.value else { event?(.failed("Pendant notification failed.")); return }
         inboundBytes += bytes.count
         guard inboundBytes <= receiveLimit else { event?(.failed("Receive limit reached for this connection.")); return }
-        let received = Result { try assembler.receive(bytes) }
-        // Counted before anything it completes, so unfinished messages count too.
+        // Counted before the reassembler sees it, so unfinished messages count too, and a consumed notification
+        // never completes or poisons a group the engine is about to discard and report.
         currentNotificationConsumed = false
         event?(.notified(bytes.count))
         guard !closing, target === p, !currentNotificationConsumed else { currentNotificationConsumed = false; return }
         do {
-            guard let message = try received.get() else { return }
+            guard let message = try assembler.receive(bytes) else { return }
             if let id = statusRequest, let generation,
                (try? StorageFreeingStatus.matchesResponse(message, requestID: id)) == true {
                 statusRequest = nil
