@@ -196,6 +196,9 @@ final class SyncEngine {
     private var preflightRequest: UInt32?
     private var stopStatusRequest: UInt32?
     private var statusRejection = ""
+    /// Diagnostics only: replies during preflight or STOP that the check never even looks at, recorded at most
+    /// a few times per attempt so a stream of pages cannot push out the useful entries.
+    private var unexaminedRepliesRecorded = 0
     /// The latest refused stop or fresh-status reply, appended to the matching timeout message.
     private var stopRejection = ""
     private var stopReason: String?
@@ -1005,6 +1008,19 @@ final class SyncEngine {
         diagnostics = diagnosticsStore.diagnostics
     }
 
+    /// Diagnostics only: records a reply the downloads-off check never examines, such as a response without a
+    /// status message or a payload that does not parse. Capped per attempt; it never changes the gate.
+    private func noteUnexaminedReply(_ data: Data, phase: StatusRejectionEvent.Phase, request: UInt32?) {
+        guard unexaminedRepliesRecorded < 5 else { return }
+        unexaminedRepliesRecorded += 1
+        let diagnosis = request.map { TrialStorageSnapshot.batchStoppedDiagnosis(data, requestID: $0) }
+        let note = "Reply not examined by the downloads-off check (no complete status message): "
+            + (diagnosis?.summary ?? Self.noOutstandingRequest)
+        diagnosticsStore.recordStatusRejection(phase: phase, requestID: request, code: "unexamined:" + (diagnosis?.code ?? "noOutstandingRequest"),
+                                               diagnosis: note, payload: data)
+        diagnostics = diagnosticsStore.diagnostics
+    }
+
     static let noOutstandingRequest = "Keeper had no status request outstanding."
 
     /// The owner-facing suffix for a refused reply, such as " (Pendant reported downloads on, mode 1.)".
@@ -1108,6 +1124,7 @@ final class SyncEngine {
         preflightRequest = nil
         stopStatusRequest = nil
         statusRejection = ""
+        unexaminedRepliesRecorded = 0
         stopRejection = ""
         phase = .connecting
         message = "Connecting…"
@@ -1250,7 +1267,11 @@ final class SyncEngine {
 
     private func preflight(_ data: Data) throws {
         let fields = (try? TrialStorageSnapshot.fieldNumbers(in: data)) ?? []
-        guard fields.contains(5) else { return }
+        guard fields.contains(5) else {
+            // Diagnostics only: the gate ignores a reply without a status message, exactly as before.
+            noteUnexaminedReply(data, phase: .preflight, request: preflightRequest)
+            return
+        }
         guard let request = preflightRequest,
               (try? TrialStorageSnapshot.confirmsBatchStopped(data, requestID: request)) == true else {
             // Diagnostics only. The gate above is unchanged and decides alone.
@@ -1438,7 +1459,13 @@ final class SyncEngine {
     /// Diagnostics only: records a status reply to the outstanding stop or fresh-status request that the
     /// unchanged check in `confirmStop` will refuse. It never clears or holds the gate.
     private func noteStopRejection(_ data: Data) {
-        guard let request = stopStatusRequest, ((try? TrialStorageSnapshot.fieldNumbers(in: data)) ?? []).contains(5),
+        let fields = (try? TrialStorageSnapshot.fieldNumbers(in: data)) ?? []
+        if !fields.contains(5), !fields.contains(2) {
+            let stage: StatusRejectionEvent.Phase = phase == .stopping ? .stopConfirmation : purpose == .freshStatus ? .freshStatus : .cleanupStop
+            noteUnexaminedReply(data, phase: stage, request: stopStatusRequest)
+            return
+        }
+        guard let request = stopStatusRequest, fields.contains(5),
               (try? TrialStorageSnapshot.confirmsBatchStopped(data, requestID: request)) != true else { return }
         let diagnosis = TrialStorageSnapshot.batchStoppedDiagnosis(data, requestID: request)
         stopRejection = Self.rejectionSuffix(diagnosis)
