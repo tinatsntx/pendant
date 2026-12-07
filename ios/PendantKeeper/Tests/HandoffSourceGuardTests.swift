@@ -230,6 +230,21 @@ final class HandoffSourceGuardTests: XCTestCase {
         XCTAssertFalse(refreshing.contains("finish("))
     }
 
+    /// The one transcript store is opened in the iPhone's zone and keeps it until Keeper closes, as on
+    /// `main`: nothing in the app moves it while it is open (review of PR #28, round 12, finding 2).
+    func testTheTranscriptStoreKeepsItsZoneWhileOpen() throws {
+        let handoff = try source("KeeperHandoff.swift")
+        XCTAssertEqual(occurrences(of: "TranscriptStore(directory: directory, timeZone: .current,", in: handoff), 1)
+        let app = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("App")
+        for file in try FileManager.default.contentsOfDirectory(atPath: app.path) where file.hasSuffix(".swift") {
+            let text = try source(file)
+            for needle in ["setTimeZone", "NSSystemTimeZoneDidChange", "followCurrentTimeZone"] {
+                XCTAssertEqual(occurrences(of: needle, in: text), 0, "\(file): \(needle)")
+            }
+        }
+    }
+
     /// Transcript export is off in this release (`KeeperFeatures.transcriptExport`): no intent that
     /// returns transcript or note text is compiled (App Intents registers every compiled `AppIntent`),
     /// no screen offers a hand-off, the share release refuses, the Shortcuts setting is hidden, and the

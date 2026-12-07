@@ -284,36 +284,42 @@ func temporaryDirectory() throws -> URL {
 
 }
 
-/// Codex P1-2: when the iPhone changes zone, the store names days in the new zone, so the day Keeper
-/// shows, the passages it selects and the zone a day mark is stored with all agree.
-@Test func theStoreFollowsANewTimeZone() async throws {
+/// Round 12, Codex finding 2, as on `main`: the open store keeps the zone it was opened in for its
+/// whole life. Nothing moves it, so its day index, exports and a committed summary stay in that zone;
+/// a store opened later in another zone names days there (its open-time rebuild, as on `main`).
+@Test func theOpenStoreKeepsItsZoneAndSummary() async throws {
     let directory = try temporaryDirectory()
     defer { try? FileManager.default.removeItem(at: directory) }
     let chicago = try #require(TimeZone(identifier: "America/Chicago"))
     let losAngeles = try #require(TimeZone(identifier: "America/Los_Angeles"))
     let store = try TranscriptStore(directory: directory, timeZone: chicago)
-    let start = try #require(ISO8601DateFormatter().date(from: "2026-12-02T06:15:00Z"))
+    let iso = ISO8601DateFormatter()
+    let start = try #require(iso.date(from: "2026-12-02T06:15:00Z"))
     try await store.save(Transcript(recordingID: "trip", recordingStart: start, segments: [
         TranscriptSegment(startOffset: 0, endOffset: 30, text: "Late words."),
     ], engine: .speechAnalyzer, localeIdentifier: "en_US"))
-    let chicagoDay = try await store.transcriptDay("2026-12-02")
-    #expect(chicagoDay.passages.map(\.text) == ["Late words."])
-    // Codex round 3, A: the day carries the absolute interval its passages were grouped by.
-    let iso = ISO8601DateFormatter()
-    let chicagoStart = try #require(iso.date(from: "2026-12-02T06:00:00Z"))
-    let chicagoEnd = try #require(iso.date(from: "2026-12-03T06:00:00Z"))
-    #expect(chicagoDay.shown == DateInterval(start: chicagoStart, end: chicagoEnd))
-    #expect(chicagoDay.timeZoneIdentifier == "America/Chicago")
-    #expect(try await store.transcriptDay("2026-12-01").passages.isEmpty)
-    try await store.setTimeZone(losAngeles)
-    #expect(try await store.transcriptDay("2026-12-01").shown?.start == iso.date(from: "2026-12-01T08:00:00Z"))
-    #expect(await store.timeZone.identifier == "America/Los_Angeles")
-    #expect(try await store.transcriptDay("2026-12-01").passages.map(\.text) == ["Late words."])
-    #expect(try await store.transcriptDay("2026-12-02").passages.isEmpty)
-    // A store reopened in the new zone agrees, and setting the same zone again changes nothing.
-    try await store.setTimeZone(losAngeles)
+    #expect(try await store.saveSummary(DailySummary(engine: .extractive, text: "Synthetic committed summary."),
+                                        for: store.transcriptDay("2026-12-02")))
+    let summaryFile = directory.appending(path: "summaries/2026-12-02.json")
+    let committed = try Data(contentsOf: summaryFile)
+    #expect(await store.timeZone.identifier == "America/Chicago")
+    let day = try await store.transcriptDay("2026-12-02")
+    #expect(day.passages.map(\.text) == ["Late words."])
+    #expect(day.summary?.text == "Synthetic committed summary.")
+    #expect(day.timeZoneIdentifier == "America/Chicago")
+    let dayStart = try #require(iso.date(from: "2026-12-02T06:00:00Z"))
+    let dayEnd = try #require(iso.date(from: "2026-12-03T06:00:00Z"))
+    #expect(day.shown == DateInterval(start: dayStart, end: dayEnd))
+    #expect(try await store.daysWithSummaries() == ["2026-12-02"])
+    #expect(try await store.daysNeedingSummary().isEmpty)
+    #expect(try Data(contentsOf: summaryFile) == committed)
+    let stamp = try Data(contentsOf: directory.appending(path: ".transcript-projections"))
+    #expect(String(decoding: stamp, as: UTF8.self) == "3 America/Chicago")
+    // Keeper's next launch after the iPhone moved: the store opens in the new zone, as on `main`.
     let reopened = try TranscriptStore(directory: directory, timeZone: losAngeles)
+    #expect(await reopened.timeZone.identifier == "America/Los_Angeles")
     #expect(try await reopened.transcriptDay("2026-12-01").passages.map(\.text) == ["Late words."])
+    #expect(try Data(contentsOf: summaryFile) == committed)
 }
 
 /// A store opened in one zone reports the same absolute spans after the iPhone moves to another, so a
@@ -330,64 +336,6 @@ func temporaryDirectory() throws -> URL {
     let fromChicago = try await chicago.transcript(for: "trip")?.coveredSpan
     #expect(try await losAngeles.transcript(for: "trip")?.coveredSpan == fromChicago)
     #expect(fromChicago == DateInterval(start: start, end: start.addingTimeInterval(30)))
-}
-
-/// Gemini round 4, 6: a time-zone change that fails (a transcript file that cannot be read, here a
-/// folder where a record should be: a storage error; a damaged record stops it too) keeps the
-/// old zone, formatters and projection stamp: once the file is fixed, the store names days and writes
-/// its stamp in the old zone, and a later call can still move it.
-@Test func aFailedTimeZoneChangeKeepsTheOldZone() async throws {
-    let directory = try temporaryDirectory()
-    defer { try? FileManager.default.removeItem(at: directory) }
-    let chicago = try #require(TimeZone(identifier: "America/Chicago"))
-    let losAngeles = try #require(TimeZone(identifier: "America/Los_Angeles"))
-    let store = try TranscriptStore(directory: directory, timeZone: chicago)
-    let start = try #require(ISO8601DateFormatter().date(from: "2026-12-02T06:15:00Z"))
-    try await store.save(Transcript(recordingID: "trip", recordingStart: start, segments: [
-        TranscriptSegment(startOffset: 0, endOffset: 30, text: "Late words."),
-    ], engine: .speechAnalyzer, localeIdentifier: "en_US"))
-    let bad = directory.appending(path: "recordings/unreadable.json", directoryHint: .isDirectory)
-    try FileManager.default.createDirectory(at: bad, withIntermediateDirectories: false)
-    await #expect(throws: (any Error).self) { try await store.setTimeZone(losAngeles) }
-    #expect(await store.timeZone.identifier == "America/Chicago")
-    try FileManager.default.removeItem(at: bad)
-    try await expectChicagoListing(store, directory: directory)
-    try await store.setTimeZone(losAngeles)
-    #expect(try await store.transcriptDay("2026-12-01").passages.map(\.text) == ["Late words."])
-}
-
-/// The same for a change that is cancelled before its rebuild finishes.
-@Test func aCancelledTimeZoneChangeKeepsTheOldZone() async throws {
-    let directory = try temporaryDirectory()
-    defer { try? FileManager.default.removeItem(at: directory) }
-    let chicago = try #require(TimeZone(identifier: "America/Chicago"))
-    let losAngeles = try #require(TimeZone(identifier: "America/Los_Angeles"))
-    let store = try TranscriptStore(directory: directory, timeZone: chicago)
-    let start = try #require(ISO8601DateFormatter().date(from: "2026-12-02T06:15:00Z"))
-    try await store.save(Transcript(recordingID: "trip", recordingStart: start, segments: [
-        TranscriptSegment(startOffset: 0, endOffset: 30, text: "Late words."),
-    ], engine: .speechAnalyzer, localeIdentifier: "en_US"))
-    let change = Task {
-        while !Task.isCancelled { await Task.yield() }
-        try await store.setTimeZone(losAngeles)
-    }
-    change.cancel()
-    await #expect(throws: CancellationError.self) { try await change.value }
-    #expect(await store.timeZone.identifier == "America/Chicago")
-    try await expectChicagoListing(store, directory: directory)
-}
-
-private func expectChicagoListing(_ store: TranscriptStore, directory: URL) async throws {
-    let iso = ISO8601DateFormatter()
-    let day = try await store.transcriptDay("2026-12-02")
-    #expect(day.passages.map(\.text) == ["Late words."])
-    #expect(day.timeZoneIdentifier == "America/Chicago")
-    let dayStart = try #require(iso.date(from: "2026-12-02T06:00:00Z"))
-    let dayEnd = try #require(iso.date(from: "2026-12-03T06:00:00Z"))
-    #expect(day.shown == DateInterval(start: dayStart, end: dayEnd))
-    #expect(try await store.transcriptDay("2026-12-01").passages.isEmpty)
-    let stamp = try Data(contentsOf: directory.appending(path: ".transcript-projections"))
-    #expect(String(decoding: stamp, as: UTF8.self) == "3 America/Chicago")
 }
 
 /// Codex round 4, 6: one actor call searches and reads each match's segments from the saved
@@ -490,9 +438,9 @@ private func expectChicagoListing(_ store: TranscriptStore, directory: URL) asyn
     #expect(matches.map(\.version) == [second.version])
 }
 
-/// Round 5, Codex 8: an offset too large to show is refused on save, and a saved file holding one is
-/// refused on read.
-@Test func hugeOffsetsAreRefusedOnSaveAndOnRead() async throws {
+/// Round 5, Codex 8: an offset too large to show is refused on save. Round 12, Codex finding 1: a saved
+/// file holding one is read as `main` reads it.
+@Test func hugeOffsetsAreRefusedOnSaveAndReadAsOnMain() async throws {
     let directory = try temporaryDirectory()
     defer { try? FileManager.default.removeItem(at: directory) }
     let store = try TranscriptStore(directory: directory, timeZone: .gmt)
@@ -510,7 +458,64 @@ private func expectChicagoListing(_ store: TranscriptStore, directory: URL) asyn
     let text = try String(contentsOf: file, encoding: .utf8)
     try Data(text.replacingOccurrences(of: #""endOffset":5"#, with: #""endOffset":1e300"#).utf8).write(to: file)
     #expect(try String(contentsOf: file, encoding: .utf8) != text)
-    await #expect(throws: (any Error).self) { try await store.snapshot(for: "dev:1:e1:10:0") }
+    #expect(try await store.snapshot(for: "dev:1:e1:10:0")?.transcript.segments.first?.endOffset == 1e300)
+}
+
+/// A transcript saved over the limit (written straight to its file, as an older build or a restored
+/// backup could leave it): one second past `Transcript.maximumOffset` on the day's other record.
+private func overLimitDay(in directory: URL, store: TranscriptStore, start: Date) async throws -> URL {
+    try await store.save(words("dev:1:e1:10:0", "Bluebird synthetic words.", at: start),
+                         sourceRevision: RecordingRevision(start: start, duration: 30, revision: "10:12:3"), wallClockAt: nil)
+    let record = try file(containing: "Bluebird", in: directory)
+    let text = try String(contentsOf: record, encoding: .utf8)
+    let over = text.replacingOccurrences(of: #""endOffset":5"#, with: #""endOffset":100000001"#)
+    try #require(over != text)
+    try Data(over.utf8).write(to: record)
+    return record
+}
+
+/// Round 12, Codex finding 1, as on `main`: a saved record with an offset over the limit is read, not
+/// treated as damaged. The rebuild, a save of another recording on its day, search and the day all
+/// work, the queue reports nothing, and the record itself is never rewritten or lost.
+@Test func anOverLimitRecordIsReadAsOnMain() async throws {
+    let directory = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let store = try TranscriptStore(directory: directory, timeZone: .gmt)
+    let start = try #require(ISO8601DateFormatter().date(from: "2026-12-01T12:00:00Z"))
+    let record = try await overLimitDay(in: directory, store: store, start: start)
+    let recordBytes = try Data(contentsOf: record)
+    try await store.rebuild()
+    try await store.save(words("dev:1:e1:20:0", "Kestrel synthetic words.", at: start.addingTimeInterval(600)))
+    #expect(FileManager.default.fileExists(atPath: directory.appending(path: ".transcript-projections").path))
+    #expect(try await store.search("Bluebird").map(\.recordingID) == ["dev:1:e1:10:0"])
+    #expect(try await store.search("Kestrel").map(\.recordingID) == ["dev:1:e1:20:0"])
+    #expect(try await store.transcriptDay("2026-12-01").passages.map(\.text)
+        == ["Bluebird synthetic words.", "Kestrel synthetic words."])
+    #expect(try await store.damagedRecords(among: ["dev:1:e1:10:0"]).isEmpty)
+    let queue = AutoTranscriptionQueue(store: store, transcriber: FakeTranscriber(segments: [])) { nil }
+    let unchanged = [TranscriptionRecording(id: "dev:1:e1:10:0", start: start, duration: 30, revision: "10:12:3", unreadablePages: [])]
+    #expect(try await queue.refresh(unchanged) == 0)
+    try await queue.run(unchanged, deadline: Date().addingTimeInterval(30)) { _ in URL(fileURLWithPath: "/synthetic.wav") }
+    #expect(try await store.autoTranscriptionStatus().damagedRecordIDs == nil)
+    #expect(try Data(contentsOf: record) == recordBytes)
+}
+
+/// Round 12, Codex finding 3, as on `main`: a day holding an over-limit record is summarised on the
+/// first run, after which nothing asks for another charging wake.
+@Test func anOverLimitDayIsSummarisedOnceAndNeedsNoMoreWakes() async throws {
+    let directory = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let store = try TranscriptStore(directory: directory, timeZone: .gmt)
+    let start = try #require(ISO8601DateFormatter().date(from: "2026-12-01T12:00:00Z"))
+    _ = try await overLimitDay(in: directory, store: store, start: start)
+    try await store.rebuild()
+    #expect(try await store.daysNeedingSummary() == ["2026-12-01"])
+    let queue = AutoTranscriptionQueue(store: store, transcriber: FakeTranscriber(segments: [])) { nil }
+    #expect(try await queue.needsCharging())
+    try await DailySummarizer(model: nil).regenerateChangedDays(in: store)
+    #expect(try await store.transcriptDay("2026-12-01").summary != nil)
+    #expect(try await store.daysNeedingSummary().isEmpty)
+    #expect(try await !queue.needsCharging())
 }
 
 // MARK: Round 6 review findings on PR #28 (Codex 1, 4 and 8). Synthetic data only.
@@ -657,6 +662,41 @@ private func file(containing text: String, in directory: URL) throws -> URL {
     #expect(try await store.autoTranscriptionStatus().queuedCount == 0)
 }
 
+/// Round 12, Codex finding 4: the copy of the fuller transcript is a confirmed regrouping's first
+/// write. When it cannot be made (a file stands where the `replaced` folder goes), the save throws
+/// before anything else is written: the record, exports, search index and projection stamp are all as
+/// they were, and the store still works.
+@Test func aFailedCopyOfTheFullerTranscriptWritesNothing() async throws {
+    let directory = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let store = try TranscriptStore(directory: directory, timeZone: .gmt)
+    let start = try #require(ISO8601DateFormatter().date(from: "2026-12-01T12:00:00Z"))
+    let id = "dev:1:e1:10:0"
+    try await store.save(words(id, "Complete synthetic words.", at: start),
+                         sourceRevision: RecordingRevision(start: start, duration: 60, revision: "10:20:11"), wallClockAt: nil)
+    try await store.save(words("dev:1:e1:30:0", "Kestrel synthetic words.", at: start.addingTimeInterval(600)))
+    try Data("not a folder".utf8).write(to: directory.appending(path: "replaced"))
+    func everything() throws -> [String: Data] {
+        var result: [String: Data] = [:]
+        for path in FileManager.default.subpaths(atPath: directory.path) ?? [] {
+            var isDirectory: ObjCBool = false
+            let url = directory.appending(path: path)
+            guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory), !isDirectory.boolValue else { continue }
+            result[path] = try Data(contentsOf: url)
+        }
+        return result
+    }
+    let before = try everything()
+    #expect(before[".transcript-projections"] != nil)
+    let shorter = RecordingRevision(start: start, duration: 30, revision: "10:15:6")
+    await #expect(throws: (any Error).self) {
+        try await store.save(words(id, "Regrouped.", at: start), sourceRevision: shorter, wallClockAt: nil, unreadablePages: [])
+    }
+    #expect(try everything() == before)
+    #expect(try await store.transcript(for: id)?.segments.first?.text == "Complete synthetic words.")
+    #expect(try await store.search("Kestrel").map(\.recordingID) == ["dev:1:e1:30:0"])
+}
+
 /// The transcript library's own files (records, exports, summaries, kept transcripts) by path relative
 /// to `directory`, with their bytes. The search index, its stamp and the queue status are projections
 /// and bookkeeping that `main` deletes or rewrites when it refuses, so they are not compared.
@@ -684,12 +724,11 @@ private func damage(_ record: URL) throws -> Data {
     return bytes
 }
 
-/// Review at f340bd5: a damaged record (truncated, a missing field, or an offset Keeper refuses, which
-/// `main` would read) stops the store exactly as on `main`. The rebuild throws, and once it has,
-/// every read and every save, manual or automatic, throws too; a time-zone change is refused and
-/// keeps the old zone. No record, export or summary changes.
+/// Review at f340bd5: a damaged record (truncated, or a missing field) stops the store exactly as on
+/// `main`. The rebuild throws, and once it has, every read and every save, manual or automatic, throws
+/// too. No record, export or summary changes.
 @Test func aDamagedRecordStopsTheStoreAsOnMain() async throws {
-    enum Kind: CaseIterable { case truncated, missingField, malformedOffset }
+    enum Kind: CaseIterable { case truncated, missingField }
     for kind in Kind.allCases {
         let directory = try temporaryDirectory()
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -706,17 +745,12 @@ private func damage(_ record: URL) throws -> Data {
         switch kind {
         case .truncated: _ = try damage(record)
         case .missingField: try Data(#"{"recordingID":"dev:1:e1:10:0"}"#.utf8).write(to: record)
-        case .malformedOffset:
-            let text = try String(contentsOf: record, encoding: .utf8)
-            try Data(text.replacingOccurrences(of: #""endOffset":5"#, with: #""endOffset":1e300"#).utf8).write(to: record)
         }
         let before = try files(in: directory)
         await #expect(throws: (any Error).self, "\(kind)") { try await store.rebuild() }
         await #expect(throws: (any Error).self, "\(kind)") { try await store.search("Kestrel") }
         await #expect(throws: (any Error).self, "\(kind)") { try await store.transcriptDay("2026-12-02") }
         await #expect(throws: (any Error).self, "\(kind)") { try await store.daySnapshot("2026-12-01") }
-        await #expect(throws: (any Error).self, "\(kind)") { try await store.setTimeZone(TimeZone(identifier: "Asia/Tokyo")!) }
-        #expect(await store.timeZone.identifier == "GMT", "\(kind)")
         await #expect(throws: (any Error).self, "\(kind)") {
             try await store.save(words("dev:1:e1:20:0", "Kestrel by hand.", at: start.addingTimeInterval(600)))
         }
@@ -731,8 +765,8 @@ private func damage(_ record: URL) throws -> Data {
     }
 }
 
-/// Review at f340bd5, Codex regression 1: a time-zone rebuild interrupted after SQLite moved a
-/// recording from Dec 2 to Dec 1, then that recording's JSON damaged. As on `main`, every save is
+/// Review at f340bd5, Codex regression 1: the rebuild of a store reopened in a new zone interrupted
+/// after SQLite moved a recording from Dec 2 to Dec 1, then that recording's JSON damaged. As on `main`, every save is
 /// refused, automatic or manual, and Dec 1's and Dec 2's exports, Dec 2's committed summary and the
 /// original words all stay.
 @Test func aDirtyIndexFromAnotherZoneRefusesEverySave() async throws {

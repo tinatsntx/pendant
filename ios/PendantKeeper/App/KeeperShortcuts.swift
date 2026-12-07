@@ -88,8 +88,7 @@ struct GetKeeperTranscriptsIntent: AppIntent {
         guard let store = try KeeperTranscripts.existingStore() else {
             throw KeeperShortcutError(message: "Keeper has no transcripts yet.")
         }
-        // Days are selected in the zone the store names them in, after moving it to the current zone.
-        await KeeperTranscripts.followCurrentTimeZone()
+        // Days are selected in the zone the store names them in.
         // While a day is marked, the check needs a current archive index: check new recordings now,
         // waiting for the archive to open if Keeper was just launched to run this action.
         if await services.marks.unavailable() != nil { await KeeperMedia.ensurePrivacyIndex() }

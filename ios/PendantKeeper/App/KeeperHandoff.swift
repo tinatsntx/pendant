@@ -8,15 +8,13 @@ import PendantTranscripts
 /// queue and the Shortcuts actions all share it, because the store must be the only writer of its
 /// folder (its own rule) and the Shortcuts actions run in the app's process.
 ///
-/// The store names days in the iPhone's time zone and follows it when it changes, for display and for
-/// the days Shortcuts select. Privacy never depends on this: a day mark stores the absolute interval
-/// the owner saw (`PrivateDayMark`), and the check reads no zone.
+/// The store names days in the iPhone's time zone when it is first opened and keeps that zone until
+/// Keeper closes, as `TranscriptStore` does on `main`; Shortcuts select days in the same zone
+/// (`TranscriptStore.timeZone`). Privacy never depends on this: a day mark stores the absolute
+/// interval the owner saw (`PrivateDayMark`), and the check reads no zone.
 enum KeeperTranscripts {
     private static let lock = NSLock()
     nonisolated(unsafe) private static var opened: (path: String, store: TranscriptStore)?
-    nonisolated(unsafe) private static var zoneObserver: (any NSObjectProtocol)?
-    /// The last zone-following run started. Runs are chained so two never move the store at once.
-    nonisolated(unsafe) private static var following: Task<Void, Never>?
 
     static var directory: URL? {
         (try? SyncJournalStore.defaultDirectory())?.appending(path: "Transcript Library", directoryHint: .isDirectory)
@@ -24,60 +22,24 @@ enum KeeperTranscripts {
 
     /// The store for `directory`, opened once. `prepare` runs before the first open only.
     static func store(at directory: URL, prepare: () throws -> Void) throws -> TranscriptStore {
-        let (store, wasOpen) = try lock.withLock { () throws -> (TranscriptStore, Bool) in
+        try lock.withLock { () throws -> TranscriptStore in
             let path = directory.standardizedFileURL.path
-            if let opened, opened.path == path { return (opened.store, true) }
+            if let opened, opened.path == path { return opened.store }
             try prepare()
             // Every transcript save advances the privacy epoch at the write itself.
             let store = try TranscriptStore(directory: directory, timeZone: .current,
                                             privacyChanged: { PrivacyEpoch.shared.advance() })
             opened = (path, store)
-            if zoneObserver == nil {
-                zoneObserver = NotificationCenter.default.addObserver(forName: .NSSystemTimeZoneDidChange, object: nil, queue: nil) { _ in
-                    Task { await followCurrentTimeZone() }
-                }
-            }
-            return (store, false)
+            return store
         }
-        // In case the change notification was missed.
-        if wasOpen { Task { await followCurrentTimeZone() } }
-        return store
     }
 
     /// The store if the library exists. Never creates the folder: a Shortcut run before Keeper has
     /// transcribed anything finds no transcripts.
     static func existingStore() throws -> TranscriptStore? {
-        if let current = lock.withLock({ opened?.store }) {
-            Task { await followCurrentTimeZone() }
-            return current
-        }
+        if let current = lock.withLock({ opened?.store }) { return current }
         guard let directory, FileManager.default.fileExists(atPath: directory.path) else { return nil }
         return try store(at: directory, prepare: {})
-    }
-
-    /// Moves the open store to the iPhone's current zone if it changed, after any run still going, so
-    /// the days it lists and the days Shortcuts select agree. Called when the system zone changes, when
-    /// the store is fetched, and before each hand-off or Shortcuts run. A failed move leaves the store
-    /// in its old zone (`TranscriptStore.setTimeZone`), and the next run tries again.
-    static func followCurrentTimeZone() async {
-        let run: Task<Void, Never> = lock.withLock {
-            let previous = following
-            let next = Task {
-                await previous?.value
-                await followNow()
-            }
-            following = next
-            return next
-        }
-        await run.value
-    }
-
-    private static func followNow() async {
-        guard let store = lock.withLock({ opened?.store }) else { return }
-        NSTimeZone.resetSystemTimeZone()
-        let zone = TimeZone.current
-        guard await store.timeZone.identifier != zone.identifier else { return }
-        try? await store.setTimeZone(zone)
     }
 }
 
@@ -411,7 +373,6 @@ final class KeeperAIState {
     func compose(_ selection: HandoffSelection, question: String, includeDailyNote: Bool) async throws -> HandoffPayload {
         guard let services else { throw HandoffRefusal.nothingSelected }
         guard let store = try KeeperTranscripts.existingStore() else { throw HandoffRefusal.nothingSelected }
-        await KeeperTranscripts.followCurrentTimeZone()
         // While a day is marked, the check needs a current archive index; check new recordings first.
         if await services.marks.unavailable() != nil { await KeeperMedia.ensurePrivacyIndex() }
         let composer = services.composer

@@ -45,17 +45,17 @@ public actor TranscriptStore {
     private let summaries: URL
     private let database: URL
     private let projectionStamp: URL
-    private var stampContents: Data
+    private let stampContents: Data
     private let queueStatusFile: URL
-    private var dayFormat: DateFormatter
-    private var timeFormat: DateFormatter
-    /// The zone days and times are named in. `setTimeZone` changes it.
-    public private(set) var timeZone: TimeZone
+    private let dayFormat: DateFormatter
+    private let timeFormat: DateFormatter
+    /// The zone days and times are named in, fixed for the life of the store.
+    public let timeZone: TimeZone
     private var observers: [UUID: AsyncStream<Void>.Continuation] = [:]
     /// Called synchronously at every write that changes what a transcript or a day's note says (a
-    /// transcript's JSON, a daily summary) or which day a passage is on (a zone change), before the
-    /// write and after it, before any projection work. Keeper advances its privacy epoch here, so text
-    /// read before a save is refused at the last check before it leaves.
+    /// transcript's JSON, a daily summary), before the write and after it, before any projection work.
+    /// Keeper advances its privacy epoch here, so text read before a save is refused at the last check
+    /// before it leaves.
     private let privacyChanged: @Sendable () -> Void
     public init(directory: URL, timeZone: TimeZone = .current, privacyChanged: @escaping @Sendable () -> Void = {}) throws {
         guard directory.isFileURL else { throw CocoaError(.fileWriteUnsupportedScheme) }
@@ -80,29 +80,6 @@ public actor TranscriptStore {
     /// Once JSON is written, a projection error can be retried without duplicating the transcript.
     public func save(_ transcript: Transcript) throws {
         try save(transcript, wallClockAt: nil)
-    }
-
-    /// Names days and times in another zone, as when the iPhone changes time zone while the store is
-    /// open, and rebuilds the day index and exports in it. Observers are told, so open screens reload.
-    /// The zone changes only once the rebuild has finished: if it fails or is cancelled, the store
-    /// keeps naming days in its old zone (its projections are rebuilt in that zone on next use) and a
-    /// later call tries again.
-    public func setTimeZone(_ zone: TimeZone) throws {
-        guard zone.identifier != timeZone.identifier else { return }
-        // Days now hold other passages.
-        privacyChanged()
-        defer { privacyChanged() }
-        let previous = (timeZone, dayFormat, timeFormat, stampContents)
-        dayFormat = Self.formatter("yyyy-MM-dd", timeZone: zone)
-        timeFormat = Self.formatter("HH:mm:ss", timeZone: zone)
-        stampContents = Data(("3 " + zone.identifier).utf8)
-        do {
-            try rebuild()
-        } catch {
-            (timeZone, dayFormat, timeFormat, stampContents) = previous
-            throw error
-        }
-        timeZone = zone
     }
 
     /// A `yyyy-MM-dd` day from its first instant to the next day's first instant, in a zone. On a day
@@ -132,11 +109,12 @@ public actor TranscriptStore {
                    sourceAudio: sourceAudio, unreadablePages: unreadablePages)
     }
 
-    /// `save`, as `main`'s `save` does it, with two refusals before anything is written: a malformed
-    /// transcript (`Transcript.isWellFormed`, a superset of `main`'s check), and a transcript from an
-    /// incomplete read of fewer pages than the saved one (`replacedBytes`). Both only throw. A
-    /// confirmed regrouping keeps the fuller file in `replaced` before it is replaced, as `main` would
-    /// replace it. A damaged or mismatched record, or dirty projections, behave exactly as on `main`.
+    /// `save`, as `main`'s `save` does it, with refusals before anything is written: a malformed
+    /// transcript (`Transcript.isWellFormed`, a superset of `main`'s check), a transcript from an
+    /// incomplete read of fewer pages than the saved one (`replacedBytes`), and, for a confirmed
+    /// regrouping, a fuller file that cannot be copied to `replaced`. The copy is this save's first
+    /// write, so if it fails nothing else is written. A damaged or mismatched record, or dirty
+    /// projections, behave exactly as on `main`.
     private func commit(_ input: Transcript, sourceRevision: RecordingRevision?,
                         wallClockAt: (@Sendable (TimeInterval) -> Date)?, wallClockSpan: DateInterval?,
                         sourceAudio: TranscriptAudioRange?, unreadablePages: [ClosedRange<UInt32>]?) throws -> Transcript {
@@ -152,6 +130,8 @@ public actor TranscriptStore {
         let target = file(for: transcript.recordingID)
         let fuller = try replacedBytes(at: target, by: transcript.sourceRevision, unreadablePages: unreadablePages)
         let data = try JSONEncoder().encode(transcript)
+        // The first write: if the fuller file cannot be kept, the save stops before anything else.
+        if let fuller { try keepReplaced(fuller, of: target) }
         try ensureProjections()
         let index = try TranscriptIndex(url: database)
         let oldDays = try index.days(for: transcript.recordingID)
@@ -162,7 +142,6 @@ public actor TranscriptStore {
         // has still changed the transcript.
         privacyChanged()
         defer { privacyChanged() }
-        if let fuller { try keepReplaced(fuller, of: target) }
         try data.write(to: target, options: .atomic)
         // An error closes this connection and rolls back its transaction. The dirty
         // projection stamp remains absent so the next operation can replay the JSON.
@@ -218,7 +197,7 @@ public actor TranscriptStore {
     }
 
     /// The saved transcript and its version, read together. Nil when none is saved. Throws for a file
-    /// that cannot be read or holds a malformed transcript (`Transcript.isWellFormed`).
+    /// that cannot be read or decoded, as `main`'s `transcript(for:)` does.
     public func snapshot(for recordingID: String) throws -> TranscriptSnapshot? {
         do {
             return try decodeSnapshot(file(for: recordingID))
@@ -291,7 +270,7 @@ public actor TranscriptStore {
     /// A saved record as read for a commit decision.
     enum SavedRecord: Equatable, Sendable {
         case missing
-        /// It does not decode or is malformed (`Transcript.isWellFormed`).
+        /// It does not decode.
         case damaged
         case readable(Transcript)
     }
@@ -307,7 +286,7 @@ public actor TranscriptStore {
         }
     }
 
-    /// Which of `recordingIDs` have a saved record that does not decode now or is malformed, even if an
+    /// Which of `recordingIDs` have a saved record that does not decode now, even if an
     /// index built before it was damaged still lists it. A recording with no saved record is not
     /// damaged; other read errors, such as file protection, throw.
     func damagedRecords(among recordingIDs: [String]) throws -> Set<String> {
@@ -487,15 +466,14 @@ public actor TranscriptStore {
         return records.appending(path: name + ".json")
     }
 
-    /// Reads a saved transcript and refuses one that is malformed, as `save` would have.
+    /// Reads a saved transcript.
     private func decodeSnapshot(_ url: URL) throws -> TranscriptSnapshot {
         try decodeSnapshot(Data(contentsOf: url))
     }
 
-    /// A record that cannot be decoded (truncated, a missing field) or is malformed throws
-    /// `fileReadCorruptFile`, wherever `main` would throw a decoding error; a malformed record, which
-    /// `main` would read, is refused too. Errors reading the file itself, such as file protection while
-    /// the iPhone is locked, still throw as they are.
+    /// A record that cannot be decoded (truncated, a missing field) throws `fileReadCorruptFile` wherever
+    /// `main` would throw a decoding error. Reads accept exactly what `main`'s reads accept. Errors
+    /// reading the file itself, such as file protection while the iPhone is locked, still throw as they are.
     private func decodeSnapshot(_ data: Data) throws -> TranscriptSnapshot {
         let transcript: Transcript
         do {
@@ -503,7 +481,6 @@ public actor TranscriptStore {
         } catch is DecodingError {
             throw CocoaError(.fileReadCorruptFile)
         }
-        guard transcript.isWellFormed else { throw CocoaError(.fileReadCorruptFile) }
         return TranscriptSnapshot(transcript: transcript, version: Self.version(of: data))
     }
 

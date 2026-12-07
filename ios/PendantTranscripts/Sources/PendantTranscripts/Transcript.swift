@@ -106,12 +106,12 @@ public struct Transcript: Codable, Equatable, Sendable {
                                     firstPacket: firstPacket, lastPage: lastPage, endPacket: nil)
     }
 
-    /// No audio offset beyond this is accepted, on save or on read: about three years.
+    /// No audio offset beyond this is accepted on save: about three years.
     public static let maximumOffset: TimeInterval = 100_000_000
 
     /// Whether every segment's offsets are finite, from zero to `maximumOffset`, and end at or after
-    /// they start, and the recording's start and any wall-clock times are finite. A saved transcript
-    /// that fails this is refused on read as well as on save.
+    /// they start, and the recording's start and any wall-clock times are finite. A transcript that
+    /// fails this is refused on save; a saved one is read as `main` reads it.
     public var isWellFormed: Bool {
         guard !recordingID.isEmpty, recordingStart.timeIntervalSinceReferenceDate.isFinite else { return false }
         return segments.allSatisfy {
