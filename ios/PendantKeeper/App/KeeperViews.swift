@@ -240,6 +240,7 @@ struct ArchiveTab: View {
                 Section {
                     NavigationLink("AI settings") { AISettingsView() }
                     NavigationLink("Diagnostics") { DiagnosticsView() }
+                    NavigationLink("About") { AboutView() }
                 }
             }
             .navigationTitle("Archive")

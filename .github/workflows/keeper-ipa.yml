@@ -1,12 +1,12 @@
 name: Keeper IPA
 # Builds an unsigned Pendant Keeper IPA for signing and installing with Signulous.
 #
-# The sideload copy uses its own bundle identifier and name ("Keeper S"), so it installs next to the
-# Xcode-installed Pendant Keeper instead of replacing it. Each app keeps its own archive. Only one copy
-# should talk to the Pendant: finish any sync in the other copy, turn its automatic sync off, and leave it
-# closed, because opening a copy with an interrupted sync makes it stop the Pendant's download.
+# This is the one Pendant Keeper app. Install it only through Signulous. Don't install an Xcode build on
+# the same phone. The project itself sets the app's identity (bundle ID com.tinatsntx.pendantkeeper.sideload,
+# name "Pendant Keeper"), so every build is the same app. This workflow only checks that identity and stamps
+# the build number, commit and build time.
 #
-# Install only from a run on main: open it, download the "Keeper-S-unsigned-ipa" artifact, unzip it in
+# Install only from a run on main: open it, download the "Pendant-Keeper-unsigned-ipa" artifact, unzip it in
 # Files, and upload the extracted .ipa to Signulous. Pull request runs only check that the IPA builds and
 # name their artifact "...-TEST-do-not-install".
 on:
@@ -28,8 +28,9 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  SIDELOAD_BUNDLE_ID: com.tinatsntx.pendantkeeper.sideload
-  SIDELOAD_NAME: Keeper S
+  # The identity the project sets. The installed app's recordings belong to this bundle ID: never change it.
+  APP_BUNDLE_ID: com.tinatsntx.pendantkeeper.sideload
+  APP_NAME: Pendant Keeper
 
 jobs:
   unsigned-ipa:
@@ -70,20 +71,32 @@ jobs:
             exit 1
           fi
 
-      - name: Give the sideload copy its own identifier and build number
+      - name: Stamp build number and commit, and check the app identity
         run: |
           app="$RUNNER_TEMP/PendantKeeper.xcarchive/Products/Applications/PendantKeeper.app"
           plist="$app/Info.plist"
-          /usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier $SIDELOAD_BUNDLE_ID" "$plist"
-          /usr/libexec/PlistBuddy -c "Set :CFBundleDisplayName $SIDELOAD_NAME" "$plist" \
-            || /usr/libexec/PlistBuddy -c "Add :CFBundleDisplayName string $SIDELOAD_NAME" "$plist"
+          # An update installs over the phone's app only with the same bundle ID. Fail rather than ship a second app.
+          id=$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$plist")
+          name=$(/usr/libexec/PlistBuddy -c "Print :CFBundleDisplayName" "$plist" 2>/dev/null || true)
+          if [ "$id" != "$APP_BUNDLE_ID" ] || [ "$name" != "$APP_NAME" ]; then
+            echo "::error::The built app is \"$name\" ($id). It must be \"$APP_NAME\" ($APP_BUNDLE_ID); fix the project, not this workflow."
+            exit 1
+          fi
           /usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${{ github.run_number }}" "$plist"
+          # Archive -> About shows the commit and build time. Builds made on the Mac lack both keys and show "Local build".
+          commit="${GITHUB_SHA::7}"
+          built="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          /usr/libexec/PlistBuddy -c "Add :KeeperGitCommit string $commit" "$plist" \
+            || /usr/libexec/PlistBuddy -c "Set :KeeperGitCommit $commit" "$plist"
+          /usr/libexec/PlistBuddy -c "Add :KeeperBuildDate string $built" "$plist" \
+            || /usr/libexec/PlistBuddy -c "Set :KeeperBuildDate $built" "$plist"
           # Nothing inside may carry a signature from this machine; Signulous signs the whole app.
           find "$app" -name _CodeSignature -type d -prune -exec rm -rf {} +
           rm -f "$app/embedded.mobileprovision"
           plutil -lint "$plist"
           /usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" -c "Print :CFBundleDisplayName" \
-            -c "Print :CFBundleShortVersionString" -c "Print :CFBundleVersion" "$plist"
+            -c "Print :CFBundleShortVersionString" -c "Print :CFBundleVersion" \
+            -c "Print :KeeperGitCommit" -c "Print :KeeperBuildDate" "$plist"
           lipo -archs "$app/PendantKeeper" | grep -q arm64
 
       - name: Package the IPA
@@ -91,7 +104,7 @@ jobs:
         run: |
           version=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" \
             "$RUNNER_TEMP/PendantKeeper.xcarchive/Products/Applications/PendantKeeper.app/Info.plist")
-          name="Keeper-S-${version}-${{ github.run_number }}-${GITHUB_SHA::7}-unsigned.ipa"
+          name="Pendant-Keeper-${version}-${{ github.run_number }}-${GITHUB_SHA::7}-unsigned.ipa"
           stage="$RUNNER_TEMP/ipa"
           mkdir -p "$stage/Payload" build
           cp -R "$RUNNER_TEMP/PendantKeeper.xcarchive/Products/Applications/PendantKeeper.app" "$stage/Payload/"
@@ -99,15 +112,16 @@ jobs:
           unzip -l "build/$name" | grep -q 'Payload/PendantKeeper.app/Info.plist'
           ls -lh "build/$name"
           echo "name=$name" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
 
       - name: Name the artifact
         id: channel
         run: |
           if [ "$GITHUB_EVENT_NAME" != "pull_request" ] && [ "$GITHUB_REF" = "refs/heads/main" ]; then
-            echo "artifact=Keeper-S-unsigned-ipa" >> "$GITHUB_OUTPUT"
+            echo "artifact=Pendant-Keeper-unsigned-ipa" >> "$GITHUB_OUTPUT"
             echo "installable=yes" >> "$GITHUB_OUTPUT"
           else
-            echo "artifact=Keeper-S-unsigned-ipa-TEST-do-not-install" >> "$GITHUB_OUTPUT"
+            echo "artifact=Pendant-Keeper-unsigned-ipa-TEST-do-not-install" >> "$GITHUB_OUTPUT"
             echo "installable=no" >> "$GITHUB_OUTPUT"
           fi
 
@@ -123,15 +137,16 @@ jobs:
           INSTALLABLE: ${{ steps.channel.outputs.installable }}
         run: |
           {
-            echo "### Keeper S ${{ steps.package.outputs.name }}"
+            echo "### $APP_NAME ${{ steps.package.outputs.name }}"
+            echo
+            echo "Commit \`${GITHUB_SHA::7}\`. On the phone, **Archive → About** shows \`$APP_NAME ${{ steps.package.outputs.version }} (${{ github.run_number }}) · ${GITHUB_SHA::7}\`."
             echo
             if [ "$INSTALLABLE" != "yes" ]; then
               echo "**Test build. Do not install.** It was built from \`$GITHUB_REF\` (\`${GITHUB_SHA::7}\`), not from main. Install only from a run on main."
               exit 0
             fi
-            echo "Built from main at \`${GITHUB_SHA::7}\` as \`$SIDELOAD_BUNDLE_ID\`. It installs next to the Xcode-installed Pendant Keeper."
+            echo "Built from main at \`${GITHUB_SHA::7}\` as \`$APP_BUNDLE_ID\`. This is the one Pendant Keeper app. Install it only through Signulous. Don't install an Xcode build on the same phone."
             echo
-            echo "1. Download **Keeper-S-unsigned-ipa** below and unzip it in Files."
-            echo "2. Upload the extracted \`.ipa\` to Signulous and install it."
-            echo "3. Only one copy should talk to the Pendant. In the other copy, let any sync finish, turn automatic sync off, and leave that copy closed. Opening a copy with an interrupted sync makes it stop the Pendant's download."
+            echo "1. Download **Pendant-Keeper-unsigned-ipa** below and unzip it in Files."
+            echo "2. Upload the extracted \`.ipa\` to Signulous and install it. This updates the installed Pendant Keeper in place, as long as Signulous signs it with the same account as the copy already on the phone. **If iOS refuses the update, keep the installed app. Don't delete it, because deleting erases its recordings. Ask for help instead.**"
           } >> "$GITHUB_STEP_SUMMARY"

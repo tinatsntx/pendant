@@ -1,8 +1,8 @@
 import Foundation
 import PendantCore
 
-/// The name the owner sees for this install. The sideload build ("Keeper S") renames the app so it
-/// can sit next to the Xcode install, and Files and Settings list each copy under its own name.
+/// The name the owner sees: the bundle's display name, which the project sets to "Pendant Keeper" for
+/// every build, from Xcode or GitHub Actions.
 enum KeeperAppName {
     static let display: String = {
         let name = Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String

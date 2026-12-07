@@ -17,7 +17,7 @@
         CODE_SIGN_ENTITLEMENTS = "App/PendantKeeper-iCloud.entitlements";
         SWIFT_ACTIVE_COMPILATION_CONDITIONS = "$(inherited) KEEPER_ICLOUD $(KEEPER_AI_NETWORK_CONDITION_$(KEEPER_AI_NETWORK))";
         PRODUCT_NAME = "$(TARGET_NAME)";
-        PRODUCT_BUNDLE_IDENTIFIER = com.tinatsntx.pendantkeeper;
+        PRODUCT_BUNDLE_IDENTIFIER = com.tinatsntx.pendantkeeper.sideload;
         CURRENT_PROJECT_VERSION = 1;
         MARKETING_VERSION = 0.2.0;
         ENABLE_DEBUG_DYLIB = NO;
@@ -222,6 +222,36 @@
     000000000000000000000039 = {
       isa = PBXBuildFile;
       fileRef = 000000000000000000000038;
+    };
+    0000000000000000000AB001 = {
+      isa = PBXFileReference;
+      lastKnownFileType = sourcecode.swift;
+      path = AboutView.swift;
+      sourceTree = "<group>";
+    };
+    0000000000000000000AB002 = {
+      isa = PBXBuildFile;
+      fileRef = 0000000000000000000AB001;
+    };
+    0000000000000000000AB003 = {
+      isa = PBXFileReference;
+      lastKnownFileType = sourcecode.swift;
+      path = KeeperBuildInfo.swift;
+      sourceTree = "<group>";
+    };
+    0000000000000000000AB004 = {
+      isa = PBXBuildFile;
+      fileRef = 0000000000000000000AB003;
+    };
+    0000000000000000000AB005 = {
+      isa = PBXFileReference;
+      lastKnownFileType = sourcecode.swift;
+      path = KeeperBuildInfoTests.swift;
+      sourceTree = "<group>";
+    };
+    0000000000000000000AB006 = {
+      isa = PBXBuildFile;
+      fileRef = 0000000000000000000AB005;
     };
     00000000000000000000003A = {
       isa = PBXFileReference;
@@ -430,6 +460,8 @@
         000000000000000000000034,
         000000000000000000000036,
         000000000000000000000038,
+        0000000000000000000AB001,
+        0000000000000000000AB003,
         00000000000000000000003C,
         000000000000000000000048,
         000000000000000000000052,
@@ -455,6 +487,7 @@
       children = (
         000000000000000000000005,
         00000000000000000000003A,
+        0000000000000000000AB005,
         00000000000000000000005E,
         000000000000000000000C2A,
         000000000000000000000069,
@@ -531,6 +564,8 @@
         000000000000000000000035,
         000000000000000000000037,
         000000000000000000000039,
+        0000000000000000000AB002,
+        0000000000000000000AB004,
         00000000000000000000003D,
         000000000000000000000049,
         000000000000000000000053,
@@ -558,6 +593,7 @@
       files = (
         000000000000000000000016,
         00000000000000000000003B,
+        0000000000000000000AB006,
         00000000000000000000005F,
         000000000000000000000C2B,
         00000000000000000000006A,
@@ -639,7 +675,7 @@
         INFOPLIST_FILE = "App/Info.plist";
         SWIFT_ACTIVE_COMPILATION_CONDITIONS = "$(inherited) $(KEEPER_AI_NETWORK_CONDITION_$(KEEPER_AI_NETWORK))";
         PRODUCT_NAME = "$(TARGET_NAME)";
-        PRODUCT_BUNDLE_IDENTIFIER = com.tinatsntx.pendantkeeper;
+        PRODUCT_BUNDLE_IDENTIFIER = com.tinatsntx.pendantkeeper.sideload;
         CURRENT_PROJECT_VERSION = 1;
         MARKETING_VERSION = 0.2.0;
         ENABLE_DEBUG_DYLIB = NO;
@@ -658,7 +694,7 @@
         INFOPLIST_FILE = "App/Info-Provisioning.plist";
         SWIFT_ACTIVE_COMPILATION_CONDITIONS = "$(inherited) $(KEEPER_AI_NETWORK_CONDITION_$(KEEPER_AI_NETWORK))";
         PRODUCT_NAME = "$(TARGET_NAME)";
-        PRODUCT_BUNDLE_IDENTIFIER = com.tinatsntx.pendantkeeper;
+        PRODUCT_BUNDLE_IDENTIFIER = com.tinatsntx.pendantkeeper.sideload;
         CURRENT_PROJECT_VERSION = 1;
         MARKETING_VERSION = 0.2.0;
         ENABLE_DEBUG_DYLIB = NO;
@@ -677,7 +713,7 @@
         INFOPLIST_FILE = "App/Info.plist";
         SWIFT_ACTIVE_COMPILATION_CONDITIONS = "$(inherited) $(KEEPER_AI_NETWORK_CONDITION_$(KEEPER_AI_NETWORK))";
         PRODUCT_NAME = "$(TARGET_NAME)";
-        PRODUCT_BUNDLE_IDENTIFIER = com.tinatsntx.pendantkeeper;
+        PRODUCT_BUNDLE_IDENTIFIER = com.tinatsntx.pendantkeeper.sideload;
         CURRENT_PROJECT_VERSION = 1;
         MARKETING_VERSION = 0.2.0;
         ENABLE_DEBUG_DYLIB = NO;
