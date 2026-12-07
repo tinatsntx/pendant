@@ -1,6 +1,15 @@
 import Foundation
 import PendantCore
 
+/// The name the owner sees: the bundle's display name, which the project sets to "Pendant Keeper" for
+/// every build, from Xcode or GitHub Actions.
+enum KeeperAppName {
+    static let display: String = {
+        let name = Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String
+        return name.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.flatMap { $0.isEmpty ? nil : $0 } ?? "Pendant Keeper"
+    }()
+}
+
 /// Ordinary sync commands. Storage freeing uses a separate typed sink.
 enum KeeperCommand: String, CaseIterable, Codable {
     case status, startBatch, stopBatch
@@ -80,7 +89,7 @@ enum KeeperStandbyLink: Equatable {
 enum KeeperRadioPower: Equatable {
     case unknown, resetting, unsupported, unauthorized, poweredOff, poweredOn
 
-    static let permissionOff = "Bluetooth permission is off for Pendant Keeper. Turn it on in Settings › Pendant Keeper."
+    static let permissionOff = "Bluetooth permission is off for \(KeeperAppName.display). Turn it on in Settings › \(KeeperAppName.display)."
     static let off = "Bluetooth is off or unavailable."
 
     /// A settled state that no range change can fix. Unknown and resetting are transient.

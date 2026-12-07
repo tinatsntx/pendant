@@ -191,7 +191,7 @@ The fix leaves several rules unchanged:
 - every ACK gate, msg-7 encoding and `CommandPolicy`;
 - the storage-freeing gates, except three additions: Core's `eligible` check now runs before the pending intent is saved instead of inside the write callback, Core's `confirm` check runs before a confirmed outcome is recorded (round 4), and Core's `revokePermit(of:)` and `revokePermit(in:)` let Keeper revoke the owner permit when no coordinator is installed, even before the archive opens (rounds 6 and 7). These can only remove the permit, never create one. Since round 8 the removal uses `unlink` after the regular-file check, so a directory swapped in fails instead of being removed recursively, and `SyncEngine.live` passes the resolved archive path, which Core's symlink check accepts.
 
-STOP is the only new command use. It was already in the three-command allowlist (`KeeperRuntime.swift:6–13`).
+STOP is the only new command use. It was already in the three-command allowlist (`KeeperRuntime.swift:15–22`).
 
 **Pendant storage used** is now updated from every status reply that matches Keeper's request, in the preflight and in stop confirmation, including refused replies. The new `AutoSyncScheduler.State.storageObserved` records when, and the label reads "24% as of Dec 3, 11:40 PM".
 
@@ -249,7 +249,7 @@ This branch does not change it, because the task forbids touching storage-freein
 
 ### Keeper sent no storage-free or ACK
 
-- **Keeper's writes are limited to three commands.** They are status, batch start and batch stop (`KeeperRuntime.swift:6–13`). The stop command is `DownloadFlashPages{batch:false, realtime:false}`, which is not msg 7.
+- **Keeper's writes are limited to three commands.** They are status, batch start and batch stop (`KeeperRuntime.swift:15–22`). The stop command is `DownloadFlashPages{batch:false, realtime:false}`, which is not msg 7.
 - **Freeing has one write path, and it needs a token.** The only storage-free write is `KeeperFreeingConnection.write` → `radio.writeStorageFree(token)` (`StorageFreeing.swift:281`). It requires an `AckBoundary.Token`.
 - **The token cannot be created or encoded outside the coordinator.** `check-api.sh` verifies that the raw ACK encoder is uncallable, that the token has no public constructor, and that grants cannot be minted. A token comes only from `StorageFreeingCoordinator.perform`, after `planAfterSync`.
 - **`planAfterSync` returned nothing on this phone, for two reasons:**

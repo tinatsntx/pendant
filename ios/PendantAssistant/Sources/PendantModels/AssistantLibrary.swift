@@ -53,24 +53,42 @@ public struct AssistantLibrary: Sendable {
         try read(Self.userConfigName)
     }
 
-    /// The merged catalog. A missing user file is normal. A bad or unreadable one is reported in `userLayer`.
-    public func loadCatalog(defaults: Data? = nil, discovered: DiscoveredModels = [:]) throws -> ModelCatalog {
+    /// The merged catalog: the shipped defaults, the owner's file and the saved live model lists
+    /// (`loadDiscoveredModels`). A missing user file is normal. A bad or unreadable one is reported in
+    /// `userLayer`.
+    ///
+    /// The catalog and every provider in it are bound to the settings revision read before any of
+    /// those files (`ModelCatalog.bound(to:)`, `ProviderSpec.catalogRevision`). Every write to the
+    /// owner's file or the live lists bumps the revision after the file is replaced, so a catalog read
+    /// across a change is stamped with the revision before it and is stale from the start. The lists
+    /// are read here, never passed in, so no list read before the revision can be stamped as current.
+    /// The outbound gate refuses a request through a provider whose revision is no longer current.
+    public func loadCatalog(defaults: Data? = nil) throws -> ModelCatalog {
+        // Read first: a change while the files are read leaves the catalog stale, never current.
+        let revision = settingsRevision
         let defaults = try defaults ?? ShippedConfig.defaultData()
+        let discovered = loadDiscoveredModels()
         let user: Data?
         do {
             user = try readUserConfig()
         } catch {
             var catalog = try ModelCatalog.resolve(defaults: defaults, user: nil, discovered: discovered)
             catalog.userLayer = .rejected([Self.issue(Self.userConfigName, "Could not be read: \(Self.describe(error))")])
-            return catalog
+            // Without the owner's layer the defaults may include a provider the owner turned off, so this
+            // catalog is for display only until a read succeeds.
+            return catalog.boundForDisplayOnly(readUnder: revision)
         }
         // A repeated key loads as whichever value the decoder keeps, so such a file is not used at all.
         if let user, let problem = Self.loadProblem(user) {
             var catalog = try ModelCatalog.resolve(defaults: defaults, user: nil, discovered: discovered)
             catalog.userLayer = .rejected([Self.issue(Self.userConfigName, "Not used: \(problem)")])
-            return catalog
+            return catalog.boundForDisplayOnly(readUnder: revision)
         }
-        return try ModelCatalog.resolve(defaults: defaults, user: user, discovered: discovered)
+        let catalog = try ModelCatalog.resolve(defaults: defaults, user: user, discovered: discovered)
+        // A rejected owner layer leaves the shipped defaults in its place, which may include a provider the
+        // owner turned off: display only, like a layer that could not be read.
+        if case .rejected = catalog.userLayer { return catalog.boundForDisplayOnly(readUnder: revision) }
+        return catalog.bound(to: revision)
     }
 
     /// Sets one feature's route in the owner's file and leaves every other byte as written.

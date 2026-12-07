@@ -49,17 +49,21 @@ final class AIServices: Sendable {
         environment = TransportEnvironment(
             credentials: self.credentials, ledger: ledger, activity: activity, gate: gate,
             budget: { provider in
-                // A model list that cannot be read allows no paid spending at all.
-                guard let catalog = try? library.loadCatalog(), let spec = catalog.provider(provider) else { return (0, false) }
+                // A model list that cannot be read, or a display-only catalog standing in for an owner's
+                // layer that could not be read, allows no paid spending at all.
+                guard let catalog = try? library.loadCatalog(), !catalog.isDisplayOnly,
+                      let spec = catalog.provider(provider) else { return (0, false) }
                 return (catalog.budget(for: spec), false)
             },
             inForeground: Self.appInForeground)
         #endif
     }
 
-    /// The registry with every adapter this build has.
+    /// The registry with every adapter this build has. Its providers are bound to the settings revision
+    /// their model list was read under, so a request through one after the list or the switches have
+    /// changed is refused with `policyChanged` instead of using a model that may be gone (issue 22).
     func registry() throws -> ModelRegistry {
-        let catalog = try library.loadCatalog(discovered: library.loadDiscoveredModels())
+        let catalog = try library.loadCatalog()
         var factories = ModelRegistry.builtInFactories
         #if KEEPER_AI_NETWORK
         factories.merge(NetworkAdapters.factories(environment)) { _, network in network }

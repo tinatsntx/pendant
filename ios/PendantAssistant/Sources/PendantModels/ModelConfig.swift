@@ -157,6 +157,13 @@ public struct ProviderSpec: Sendable, Equatable, Identifiable {
     public var models: [ModelSpec]
     /// Computed from the endpoint's host, never trusted from the config (§4.2).
     public var locality: Locality
+    /// The settings revision (`AssistantLibrary.settingsRevision`) this spec and its model list were
+    /// read under, set by `AssistantLibrary.loadCatalog`. A provider and model chosen from this spec are
+    /// bound to it: the outbound gate refuses, with `policyChanged`, every request through a spec whose
+    /// revision is no longer current, retries included, so a model removed from the list since it was
+    /// chosen is never sent to. Nil for a spec not read from Assistant Library (`ModelCatalog.resolve`
+    /// on its own, as in tests and previews), which the gate checks only against its own snapshot.
+    public var catalogRevision: UInt64? = nil
 
     public var host: String? { baseURL.flatMap(HostLocality.host(of:)) }
     /// The scheme, host and port a key for this provider is bound to (§4.4).
@@ -215,6 +222,35 @@ public struct ModelCatalog: Sendable, Equatable {
     public var userLayer: UserLayer
     /// Non-fatal notes, such as a kind this build has no adapter for.
     public var warnings: [ConfigIssue]
+    /// The settings revision this catalog was read under, also stamped on every provider
+    /// (`ProviderSpec.catalogRevision`). Nil when it was not read from Assistant Library.
+    public private(set) var revision: UInt64? = nil
+    /// True when the owner's layer could not be read or was rejected, so the shipped defaults stand in.
+    /// Such a catalog is for display only: nothing may send, spend, or widen a key from it.
+    public private(set) var isDisplayOnly = false
+
+    /// This catalog with every provider bound to `revision`.
+    public func bound(to revision: UInt64) -> ModelCatalog {
+        var catalog = self
+        catalog.revision = revision
+        for index in catalog.providers.indices { catalog.providers[index].catalogRevision = revision }
+        return catalog
+    }
+
+    /// A revision no settings counter reaches, so the outbound gate never treats it as current.
+    public static let unusableRevision = UInt64.max
+
+    /// This catalog for display only: read under `revision`, but every provider is bound to a revision
+    /// that is never current, so the outbound gate refuses any request through it. Used when the owner's
+    /// layer could not be read or was rejected, because the shipped defaults alone may include a provider
+    /// or model the owner turned off. On-device providers never pass through the gate and stay usable.
+    public func boundForDisplayOnly(readUnder revision: UInt64) -> ModelCatalog {
+        var catalog = self
+        catalog.revision = revision
+        catalog.isDisplayOnly = true
+        for index in catalog.providers.indices { catalog.providers[index].catalogRevision = Self.unusableRevision }
+        return catalog
+    }
 
     public func provider(_ id: String) -> ProviderSpec? { providers.first { $0.id == id } }
 

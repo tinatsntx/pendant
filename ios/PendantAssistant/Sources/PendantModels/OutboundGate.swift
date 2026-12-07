@@ -118,7 +118,8 @@ public struct OutboundGate: Sendable {
     public let policies: @Sendable () async -> [Feature: FeaturePolicy]
     public let marks: any PrivacyMarks
     /// A counter that changes whenever anything the gate reads may have changed: the feature switches,
-    /// the model list or the Private marks. It is read synchronously, on the main actor at the final
+    /// the model list (including the live lists from discovery) or the Private marks. It must only
+    /// ever move forward, so a stale revision never becomes current again. It is read synchronously, on the main actor at the final
     /// decision, so it must be cheap and must not block. Keeper passes `AssistantLibrary.settingsRevision`;
     /// phase 2b must change it whenever a Private mark changes. The default never changes, for gates
     /// whose inputs are fixed, such as tests.
@@ -145,10 +146,18 @@ public struct OutboundGate: Sendable {
     /// both from one snapshot: the switches are read at most once and the Private marks at most once,
     /// so the two answers can never mix policy revisions. A background request is the same in both.
     /// Nothing is logged here: the caller logs the refusal it acts on, for the state it read.
+    ///
+    /// A provider read from Assistant Library is bound to the revision its model list was read under
+    /// (`ProviderSpec.catalogRevision`). The verdicts carry that revision, so `isCurrent` holds only
+    /// while neither the provider's model list nor anything the gate read has changed since. A provider
+    /// whose revision is already stale is refused with `policyChanged` at once: the provider and model
+    /// were chosen from a list that no longer holds, and nothing is sent through them, retries included.
     public func verdicts(provider: ProviderSpec, url: URL, purpose: Purpose) async -> Verdicts {
         // Read before the snapshot: a change while it is taken leaves the snapshot stale, never current.
-        let revision = revision()
+        let current = revision()
+        let revision = provider.catalogRevision ?? current
         func both(_ refusal: OutboundRefusal?) -> Verdicts { Verdicts(foreground: refusal, background: refusal, revision: revision) }
+        guard revision == current else { return both(.policyChanged) }
         guard let base = provider.baseURL, Self.sameEndpoint(url, base) else { return both(.hostNotInConfig) }
         guard let host = HostLocality.host(of: url) else { return both(.hostNotInConfig) }
         let locality = HostLocality.classify(host: host)

@@ -180,7 +180,10 @@ public struct NetworkModelProvider: ModelProvider {
                 // reads the state and starts the request in one synchronous main-actor step. A retry
                 // is for the foreground only (§4.6), and that is part of the same final decision.
                 // The first attempt uses the snapshot taken above; a retry takes its own. Either way
-                // the last step refuses a snapshot whose policy revision is no longer current.
+                // the last step refuses a snapshot whose policy revision is no longer current. A retry's
+                // snapshot is still bound to the revision `spec` was read under, not the latest one
+                // (`ProviderSpec.catalogRevision`): a model list changed since this provider and model
+                // were chosen refuses the retry with `policyChanged`, so a removed model is never sent to.
                 var foreground = true
                 let response: HTTPStreamResponse
                 do {

@@ -6,15 +6,59 @@ Pendant Keeper copies recordings from an already-paired Limitless Pendant to the
 - **Recordings** groups playable audio by day. Open a recording to play, seek, change speed, share audio or transcribe. Search a transcript to jump to a passage.
 - **Sync** shows automatic sync settings, transfer progress, the last result and outstanding page ranges.
 - **Archive** shows saved pages, evidence needing review, the transcription queue, speech model status on iOS 26, and the export to Files. **AI settings** lists the model providers and models from config, the preferred model and fallback order for Ask and Suggestions, and where text would go. Each provider's page takes an API key (kept in the iPhone Keychain for that endpoint), tests it, refreshes a discoverable model list, and shows this month's spending against the $10 budget. The activity log lists each request off the iPhone with no text. Every feature starts on the iPhone; text leaves only for a feature switched to home-network or cloud models. **Diagnostics** shows recent journal events, refused status replies, storage-freeing notices that were not shown as alerts, and the synthetic storage test.
+- **About**, at the bottom of Archive, shows the app name, version, build, commit and build time. For a GitHub Actions build, the build is the run number. A build made on the Mac shows **Local build** as its commit. Touch and hold the version line, or tap **Copy**, to paste it into a bug report.
 
 Local raw pages, the ledger, the offload index and `Assistant Library` (AI settings now; chats and kept suggestions later) in Application Support are eligible for iCloud device backup. Derived audio, transcripts, exports and the storage-freeing journal are excluded. Recognition runs on the iPhone. On iOS 26, tapping **Download speech model** asks Apple’s system service to install the language model. Viewing model status does not start the download.
 
-## Install from Xcode
+## Install and update
 
-1. On the Mac, open `ios/PendantKeeper/PendantKeeper.xcodeproj` from the Keeper checkout in Xcode 26. The iPhone must run iOS 18 or later.
-2. In **Xcode → Settings → Accounts**, sign in with your Apple Account. Select the **PendantKeeper** app target, open **Signing & Capabilities**, enable **Automatically manage signing** and select your team. A free **Personal Team** works for development installs and its profile expires after seven days.
-3. Use `com.tinatsntx.pendantkeeper` as the bundle identifier. If Xcode says it is unavailable, choose a unique identifier under your team. Set the same team and identifier across configurations and keep them for future updates so the iPhone opens the same archive.
-4. Connect and unlock the iPhone, select the **PendantKeeper** scheme and the iPhone as the run destination, then choose **Product → Run**. Follow Xcode’s trust or Developer Mode prompts if shown. **PendantKeeper-Provisioning** builds the same app with the Provisioning configuration.
+Every build of Pendant Keeper, from the Mac or from GitHub Actions, is the same app: bundle ID `com.tinatsntx.pendantkeeper.sideload`, named Pendant Keeper. The project sets both, and the IPA workflow checks them and fails if a build has anything else. Only after that check does it rename test builds to **PK TEST**. Never change the bundle ID: the recordings on the phone belong to the app with that ID.
+
+On the owner's phone, install and update only through Signulous:
+
+1. In GitHub Actions, open the latest **Keeper IPA** run on main and download the **Pendant-Keeper-unsigned-ipa** artifact. Its file is named `Pendant-Keeper-<version>-<run>-<commit>-unsigned.ipa`.
+   Install only from runs on main titled **Install: Pendant Keeper build …**, never a file starting with `TEST-` (test builds from pull requests or manual runs on other branches, which show as **PK TEST** on the home screen).
+2. Unzip it in Files, then upload the extracted `.ipa` to Signulous and install it. This updates the installed app in place, as long as Signulous signs it with the same account as the copy already on the phone. **If iOS refuses the update, keep the installed app. Don't delete it, because deleting erases its recordings. Ask for help instead.**
+3. **Archive → About** shows the version, the run number as the build, and the commit.
+
+iOS accepts an update only when it is signed by the same account as the installed copy. The phone's app is signed by Signulous, so a build made on the Mac must also go through Signulous. Installing straight from Xcode over the cable signs the app with a different account, and iOS refuses the update.
+
+To put a Mac build on the phone, make an unsigned IPA the same way the workflow does, then upload it to Signulous. Run this from `ios/PendantKeeper` with Xcode 26. It stops at the first failed step. It also stops before packaging if the build isn't `com.tinatsntx.pendantkeeper.sideload` named "Pendant Keeper", because that build would install as a second app. **Archive → About** shows that build's commit as **Local build**.
+
+```sh
+(
+set -euo pipefail
+out="${TMPDIR:-/tmp}/PendantKeeperIPA"
+rm -rf "$out"
+xcodebuild archive -project PendantKeeper.xcodeproj -scheme PendantKeeper -configuration Release \
+  -sdk iphoneos -destination 'generic/platform=iOS' -archivePath "$out/PendantKeeper.xcarchive" \
+  CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" DEVELOPMENT_TEAM="" \
+  ENABLE_USER_SCRIPT_SANDBOXING=NO
+app="$out/PendantKeeper.xcarchive/Products/Applications/PendantKeeper.app"
+id=$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$app/Info.plist")
+name=$(/usr/libexec/PlistBuddy -c "Print :CFBundleDisplayName" "$app/Info.plist" 2>/dev/null || true)
+if [ "$id" != "com.tinatsntx.pendantkeeper.sideload" ] || [ "$name" != "Pendant Keeper" ]; then
+  echo "Stopped: this build is \"$name\" ($id). It must be \"Pendant Keeper\" (com.tinatsntx.pendantkeeper.sideload), or it installs as a second app. Undo the local change and build again." >&2
+  exit 1
+fi
+find "$app" -name _CodeSignature -type d -prune -exec rm -rf {} +
+rm -f "$app/embedded.mobileprovision"
+mkdir -p "$out/ipa/Payload"
+cp -R "$app" "$out/ipa/Payload/"
+test -f "$out/ipa/Payload/PendantKeeper.app/Info.plist"
+(cd "$out/ipa" && zip -qry ../Pendant-Keeper-local-unsigned.ipa Payload)
+unzip -tqq "$out/Pendant-Keeper-local-unsigned.ipa" 'Payload/PendantKeeper.app/Info.plist'
+echo "Ready for Signulous: $out/Pendant-Keeper-local-unsigned.ipa"
+)
+```
+
+Upload the `.ipa` it prints to Signulous. The same rule applies: if iOS refuses the update, keep the installed app, don't delete it, and ask for help.
+
+### Developing in Xcode
+
+Run from Xcode (**Product → Run**) only on a simulator or a separate test device, never on the owner's phone. Open `ios/PendantKeeper/PendantKeeper.xcodeproj` in Xcode 26. Devices must run iOS 18 or later. For a test device, select your team under **Signing & Capabilities** with **Automatically manage signing**. A free **Personal Team** works, and its profile expires after seven days. **PendantKeeper-Provisioning** builds the same app with the Provisioning configuration.
+
+Never edit the project's bundle ID. If your team can't use `com.tinatsntx.pendantkeeper.sideload` on a separate test device, give that build a different ID on the command line only, for example `xcodebuild -project PendantKeeper.xcodeproj -scheme PendantKeeper -destination 'platform=iOS,name=<test device>' -allowProvisioningUpdates DEVELOPMENT_TEAM=<your team> PRODUCT_BUNDLE_IDENTIFIER=<your test ID> build`, then install it with `xcrun devicectl device install app`. Never commit that ID, and never package that build for the owner's phone. The recipe above refuses it.
 
 ## First iPhone check
 
@@ -68,7 +112,7 @@ Until storage freeing is in use, a storage-freeing lock or rejected page does no
 
 Archive shows original audio on this iPhone and in iCloud Drive. Keeper trims the least recently used derived audio when its cache exceeds 1 GB or free space falls below 2 GB. The two Personal Team schemes keep raw recordings on the phone.
 
-The **PendantKeeper-iCloud** scheme requires an Apple Developer Program team, an associated iCloud Documents container, and iCloud Drive enabled on the phone. Its default offload age is 30 days. Set an age from 7 to 365 days in Archive. Keeper re-hashes the Drive page and manifest, checks that iOS has uploaded both, and syncs a local receipt before removing the phone copy. Downloading a recording verifies its hash again. The Drive document then holds its original audio.
+The **PendantKeeper-iCloud** scheme requires an Apple Developer Program team, an iCloud Documents container associated with the app’s bundle ID, and iCloud Drive enabled on the phone. Its default offload age is 30 days. Set an age from 7 to 365 days in Archive. Keeper re-hashes the Drive page and manifest, checks that iOS has uploaded both, and syncs a local receipt before removing the phone copy. Downloading a recording verifies its hash again. The Drive document then holds its original audio.
 
 The regular export lists Drive originals by path and hash. **Complete export with iCloud audio** downloads and verifies the originals before publishing the export. Recording storage maintenance runs after sync and during a power-and-network background opportunity. A pending or unconfirmed Pendant deletion holds raw-page offload.
 
@@ -117,7 +161,7 @@ Both are saved in `Library/Application Support/Pendant Keeper/Diagnostics/status
 
 ```sh
 xcrun devicectl device copy from --device <device-id> --domain-type appDataContainer \
-  --domain-identifier com.tinatsntx.pendantkeeper \
+  --domain-identifier com.tinatsntx.pendantkeeper.sideload \
   --source "Library/Application Support/Pendant Keeper/Diagnostics/status-diagnostics.json" --destination status-diagnostics.json
 ```
 
