@@ -76,6 +76,11 @@ public struct ShortcutHandlers: Sendable {
         /// 2026-12-03" or "matching “lease”".
         public var scope: String
 
+        public init(payload: HandoffPayload, scope: String) {
+            self.payload = payload
+            self.scope = scope
+        }
+
         /// The question shown before the text is returned while "Let Shortcuts get transcripts without
         /// asking" is off.
         public var confirmationPrompt: String {
@@ -105,6 +110,10 @@ public struct ShortcutHandlers: Sendable {
         ShortcutError("Keeper has no transcripts to return \(scope). Private days and recordings are never returned.")
     }
 
+    /// Every step that returns transcript text refuses with this while export is off
+    /// (`KeeperFeatures.transcriptExport`, `HandoffComposer.exportEnabled`).
+    static let turnedOffMessage = ShortcutError(HandoffRefusal.turnedOff.message)
+
     static let staleMessage = ShortcutError(
         "Private marks or transcripts changed while Keeper prepared the text, so it returned nothing. Run the shortcut again.")
 
@@ -119,6 +128,7 @@ public struct ShortcutHandlers: Sendable {
     /// unless "Let Shortcuts get transcripts without asking" is on, then releases.
     public func prepareTranscripts(_ selection: TranscriptSelection, includeDailyNotes: Bool = false,
                                    now: Date) async throws -> PreparedTranscripts {
+        guard composer.exportEnabled else { throw Self.turnedOffMessage }
         // Nothing is read while the marks cannot judge recordings, such as while Keeper is still
         // checking new recordings: the result would be empty for a reason the owner can fix by waiting.
         if let reason = await composer.marks.unavailable() { throw ShortcutError(reason) }
@@ -178,6 +188,7 @@ public struct ShortcutHandlers: Sendable {
     ///
     /// The caller hands the text over right after, after one last synchronous check (`isCurrent`).
     public func release(_ prepared: PreparedTranscripts) async throws -> String {
+        guard composer.exportEnabled else { throw Self.turnedOffMessage }
         do {
             return try await composer.release(prepared.payload)
         } catch .unavailable(let reason) {
@@ -191,6 +202,7 @@ public struct ShortcutHandlers: Sendable {
     /// it and the return: throws the stale message if the privacy epoch, a mark or the archive moved
     /// since the text was read (`HandoffComposer.isCurrent`).
     public func checkCurrent(_ prepared: PreparedTranscripts) throws {
+        guard composer.exportEnabled else { throw Self.turnedOffMessage }
         guard composer.isCurrent(prepared.payload) else { throw Self.staleMessage }
     }
 

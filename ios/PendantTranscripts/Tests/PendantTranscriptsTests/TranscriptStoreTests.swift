@@ -332,7 +332,8 @@ func temporaryDirectory() throws -> URL {
     #expect(fromChicago == DateInterval(start: start, end: start.addingTimeInterval(30)))
 }
 
-/// Gemini round 4, 6: a time-zone change that fails (a transcript file that cannot be read) keeps the
+/// Gemini round 4, 6: a time-zone change that fails (a transcript file that cannot be read, here a
+/// folder where a record should be: a storage error, unlike a damaged record, which is left out) keeps the
 /// old zone, formatters and projection stamp: once the file is fixed, the store names days and writes
 /// its stamp in the old zone, and a later call can still move it.
 @Test func aFailedTimeZoneChangeKeepsTheOldZone() async throws {
@@ -345,8 +346,8 @@ func temporaryDirectory() throws -> URL {
     try await store.save(Transcript(recordingID: "trip", recordingStart: start, segments: [
         TranscriptSegment(startOffset: 0, endOffset: 30, text: "Late words."),
     ], engine: .speechAnalyzer, localeIdentifier: "en_US"))
-    let bad = directory.appending(path: "recordings/unreadable.json")
-    try Data("not json".utf8).write(to: bad)
+    let bad = directory.appending(path: "recordings/unreadable.json", directoryHint: .isDirectory)
+    try FileManager.default.createDirectory(at: bad, withIntermediateDirectories: false)
     await #expect(throws: (any Error).self) { try await store.setTimeZone(losAngeles) }
     #expect(await store.timeZone.identifier == "America/Chicago")
     try FileManager.default.removeItem(at: bad)
@@ -589,7 +590,8 @@ private func words(_ id: String, _ text: String, at start: Date) -> Transcript {
 @Test func aTranscriptIsNeverReplacedByOneFromFewerPages() async throws {
     let full = RecordingRevision(start: .distantPast, duration: 60, revision: "10:20:11")
     #expect(RecordingRevision(start: .distantPast, duration: 30, revision: "10:15:6").coversFewerPages(than: full))
-    #expect(RecordingRevision(start: .distantPast, duration: 50, revision: "10:20:10").coversFewerPages(than: full))
+    // Malformed (11 pages from 10 to 20, not 10): names no pages, so it never counts as fewer.
+    #expect(!RecordingRevision(start: .distantPast, duration: 50, revision: "10:20:10").coversFewerPages(than: full))
     #expect(!RecordingRevision(start: .distantPast, duration: 70, revision: "10:22:13").coversFewerPages(than: full))
     #expect(!RecordingRevision(start: .distantPast, duration: 30, revision: "11:15:5").coversFewerPages(than: full))
     #expect(!RecordingRevision(start: .distantPast, duration: 30, revision: "3").coversFewerPages(than: full))
@@ -610,3 +612,121 @@ private func words(_ id: String, _ text: String, at start: Date) -> Transcript {
     #expect(try await !store.saveAutomatically(words(id, "Partial.", at: start), recording: shorter, replacing: saved))
     #expect(try await store.transcript(for: id)?.segments.first?.text == "Complete synthetic words.")
 }
+
+private func file(containing text: String, in directory: URL) throws -> URL {
+    let records = directory.appending(path: "recordings", directoryHint: .isDirectory)
+    for file in try FileManager.default.contentsOfDirectory(at: records, includingPropertiesForKeys: nil)
+    where (try? String(contentsOf: file, encoding: .utf8))?.contains(text) == true {
+        return file
+    }
+    throw CocoaError(.fileNoSuchFile)
+}
+
+/// Round 7, Codex blocker 3: the commit rule is in the store, so a manual Transcribe (`store.save`)
+/// from a scan that could not read some of the saved transcript's pages is refused with a reason, and
+/// the fuller transcript stays. A clean read of a genuinely shorter recording may replace it, and the
+/// fuller file is kept.
+@Test func aManualSaveNeverOverwritesAFullerTranscriptFromAnIncompleteRead() async throws {
+    let directory = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let store = try TranscriptStore(directory: directory, timeZone: .gmt)
+    let start = try #require(ISO8601DateFormatter().date(from: "2026-12-01T12:00:00Z"))
+    let id = "dev:1:e1:10:0"
+    let full = RecordingRevision(start: start, duration: 60, revision: "10:20:11")
+    let shorter = RecordingRevision(start: start, duration: 30, revision: "10:15:6")
+    try await store.save(words(id, "Complete synthetic words.", at: start), sourceRevision: full, wallClockAt: nil)
+    // Page 16 unreadable now, or the scan's problems unknown: refused, and the reason is the owner's.
+    for unreadable: [ClosedRange<UInt32>]? in [[16...16], nil] {
+        await #expect(throws: TranscriptSaveRefusal.fullerTranscriptKept) {
+            try await store.save(words(id, "Partial.", at: start), sourceRevision: shorter, wallClockAt: nil, unreadablePages: unreadable)
+        }
+    }
+    #expect(TranscriptSaveRefusal.fullerTranscriptKept.localizedDescription
+        == "Some of this recording can't be read right now, so Keeper kept the fuller transcript.")
+    #expect(try await store.transcript(for: id)?.segments.first?.text == "Complete synthetic words.")
+    #expect(try await store.replacedTranscripts().isEmpty)
+    // A problem only outside the saved range: a confirmed regrouping. Saved, and the fuller file kept.
+    try await store.save(words(id, "Regrouped.", at: start), sourceRevision: shorter, wallClockAt: nil, unreadablePages: [30...31])
+    #expect(try await store.transcript(for: id)?.segments.first?.text == "Regrouped.")
+    let kept = try await store.replacedTranscripts()
+    #expect(kept.count == 1)
+    #expect(try String(contentsOf: kept[0], encoding: .utf8).contains("Complete synthetic words."))
+    // A longer or equal read replaces without keeping anything.
+    try await store.save(words(id, "Grown.", at: start), sourceRevision: full, wallClockAt: nil, unreadablePages: nil)
+    #expect(try await store.replacedTranscripts().count == 1)
+}
+
+/// Round 7, Codex major 4 and Gemini G3: a malformed saved revision never blocks transcribing again;
+/// an incomplete read keeps the old transcript; a confirmed regrouping is queued and replaces it,
+/// keeping the fuller file.
+@Test func onlyAnIncompleteReadKeepsTheFullerTranscript() async throws {
+    let directory = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let store = try TranscriptStore(directory: directory, timeZone: .gmt)
+    let start = try #require(ISO8601DateFormatter().date(from: "2026-12-01T12:00:00Z"))
+    let id = "dev:1:e1:10:0"
+    let queue = AutoTranscriptionQueue(store: store, transcriber: FakeTranscriber(segments: [
+        .init(startOffset: 0, endOffset: 1, text: "Shorter synthetic words.")])) { nil }
+    let incomplete = TranscriptionRecording(id: id, start: start, duration: 30, revision: "10:15:6", unreadablePages: [16...20])
+    let unknown = TranscriptionRecording(id: id, start: start, duration: 30, revision: "10:15:6")
+    let regrouped = TranscriptionRecording(id: id, start: start, duration: 30, revision: "10:15:6", unreadablePages: [])
+    // A saved revision that does not add up (5 pages from 10 to 20) names no pages: not fuller.
+    try await store.save(words(id, "Old synthetic words.", at: start),
+                         sourceRevision: RecordingRevision(start: start, duration: 60, revision: "10:20:5"), wallClockAt: nil)
+    #expect(try await queue.pending(in: [unknown]).map(\.id) == [id])
+    // A well-formed fuller transcript.
+    try await store.save(words(id, "Complete synthetic words.", at: start),
+                         sourceRevision: RecordingRevision(start: start, duration: 60, revision: "10:20:11"), wallClockAt: nil)
+    #expect(try await queue.pending(in: [incomplete]).isEmpty)
+    #expect(try await queue.pending(in: [unknown]).isEmpty)
+    #expect(try await queue.pending(in: [regrouped]).map(\.id) == [id])
+    try await queue.run([regrouped], deadline: Date().addingTimeInterval(30)) { _ in URL(fileURLWithPath: "/synthetic.wav") }
+    #expect(try await store.transcript(for: id)?.segments.first?.text == "Shorter synthetic words.")
+    let kept = try await store.replacedTranscripts()
+    // Only the fuller transcript is kept: the malformed revision named no pages, so the complete one
+    // that replaced it was not from fewer.
+    #expect(kept.count == 1)
+    #expect(try kept.map { try String(contentsOf: $0, encoding: .utf8) }.contains { $0.contains("Complete synthetic words.") })
+    #expect(try await store.autoTranscriptionStatus().queuedCount == 0)
+}
+
+/// Round 7, Codex major 6 and Gemini G5: a record that cannot be decoded (truncated, or a missing
+/// field) is left out of the rebuild and counted, its JSON kept; the rest is indexed. Automatic
+/// transcription skips it without a failure, so it is never retried in a loop; transcribing it by hand
+/// keeps the damaged file before saving.
+@Test func aDamagedRecordIsLeftOutCountedAndNeverRetried() async throws {
+    let directory = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let store = try TranscriptStore(directory: directory, timeZone: .gmt)
+    let start = try #require(ISO8601DateFormatter().date(from: "2026-12-01T12:00:00Z"))
+    try await store.save(words("dev:1:e1:10:0", "Bluebird synthetic words.", at: start))
+    try await store.save(words("dev:1:e1:20:0", "Kestrel synthetic words.", at: start.addingTimeInterval(600)))
+    try await store.save(words("dev:1:e1:30:0", "Heron synthetic words.", at: start.addingTimeInterval(1200)))
+    let truncated = try file(containing: "Bluebird", in: directory)
+    let truncatedBytes = Data(try Data(contentsOf: truncated).prefix(40))
+    try truncatedBytes.write(to: truncated)
+    let missingField = try file(containing: "Heron", in: directory)
+    let missingBytes = Data(#"{"recordingID":"dev:1:e1:30:0"}"#.utf8)
+    try missingBytes.write(to: missingField)
+    try await store.rebuild()
+    #expect(await store.recordsLeftOut == 2)
+    #expect(try Data(contentsOf: truncated) == truncatedBytes && Data(contentsOf: missingField) == missingBytes)
+    #expect(try await store.search("Kestrel").count == 1)
+    #expect(try await store.search("Bluebird").isEmpty)
+    #expect(try await store.transcriptDay("2026-12-01").passages.map(\.text) == ["Kestrel synthetic words."])
+
+    let queue = AutoTranscriptionQueue(store: store, transcriber: FakeTranscriber(segments: [
+        .init(startOffset: 0, endOffset: 1, text: "Retranscribed.")])) { nil }
+    let damaged = [TranscriptionRecording(id: "dev:1:e1:10:0", start: start, duration: 30, revision: "10:12:3", unreadablePages: []),
+                   TranscriptionRecording(id: "dev:1:e1:30:0", start: start, duration: 30, revision: "30:31:2", unreadablePages: [])]
+    #expect(try await queue.refresh(damaged) == 0)
+    try await queue.run(damaged, deadline: Date().addingTimeInterval(30)) { _ in URL(fileURLWithPath: "/synthetic.wav") }
+    let status = try await store.autoTranscriptionStatus()
+    #expect(status.lastFailure == nil && status.queuedCount == 0)
+    #expect(try Data(contentsOf: truncated) == truncatedBytes)
+    // By hand: saved, and the damaged file kept.
+    try await store.save(words("dev:1:e1:10:0", "Retranscribed by hand.", at: start))
+    #expect(try await store.transcript(for: "dev:1:e1:10:0")?.segments.first?.text == "Retranscribed by hand.")
+    #expect(try await store.replacedTranscripts().map { try Data(contentsOf: $0) } == [truncatedBytes])
+}
+

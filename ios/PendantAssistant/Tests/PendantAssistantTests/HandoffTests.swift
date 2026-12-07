@@ -19,7 +19,7 @@ private func passage(_ id: String, _ seconds: TimeInterval, _ text: String, star
 /// Phase 2b: what a hand-off to ChatGPT, Gemini or Claude contains (§2.2).
 @Suite struct HandoffCompositionTests {
     private func composer(_ privateIDs: Set<String> = [], limits: HandoffLimits = .standard) -> HandoffComposer {
-        HandoffComposer(marks: FixedPrivacyMarks(privateIDs: rids(privateIDs)), revision: { 7 }, timeZone: utc, limits: limits)
+        HandoffComposer(marks: FixedPrivacyMarks(privateIDs: rids(privateIDs)), revision: { 7 }, timeZone: utc, limits: limits, exportEnabled: true)
     }
 
     @Test func textNamesEachSourceWithDateTimeAndID() async throws {
@@ -140,7 +140,7 @@ private struct FixedTranscripts: TranscriptReading {
             "2026-12-02": [passage("b", 0, "Launch plan.", start: day2)],
         ], notes: ["2026-12-01": HandoffNote(day: "2026-12-01", text: "Day note.", sources: rids(["a", "p"]))])
         return ShortcutHandlers(reader: reader,
-                                composer: HandoffComposer(marks: FixedPrivacyMarks(privateIDs: rids(privateIDs)), timeZone: utc),
+                                composer: HandoffComposer(marks: FixedPrivacyMarks(privateIDs: rids(privateIDs)), timeZone: utc, exportEnabled: true),
                                 timeZone: utc)
     }
 

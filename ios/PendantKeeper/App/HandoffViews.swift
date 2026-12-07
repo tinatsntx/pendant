@@ -14,8 +14,9 @@ struct PrivateMarkSection: View {
         /// `timeZone`. A mark stores exactly that interval.
         case day(String, shown: DateInterval?, timeZone: String)
         /// A recording with its audio's positions in the archive now. A mark stores exactly them.
-        /// `endsSession`: no later recording of its session is listed.
-        case recording(String, range: RecordingRange?, endsSession: Bool)
+        /// `sessionEndListing`: the accepted scan whose list shows no later recording of its session,
+        /// checked again when the change is applied (`Recording.sessionEndListing`).
+        case recording(String, range: RecordingRange?, sessionEndListing: ArchivePageIndex.Scan?)
     }
     let subject: Subject
     @State private var state = KeeperAIState.shared
@@ -26,7 +27,7 @@ struct PrivateMarkSection: View {
                 switch subject {
                 case let .day(day, shown?, zone): state.setPrivate(value, day: day, shown: shown, timeZone: zone)
                 case .day: break
-                case let .recording(_, range?, endsSession): state.setPrivate(value, recording: range, endsSession: endsSession)
+                case let .recording(_, range?, listing): state.setPrivate(value, recording: range, sessionEndListing: listing)
                 case .recording: break
                 }
             }))
@@ -91,6 +92,11 @@ struct AskAppsMenu: View {
     @Environment(\.presentHandoff) private var present
 
     var body: some View {
+        // Nothing to offer while transcript export is off (`KeeperFeatures.transcriptExport`).
+        if KeeperFeatures.transcriptExport { menu }
+    }
+
+    private var menu: some View {
         Menu {
             ForEach(HandoffTarget.allCases) { app in
                 Button(app.actionTitle) { present?(HandoffRequest(target: app, selection: selection)) }
@@ -108,6 +114,11 @@ struct AskAppsSection: View {
     @Environment(\.presentHandoff) private var present
 
     var body: some View {
+        // Nothing to offer while transcript export is off (`KeeperFeatures.transcriptExport`).
+        if KeeperFeatures.transcriptExport { section }
+    }
+
+    private var section: some View {
         Section {
             ForEach(HandoffTarget.allCases) { app in
                 Button(app.actionTitle) { present?(HandoffRequest(target: app, selection: selection)) }
@@ -348,6 +359,9 @@ struct KeeperDayAccessory: View {
     var body: some View {
         AINotesSection(day: listed.day)
         PrivateMarkSection(subject: .day(listed.day, shown: listed.shown, timeZone: listed.timeZoneIdentifier))
-        AskAppsSection(selection: .day(listed.day))
+        // Transcript export is off in this release (`KeeperFeatures.transcriptExport`).
+        if KeeperFeatures.transcriptExport {
+            AskAppsSection(selection: .day(listed.day))
+        }
     }
 }

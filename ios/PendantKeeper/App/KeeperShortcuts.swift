@@ -19,6 +19,12 @@ struct KeeperShortcutError: Error, CustomLocalizedStringResourceConvertible {
     var localizedStringResource: LocalizedStringResource { LocalizedStringResource(stringLiteral: message) }
 }
 
+// Transcript export is off in this release (`KeeperFeatures.transcriptExport`, docs/keeper-ai-design.md
+// §11). App Intents registers every `AppIntent` type the app compiles, whether or not it offers App
+// Shortcuts, so "Get Keeper transcripts" is not compiled at all: it can neither be found
+// in Shortcuts nor run. `KEEPER_TRANSCRIPT_EXPORT` is defined nowhere; a later release that turns
+// export back on defines it with the flag. Even then, `perform` refuses while the flag is off.
+#if KEEPER_TRANSCRIPT_EXPORT
 enum KeeperTranscriptScope: String, AppEnum {
     case today, date, range, search
 
@@ -63,6 +69,7 @@ struct GetKeeperTranscriptsIntent: AppIntent {
     }
 
     func perform() async throws -> some IntentResult & ReturnsValue<String> {
+        guard KeeperFeatures.transcriptExport else { throw KeeperShortcutError(message: HandoffRefusal.turnedOff.message) }
         let selection: TranscriptSelection
         switch scope {
         case .today: selection = .today
@@ -113,6 +120,8 @@ struct GetKeeperTranscriptsIntent: AppIntent {
         }
     }
 }
+
+#endif
 
 struct SaveAIResultIntent: AppIntent {
     static let title: LocalizedStringResource = "Save AI result to Keeper"

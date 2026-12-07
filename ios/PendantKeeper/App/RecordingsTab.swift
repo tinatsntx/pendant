@@ -22,6 +22,13 @@ final class KeeperMedia: ArchiveConsumer {
     private(set) var recordings: [String: Recording] = [:]
     /// The pages the last accepted scan could not use, as whole-page ranges.
     private(set) var issuePages: [RecordingRange] = []
+    /// The accepted scan the lists show (`AcceptedScans.listing`). A Private switch turned off from them
+    /// is checked against it when the change is applied (`AssistantLibrary.setPrivate(_:range:endingSessionListedBy:archive:)`).
+    private(set) var listedScan: ArchivePageIndex.Scan?
+    /// Every scan of this archive, from the Recordings list and automatic transcription. They overlap
+    /// (at launch, at unlock, after a sync), so each learns whether it was accepted, superseded by a
+    /// newer one (not an error) or rejected (`AcceptedScans`).
+    let scans: AcceptedScans<RecordingIndex.Snapshot>
 
     init(library: KeeperArchive) throws {
         let support = library.root.deletingLastPathComponent()
@@ -29,6 +36,8 @@ final class KeeperMedia: ArchiveConsumer {
         try Self.prepare(audio)
         index = try RecordingIndex(archive: library.archive, derivedRoot: audio)
         transcriptDirectory = support.appending(path: "Transcript Library", directoryHint: .isDirectory)
+        scans = AcceptedScans(index: AIServices.shared?.archiveIndex
+            ?? ArchivePageIndex(archiveGeneration: { KeeperArchive.privacyGeneration }))
         library.addConsumer(self)
         Self.active = self
     }
@@ -60,9 +69,12 @@ final class KeeperMedia: ArchiveConsumer {
         refreshID += 1
     }
 
-    private func update(_ snapshot: RecordingIndex.Snapshot) {
-        recordings = Dictionary(uniqueKeysWithValues: snapshot.recordings.map { ($0.id, $0) })
-        issuePages = Self.problemPages(snapshot)
+    /// Shows the latest accepted scan, whichever finished last.
+    private func showLatestAccepted() {
+        guard let listing = scans.listing, listing.scan != listedScan else { return }
+        recordings = Dictionary(uniqueKeysWithValues: listing.snapshot.recordings.map { ($0.id, $0) })
+        issuePages = Self.problemPages(listing.snapshot)
+        listedScan = listing.scan
         hasIndexed = true
     }
 
@@ -88,28 +100,28 @@ final class KeeperMedia: ArchiveConsumer {
     }
 
     /// Call before a scan of the archive starts. Returns what to do when it ends, with its snapshot or
-    /// with nil when it failed or was cancelled; that call returns whether the scan was accepted. It is
-    /// accepted only when it read to the end with the iPhone unlocked from start to end, with no lock or
-    /// unlock between, and no newer scan published or failed first (`ArchivePageIndex.finish`). Pages
-    /// it could not read do not reject it: the privacy index records them, and only transcripts that
-    /// touch them are refused. Only an accepted scan updates the lists, and only one may feed automatic
-    /// transcription; a rejected scan leaves both as they were.
-    func beginScan() -> @MainActor (RecordingIndex.Snapshot?) -> Bool {
+    /// with nil when it failed or was cancelled; that call says how it ended (`AcceptedScans.finish`).
+    /// It is accepted only when it read to the end with the iPhone unlocked from start to end, with no
+    /// lock or unlock between, no newer scan published or failed first, and no archive change while it
+    /// ran. Pages it could not read do not reject it: the privacy index records them, and only
+    /// transcripts that touch them are refused. A scan overtaken by a newer one or by an archive change
+    /// is superseded: not an error, and the caller may use the newer accepted snapshot. Only an accepted
+    /// scan updates the lists, and only an accepted snapshot may feed automatic transcription.
+    func beginScan() -> @MainActor (RecordingIndex.Snapshot?) -> RecordingRefreshOutcome {
         let startedUnlocked = Self.isUnlocked
         let changesAtStart = Self.protectedDataChanges
-        let privacy = AIServices.shared?.archiveIndex
-        let scan = privacy?.beginScan()
+        let scans = self.scans
+        let scan = scans.begin()
         return { [weak self] snapshot in
             let unlockedThroughout = startedUnlocked && Self.isUnlocked && Self.protectedDataChanges == changesAtStart
-            let accepted: Bool
-            if let privacy, let scan {
-                accepted = privacy.finish(scan, clock: snapshot.map(Self.pageClock), unlockedThroughout: unlockedThroughout)
-            } else {
-                accepted = snapshot != nil && unlockedThroughout
+            let result = scans.finish(scan, snapshot: snapshot, clock: snapshot.map(Self.pageClock),
+                                      unlockedThroughout: unlockedThroughout)
+            self?.showLatestAccepted()
+            switch result {
+            case .accepted: return .accepted
+            case .superseded(let newer): return .superseded(newer)
+            case .rejected: return .rejected
             }
-            guard accepted, let snapshot else { return false }
-            self?.update(snapshot)
-            return true
         }
     }
 
@@ -198,7 +210,9 @@ struct KeeperLibraryTab: View {
                         case .search:
                             if let store = media.transcripts {
                                 TranscriptSearchView(store: store, onSelect: openPassage) { query, _ in
-                                    AskAppsMenu(selection: .search(query: query))
+                                    if KeeperFeatures.transcriptExport {
+                                        AskAppsMenu(selection: .search(query: query))
+                                    }
                                 }
                                 .navigationTitle("Search Transcripts")
                             } else {
@@ -234,10 +248,22 @@ struct KeeperLibraryTab: View {
             // A Shortcut may have saved an AI note while Keeper was in the background.
             if phase == .active { aiState.reload() }
         }
-        .environment(\.presentHandoff, { [binding = $handoff] request in binding.wrappedValue = request })
+        // Transcript export is off in this release: no hand-off can be presented, and the sheet would
+        // only say so (`KeeperFeatures.transcriptExport`).
+        .environment(\.presentHandoff, presentHandoff)
         .sheet(item: $handoff) { request in
-            NavigationStack { HandoffSheet(target: request.target, selection: request.selection) }
+            if KeeperFeatures.transcriptExport {
+                NavigationStack { HandoffSheet(target: request.target, selection: request.selection) }
+            } else {
+                Text(HandoffRefusal.turnedOff.message).padding()
+            }
         }
+    }
+
+    /// Opens the hand-off sheet; nil while transcript export is off, so no hand-off can be presented.
+    private var presentHandoff: (@MainActor @Sendable (HandoffRequest) -> Void)? {
+        guard KeeperFeatures.transcriptExport else { return nil }
+        return { [binding = $handoff] request in binding.wrappedValue = request }
     }
 
     @ViewBuilder private func root(_ media: KeeperMedia) -> some View {
@@ -293,8 +319,9 @@ private struct KeeperRecordingDetail: View {
                 }
             }
             PrivateMarkSection(subject: .recording(recording.id, range: recording.archiveRange,
-                                                   endsSession: recording.isLastListedInSession))
-            if transcripts != nil {
+                                                   sessionEndListing: recording.sessionEndListing))
+            // Transcript export is off in this release (`KeeperFeatures.transcriptExport`).
+            if KeeperFeatures.transcriptExport, transcripts != nil {
                 AskAppsSection(selection: .recording(recording.id))
             }
         }
@@ -316,6 +343,7 @@ private struct KeeperTranscript: View {
                          wallClockAt: { [recording] in recording.transcriptDate(at: $0) },
                          wallClockSpan: recording.wallClockSpan,
                          sourceAudio: recording.sourceAudio,
+                         unreadablePages: recording.unreadablePagesInSession,
                          onCommitted: automation.manualTranscriptSaved) {
             try await index.prepareDownload(recording)
             let export = Task.detached(priority: .userInitiated) { [index, recording] in
@@ -363,9 +391,22 @@ extension Recording {
     /// (`PrivateMarkSet.unmark`). Fails closed (`SessionListing.isLast`): false until a scan has been
     /// accepted, when this recording is not in it, when a later recording of its session is listed, or
     /// when the scan had a problem with a page of its session after its last page.
-    @MainActor var isLastListedInSession: Bool {
-        guard let media = KeeperMedia.active, media.hasIndexed, let range = archiveRange else { return false }
-        return SessionListing.isLast(range, listed: media.recordings.values.compactMap(\.archiveRange), issues: media.issuePages)
+    ///
+    /// Returns the accepted scan the list came from when it is, nil otherwise. The change is applied
+    /// only while that scan is still current (`AssistantLibrary.setPrivate(_:range:endingSessionListedBy:archive:)`);
+    /// otherwise only this recording's own audio is unmarked.
+    @MainActor var sessionEndListing: ArchivePageIndex.Scan? {
+        guard let media = KeeperMedia.active, media.hasIndexed, let scan = media.listedScan, let range = archiveRange,
+              SessionListing.isLast(range, listed: media.recordings.values.compactMap(\.archiveRange), issues: media.issuePages)
+        else { return nil }
+        return scan
+    }
+
+    /// The pages of this recording's session that the accepted scan listing it could not read, for the
+    /// shared transcript commit rule (`TranscriptStore.save`); nil until a scan has been accepted.
+    @MainActor var unreadablePagesInSession: [ClosedRange<UInt32>]? {
+        guard let media = KeeperMedia.active, media.hasIndexed, let range = archiveRange else { return nil }
+        return media.issuePages.filter { $0.sameScope(range) }.map { $0.firstPage...$0.lastPage }
     }
 
     /// A recording that holds the rest of its last page ends at that page's end

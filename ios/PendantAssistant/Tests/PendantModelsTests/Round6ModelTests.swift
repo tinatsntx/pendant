@@ -145,7 +145,7 @@ private func source(_ range: RecordingRange) -> TranscriptSource {
         let clock = ArchivePageClock(pages: [page(10, minute: 0), page(11, minute: 1), page(20, minute: 10), page(21, minute: 11)],
                                      unreadable: [pages(12, 12)])
         // An unlocked, complete scan with an unreadable page is accepted.
-        #expect(index.finish(index.beginScan(), clock: clock, unlockedThroughout: true))
+        #expect(index.finish(index.beginScan(), clock: clock, unlockedThroughout: true) == .accepted)
         let marks = StoredPrivacyMarks(library: library, transcripts: FixedTranscriptSources([:]), archive: index)
         #expect(await marks.unavailable() == nil)
         let clear = "dev:1:e1:20:0", touching = "dev:1:e1:10:0"
@@ -160,16 +160,16 @@ private func source(_ range: RecordingRange) -> TranscriptSource {
     @Test func aLockedOrUnfinishedScanIsRejected() {
         let index = ArchivePageIndex()
         let clock = ArchivePageClock(pages: [page(10, minute: 0)])
-        #expect(index.finish(index.beginScan(), clock: clock, unlockedThroughout: true))
+        #expect(index.finish(index.beginScan(), clock: clock, unlockedThroughout: true) == .accepted)
         #expect(index.current != nil)
-        #expect(!index.finish(index.beginScan(), clock: clock, unlockedThroughout: false))
+        #expect(index.finish(index.beginScan(), clock: clock, unlockedThroughout: false) == .rejected)
         #expect(index.current == nil)
-        #expect(!index.finish(index.beginScan(), clock: nil, unlockedThroughout: true))
+        #expect(index.finish(index.beginScan(), clock: nil, unlockedThroughout: true) == .rejected)
         #expect(index.current == nil)
-        // An older scan never overrides a newer accepted one.
+        // An older scan never overrides a newer accepted one; it is superseded, not an error.
         let older = index.beginScan()
-        #expect(index.finish(index.beginScan(), clock: clock, unlockedThroughout: true))
-        #expect(!index.finish(older, clock: clock, unlockedThroughout: true))
+        #expect(index.finish(index.beginScan(), clock: clock, unlockedThroughout: true) == .accepted)
+        #expect(index.finish(older, clock: clock, unlockedThroughout: true) == .superseded)
         #expect(index.current != nil)
     }
 
@@ -197,6 +197,8 @@ private func source(_ range: RecordingRange) -> TranscriptSource {
         let index = ArchivePageIndex(epoch: epoch)
         let clock = ArchivePageClock(pages: [page(10, minute: 0)])
         #expect(moves { _ = index.finish(index.beginScan(), clock: clock, unlockedThroughout: true) })
+        // The same clock again, still current: nothing a payload depends on changed.
+        #expect(!moves { _ = index.finish(index.beginScan(), clock: clock, unlockedThroughout: true) })
         #expect(moves { index.scanFailed(index.beginScan()) })
         #expect(index.current == nil)
         #expect(moves { index.archiveDidChange() })

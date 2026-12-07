@@ -148,6 +148,8 @@ public enum HandoffRefusal: Error, Sendable, Equatable {
     /// The marks cannot judge recordings now, such as while Keeper is still checking new recordings
     /// against the Private days (`PrivacyMarks.unavailable`). Nothing was composed or released.
     case unavailable(String)
+    /// Transcript export is turned off in this build (`KeeperFeatures.transcriptExport`).
+    case turnedOff
 
     public var message: String {
         switch self {
@@ -158,6 +160,7 @@ public enum HandoffRefusal: Error, Sendable, Equatable {
         case .tooLarge: "The selected text is larger than Keeper hands off at once. Choose less."
         case .stale: "Private marks or transcripts changed while Keeper prepared the text, so it was not sent. Try again."
         case .unavailable(let reason): reason
+        case .turnedOff: "Sending transcripts to other apps is turned off in this version of Keeper."
         }
     }
 }
@@ -190,13 +193,17 @@ public struct HandoffComposer: Sendable {
     /// Whether an accepted scan is current (`ArchivePageIndex.current`), checked at the last moment
     /// while a day is marked.
     public var archiveIsCurrent: @Sendable () -> Bool
+    /// Whether text may be released at all (`KeeperFeatures.transcriptExport`). When false, `release`
+    /// throws `.turnedOff`, and `isReleasable` and `isCurrent` are false, whatever the payload.
+    public var exportEnabled: Bool
 
     public init(marks: any PrivacyMarks, revision: @escaping @Sendable () -> UInt64 = { 0 },
                 timeZone: TimeZone = .current, limits: HandoffLimits = .standard,
                 archiveGeneration: @escaping @Sendable () -> UInt64 = { 0 },
                 versions: (any TranscriptVersionReading)? = nil,
                 epoch: @escaping @Sendable () -> UInt64 = { 0 },
-                archiveIsCurrent: @escaping @Sendable () -> Bool = { true }) {
+                archiveIsCurrent: @escaping @Sendable () -> Bool = { true },
+                exportEnabled: Bool = KeeperFeatures.transcriptExport) {
         self.marks = marks
         self.revision = revision
         self.timeZone = timeZone
@@ -205,6 +212,7 @@ public struct HandoffComposer: Sendable {
         self.versions = versions
         self.epoch = epoch
         self.archiveIsCurrent = archiveIsCurrent
+        self.exportEnabled = exportEnabled
     }
 
     /// No audio offset beyond this is quoted: about three years, as `Transcript.maximumOffset`.
@@ -307,6 +315,7 @@ public struct HandoffComposer: Sendable {
     /// sheet giving the text to the app the owner picked, Copy included) and where a Shortcut's result is
     /// built, with no suspension in between.
     public func isCurrent(_ payload: HandoffPayload) -> Bool {
+        guard exportEnabled else { return false }
         guard epoch() == payload.epoch, revision() == payload.revision else { return false }
         guard let composedAt = payload.archiveGeneration else { return true }
         return archiveGeneration() == composedAt && archiveIsCurrent()
@@ -320,6 +329,7 @@ public struct HandoffComposer: Sendable {
     /// the moment the text is released: just before the share sheet opens, or just before a Shortcuts
     /// action returns, and then `isCurrent` with no suspension before the text is handed over.
     public func isReleasable(_ payload: HandoffPayload) async -> Bool {
+        guard exportEnabled else { return false }
         guard isCurrent(payload), !payload.sourceRecordingIDs.isEmpty else { return false }
         guard await marks.unavailable() == nil else { return false }
         let ids = payload.sourceRecordingIDs
@@ -340,6 +350,7 @@ public struct HandoffComposer: Sendable {
 
     /// The payload's text, if it may still leave now (`isReleasable`); otherwise throws `.stale`.
     public func release(_ payload: HandoffPayload) async throws(HandoffRefusal) -> String {
+        guard exportEnabled else { throw .turnedOff }
         if let reason = await marks.unavailable() { throw .unavailable(reason) }
         guard await isReleasable(payload) else { throw .stale }
         return payload.text

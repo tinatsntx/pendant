@@ -578,7 +578,7 @@ public struct FixedTranscriptSources: TranscriptSourceReader {
 }
 
 /// The wall-clock span of each archive page, from one scan of the archive (`Recording.pageSpans`).
-public struct ArchivePageClock: Sendable {
+public struct ArchivePageClock: Sendable, Equatable {
     public struct Page: Sendable, Equatable {
         public var device: String
         public var session: UInt32
@@ -595,7 +595,7 @@ public struct ArchivePageClock: Sendable {
         }
     }
 
-    private struct Entry: Sendable {
+    private struct Entry: Sendable, Equatable {
         var page: UInt32
         var span: DateInterval
     }
@@ -657,14 +657,27 @@ public struct ArchivePageClock: Sendable {
 ///
 /// Each scan takes a number when it starts (`beginScan`), so a scan that started earlier can never
 /// publish over one that started later. `archiveDidChange` marks the clock out of date at once; only a
-/// scan that started after the last change makes it current again. A scan that fails or is cancelled
-/// (`scanFailed`) drops any clock from an earlier scan, so a failure never leaves older data current.
-/// Until a first scan has published, and whenever the clock is out of date, `current` is nil. Every
-/// change to which scan is accepted, a failure clearing it included, advances the privacy epoch.
+/// scan that started after the last change, and saw no change before it ended, makes it current again.
+/// A scan that fails or is cancelled (`scanFailed`) drops any clock from an earlier scan, so a failure
+/// never leaves older data current. Until a first scan has published, and whenever the clock is out of
+/// date, `current` is nil. Every change to which scan is accepted, a failure clearing it included,
+/// advances the privacy epoch, unless the accepted clock and its currency are unchanged.
 public final class ArchivePageIndex: @unchecked Sendable {
     public struct Scan: Sendable, Equatable {
         public let generation: UInt64
         let changes: UInt64
+    }
+
+    /// How a scan ended (`finish`).
+    public enum ScanOutcome: Sendable, Equatable {
+        /// Published: the scan read to the end, unlocked throughout, and nothing changed meanwhile.
+        case accepted
+        /// Not an error: a newer scan has published or failed already, or the archive changed while it
+        /// ran (a newer scan follows). Its result is not used; the index keeps the newer state.
+        case superseded
+        /// Unsafe: it did not read to the end, or the iPhone was locked at its start or end, or locked or
+        /// unlocked while it ran. The index is not current until a later scan is accepted.
+        case rejected
     }
 
     private let lock = NSLock()
@@ -706,17 +719,21 @@ public final class ArchivePageIndex: @unchecked Sendable {
         lock.withLock { changes += 1 }
     }
 
-    /// Publishes a scan's clock unless a scan that started later has already published, or a scan at
-    /// least as new failed. Returns whether it was taken.
+    /// Publishes a scan's clock unless a scan that started later has already published, a scan at least
+    /// as new failed, or the archive changed since the scan started (its clock may miss the change).
+    /// Returns whether it was taken. The epoch moves only if what is current changed.
     @discardableResult
     public func publish(_ clock: ArchivePageClock, from scan: Scan) -> Bool {
-        let taken = lock.withLock {
-            if scan.generation <= failedThrough { return false }
-            if let published, published.scan.generation >= scan.generation { return false }
+        let own = archiveGeneration()
+        let (taken, changed): (Bool, Bool) = lock.withLock {
+            if scan.generation <= failedThrough { return (false, false) }
+            if let published, published.scan.generation >= scan.generation { return (false, false) }
+            if scan.changes != changes &+ own { return (false, false) }
+            let unchanged = published.map { $0.clock == clock && $0.scan.changes == scan.changes } ?? false
             published = (scan, clock)
-            return true
+            return (true, !unchanged)
         }
-        if taken { epoch.advance() }
+        if changed { epoch.advance() }
         return taken
     }
 
@@ -730,20 +747,30 @@ public final class ArchivePageIndex: @unchecked Sendable {
         }
     }
 
-    /// Ends a scan and says whether it is accepted. It is accepted only when it read to the end
-    /// (`clock` is not nil) with the iPhone unlocked from start to end with no lock or unlock between
-    /// (`unlockedThroughout`), and no newer scan has published or failed; it is then published. Pages
-    /// it could not read do not reject it: they are recorded in the clock (`ArchivePageClock.unreadable`)
-    /// and refuse only the transcripts that touch them. Anything else counts as a failed scan
-    /// (`scanFailed`), which refuses every export while a day is marked until a later scan is accepted.
-    /// Only an accepted scan may update the recording lists or feed automatic transcription.
+    /// Ends a scan (`ScanOutcome`). It is accepted only when it read to the end (`clock` is not nil)
+    /// with the iPhone unlocked from start to end with no lock or unlock between (`unlockedThroughout`),
+    /// no newer scan has published or failed, and the archive did not change while it ran; it is then
+    /// published. Pages it could not read do not reject it: they are recorded in the clock
+    /// (`ArchivePageClock.unreadable`) and refuse only the transcripts that touch them. A scan overtaken
+    /// by a newer one, or by an archive change, is superseded: not an error, and it changes nothing.
+    /// Anything else is rejected and counts as a failed scan (`scanFailed`), which refuses every export
+    /// while a day is marked until a later scan is accepted. Only an accepted scan may update the
+    /// recording lists or feed automatic transcription.
     @discardableResult
-    public func finish(_ scan: Scan, clock: ArchivePageClock?, unlockedThroughout: Bool) -> Bool {
+    public func finish(_ scan: Scan, clock: ArchivePageClock?, unlockedThroughout: Bool) -> ScanOutcome {
         guard let clock, unlockedThroughout else {
+            if isOvertaken(scan) { return .superseded }
             scanFailed(scan)
-            return false
+            return .rejected
         }
-        return publish(clock, from: scan)
+        return publish(clock, from: scan) ? .accepted : .superseded
+    }
+
+    /// A newer scan published or failed, so an unsafe older scan has nothing left to say.
+    private func isOvertaken(_ scan: Scan) -> Bool {
+        lock.withLock {
+            scan.generation <= failedThrough || (published.map { $0.scan.generation > scan.generation } ?? false)
+        }
     }
 
     /// The clock, if a scan has published and the archive has not changed since that scan started.
@@ -754,6 +781,74 @@ public final class ArchivePageIndex: @unchecked Sendable {
             return published.clock
         }
     }
+
+    /// Whether `scan` is the accepted scan and still current: no newer scan published or failed, and the
+    /// archive has not changed since. A recording list made from a scan is fresh exactly while this
+    /// holds (`AcceptedScans.listing`, `AssistantLibrary.setPrivate(_:range:endingSessionListedBy:archive:)`).
+    public func isCurrent(_ scan: Scan) -> Bool {
+        let own = archiveGeneration()
+        return lock.withLock {
+            guard let published else { return false }
+            return published.scan == scan && scan.changes == changes &+ own
+        }
+    }
+}
+
+/// The scans the recording lists and automatic transcription share, and the snapshot of the latest
+/// accepted one. Scans often overlap (at launch, at unlock, after a sync); `finish` tells each caller
+/// what to use: its own snapshot when accepted, the newer accepted snapshot when superseded (no error),
+/// nothing when rejected. The list a screen shows is stamped with the scan it came from (`listing`), so
+/// a choice made from it can be checked for freshness when it is applied.
+public final class AcceptedScans<Snapshot: Sendable>: @unchecked Sendable {
+    public enum Result: Sendable {
+        case accepted(Snapshot)
+        case superseded(newer: Snapshot?)
+        case rejected
+
+        /// What the caller should show or use, if anything.
+        public var snapshot: Snapshot? {
+            switch self {
+            case .accepted(let snapshot): snapshot
+            case .superseded(let newer): newer
+            case .rejected: nil
+            }
+        }
+
+        /// Only a rejected scan is a problem to tell the owner about.
+        public var isFailure: Bool {
+            if case .rejected = self { return true }
+            return false
+        }
+    }
+
+    public let index: ArchivePageIndex
+    private let lock = NSLock()
+    private var latest: (scan: ArchivePageIndex.Scan, snapshot: Snapshot)?
+
+    public init(index: ArchivePageIndex) { self.index = index }
+
+    public func begin() -> ArchivePageIndex.Scan { index.beginScan() }
+
+    /// Ends a scan with its snapshot and clock, or nil for both when it failed or was cancelled.
+    public func finish(_ scan: ArchivePageIndex.Scan, snapshot: Snapshot?, clock: ArchivePageClock?,
+                       unlockedThroughout: Bool) -> Result {
+        let outcome = index.finish(scan, clock: snapshot == nil ? nil : clock, unlockedThroughout: unlockedThroughout)
+        return lock.withLock {
+            switch outcome {
+            case .accepted:
+                guard let snapshot else { return .rejected }
+                if latest.map({ $0.scan.generation < scan.generation }) ?? true { latest = (scan, snapshot) }
+                return .accepted(snapshot)
+            case .superseded:
+                return .superseded(newer: latest.flatMap { $0.scan.generation > scan.generation ? $0.snapshot : nil })
+            case .rejected:
+                return .rejected
+            }
+        }
+    }
+
+    /// The latest accepted snapshot and the scan it came from.
+    public var listing: (scan: ArchivePageIndex.Scan, snapshot: Snapshot)? { lock.withLock { latest } }
 }
 
 /// Brings the archive index up to date before a hand-off or a Shortcut is judged while a day is

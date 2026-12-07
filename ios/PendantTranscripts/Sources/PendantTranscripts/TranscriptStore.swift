@@ -21,10 +21,26 @@ public struct TranscriptDaySnapshot: Sendable {
     public let transcripts: [String: TranscriptSnapshot]
 }
 
+/// Why a save was refused, in words for the owner.
+public enum TranscriptSaveRefusal: Error, LocalizedError, Equatable, Sendable {
+    /// The new transcript covers fewer of the recording's pages than the saved one, and the scan it came
+    /// from could not read some of the saved one's pages (or could not say): the fuller one is kept.
+    case fullerTranscriptKept
+
+    public var errorDescription: String? {
+        switch self {
+        case .fullerTranscriptKept: "Some of this recording can't be read right now, so Keeper kept the fuller transcript."
+        }
+    }
+}
+
 /// Use a single store per directory. JSON is authoritative. Markdown and the search index
 /// are regenerated if a projection update was interrupted.
 public actor TranscriptStore {
     private let records: URL
+    /// Transcripts replaced by a save that would otherwise lose words: one made from fewer pages after
+    /// a confirmed regrouping, or a damaged file. Kept, never read back; the owner can recover them.
+    private let replaced: URL
     private let markdown: URL
     private let summaries: URL
     private let database: URL
@@ -42,13 +58,14 @@ public actor TranscriptStore {
     /// read before a save is refused at the last check before it leaves.
     private let privacyChanged: @Sendable () -> Void
     /// How many saved transcripts the last rebuild left out of the search index and the daily exports
-    /// because they no longer pass `Transcript.isWellFormed` (an offset Keeper now refuses). Their JSON
-    /// is kept as it is.
+    /// because they cannot be decoded (a truncated file, a missing field) or no longer pass
+    /// `Transcript.isWellFormed` (an offset Keeper now refuses). Their JSON is kept as it is.
     public private(set) var recordsLeftOut = 0
 
     public init(directory: URL, timeZone: TimeZone = .current, privacyChanged: @escaping @Sendable () -> Void = {}) throws {
         guard directory.isFileURL else { throw CocoaError(.fileWriteUnsupportedScheme) }
         records = directory.appending(path: "recordings", directoryHint: .isDirectory)
+        replaced = directory.appending(path: "replaced", directoryHint: .isDirectory)
         markdown = directory.appending(path: "transcripts", directoryHint: .isDirectory)
         summaries = directory.appending(path: "summaries", directoryHint: .isDirectory)
         database = directory.appending(path: "transcript-search.sqlite3")
@@ -114,7 +131,8 @@ public actor TranscriptStore {
     @discardableResult
     public func save(_ input: Transcript, sourceRevision: RecordingRevision? = nil,
                      wallClockAt: (@Sendable (TimeInterval) -> Date)?,
-                     wallClockSpan: DateInterval? = nil, sourceAudio: TranscriptAudioRange? = nil) throws -> Transcript {
+                     wallClockSpan: DateInterval? = nil, sourceAudio: TranscriptAudioRange? = nil,
+                     unreadablePages: [ClosedRange<UInt32>]? = nil) throws -> Transcript {
         try Task.checkCancellation()
         guard input.isWellFormed else { throw CocoaError(.fileWriteInapplicableStringEncoding) }
         var transcript = try wallClockAt.map { try input.mappingWallClock($0) } ?? input
@@ -124,6 +142,8 @@ public actor TranscriptStore {
             transcript.wallClockBounds = wallClockSpan
         }
         if let sourceAudio { transcript.sourceAudio = sourceAudio }
+        let target = file(for: transcript.recordingID)
+        let previous = try replacedBytes(at: target, by: transcript.sourceRevision, unreadablePages: unreadablePages)
         let data = try JSONEncoder().encode(transcript)
         try ensureProjections()
         let index = try TranscriptIndex(url: database)
@@ -135,7 +155,8 @@ public actor TranscriptStore {
         // has still changed the transcript.
         privacyChanged()
         defer { privacyChanged() }
-        try data.write(to: file(for: transcript.recordingID), options: .atomic)
+        if let previous { try keepReplaced(previous, of: target) }
+        try data.write(to: target, options: .atomic)
         // An error closes this connection and rolls back its transaction. The dirty
         // projection stamp remains absent so the next operation can replay the JSON.
         try index.beginUpdates()
@@ -147,6 +168,40 @@ public actor TranscriptStore {
         try stampContents.write(to: projectionStamp, options: .atomic)
         notifyObservers()
         return transcript
+    }
+
+    /// The shared commit rule for every save, manual and automatic: a transcript is never replaced by
+    /// one made from fewer of the recording's pages while the scan the new one came from could not read
+    /// some of the saved one's pages, or cannot say (`unreadablePages` nil): throws
+    /// `TranscriptSaveRefusal.fullerTranscriptKept`. A confirmed regrouping (the scan read every page the
+    /// saved transcript covered, and the recording is now shorter) may replace it; the saved file is then
+    /// returned to be kept in `replaced`, as is a damaged file. Nil when nothing needs keeping.
+    private func replacedBytes(at target: URL, by revision: RecordingRevision?,
+                               unreadablePages: [ClosedRange<UInt32>]?) throws -> Data? {
+        let data: Data
+        do {
+            data = try Data(contentsOf: target)
+        } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
+            return nil
+        }
+        guard let current = try? decodeSnapshot(data).transcript else { return data }
+        guard let revision, let old = current.sourceRevision, revision.coversFewerPages(than: old) else { return nil }
+        if revision.isIncompleteRead(of: old, unreadablePages: unreadablePages) { throw TranscriptSaveRefusal.fullerTranscriptKept }
+        return data
+    }
+
+    private func keepReplaced(_ data: Data, of target: URL) throws {
+        try FileManager.default.createDirectory(at: replaced, withIntermediateDirectories: true)
+        let stamp = Int(Date().timeIntervalSince1970)
+        let name = target.deletingPathExtension().lastPathComponent + "-\(stamp)-\(UUID().uuidString).json"
+        try data.write(to: replaced.appending(path: name), options: .atomic)
+    }
+
+    /// The saved transcripts replaced by a save that would otherwise have lost words, oldest name first.
+    public func replacedTranscripts() throws -> [URL] {
+        guard FileManager.default.fileExists(atPath: replaced.path) else { return [] }
+        return try FileManager.default.contentsOfDirectory(at: replaced, includingPropertiesForKeys: nil)
+            .filter { $0.pathExtension == "json" }.sorted { $0.lastPathComponent < $1.lastPathComponent }
     }
 
     public func transcript(for recordingID: String) throws -> Transcript? {
@@ -195,12 +250,36 @@ public actor TranscriptStore {
     /// transcript made from more of the recording's pages (`RecordingRevision.coversFewerPages`).
     func saveAutomatically(_ input: Transcript, recording: TranscriptionRecording,
                            replacing previous: Transcript?) throws -> Bool {
-        let current = try transcript(for: recording.id)
+        let current = try readableTranscript(for: recording.id)
         guard current == previous else { return current?.sourceRevision == recording.source }
-        if let old = current?.sourceRevision, recording.source.coversFewerPages(than: old) { return false }
-        try save(input, sourceRevision: recording.source, wallClockAt: recording.wallClockAt,
-                 wallClockSpan: recording.wallClockSpan, sourceAudio: recording.sourceAudio)
+        do {
+            try save(input, sourceRevision: recording.source, wallClockAt: recording.wallClockAt,
+                     wallClockSpan: recording.wallClockSpan, sourceAudio: recording.sourceAudio,
+                     unreadablePages: recording.unreadablePages)
+        } catch TranscriptSaveRefusal.fullerTranscriptKept {
+            return false
+        }
         return true
+    }
+
+    /// The saved transcript, or nil when there is none or it is damaged (left out, as the rebuild leaves
+    /// it out). Storage and protection errors still throw.
+    func readableTranscript(for recordingID: String) throws -> Transcript? {
+        do {
+            return try transcript(for: recordingID)
+        } catch let error as CocoaError where error.code == .fileReadCorruptFile {
+            return nil
+        }
+    }
+
+    /// Which of `recordingIDs` have a saved record that the index leaves out (damaged or malformed):
+    /// automatic transcription skips them and counts them, so a damaged record never sends the queue
+    /// round a retry loop, and its JSON is kept. Transcribing such a recording by hand keeps the damaged
+    /// file in `replaced` before saving.
+    func leftOutRecords(among recordingIDs: [String]) throws -> Set<String> {
+        try ensureProjections()
+        let indexed = try TranscriptIndex(url: database).recordingIDs()
+        return Set(recordingIDs.filter { !indexed.contains($0) && FileManager.default.fileExists(atPath: file(for: $0).path) })
     }
 
     public func autoTranscriptionStatus() throws -> AutoTranscriptionStatus {
@@ -378,8 +457,8 @@ public actor TranscriptStore {
         return records.appending(path: name + ".json")
     }
 
-    /// A saved transcript, or nil when it decodes but is malformed (`Transcript.isWellFormed`). Other
-    /// read errors, such as a protected file, still throw.
+    /// A saved transcript, or nil when it cannot be decoded or is malformed (`Transcript.isWellFormed`).
+    /// Other read errors, such as a protected file, still throw.
     private func wellFormed(_ url: URL) throws -> Transcript? {
         try wellFormedSnapshot(url)?.transcript
     }
@@ -394,8 +473,19 @@ public actor TranscriptStore {
 
     /// Reads a saved transcript and refuses one that is malformed, as `save` would have.
     private func decodeSnapshot(_ url: URL) throws -> TranscriptSnapshot {
-        let data = try Data(contentsOf: url)
-        let transcript = try JSONDecoder().decode(Transcript.self, from: data)
+        try decodeSnapshot(Data(contentsOf: url))
+    }
+
+    /// A record that cannot be decoded (truncated, a missing field) or is malformed counts as damaged
+    /// (`fileReadCorruptFile`), so it is left out and counted, never fatal. Errors reading the file
+    /// itself, such as file protection while the iPhone is locked, are not caught here and still throw.
+    private func decodeSnapshot(_ data: Data) throws -> TranscriptSnapshot {
+        let transcript: Transcript
+        do {
+            transcript = try JSONDecoder().decode(Transcript.self, from: data)
+        } catch is DecodingError {
+            throw CocoaError(.fileReadCorruptFile)
+        }
         guard transcript.isWellFormed else { throw CocoaError(.fileReadCorruptFile) }
         return TranscriptSnapshot(transcript: transcript, version: Self.version(of: data))
     }

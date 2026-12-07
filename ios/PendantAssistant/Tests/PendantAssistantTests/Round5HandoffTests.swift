@@ -57,7 +57,7 @@ private struct LookupSources: TranscriptSourceReader {
 
 @Suite struct Round5HandoffTests {
     private func composer(_ marks: StoredPrivacyMarks, versions: Versions) -> HandoffComposer {
-        HandoffComposer(keeperMarks: marks, versions: versions, timeZone: utc)
+        HandoffComposer(keeperMarks: marks, versions: versions, timeZone: utc, exportEnabled: true)
     }
 
     // MARK: Codex 1: the text and its source come from one snapshot.
@@ -178,7 +178,7 @@ private struct LookupSources: TranscriptSourceReader {
     /// The Shortcut's last check runs synchronously after release: a mark change between them refuses.
     @Test func theShortcutChecksOnceMoreRightBeforeReturning() async throws {
         let revision = Counter()
-        let composer = HandoffComposer(marks: FixedPrivacyMarks(privateIDs: []), revision: { revision.value }, timeZone: utc)
+        let composer = HandoffComposer(marks: FixedPrivacyMarks(privateIDs: []), revision: { revision.value }, timeZone: utc, exportEnabled: true)
         struct OneDay: TranscriptReading {
             func passages(onDay day: String) async throws -> [HandoffPassage] {
                 [passage("Synthetic words.", source: nil)]
@@ -197,7 +197,7 @@ private struct LookupSources: TranscriptSourceReader {
     // MARK: Codex 8: malformed offsets are left out, never trapped on.
 
     @Test func malformedOffsetsAreLeftOutNotTrappedOn() async throws {
-        let handoff = HandoffComposer(marks: FixedPrivacyMarks(privateIDs: []), timeZone: utc)
+        let handoff = HandoffComposer(marks: FixedPrivacyMarks(privateIDs: []), timeZone: utc, exportEnabled: true)
         let good = passage("Good words.", offset: 61, source: nil)
         let bad = [passage("Huge offset.", offset: 1e300, source: nil),
                    passage("Infinite offset.", offset: .infinity, source: nil),

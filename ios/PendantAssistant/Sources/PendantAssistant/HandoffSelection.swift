@@ -90,11 +90,12 @@ extension HandoffComposer {
     /// composed before a Private tap is stale at once, and to the archive index's generation and
     /// acceptance. `versions` reads saved transcript versions at release.
     public init(keeperMarks marks: StoredPrivacyMarks, versions: (any TranscriptVersionReading)? = nil,
-                timeZone: TimeZone = .current, limits: HandoffLimits = .standard) {
+                timeZone: TimeZone = .current, limits: HandoffLimits = .standard,
+                exportEnabled: Bool = KeeperFeatures.transcriptExport) {
         let epoch = marks.epoch
         let archive = marks.archive
         self.init(marks: marks, revision: marks.handoffRevision, timeZone: timeZone, limits: limits,
                   archiveGeneration: marks.archiveGeneration, versions: versions,
-                  epoch: { epoch.value }, archiveIsCurrent: { archive.current != nil })
+                  epoch: { epoch.value }, archiveIsCurrent: { archive.current != nil }, exportEnabled: exportEnabled)
     }
 }

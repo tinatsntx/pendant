@@ -1,5 +1,6 @@
 import Foundation
 import Observation
+import PendantAssistant
 import PendantModels
 import SwiftUI
 
@@ -329,6 +330,9 @@ struct AISettingsView: View {
                 } footer: {
                     Text("Each request off the iPhone is listed with its time, provider, model, tokens and estimated cost. The log holds no text.")
                 }
+                // Hidden while transcript export is off: no Shortcuts action returns transcripts
+                // (`KeeperFeatures.transcriptExport`).
+                if KeeperFeatures.transcriptExport {
                 Section {
                     Toggle("Let Shortcuts get transcripts without asking", isOn: Binding(
                         get: { model.shortcutsWithoutAsking },
@@ -341,6 +345,7 @@ struct AISettingsView: View {
                     Text("Shortcuts")
                 } footer: {
                     Text("When off, Get Keeper transcripts asks you before it gives a shortcut any text, and says how much. Turn on to let an automation run without asking; the shortcut can then pass transcripts to other apps unattended. Private days and recordings are never included either way.")
+                }
                 }
                 ConfigStatusSection(catalog: registry.catalog, settingsState: model.settingsState)
             } else if model.problem == nil {

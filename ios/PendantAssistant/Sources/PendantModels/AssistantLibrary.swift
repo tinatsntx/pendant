@@ -698,6 +698,29 @@ extension AssistantLibrary {
         }
     }
 
+    /// Unmarks a recording's audio as `setPrivate(false, range:endingSession:)` does, deciding whether
+    /// it ends its session at the moment the change is applied, under the marks lock, not when the
+    /// switch was tapped: only if the list that showed it as the session's last recording came from
+    /// `listing`, the accepted scan, and that scan is still current (`ArchivePageIndex.isCurrent`: no
+    /// newer scan, no archive change since). Otherwise only the recording's own audio is removed, so a
+    /// stale list can never clear an older mark that runs on past a recording it did not show. Marking is
+    /// unaffected. Returns whether the session's tail was considered.
+    @discardableResult
+    public func setPrivate(_ isPrivate: Bool, range: RecordingRange, endingSessionListedBy listing: ArchivePageIndex.Scan?,
+                           archive: ArchivePageIndex) throws -> Bool {
+        guard range.isValid else { throw AssistantLibraryError("That recording cannot be marked.") }
+        var ending = false
+        try updateMarks { marks in
+            if isPrivate {
+                marks.mark(range)
+            } else {
+                ending = listing.map(archive.isCurrent) ?? false
+                marks.unmark(range, endingSession: ending)
+            }
+        }
+        return ending
+    }
+
     /// Marks or unmarks a recording by its Keeper ID, from the position it names through the end of
     /// `lastPage` (the end of its first page when nil).
     public func setPrivate(_ isPrivate: Bool, recording id: String, lastPage: UInt32? = nil) throws {

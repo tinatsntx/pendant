@@ -136,7 +136,7 @@ private let staleError = ShortcutError(
     /// and the newly Private recording is left out.
     @Test func aMarkMadeWhileComposingIsComposedAgain() async throws {
         let marks = MarkingWhileRead(markOnCall: 1, mark: "a")
-        let composer = HandoffComposer(marks: marks, revision: { marks.revision }, timeZone: utc)
+        let composer = HandoffComposer(marks: marks, revision: { marks.revision }, timeZone: utc, exportEnabled: true)
         let handlers = ShortcutHandlers(reader: Transcripts(byDay: ["2026-12-01": day1Passages]), composer: composer, timeZone: utc)
         let prepared = try await handlers.prepareTranscripts(.today, now: morning)
         #expect(!prepared.payload.text.contains("Lease talk"))
@@ -153,7 +153,7 @@ private let staleError = ShortcutError(
         defer { try? FileManager.default.removeItem(at: support) }
         let pending = PendingPrivateMarks()
         let marks = StoredPrivacyMarks(library: library, transcripts: SourcesBox([:]), archive: ArchivePageIndex(), pending: pending)
-        let composer = HandoffComposer(keeperMarks: marks, timeZone: utc)
+        let composer = HandoffComposer(keeperMarks: marks, timeZone: utc, exportEnabled: true)
         let before = try await composer.compose(question: nil, passages: day1Passages)
         #expect(before.text.contains("Lease talk"))
         pending.hold(PrivateMarkSet(recordingRanges: [try #require(RecordingRange(recordingID: rid("a")))]), key: "r:" + rid("a"))
@@ -175,7 +175,7 @@ private let staleError = ShortcutError(
     /// Item 1: the composer alone hands back a payload whose revision has moved; `release` refuses it.
     @Test func aStalePayloadIsNotReleased() async throws {
         let marks = MarkingWhileRead(markOnCall: 1, mark: "a")
-        let composer = HandoffComposer(marks: marks, revision: { marks.revision }, timeZone: utc)
+        let composer = HandoffComposer(marks: marks, revision: { marks.revision }, timeZone: utc, exportEnabled: true)
         let payload = try await composer.compose(question: nil, passages: day1Passages)
         #expect(payload.text.contains("Lease talk"))
         #expect(!(await composer.isReleasable(payload)))
@@ -185,7 +185,7 @@ private let staleError = ShortcutError(
     /// Items 1 and 6: a mark made while the owner is asked to confirm stops the text at release.
     @Test func aMarkMadeDuringConfirmationStopsTheText() async throws {
         let marks = MarkingWhileRead(markOnCall: 0, mark: "")
-        let composer = HandoffComposer(marks: marks, revision: { marks.revision }, timeZone: utc)
+        let composer = HandoffComposer(marks: marks, revision: { marks.revision }, timeZone: utc, exportEnabled: true)
         let handlers = ShortcutHandlers(reader: Transcripts(byDay: ["2026-12-01": day1Passages]), composer: composer, timeZone: utc)
         let prepared = try await handlers.prepareTranscripts(.today, now: morning)
         #expect(prepared.payload.text.contains("Lease talk"))
@@ -206,7 +206,7 @@ private let staleError = ShortcutError(
         let index = ArchivePageIndex()
         index.publish(clock("a", last: 0, base: "2026-12-01T09:41:00Z", minutes: 4), from: index.beginScan())
         let marks = StoredPrivacyMarks(library: library, transcripts: sources, archive: index)
-        let composer = HandoffComposer(marks: marks, revision: { library.settingsRevision }, timeZone: utc)
+        let composer = HandoffComposer(marks: marks, revision: { library.settingsRevision }, timeZone: utc, exportEnabled: true)
         let payload = try await composer.compose(question: nil, passages: [passage("a", 0, "Open words.")])
         #expect(await composer.isReleasable(payload))
         let revision = library.settingsRevision
@@ -245,7 +245,7 @@ private let staleError = ShortcutError(
         let marks = StoredPrivacyMarks(library: library, transcripts: SourcesBox(ids), archive: index)
         try library.setPrivate(true, day: "2026-12-03", timeZone: utc)
         let handlers = ShortcutHandlers(reader: Transcripts(byDay: ["2026-12-01": day1Passages]),
-                                        composer: HandoffComposer(keeperMarks: marks, timeZone: utc), timeZone: utc)
+                                        composer: HandoffComposer(keeperMarks: marks, timeZone: utc, exportEnabled: true), timeZone: utc)
         let prepared = try await handlers.prepareTranscripts(.today, now: morning)
         #expect(prepared.payload.text.contains("Lease talk"))
         index.archiveDidChange()
@@ -285,7 +285,7 @@ private let staleError = ShortcutError(
         let reader = ChangingTranscripts([passage("a", 0, "Synthetic lantern at the old offset."),
                                           passage("b", 40, "Nothing to see.")])
         let marks = FixedPrivacyMarks(privateIDs: [])
-        let composer = HandoffComposer(marks: marks, timeZone: utc)
+        let composer = HandoffComposer(marks: marks, timeZone: utc, exportEnabled: true)
         let selection = HandoffSelection.search(query: "  lantern ")
         #expect(selection.title == "Results for “lantern”")
         #expect(!selection.offersDailyNote)
@@ -310,7 +310,7 @@ private let staleError = ShortcutError(
 @Suite struct ShortcutConfirmationTests {
     private func handlers() -> ShortcutHandlers {
         ShortcutHandlers(reader: Transcripts(byDay: ["2026-12-01": day1Passages]),
-                         composer: HandoffComposer(marks: FixedPrivacyMarks(privateIDs: []), timeZone: utc), timeZone: utc)
+                         composer: HandoffComposer(marks: FixedPrivacyMarks(privateIDs: []), timeZone: utc, exportEnabled: true), timeZone: utc)
     }
 
     /// Item 6: the confirmation names the scope and the count.
@@ -331,7 +331,7 @@ private let staleError = ShortcutError(
     /// Item 10: no matches and only Private matches give the same message.
     @Test func searchGivesOneMessageForNoMatchesAndPrivateMatches() async {
         let privateP = ShortcutHandlers(reader: Transcripts(byDay: ["2026-12-01": day1Passages]),
-                                        composer: HandoffComposer(marks: FixedPrivacyMarks(privateIDs: rids(["p"])), timeZone: utc), timeZone: utc)
+                                        composer: HandoffComposer(marks: FixedPrivacyMarks(privateIDs: rids(["p"])), timeZone: utc, exportEnabled: true), timeZone: utc)
         await #expect(throws: ShortcutError("Keeper has no transcripts to return matching “doctor”. Private days and recordings are never returned.")) {
             try await privateP.prepareTranscripts(.search("doctor"), now: morning)
         }
@@ -347,7 +347,7 @@ private let staleError = ShortcutError(
         let repeats = Array(repeating: passage("b", 0, "Synthetic lantern repeat."), count: 300)
         let open = passage("a", 9_000, "Synthetic lantern at the end.")
         let handlers = ShortcutHandlers(reader: Transcripts(byDay: ["2026-12-01": privateHits + repeats + [open]]),
-                                        composer: HandoffComposer(marks: FixedPrivacyMarks(privateIDs: rids(["p"])), timeZone: utc),
+                                        composer: HandoffComposer(marks: FixedPrivacyMarks(privateIDs: rids(["p"])), timeZone: utc, exportEnabled: true),
                                         timeZone: utc)
         let prepared = try await handlers.prepareTranscripts(.search("lantern"), now: morning)
         #expect(prepared.payload.text.contains("Synthetic lantern at the end."))
@@ -360,7 +360,7 @@ private let staleError = ShortcutError(
         let count = ShortcutHandlers.searchLimit + 50
         let hits = (0..<count).map { passage("a", Double($0) * 6, "Synthetic lantern \($0).") }
         let handlers = ShortcutHandlers(reader: Transcripts(byDay: ["2026-12-01": hits + hits]),
-                                        composer: HandoffComposer(marks: FixedPrivacyMarks(privateIDs: []), timeZone: utc), timeZone: utc)
+                                        composer: HandoffComposer(marks: FixedPrivacyMarks(privateIDs: []), timeZone: utc, exportEnabled: true), timeZone: utc)
         let prepared = try await handlers.prepareTranscripts(.search("lantern"), now: morning)
         #expect(prepared.payload.passageCount == ShortcutHandlers.searchLimit)
     }
@@ -384,7 +384,7 @@ private let staleError = ShortcutError(
 
 @Suite struct HandoffSizeAndFormatTests {
     private func composer(_ limits: HandoffLimits = .standard, privateIDs: Set<String> = []) -> HandoffComposer {
-        HandoffComposer(marks: FixedPrivacyMarks(privateIDs: rids(privateIDs)), timeZone: utc, limits: limits)
+        HandoffComposer(marks: FixedPrivacyMarks(privateIDs: rids(privateIDs)), timeZone: utc, limits: limits, exportEnabled: true)
     }
 
     /// Item 8: text of 299,999 characters, each "é" written as e plus a combining accent, is under the

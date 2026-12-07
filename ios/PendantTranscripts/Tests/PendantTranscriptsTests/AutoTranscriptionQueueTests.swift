@@ -203,7 +203,8 @@ private let wave: @Sendable (String) async throws -> URL = { _ in URL(fileURLWit
     try await queue.run([whole], deadline: Date().addingTimeInterval(30), exportWAV: wave)
     #expect(await speech.calls == ["dev:1:e1:10:0"])
     #expect(try await queue.pending(in: [recording("dev:1:e1:10:0", 1, 3, "10:12:3")]).isEmpty)
-    #expect(try await queue.pending(in: [recording("dev:1:e1:10:0", 1, 6, "10:15:5")]).isEmpty)
+    // A malformed revision (5 pages from 10 to 15) names no pages, so it is compared as any other form.
+    #expect(try await queue.pending(in: [recording("dev:1:e1:10:0", 1, 6, "10:15:5")]).count == 1)
     #expect(try await queue.pending(in: [recording("dev:1:e1:10:0", 1, 7, "10:16:7")]).count == 1)
     // A revision in another form, or from another first page, is compared as before.
     #expect(try await queue.pending(in: [recording("dev:1:e1:10:0", 1, 6, "b")]).count == 1)

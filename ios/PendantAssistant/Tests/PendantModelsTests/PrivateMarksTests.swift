@@ -592,10 +592,11 @@ private func oneScanWorld(_ items: [String: DateInterval]) -> (FixedTranscriptSo
         #expect(index.current?.span(of: pages(0, 0)) == newer.span(of: pages(0, 0)))
         index.archiveDidChange()
         #expect(index.current == nil)
-        // A scan that starts, then sees another change before it ends, publishes but is not current.
+        // A scan that starts, then sees another change before it ends, is not published: its clock may
+        // miss the change (Codex round 7). The index stays not current.
         let during = index.beginScan()
         index.archiveDidChange()
-        #expect(index.publish(newer, from: during))
+        #expect(!index.publish(newer, from: during))
         #expect(index.current == nil)
         let after = index.beginScan()
         #expect(index.publish(newer, from: after))

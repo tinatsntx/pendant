@@ -11,20 +11,32 @@ public struct RecordingRevision: Codable, Equatable, Sendable {
         self.revision = revision
     }
 
-    /// The pages a revision names, as Keeper writes it (`first:last:pageCount`), or nil for any other form.
+    /// The pages a revision names, as Keeper writes it (`first:last:pageCount`, a recording's pages
+    /// being contiguous, so `pageCount` is `last - first + 1`), or nil for any other form. A malformed
+    /// revision names no pages, so it never blocks transcribing again.
     var pages: (first: UInt32, last: UInt32, count: UInt32)? {
         let parts = revision.split(separator: ":", omittingEmptySubsequences: false)
         guard parts.count == 3, let first = UInt32(parts[0]), let last = UInt32(parts[1]), let count = UInt32(parts[2]),
-              last >= first else { return nil }
+              last >= first, UInt64(count) == UInt64(last) - UInt64(first) + 1 else { return nil }
         return (first, last, count)
     }
 
-    /// Whether this revision holds fewer of the same recording's pages than `saved`: same first page,
-    /// and an earlier last page or fewer pages. A scan that could not read some pages makes a recording
-    /// look shorter; transcribing it then would replace a complete transcript with a partial one.
+    /// Whether this revision holds fewer of the same recording's pages than `saved`: both well formed,
+    /// the same first page, and an earlier last page.
     public func coversFewerPages(than saved: RecordingRevision) -> Bool {
         guard let new = pages, let old = saved.pages, new.first == old.first else { return false }
-        return new.last < old.last || new.count < old.count
+        return new.last < old.last
+    }
+
+    /// Whether this shorter revision comes from an incomplete read of `saved`'s pages rather than a
+    /// confirmed regrouping: it covers fewer pages, and the scan it came from could not read a page in
+    /// `saved`'s range (`unreadablePages`, the pages of the recording's session the scan reported a
+    /// problem with), or did not say (nil). A transcript from an incomplete read must never replace the
+    /// saved one; after a confirmed regrouping (a clean read, the recording now genuinely shorter) it may.
+    public func isIncompleteRead(of saved: RecordingRevision, unreadablePages: [ClosedRange<UInt32>]?) -> Bool {
+        guard coversFewerPages(than: saved), let old = saved.pages else { return false }
+        guard let unreadablePages else { return true }
+        return unreadablePages.contains { $0.lowerBound <= old.last && old.first <= $0.upperBound }
     }
 }
 
@@ -37,11 +49,16 @@ public struct TranscriptionRecording: Sendable {
     let wallClockSpan: DateInterval?
     /// The archive audio the recording is made of, saved with the transcript (`Transcript.sourceAudio`).
     let sourceAudio: TranscriptAudioRange?
+    /// The pages of the recording's session the scan that listed it reported a problem with, or nil
+    /// when not known. Decides whether a shorter recording is an incomplete read or a confirmed
+    /// regrouping (`RecordingRevision.isIncompleteRead`).
+    public let unreadablePages: [ClosedRange<UInt32>]?
 
     public init(id: String, start: Date, duration: TimeInterval, revision: String, inICloudDrive: Bool = false,
                 wallClockAt: (@Sendable (TimeInterval) -> Date)? = nil, wallClockSpan: DateInterval? = nil,
-                sourceAudio: TranscriptAudioRange? = nil) {
+                sourceAudio: TranscriptAudioRange? = nil, unreadablePages: [ClosedRange<UInt32>]? = nil) {
         self.id = id
+        self.unreadablePages = unreadablePages
         self.inICloudDrive = inICloudDrive
         self.source = RecordingRevision(start: start, duration: duration, revision: revision)
         self.wallClockAt = wallClockAt
@@ -104,14 +121,20 @@ public actor AutoTranscriptionQueue {
     }
 
     /// Each entry describes one distinct recording in the same immutable index snapshot. A recording
-    /// whose saved transcript was made from more of its pages than it has now is never queued
-    /// (`RecordingRevision.coversFewerPages`): a transcript is never replaced by one from fewer pages.
+    /// whose saved transcript was made from more of its pages than an incomplete read now shows is never
+    /// queued (`RecordingRevision.isIncompleteRead`): a transcript is never replaced by one from fewer
+    /// pages because some could not be read. After a confirmed regrouping it is queued, and the store
+    /// keeps the fuller transcript's file when it is replaced. A recording whose saved record is damaged
+    /// is skipped and counted, not retried (`TranscriptStore.leftOutRecords`).
     public func pending(in recordings: [TranscriptionRecording]) async throws -> [TranscriptionRecording] {
         let saved = try await store.indexedRevisions()
+        let damaged = try await store.leftOutRecords(among: recordings.map(\.id))
         let status = try await store.autoTranscriptionStatus()
         let eligible = recordings.filter { recording in
-            guard !recording.inICloudDrive, saved[recording.id] != recording.source else { return false }
-            if let old = saved[recording.id], recording.source.coversFewerPages(than: old) { return false }
+            guard !recording.inICloudDrive, saved[recording.id] != recording.source, !damaged.contains(recording.id) else { return false }
+            if let old = saved[recording.id], recording.source.isIncompleteRead(of: old, unreadablePages: recording.unreadablePages) {
+                return false
+            }
             let prior = status.attempts?[recording.id]
             return prior?.revision != recording.source || (prior?.count ?? 0) < Self.attemptLimit
         }.sorted { ($0.source.start, $0.id) < ($1.source.start, $1.id) }
@@ -173,8 +196,10 @@ public actor AutoTranscriptionQueue {
             // or process death can otherwise restart the same recording indefinitely.
             try await store.saveStatus(status)
             do {
-                let previous = try await store.transcript(for: recording.id)
-                if previous?.sourceRevision == recording.source {
+                let previous = try await store.readableTranscript(for: recording.id)
+                // Saved meanwhile from the same pages, or from more pages than this incomplete read shows.
+                if previous?.sourceRevision == recording.source
+                    || previous?.sourceRevision.map({ recording.source.isIncompleteRead(of: $0, unreadablePages: recording.unreadablePages) }) == true {
                     status.attempts?[recording.id] = nil
                     if !lastAttempt { status.queuedCount -= 1 }
                     try await store.saveStatus(status)
@@ -190,10 +215,10 @@ public actor AutoTranscriptionQueue {
                     guard transcript.recordingID == recording.id, transcript.recordingStart == recording.source.start else {
                         throw CocoaError(.coderInvalidValue)
                     }
-                    let saved = try await store.saveAutomatically(transcript, recording: recording, replacing: previous)
+                    // Done for this run either way: saved, or a fuller or newer transcript kept.
+                    _ = try await store.saveAutomatically(transcript, recording: recording, replacing: previous)
                     status.attempts?[recording.id] = nil
-                    if saved && !lastAttempt { status.queuedCount -= 1 }
-                    if !saved && lastAttempt { status.queuedCount += 1 }
+                    if !lastAttempt { status.queuedCount -= 1 }
                 case .unavailable(let reason):
                     status.engineUnavailableReason = reason
                     status.attempts?[recording.id] = prior

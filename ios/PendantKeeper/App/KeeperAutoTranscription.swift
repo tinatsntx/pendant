@@ -41,8 +41,10 @@ final class KeeperAutoTranscription {
 
     /// Call after the archive commits a sync. The owner submits its existing charging request.
     func scheduleIfNeeded() async throws {
-        let snapshot = try await refresh()
-        try await queue.refresh(snapshot.recordings.map(Self.input))
+        // Superseded by an archive change with no newer accepted scan yet: the scan that change
+        // schedules does this. Not an error.
+        guard let snapshot = try await refresh() else { return }
+        try await queue.refresh(Self.inputs(snapshot))
         try Task.checkCancellation()
         if try await queue.needsCharging() { try requestCharging() }
     }
@@ -61,11 +63,11 @@ final class KeeperAutoTranscription {
     }
 
     private func process(deadline: Date, expiration: ChargingExpiration) async throws {
-        let snapshot = try await refresh()
+        guard let snapshot = try await refresh() else { return }
         // All later input is a local file read. Neither recognition nor summaries
         // enter the archive or an NSFileCoordinator accessor.
         expiration.finishedReadingArchive()
-        let recordings = snapshot.recordings.map(Self.input)
+        let recordings = Self.inputs(snapshot)
         let byID = Dictionary(uniqueKeysWithValues: snapshot.recordings.map { ($0.id, $0) })
         let index = media.index
         let summarizer = DailySummarizer()
@@ -78,11 +80,13 @@ final class KeeperAutoTranscription {
         try await summarizer.regenerateChangedDays(in: store)
     }
 
-    /// A scan of the archive that was accepted (`KeeperMedia.beginScan`). A rejected one throws, so it
-    /// changes neither the lists nor the transcription queue: closed, protected pages read while the
-    /// iPhone is locked can look like a shorter recording, which must never be transcribed over a
+    /// A snapshot from an accepted scan (`KeeperMedia.beginScan`): this scan's, or, when a newer scan got
+    /// there first, the newer accepted one. Nil, without an error, when the archive changed while it
+    /// ran and no newer scan has been accepted yet (the change schedules one). A rejected scan throws,
+    /// so it changes neither the lists nor the transcription queue: closed, protected pages read while
+    /// the iPhone is locked can look like a shorter recording, which must never be transcribed over a
     /// complete transcript.
-    private func refresh() async throws -> RecordingIndex.Snapshot {
+    private func refresh() async throws -> RecordingIndex.Snapshot? {
         let index = media.index
         // Numbered before it reads, so an older scan never publishes over a newer one, and a failed or
         // cancelled scan leaves the privacy index not current.
@@ -95,16 +99,28 @@ final class KeeperAutoTranscription {
             _ = finish(nil)
             throw error
         }
-        guard finish(snapshot) else { throw CocoaError(.fileReadNoPermission) }
-        return snapshot
+        switch finish(snapshot) {
+        case .accepted: return snapshot
+        case .superseded(let newer): return newer
+        case .rejected: throw CocoaError(.fileReadNoPermission)
+        }
     }
 
-    nonisolated static func input(_ recording: Recording) -> TranscriptionRecording {
+    /// Each recording of an accepted snapshot, with the pages of its session the scan could not read.
+    nonisolated static func inputs(_ snapshot: RecordingIndex.Snapshot) -> [TranscriptionRecording] {
+        snapshot.recordings.map { recording in
+            input(recording, unreadablePages: snapshot.issues.filter { $0.scope == recording.scope }.map(\.indices))
+        }
+    }
+
+    /// `unreadablePages`: nil when not known, which keeps a fuller saved transcript.
+    nonisolated static func input(_ recording: Recording, unreadablePages: [ClosedRange<UInt32>]? = nil) -> TranscriptionRecording {
         TranscriptionRecording(id: recording.id, start: recording.start, duration: recording.duration,
                                revision: "\(recording.firstIndex):\(recording.lastIndex):\(recording.pageCount)",
                                inICloudDrive: recording.inICloudDrive,
                                wallClockAt: { recording.transcriptDate(at: $0) },
-                               wallClockSpan: recording.wallClockSpan, sourceAudio: recording.sourceAudio)
+                               wallClockSpan: recording.wallClockSpan, sourceAudio: recording.sourceAudio,
+                               unreadablePages: unreadablePages)
     }
 
     private nonisolated static func background<T: Sendable>(

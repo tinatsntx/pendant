@@ -12,6 +12,10 @@ public struct TranscribeButton: View {
     private let wallClockAt: (@Sendable (TimeInterval) -> Date)?
     private let wallClockSpan: DateInterval?
     private let sourceAudio: TranscriptAudioRange?
+    /// The pages of the recording's session the listing scan could not read; nil when not known. A
+    /// transcript from fewer pages than the saved one is refused unless the read was clean
+    /// (`TranscriptStore.save`, `TranscriptSaveRefusal.fullerTranscriptKept`).
+    private let unreadablePages: [ClosedRange<UInt32>]?
     private let onSaved: (Transcript) -> Void
     // Archive follow-up still runs when the view disappears during the atomic save.
     private let onCommitted: @MainActor () -> Void
@@ -33,6 +37,7 @@ public struct TranscribeButton: View {
         wallClockAt: (@Sendable (TimeInterval) -> Date)? = nil,
         wallClockSpan: DateInterval? = nil,
         sourceAudio: TranscriptAudioRange? = nil,
+        unreadablePages: [ClosedRange<UInt32>]? = nil,
         onCommitted: @escaping @MainActor () -> Void = {},
         onSaved: @escaping (Transcript) -> Void
     ) {
@@ -47,6 +52,7 @@ public struct TranscribeButton: View {
         self.wallClockAt = wallClockAt
         self.wallClockSpan = wallClockSpan
         self.sourceAudio = sourceAudio
+        self.unreadablePages = unreadablePages
         self.onSaved = onSaved
     }
 
@@ -58,6 +64,7 @@ public struct TranscribeButton: View {
         wallClockAt: (@Sendable (TimeInterval) -> Date)? = nil,
         wallClockSpan: DateInterval? = nil,
         sourceAudio: TranscriptAudioRange? = nil,
+        unreadablePages: [ClosedRange<UInt32>]? = nil,
         onCommitted: @escaping @MainActor () -> Void = {},
         prepareAudio: @escaping () async throws -> URL, onSaved: @escaping (Transcript) -> Void
     ) {
@@ -72,6 +79,7 @@ public struct TranscribeButton: View {
         self.wallClockAt = wallClockAt
         self.wallClockSpan = wallClockSpan
         self.sourceAudio = sourceAudio
+        self.unreadablePages = unreadablePages
         self.onSaved = onSaved
     }
 
@@ -146,7 +154,8 @@ public struct TranscribeButton: View {
                 switch result {
                 case .transcribed(let transcript):
                     let saved = try await store.save(transcript, sourceRevision: sourceRevision, wallClockAt: wallClockAt,
-                                                wallClockSpan: wallClockSpan, sourceAudio: sourceAudio)
+                                                wallClockSpan: wallClockSpan, sourceAudio: sourceAudio,
+                                                unreadablePages: unreadablePages)
                     onCommitted()
                     if operation == id { onSaved(saved) }
                 case .unavailable(let reason):

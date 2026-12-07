@@ -76,7 +76,7 @@ private final class ScriptedReader: TranscriptReading, @unchecked Sendable {
         let marks = StoredPrivacyMarks(library: library, transcripts: FixedTranscriptSources([:]), archive: index,
                                        pending: PendingPrivateMarks(epoch: epoch))
         let versions = Versions([id: "v1"])
-        return (HandoffComposer(keeperMarks: marks, versions: versions, timeZone: utc), epoch, versions, support)
+        return (HandoffComposer(keeperMarks: marks, versions: versions, timeZone: utc, exportEnabled: true), epoch, versions, support)
     }
 
     // MARK: Codex blocker 1: a transcript saved after the version check is refused.
@@ -141,7 +141,7 @@ private final class ScriptedReader: TranscriptReading, @unchecked Sendable {
         let index = ArchivePageIndex(epoch: epoch)
         let pending = PendingPrivateMarks(epoch: epoch)
         let marks = StoredPrivacyMarks(library: library, transcripts: FixedTranscriptSources([:]), archive: index, pending: pending)
-        let composer = HandoffComposer(keeperMarks: marks, versions: Versions([id: "v1"]), timeZone: utc)
+        let composer = HandoffComposer(keeperMarks: marks, versions: Versions([id: "v1"]), timeZone: utc, exportEnabled: true)
         let text = [passage("Synthetic words.", source: source(10, 12, version: "v1"))]
         let writes: [@Sendable () throws -> Void] = [
             { try library.setPrivate(true, range: RecordingRange.pages(device: "dev", session: 9, epoch: "e1", first: 1, last: 1)) },
@@ -160,7 +160,7 @@ private final class ScriptedReader: TranscriptReading, @unchecked Sendable {
     /// While a day is marked, the last check also needs an accepted scan to be current.
     @Test func whileADayIsMarkedTheLastCheckNeedsACurrentScan() async throws {
         let current = Flag(true)
-        let composer = HandoffComposer(marks: DayMarked(), timeZone: utc, archiveIsCurrent: { current.value })
+        let composer = HandoffComposer(marks: DayMarked(), timeZone: utc, archiveIsCurrent: { current.value }, exportEnabled: true)
         let payload = try await composer.compose(question: nil, passages: [passage("Synthetic words.", source: nil)])
         #expect(payload.archiveGeneration != nil)
         #expect(composer.isCurrent(payload))
@@ -171,7 +171,7 @@ private final class ScriptedReader: TranscriptReading, @unchecked Sendable {
     // MARK: Codex minor 9: repeats are dropped only after their snapshots are compared.
 
     @Test func aRepeatCannotHideASnapshotDisagreement() async throws {
-        let composer = HandoffComposer(marks: FixedPrivacyMarks(privateIDs: []), timeZone: utc)
+        let composer = HandoffComposer(marks: FixedPrivacyMarks(privateIDs: []), timeZone: utc, exportEnabled: true)
         let first = passage("Synthetic words.", offset: 30, source: source(10, 12, version: "v1"))
         let second = passage("Synthetic words.", offset: 30, source: source(10, 14, version: "v2"))
         await #expect(throws: HandoffRefusal.stale) { try await composer.compose(question: nil, passages: [first, second]) }
@@ -189,7 +189,7 @@ private final class ScriptedReader: TranscriptReading, @unchecked Sendable {
     // MARK: Gemini 4: a stale Shortcut reads the transcripts again on each attempt.
 
     @Test func theShortcutReadsAgainOnEachAttempt() async throws {
-        let composer = HandoffComposer(marks: FixedPrivacyMarks(privateIDs: []), timeZone: utc)
+        let composer = HandoffComposer(marks: FixedPrivacyMarks(privateIDs: []), timeZone: utc, exportEnabled: true)
         let torn = [passage("Old words.", source: source(10, 12, version: "v1")),
                     passage("New words.", offset: 30, source: source(10, 14, version: "v2"))]
         let settled = [passage("New words.", offset: 30, source: source(10, 14, version: "v2"))]

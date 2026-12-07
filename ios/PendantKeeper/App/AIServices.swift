@@ -66,7 +66,9 @@ final class AIServices: Sendable {
         archiveIndex = archive
         marks = StoredPrivacyMarks(library: library, transcripts: KeeperTranscriptSources(), archive: archive, pending: pending,
                                    epoch: .shared)
-        gate = marks.outboundGate(policies: { library.loadFeatureSettings().policies })
+        // With transcript export off, every recording counts as Private for requests leaving the
+        // iPhone, as before phase 2b (`KeeperFeatures.outboundGate`).
+        gate = KeeperFeatures.outboundGate(marks: marks, policies: { library.loadFeatureSettings().policies })
         #if KEEPER_AI_NETWORK
         environment = TransportEnvironment(
             credentials: self.credentials, ledger: ledger, activity: activity, gate: gate,

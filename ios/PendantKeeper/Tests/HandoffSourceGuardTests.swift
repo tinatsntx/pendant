@@ -112,7 +112,7 @@ final class HandoffSourceGuardTests: XCTestCase {
 
         let state = try source("KeeperHandoff.swift")
         let release = section(state, from: "func releaseForShare(_ payload: HandoffPayload) -> String? {", to: "\n    }")
-        let guardCurrent = offset(of: "guard isCurrent(payload) else {", in: release)
+        let guardCurrent = offset(of: "guard KeeperFeatures.transcriptExport, isCurrent(payload) else {", in: release)
         let refuse = offset(of: "shareRefusals += 1", in: release)
         let text = offset(of: "return payload.text", in: release)
         XCTAssertTrue(guardCurrent >= 0 && guardCurrent < refuse && refuse < text)
@@ -153,21 +153,103 @@ final class HandoffSourceGuardTests: XCTestCase {
         XCTAssertTrue(services.contains("KeeperArchive.observePrivacyChanges { PrivacyEpoch.shared.advance() }"))
     }
 
-    /// Only an accepted scan updates the lists or feeds automatic transcription (Codex 4, round 6), and
-    /// the privacy check waits for the archive even when its media is already open (Gemini 5).
+    /// Only an accepted scan updates the lists or feeds automatic transcription (Codex 4, round 6); a
+    /// superseded scan is not an error (Gemini G1, round 7); and the privacy check waits for the archive
+    /// even when its media is already open (Gemini 5).
     func testOnlyAnAcceptedScanIsUsed() throws {
         let media = try source("RecordingsTab.swift")
-        let scan = section(media, from: "func beginScan() -> @MainActor (RecordingIndex.Snapshot?) -> Bool {", to: "\n    }\n")
-        let finish = offset(of: "accepted = privacy.finish(scan, clock: snapshot.map(Self.pageClock), unlockedThroughout: unlockedThroughout)", in: scan)
-        let rejected = offset(of: "guard accepted, let snapshot else { return false }", in: scan)
-        let update = offset(of: "self?.update(snapshot)", in: scan)
-        XCTAssertTrue(finish >= 0 && finish < rejected && rejected < update)
+        let scan = section(media, from: "func beginScan() -> @MainActor (RecordingIndex.Snapshot?) -> RecordingRefreshOutcome {", to: "\n    }\n")
+        let finish = offset(of: "let result = scans.finish(scan, snapshot: snapshot, clock: snapshot.map(Self.pageClock),", in: scan)
+        let show = offset(of: "self?.showLatestAccepted()", in: scan)
+        XCTAssertTrue(finish >= 0 && finish < show)
+        XCTAssertTrue(scan.contains("case .superseded(let newer): return .superseded(newer)"))
         XCTAssertTrue(scan.contains("startedUnlocked && Self.isUnlocked && Self.protectedDataChanges == changesAtStart"))
+        // The lists change only from the latest accepted scan.
+        XCTAssertEqual(occurrences(of: "recordings = ", in: media), 1)
+        let show_ = section(media, from: "private func showLatestAccepted() {", to: "\n    }")
+        XCTAssertTrue(show_.contains("guard let listing = scans.listing"))
         let open = section(media, from: "private static func openForPrivacy() async throws {", to: "\n    }")
         XCTAssertTrue(open.contains("_ = try await opener()"))
         XCTAssertFalse(open.contains("guard active == nil"))
 
         let auto = try source("KeeperAutoTranscription.swift")
-        XCTAssertTrue(auto.contains("guard finish(snapshot) else { throw CocoaError(.fileReadNoPermission) }"))
+        let refresh = section(auto, from: "switch finish(snapshot) {", to: "\n        }")
+        XCTAssertTrue(refresh.contains("case .accepted: return snapshot"))
+        XCTAssertTrue(refresh.contains("case .superseded(let newer): return newer"))
+        XCTAssertTrue(refresh.contains("case .rejected: throw CocoaError(.fileReadNoPermission)"))
+        // Every input carries the pages its scan could not read, for the shared commit rule (Codex 3).
+        XCTAssertEqual(occurrences(of: "Self.inputs(snapshot)", in: auto), 2)
+        XCTAssertTrue(media.contains("unreadablePages: recording.unreadablePagesInSession,"))
+    }
+
+    /// A Private switch turned off from a list checks, when the change is applied, that the list's scan
+    /// is still current before it clears an older tail (Codex blocker 1, round 7).
+    func testTheSessionTailIsClearedOnlyFromAFreshList() throws {
+        let views = try source("HandoffViews.swift")
+        XCTAssertTrue(views.contains("case let .recording(_, range?, listing): state.setPrivate(value, recording: range, sessionEndListing: listing)"))
+        let state = try source("KeeperHandoff.swift")
+        XCTAssertTrue(state.contains("try library.setPrivate(value, range: range, endingSessionListedBy: sessionEndListing, archive: archive)"))
+        XCTAssertFalse(state.contains("endingSession: endsSession"))
+        let media = try source("RecordingsTab.swift")
+        XCTAssertTrue(media.contains("sessionEndListing: recording.sessionEndListing"))
+    }
+
+    /// Transcript export is off in this release (`KeeperFeatures.transcriptExport`): no intent that
+    /// returns transcript or note text is compiled (App Intents registers every compiled `AppIntent`),
+    /// no screen offers a hand-off, the share release refuses, the Shortcuts setting is hidden, and the
+    /// outbound gate counts every recording Private.
+    func testNoTranscriptExportIsReachable() throws {
+        let shortcuts = try source("KeeperShortcuts.swift")
+        let compiledOut = section(shortcuts, from: "#if KEEPER_TRANSCRIPT_EXPORT", to: "#endif")
+        XCTAssertTrue(compiledOut.contains("struct GetKeeperTranscriptsIntent: AppIntent {"))
+        XCTAssertTrue(compiledOut.contains("enum KeeperTranscriptScope: String, AppEnum {"))
+        let intent = section(compiledOut, from: "struct GetKeeperTranscriptsIntent", to: "\n}\n")
+        let perform = section(intent, from: "func perform()", to: "let selection")
+        XCTAssertTrue(perform.contains("guard KeeperFeatures.transcriptExport else { throw KeeperShortcutError(message: HandoffRefusal.turnedOff.message) }"))
+        // Outside that block, the only intent saves text into Keeper and returns a confirmation.
+        let compiled = shortcuts.replacingOccurrences(of: compiledOut, with: "")
+        XCTAssertEqual(occurrences(of: ": AppIntent {", in: compiled), 1)
+        XCTAssertTrue(compiled.contains("struct SaveAIResultIntent: AppIntent {"))
+        XCTAssertTrue(compiled.contains("return .result(value: message)"))
+        XCTAssertEqual(occurrences(of: ".result(", in: compiled), 1)
+        // The condition is defined nowhere.
+        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+        let project = try String(contentsOf: root.appendingPathComponent("PendantKeeper.xcodeproj/project.pbxproj"), encoding: .utf8)
+        XCTAssertFalse(project.contains("KEEPER_TRANSCRIPT_EXPORT"))
+        let app = root.appendingPathComponent("App")
+        for file in try FileManager.default.contentsOfDirectory(atPath: app.path) where file.hasSuffix(".swift") {
+            let text = try source(file)
+            XCTAssertEqual(occurrences(of: "AppShortcutsProvider", in: text), 0, file)
+            // Every hand-off entry point is behind the flag.
+            for entry in ["AskAppsSection(selection:", "AskAppsMenu(selection:"] {
+                var rest = text[...]
+                while let found = rest.range(of: entry) {
+                    let from = text.index(found.lowerBound, offsetBy: -200, limitedBy: text.startIndex) ?? text.startIndex
+                    let before = text[from..<found.lowerBound]
+                    XCTAssertTrue(before.contains("if KeeperFeatures.transcriptExport"), "\(file): \(entry) not behind the flag")
+                    rest = text[found.upperBound...]
+                }
+            }
+        }
+        let views = try source("HandoffViews.swift")
+        for (name, end) in [("struct AskAppsMenu: View {", "private var menu"), ("struct AskAppsSection: View {", "private var section")] {
+            let body = section(views, from: name, to: end)
+            XCTAssertTrue(body.contains("if KeeperFeatures.transcriptExport {"), name)
+        }
+        let tab = try source("RecordingsTab.swift")
+        XCTAssertTrue(tab.contains(".environment(\\.presentHandoff, presentHandoff)"))
+        let present = section(tab, from: "private var presentHandoff: (@MainActor @Sendable (HandoffRequest) -> Void)? {", to: "\n    }")
+        XCTAssertTrue(present.contains("guard KeeperFeatures.transcriptExport else { return nil }"))
+        let sheet = section(tab, from: ".sheet(item: $handoff) { request in", to: "\n        }")
+        XCTAssertTrue(sheet.contains("if KeeperFeatures.transcriptExport {"))
+        let state = try source("KeeperHandoff.swift")
+        XCTAssertTrue(state.contains("guard KeeperFeatures.transcriptExport, isCurrent(payload) else {"))
+        let settings = try source("AISettingsView.swift")
+        let toggle = section(settings, from: "if KeeperFeatures.transcriptExport {", to: "ConfigStatusSection")
+        XCTAssertTrue(toggle.contains("Let Shortcuts get transcripts without asking"))
+        XCTAssertEqual(occurrences(of: "Toggle(\"Let Shortcuts get transcripts without asking\"", in: settings), 1)
+        let services = try source("AIServices.swift")
+        XCTAssertTrue(services.contains("gate = KeeperFeatures.outboundGate(marks: marks, policies:"))
+        XCTAssertFalse(services.contains("gate = marks.outboundGate("))
     }
 }
