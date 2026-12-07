@@ -17,13 +17,16 @@ Every build of Pendant Keeper, from the Mac or from GitHub Actions, is the same 
 On the owner's phone, install and update only through Signulous:
 
 1. In GitHub Actions, open the latest **Keeper IPA** run on main and download the **Pendant-Keeper-unsigned-ipa** artifact. Its file is named `Pendant-Keeper-<version>-<run>-<commit>-unsigned.ipa`.
-2. Unzip it in Files, upload the extracted `.ipa` to Signulous and install it. It updates the installed app in place and keeps its recordings. **Archive → About** shows the version, the run number as the build, and the commit.
+2. Unzip it in Files, then upload the extracted `.ipa` to Signulous and install it. This updates the installed app in place, as long as Signulous signs it with the same account as the copy already on the phone. **If iOS refuses the update, keep the installed app. Don't delete it, because deleting erases its recordings. Ask for help instead.**
+3. **Archive → About** shows the version, the run number as the build, and the commit.
 
-iOS accepts an update only when it is signed by the same account as the installed copy. The phone's app is signed by Signulous, so a build made on the Mac must also go through Signulous. Installing straight from Xcode over the cable signs the app with a different account, and iOS refuses the update. Deleting the app to get past that erases its recordings.
+iOS accepts an update only when it is signed by the same account as the installed copy. The phone's app is signed by Signulous, so a build made on the Mac must also go through Signulous. Installing straight from Xcode over the cable signs the app with a different account, and iOS refuses the update.
 
-To put a Mac build on the phone, make an unsigned IPA the same way the workflow does, then upload it to Signulous. Run this from `ios/PendantKeeper` with Xcode 26. **Archive → About** shows that build's commit as **Local build**.
+To put a Mac build on the phone, make an unsigned IPA the same way the workflow does, then upload it to Signulous. Run this from `ios/PendantKeeper` with Xcode 26. It stops at the first failed step. It also stops before packaging if the build isn't `com.tinatsntx.pendantkeeper.sideload` named "Pendant Keeper", because that build would install as a second app. **Archive → About** shows that build's commit as **Local build**.
 
 ```sh
+(
+set -euo pipefail
 out="${TMPDIR:-/tmp}/PendantKeeperIPA"
 rm -rf "$out"
 xcodebuild archive -project PendantKeeper.xcodeproj -scheme PendantKeeper -configuration Release \
@@ -31,18 +34,30 @@ xcodebuild archive -project PendantKeeper.xcodeproj -scheme PendantKeeper -confi
   CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" DEVELOPMENT_TEAM="" \
   ENABLE_USER_SCRIPT_SANDBOXING=NO
 app="$out/PendantKeeper.xcarchive/Products/Applications/PendantKeeper.app"
+id=$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$app/Info.plist")
+name=$(/usr/libexec/PlistBuddy -c "Print :CFBundleDisplayName" "$app/Info.plist" 2>/dev/null || true)
+if [ "$id" != "com.tinatsntx.pendantkeeper.sideload" ] || [ "$name" != "Pendant Keeper" ]; then
+  echo "Stopped: this build is \"$name\" ($id). It must be \"Pendant Keeper\" (com.tinatsntx.pendantkeeper.sideload), or it installs as a second app. Undo the local change and build again." >&2
+  exit 1
+fi
 find "$app" -name _CodeSignature -type d -prune -exec rm -rf {} +
 rm -f "$app/embedded.mobileprovision"
-mkdir -p "$out/ipa/Payload" && cp -R "$app" "$out/ipa/Payload/"
+mkdir -p "$out/ipa/Payload"
+cp -R "$app" "$out/ipa/Payload/"
+test -f "$out/ipa/Payload/PendantKeeper.app/Info.plist"
 (cd "$out/ipa" && zip -qry ../Pendant-Keeper-local-unsigned.ipa Payload)
-echo "$out/Pendant-Keeper-local-unsigned.ipa"
+unzip -l "$out/Pendant-Keeper-local-unsigned.ipa" | grep -q 'Payload/PendantKeeper.app/Info.plist'
+echo "Ready for Signulous: $out/Pendant-Keeper-local-unsigned.ipa"
+)
 ```
 
-Upload the `.ipa` it prints to Signulous.
+Upload the `.ipa` it prints to Signulous. The same rule applies: if iOS refuses the update, keep the installed app, don't delete it, and ask for help.
 
 ### Developing in Xcode
 
-Run from Xcode (**Product → Run**) only on a simulator or a separate test device, never on the owner's phone. Open `ios/PendantKeeper/PendantKeeper.xcodeproj` in Xcode 26. Devices must run iOS 18 or later. For a test device, select your team under **Signing & Capabilities** with **Automatically manage signing**. A free **Personal Team** works, and its profile expires after seven days. If Xcode says the bundle ID is unavailable for your team, change it on your Mac for that test device only and don't commit the change. **PendantKeeper-Provisioning** builds the same app with the Provisioning configuration.
+Run from Xcode (**Product → Run**) only on a simulator or a separate test device, never on the owner's phone. Open `ios/PendantKeeper/PendantKeeper.xcodeproj` in Xcode 26. Devices must run iOS 18 or later. For a test device, select your team under **Signing & Capabilities** with **Automatically manage signing**. A free **Personal Team** works, and its profile expires after seven days. **PendantKeeper-Provisioning** builds the same app with the Provisioning configuration.
+
+Never edit the project's bundle ID. If your team can't use `com.tinatsntx.pendantkeeper.sideload` on a separate test device, give that build a different ID on the command line only, for example `xcodebuild -project PendantKeeper.xcodeproj -scheme PendantKeeper -destination 'platform=iOS,name=<test device>' -allowProvisioningUpdates DEVELOPMENT_TEAM=<your team> PRODUCT_BUNDLE_IDENTIFIER=<your test ID> build`, then install it with `xcrun devicectl device install app`. Never commit that ID, and never package that build for the owner's phone. The recipe above refuses it.
 
 ## First iPhone check
 

@@ -148,5 +148,5 @@ jobs:
             echo "Built from main at \`${GITHUB_SHA::7}\` as \`$APP_BUNDLE_ID\`. This is the one Pendant Keeper app. Install it only through Signulous. Don't install an Xcode build on the same phone."
             echo
             echo "1. Download **Pendant-Keeper-unsigned-ipa** below and unzip it in Files."
-            echo "2. Upload the extracted \`.ipa\` to Signulous and install it. It updates the installed Pendant Keeper in place and keeps its recordings."
+            echo "2. Upload the extracted \`.ipa\` to Signulous and install it. This updates the installed Pendant Keeper in place, as long as Signulous signs it with the same account as the copy already on the phone. **If iOS refuses the update, keep the installed app. Don't delete it, because deleting erases its recordings. Ask for help instead.**"
           } >> "$GITHUB_STEP_SUMMARY"
