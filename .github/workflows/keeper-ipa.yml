@@ -81,6 +81,13 @@ jobs:
         env:
           PR_NUMBER: ${{ github.event.pull_request.number }}
         run: |
+          # The run title's `==` ignores case, so a branch named e.g. "Main" would be titled "Install: …".
+          # Refuse such a run outright so no artifact exists under a misleading title.
+          lower=$(printf '%s' "$GITHUB_REF" | tr '[:upper:]' '[:lower:]')
+          if [ "$lower" = "refs/heads/main" ] && [ "$GITHUB_REF" != "refs/heads/main" ]; then
+            echo "::error::Branch $GITHUB_REF_NAME differs from main only by case. Rename it; this run builds nothing."
+            exit 1
+          fi
           if [ "$GITHUB_EVENT_NAME" != "pull_request" ] && [ "$GITHUB_REF" = "refs/heads/main" ]; then
             artifact="Pendant-Keeper-unsigned-ipa" prefix="" installable="yes"
           else

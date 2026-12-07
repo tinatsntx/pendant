@@ -12,12 +12,12 @@ Local raw pages, the ledger, the offload index and `Assistant Library` (AI setti
 
 ## Install and update
 
-Every build of Pendant Keeper, from the Mac or from GitHub Actions, is the same app: bundle ID `com.tinatsntx.pendantkeeper.sideload`, named Pendant Keeper. The project sets both, and the IPA workflow fails if a build has anything else. Never change the bundle ID: the recordings on the phone belong to the app with that ID.
+Every build of Pendant Keeper, from the Mac or from GitHub Actions, is the same app: bundle ID `com.tinatsntx.pendantkeeper.sideload`, named Pendant Keeper. The project sets both, and the IPA workflow checks them and fails if a build has anything else. Only after that check does it rename test builds to **PK TEST**. Never change the bundle ID: the recordings on the phone belong to the app with that ID.
 
 On the owner's phone, install and update only through Signulous:
 
 1. In GitHub Actions, open the latest **Keeper IPA** run on main and download the **Pendant-Keeper-unsigned-ipa** artifact. Its file is named `Pendant-Keeper-<version>-<run>-<commit>-unsigned.ipa`.
-   Install only from runs on main titled **Install: Pendant Keeper build …**, never a file starting with `TEST-` (pull request test builds, which show as **PK TEST** on the home screen).
+   Install only from runs on main titled **Install: Pendant Keeper build …**, never a file starting with `TEST-` (test builds from pull requests or manual runs on other branches, which show as **PK TEST** on the home screen).
 2. Unzip it in Files, then upload the extracted `.ipa` to Signulous and install it. This updates the installed app in place, as long as Signulous signs it with the same account as the copy already on the phone. **If iOS refuses the update, keep the installed app. Don't delete it, because deleting erases its recordings. Ask for help instead.**
 3. **Archive → About** shows the version, the run number as the build, and the commit.
 
