@@ -88,13 +88,16 @@ final class KeeperAutoTranscription {
     /// complete transcript.
     private func refresh() async throws -> RecordingIndex.Snapshot? {
         let index = media.index
-        // Numbered before it reads, so an older scan never publishes over a newer one, and a failed or
-        // cancelled scan leaves the privacy index not current.
+        // Numbered before it reads, so an older scan never publishes over a newer one, and a failed scan
+        // leaves the privacy index not current. A cancelled one is abandoned: left unfinished, it
+        // changes nothing (`AcceptedScans.abandon`).
         let finish = media.beginScan()
         let snapshot: RecordingIndex.Snapshot
         do {
             snapshot = try await Self.background { try index.refresh() }
             try Task.checkCancellation()
+        } catch is CancellationError {
+            throw CancellationError()
         } catch {
             _ = finish(nil)
             throw error

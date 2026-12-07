@@ -100,7 +100,8 @@ final class KeeperMedia: ArchiveConsumer {
     }
 
     /// Call before a scan of the archive starts. Returns what to do when it ends, with its snapshot or
-    /// with nil when it failed or was cancelled; that call says how it ended (`AcceptedScans.finish`).
+    /// with nil when it failed; that call says how it ended (`AcceptedScans.finish`). A cancelled scan
+    /// is abandoned instead: the caller does not call it (`AcceptedScans.abandon`).
     /// It is accepted only when it read to the end with the iPhone unlocked from start to end, with no
     /// lock or unlock between, no newer scan published or failed first, and no archive change while it
     /// ran. Pages it could not read do not reject it: the privacy index records them, and only
@@ -176,6 +177,8 @@ final class KeeperMedia: ArchiveConsumer {
         do {
             let snapshot = try await withTaskCancellationHandler { try await worker.value } onCancel: { worker.cancel() }
             _ = finish(snapshot)
+        } catch is CancellationError {
+            // Abandoned, not failed (`AcceptedScans.abandon`).
         } catch {
             _ = finish(nil)
         }
@@ -403,9 +406,14 @@ extension Recording {
     }
 
     /// The pages of this recording's session that the accepted scan listing it could not read, for the
-    /// shared transcript commit rule (`TranscriptStore.save`); nil until a scan has been accepted.
+    /// shared transcript commit rule (`TranscriptStore.save`). Bound to the same scan as the recording:
+    /// nil, so the store treats coverage as unknown (an incomplete read, which keeps a fuller saved
+    /// transcript), until a scan has been accepted or when the latest accepted scan does not list this
+    /// recording with the same audio (an older detail screen paired with a newer scan's problem list).
+    /// `KeeperMedia.issuePages` holds every problem that scan reported, in any recording.
     @MainActor var unreadablePagesInSession: [ClosedRange<UInt32>]? {
-        guard let media = KeeperMedia.active, media.hasIndexed, let range = archiveRange else { return nil }
+        guard let media = KeeperMedia.active, media.hasIndexed, let range = archiveRange,
+              media.recordings[id]?.archiveRange == range else { return nil }
         return media.issuePages.filter { $0.sameScope(range) }.map { $0.firstPage...$0.lastPage }
     }
 

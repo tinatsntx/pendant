@@ -787,10 +787,24 @@ public final class ArchivePageIndex: @unchecked Sendable {
     /// holds (`AcceptedScans.listing`, `AssistantLibrary.setPrivate(_:range:endingSessionListedBy:archive:)`).
     public func isCurrent(_ scan: Scan) -> Bool {
         let own = archiveGeneration()
-        return lock.withLock {
-            guard let published else { return false }
-            return published.scan == scan && scan.changes == changes &+ own
-        }
+        return lock.withLock { isCurrentLocked(scan, own: own) }
+    }
+
+    private func isCurrentLocked(_ scan: Scan, own: UInt64) -> Bool {
+        guard let published else { return false }
+        return published.scan == scan && scan.changes == changes &+ own
+    }
+
+    /// Runs `body` while no scan may publish or fail and no change may be reported here, so what is
+    /// current can change during `body` only by the archive's own counter moving. `isCurrent` checks a
+    /// scan as `isCurrent(_:)` does, reading that counter afresh at each call. `body` must not call
+    /// back into this index. A write decided from a recording list uses it so the list cannot go stale
+    /// between the last check and the write without that check seeing it
+    /// (`AssistantLibrary.setPrivate(_:range:endingSessionListedBy:archive:)`).
+    public func holdingPublication<T>(_ body: (_ isCurrent: (Scan) -> Bool) throws -> T) rethrows -> T {
+        lock.lock()
+        defer { lock.unlock() }
+        return try body { scan in isCurrentLocked(scan, own: archiveGeneration()) }
     }
 }
 
@@ -829,7 +843,14 @@ public final class AcceptedScans<Snapshot: Sendable>: @unchecked Sendable {
 
     public func begin() -> ArchivePageIndex.Scan { index.beginScan() }
 
-    /// Ends a scan with its snapshot and clock, or nil for both when it failed or was cancelled.
+    /// A scan that was cancelled (the screen went away, the task expired) is abandoned, not failed: it
+    /// is simply never finished, which changes nothing, so an older scan still running can still be
+    /// accepted. Only a lock or a read error is a failure (`finish` with nil). This method does nothing
+    /// and exists to name that rule at the call sites.
+    public func abandon(_ scan: ArchivePageIndex.Scan) {}
+
+    /// Ends a scan with its snapshot and clock, or nil for both when it failed. A cancelled scan is
+    /// abandoned instead (`abandon`).
     public func finish(_ scan: ArchivePageIndex.Scan, snapshot: Snapshot?, clock: ArchivePageClock?,
                        unlockedThroughout: Bool) -> Result {
         let outcome = index.finish(scan, clock: snapshot == nil ? nil : clock, unlockedThroughout: unlockedThroughout)
@@ -840,7 +861,11 @@ public final class AcceptedScans<Snapshot: Sendable>: @unchecked Sendable {
                 if latest.map({ $0.scan.generation < scan.generation }) ?? true { latest = (scan, snapshot) }
                 return .accepted(snapshot)
             case .superseded:
-                return .superseded(newer: latest.flatMap { $0.scan.generation > scan.generation ? $0.snapshot : nil })
+                // Only a newer snapshot that is still current: one a third scan or an archive change
+                // has overtaken since is no fresher than this one.
+                return .superseded(newer: latest.flatMap {
+                    $0.scan.generation > scan.generation && index.isCurrent($0.scan) ? $0.snapshot : nil
+                })
             case .rejected:
                 return .rejected
             }

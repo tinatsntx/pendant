@@ -345,7 +345,7 @@ struct AINotesSection: View {
             } header: {
                 Text("AI notes")
             } footer: {
-                Text("Saved from Shortcuts. AI notes stay on this iPhone and are never handed to another app.")
+                Text("Saved from Shortcuts. AI notes stay on this iPhone and in its backup, and are never handed to another app.")
             }
         }
     }

@@ -194,6 +194,30 @@ final class HandoffSourceGuardTests: XCTestCase {
         XCTAssertTrue(media.contains("sessionEndListing: recording.sessionEndListing"))
     }
 
+    /// Review at 712fd00: a cancelled scan is abandoned, never counted as failed (Gemini), so an older
+    /// scan still running can be accepted; a detail screen's unreadable pages come from the scan that
+    /// lists that recording (Codex 6, Gemini); and the AI notes footer names the device backup (Codex 3).
+    func testCancelledScansAreAbandonedAndDetailPagesAreBoundToTheirScan() throws {
+        let media = try source("RecordingsTab.swift")
+        let privacyScan = section(media, from: "private static func scanForPrivacy() async {", to: "\n    }\n")
+        let cancelled = section(privacyScan, from: "} catch is CancellationError {", to: "} catch {")
+        XCTAssertFalse(cancelled.contains("finish("))
+        XCTAssertEqual(occurrences(of: "_ = finish(nil)", in: privacyScan), 1)
+        let auto = try source("KeeperAutoTranscription.swift")
+        let refresh = section(auto, from: "private func refresh() async throws -> RecordingIndex.Snapshot? {", to: "switch finish(snapshot) {")
+        XCTAssertTrue(refresh.contains("} catch is CancellationError {\n            throw CancellationError()\n        } catch {\n            _ = finish(nil)"))
+        let pages = section(media, from: "@MainActor var unreadablePagesInSession: [ClosedRange<UInt32>]? {", to: "\n    }")
+        XCTAssertTrue(pages.contains("media.recordings[id]?.archiveRange == range else { return nil }"))
+        let views = try source("HandoffViews.swift")
+        XCTAssertTrue(views.contains("AI notes stay on this iPhone and in its backup, and are never handed to another app."))
+        // The Recordings tab's own refresh, in PendantAudioUI.
+        let ios = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        let list = try String(contentsOf: ios.appendingPathComponent("PendantAudio/Sources/PendantAudioUI/RecordingsView.swift"),
+                              encoding: .utf8).replacingOccurrences(of: "\r\n", with: "\n")
+        let refreshing = section(list, from: "} catch is CancellationError {", to: "} catch {")
+        XCTAssertFalse(refreshing.contains("finish("))
+    }
+
     /// Transcript export is off in this release (`KeeperFeatures.transcriptExport`): no intent that
     /// returns transcript or note text is compiled (App Intents registers every compiled `AppIntent`),
     /// no screen offers a hand-off, the share release refuses, the Shortcuts setting is hidden, and the

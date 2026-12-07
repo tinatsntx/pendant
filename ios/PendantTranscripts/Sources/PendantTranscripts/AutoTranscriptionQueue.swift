@@ -125,12 +125,13 @@ public actor AutoTranscriptionQueue {
     /// queued (`RecordingRevision.isIncompleteRead`): a transcript is never replaced by one from fewer
     /// pages because some could not be read. After a confirmed regrouping it is queued, and the store
     /// keeps the fuller transcript's file when it is replaced. A recording whose saved record is damaged
-    /// is skipped and counted, not retried (`TranscriptStore.leftOutRecords`).
+    /// is skipped and counted, not retried (`TranscriptStore.leftOutRecords`, and
+    /// `TranscriptStore.damagedRecords` for one damaged since the index was built).
     public func pending(in recordings: [TranscriptionRecording]) async throws -> [TranscriptionRecording] {
         let saved = try await store.indexedRevisions()
         let damaged = try await store.leftOutRecords(among: recordings.map(\.id))
         let status = try await store.autoTranscriptionStatus()
-        let eligible = recordings.filter { recording in
+        var eligible = recordings.filter { recording in
             guard !recording.inICloudDrive, saved[recording.id] != recording.source, !damaged.contains(recording.id) else { return false }
             if let old = saved[recording.id], recording.source.isIncompleteRead(of: old, unreadablePages: recording.unreadablePages) {
                 return false
@@ -138,6 +139,10 @@ public actor AutoTranscriptionQueue {
             let prior = status.attempts?[recording.id]
             return prior?.revision != recording.source || (prior?.count ?? 0) < Self.attemptLimit
         }.sorted { ($0.source.start, $0.id) < ($1.source.start, $1.id) }
+        // A record damaged since the index was built is still listed in it: each candidate's own file
+        // is decoded too.
+        let unreadable = try await store.damagedRecords(among: eligible.map(\.id))
+        eligible.removeAll { unreadable.contains($0.id) }
         guard let cursor = status.cursor,
               let split = eligible.firstIndex(where: { ($0.source.start, $0.id) > (cursor.start, cursor.id) })
         else { return eligible }

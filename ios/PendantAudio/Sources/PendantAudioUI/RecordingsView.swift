@@ -186,7 +186,9 @@ private struct RecordingLibrary: View {
                 failure = "Keeper couldn't read every recording just now. Unlock your iPhone and pull to refresh."
             }
         } catch is CancellationError {
-            _ = finish(nil)
+            // Abandoned, not failed: the screen went away or refreshed again. Leaving the scan
+            // unfinished changes nothing, so an older scan still running (automatic transcription's)
+            // can still be accepted. A lock or a read error is a failure and is reported below.
         } catch {
             _ = finish(nil)
             if refreshAttempt == attempt { failure = error.localizedDescription }

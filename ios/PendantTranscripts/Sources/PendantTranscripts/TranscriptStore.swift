@@ -197,6 +197,32 @@ public actor TranscriptStore {
         try data.write(to: replaced.appending(path: name), options: .atomic)
     }
 
+    /// Keeps a day's Markdown export in `replaced/markdown` before it is rewritten without a damaged
+    /// record's words (`rebuild`, `writeMarkdown`). The same contents are kept once.
+    private func keepMarkdown(_ url: URL) throws {
+        let data: Data
+        do {
+            data = try Data(contentsOf: url)
+        } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
+            return
+        }
+        let folder = replaced.appending(path: "markdown", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let name = url.deletingPathExtension().lastPathComponent + "-" + Self.version(of: data).prefix(16) + ".md"
+        let destination = folder.appending(path: name)
+        guard !FileManager.default.fileExists(atPath: destination.path) else { return }
+        try data.write(to: destination, options: .atomic)
+    }
+
+    /// Daily Markdown exports kept because a damaged record's words would otherwise have been lost
+    /// (`keepMarkdown`), by name.
+    public func replacedMarkdown() throws -> [URL] {
+        let folder = replaced.appending(path: "markdown", directoryHint: .isDirectory)
+        guard FileManager.default.fileExists(atPath: folder.path) else { return [] }
+        return try FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)
+            .filter { $0.pathExtension == "md" }.sorted { $0.lastPathComponent < $1.lastPathComponent }
+    }
+
     /// The saved transcripts replaced by a save that would otherwise have lost words, oldest name first.
     public func replacedTranscripts() throws -> [URL] {
         guard FileManager.default.fileExists(atPath: replaced.path) else { return [] }
@@ -280,6 +306,22 @@ public actor TranscriptStore {
         try ensureProjections()
         let indexed = try TranscriptIndex(url: database).recordingIDs()
         return Set(recordingIDs.filter { !indexed.contains($0) && FileManager.default.fileExists(atPath: file(for: $0).path) })
+    }
+
+    /// Which of `recordingIDs` have a saved record that does not decode now or is malformed, even if an
+    /// index built before it was damaged still lists it. A recording with no saved record is not
+    /// damaged; other read errors, such as file protection, throw.
+    func damagedRecords(among recordingIDs: [String]) throws -> Set<String> {
+        var damaged: Set<String> = []
+        for id in recordingIDs {
+            try Task.checkCancellation()
+            do {
+                _ = try snapshot(for: id)
+            } catch let error as CocoaError where error.code == .fileReadCorruptFile {
+                damaged.insert(id)
+            }
+        }
+        return damaged
     }
 
     public func autoTranscriptionStatus() throws -> AutoTranscriptionStatus {
@@ -422,13 +464,19 @@ public actor TranscriptStore {
         }
         try index.commitUpdates()
         recordsLeftOut = leftOut
+        let exports = try FileManager.default.contentsOfDirectory(at: markdown, includingPropertiesForKeys: nil)
+            .filter { $0.lastPathComponent.wholeMatch(of: /[0-9]{4}-[0-9]{2}-[0-9]{2}\.md/) != nil }
+        // A damaged record's days are unknown, and its day's Markdown may be the last readable copy of
+        // its words: every export is kept in `replaced` before any is rewritten, and none is deleted.
+        if leftOut > 0 {
+            for url in exports { try keepMarkdown(url) }
+        }
         for day in allDays {
             try Task.checkCancellation()
             try writeMarkdown(for: day, using: index)
         }
-        let exports = try FileManager.default.contentsOfDirectory(at: markdown, includingPropertiesForKeys: nil)
-        for url in exports where url.lastPathComponent.wholeMatch(of: /[0-9]{4}-[0-9]{2}-[0-9]{2}\.md/) != nil {
-            if !allDays.contains(url.deletingPathExtension().lastPathComponent) {
+        if leftOut == 0 {
+            for url in exports where !allDays.contains(url.deletingPathExtension().lastPathComponent) {
                 try removeIfExists(url)
             }
         }
@@ -541,7 +589,11 @@ public actor TranscriptStore {
 
     private func writeMarkdown(for day: String, using index: TranscriptIndex) throws {
         let destination = markdown.appending(path: day + ".md")
-        let current = try snapshot(day, using: index)
+        let snapshot = try read(day, using: index)
+        // A record the index lists that no longer decodes was damaged after the index was built: the
+        // export about to be rewritten without it may be the last readable copy of its words.
+        if snapshot.transcripts.count < Set(try index.recordings(for: day)).count { try keepMarkdown(destination) }
+        let current = snapshot.day
         try index.replaceSummary(current.summary, for: day)
         if current.summary == nil { try removeIfExists(summaryFile(day)) }
         guard !current.passages.isEmpty else {
