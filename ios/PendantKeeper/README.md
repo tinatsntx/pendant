@@ -46,7 +46,7 @@ mkdir -p "$out/ipa/Payload"
 cp -R "$app" "$out/ipa/Payload/"
 test -f "$out/ipa/Payload/PendantKeeper.app/Info.plist"
 (cd "$out/ipa" && zip -qry ../Pendant-Keeper-local-unsigned.ipa Payload)
-unzip -l "$out/Pendant-Keeper-local-unsigned.ipa" | grep -q 'Payload/PendantKeeper.app/Info.plist'
+unzip -tqq "$out/Pendant-Keeper-local-unsigned.ipa" 'Payload/PendantKeeper.app/Info.plist'
 echo "Ready for Signulous: $out/Pendant-Keeper-local-unsigned.ipa"
 )
 ```
