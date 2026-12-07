@@ -16,7 +16,7 @@ struct AboutView: View {
                     LabeledContent("Built", value: built)
                 }
             } footer: {
-                Text("For Keeper S, Build is the GitHub Actions run number. Builds from Xcode show Local build.")
+                Text("For a build from GitHub Actions, Build is the run number. A build made on the Mac shows Local build.")
             }
             Section {
                 HStack {

@@ -2,9 +2,9 @@ import Foundation
 
 /// Which build is on this iPhone, read from the app's Info dictionary for **Archive → About**.
 ///
-/// The GitHub Actions sideload build (Keeper S) sets `CFBundleVersion` to the run number and adds the
-/// short commit (`KeeperGitCommit`) and the UTC build time (`KeeperBuildDate`, ISO 8601). An Xcode
-/// build has neither key, so it shows "Local build" and no build time.
+/// The GitHub Actions build sets `CFBundleVersion` to the run number and adds the short commit
+/// (`KeeperGitCommit`) and the UTC build time (`KeeperBuildDate`, ISO 8601). A build made on the Mac
+/// has neither key, so it shows "Local build" and no build time.
 struct KeeperBuildInfo: Equatable, Sendable {
     static let commitKey = "KeeperGitCommit"
     static let buildDateKey = "KeeperBuildDate"
@@ -41,7 +41,7 @@ struct KeeperBuildInfo: Equatable, Sendable {
         return builtAt.formatted(style)
     }
 
-    /// One line for a bug report, such as "Keeper S 0.2.0 (15) · ecb837d".
+    /// One line for a bug report, such as "Pendant Keeper 0.2.0 (16) · ecb837d".
     var summaryLine: String {
         var line = appName
         if let version { line += " \(version)" }

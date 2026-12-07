@@ -17,7 +17,7 @@
         CODE_SIGN_ENTITLEMENTS = "App/PendantKeeper-iCloud.entitlements";
         SWIFT_ACTIVE_COMPILATION_CONDITIONS = "$(inherited) KEEPER_ICLOUD $(KEEPER_AI_NETWORK_CONDITION_$(KEEPER_AI_NETWORK))";
         PRODUCT_NAME = "$(TARGET_NAME)";
-        PRODUCT_BUNDLE_IDENTIFIER = com.tinatsntx.pendantkeeper;
+        PRODUCT_BUNDLE_IDENTIFIER = com.tinatsntx.pendantkeeper.sideload;
         CURRENT_PROJECT_VERSION = 1;
         MARKETING_VERSION = 0.2.0;
         ENABLE_DEBUG_DYLIB = NO;
@@ -675,7 +675,7 @@
         INFOPLIST_FILE = "App/Info.plist";
         SWIFT_ACTIVE_COMPILATION_CONDITIONS = "$(inherited) $(KEEPER_AI_NETWORK_CONDITION_$(KEEPER_AI_NETWORK))";
         PRODUCT_NAME = "$(TARGET_NAME)";
-        PRODUCT_BUNDLE_IDENTIFIER = com.tinatsntx.pendantkeeper;
+        PRODUCT_BUNDLE_IDENTIFIER = com.tinatsntx.pendantkeeper.sideload;
         CURRENT_PROJECT_VERSION = 1;
         MARKETING_VERSION = 0.2.0;
         ENABLE_DEBUG_DYLIB = NO;
@@ -694,7 +694,7 @@
         INFOPLIST_FILE = "App/Info-Provisioning.plist";
         SWIFT_ACTIVE_COMPILATION_CONDITIONS = "$(inherited) $(KEEPER_AI_NETWORK_CONDITION_$(KEEPER_AI_NETWORK))";
         PRODUCT_NAME = "$(TARGET_NAME)";
-        PRODUCT_BUNDLE_IDENTIFIER = com.tinatsntx.pendantkeeper;
+        PRODUCT_BUNDLE_IDENTIFIER = com.tinatsntx.pendantkeeper.sideload;
         CURRENT_PROJECT_VERSION = 1;
         MARKETING_VERSION = 0.2.0;
         ENABLE_DEBUG_DYLIB = NO;
@@ -713,7 +713,7 @@
         INFOPLIST_FILE = "App/Info.plist";
         SWIFT_ACTIVE_COMPILATION_CONDITIONS = "$(inherited) $(KEEPER_AI_NETWORK_CONDITION_$(KEEPER_AI_NETWORK))";
         PRODUCT_NAME = "$(TARGET_NAME)";
-        PRODUCT_BUNDLE_IDENTIFIER = com.tinatsntx.pendantkeeper;
+        PRODUCT_BUNDLE_IDENTIFIER = com.tinatsntx.pendantkeeper.sideload;
         CURRENT_PROJECT_VERSION = 1;
         MARKETING_VERSION = 0.2.0;
         ENABLE_DEBUG_DYLIB = NO;
