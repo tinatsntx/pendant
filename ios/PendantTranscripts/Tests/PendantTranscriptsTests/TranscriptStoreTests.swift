@@ -888,9 +888,10 @@ private func damage(_ record: URL) throws -> Data {
     #expect(try await store.transcript(for: bluebird)?.segments.first?.text == "Bluebird morning words.")
 }
 
-/// Review at a32728c, Codex finding 4: a damaged record whose recording has not changed is reported
-/// too. The queue's damage check reads every recording's saved record and writes nothing.
-@Test func aDamagedRecordIsReportedWhateverItsRevision() async throws {
+/// Round 13 (Gemini, and Codex finding 2), as on `main`: a recording whose indexed revision matches is
+/// not read at all, so a damaged record there is neither reported nor touched. Once its recording
+/// changes, the queue reads it, and the damaged record is skipped and reported, never replaced.
+@Test func aDamagedRecordIsReportedOnlyOnceItsRecordingChanges() async throws {
     let directory = try temporaryDirectory()
     defer { try? FileManager.default.removeItem(at: directory) }
     let store = try TranscriptStore(directory: directory, timeZone: .gmt)
@@ -905,7 +906,12 @@ private func damage(_ record: URL) throws -> Data {
     let unchanged = [TranscriptionRecording(id: id, start: start, duration: 30, revision: "10:12:3", unreadablePages: [])]
     #expect(try await queue.refresh(unchanged) == 0)
     try await queue.run(unchanged, deadline: Date().addingTimeInterval(30)) { _ in URL(fileURLWithPath: "/synthetic.wav") }
-    let status = try await store.autoTranscriptionStatus()
+    var status = try await store.autoTranscriptionStatus()
+    #expect(status.damagedRecordIDs == nil && status.lastFailure == nil && status.queuedCount == 0)
+    let grown = [TranscriptionRecording(id: id, start: start, duration: 50, revision: "10:14:5", unreadablePages: [])]
+    #expect(try await queue.refresh(grown) == 0)
+    try await queue.run(grown, deadline: Date().addingTimeInterval(30)) { _ in URL(fileURLWithPath: "/synthetic.wav") }
+    status = try await store.autoTranscriptionStatus()
     #expect(status.damagedRecordIDs == [id] && status.lastFailure == nil && status.queuedCount == 0)
     #expect(try Data(contentsOf: record) == damagedBytes)
 }
@@ -1017,4 +1023,225 @@ private func damage(_ record: URL) throws -> Data {
     }
     #expect(try Data(contentsOf: export) == exportBytes)
     #expect(try survives("Kestrel synthetic words.", in: directory))
+}
+
+// MARK: Round 13 review of PR #28 at 446d760 (Codex). Each test expects what `main` keeps.
+
+/// Flips `key` to `flipped` (one bit) inside the saved JSON object `field` of `record`.
+private func flip(_ key: String, to flipped: String, inside field: String, of record: URL) throws {
+    var text = try String(contentsOf: record, encoding: .utf8)
+    let open = try #require(text.range(of: "\"\(field)\":{"))
+    let close = try #require(text.range(of: "}", range: open.upperBound..<text.endIndex))
+    let found = try #require(text.range(of: "\"\(key)\"", range: open.upperBound..<close.lowerBound))
+    text.replaceSubrange(found, with: "\"\(flipped)\"")
+    try Data(text.utf8).write(to: record)
+}
+
+/// Finding 1: one bit flipped in a field name inside recording A's `sourceAudio` or `wallClockBounds`,
+/// fields `main` does not have and ignores. As on `main`, A still reads and B saves on the same day,
+/// with the day's export written and the stamp current; after B's JSON is damaged, a search still
+/// finds B and the export still holds B's words. A's provenance is marked unreadable, so it never leaves.
+@Test func damageOnlyInProvenanceNeverStopsASaveAsOnMain() async throws {
+    enum Field: CaseIterable { case sourceAudio, wallClockBounds }
+    for field in Field.allCases {
+        let directory = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = try TranscriptStore(directory: directory, timeZone: .gmt)
+        let start = try #require(ISO8601DateFormatter().date(from: "2026-12-01T12:00:00Z"))
+        let bluebird = "dev:1:e1:10:0"
+        try await store.save(words(bluebird, "Bluebird synthetic words.", at: start),
+                             sourceRevision: RecordingRevision(start: start, duration: 30, revision: "10:12:3"), wallClockAt: nil,
+                             wallClockSpan: DateInterval(start: start, duration: 30),
+                             sourceAudio: TranscriptAudioRange(device: "dev", session: 1, epoch: "e1", firstPage: 10, firstPacket: 0,
+                                                               lastPage: 12, endPacket: 30))
+        #expect(try await store.transcript(for: bluebird)?.provenanceUnreadable == false, "\(field)")
+        let record = try file(containing: "Bluebird", in: directory)
+        switch field {
+        case .sourceAudio: try flip("firstPage", to: "firstPagd", inside: "sourceAudio", of: record)
+        case .wallClockBounds: try flip("duration", to: "duratiom", inside: "wallClockBounds", of: record)
+        }
+        let read = try #require(try await store.transcript(for: bluebird), "\(field)")
+        #expect(read.provenanceUnreadable, "\(field)")
+        #expect(read.segments.map(\.text) == ["Bluebird synthetic words."], "\(field)")
+        #expect(try await store.damagedRecords(among: [bluebird]).isEmpty, "\(field)")
+
+        let kestrel = "dev:1:e1:20:0"
+        try await store.save(words(kestrel, "Kestrel synthetic words.", at: start.addingTimeInterval(600)))
+        #expect(FileManager.default.fileExists(atPath: directory.appending(path: ".transcript-projections").path), "\(field)")
+        let export = directory.appending(path: "transcripts/2026-12-01.md")
+        #expect(try String(contentsOf: export, encoding: .utf8).contains("Kestrel synthetic words."), "\(field)")
+        _ = try damage(file(containing: "Kestrel", in: directory))
+        #expect(try await store.search("Kestrel").map(\.recordingID) == [kestrel], "\(field)")
+        #expect(try String(contentsOf: export, encoding: .utf8).contains("Kestrel synthetic words."), "\(field)")
+    }
+}
+
+/// Finding 2: recording A, transcribed and summarised, then its JSON made unreadable (here a link to
+/// itself); healthy recording B queued on another day. As on `main`, A is not read, one run saves B,
+/// and with its day summarised nothing asks for another wake. A's file is left as it is.
+@Test func anUnreadableRecordNeverStallsOtherWork() async throws {
+    let directory = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let store = try TranscriptStore(directory: directory, timeZone: .gmt)
+    let start = try #require(ISO8601DateFormatter().date(from: "2026-12-01T12:00:00Z"))
+    let bluebird = "dev:1:e1:10:0"
+    let kestrel = "dev:1:e1:20:0"
+    try await store.save(words(bluebird, "Bluebird synthetic words.", at: start),
+                         sourceRevision: RecordingRevision(start: start, duration: 30, revision: "10:12:3"), wallClockAt: nil)
+    try await DailySummarizer(model: nil).regenerateChangedDays(in: store)
+    let record = try file(containing: "Bluebird", in: directory)
+    try FileManager.default.removeItem(at: record)
+    try FileManager.default.createSymbolicLink(at: record, withDestinationURL: record)
+    #expect(throws: (any Error).self) { try Data(contentsOf: record) }
+
+    let next = start.addingTimeInterval(86_400)
+    let recordings = [
+        TranscriptionRecording(id: bluebird, start: start, duration: 30, revision: "10:12:3", unreadablePages: []),
+        TranscriptionRecording(id: kestrel, start: next, duration: 30, revision: "20:22:3", unreadablePages: []),
+    ]
+    let queue = AutoTranscriptionQueue(store: store, transcriber: FakeTranscriber(segments: [
+        .init(startOffset: 0, endOffset: 1, text: "Kestrel synthetic words.")])) { nil }
+    #expect(try await queue.refresh(recordings) == 1)
+    try await queue.run(recordings, deadline: Date().addingTimeInterval(30)) { _ in URL(fileURLWithPath: "/synthetic.wav") }
+    #expect(try await store.transcript(for: kestrel)?.segments.first?.text == "Kestrel synthetic words.")
+    let status = try await store.autoTranscriptionStatus()
+    #expect(status.queuedCount == 0 && status.lastFailure == nil && status.attempts?[kestrel] == nil)
+    // Its revision matches the index, so it is not read, as on `main`.
+    #expect(status.damagedRecordIDs == nil)
+    try await DailySummarizer(model: nil).regenerateChangedDays(in: store)
+    #expect(try await !queue.needsCharging())
+    #expect(try FileManager.default.destinationOfSymbolicLink(atPath: record.path) == record.path)
+}
+
+/// Finding 3: a queue status file whose damage list cannot be read (a `null` entry, or not a list) still
+/// reads, as on `main`, which has no such field: the cursor, attempts and count are kept, bad entries
+/// are dropped, and the next run processes healthy work at once.
+@Test func aMalformedDamageListNeverDisablesTheQueue() async throws {
+    for list in [#"[null,"dev:1:e1:90:0",3]"#, "7", #"{"x":1}"#] {
+        let directory = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = try TranscriptStore(directory: directory, timeZone: .gmt)
+        let start = try #require(ISO8601DateFormatter().date(from: "2026-12-01T12:00:00Z"))
+        var status = AutoTranscriptionStatus()
+        status.queuedCount = 1
+        status.cursor = .init(start: start.addingTimeInterval(-60), id: "dev:1:e1:5:0")
+        status.attempts = ["dev:1:e1:5:0": .init(revision: RecordingRevision(start: start, duration: 10, revision: "5:5:1"), count: 2)]
+        status.lastFailure = "Synthetic failure."
+        var text = String(decoding: try JSONEncoder().encode(status), as: UTF8.self)
+        #expect(!text.contains("damagedRecordIDs"))
+        text.removeLast()
+        text += #","damagedRecordIDs":\#(list)}"#
+        try Data(text.utf8).write(to: directory.appending(path: "auto-transcription.json"))
+        let read = try await store.autoTranscriptionStatus()
+        #expect(read.cursor == status.cursor && read.attempts == status.attempts && read.queuedCount == 1, "\(list)")
+        #expect(read.lastFailure == "Synthetic failure.", "\(list)")
+        #expect(read.damagedRecordIDs == (list.hasPrefix("[") ? ["dev:1:e1:90:0"] : nil), "\(list)")
+
+        let id = "dev:1:e1:10:0"
+        let queue = AutoTranscriptionQueue(store: store, transcriber: FakeTranscriber(segments: [
+            .init(startOffset: 0, endOffset: 1, text: "Healthy synthetic words.")])) { nil }
+        try await queue.run([TranscriptionRecording(id: id, start: start, duration: 30, revision: "10:12:3", unreadablePages: [])],
+                            deadline: Date().addingTimeInterval(30)) { _ in URL(fileURLWithPath: "/synthetic.wav") }
+        #expect(try await store.transcript(for: id)?.segments.first?.text == "Healthy synthetic words.", "\(list)")
+        #expect(try await store.autoTranscriptionStatus().damagedRecordIDs == nil, "\(list)")
+    }
+}
+
+/// Finding 5: a manual save with no revision never reads the saved file, so one that cannot be read is
+/// replaced, as on `main`. With a revision the store must compare, so it refuses before writing.
+@Test func onlyASaveWithARevisionReadsTheSavedFile() async throws {
+    let directory = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let store = try TranscriptStore(directory: directory, timeZone: .gmt)
+    let start = try #require(ISO8601DateFormatter().date(from: "2026-12-01T12:00:00Z"))
+    let id = "dev:1:e1:10:0"
+    try await store.save(words(id, "Bluebird synthetic words.", at: start))
+    let record = try file(containing: "Bluebird", in: directory)
+    func unreadable() throws {
+        try? FileManager.default.removeItem(at: record)
+        try FileManager.default.createSymbolicLink(at: record, withDestinationURL: record)
+    }
+    try unreadable()
+    await #expect(throws: (any Error).self) {
+        try await store.save(words(id, "With a revision.", at: start),
+                             sourceRevision: RecordingRevision(start: start, duration: 30, revision: "10:12:3"), wallClockAt: nil)
+    }
+    #expect(try FileManager.default.destinationOfSymbolicLink(atPath: record.path) == record.path)
+    try await store.save(words(id, "Without a revision.", at: start))
+    #expect(try await store.transcript(for: id)?.segments.first?.text == "Without a revision.")
+}
+
+/// Finding 6: a manual save of another revision lands while the queue is recognising. As on `main`, the
+/// automatic save is not made and the recording stays counted, so Keeper asks for another wake.
+@Test func aManualSaveOfAnotherRevisionKeepsTheRecordingQueued() async throws {
+    let directory = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let store = try TranscriptStore(directory: directory, timeZone: .gmt)
+    let start = try #require(ISO8601DateFormatter().date(from: "2026-12-01T12:00:00Z"))
+    let id = "dev:1:e1:10:0"
+    let queue = AutoTranscriptionQueue(store: store, transcriber: FakeTranscriber(segments: [
+        .init(startOffset: 0, endOffset: 1, text: "Automatic synthetic words.")])) { nil }
+    let recording = TranscriptionRecording(id: id, start: start, duration: 50, revision: "10:14:5", unreadablePages: [])
+    try await queue.run([recording], deadline: Date().addingTimeInterval(30)) { _ in
+        try await store.save(words(id, "Manual synthetic words.", at: start),
+                             sourceRevision: RecordingRevision(start: start, duration: 30, revision: "10:12:3"), wallClockAt: nil)
+        return URL(fileURLWithPath: "/synthetic.wav")
+    }
+    #expect(try await store.transcript(for: id)?.segments.first?.text == "Manual synthetic words.")
+    let status = try await store.autoTranscriptionStatus()
+    #expect(status.queuedCount == 1 && status.attempts?[id] == nil && status.lastFailure == nil)
+    #expect(try await queue.needsCharging())
+}
+
+/// Round 13 (Gemini): recordings whose records must be read because their recording changed. One
+/// record cannot be read (permission denied; as root, which reads anyway, a link to itself), one is
+/// corrupt, and a third recording is new. As on `main`, the unreadable one is a failed attempt and stays
+/// queued; the corrupt one is skipped and reported; the new one is saved in the same run. Neither old
+/// file is written.
+@Test func anUnreadableOrCorruptRecordNeverStopsTheRun() async throws {
+    let directory = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let store = try TranscriptStore(directory: directory, timeZone: .gmt)
+    let start = try #require(ISO8601DateFormatter().date(from: "2026-12-01T12:00:00Z"))
+    let bluebird = "dev:1:e1:10:0", wren = "dev:1:e1:30:0", kestrel = "dev:1:e1:50:0"
+    try await store.save(words(bluebird, "Bluebird synthetic words.", at: start),
+                         sourceRevision: RecordingRevision(start: start, duration: 30, revision: "10:12:3"), wallClockAt: nil)
+    try await store.save(words(wren, "Wren synthetic words.", at: start.addingTimeInterval(600)),
+                         sourceRevision: RecordingRevision(start: start.addingTimeInterval(600), duration: 30, revision: "30:32:3"),
+                         wallClockAt: nil)
+    let unreadable = try file(containing: "Bluebird", in: directory)
+    let original = try Data(contentsOf: unreadable)
+    try FileManager.default.setAttributes([.posixPermissions: 0], ofItemAtPath: unreadable.path)
+    let denied = (try? Data(contentsOf: unreadable)) == nil
+    if !denied {
+        try FileManager.default.removeItem(at: unreadable)
+        try FileManager.default.createSymbolicLink(at: unreadable, withDestinationURL: unreadable)
+    }
+    let corrupt = try file(containing: "Wren", in: directory)
+    let corruptBytes = try damage(corrupt)
+
+    let next = start.addingTimeInterval(86_400)
+    let recordings = [
+        TranscriptionRecording(id: bluebird, start: start, duration: 50, revision: "10:14:5", unreadablePages: []),
+        TranscriptionRecording(id: wren, start: start.addingTimeInterval(600), duration: 50, revision: "30:34:5", unreadablePages: []),
+        TranscriptionRecording(id: kestrel, start: next, duration: 30, revision: "50:52:3", unreadablePages: []),
+    ]
+    let queue = AutoTranscriptionQueue(store: store, transcriber: FakeTranscriber(segments: [
+        .init(startOffset: 0, endOffset: 1, text: "Retranscribed synthetic words.")])) { nil }
+    #expect(try await queue.refresh(recordings) == 2)
+    try await queue.run(recordings, deadline: Date().addingTimeInterval(30)) { _ in URL(fileURLWithPath: "/synthetic.wav") }
+    #expect(try await store.transcript(for: kestrel)?.segments.first?.text == "Retranscribed synthetic words.")
+    let status = try await store.autoTranscriptionStatus()
+    #expect(status.damagedRecordIDs == [wren])
+    #expect(status.lastFailure?.hasPrefix(bluebird) == true)
+    #expect(status.attempts?[bluebird]?.count == 1 && status.attempts?[kestrel] == nil)
+    #expect(status.queuedCount == 1)
+    #expect(try await queue.needsCharging())
+    #expect(try Data(contentsOf: corrupt) == corruptBytes)
+    if denied {
+        try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: unreadable.path)
+        #expect(try Data(contentsOf: unreadable) == original)
+    } else {
+        #expect(try FileManager.default.destinationOfSymbolicLink(atPath: unreadable.path) == unreadable.path)
+    }
 }

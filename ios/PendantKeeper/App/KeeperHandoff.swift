@@ -59,7 +59,8 @@ struct KeeperTranscriptSources: TranscriptSourceReader {
         return result
     }
 
-    /// A snapshot's source, with its version. Contradictory provenance is untrusted and never leaves.
+    /// A snapshot's source, with its version. Contradictory or unreadable provenance is untrusted and
+    /// never leaves.
     static func source(of snapshot: TranscriptSnapshot) -> TranscriptSource? {
         let transcript = snapshot.transcript
         let audio = transcript.sourceAudio.map {
@@ -68,7 +69,7 @@ struct KeeperTranscriptSources: TranscriptSourceReader {
         }
         return TranscriptSource.checked(recordingID: transcript.recordingID, audio: audio,
                                         revision: transcript.sourceRevision?.revision, span: transcript.coveredSpan,
-                                        version: snapshot.version)
+                                        version: snapshot.version, provenanceUnreadable: transcript.provenanceUnreadable)
     }
 }
 

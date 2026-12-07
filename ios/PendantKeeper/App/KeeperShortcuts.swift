@@ -153,10 +153,13 @@ struct SaveAIResultIntent: AppIntent {
         guard let services = AIServices.shared else {
             throw KeeperShortcutError(message: "Keeper's support folder could not be found.")
         }
+        // The day is named in the zone Today lists transcripts in: the open store's (`TranscriptStore.timeZone`).
+        let store = try? KeeperTranscripts.existingStore()
+        let zone = await store?.timeZone ?? .current
         let saved: (note: AINote, truncated: Bool)
         do {
             saved = try ShortcutHandlers.saveAIResult(text: text, title: title, date: date, source: source,
-                                                      library: services.library, now: Date(), timeZone: .current)
+                                                      library: services.library, now: Date(), timeZone: zone)
         } catch let error as ShortcutError {
             throw KeeperShortcutError(message: error.message)
         }

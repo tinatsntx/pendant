@@ -161,17 +161,21 @@ public actor TranscriptStore {
     /// some of the saved one's pages, or cannot say (`unreadablePages` nil): throws
     /// `TranscriptSaveRefusal.fullerTranscriptKept`. A confirmed regrouping (the scan read every page the
     /// saved transcript covered, and the recording is now shorter) may replace it; the saved file is then
-    /// returned to be kept in `replaced`. Nil otherwise: nothing saved, or a saved file that cannot be
-    /// compared (it does not decode), which `main` would replace too.
+    /// returned to be kept in `replaced`. Nil otherwise: no revision to compare (the saved file is then
+    /// not read, as on `main`), nothing saved, or a saved file that does not decode, which `main` would
+    /// replace too. With a revision, a saved file that is there but cannot be read refuses the save
+    /// with that error, before anything is written: it may hold the fuller transcript.
     private func replacedBytes(at target: URL, by revision: RecordingRevision?,
                                unreadablePages: [ClosedRange<UInt32>]?) throws -> Data? {
+        // Without a revision there is nothing to compare, so the saved file is not read, as on `main`.
+        guard let revision else { return nil }
         let data: Data
         do {
             data = try Data(contentsOf: target)
         } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
             return nil
         }
-        guard let current = try? decodeSnapshot(data).transcript, let revision, let old = current.sourceRevision,
+        guard let current = try? decodeSnapshot(data).transcript, let old = current.sourceRevision,
               revision.coversFewerPages(than: old) else { return nil }
         if revision.isIncompleteRead(of: old, unreadablePages: unreadablePages) { throw TranscriptSaveRefusal.fullerTranscriptKept }
         return data
@@ -237,8 +241,10 @@ public actor TranscriptStore {
     enum AutomaticSave: Equatable, Sendable {
         /// This recording's transcript of this revision is saved, now or already.
         case saved
-        /// Not saved: a fuller or newer transcript is kept.
+        /// Not saved: the transcript from an incomplete read was refused, and the fuller one is kept.
         case kept
+        /// Not saved: another save of a different revision landed first. `main` returns false here.
+        case raced
         /// Not saved: the saved record is damaged. `main` throws here; nothing is written either way.
         case damaged
     }
@@ -256,7 +262,7 @@ public actor TranscriptStore {
         case .missing: current = nil
         case .readable(let transcript): current = transcript
         }
-        guard current == previous else { return current?.sourceRevision == recording.source ? .saved : .kept }
+        guard current == previous else { return current?.sourceRevision == recording.source ? .saved : .raced }
         do {
             _ = try commit(input, sourceRevision: recording.source, wallClockAt: recording.wallClockAt,
                            wallClockSpan: recording.wallClockSpan, sourceAudio: recording.sourceAudio,
@@ -286,9 +292,11 @@ public actor TranscriptStore {
         }
     }
 
-    /// Which of `recordingIDs` have a saved record that does not decode now, even if an
-    /// index built before it was damaged still lists it. A recording with no saved record is not
-    /// damaged; other read errors, such as file protection, throw.
+    /// Which of `recordingIDs` have a saved record that does not decode now, even if an index built
+    /// before it was damaged still lists it. Each recording is checked on its own: any other read error,
+    /// such as file protection, is not damage and never stops the others; the queue meets it again when
+    /// it reads that record for its commit and counts a failed attempt, as on `main`. A recording with
+    /// no saved record is not damaged.
     func damagedRecords(among recordingIDs: [String]) throws -> Set<String> {
         var damaged: Set<String> = []
         for id in recordingIDs {
@@ -297,6 +305,10 @@ public actor TranscriptStore {
                 _ = try snapshot(for: id)
             } catch let error as CocoaError where error.code == .fileReadCorruptFile {
                 damaged.insert(id)
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                continue
             }
         }
         return damaged

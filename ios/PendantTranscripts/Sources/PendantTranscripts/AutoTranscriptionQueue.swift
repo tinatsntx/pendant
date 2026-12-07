@@ -89,6 +89,35 @@ public struct AutoTranscriptionStatus: Codable, Equatable, Sendable {
 
     /// What Keeper tells the owner while `damagedRecordIDs` names any recording.
     public static let damagedRecordsMessage = "A transcript file is damaged, so Keeper left all transcripts as they were. Search and Today may not work until it's fixed."
+
+    init() {}
+
+    private enum CodingKeys: String, CodingKey {
+        case cursor, attempts, queuedCount, lastRun, engineUnavailableReason, lastFailure, damagedRecordIDs
+    }
+
+    /// Decodes `main`'s fields exactly as `main` does. `damagedRecordIDs`, which `main` does not have, is
+    /// advisory and never stops a read: entries that are not text are dropped, and a list that cannot
+    /// be read at all is left out until the next run finds the damage again.
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        cursor = try container.decodeIfPresent(Cursor.self, forKey: .cursor)
+        attempts = try container.decodeIfPresent([String: Attempts].self, forKey: .attempts)
+        queuedCount = try container.decode(Int.self, forKey: .queuedCount)
+        lastRun = try container.decodeIfPresent(Date.self, forKey: .lastRun)
+        engineUnavailableReason = try container.decodeIfPresent(String.self, forKey: .engineUnavailableReason)
+        lastFailure = try container.decodeIfPresent(String.self, forKey: .lastFailure)
+        let ids = (try? container.decodeIfPresent([LenientText].self, forKey: .damagedRecordIDs))?.compactMap(\.text)
+        damagedRecordIDs = ids?.isEmpty == false ? ids : nil
+    }
+
+    /// Text, or nil for any other JSON value.
+    private struct LenientText: Decodable {
+        let text: String?
+        init(from decoder: any Decoder) throws {
+            text = try? decoder.singleValueContainer().decode(String.self)
+        }
+    }
 }
 
 public enum TranscriptionWorkError: Error { case deadlineReached, alreadyRunning }
@@ -130,9 +159,10 @@ public actor AutoTranscriptionQueue {
     /// whose saved transcript was made from more of its pages than an incomplete read now shows is never
     /// queued (`RecordingRevision.isIncompleteRead`): a transcript is never replaced by one from fewer
     /// pages because some could not be read. After a confirmed regrouping it is queued, and the store
-    /// keeps the fuller transcript's file when it is replaced. A recording whose saved record is damaged
-    /// is skipped and reported, not retried (`TranscriptStore.damagedRecords`): every recording's saved
-    /// record is checked, whatever its revision, so every damaged one is reported.
+    /// keeps the fuller transcript's file when it is replaced. As on `main`, a recording whose indexed
+    /// revision matches is not read at all. Of the rest, one whose saved record is damaged is skipped
+    /// and reported, not retried (`TranscriptStore.damagedRecords`); any other read error is met at the
+    /// commit's read and counted as a failed attempt, as on `main`. Neither is ever overwritten.
     public func pending(in recordings: [TranscriptionRecording]) async throws -> [TranscriptionRecording] {
         try await select(recordings).work
     }
@@ -140,10 +170,11 @@ public actor AutoTranscriptionQueue {
     /// The work `pending` returns, and the recordings skipped because their saved record is damaged.
     private func select(_ recordings: [TranscriptionRecording]) async throws -> (work: [TranscriptionRecording], damaged: Set<String>) {
         let saved = try await store.indexedRevisions()
-        let damaged = try await store.damagedRecords(among: recordings.map(\.id))
+        let candidates = recordings.filter { !$0.inICloudDrive && saved[$0.id] != $0.source }
+        let damaged = try await store.damagedRecords(among: candidates.map(\.id))
         let status = try await store.autoTranscriptionStatus()
-        let eligible = recordings.filter { recording in
-            guard !recording.inICloudDrive, saved[recording.id] != recording.source, !damaged.contains(recording.id) else { return false }
+        let eligible = candidates.filter { recording in
+            guard !damaged.contains(recording.id) else { return false }
             if let old = saved[recording.id], recording.source.isIncompleteRead(of: old, unreadablePages: recording.unreadablePages) {
                 return false
             }
@@ -256,6 +287,10 @@ public actor AutoTranscriptionQueue {
                     case .saved, .kept:
                         status.attempts?[recording.id] = nil
                         if !lastAttempt { status.queuedCount -= 1 }
+                    case .raced:
+                        // `main`'s unsaved result: still counted, so the next run looks again.
+                        status.attempts?[recording.id] = nil
+                        if lastAttempt { status.queuedCount += 1 }
                     }
                 case .unavailable(let reason):
                     status.engineUnavailableReason = reason

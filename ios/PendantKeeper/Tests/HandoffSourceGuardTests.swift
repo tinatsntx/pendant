@@ -245,6 +245,19 @@ final class HandoffSourceGuardTests: XCTestCase {
         }
     }
 
+    /// A transcript whose saved provenance cannot be read is untrusted (review round 13, finding 1), and
+    /// Save AI result names the day in the store's zone, as Today does (finding 4).
+    func testUnreadableProvenanceIsUntrustedAndAINotesUseTheStoreZone() throws {
+        let handoff = try source("KeeperHandoff.swift")
+        let check = section(handoff, from: "static func source(of snapshot: TranscriptSnapshot)", to: "\n    }\n")
+        XCTAssertTrue(check.contains("provenanceUnreadable: transcript.provenanceUnreadable)"))
+        let shortcuts = try source("KeeperShortcuts.swift")
+        let save = section(shortcuts, from: "struct SaveAIResultIntent", to: "\n}\n")
+        XCTAssertTrue(save.contains("let zone = await store?.timeZone ?? .current"))
+        XCTAssertTrue(save.contains("now: Date(), timeZone: zone)"))
+        XCTAssertFalse(save.contains("timeZone: .current)"))
+    }
+
     /// Transcript export is off in this release (`KeeperFeatures.transcriptExport`): no intent that
     /// returns transcript or note text is compiled (App Intents registers every compiled `AppIntent`),
     /// no screen offers a hand-off, the share release refuses, the Shortcuts setting is hidden, and the

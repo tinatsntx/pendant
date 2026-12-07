@@ -21,6 +21,37 @@ public struct Transcript: Codable, Equatable, Sendable {
     /// every transcript of a recording; older transcripts have none, and `knownSourceAudio` then reads
     /// what it can from the recording ID and `sourceRevision`.
     public internal(set) var sourceAudio: TranscriptAudioRange?
+    /// True when a saved `wallClockBounds` or `sourceAudio` is there but cannot be read. The transcript
+    /// still reads, as on `main`, which ignores both fields; its provenance is untrusted, so Keeper never
+    /// lets it leave (`TranscriptSource.checked`). Never saved.
+    public private(set) var provenanceUnreadable = false
+
+    private enum CodingKeys: String, CodingKey {
+        case recordingID, recordingStart, segments, engine, localeIdentifier, sourceRevision, wallClockBounds, sourceAudio
+    }
+
+    /// Decodes `main`'s fields exactly as `main` does. `wallClockBounds` and `sourceAudio`, which `main`
+    /// does not have, never stop a read: one that is there but cannot be read is left out and marks
+    /// the provenance unreadable.
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        recordingID = try container.decode(String.self, forKey: .recordingID)
+        recordingStart = try container.decode(Date.self, forKey: .recordingStart)
+        segments = try container.decode([TranscriptSegment].self, forKey: .segments)
+        engine = try container.decode(Engine.self, forKey: .engine)
+        localeIdentifier = try container.decode(String.self, forKey: .localeIdentifier)
+        sourceRevision = try container.decodeIfPresent(RecordingRevision.self, forKey: .sourceRevision)
+        do {
+            wallClockBounds = try container.decodeIfPresent(DateInterval.self, forKey: .wallClockBounds)
+        } catch {
+            provenanceUnreadable = true
+        }
+        do {
+            sourceAudio = try container.decodeIfPresent(TranscriptAudioRange.self, forKey: .sourceAudio)
+        } catch {
+            provenanceUnreadable = true
+        }
+    }
 
     public init(
         recordingID: String,

@@ -498,11 +498,14 @@ public struct TranscriptSource: Sendable, Equatable {
     /// ID's page, end at or after it, count exactly its pages, and agree with saved audio when both are
     /// there. Anything contradictory is untrusted (`untrusted`), never read as the narrower claim or as
     /// a start that can be relied on. A transcript with neither, saved before Keeper stored them, is
-    /// known only by its start (`endKnown` false). Nil for an ID that is not a Keeper recording ID.
+    /// known only by its start (`endKnown` false). `provenanceUnreadable` is true when saved provenance
+    /// is there but cannot be read (`Transcript.provenanceUnreadable`): untrusted too, since what it
+    /// would have said is unknown. Nil for an ID that is not a Keeper recording ID.
     public static func checked(recordingID id: String, audio: SavedAudio?, revision: String?, span: DateInterval?,
-                               version: String?) -> TranscriptSource? {
+                               version: String?, provenanceUnreadable: Bool = false) -> TranscriptSource? {
         guard let start = RecordingRange(recordingID: id) else { return nil }
         let unknown = TranscriptSource(range: start, endKnown: false, span: span, version: version, untrusted: true)
+        if provenanceUnreadable { return unknown }
         var lastFromRevision: UInt32?
         if let revision {
             let parts = revision.split(separator: ":", omittingEmptySubsequences: false)
