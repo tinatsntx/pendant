@@ -165,7 +165,7 @@ final class SyncEngine {
     /// Mirrors `diagnosticsStore.problem` on the main actor; updated when a background diagnostics write completes.
     private(set) var diagnosticsProblem: String?
     var canStartStorageTrial: Bool {
-        foreground && freeingAvailable && !storageTrialPassed && pendant != nil && !isBusy && !recoveryNeeded &&
+        foreground && freeingAvailable && !storageLockOutstanding && !storageTrialPassed && pendant != nil && !isBusy && !recoveryNeeded &&
             !storagePending && !exporting && protectedDataAvailable && canSync
     }
     var onArchiveNeedsScheduling: (@MainActor (KeeperArchive) -> Void)?
@@ -357,7 +357,14 @@ final class SyncEngine {
             // The unverified-batch hold, found by a new process: the deferred lock is written before anything else
             // touches the record, so a later process death cannot skip it, then applied (or the permit revoked).
             if let record = loaded.active, record.held, record.holdLocked != true {
-                try store.lockHold(record.id, reason: Self.holdReason("found when the journal was loaded"))
+                let reason = Self.holdReason("found when the journal was loaded")
+                do { try store.lockHold(record.id, reason: reason) }
+                catch {
+                    // The journal was read; only this write failed (such as a full disk). The lock is kept in memory,
+                    // storage freeing stays blocked and `settleHold` keeps the gate until the lock can be saved. The
+                    // validated record still drives the cleanup STOP, as without a hold.
+                    unappliedStorageLock = unappliedStorageLock ?? reason
+                }
             }
             applyPendingStorageLock()
             // Killed after a correlated OFF but before completion: the batch is known to be stopped. Until that
@@ -991,7 +998,7 @@ final class SyncEngine {
     }
 
     private func beginReconciliationIfReady() -> ReconciliationStart {
-        guard phase == .idle, activeFreeingJobs == 0, !maintainingStorage, storagePending, freeingAvailable, !recoveryNeeded, journalProblem == nil, archiveReady,
+        guard phase == .idle, activeFreeingJobs == 0, !maintainingStorage, storagePending, freeingAvailable, !storageLockOutstanding, !recoveryNeeded, journalProblem == nil, archiveReady,
               protectedDataAvailable, !exporting, let scope = freeing?.pendingScope,
               UUID(uuidString: scope.device) != nil else { return .unavailable }
         guard ownerRequestedReconciliation || !backoffPending else { return .unavailable }
@@ -1026,7 +1033,7 @@ final class SyncEngine {
     private func checkReservation(_ link: KeeperFreeingConnection, supervised: Bool = false) throws {
         try Task.checkCancellation()
         guard !maintainingStorage, reserved === link, link.generation == connection, target?.uuidString == link.scope.device,
-              !radioClosed, freeingAvailable, protectedDataAvailable, !suppressStorageWork,
+              !radioClosed, freeingAvailable, !storageLockOutstanding, protectedDataAvailable, !suppressStorageWork,
               !supervised || (foreground && trialRecorder == target) else { throw CancellationError() }
         if let error = link.failure { throw error }
     }
@@ -1113,26 +1120,40 @@ final class SyncEngine {
     }
 
     /// The unverified-batch hold (docs/keeper-downloads-on-recovery.md). A record still held when it is found by a new
-    /// process, cleared by OFF (unless this process's own clean replay is queued for release) or retired, locks storage freeing:
-    /// first the deferred lock and the record's mark in one journal write, then the coordinator's record or, with no
-    /// coordinator, the permit's removal. Only then may the gate clear or the record retire.
-    /// Only the gate clear may wait for this process's pending release: retirement never does. A lock found with no
-    /// coordinator that reached neither the journal nor the permit is applied first. Throws, leaving the gate and the
-    /// record as they are, when a lock cannot be written or applied.
+    /// process, cleared by OFF (unless this process's own clean replay is queued for release) or retired, locks storage
+    /// freeing: the deferred lock and the record's mark in one journal write. Only then may the gate clear or the record
+    /// retire. Only the gate clear may wait for this process's pending release: retirement never does.
+    /// The gate guards capture and ACK; the lock guards storage freeing. So the gate needs the lock to be durable, not
+    /// applied: a lock that reached neither the journal, a coordinator nor the permit is made durable first, and this
+    /// throws, leaving the gate and the record as they are, only when that or the hold's write fails. Applying the lock
+    /// (the coordinator's record or the permit's removal) may fail without holding the gate: the lock then stays
+    /// pending, and storage freeing blocked, until a coordinator records it.
     private func settleHold(_ record: SyncRecord, _ event: String, releaseQueued: Bool = false) throws {
-        if let detail = unappliedStorageLock {
-            do { try store.deferStorageLock(detail) } catch { try revokeOwnerPermit() }
-            unappliedStorageLock = nil
-            try enforcePendingStorageLock()
-        }
-        let releasing = holdRelease.map { $0.id == record.id && $0.failure == nil } ?? false
+        try persistUnappliedStorageLock()
+        // Only a release already queued behind its archive work may be waited for; one still awaiting a message is not.
+        let releasing = holdRelease.map { $0.id == record.id && $0.queued && $0.failure == nil } ?? false
         if record.held, !(releaseQueued && releasing), record.holdLocked != true {
             try store.lockHold(record.id, reason: Self.holdReason(event))
             suppressStorageWork = true
             sawUnresolvedFragment = true
         }
-        // Any deferred lock, the hold's or an anomaly's, applies before the gate clears or the record retires.
-        try enforcePendingStorageLock()
+        applyPendingStorageLock()
+    }
+
+    /// A storage-freeing lock is waiting: in the journal for a coordinator to record, or only in memory. Nothing frees
+    /// storage until it is recorded.
+    private var storageLockOutstanding: Bool { journal.storageLockPending != nil || unappliedStorageLock != nil }
+
+    /// A lock kept only in memory is made durable: recorded by a coordinator, written to the journal or, failing both,
+    /// the owner permit removed. Throws, keeping it in memory, when none of these worked.
+    private func persistUnappliedStorageLock() throws {
+        guard let detail = unappliedStorageLock else { return }
+        if let freeing, (try? freeing.reportAnomaly(detail)) != nil {
+            refreshFreeingState()
+        } else {
+            do { try store.deferStorageLock(detail) } catch { try revokeOwnerPermit() }
+        }
+        unappliedStorageLock = nil
     }
 
     static func holdReason(_ event: String) -> String {
@@ -1141,8 +1162,9 @@ final class SyncEngine {
 
     /// The journal's deferred storage-freeing lock is enforced when a coordinator has recorded it (it is then removed)
     /// or, with no coordinator, when the owner permit is gone (it is kept for the coordinator installed next). Throws
-    /// when neither happened.
+    /// when neither happened; the lock then stays pending. A lock kept only in memory is made durable first.
     private func enforcePendingStorageLock() throws {
+        try persistUnappliedStorageLock()
         guard let reason = journal.storageLockPending else { return }
         if let freeing {
             do {
@@ -1181,7 +1203,7 @@ final class SyncEngine {
     }
 
     /// A record whose batch was confirmed off but not yet retired: the process ended first, or its hold's lock could
-    /// not be applied yet. Retired only through `commit`, which settles the hold first; retried at launch, when a
+    /// not be saved yet. Retired only through `commit`, which settles the hold first; retried at launch, when a
     /// coordinator is installed and before every attempt, so it never blocks syncing for good.
     @discardableResult
     private func retireStoppedRecord() -> Bool {
@@ -2094,7 +2116,8 @@ final class SyncEngine {
             let confirmed = mayPersistBatchTraffic
             // Before any other condition, so an earlier disqualification never skips it.
             let resolved = fragmentsResolved(at: "the stop status")
-            if let witness = batch, confirmed, resolved, freeingAvailable, protectedDataAvailable, !suppressStorageWork {
+            if let witness = batch, confirmed, resolved, freeingAvailable, !storageLockOutstanding, protectedDataAvailable,
+               !suppressStorageWork {
                 do {
                     let stop = try StorageFreeingStatus(payload: data, scope: witness.scope, connection: connection, requestID: request)
                     try batch?.finish(stop)

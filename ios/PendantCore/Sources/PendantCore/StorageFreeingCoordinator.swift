@@ -138,7 +138,11 @@ public final class StorageFreeingCoordinator {
         let path = directory.appending(path: "state.json")
         state = try LocalFiles.exists(path)
             ? JSONDecoder().decode(Record.self, from: local.read(path)).read(State.self) : State()
-        armed = try LocalFiles.exists(armFile) && local.read(armFile) == Self.armBytes
+        // Anything but the regular file this app writes leaves storage freeing locked; the coordinator still opens, so
+        // it can record a lock and set the entry aside.
+        armed = try LocalFiles.exists(armFile)
+            && FileManager.default.attributesOfItem(atPath: armFile.path)[.type] as? FileAttributeType == .typeRegular
+            && local.read(armFile) == Self.armBytes
         if !armed, state.qualified != nil {
             state.qualified = nil
             state.message = "Storage freeing is locked. Run the first storage-free trial again."
@@ -160,7 +164,7 @@ public final class StorageFreeingCoordinator {
     }
 
     /// The same, from the archive's root directory, so a caller can fail closed before the archive has opened (a cold
-    /// launch). The permit must be a regular file reached without a symbolic link.
+    /// launch). A regular file is unlinked; any other entry under the permit's name is renamed aside, never deleted.
     public nonisolated static func revokePermit(in archiveRoot: URL) throws {
         let directory = archiveRoot.appending(path: "storage-freeing")
         try LocalFiles.checkPath(directory)
@@ -171,13 +175,21 @@ public final class StorageFreeingCoordinator {
     private nonisolated static func removePermit(in directory: URL) throws {
         let permit = directory.appending(path: permitName)
         if try LocalFiles.exists(permit) {
-            try LocalFiles.checkPath(permit)
-            guard try FileManager.default.attributesOfItem(atPath: permit.path)[.type] as? FileAttributeType == .typeRegular
-            else { throw StorageFreeingError.damagedJournal }
-            // `unlink` removes only that one name: a directory swapped in after the check fails instead of being
-            // removed recursively, and a symlink is removed itself, never its target.
-            guard unlink(permit.path) == 0 || errno == ENOENT else {
-                throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+            try LocalFiles.checkPath(directory)
+            // `attributesOfItem` does not follow a final symbolic link.
+            if try FileManager.default.attributesOfItem(atPath: permit.path)[.type] as? FileAttributeType == .typeRegular {
+                // `unlink` removes only that one name: a directory swapped in after the check fails instead of being
+                // removed recursively, and a symlink is removed itself, never its target.
+                guard unlink(permit.path) == 0 || errno == ENOENT else {
+                    throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+                }
+            } else {
+                // Not a permit this app wrote (a directory, a symbolic link or anything else): set aside under a
+                // name no reader uses, in the same directory, so nothing in it is deleted and the name is free.
+                let aside = directory.appending(path: "\(permitName).quarantine-\(UUID().uuidString)")
+                guard rename(permit.path, aside.path) == 0 || errno == ENOENT else {
+                    throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+                }
             }
         }
         try LocalFiles.syncDirectory(directory)

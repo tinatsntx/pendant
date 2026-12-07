@@ -545,10 +545,31 @@ final class PhoneStorageTests: XCTestCase, @unchecked Sendable {
         try StorageFreeingCoordinator.revokePermit(in: directory.appending(path: "archive"))
         XCTAssertFalse(FileManager.default.fileExists(atPath: revived.path))
         XCTAssertNoThrow(try StorageFreeingCoordinator.revokePermit(in: directory.appending(path: "archive")))
-        // A directory where the permit should be is refused, never removed.
+        // A directory where the permit should be leaves a coordinator locked but openable. Revoking renames it aside in
+        // the same directory, never deleting what it holds; a symbolic link is set aside itself, its target untouched.
+        let freeingDirectory = directory.appending(path: "archive/storage-freeing")
+        func quarantined() throws -> [String] {
+            try FileManager.default.contentsOfDirectory(atPath: freeingDirectory.path)
+                .filter { $0.hasPrefix("owner-trial.permit.quarantine-") }.sorted()
+        }
         try FileManager.default.createDirectory(at: revived, withIntermediateDirectories: false)
-        XCTAssertThrowsError(try StorageFreeingCoordinator.revokePermit(in: directory.appending(path: "archive")))
-        try FileManager.default.removeItem(at: revived)
+        try Data("owner-trial-v1".utf8).write(to: revived.appending(path: "kept"))
+        do {
+            let locked = try PhoneRig(directory: directory, load: true)
+            XCTAssertFalse(locked.coordinator.qualified(for: locked.scope))
+        }
+        XCTAssertNoThrow(try StorageFreeingCoordinator.revokePermit(in: directory.appending(path: "archive")))
+        XCTAssertFalse(try LocalFiles.exists(revived))
+        let aside = try quarantined()
+        XCTAssertEqual(aside.count, 1)
+        XCTAssertEqual(try Data(contentsOf: freeingDirectory.appending(path: "\(aside[0])/kept")), Data("owner-trial-v1".utf8))
+        let target = directory.appending(path: "elsewhere")
+        try Data("owner-trial-v1".utf8).write(to: target)
+        try FileManager.default.createSymbolicLink(at: revived, withDestinationURL: target)
+        XCTAssertNoThrow(try StorageFreeingCoordinator.revokePermit(in: directory.appending(path: "archive")))
+        XCTAssertFalse(try LocalFiles.exists(revived))
+        XCTAssertEqual(try quarantined().count, 2)
+        XCTAssertEqual(try Data(contentsOf: target), Data("owner-trial-v1".utf8))
         let reopened = try PhoneRig(directory: directory, load: true)
         XCTAssertFalse(reopened.coordinator.qualified(for: reopened.scope))
         XCTAssertFalse(reopened.coordinator.automaticEnabled(for: reopened.scope))
