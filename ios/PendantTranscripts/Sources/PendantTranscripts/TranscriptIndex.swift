@@ -113,13 +113,6 @@ struct TranscriptIndex {
         return revisions
     }
 
-    /// Every recording the index holds, with or without a source revision.
-    func recordingIDs() throws -> Set<String> {
-        var result: Set<String> = []
-        try db.query("SELECT id FROM recordings") { result.insert(SQLiteDatabase.text($0, 0)) }
-        return result
-    }
-
     func recordings(for day: String) throws -> [String] {
         var result: [String] = []
         try db.query("SELECT recording_id FROM transcript_days WHERE day = ?", [day]) {

@@ -5,7 +5,6 @@ public struct AutoTranscriptionStatusView: View {
     private let store: TranscriptStore
     @State private var status: AutoTranscriptionStatus?
     @State private var problem: String?
-    @State private var damaged = false
 
     public init(store: TranscriptStore) { self.store = store }
 
@@ -22,8 +21,8 @@ public struct AutoTranscriptionStatusView: View {
                 if let failure = status.lastFailure {
                     Label(failure, systemImage: "exclamationmark.circle")
                 }
-                if damaged {
-                    Label(TranscriptDamage.message, systemImage: "exclamationmark.triangle")
+                if status.damagedRecordIDs?.isEmpty == false {
+                    Label(AutoTranscriptionStatus.damagedRecordsMessage, systemImage: "exclamationmark.triangle")
                 }
             } else {
                 ProgressView("Loading transcription status")
@@ -33,10 +32,8 @@ public struct AutoTranscriptionStatusView: View {
             for await _ in await store.updates() {
                 do {
                     let result = try await store.autoTranscriptionStatus()
-                    let rebuildFound = await !store.damagedRecordFiles.isEmpty
                     try Task.checkCancellation()
                     status = result
-                    damaged = rebuildFound || result.damagedRecordIDs?.isEmpty == false
                     problem = nil
                 } catch {
                     if Task.isCancelled { return }

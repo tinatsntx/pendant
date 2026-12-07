@@ -83,11 +83,12 @@ public struct AutoTranscriptionStatus: Codable, Equatable, Sendable {
     public internal(set) var lastRun: Date?
     public internal(set) var engineUnavailableReason: String?
     public internal(set) var lastFailure: String?
-    /// Damaged saved transcript records the last run found: recordings it skipped because their own
-    /// record is damaged, and records on a day it would have rewritten (by recording ID where the index
-    /// knows it, otherwise by file name). Automatic transcription never replaces one or rewrites such a
-    /// day; their JSON, Markdown and summaries are kept as they are.
+    /// Recordings the last run skipped because their saved transcript file is damaged. Automatic
+    /// transcription never replaces one; it is reported, not retried.
     public internal(set) var damagedRecordIDs: [String]?
+
+    /// What Keeper tells the owner while `damagedRecordIDs` names any recording.
+    public static let damagedRecordsMessage = "A transcript file is damaged, so Keeper left all transcripts as they were. Search and Today may not work until it's fixed."
 }
 
 public enum TranscriptionWorkError: Error { case deadlineReached, alreadyRunning }
@@ -246,17 +247,12 @@ public actor AutoTranscriptionQueue {
                     guard transcript.recordingID == recording.id, transcript.recordingStart == recording.source.start else {
                         throw CocoaError(.coderInvalidValue)
                     }
-                    // Done for this run either way: saved, a fuller or newer transcript kept, or damage
-                    // found (never written over automatically) and reported.
+                    // Done for this run either way: saved, a fuller or newer transcript kept, or the saved
+                    // record found damaged (never replaced automatically) and reported. Any other error
+                    // is `main`'s: counted as a failed attempt below.
                     switch try await store.saveAutomatically(transcript, recording: recording, replacing: previous) {
-                    case .damaged(let records) where records.contains(recording.id):
+                    case .damaged:
                         skip(recording.id, asDamaged: &damaged, status: &status, lastAttempt: lastAttempt)
-                    case .damaged(let records):
-                        // Another record on a day this one would rewrite is damaged: reported, and the
-                        // attempt stays charged, so it is not transcribed again on every run.
-                        damaged.formUnion(records)
-                        status.damagedRecordIDs = damaged.sorted()
-                        if !lastAttempt { status.queuedCount -= 1 }
                     case .saved, .kept:
                         status.attempts?[recording.id] = nil
                         if !lastAttempt { status.queuedCount -= 1 }
