@@ -1561,6 +1561,33 @@ final class KeeperAutoTranscriptionTests: XCTestCase, @unchecked Sendable {
         } catch Failure.work {}
         XCTAssertEqual(requests, 1)
     }
+
+    /// Review of PR #28, round 14, finding 5: while locked, a scan that read every page feeds the run as
+    /// on `main`, which finishes its work and asks for no further wake; only a locked scan with a page
+    /// it could not read is refused, and that run asks again, as on `main`.
+    func testALockedScanThatReadEveryPageFinishesWithoutAnotherWake() async throws {
+        XCTAssertTrue(KeeperTranscriptionScan.mayTranscribe(locked: true, unreadablePage: false))
+        XCTAssertTrue(KeeperTranscriptionScan.mayTranscribe(locked: false, unreadablePage: true))
+        XCTAssertTrue(KeeperTranscriptionScan.mayTranscribe(locked: false, unreadablePage: false))
+        XCTAssertFalse(KeeperTranscriptionScan.mayTranscribe(locked: true, unreadablePage: true))
+        for unreadablePage in [false, true] {
+            var queued = 1
+            var requests = 0
+            do {
+                try await KeeperChargingRun.perform(work: {
+                    guard KeeperTranscriptionScan.mayTranscribe(locked: true, unreadablePage: unreadablePage) else {
+                        throw CocoaError(.fileReadNoPermission)
+                    }
+                    queued = 0
+                }, needsCharging: { queued > 0 }, request: { requests += 1 })
+                XCTAssertFalse(unreadablePage)
+            } catch {
+                XCTAssertTrue(unreadablePage)
+            }
+            XCTAssertEqual(queued, unreadablePage ? 1 : 0)
+            XCTAssertEqual(requests, unreadablePage ? 1 : 0)
+        }
+    }
 }
 
 @MainActor

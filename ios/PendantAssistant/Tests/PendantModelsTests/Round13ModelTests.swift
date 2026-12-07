@@ -4,6 +4,8 @@ import Testing
 
 // Round 13 review of PR #28 (Codex finding 1): a transcript whose saved provenance is there but cannot be
 // read still reads, as on `main`, but nothing it would have said can be relied on, so it never leaves.
+// Round 14 (finding 3): the same for a saved transcript that names another recording than the one it
+// was read under; Keeper passes `untrusted` for both (`KeeperTranscriptSources.source`).
 // Synthetic data only.
 
 @Test func unreadableProvenanceIsUntrustedAndNeverLeaves() async throws {
@@ -15,11 +17,11 @@ import Testing
     // The same provenance, or none, with a field that could not be read: untrusted either way.
     for saved: TranscriptSource.SavedAudio? in [audio, nil] {
         let unreadable = try #require(TranscriptSource.checked(recordingID: id, audio: saved, revision: "10:12:3", span: nil,
-                                                               version: "v", provenanceUnreadable: true))
+                                                               version: "v", untrusted: true))
         #expect(unreadable.untrusted && !unreadable.endKnown)
     }
     let unreadable = try #require(TranscriptSource.checked(recordingID: id, audio: nil, revision: nil, span: nil,
-                                                           version: "v", provenanceUnreadable: true))
+                                                           version: "v", untrusted: true))
 
     // Private with no marks at all, judged from a snapshot or looked up; the sound one may leave.
     let support = FileManager.default.temporaryDirectory.appending(path: "round13-\(UUID().uuidString)", directoryHint: .isDirectory)

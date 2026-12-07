@@ -20,12 +20,14 @@ enum KeeperTranscripts {
         (try? SyncJournalStore.defaultDirectory())?.appending(path: "Transcript Library", directoryHint: .isDirectory)
     }
 
-    /// The store for `directory`, opened once. `prepare` runs before the first open only.
-    static func store(at directory: URL, prepare: () throws -> Void) throws -> TranscriptStore {
+    /// The store for `directory`, opened once. Whoever opens it first, the folder is prepared with
+    /// `completeUnlessOpen` protection before the store creates anything in it, as `main`'s media open
+    /// did (`prepare`).
+    static func store(at directory: URL) throws -> TranscriptStore {
         try lock.withLock { () throws -> TranscriptStore in
             let path = directory.standardizedFileURL.path
             if let opened, opened.path == path { return opened.store }
-            try prepare()
+            try prepare(directory)
             // Every transcript save advances the privacy epoch at the write itself.
             let store = try TranscriptStore(directory: directory, timeZone: .current,
                                             privacyChanged: { PrivacyEpoch.shared.advance() })
@@ -39,7 +41,20 @@ enum KeeperTranscripts {
     static func existingStore() throws -> TranscriptStore? {
         if let current = lock.withLock({ opened?.store }) { return current }
         guard let directory, FileManager.default.fileExists(atPath: directory.path) else { return nil }
-        return try store(at: directory, prepare: {})
+        return try store(at: directory)
+    }
+
+    /// The zone the store names days in: the open store's, or the iPhone's, which is the zone it opens
+    /// in. Opens nothing.
+    static func timeZone() async -> TimeZone {
+        guard let store = lock.withLock({ opened?.store }) else { return .current }
+        return await store.timeZone
+    }
+
+    private static func prepare(_ directory: URL) throws {
+        try SyncJournalStore.prepare(directory, policy: IPhoneFilePolicy())
+        try FileManager.default.setAttributes([.protectionKey: FileProtectionType.completeUnlessOpen],
+                                              ofItemAtPath: directory.path)
     }
 }
 
@@ -54,22 +69,24 @@ struct KeeperTranscriptSources: TranscriptSourceReader {
         var result: [String: TranscriptSource] = [:]
         for id in recordingIDs {
             guard let snapshot = try? await store.snapshot(for: id) else { continue }
-            if let source = Self.source(of: snapshot) { result[id] = source }
+            if let source = Self.source(of: snapshot, id: id) { result[id] = source }
         }
         return result
     }
 
-    /// A snapshot's source, with its version. Contradictory or unreadable provenance is untrusted and
-    /// never leaves.
-    static func source(of snapshot: TranscriptSnapshot) -> TranscriptSource? {
+    /// A snapshot's source, with its version, for the recording `id` it was read under. Contradictory or
+    /// unreadable provenance, or a saved transcript that names another recording, is untrusted and never
+    /// leaves.
+    static func source(of snapshot: TranscriptSnapshot, id: String) -> TranscriptSource? {
         let transcript = snapshot.transcript
         let audio = transcript.sourceAudio.map {
             TranscriptSource.SavedAudio(device: $0.device, session: $0.session, epoch: $0.epoch, firstPage: $0.firstPage,
                                         firstPacket: $0.firstPacket, lastPage: $0.lastPage, endPacket: $0.endPacket)
         }
-        return TranscriptSource.checked(recordingID: transcript.recordingID, audio: audio,
+        return TranscriptSource.checked(recordingID: id, audio: audio,
                                         revision: transcript.sourceRevision?.revision, span: transcript.coveredSpan,
-                                        version: snapshot.version, provenanceUnreadable: transcript.provenanceUnreadable)
+                                        version: snapshot.version,
+                                        untrusted: transcript.provenanceUnreadable || transcript.recordingID != id)
     }
 }
 
@@ -102,7 +119,7 @@ struct KeeperTranscriptReader: TranscriptReading {
         // Each recording's segments by start offset, built once, so a day is linear in its passages.
         var segmentsByOffset: [String: [TimeInterval: TranscriptSegment]] = [:]
         for (id, snapshot) in read.transcripts {
-            sources[id] = KeeperTranscriptSources.source(of: snapshot)
+            sources[id] = KeeperTranscriptSources.source(of: snapshot, id: id)
             segmentsByOffset[id] = Dictionary(snapshot.transcript.segments.map { ($0.startOffset, $0) },
                                               uniquingKeysWith: { first, _ in first })
         }
@@ -129,7 +146,8 @@ struct KeeperTranscriptReader: TranscriptReading {
     /// old offsets with new text. A match across segments brings each of them.
     func searchMatches(_ phrase: String, limit: Int) async throws -> [[HandoffPassage]] {
         try await store.searchMatches(phrase, limit: limit).map { match in
-            let source = KeeperTranscriptSources.source(of: TranscriptSnapshot(transcript: match.transcript, version: match.version))
+            let source = KeeperTranscriptSources.source(of: TranscriptSnapshot(transcript: match.transcript, version: match.version),
+                                                        id: match.recordingID)
             return match.segments.map { Self.passage($0, in: match.transcript, source: source) }
         }
     }
@@ -137,7 +155,7 @@ struct KeeperTranscriptReader: TranscriptReading {
     /// Every passage of one recording, with the snapshot it was read from.
     func passages(ofRecording id: String) async throws -> [HandoffPassage] {
         guard let snapshot = try await store.snapshot(for: id) else { return [] }
-        let source = KeeperTranscriptSources.source(of: snapshot)
+        let source = KeeperTranscriptSources.source(of: snapshot, id: id)
         return snapshot.transcript.segments.map { Self.passage($0, in: snapshot.transcript, source: source) }
     }
 

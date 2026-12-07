@@ -51,7 +51,7 @@ final class KeeperMedia: ArchiveConsumer {
     func openTranscriptStore() throws -> TranscriptStore {
         if let transcripts { return transcripts }
         // One store per process, shared with the Shortcuts actions and the Private marks.
-        let store = try KeeperTranscripts.store(at: transcriptDirectory) { try Self.prepare(transcriptDirectory) }
+        let store = try KeeperTranscripts.store(at: transcriptDirectory)
         transcripts = store
         return store
     }

@@ -3,6 +3,9 @@ import Foundation
 /// One search match with the transcript it is in and the segments it covers, read together
 /// (`TranscriptStore.searchMatches`).
 public struct TranscriptSearchMatch: Sendable {
+    /// The recording the match was found under, which the saved transcript should name too
+    /// (`transcript.recordingID`). Keeper treats a transcript that names another as untrusted.
+    public let recordingID: String
     public let transcript: Transcript
     public let segments: [TranscriptSegment]
     /// The version of the saved transcript the segments were read from (`TranscriptSnapshot.version`).

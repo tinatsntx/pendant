@@ -17,6 +17,17 @@ enum KeeperChargingRun {
     }
 }
 
+/// Whether automatic transcription may use a scan the privacy index did not accept because the iPhone
+/// was locked, or locked or unlocked, while it ran. `main`'s rule, unchanged: refused only while locked
+/// with a page the scan could not read, since closed, protected pages can look like a shorter recording.
+/// Such a scan never updates the lists or the privacy index; while locked with every page read, the
+/// run goes on as on `main`, so it never asks for another charging wake just for being locked.
+enum KeeperTranscriptionScan {
+    static func mayTranscribe(locked: Bool, unreadablePage: Bool) -> Bool {
+        !(locked && unreadablePage)
+    }
+}
+
 #if !SWIFT_PACKAGE
 import PendantAudio
 import PendantTranscripts
@@ -82,10 +93,9 @@ final class KeeperAutoTranscription {
 
     /// A snapshot from an accepted scan (`KeeperMedia.beginScan`): this scan's, or, when a newer scan got
     /// there first, the newer accepted one. Nil, without an error, when the archive changed while it
-    /// ran and no newer scan has been accepted yet (the change schedules one). A rejected scan throws,
-    /// so it changes neither the lists nor the transcription queue: closed, protected pages read while
-    /// the iPhone is locked can look like a shorter recording, which must never be transcribed over a
-    /// complete transcript.
+    /// ran and no newer scan has been accepted yet (the change schedules one). A scan rejected for the
+    /// lock changes neither the lists nor the privacy index, and feeds transcription under `main`'s rule
+    /// (`KeeperTranscriptionScan`): it throws only while locked with a page it could not read.
     private func refresh() async throws -> RecordingIndex.Snapshot? {
         let index = media.index
         // Numbered before it reads, so an older scan never publishes over a newer one, and a failed scan
@@ -105,7 +115,13 @@ final class KeeperAutoTranscription {
         switch finish(snapshot) {
         case .accepted: return snapshot
         case .superseded(let newer): return newer
-        case .rejected: throw CocoaError(.fileReadNoPermission)
+        case .rejected:
+            let locked = !UIApplication.shared.isProtectedDataAvailable
+            let unreadablePage = snapshot.issues.contains { $0.reason == .unreadablePage }
+            guard KeeperTranscriptionScan.mayTranscribe(locked: locked, unreadablePage: unreadablePage) else {
+                throw CocoaError(.fileReadNoPermission)
+            }
+            return snapshot
         }
     }
 

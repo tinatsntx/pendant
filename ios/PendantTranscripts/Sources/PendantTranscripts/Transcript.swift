@@ -21,18 +21,27 @@ public struct Transcript: Codable, Equatable, Sendable {
     /// every transcript of a recording; older transcripts have none, and `knownSourceAudio` then reads
     /// what it can from the recording ID and `sourceRevision`.
     public internal(set) var sourceAudio: TranscriptAudioRange?
-    /// True when a saved `wallClockBounds` or `sourceAudio` is there but cannot be read. The transcript
-    /// still reads, as on `main`, which ignores both fields; its provenance is untrusted, so Keeper never
-    /// lets it leave (`TranscriptSource.checked`). Never saved.
+    /// True when a saved `wallClockBounds` or `sourceAudio` is there but cannot be read or could not be
+    /// checked first (`provenanceChecked`), or bounds that are not finite or end before they start. The transcript still reads, as on `main`, which ignores
+    /// both fields; its provenance is untrusted, so Keeper never lets it leave
+    /// (`TranscriptSource.checked`). Never saved, and `TranscriptStore.save` refuses a transcript that
+    /// has it, so saving one again never clears it.
     public private(set) var provenanceUnreadable = false
 
     private enum CodingKeys: String, CodingKey {
         case recordingID, recordingStart, segments, engine, localeIdentifier, sourceRevision, wallClockBounds, sourceAudio
     }
 
+    /// Set by `TranscriptStore` only once `JSONSerialization` has read the same bytes, so the objects
+    /// inside them hold no control character or invalid UTF-8.
+    static let provenanceChecked = CodingUserInfoKey(rawValue: "PendantTranscripts.provenanceChecked")!
+
     /// Decodes `main`'s fields exactly as `main` does. `wallClockBounds` and `sourceAudio`, which `main`
     /// does not have, never stop a read: one that is there but cannot be read is left out and marks
-    /// the provenance unreadable.
+    /// the provenance unreadable. They are entered only when the decoder carries `provenanceChecked`:
+    /// a key inside them with a control character or invalid UTF-8 traps the decoder (Swift 6.0,
+    /// iOS 18) where no `catch` can stop it, and `main`, which never enters them, reads such a file.
+    /// Without the check, either field being there marks the provenance unreadable.
     public init(from decoder: any Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         recordingID = try container.decode(String.self, forKey: .recordingID)
@@ -41,8 +50,20 @@ public struct Transcript: Codable, Equatable, Sendable {
         engine = try container.decode(Engine.self, forKey: .engine)
         localeIdentifier = try container.decode(String.self, forKey: .localeIdentifier)
         sourceRevision = try container.decodeIfPresent(RecordingRevision.self, forKey: .sourceRevision)
+        guard decoder.userInfo[Self.provenanceChecked] as? Bool == true else {
+            if container.contains(.wallClockBounds) || container.contains(.sourceAudio) { provenanceUnreadable = true }
+            return
+        }
         do {
-            wallClockBounds = try container.decodeIfPresent(DateInterval.self, forKey: .wallClockBounds)
+            if let bounds = try container.decodeIfPresent(SavedBounds.self, forKey: .wallClockBounds) {
+                let end = bounds.start.addingTimeInterval(bounds.duration)
+                if bounds.start.timeIntervalSinceReferenceDate.isFinite, bounds.duration.isFinite, bounds.duration >= 0,
+                   end.timeIntervalSinceReferenceDate.isFinite {
+                    wallClockBounds = DateInterval(start: bounds.start, duration: bounds.duration)
+                } else {
+                    provenanceUnreadable = true
+                }
+            }
         } catch {
             provenanceUnreadable = true
         }
@@ -51,6 +72,12 @@ public struct Transcript: Codable, Equatable, Sendable {
         } catch {
             provenanceUnreadable = true
         }
+    }
+
+    /// `wallClockBounds` as `DateInterval` saves it, read without trusting it.
+    private struct SavedBounds: Decodable {
+        let start: Date
+        let duration: TimeInterval
     }
 
     public init(
@@ -126,6 +153,7 @@ public struct Transcript: Codable, Equatable, Sendable {
     /// says where the audio ends. Keeper's privacy check also checks saved audio against the ID and the
     /// revision (`TranscriptSource.checked` in PendantModels), and treats a contradiction as unknown.
     public var knownSourceAudio: TranscriptAudioRange? {
+        if provenanceUnreadable { return nil }
         if let sourceAudio { return sourceAudio }
         let id = recordingID.split(separator: ":", omittingEmptySubsequences: false)
         guard id.count == 5, let session = UInt32(id[1]), let firstPage = UInt32(id[3]), let firstPacket = UInt32(id[4]),

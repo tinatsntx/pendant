@@ -596,8 +596,7 @@ private func file(containing text: String, in directory: URL) throws -> URL {
 
 /// Round 7, Codex blocker 3: the commit rule is in the store, so a manual Transcribe (`store.save`)
 /// from a scan that could not read some of the saved transcript's pages is refused with a reason, and
-/// the fuller transcript stays. A clean read of a genuinely shorter recording may replace it, and the
-/// fuller file is kept.
+/// the fuller transcript stays. A clean read of a genuinely shorter recording replaces it, as on `main`.
 @Test func aManualSaveNeverOverwritesAFullerTranscriptFromAnIncompleteRead() async throws {
     let directory = try temporaryDirectory()
     defer { try? FileManager.default.removeItem(at: directory) }
@@ -616,21 +615,17 @@ private func file(containing text: String, in directory: URL) throws -> URL {
     #expect(TranscriptSaveRefusal.fullerTranscriptKept.localizedDescription
         == "Some of this recording can't be read right now, so Keeper kept the fuller transcript.")
     #expect(try await store.transcript(for: id)?.segments.first?.text == "Complete synthetic words.")
-    #expect(try await store.replacedTranscripts().isEmpty)
-    // A problem only outside the saved range: a confirmed regrouping. Saved, and the fuller file kept.
+    // A problem only outside the saved range: a confirmed regrouping, saved as on `main`.
     try await store.save(words(id, "Regrouped.", at: start), sourceRevision: shorter, wallClockAt: nil, unreadablePages: [30...31])
     #expect(try await store.transcript(for: id)?.segments.first?.text == "Regrouped.")
-    let kept = try await store.replacedTranscripts()
-    #expect(kept.count == 1)
-    #expect(try String(contentsOf: kept[0], encoding: .utf8).contains("Complete synthetic words."))
-    // A longer or equal read replaces without keeping anything.
+    // A longer or equal read replaces it too.
     try await store.save(words(id, "Grown.", at: start), sourceRevision: full, wallClockAt: nil, unreadablePages: nil)
-    #expect(try await store.replacedTranscripts().count == 1)
+    #expect(try await store.transcript(for: id)?.segments.first?.text == "Grown.")
 }
 
 /// Round 7, Codex major 4 and Gemini G3: a malformed saved revision never blocks transcribing again;
-/// an incomplete read keeps the old transcript; a confirmed regrouping is queued and replaces it,
-/// keeping the fuller file.
+/// an incomplete read keeps the old transcript; a confirmed regrouping is queued and replaces it, as on
+/// `main`.
 @Test func onlyAnIncompleteReadKeepsTheFullerTranscript() async throws {
     let directory = try temporaryDirectory()
     defer { try? FileManager.default.removeItem(at: directory) }
@@ -654,19 +649,26 @@ private func file(containing text: String, in directory: URL) throws -> URL {
     #expect(try await queue.pending(in: [regrouped]).map(\.id) == [id])
     try await queue.run([regrouped], deadline: Date().addingTimeInterval(30)) { _ in URL(fileURLWithPath: "/synthetic.wav") }
     #expect(try await store.transcript(for: id)?.segments.first?.text == "Shorter synthetic words.")
-    let kept = try await store.replacedTranscripts()
-    // Only the fuller transcript is kept: the malformed revision named no pages, so the complete one
-    // that replaced it was not from fewer.
-    #expect(kept.count == 1)
-    #expect(try kept.map { try String(contentsOf: $0, encoding: .utf8) }.contains { $0.contains("Complete synthetic words.") })
     #expect(try await store.autoTranscriptionStatus().queuedCount == 0)
 }
 
-/// Round 12, Codex finding 4: the copy of the fuller transcript is a confirmed regrouping's first
-/// write. When it cannot be made (a file stands where the `replaced` folder goes), the save throws
-/// before anything else is written: the record, exports, search index and projection stamp are all as
-/// they were, and the store still works.
-@Test func aFailedCopyOfTheFullerTranscriptWritesNothing() async throws {
+/// Every file under `directory`, by relative path, with its bytes.
+private func everything(in directory: URL) throws -> [String: Data] {
+    var result: [String: Data] = [:]
+    for path in FileManager.default.subpaths(atPath: directory.path) ?? [] {
+        var isDirectory: ObjCBool = false
+        let url = directory.appending(path: path)
+        guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory), !isDirectory.boolValue else { continue }
+        result[path] = try Data(contentsOf: url)
+    }
+    return result
+}
+
+/// Round 14, Codex finding 1: the refusal of a transcript from an incomplete read only reads, so it
+/// writes nothing at all, the projection stamp and search index included. A confirmed regrouping then
+/// writes exactly the files `main` writes, with no backup copy, so it never needs more space than
+/// `main` does.
+@Test func aRefusedSaveWritesNothingAndARegroupingWritesAsOnMain() async throws {
     let directory = try temporaryDirectory()
     defer { try? FileManager.default.removeItem(at: directory) }
     let store = try TranscriptStore(directory: directory, timeZone: .gmt)
@@ -675,29 +677,21 @@ private func file(containing text: String, in directory: URL) throws -> URL {
     try await store.save(words(id, "Complete synthetic words.", at: start),
                          sourceRevision: RecordingRevision(start: start, duration: 60, revision: "10:20:11"), wallClockAt: nil)
     try await store.save(words("dev:1:e1:30:0", "Kestrel synthetic words.", at: start.addingTimeInterval(600)))
-    try Data("not a folder".utf8).write(to: directory.appending(path: "replaced"))
-    func everything() throws -> [String: Data] {
-        var result: [String: Data] = [:]
-        for path in FileManager.default.subpaths(atPath: directory.path) ?? [] {
-            var isDirectory: ObjCBool = false
-            let url = directory.appending(path: path)
-            guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory), !isDirectory.boolValue else { continue }
-            result[path] = try Data(contentsOf: url)
-        }
-        return result
-    }
-    let before = try everything()
+    let before = try everything(in: directory)
     #expect(before[".transcript-projections"] != nil)
     let shorter = RecordingRevision(start: start, duration: 30, revision: "10:15:6")
-    await #expect(throws: (any Error).self) {
-        try await store.save(words(id, "Regrouped.", at: start), sourceRevision: shorter, wallClockAt: nil, unreadablePages: [])
+    await #expect(throws: TranscriptSaveRefusal.fullerTranscriptKept) {
+        try await store.save(words(id, "Partial.", at: start), sourceRevision: shorter, wallClockAt: nil, unreadablePages: [16...16])
     }
-    #expect(try everything() == before)
-    #expect(try await store.transcript(for: id)?.segments.first?.text == "Complete synthetic words.")
-    #expect(try await store.search("Kestrel").map(\.recordingID) == ["dev:1:e1:30:0"])
+    #expect(try everything(in: directory) == before)
+    try await store.save(words(id, "Regrouped.", at: start), sourceRevision: shorter, wallClockAt: nil, unreadablePages: [])
+    let after = try everything(in: directory)
+    #expect(Set(after.keys) == Set(before.keys))
+    #expect(!after.keys.contains { $0.contains("replaced") })
+    #expect(try await store.transcript(for: id)?.segments.first?.text == "Regrouped.")
 }
 
-/// The transcript library's own files (records, exports, summaries, kept transcripts) by path relative
+/// The transcript library's own files (records, exports, summaries) by path relative
 /// to `directory`, with their bytes. The search index, its stamp and the queue status are projections
 /// and bookkeeping that `main` deletes or rewrites when it refuses, so they are not compared.
 private func files(in directory: URL) throws -> [String: Data] {
@@ -994,7 +988,6 @@ private func damage(_ record: URL) throws -> Data {
         #expect(try String(contentsOf: exportFile, encoding: .utf8) == original, "\(moment)")
         let status = try await store.autoTranscriptionStatus()
         #expect(status.damagedRecordIDs == [id] && status.lastFailure == nil && status.queuedCount == 0, "\(moment)")
-        #expect(try await store.replacedTranscripts().isEmpty, "\(moment)")
     }
 }
 
@@ -1244,4 +1237,168 @@ private func flip(_ key: String, to flipped: String, inside field: String, of re
     } else {
         #expect(try FileManager.default.destinationOfSymbolicLink(atPath: unreadable.path) == unreadable.path)
     }
+}
+
+// MARK: Round 14 review of PR #28 at 232c5cd (Codex). Each test expects what `main` keeps, or a refusal
+// before any write.
+
+/// Finding 2: a transcript read back with provenance that could not be read cannot be saved again, so
+/// saving it never clears the untrusted flag. Nothing is written.
+@Test func aTranscriptWithUnreadableProvenanceIsNeverSavedAgain() async throws {
+    let directory = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let store = try TranscriptStore(directory: directory, timeZone: .gmt)
+    let start = try #require(ISO8601DateFormatter().date(from: "2026-12-01T12:00:00Z"))
+    let id = "dev:1:e1:10:0"
+    try await store.save(words(id, "Bluebird synthetic words.", at: start),
+                         sourceRevision: RecordingRevision(start: start, duration: 30, revision: "10:12:3"), wallClockAt: nil,
+                         sourceAudio: TranscriptAudioRange(device: "dev", session: 1, epoch: "e1", firstPage: 10, firstPacket: 0,
+                                                           lastPage: 12, endPacket: 30))
+    try flip("firstPage", to: "firstPagd", inside: "sourceAudio", of: file(containing: "Bluebird", in: directory))
+    let read = try #require(try await store.transcript(for: id))
+    #expect(read.provenanceUnreadable)
+    let before = try everything(in: directory)
+    await #expect(throws: (any Error).self) { try await store.save(read) }
+    await #expect(throws: (any Error).self) {
+        try await store.save(read, sourceRevision: RecordingRevision(start: start, duration: 30, revision: "10:12:3"), wallClockAt: nil)
+    }
+    #expect(try everything(in: directory) == before)
+    #expect(try await store.transcript(for: id)?.provenanceUnreadable == true)
+}
+
+/// Finding 3: page-clock bounds that end before they start are not trusted. The transcript reads, as
+/// on `main`, with the bounds left out and its provenance marked unreadable.
+@Test func boundsThatEndBeforeTheyStartAreUntrusted() async throws {
+    let directory = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let store = try TranscriptStore(directory: directory, timeZone: .gmt)
+    let start = try #require(ISO8601DateFormatter().date(from: "2026-12-01T12:00:00Z"))
+    let id = "dev:1:e1:10:0"
+    try await store.save(words(id, "Bluebird synthetic words.", at: start), wallClockAt: nil,
+                         wallClockSpan: DateInterval(start: start, duration: 30))
+    #expect(try await store.transcript(for: id)?.wallClockBounds == DateInterval(start: start, duration: 30))
+    let record = try file(containing: "Bluebird", in: directory)
+    var text = try String(contentsOf: record, encoding: .utf8)
+    let open = try #require(text.range(of: "\"wallClockBounds\":{"))
+    let close = try #require(text.range(of: "}", range: open.upperBound..<text.endIndex))
+    let duration = try #require(text.range(of: "\"duration\":30", range: open.upperBound..<close.lowerBound))
+    text.replaceSubrange(duration, with: "\"duration\":-30")
+    try Data(text.utf8).write(to: record)
+    let read = try #require(try await store.transcript(for: id))
+    #expect(read.provenanceUnreadable && read.wallClockBounds == nil)
+    #expect(read.segments.map(\.text) == ["Bluebird synthetic words."])
+}
+
+/// Finding 3: a search match carries the recording it was found under, so Keeper can tell a saved
+/// transcript that names another recording and treat it as untrusted.
+@Test func aSearchMatchCarriesTheRecordingItWasFoundUnder() async throws {
+    let directory = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let store = try TranscriptStore(directory: directory, timeZone: .gmt)
+    let start = try #require(ISO8601DateFormatter().date(from: "2026-12-01T12:00:00Z"))
+    try await store.save(words("dev:1:e1:10:0", "Bluebird synthetic words.", at: start))
+    let record = try file(containing: "Bluebird", in: directory)
+    let text = try String(contentsOf: record, encoding: .utf8)
+    let renamed = text.replacingOccurrences(of: #""dev:1:e1:10:0""#, with: #""dev:1:e1:11:0""#)
+    try #require(renamed != text)
+    try Data(renamed.utf8).write(to: record)
+    let match = try #require(try await store.searchMatches("Bluebird").first)
+    #expect(match.recordingID == "dev:1:e1:10:0")
+    #expect(match.transcript.recordingID == "dev:1:e1:11:0")
+}
+
+/// Finding 6: a refresh reports the damaged records it finds with the count, and clears them once none
+/// is found.
+@Test func aRefreshReportsTheDamageItFinds() async throws {
+    let directory = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let store = try TranscriptStore(directory: directory, timeZone: .gmt)
+    let start = try #require(ISO8601DateFormatter().date(from: "2026-12-01T12:00:00Z"))
+    let id = "dev:1:e1:10:0"
+    try await store.save(words(id, "Bluebird synthetic words.", at: start),
+                         sourceRevision: RecordingRevision(start: start, duration: 30, revision: "10:12:3"), wallClockAt: nil)
+    let record = try file(containing: "Bluebird", in: directory)
+    let original = try Data(contentsOf: record)
+    _ = try damage(record)
+    let queue = AutoTranscriptionQueue(store: store, transcriber: FakeTranscriber(segments: [])) { nil }
+    let grown = [TranscriptionRecording(id: id, start: start, duration: 50, revision: "10:14:5", unreadablePages: [])]
+    #expect(try await queue.refresh(grown) == 0)
+    var status = try await store.autoTranscriptionStatus()
+    #expect(status.damagedRecordIDs == [id] && status.queuedCount == 0)
+    try original.write(to: record)
+    #expect(try await queue.refresh(grown) == 1)
+    status = try await store.autoTranscriptionStatus()
+    #expect(status.damagedRecordIDs == nil && status.queuedCount == 1)
+}
+
+// MARK: Round 14 review of PR #28 at 232c5cd (Gemini).
+
+/// `main`'s `Transcript` as `main` decodes it: six fields, never entering `wallClockBounds` or
+/// `sourceAudio`.
+private struct MainTranscript: Decodable, Equatable {
+    let recordingID: String
+    let recordingStart: Date
+    let segments: [TranscriptSegment]
+    let engine: Transcript.Engine
+    let localeIdentifier: String
+    let sourceRevision: RecordingRevision?
+}
+
+/// Finding G1: every single-bit flip inside a saved `wallClockBounds` or `sourceAudio` object reads
+/// exactly as on `main`: refused where `main` refuses, else the same six fields. Among them are a
+/// control character in a key (bit 6 of the `P` of `firstPage`) and invalid UTF-8 in a key (bit 7 of
+/// the `d` of `device`), which trapped the decoder when it entered those objects unchecked; both read,
+/// with the provenance untrusted.
+@Test func everySingleBitFlipInProvenanceReadsAsOnMain() async throws {
+    let directory = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let store = try TranscriptStore(directory: directory, timeZone: .gmt)
+    let start = try #require(ISO8601DateFormatter().date(from: "2026-12-01T12:00:00Z"))
+    let id = "dev:1:e1:10:0"
+    try await store.save(words(id, "Bluebird synthetic words.", at: start),
+                         sourceRevision: RecordingRevision(start: start, duration: 30, revision: "10:12:3"), wallClockAt: nil,
+                         wallClockSpan: DateInterval(start: start, duration: 30),
+                         sourceAudio: TranscriptAudioRange(device: "dev", session: 1, epoch: "e1", firstPage: 10, firstPacket: 0,
+                                                           lastPage: 12, endPacket: 30))
+    let record = try file(containing: "Bluebird", in: directory)
+    let original = try Data(contentsOf: record)
+    let bytes = [UInt8](original)
+    func object(_ field: String) throws -> Range<Int> {
+        let key = Array("\"\(field)\":{".utf8)
+        let at = try #require((0...(bytes.count - key.count)).first { Array(bytes[$0..<($0 + key.count)]) == key })
+        let open = at + key.count - 1
+        let close = try #require(bytes[open...].firstIndex(of: UInt8(ascii: "}")))
+        return open..<(close + 1)
+    }
+    var flips = 0
+    for field in ["wallClockBounds", "sourceAudio"] {
+        for position in try object(field) {
+            for bit in 0..<8 {
+                var changed = bytes
+                changed[position] ^= UInt8(1 << bit)
+                let data = Data(changed)
+                try data.write(to: record)
+                let main = try? JSONDecoder().decode(MainTranscript.self, from: data)
+                let read = try? await store.transcript(for: id)
+                let head = read.map {
+                    MainTranscript(recordingID: $0.recordingID, recordingStart: $0.recordingStart, segments: $0.segments,
+                                   engine: $0.engine, localeIdentifier: $0.localeIdentifier, sourceRevision: $0.sourceRevision)
+                }
+                #expect(head == main, "\(field) byte \(position) bit \(bit)")
+                flips += 1
+            }
+        }
+    }
+    #expect(flips > 800)
+    for (key, offset, bit) in [("\"firstPage\"", 6, 6), ("\"device\"", 1, 7)] {
+        var changed = bytes
+        let at = try #require((0...(bytes.count - key.utf8.count)).first { Array(bytes[$0..<($0 + key.utf8.count)]) == Array(key.utf8) })
+        changed[at + offset] ^= UInt8(1 << bit)
+        try Data(changed).write(to: record)
+        let read = try #require(try await store.transcript(for: id), "\(key)")
+        #expect(read.provenanceUnreadable && read.sourceAudio == nil && read.knownSourceAudio == nil, "\(key)")
+        #expect(read.segments.map(\.text) == ["Bluebird synthetic words."], "\(key)")
+    }
+    try original.write(to: record)
+    #expect(try await store.transcript(for: id)?.provenanceUnreadable == false)
 }

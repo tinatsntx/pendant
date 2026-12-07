@@ -158,8 +158,8 @@ public actor AutoTranscriptionQueue {
     /// Each entry describes one distinct recording in the same immutable index snapshot. A recording
     /// whose saved transcript was made from more of its pages than an incomplete read now shows is never
     /// queued (`RecordingRevision.isIncompleteRead`): a transcript is never replaced by one from fewer
-    /// pages because some could not be read. After a confirmed regrouping it is queued, and the store
-    /// keeps the fuller transcript's file when it is replaced. As on `main`, a recording whose indexed
+    /// pages because some could not be read. After a confirmed regrouping it is queued and replaced, as
+    /// on `main`. As on `main`, a recording whose indexed
     /// revision matches is not read at all. Of the rest, one whose saved record is damaged is skipped
     /// and reported, not retried (`TranscriptStore.damagedRecords`); any other read error is met at the
     /// commit's read and counted as a failed attempt, as on `main`. Neither is ever overwritten.
@@ -189,10 +189,11 @@ public actor AutoTranscriptionQueue {
 
     /// Refresh the displayed backlog after a sync, without starting recognition.
     @discardableResult
+    /// The damaged records it finds are reported with the count (`AutoTranscriptionStatus.damagedRecordIDs`).
     public func refresh(_ recordings: [TranscriptionRecording]) async throws -> Int {
-        let count = try await pending(in: recordings).count
-        if !running { try await store.updateQueuedCount(count) }
-        return count
+        let (work, damaged) = try await select(recordings)
+        if !running { try await store.updateQueuedCount(work.count, damagedRecordIDs: damaged.isEmpty ? nil : damaged.sorted()) }
+        return work.count
     }
 
     public func needsCharging() async throws -> Bool {

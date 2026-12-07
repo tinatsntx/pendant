@@ -184,7 +184,9 @@ final class HandoffSourceGuardTests: XCTestCase {
         let refresh = section(auto, from: "switch finish(snapshot) {", to: "\n        }")
         XCTAssertTrue(refresh.contains("case .accepted: return snapshot"))
         XCTAssertTrue(refresh.contains("case .superseded(let newer): return newer"))
-        XCTAssertTrue(refresh.contains("case .rejected: throw CocoaError(.fileReadNoPermission)"))
+        XCTAssertTrue(refresh.contains(
+            "    guard KeeperTranscriptionScan.mayTranscribe(locked: locked, unreadablePage: unreadablePage) else {\n"
+                + "                throw CocoaError(.fileReadNoPermission)\n            }\n            return snapshot"))
         // Every input carries the pages its scan could not read, for the shared commit rule (Codex 3).
         XCTAssertEqual(occurrences(of: "Self.inputs(snapshot)", in: auto), 2)
         XCTAssertTrue(media.contains("unreadablePages: recording.unreadablePagesInSession,"))
@@ -245,17 +247,54 @@ final class HandoffSourceGuardTests: XCTestCase {
         }
     }
 
-    /// A transcript whose saved provenance cannot be read is untrusted (review round 13, finding 1), and
-    /// Save AI result names the day in the store's zone, as Today does (finding 4).
-    func testUnreadableProvenanceIsUntrustedAndAINotesUseTheStoreZone() throws {
+    /// A transcript whose saved provenance cannot be read, or that names another recording than the one
+    /// it was read under, is untrusted (review rounds 13 and 14), and every lookup passes the ID it read
+    /// under. Save AI result names the day in the store's zone, as Today does, without opening the store.
+    func testUntrustedProvenanceFailsClosedAndAINotesUseTheStoreZone() throws {
         let handoff = try source("KeeperHandoff.swift")
-        let check = section(handoff, from: "static func source(of snapshot: TranscriptSnapshot)", to: "\n    }\n")
-        XCTAssertTrue(check.contains("provenanceUnreadable: transcript.provenanceUnreadable)"))
+        let check = section(handoff, from: "static func source(of snapshot: TranscriptSnapshot, id: String)", to: "\n    }\n")
+        XCTAssertTrue(check.contains("TranscriptSource.checked(recordingID: id,"))
+        XCTAssertTrue(check.contains("untrusted: transcript.provenanceUnreadable || transcript.recordingID != id)"))
+        XCTAssertEqual(occurrences(of: "source(of: snapshot, id: id)", in: handoff), 3)
+        XCTAssertEqual(occurrences(of: "id: match.recordingID)", in: handoff), 1)
+        XCTAssertEqual(occurrences(of: "source(of:", in: handoff), 4)
         let shortcuts = try source("KeeperShortcuts.swift")
         let save = section(shortcuts, from: "struct SaveAIResultIntent", to: "\n}\n")
-        XCTAssertTrue(save.contains("let zone = await store?.timeZone ?? .current"))
+        XCTAssertTrue(save.contains("let zone = await KeeperTranscripts.timeZone()"))
         XCTAssertTrue(save.contains("now: Date(), timeZone: zone)"))
+        XCTAssertFalse(save.contains("existingStore"))
         XCTAssertFalse(save.contains("timeZone: .current)"))
+    }
+
+    /// Review round 14, finding 4: whoever opens the transcript store first, its folder gets
+    /// `completeUnlessOpen` protection before the store creates anything in it, as `main`'s media open
+    /// did. There is one opening path, and no caller supplies its own preparation.
+    func testEveryFirstOpenOfTheTranscriptStorePreparesItsProtection() throws {
+        let handoff = try source("KeeperHandoff.swift")
+        let open = section(handoff, from: "static func store(at directory: URL) throws -> TranscriptStore {", to: "\n    }\n")
+        XCTAssertLessThan(offset(of: "try prepare(directory)", in: open), offset(of: "TranscriptStore(directory: directory", in: open))
+        let prepare = section(handoff, from: "private static func prepare(_ directory: URL) throws {", to: "\n    }\n")
+        XCTAssertTrue(prepare.contains("SyncJournalStore.prepare(directory, policy: IPhoneFilePolicy())"))
+        XCTAssertTrue(prepare.contains("[.protectionKey: FileProtectionType.completeUnlessOpen]"))
+        let app = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("App")
+        for file in try FileManager.default.contentsOfDirectory(atPath: app.path) where file.hasSuffix(".swift") {
+            let text = try source(file)
+            XCTAssertEqual(occurrences(of: "TranscriptStore(directory:", in: text), file == "KeeperHandoff.swift" ? 1 : 0, file)
+            XCTAssertEqual(occurrences(of: "prepare: {", in: text), 0, file)
+        }
+        XCTAssertTrue(try source("RecordingsTab.swift").contains("try KeeperTranscripts.store(at: transcriptDirectory)\n"))
+    }
+
+    /// Review round 14, finding 5: a scan rejected only for the lock feeds automatic transcription under
+    /// `main`'s rule (`KeeperTranscriptionScan`), rather than throwing and asking for another wake.
+    func testALockRejectedScanFollowsMainsRule() throws {
+        let auto = try source("KeeperAutoTranscription.swift")
+        let refresh = section(auto, from: "private func refresh() async throws -> RecordingIndex.Snapshot? {", to: "\n    }\n")
+        let rejected = section(refresh, from: "case .rejected:", to: "return snapshot")
+        XCTAssertTrue(rejected.contains("KeeperTranscriptionScan.mayTranscribe(locked: locked, unreadablePage: unreadablePage)"))
+        XCTAssertTrue(rejected.contains("!UIApplication.shared.isProtectedDataAvailable"))
+        XCTAssertTrue(rejected.contains("snapshot.issues.contains { $0.reason == .unreadablePage }"))
     }
 
     /// Transcript export is off in this release (`KeeperFeatures.transcriptExport`): no intent that
