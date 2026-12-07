@@ -11,7 +11,7 @@ GitHub Actions builds Pendant Keeper as an unsigned IPA file, and you install it
 3. The file is named `Pendant-Keeper-<version>-<build>-<commit>-unsigned.ipa`: the build number is the Actions run number, and the commit is the short commit ID.
 4. Builds from pull requests are named `Pendant-Keeper-unsigned-ipa-TEST-do-not-install`. Don't install those.
 
-Each update installs over the app already on your phone and keeps its recordings and settings. An About section in the app shows the installed version, build and commit.
+Each update installs over the existing app and keeps its recordings, as long as Signulous signs it with the same account as the copy already on your phone. If iOS refuses an update, keep the app you have. Don't delete it, because deleting it erases its recordings. **Archive** tab → **About** (at the bottom) shows the installed version, build and commit.
 
 For developers: builds made on a Mac are the same app. Install them through Signulous too: iOS only accepts an update signed by the same account as the installed app, and installing straight from Xcode would be refused. See [`ios/PendantKeeper/README.md`](ios/PendantKeeper/README.md).
 
@@ -47,7 +47,7 @@ Requirements: Python 3.11+ (standard library only). ffmpeg is optional but recom
 Save each export download into its own folder and leave it untouched. Then run:
 
 ```bash
-python archive_verify.py scan "D:\LimitlessArchive\export-2026-10" --out "C:\path\to\pendant-reports\export-2026-10"
+python archive_verify.py scan "D:\path\to\export-folder" --out "C:\path\to\pendant-reports\export-2026-10"
 ```
 
 - The exit status is `0` for PASS and `1` if any file has an integrity error.
@@ -62,7 +62,7 @@ python archive_verify.py scan "D:\LimitlessArchive\export-2026-10" --out "C:\pat
 After copying the export to a backup drive, check the copy against the manifest from step 1:
 
 ```bash
-python archive_verify.py check-copy "C:\path\to\pendant-reports\export-2026-10\manifest.json" "E:\LimitlessArchive\export-2026-10"
+python archive_verify.py check-copy "C:\path\to\pendant-reports\export-2026-10\manifest.json" "E:\path\to\backup-copy"
 ```
 
 - It re-hashes every file and lists any that are **MISSING**, **CHANGED** or **EXTRA**.
