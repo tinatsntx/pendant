@@ -522,6 +522,31 @@ final class PhoneStorageTests: XCTestCase, @unchecked Sendable {
         XCTAssertTrue(r.coordinator.automaticEnabled(for: r.scope))
     }
 
+    /// A caller with an anomaly but no coordinator fails closed: the permit is unlinked, so the next coordinator opens
+    /// unqualified. With storage freeing never set up there is nothing to revoke.
+    func testRevokingThePermitWithoutACoordinatorRequiresANewTrial() async throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        do {
+            let r = try PhoneRig(directory: directory)
+            try await r.finish(r.plan())
+            XCTAssertTrue(r.coordinator.qualified(for: r.scope))
+            r.coordinator = nil
+            try StorageFreeingCoordinator.revokePermit(of: r.archive)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: r.root.appending(path: "storage-freeing/owner-trial.permit").path))
+        }
+        let reopened = try PhoneRig(directory: directory, load: true)
+        XCTAssertFalse(reopened.coordinator.qualified(for: reopened.scope))
+        XCTAssertFalse(reopened.coordinator.automaticEnabled(for: reopened.scope))
+
+        let fresh = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: fresh) }
+        let archive = try Archive(root: fresh.appending(path: "archive"), backupRoot: nil)
+        defer { archive.close() }
+        XCTAssertNoThrow(try StorageFreeingCoordinator.revokePermit(of: archive))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: archive.root.appending(path: "storage-freeing").path))
+    }
+
     func testFailedKillSwitchSaveRevokesOlderEnabledStateAcrossRelaunch() async throws {
         let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }

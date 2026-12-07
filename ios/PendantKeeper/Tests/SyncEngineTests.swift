@@ -3971,9 +3971,10 @@ private final class StorageSyncFixture {
     var writes: [UInt32] = []
     let high: UInt32 = 100
 
-    /// `services` and `date` stand in for the scheduler state and wall clock that a relaunch finds.
+    /// `services` and `date` stand in for the scheduler state and wall clock that a relaunch finds. `locked` launches
+    /// with protected data unavailable, so no storage-freeing coordinator is installed until unlock.
     init(root: URL? = nil, work: any ArchiveWork = ImmediateWork(), services: AutomationSpy? = nil, date: Date? = nil,
-         policy: any KeeperFilePolicy = TestFilePolicy()) throws {
+         policy: any KeeperFilePolicy = TestFilePolicy(), locked: Bool = false) throws {
         h = try Harness(root: root, policy: policy, work: work, services: services ?? AutomationSpy())
         if let date { h.clock.date = date }
         let clock = h.clock
@@ -3996,7 +3997,7 @@ private final class StorageSyncFixture {
             })
         }
         h.engine.setStorageForeground(true)
-        h.engine.setProtectedDataAvailable(true)
+        h.engine.setProtectedDataAvailable(!locked)
         h.engine.launch()
     }
 
@@ -4733,6 +4734,176 @@ final class StorageSyncIntegrationTests: XCTestCase, @unchecked Sendable {
         XCTAssertNotEqual(h.engine.phase, .stopping, "the failed STOP write ended the attempt")
         XCTAssertFalse(h.engine.storageTrialPassed, "locked until a new trial")
         assertLocked(h, "1 held message(s) or fragment error(s)")
+    }
+
+    /// Sixth review, Codex 1 and Gemini 1: a START that was submitted but never confirmed locks storage freeing,
+    /// whatever the buffers held. In the late variant a conflicting page 33 arrives in two fragments during `.stopping`,
+    /// completes normally and is discarded, so nothing is held or open at OFF. OFF still completes normally, and the
+    /// next clean sync sends no storage-free command.
+    func testUnconfirmedStartLocksWhateverTheBuffersHeld() async throws {
+        for traffic in ["nothing", "late conflicting page"] {
+            for exit in ["cancel", "START write error", "background expiry", "disconnect"] {
+                let name = "\(traffic), \(exit)"
+                let f = try await qualifiedAutomatic()
+                defer { f.h.close(); try? FileManager.default.removeItem(at: f.h.root) }
+                let h = f.h
+                h.clock.date += 601
+                h.radio.startResponse = .held
+                h.engine.syncNow()
+                f.connect()
+                f.reply(oldest: 33)
+                XCTAssertEqual(h.engine.phase, .receiving, name)
+                switch exit {
+                case "cancel": h.engine.cancel()
+                case "START write error": h.radio.respondToStart(.failure)
+                case "background expiry": h.engine.backgroundTimeExpiring()
+                default: h.radio.drop()
+                }
+                if exit != "disconnect" {
+                    XCTAssertEqual(h.engine.phase, .stopping, name)
+                    if traffic != "nothing" {
+                        let variant = notification([archivePage(33, fill: 0xEE)])
+                        let half = variant.count / 2
+                        h.radio.notify(fragment(848, 0, 2, Data(variant.prefix(half))))
+                        h.radio.notify(fragment(848, 1, 2, Data(variant.dropFirst(half))))
+                    }
+                    XCTAssertEqual(h.radio.unfinishedMessages, [], "\(name): nothing open")
+                    h.radio.send(.wrote(.stopBatch))
+                    f.reply(oldest: 33)
+                    try await f.until("\(name): idle") { h.engine.phase == .idle }
+                }
+                h.radio.startResponse = .success
+                XCTAssertFalse(h.engine.storageTrialPassed, "\(name): locked until a new trial")
+                assertLocked(h, "START never confirmed", name)
+                XCTAssertEqual(evidence(h), [], "\(name): nothing from the unconfirmed batch is kept")
+                if exit != "disconnect" {
+                    try await nextAutomaticDecision(f)
+                    XCTAssertEqual(f.writes, [32], "\(name): no storage-free command after the lock")
+                }
+            }
+        }
+    }
+
+    /// Sixth review, Gemini detail 1: a matching stop status that does not confirm OFF is reported for an unconfirmed
+    /// batch too. It persists no radio bytes, and the STOP still finishes to OFF.
+    func testInvalidMatchingStopStatusOfAnUnconfirmedBatchLocks() async throws {
+        let f = try await qualifiedAutomatic()
+        defer { f.h.close(); try? FileManager.default.removeItem(at: f.h.root) }
+        let h = f.h
+        h.clock.date += 601
+        h.radio.startResponse = .held
+        h.engine.syncNow()
+        f.connect()
+        f.reply(oldest: 33)
+        h.engine.cancel()
+        XCTAssertEqual(h.engine.phase, .stopping)
+        h.radio.send(.wrote(.stopBatch))
+        let request = UInt32(h.radio.commands.count)
+        h.radio.send(.payload(status(oldest: 33, newest: f.high, request: request, mode: 1)))
+        XCTAssertEqual(h.engine.phase, .stopping, "still ON: the stop is not confirmed")
+        assertLocked(h, "Invalid matching stop status for request \(request)")
+        f.reply(oldest: 33)
+        try await f.until("idle") { h.engine.phase == .idle }
+        h.radio.startResponse = .success
+        XCTAssertFalse(h.engine.storageTrialPassed)
+        XCTAssertEqual(evidence(h), [])
+    }
+
+    /// The same in an unconfirmed storage-freeing follow-up observation: the invalid status locks, but only a confirmed
+    /// observation fails on it, so the STOP still finishes to OFF on this connection and the batch is retired.
+    func testInvalidMatchingStopStatusOfAnUnconfirmedFollowUpStillFinishesToOff() async throws {
+        let f = try StorageSyncFixture()
+        defer { f.h.close(); try? FileManager.default.removeItem(at: f.h.root) }
+        let h = f.h
+        try await reachHeldFollowUp(f)
+        h.engine.cancel()
+        XCTAssertEqual(h.engine.phase, .stopping)
+        h.radio.send(.wrote(.stopBatch))
+        let request = UInt32(h.radio.commands.count)
+        h.radio.send(.payload(status(oldest: 33, newest: f.high, request: request, mode: 1)))
+        XCTAssertEqual(h.engine.phase, .stopping, "still ON: the stop is not confirmed, and the attempt does not fail")
+        assertLocked(h, "Invalid matching stop status for request \(request)")
+        f.reply(oldest: 33)
+        try await f.until("idle") { h.engine.phase == .idle }
+        XCTAssertNil(h.engine.journal.active, "OFF confirmed on this connection: no cleanup reconnect is needed")
+        XCTAssertFalse(h.engine.storageTrialPassed)
+        XCTAssertEqual(f.writes, [32])
+    }
+
+    /// Sixth review, Codex 2: the process ends while a START is unconfirmed, here with a conflicting page completed in
+    /// memory (or with nothing at all). On the next launch the journal entry is the marker: cleanup reports the anomaly
+    /// before it retires the batch, and no later sync sends a storage-free command.
+    func testProcessDeathBeforeStartConfirmationLocksAtCleanup() async throws {
+        for traffic in ["conflicting page held complete", "nothing held", "locked relaunch"] {
+            let (root, date): (URL, Date)
+            do {
+                let f = try await qualifiedAutomatic()
+                defer { f.h.close() }
+                let h = f.h
+                h.clock.date += 601
+                h.radio.startResponse = .held
+                h.engine.syncNow()
+                f.connect()
+                f.reply(oldest: 33)
+                if traffic != "nothing held" {
+                    let variant = notification([archivePage(33, fill: 0xEE)])
+                    let half = variant.count / 2
+                    h.radio.notify(fragment(921, 0, 2, Data(variant.prefix(half))))
+                    h.radio.notify(fragment(921, 1, 2, Data(variant.dropFirst(half))))
+                }
+                XCTAssertEqual(h.radio.unfinishedMessages, [], traffic)
+                XCTAssertNil(h.engine.journal.active?.startConfirmed, traffic)
+                XCTAssertTrue(lockReasons(h).isEmpty, "\(traffic): nothing reported before the process ends")
+                (root, date) = (h.root, h.clock.date)
+            }
+            defer { try? FileManager.default.removeItem(at: root) }
+            let locked = traffic == "locked relaunch"
+            let reopened = try StorageSyncFixture(root: root, date: date, locked: locked)
+            defer { reopened.h.close() }
+            let h = reopened.h
+            let permit = h.archiveRoot.appending(path: "storage-freeing/owner-trial.permit")
+            XCTAssertTrue(FileManager.default.fileExists(atPath: permit.path), traffic)
+            XCTAssertEqual(h.engine.storageTrialPassed, !locked, "\(traffic): the relaunch starts qualified")
+            reopened.connect()
+            XCTAssertEqual(h.radio.commands, [.stopBatch], traffic)
+            h.radio.send(.wrote(.stopBatch))
+            reopened.reply(oldest: 33)
+            try await reopened.until("\(traffic): cleanup confirmed OFF") { h.engine.phase == .idle }
+            // Without a coordinator the permit is revoked directly; the review record waits for issue #31.
+            XCTAssertFalse(FileManager.default.fileExists(atPath: permit.path), "\(traffic): the permit is revoked")
+            if locked {
+                h.engine.setProtectedDataAvailable(true)
+                try await reopened.until("the unarmed coordinator after unlock") {
+                    h.engine.storageFreeingNotice?.contains("Run the first storage-free trial again") == true
+                }
+            } else {
+                assertLocked(h, "START was never confirmed was retired", traffic)
+            }
+            XCTAssertFalse(h.engine.storageTrialPassed, "\(traffic): locked until a new trial")
+            try await nextAutomaticDecision(reopened)
+            h.clock.date += 86401
+            try await nextAutomaticDecision(reopened)
+            XCTAssertEqual(reopened.writes, [], "\(traffic): no storage-free command after the relaunch")
+        }
+    }
+
+    /// Sixth review, Codex 3: a malformed fragment held before START is confirmed is reported once, when it arrives.
+    /// Its replay keeps only the evidence and the failure.
+    func testHeldMalformedFragmentIsReportedOnce() async throws {
+        let f = try StorageSyncFixture()
+        defer { f.h.close(); try? FileManager.default.removeItem(at: f.h.root) }
+        let h = f.h
+        h.radio.startResponse = .held
+        h.engine.syncNow()
+        f.connect()
+        f.reply(oldest: 1)
+        func records() -> Int { lockReasons(h).filter { $0.contains("Invalid Pendant fragment") }.count }
+        XCTAssertEqual(records(), 0)
+        h.radio.notify(fragment(929, 8, 2, Data([3])))
+        XCTAssertEqual(records(), 1)
+        h.radio.respondToStart(.success)
+        XCTAssertEqual(records(), 1, "the replay does not report it again")
+        XCTAssertNotEqual(h.engine.phase, .receiving, "the replay still fails the attempt")
     }
 
     /// Fifth review, Gemini 2: the notification that crosses the early-traffic limit is consumed before the

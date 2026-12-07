@@ -147,6 +147,16 @@ public final class StorageFreeingCoordinator {
         try Self.removePermit(in: directory)
     }
 
+    /// Fails closed for a caller that has an anomaly but no coordinator yet: unlinks the owner permit, so the next
+    /// coordinator opens unarmed and needs a new trial. It writes no review record; that evidence still needs a
+    /// coordinator. Nothing to do when storage freeing was never set up in this archive.
+    public nonisolated static func revokePermit(of archive: Archive) throws {
+        let directory = archive.root.appending(path: "storage-freeing")
+        try LocalFiles.checkPath(directory)
+        guard try LocalFiles.exists(directory) else { return }
+        try removePermit(in: directory)
+    }
+
     private nonisolated static func removePermit(in directory: URL) throws {
         let permit = directory.appending(path: permitName)
         if try LocalFiles.exists(permit) {

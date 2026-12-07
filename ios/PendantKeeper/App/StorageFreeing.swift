@@ -27,6 +27,8 @@ final class KeeperFreeing {
         try core.setAutomatic(enabled, for: recorder?.uuidString, epoch: KeeperArchive.epoch)
     }
     func reportAnomaly(_ detail: String) throws { try core.reportAnomaly(detail) }
+    /// Without a coordinator: unlink the owner permit so no storage-free write can use it (Core's `revokePermit(of:)`).
+    static func revokePermit(of archive: Archive) throws { try StorageFreeingCoordinator.revokePermit(of: archive) }
 
     /// Even before qualification, a clean window starts the age of each verified phone copy. `validate` runs again
     /// with the fresh pre-write status before Core saves any intent, so a refusal leaves nothing pending; `confirm`

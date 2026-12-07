@@ -242,6 +242,8 @@ final class SyncEngine {
     /// a STOP, a disconnect or the end of the attempt discards them unread.
     private var earlyTraffic: [KeeperRadioEvent] = []
     private var earlyTrafficBytes = 0
+    /// True only while `confirmStart` replays `earlyTraffic`. Every held fragment error was already reported.
+    private var replayingHeldTraffic = false
     /// Raw GATT notifications (`KeeperRadioEvent.notified`) while `startResponsePending`, counted before reassembly,
     /// so fragments of messages that never complete count as well.
     private var earlyNotifications = (count: 0, bytes: 0)
@@ -1044,7 +1046,20 @@ final class SyncEngine {
         suppressStorageWork = true
         anomalyReported = true
         guard let freeing else {
-            if makeFreeing != nil { storageFreeingNotice = detail; alertStorageFreeing(detail) }
+            guard makeFreeing != nil else { return }
+            // No coordinator yet (or none on a locked launch): fail closed. Removing the owner permit leaves the next
+            // coordinator unarmed, so it needs a new trial. The review record still needs a coordinator (issue #31).
+            if let library {
+                do { try KeeperFreeing.revokePermit(of: library.archive) }
+                catch {
+                    let notice = "Storage freeing locked: \(detail) (\(error))"
+                    storageFreeingNotice = notice
+                    alertStorageFreeing(notice)
+                    return
+                }
+            }
+            storageFreeingNotice = detail
+            alertStorageFreeing(detail)
             return
         }
         do { try freeing.reportAnomaly(detail) }
@@ -1253,7 +1268,8 @@ final class SyncEngine {
             // A fragment the reassembler refused, or a group it dropped itself on a conflicting piece, was never
             // examined: the fragment rule applies.
             sawUnresolvedFragment = true
-            storageAnomaly(detail)
+            // A held error was reported when it arrived; its replay keeps only the evidence and the failure.
+            if !replayingHeldTraffic { storageAnomaly(detail) }
             reserved?.invalidate(StorageFreeingError.unexpectedDelivery(detail))
             if mayPersistBatchTraffic { preserveUnexpected(bytes, index: 0, detail: detail) }
             if endingBatch == nil { fail(detail) }
@@ -1274,6 +1290,9 @@ final class SyncEngine {
                     storageAnomaly(reason)
                     if freeing == nil, makeFreeing != nil { preserveUnexpected(data, index: outside, detail: reason) }
                 }
+            } else if batch != nil, phase == .stopping, !sawUnresolvedFragment {
+                // An unconfirmed batch already locked at STOP; this only backs that up.
+                unresolvedTraffic("Traffic after STOP of a batch whose START was never confirmed")
             } else if phase == .freeing, let reserved, quiescentDelivery(data, on: reserved) { return }
         }
         if endingBatch != nil {
@@ -1526,7 +1545,6 @@ final class SyncEngine {
         try store.begin(record)
         // A new batch, such as a storage-freeing follow-up, is unconfirmed until its own START is acknowledged.
         confirmedBatch = nil
-        abandonEarlyTraffic("left from an earlier batch")
         // Every batch, including a storage-freeing follow-up: no fragment received before START can complete a later
         // message. No radio event can arrive between here and the START write below, so this is immediately before
         // it, and it also covers every exit before START. Fragments that begin after START are reassembled normally.
@@ -1536,6 +1554,7 @@ final class SyncEngine {
         if downloadsOnRecovery == .offConfirmed { downloadsOnRecovery = nil }
         batchProblem = nil
         batch = StorageFreeingBatch(scope: scope, connection: connection, startingAt: state)
+        abandonUnconfirmedStart("left from an earlier batch")
         unresolvedFragments(dropped, "dropped unexamined at this batch's START")
         recoveryNeeded = true
         receivedIndices = []
@@ -1583,11 +1602,16 @@ final class SyncEngine {
         storageAnomaly("\(detail) on \(target?.uuidString ?? "?").")
     }
 
-    /// Discards held early traffic; anything held was never examined and is reported.
-    private func abandonEarlyTraffic(_ event: String) {
+    /// The structural rule: a START that was submitted but never confirmed is a storage anomaly, whatever the buffers
+    /// held. The Pendant may have sent, and Keeper may have completed and discarded, any page before the batch was
+    /// abandoned, even with nothing held or open now. Every exit of an unconfirmed batch comes here: STOP (cancel, a
+    /// timeout, background expiry, a START write error) and the end of the attempt (a disconnect). OFF still completes
+    /// normally. The overflow reports its own drop first and leaves nothing pending.
+    private func abandonUnconfirmedStart(_ event: String) {
+        guard startResponsePending else { return }
         let held = (count: earlyTraffic.count, bytes: earlyTrafficBytes)
         discardEarlyTraffic()
-        if held.count > 0 { unresolvedTraffic("\(held.count) held message(s) or fragment error(s) (\(held.bytes) bytes) \(event)") }
+        unresolvedTraffic("START never confirmed; \(held.count) held message(s) or fragment error(s) (\(held.bytes) bytes) \(event)")
     }
 
     /// Every storage-freeing commit point calls this in the same synchronous step as its commit: accepting the stopped
@@ -1663,7 +1687,9 @@ final class SyncEngine {
                 unresolvedTraffic("\(held.count - replayed) held message(s) or fragment error(s) dropped unreplayed")
                 break
             }
+            replayingHeldTraffic = true
             receive(event)
+            replayingHeldTraffic = false
         }
     }
 
@@ -1785,7 +1811,7 @@ final class SyncEngine {
         // Unconfirmed: nothing open in the reassembler can belong to a usable batch, and 64 open groups would make
         // the reassembler refuse the OFF status itself.
         if startResponsePending { unresolvedFragments(radio.discardPartialMessages(), "dropped at STOP of an unconfirmed batch") }
-        abandonEarlyTraffic("dropped at STOP of an unconfirmed batch")
+        abandonUnconfirmedStart("dropped at STOP of an unconfirmed batch")
         stopReason = reason
         stopStatusRequest = nil
         stopRejection = ""
@@ -1802,11 +1828,13 @@ final class SyncEngine {
     private func confirmStop(_ data: Data) throws {
         observeStorage(data, request: stopStatusRequest)
         noteStopRejection(data)
-        if let request = stopStatusRequest, batch != nil, mayPersistBatchTraffic,
+        // Reported for every batch, confirmed or not; it persists no radio bytes. Only a confirmed follow-up
+        // observation fails here, so an unconfirmed STOP still finishes to OFF.
+        if let request = stopStatusRequest, batch != nil,
            (try? StorageFreeingStatus.matchesResponse(data, requestID: request)) == true,
            (try? TrialStorageSnapshot.confirmsBatchStopped(data, requestID: request)) != true {
             storageAnomaly("Invalid matching stop status for request \(request).")
-            if reserved?.observing == true { throw StorageFreeingError.unexpectedStatus }
+            if reserved?.observing == true, mayPersistBatchTraffic { throw StorageFreeingError.unexpectedStatus }
         }
         guard let request = stopStatusRequest, let target,
               (try? TrialStorageSnapshot.confirmsBatchStopped(data, requestID: request)) == true,
@@ -1851,8 +1879,14 @@ final class SyncEngine {
             return
         }
         // An interrupted batch is now confirmed off. Retire it; its saved pages stay in the archive.
-        try commit(outcome(for: journal.active ?? record, result: .interrupted,
-                           note: "Stopped on a later connection."))
+        let retired = journal.active ?? record
+        // The structural rule across process death: the journal entry is the marker. A START this build submitted
+        // but never confirmed, or an entry from a build that did not record it, may have had any page completed in
+        // memory and lost with the process. Reported before the entry is retired.
+        if retired.startConfirmed != true {
+            unresolvedTraffic("An interrupted batch whose START was never confirmed was retired")
+        }
+        try commit(outcome(for: retired, result: .interrupted, note: "Stopped on a later connection."))
         lastOutcome = journal.history.last
         outstanding = journal.outstanding ?? []
         if archiveReady { reconcileHistory() }
@@ -2014,7 +2048,7 @@ final class SyncEngine {
         if downloadsOnRecovery != nil || !radio.unfinishedMessages.isEmpty {
             unresolvedFragments(radio.discardPartialMessages(), "dropped when the attempt ended")
         }
-        abandonEarlyTraffic("dropped when the attempt ended")
+        abandonUnconfirmedStart("dropped when the attempt ended")
         // A cleanup reconnect is already scheduled for when this link closes. A second end (a replayed or trailing
         // error, a failure while disconnecting) neither replaces nor cancels it, nor its disconnect timeout.
         if cleanupScheduled, phase == .disconnecting { return }
