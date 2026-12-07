@@ -1,4 +1,24 @@
-# Pendant
+# Pendant Keeper
+
+Pendant Keeper is an iPhone app that keeps a Limitless Pendant working after the Limitless service ends. It copies recordings from the Pendant over Bluetooth, transcribes them on the iPhone so you can search them and jump to the moment you heard, and writes daily notes with Apple's on-device models. Its AI settings can also connect Claude, OpenAI or a model on your Mac, but every feature starts on the iPhone, and text leaves it only for a feature you switch over. The app's code is in [`ios/`](ios/), and setup and everyday use are explained in [`ios/PendantKeeper/README.md`](ios/PendantKeeper/README.md).
+
+## Two copies you can install side by side
+
+- **Pendant Keeper** is built and installed from a Mac with Xcode.
+- **Keeper S** (S for *sideload*) is built by GitHub Actions as an unsigned IPA, which you install through a re-signing service such as Signulous. If you don't have a Mac, this is the copy to use.
+
+Each copy has its own bundle ID, the name iOS uses to tell apps apart: `com.tinatsntx.pendantkeeper` for Pendant Keeper and `com.tinatsntx.pendantkeeper.sideload` for Keeper S. So both can be installed at once, and each keeps its own recordings and settings. Only one copy should talk to the Pendant: in the other one, let any sync finish, turn automatic sync off and leave it closed.
+
+### Getting a Keeper S build
+
+1. In the repo's [**Actions**](https://github.com/tinatsntx/pendant/actions) tab, open the **Keeper IPA** workflow and pick the latest successful run on `main`.
+2. Download the **Keeper-S-unsigned-ipa** artifact (GitHub keeps it for 30 days), unzip it to get the `.ipa`, and upload that to Signulous.
+3. The file is named `Keeper-S-<version>-<build>-<commit>-unsigned.ipa`: the build number is the Actions run number, and the commit is the short commit ID.
+4. Builds from pull requests are named `…-TEST-do-not-install`. Don't install those.
+
+An About screen in the app will show the installed version, build and commit; it arrives in a coming update.
+
+## Export tools
 
 Tools for keeping a Limitless Pendant useful after the Limitless service ends, under Tina's control.
 The plans and reviews behind it are in [`docs/`](docs/):
@@ -12,7 +32,7 @@ The plans and reviews behind it are in [`docs/`](docs/):
 - `keeper-ai-design.md`: the design for Keeper's translation, Ask chat, suggestions and pluggable model providers, with the owner's decisions. Phase 1a, the offline model layer, is in `ios/PendantAssistant`.
 - `keeper-real-page-sync.md`: why Keeper's first real-Pendant sync stayed incomplete, and how recording-boundary pages and the open newest page are now handled.
 
-## `archive_verify.py`: check a Limitless data export before trusting it
+### `archive_verify.py`: check a Limitless data export before trusting it
 
 The tool only **reads** the export folder. It never renames, unzips, edits or deletes anything there, and it refuses to write its report inside that folder.
 
@@ -25,7 +45,7 @@ A scan does the following:
 
 Requirements: Python 3.11+ (standard library only). ffmpeg is optional but recommended.
 
-### 1. Verify a downloaded export
+#### 1. Verify a downloaded export
 
 Save each export download into its own folder and leave it untouched. Then run:
 
@@ -40,7 +60,7 @@ python archive_verify.py scan "D:\LimitlessArchive\export-2026-10" --out "C:\Use
   - `--python-crc` also checks every Ogg page checksum in Python (slow; useful if ffmpeg is unavailable).
   - `--jobs N` sets how many files are checked at once.
 
-### 2. Verify each backup copy
+#### 2. Verify each backup copy
 
 After copying the export to a backup drive, check the copy against the manifest from step 1:
 
@@ -51,11 +71,11 @@ python archive_verify.py check-copy "C:\Users\mstin\pendant-reports\export-2026-
 - It re-hashes every file and lists any that are **MISSING**, **CHANGED** or **EXTRA**.
 - For a quick spot-check (for example a restore test), add `--sample 20`.
 
-### What PASS does and does not mean
+#### What PASS does and does not mean
 
 PASS means every file read back intact and every audio file decoded. It does **not** prove the export is complete. Audio that never reached the Limitless cloud, such as recordings still waiting on the Pendant, cannot appear in any export. The report's "Days to explain" section lists the gaps to account for by hand.
 
-## `api_export.py`: second export channel through the Limitless API
+### `api_export.py`: second export channel through the Limitless API
 
 This downloads lifelogs (raw JSON) and Pendant audio (raw Ogg Opus) for a date range. It uses the same Limitless cloud as the in-app export, so it is a **second way in, not an independent backup**. Its value is a cross-check, plus files laid out day by day.
 
@@ -84,7 +104,7 @@ python archive_verify.py scan "C:\Users\mstin\LimitlessArchive\api-export" --out
 
 **Request volume:** each day takes 12 audio requests (2-hour windows) plus one or more lifelog requests, at most about 150 a minute. A year of data takes roughly half an hour.
 
-## Tests
+### Tests
 
 The tests use synthetic tones, synthetic JSON and a local fake API server only. No real recordings, account or key are involved.
 
