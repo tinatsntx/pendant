@@ -13,7 +13,7 @@ GitHub Actions builds Pendant Keeper as an unsigned IPA file, and you install it
 
 Each update installs over the app already on your phone and keeps its recordings and settings. An About section in the app shows the installed version, build and commit.
 
-For developers: Xcode builds are for development on a simulator or a test device. Don't install one on the phone you use day to day, because it would show up as a second, separate app.
+For developers: builds made on a Mac are the same app. Install them through Signulous too: iOS only accepts an update signed by the same account as the installed app, and installing straight from Xcode would be refused. See [`ios/PendantKeeper/README.md`](ios/PendantKeeper/README.md).
 
 ## Export tools
 
