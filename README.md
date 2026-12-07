@@ -9,7 +9,7 @@ GitHub Actions builds Pendant Keeper as an unsigned IPA file, and you install it
 1. In the repo's [**Actions**](https://github.com/tinatsntx/pendant/actions) tab, open the **Keeper IPA** workflow and pick the latest successful run on `main`.
 2. Download the **Pendant-Keeper-unsigned-ipa** artifact (GitHub keeps it for 30 days), unzip it to get the `.ipa`, and upload that to Signulous.
 3. The file is named `Pendant-Keeper-<version>-<build>-<commit>-unsigned.ipa`: the build number is the Actions run number, and the commit is the short commit ID.
-4. Builds from pull requests are named `Pendant-Keeper-unsigned-ipa-TEST-do-not-install`. Don't install those.
+4. Install only from runs on `main` titled **Install: Pendant Keeper build …**. Never install a file that starts with `TEST-`: those are test builds from pull requests or from manual runs on other branches (run title "TEST build … do not install", shown as **PK TEST** on the home screen).
 
 Each update installs over the existing app and keeps its recordings, as long as Signulous signs it with the same account as the copy already on your phone. If iOS refuses an update, keep the app you have. Don't delete it, because deleting it erases its recordings. **Archive** tab → **About** (at the bottom) shows the installed version, build and commit.
 
