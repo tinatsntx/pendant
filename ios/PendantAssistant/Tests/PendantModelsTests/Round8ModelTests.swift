@@ -117,9 +117,12 @@ private func isPrivate(_ page: UInt32, in library: AssistantLibrary) throws -> B
             return copy
         }
         let each = (try size(filled(100, pad: 0)) - size(filled(0, pad: 0))) / 100
-        let count = (limit - (try size(filled(0, pad: 0)))) / each
+        var count = (limit - (try size(filled(0, pad: 0)))) / each
         var full = filled(count, pad: 0)
-        while try size(full) > limit { full = filled(count - 1, pad: 0) }
+        while try size(full) > limit {
+            count -= 1
+            full = filled(count, pad: 0)
+        }
         let growth = try size(split(full)) - size(full)
         full = filled(full.recordingRanges.count - 1, pad: max(0, min(79, limit - (try size(full)) - growth + 1)))
         try #require(try size(full) <= limit && size(split(full)) > limit)
@@ -152,6 +155,30 @@ private func isPrivate(_ page: UInt32, in library: AssistantLibrary) throws -> B
         let result = scans.finish(scans.begin(), snapshot: "list", clock: clock([1]), unlockedThroughout: true)
         #expect(!result.isFailure && result.snapshot == nil)
         #expect(scans.index.current == nil)
+    }
+
+    // MARK: Codex finding 3 (a32728c): a superseded snapshot never reaches the Recordings list.
+
+    /// A snapshot found stale as it is handed back is never kept for `listing`, and one accepted while
+    /// current leaves `listing` as soon as an archive change overtakes it.
+    @Test func aSupersededSnapshotNeverReachesTheListing() {
+        final class Script: @unchecked Sendable {
+            private let lock = NSLock()
+            private var values: [UInt64]
+            init(_ values: [UInt64]) { self.values = values }
+            func next() -> UInt64 { lock.withLock { values.count > 1 ? values.removeFirst() : values[0] } }
+        }
+        let script = Script([0, 0, 1])
+        let stale = AcceptedScans<String>(index: ArchivePageIndex(archiveGeneration: { script.next() }))
+        _ = stale.finish(stale.begin(), snapshot: "list", clock: clock([1]), unlockedThroughout: true)
+        #expect(stale.listing == nil)
+
+        let generation = Generation()
+        let scans = AcceptedScans<String>(index: ArchivePageIndex(archiveGeneration: { generation.value }))
+        #expect(scans.finish(scans.begin(), snapshot: "accepted", clock: clock([1]), unlockedThroughout: true).snapshot == "accepted")
+        #expect(scans.listing?.snapshot == "accepted")
+        generation.commit()
+        #expect(scans.listing == nil)
     }
 
     /// The counter is read while the index's lock is held: a call into the index from another thread,

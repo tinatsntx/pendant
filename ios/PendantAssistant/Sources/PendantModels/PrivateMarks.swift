@@ -257,9 +257,10 @@ public struct RecordingRange: Codable, Hashable, Sendable {
     /// The same audio as the fewest ranges: overlapping or touching ranges in one scope are joined.
     ///
     /// A range running to the end of its session (`reachesEndOfSession`, an older mark saved without its
-    /// last page) is never joined with another: each keeps its own start, so turning off the recording
-    /// it started in can remove exactly it (`PrivateMarkSet.unmark`), and a mark made separately on a
-    /// later recording, which such a range also covers, stays a mark of its own.
+    /// last page) is never joined with another: each keeps its own start, and a mark made separately on
+    /// a later recording, which such a range also covers, stays a mark of its own. Turning a recording
+    /// off (`PrivateMarkSet.unmark`) removes only that recording's pages, so such a range is cut down,
+    /// never cleared.
     public static func merged(_ ranges: some Sequence<RecordingRange>) -> Set<RecordingRange> {
         var result: Set<RecordingRange> = []
         var bounded: [RecordingRange] = []
@@ -814,11 +815,11 @@ public final class AcceptedScans<Snapshot: Sendable>: @unchecked Sendable {
             switch outcome {
             case .accepted:
                 guard let snapshot else { return .rejected }
-                if latest.map({ $0.scan.generation < scan.generation }) ?? true { latest = (scan, snapshot) }
                 // Checked again as it is handed back, the archive's counter read inside the index's
                 // locked decision: an archive change since it was published leaves nothing current to
-                // use (a newer scan follows the change). Not an error.
+                // use (a newer scan follows the change). Not an error, and never kept for `listing`.
                 guard index.isCurrent(scan) else { return .superseded(newer: nil) }
+                if latest.map({ $0.scan.generation < scan.generation }) ?? true { latest = (scan, snapshot) }
                 return .accepted(snapshot)
             case .superseded:
                 // Only a newer snapshot that is still current: one a third scan or an archive change
@@ -832,8 +833,11 @@ public final class AcceptedScans<Snapshot: Sendable>: @unchecked Sendable {
         }
     }
 
-    /// The latest accepted snapshot and the scan it came from.
-    public var listing: (scan: ArchivePageIndex.Scan, snapshot: Snapshot)? { lock.withLock { latest } }
+    /// The latest accepted snapshot and the scan it came from, while it is still current: nil once a
+    /// newer scan or an archive change has overtaken it.
+    public var listing: (scan: ArchivePageIndex.Scan, snapshot: Snapshot)? {
+        lock.withLock { latest.flatMap { index.isCurrent($0.scan) ? $0 : nil } }
+    }
 }
 
 /// Brings the archive index up to date before a hand-off or a Shortcut is judged while a day is

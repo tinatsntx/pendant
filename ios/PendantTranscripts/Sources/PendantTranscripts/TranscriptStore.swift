@@ -34,8 +34,19 @@ public enum TranscriptSaveRefusal: Error, LocalizedError, Equatable, Sendable {
     }
 }
 
+/// A save or rebuild found damaged transcript records and changed nothing it could lose words by
+/// changing. `records` names each one by recording ID where the index knows it, otherwise by its file
+/// name.
+public struct TranscriptDamage: Error, LocalizedError, Equatable, Sendable {
+    public let records: [String]
+
+    public static let message = "A transcript file is damaged, so Keeper left all transcripts as they were. Search may be out of date."
+    public var errorDescription: String? { Self.message }
+}
+
 /// Use a single store per directory. JSON is authoritative. Markdown and the search index
-/// are regenerated if a projection update was interrupted.
+/// are regenerated if a projection update was interrupted, unless a record is damaged
+/// (`TranscriptDamage`): then they are left as they are.
 public actor TranscriptStore {
     private let records: URL
     /// Transcripts replaced by a save that would otherwise lose words: one made from fewer pages after
@@ -57,10 +68,10 @@ public actor TranscriptStore {
     /// write and after it, before any projection work. Keeper advances its privacy epoch here, so text
     /// read before a save is refused at the last check before it leaves.
     private let privacyChanged: @Sendable () -> Void
-    /// How many saved transcripts the last rebuild left out of the search index and the daily exports
-    /// because they cannot be decoded (a truncated file, a missing field) or no longer pass
-    /// `Transcript.isWellFormed` (an offset Keeper now refuses). Their JSON is kept as it is.
-    public private(set) var recordsLeftOut = 0
+    /// The record files the last rebuild found damaged: they cannot be decoded (a truncated file, a
+    /// missing field) or no longer pass `Transcript.isWellFormed`. While any is, the rebuild changes
+    /// nothing, and the store reads from the index and exports the last rebuild or save left.
+    public private(set) var damagedRecordFiles: [String] = []
 
     public init(directory: URL, timeZone: TimeZone = .current, privacyChanged: @escaping @Sendable () -> Void = {}) throws {
         guard directory.isFileURL else { throw CocoaError(.fileWriteUnsupportedScheme) }
@@ -137,10 +148,13 @@ public actor TranscriptStore {
                    sourceAudio: sourceAudio, unreadablePages: unreadablePages, automatic: false)
     }
 
-    /// `save`, for a manual save (`automatic` false) or automatic transcription (true). An automatic
-    /// save never replaces a damaged record: it throws `DamagedRecord`, and nothing is written. A manual
-    /// save over one keeps the damaged JSON in `replaced`, and the Markdown of each day it may still
-    /// hold words on in `replaced/markdown`, before anything is written.
+    /// `save`, for a manual save (`automatic` false) or automatic transcription (true).
+    ///
+    /// A day whose Markdown or summary the save would rewrite may still hold the words of a damaged
+    /// record: its own saved record, or another the index lists on that day (`damage(on:)`). An
+    /// automatic save then throws `TranscriptDamage` before anything is written. A manual save, the one
+    /// escape hatch, first copies every such record and every day it may hold words on into a new
+    /// recovery folder (`keepRecovery`), then writes.
     private func commit(_ input: Transcript, sourceRevision: RecordingRevision?,
                         wallClockAt: (@Sendable (TimeInterval) -> Date)?, wallClockSpan: DateInterval?,
                         sourceAudio: TranscriptAudioRange?, unreadablePages: [ClosedRange<UInt32>]?,
@@ -156,35 +170,41 @@ public actor TranscriptStore {
         if let sourceAudio { transcript.sourceAudio = sourceAudio }
         let target = file(for: transcript.recordingID)
         let previous = try replacedBytes(at: target, by: transcript.sourceRevision, unreadablePages: unreadablePages)
-        if previous?.damaged == true, automatic { throw DamagedRecord() }
         let data = try JSONEncoder().encode(transcript)
-        try ensureProjections()
+        let current = try ensureProjections(creatingIndex: !automatic)
         let index = try TranscriptIndex(url: database)
         let oldDays = try index.days(for: transcript.recordingID)
         let newDays = days(in: transcript)
+        var damaged = try damage(on: oldDays.union(newDays), using: index)
+        if previous?.damaged == true, !damaged.contains(where: { $0.file == target }) {
+            damaged.append(try damagedRecord(target, id: transcript.recordingID, using: index))
+        }
         try Task.checkCancellation()
-        if previous?.damaged == true {
-            // Its words may survive only in the Markdown of the days the index listed it on, or, if a
-            // rebuild already left it out, of any day.
-            let days = oldDays.isEmpty ? try exportedDays() : oldDays
-            for day in days { try keepMarkdown(markdown.appending(path: day + ".md"), damaged: [target.lastPathComponent]) }
+        var preserved: Set<String> = []
+        if !damaged.isEmpty {
+            guard !automatic else { throw TranscriptDamage(records: damaged.map(\.name).sorted()) }
+            preserved = try keepRecovery(damaged, naming: target)
         }
         try invalidateProjections()
         // At the authoritative write, before any projection work: a save whose projections then fail
         // has still changed the transcript.
         privacyChanged()
         defer { privacyChanged() }
-        if let previous { try keepReplaced(previous.data, of: target) }
+        if let previous, !previous.damaged { try keepReplaced(previous.data, of: target) }
         try data.write(to: target, options: .atomic)
         // An error closes this connection and rolls back its transaction. The dirty
         // projection stamp remains absent so the next operation can replay the JSON.
         try index.beginUpdates()
         try index.update(transcript, days: newDays)
         try index.commitUpdates()
-        for day in oldDays.union(newDays) {
-            try writeMarkdown(for: day, using: index)
+        // Its own words come from what was just written, not from a second read of the file.
+        let written = [transcript.recordingID: TranscriptSnapshot(transcript: transcript, version: Self.version(of: data))]
+        for day in oldDays.union(newDays).sorted() {
+            try writeMarkdown(for: day, using: index, known: written, preserved: preserved)
         }
-        try stampContents.write(to: projectionStamp, options: .atomic)
+        // Projections left as they were because a rebuild found damage stay marked out of date, so
+        // the next operation tries the rebuild again.
+        if current { try stampContents.write(to: projectionStamp, options: .atomic) }
         notifyObservers()
         return transcript
     }
@@ -194,8 +214,8 @@ public actor TranscriptStore {
     /// some of the saved one's pages, or cannot say (`unreadablePages` nil): throws
     /// `TranscriptSaveRefusal.fullerTranscriptKept`. A confirmed regrouping (the scan read every page the
     /// saved transcript covered, and the recording is now shorter) may replace it; the saved file is then
-    /// returned to be kept in `replaced`, as is a damaged file (`damaged` true). Nil when nothing needs
-    /// keeping; a missing file is not damaged.
+    /// returned to be kept in `replaced`. A damaged file is returned with `damaged` true. Nil when
+    /// nothing needs keeping; a missing file is not damaged.
     private func replacedBytes(at target: URL, by revision: RecordingRevision?,
                                unreadablePages: [ClosedRange<UInt32>]?) throws -> (data: Data, damaged: Bool)? {
         let data: Data
@@ -215,9 +235,6 @@ public actor TranscriptStore {
         return (data, false)
     }
 
-    /// An automatic save found the saved record damaged and wrote nothing.
-    struct DamagedRecord: Error {}
-
     private func keepReplaced(_ data: Data, of target: URL) throws {
         try FileManager.default.createDirectory(at: replaced, withIntermediateDirectories: true)
         let stamp = Int(Date().timeIntervalSince1970)
@@ -225,57 +242,102 @@ public actor TranscriptStore {
         try data.write(to: replaced.appending(path: name), options: .atomic)
     }
 
-    /// The days with a Markdown export.
-    private func exportedDays() throws -> Set<String> {
-        Set(try FileManager.default.contentsOfDirectory(at: markdown, includingPropertiesForKeys: nil)
-            .filter { $0.lastPathComponent.wholeMatch(of: /[0-9]{4}-[0-9]{2}-[0-9]{2}\.md/) != nil }
-            .map { $0.deletingPathExtension().lastPathComponent })
+    /// A saved record that is damaged, and the days whose Markdown or summary may still hold its words.
+    struct DamagedRecord: Equatable, Sendable {
+        let file: URL
+        /// Its recording ID where the index knows it, otherwise its file name.
+        let name: String
+        /// The days the index lists it on; nil when the index does not list it, so it may be on any day.
+        let days: Set<String>?
     }
 
-    /// Keeps a day's Markdown export in `replaced/markdown` before it is rewritten without the words of
-    /// the damaged records named (their record file names). One copy per day and set of damaged records:
-    /// the first, which still holds their words; later rewrites of that day keep nothing more.
-    private func keepMarkdown(_ url: URL, damaged records: [String]) throws {
-        let data: Data
-        do {
-            data = try Data(contentsOf: url)
-        } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
-            return
+    /// The damaged records whose words may be on any of `days`: each record the index lists on one of
+    /// them that no longer decodes, and, after a rebuild that found damage, each damaged record the
+    /// index does not list at all, which may be on any day.
+    private func damage(on days: Set<String>, using index: TranscriptIndex) throws -> [DamagedRecord] {
+        var found: [DamagedRecord] = []
+        for day in days.sorted() {
+            for id in try index.recordings(for: day) where !found.contains(where: { $0.name == id }) {
+                try Task.checkCancellation()
+                if try isDamaged(file(for: id)) { found.append(try damagedRecord(file(for: id), id: id, using: index)) }
+            }
         }
-        let folder = replaced.appending(path: "markdown", directoryHint: .isDirectory)
-        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        let key = Self.version(of: Data(records.sorted().joined(separator: "\n").utf8)).prefix(16)
-        let destination = folder.appending(path: url.deletingPathExtension().lastPathComponent + "-" + key + ".md")
-        guard !FileManager.default.fileExists(atPath: destination.path) else { return }
-        try data.write(to: destination, options: .atomic)
+        guard !damagedRecordFiles.isEmpty else { return found }
+        let listed = Set(try index.recordingIDs().map { file(for: $0).lastPathComponent })
+        for name in damagedRecordFiles where !listed.contains(name) {
+            let url = records.appending(path: name)
+            if try isDamaged(url) { found.append(DamagedRecord(file: url, name: name, days: nil)) }
+        }
+        return found
     }
 
-    /// Whether a rebuild already kept every export for this set of left-out records.
-    private func keptAllExports(for records: [String]) throws -> Bool {
-        FileManager.default.fileExists(atPath: keptAllMarker(for: records).path)
+    private func damagedRecord(_ url: URL, id: String, using index: TranscriptIndex) throws -> DamagedRecord {
+        let listed = try index.recordingIDs().contains(id)
+        return DamagedRecord(file: url, name: id, days: listed ? try index.days(for: id) : nil)
     }
 
-    private func markKeptAllExports(for records: [String]) throws {
-        let marker = keptAllMarker(for: records)
-        try FileManager.default.createDirectory(at: marker.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try Data(records.sorted().joined(separator: "\n").utf8).write(to: marker, options: .atomic)
+    /// Whether a saved record exists and does not decode or is malformed. Other read errors throw.
+    private func isDamaged(_ url: URL) throws -> Bool {
+        do {
+            _ = try decodeSnapshot(url)
+            return false
+        } catch let error as CocoaError where error.code == .fileReadCorruptFile {
+            return true
+        } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
+            return false
+        }
     }
 
-    private func keptAllMarker(for records: [String]) -> URL {
-        let key = Self.version(of: Data(records.sorted().joined(separator: "\n").utf8)).prefix(16)
-        return replaced.appending(path: "markdown", directoryHint: .isDirectory).appending(path: ".rebuild-" + key)
+    /// The days with a Markdown export or a saved summary.
+    private func storedDays() throws -> Set<String> {
+        var days: Set<String> = []
+        for (folder, suffix) in [(markdown, ".md"), (summaries, ".json")] {
+            for url in try FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil) {
+                let name = url.lastPathComponent
+                guard name.hasSuffix(suffix) else { continue }
+                let day = String(name.dropLast(suffix.count))
+                if day.wholeMatch(of: /[0-9]{4}-[0-9]{2}-[0-9]{2}/) != nil { days.insert(day) }
+            }
+        }
+        return days
     }
 
-    /// Daily Markdown exports kept because a damaged record's words would otherwise have been lost
-    /// (`keepMarkdown`), by name.
-    public func replacedMarkdown() throws -> [URL] {
-        let folder = replaced.appending(path: "markdown", directoryHint: .isDirectory)
-        guard FileManager.default.fileExists(atPath: folder.path) else { return [] }
-        return try FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)
-            .filter { $0.pathExtension == "md" }.sorted { $0.lastPathComponent < $1.lastPathComponent }
+    /// Before a manual save writes anything over damage: copies each damaged record's file as it is,
+    /// and the Markdown export and summary JSON of every day it may hold words on (every stored day
+    /// when the index does not say), into a new folder, `replaced/<UTC time>-<record file>/`, laid out
+    /// like the store. Every repair gets its own folder; nothing is compared or reused. Returns the
+    /// days copied, which the save may then rewrite.
+    private func keepRecovery(_ damaged: [DamagedRecord], naming target: URL) throws -> Set<String> {
+        let all = try storedDays()
+        let days = damaged.reduce(into: Set<String>()) { $0.formUnion($1.days ?? all) }
+        let format = Self.formatter("yyyyMMdd'T'HHmmss.SSS'Z'", timeZone: .gmt)
+        let stem = target.deletingPathExtension().lastPathComponent
+        var folder = replaced.appending(path: format.string(from: Date()) + "-" + stem, directoryHint: .isDirectory)
+        if FileManager.default.fileExists(atPath: folder.path) {
+            folder = replaced.appending(path: folder.lastPathComponent + "-" + UUID().uuidString, directoryHint: .isDirectory)
+        }
+        var copies: [(from: URL, to: URL)] = damaged.map { ($0.file, folder.appending(path: "recordings/" + $0.file.lastPathComponent)) }
+        for day in days.sorted() {
+            copies.append((markdown.appending(path: day + ".md"), folder.appending(path: "transcripts/" + day + ".md")))
+            copies.append((summaryFile(day), folder.appending(path: "summaries/" + day + ".json")))
+        }
+        for copy in copies where FileManager.default.fileExists(atPath: copy.from.path) {
+            try FileManager.default.createDirectory(at: copy.to.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try FileManager.default.copyItem(at: copy.from, to: copy.to)
+        }
+        return days
     }
 
-    /// The saved transcripts replaced by a save that would otherwise have lost words, oldest name first.
+    /// The recovery folders kept by manual saves over damaged records (`keepRecovery`), oldest first.
+    public func recoveryFolders() throws -> [URL] {
+        guard FileManager.default.fileExists(atPath: replaced.path) else { return [] }
+        return try FileManager.default.contentsOfDirectory(at: replaced, includingPropertiesForKeys: [.isDirectoryKey])
+            .filter { (try? $0.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true }
+            .sorted { $0.lastPathComponent < $1.lastPathComponent }
+    }
+
+    /// The saved transcripts replaced by a confirmed regrouping, which would otherwise have lost words,
+    /// oldest name first.
     public func replacedTranscripts() throws -> [URL] {
         guard FileManager.default.fileExists(atPath: replaced.path) else { return [] }
         return try FileManager.default.contentsOfDirectory(at: replaced, includingPropertiesForKeys: nil)
@@ -329,31 +391,33 @@ public actor TranscriptStore {
         case saved
         /// Not saved: a fuller or newer transcript is kept.
         case kept
-        /// Not saved: the saved record is damaged, and it is never replaced automatically.
-        case damaged
+        /// Not saved: the saved record is damaged, or a day the save would rewrite may hold the words
+        /// of one (`TranscriptDamage.records`, recording IDs where known). Never done automatically.
+        case damaged([String])
     }
 
     /// A manual transcription can complete while the queue is exporting or recognizing.
     /// Compare and save in one actor turn so the older operation cannot overwrite it. Never replaces a
     /// transcript made from more of the recording's pages (`RecordingRevision.coversFewerPages`), and
-    /// never a damaged record, read as damaged, not missing, at every step.
+    /// never a damaged record, read as damaged, not missing, at every step, nor rewrites a day that may
+    /// hold a damaged record's words.
     func saveAutomatically(_ input: Transcript, recording: TranscriptionRecording,
                            replacing previous: Transcript?) throws -> AutomaticSave {
         let current: Transcript?
         switch try savedRecord(for: recording.id) {
-        case .damaged: return .damaged
+        case .damaged: return .damaged([recording.id])
         case .missing: current = nil
         case .readable(let transcript): current = transcript
         }
         guard current == previous else { return current?.sourceRevision == recording.source ? .saved : .kept }
         do {
-            try commit(input, sourceRevision: recording.source, wallClockAt: recording.wallClockAt,
+            _ = try commit(input, sourceRevision: recording.source, wallClockAt: recording.wallClockAt,
                        wallClockSpan: recording.wallClockSpan, sourceAudio: recording.sourceAudio,
                        unreadablePages: recording.unreadablePages, automatic: true)
         } catch TranscriptSaveRefusal.fullerTranscriptKept {
             return .kept
-        } catch is DamagedRecord {
-            return .damaged
+        } catch let damage as TranscriptDamage {
+            return .damaged(damage.records)
         }
         return .saved
     }
@@ -375,16 +439,6 @@ public actor TranscriptStore {
         } catch let error as CocoaError where error.code == .fileReadCorruptFile {
             return .damaged
         }
-    }
-
-    /// Which of `recordingIDs` have a saved record that the index leaves out (damaged or malformed):
-    /// automatic transcription skips them and counts them, so a damaged record never sends the queue
-    /// round a retry loop, and its JSON is kept. Transcribing such a recording by hand keeps the damaged
-    /// file in `replaced` before saving.
-    func leftOutRecords(among recordingIDs: [String]) throws -> Set<String> {
-        try ensureProjections()
-        let indexed = try TranscriptIndex(url: database).recordingIDs()
-        return Set(recordingIDs.filter { !indexed.contains($0) && FileManager.default.fileExists(atPath: file(for: $0).path) })
     }
 
     /// Which of `recordingIDs` have a saved record that does not decode now or is malformed, even if an
@@ -482,9 +536,12 @@ public actor TranscriptStore {
         return try TranscriptIndex(url: database).days(summarized: true)
     }
 
+    /// Days with passages and no current summary, leaving out each day that may hold a damaged
+    /// record's words: summary generation never rewrites one (`saveSummary`).
     public func daysNeedingSummary() throws -> [String] {
         try ensureProjections()
-        return try TranscriptIndex(url: database).days(summarized: false)
+        let index = try TranscriptIndex(url: database)
+        return try index.days(summarized: false).filter { try damage(on: [$0], using: index).isEmpty }
     }
 
     public func transcriptDay(_ day: String) throws -> TranscriptDay {
@@ -496,27 +553,54 @@ public actor TranscriptStore {
     }
 
     /// A recording can grow while the model is generating. Commit only against the
-    /// same passages, then project the atomic summary JSON into Markdown and SQLite.
+    /// same passages, then project the atomic summary JSON into Markdown and SQLite. A day that may hold
+    /// a damaged record's words (`damage(on:)`) is never rewritten: false, and nothing is written.
     @discardableResult
     func saveSummary(_ summary: DailySummary, for original: TranscriptDay) throws -> Bool {
-        let current = try transcriptDay(original.day)
+        guard original.day.wholeMatch(of: /[0-9]{4}-[0-9]{2}-[0-9]{2}/) != nil else {
+            throw CocoaError(.fileReadInvalidFileName)
+        }
+        let projectionsCurrent = try ensureProjections()
+        let index = try TranscriptIndex(url: database)
+        let current = try snapshot(original.day, using: index)
         guard current.fingerprint == original.fingerprint, !current.passages.isEmpty else { return false }
+        guard try damage(on: [current.day], using: index).isEmpty else { return false }
         try Task.checkCancellation()
         try invalidateProjections()
         let saved = SavedDailySummary(fingerprint: current.fingerprint, summary: summary)
         privacyChanged()
         defer { privacyChanged() }
         try JSONEncoder().encode(saved).write(to: summaryFile(current.day), options: .atomic)
-        let index = try TranscriptIndex(url: database)
         try writeMarkdown(for: current.day, using: index)
-        try stampContents.write(to: projectionStamp, options: .atomic)
+        if projectionsCurrent { try stampContents.write(to: projectionStamp, options: .atomic) }
         notifyObservers()
         return true
     }
 
     /// Recreate the SQLite database and the daily Markdown projections from the saved JSON.
+    ///
+    /// Every record is read before anything changes. If any is damaged (`damagedRecordFiles`), the
+    /// rebuild changes nothing, no index row, Markdown export or summary, and throws `TranscriptDamage`.
+    /// Otherwise every projection is written from the records as they were read.
     public func rebuild() throws {
         try Task.checkCancellation()
+        var snapshots: [String: TranscriptSnapshot] = [:]
+        var damaged: [String] = []
+        let files = try FileManager.default.contentsOfDirectory(at: records, includingPropertiesForKeys: nil)
+            .filter { $0.pathExtension == "json" }.sorted { $0.lastPathComponent < $1.lastPathComponent }
+        for url in files {
+            try Task.checkCancellation()
+            if let snapshot = try wellFormedSnapshot(url) {
+                snapshots[snapshot.transcript.recordingID] = snapshot
+            } else {
+                damaged.append(url.lastPathComponent)
+            }
+        }
+        if damagedRecordFiles != damaged {
+            damagedRecordFiles = damaged
+            notifyObservers()
+        }
+        guard damaged.isEmpty else { throw TranscriptDamage(records: damaged) }
         try invalidateProjections()
         try removeIfExists(database)
         for suffix in ["-journal", "-wal", "-shm"] {
@@ -525,51 +609,47 @@ public actor TranscriptStore {
         let index = try TranscriptIndex(url: database)
         try index.createSchema()
         var allDays: Set<String> = []
-        var leftOutNames: [String] = []
-        let files = try FileManager.default.contentsOfDirectory(at: records, includingPropertiesForKeys: nil)
         try index.beginUpdates()
-        for url in files where url.pathExtension == "json" {
+        for id in snapshots.keys.sorted() {
             try Task.checkCancellation()
-            // A transcript saved before Keeper refused its offsets stays on disk as it is, but is left
-            // out of the index and exports (so out of search, days and hand-offs) instead of failing
-            // the whole rebuild.
-            guard let transcript = try wellFormed(url) else {
-                leftOutNames.append(url.lastPathComponent)
-                continue
-            }
+            let transcript = snapshots[id]!.transcript
             let days = days(in: transcript)
             try index.update(transcript, days: days)
             allDays.formUnion(days)
         }
         try index.commitUpdates()
-        recordsLeftOut = leftOutNames.count
-        let exported = try exportedDays()
-        // A damaged record's days are unknown, and its day's Markdown may be the last readable copy of
-        // its words: the first rebuild that leaves out a set of damaged records keeps every export in
-        // `replaced/markdown` before any is rewritten, and while any record is left out none is
-        // deleted. Exports rewritten after that (a later rebuild, a time-zone change) no longer hold
-        // those words, so they are not kept again (`keptAllExports`).
-        if !leftOutNames.isEmpty, try !keptAllExports(for: leftOutNames) {
-            for day in exported { try keepMarkdown(markdown.appending(path: day + ".md"), damaged: leftOutNames) }
-            try markKeptAllExports(for: leftOutNames)
-        }
-        for day in allDays {
+        // From the records as they were read, all readable: a record damaged while the rebuild runs
+        // cannot take its words out of one day before they are written to another.
+        for day in allDays.sorted() {
             try Task.checkCancellation()
-            try writeMarkdown(for: day, using: index)
+            try writeMarkdown(for: day, using: index, known: snapshots)
         }
-        if leftOutNames.isEmpty {
-            for day in exported where !allDays.contains(day) {
-                try removeIfExists(markdown.appending(path: day + ".md"))
+        let exports = try FileManager.default.contentsOfDirectory(at: markdown, includingPropertiesForKeys: nil)
+        for url in exports where url.lastPathComponent.wholeMatch(of: /[0-9]{4}-[0-9]{2}-[0-9]{2}\.md/) != nil {
+            if !allDays.contains(url.deletingPathExtension().lastPathComponent) {
+                try removeIfExists(url)
             }
         }
         try stampContents.write(to: projectionStamp, options: .atomic)
         notifyObservers()
     }
 
-    private func ensureProjections() throws {
-        if (try? Data(contentsOf: projectionStamp)) != stampContents
-            || !FileManager.default.fileExists(atPath: database.path) {
+    /// Rebuilds out-of-date projections. True when they are current. False when the rebuild found a
+    /// damaged record and changed nothing: the store then reads from the index and exports the last
+    /// rebuild or save left, and never marks them current. Without an index to read, the damage
+    /// throws, unless `creatingIndex` (a manual save, the escape hatch), which starts an empty one.
+    @discardableResult
+    private func ensureProjections(creatingIndex: Bool = false) throws -> Bool {
+        guard (try? Data(contentsOf: projectionStamp)) != stampContents
+            || !FileManager.default.fileExists(atPath: database.path) else { return true }
+        do {
             try rebuild()
+            return true
+        } catch let damage as TranscriptDamage {
+            guard !FileManager.default.fileExists(atPath: database.path) else { return false }
+            guard creatingIndex else { throw damage }
+            try TranscriptIndex(url: database).createSchema()
+            return false
         }
     }
 
@@ -587,12 +667,8 @@ public actor TranscriptStore {
         return records.appending(path: name + ".json")
     }
 
-    /// A saved transcript, or nil when it cannot be decoded or is malformed (`Transcript.isWellFormed`).
-    /// Other read errors, such as a protected file, still throw.
-    private func wellFormed(_ url: URL) throws -> Transcript? {
-        try wellFormedSnapshot(url)?.transcript
-    }
-
+    /// A saved transcript and its version, or nil when it cannot be decoded or is malformed
+    /// (`Transcript.isWellFormed`). Other read errors, such as a protected file, still throw.
     private func wellFormedSnapshot(_ url: URL) throws -> TranscriptSnapshot? {
         do {
             return try decodeSnapshot(url)
@@ -637,13 +713,17 @@ public actor TranscriptStore {
         try read(day, using: index).day
     }
 
-    private func read(_ day: String, using index: TranscriptIndex) throws -> TranscriptDaySnapshot {
+    /// A day's passages and summary, from the records the index lists on it: from `known` where it holds
+    /// one, otherwise read from disk now.
+    private func read(_ day: String, using index: TranscriptIndex,
+                      known: [String: TranscriptSnapshot] = [:]) throws -> TranscriptDaySnapshot {
         var passages: [DailyPassage] = []
         var snapshots: [String: TranscriptSnapshot] = [:]
         for id in try index.recordings(for: day) {
             try Task.checkCancellation()
-            // Left out, as the rebuild leaves it out, if an index made before still lists it.
-            guard let snapshot = try wellFormedSnapshot(file(for: id)) else { continue }
+            // A record damaged since the index was built is left out of what is shown; no write uses
+            // a day read without it (`writeMarkdown`).
+            guard let snapshot = try known[id] ?? wellFormedSnapshot(file(for: id)) else { continue }
             snapshots[id] = snapshot
             let transcript = snapshot.transcript
             for segment in transcript.segments {
@@ -669,14 +749,16 @@ public actor TranscriptStore {
         return TranscriptDaySnapshot(day: detail, transcripts: snapshots)
     }
 
-    private func writeMarkdown(for day: String, using index: TranscriptIndex) throws {
+    /// Rewrites a day's Markdown export and summary from its records. The safety net under every
+    /// write: a day that lists a record that no longer decodes is never rewritten, since its export and
+    /// summary may be the last readable copy of those words, unless the caller copied them first
+    /// (`preserved`, `keepRecovery`). It throws `TranscriptDamage` with nothing changed.
+    private func writeMarkdown(for day: String, using index: TranscriptIndex, known: [String: TranscriptSnapshot] = [:],
+                               preserved: Set<String> = []) throws {
         let destination = markdown.appending(path: day + ".md")
-        let snapshot = try read(day, using: index)
-        // A record the index lists that no longer decodes was damaged after the index was built: the
-        // export about to be rewritten without it may be the last readable copy of its words. Kept
-        // once per day and set of damaged records, however often the day is saved again.
-        let damaged = Set(try index.recordings(for: day)).filter { snapshot.transcripts[$0] == nil }
-        if !damaged.isEmpty { try keepMarkdown(destination, damaged: damaged.map { file(for: $0).lastPathComponent }) }
+        let snapshot = try read(day, using: index, known: known)
+        let damaged = try index.recordings(for: day).filter { snapshot.transcripts[$0] == nil }
+        guard damaged.isEmpty || preserved.contains(day) else { throw TranscriptDamage(records: damaged.sorted()) }
         let current = snapshot.day
         try index.replaceSummary(current.summary, for: day)
         if current.summary == nil { try removeIfExists(summaryFile(day)) }

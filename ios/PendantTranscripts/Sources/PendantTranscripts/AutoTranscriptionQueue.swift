@@ -83,8 +83,10 @@ public struct AutoTranscriptionStatus: Codable, Equatable, Sendable {
     public internal(set) var lastRun: Date?
     public internal(set) var engineUnavailableReason: String?
     public internal(set) var lastFailure: String?
-    /// Recordings the last run skipped because their saved transcript file is damaged. Automatic
-    /// transcription never replaces one; its JSON and Markdown are kept as they are.
+    /// Damaged saved transcript records the last run found: recordings it skipped because their own
+    /// record is damaged, and records on a day it would have rewritten (by recording ID where the index
+    /// knows it, otherwise by file name). Automatic transcription never replaces one or rewrites such a
+    /// day; their JSON, Markdown and summaries are kept as they are.
     public internal(set) var damagedRecordIDs: [String]?
 }
 
@@ -128,8 +130,8 @@ public actor AutoTranscriptionQueue {
     /// queued (`RecordingRevision.isIncompleteRead`): a transcript is never replaced by one from fewer
     /// pages because some could not be read. After a confirmed regrouping it is queued, and the store
     /// keeps the fuller transcript's file when it is replaced. A recording whose saved record is damaged
-    /// is skipped and counted, not retried (`TranscriptStore.leftOutRecords`, and
-    /// `TranscriptStore.damagedRecords` for one damaged since the index was built).
+    /// is skipped and reported, not retried (`TranscriptStore.damagedRecords`): every recording's saved
+    /// record is checked, whatever its revision, so every damaged one is reported.
     public func pending(in recordings: [TranscriptionRecording]) async throws -> [TranscriptionRecording] {
         try await select(recordings).work
     }
@@ -137,9 +139,9 @@ public actor AutoTranscriptionQueue {
     /// The work `pending` returns, and the recordings skipped because their saved record is damaged.
     private func select(_ recordings: [TranscriptionRecording]) async throws -> (work: [TranscriptionRecording], damaged: Set<String>) {
         let saved = try await store.indexedRevisions()
-        let damaged = try await store.leftOutRecords(among: recordings.map(\.id))
+        let damaged = try await store.damagedRecords(among: recordings.map(\.id))
         let status = try await store.autoTranscriptionStatus()
-        var eligible = recordings.filter { recording in
+        let eligible = recordings.filter { recording in
             guard !recording.inICloudDrive, saved[recording.id] != recording.source, !damaged.contains(recording.id) else { return false }
             if let old = saved[recording.id], recording.source.isIncompleteRead(of: old, unreadablePages: recording.unreadablePages) {
                 return false
@@ -147,14 +149,10 @@ public actor AutoTranscriptionQueue {
             let prior = status.attempts?[recording.id]
             return prior?.revision != recording.source || (prior?.count ?? 0) < Self.attemptLimit
         }.sorted { ($0.source.start, $0.id) < ($1.source.start, $1.id) }
-        // A record damaged since the index was built is still listed in it: each candidate's own file
-        // is decoded too.
-        let unreadable = try await store.damagedRecords(among: eligible.map(\.id))
-        eligible.removeAll { unreadable.contains($0.id) }
         guard let cursor = status.cursor,
               let split = eligible.firstIndex(where: { ($0.source.start, $0.id) > (cursor.start, cursor.id) })
-        else { return (eligible, damaged.union(unreadable)) }
-        return (Array(eligible[split...] + eligible[..<split]), damaged.union(unreadable))
+        else { return (eligible, damaged) }
+        return (Array(eligible[split...] + eligible[..<split]), damaged)
     }
 
     /// Refresh the displayed backlog after a sync, without starting recognition.
@@ -248,11 +246,18 @@ public actor AutoTranscriptionQueue {
                     guard transcript.recordingID == recording.id, transcript.recordingStart == recording.source.start else {
                         throw CocoaError(.coderInvalidValue)
                     }
-                    // Done for this run either way: saved, a fuller or newer transcript kept, or the saved
-                    // record found damaged (never replaced automatically) and reported.
-                    if try await store.saveAutomatically(transcript, recording: recording, replacing: previous) == .damaged {
+                    // Done for this run either way: saved, a fuller or newer transcript kept, or damage
+                    // found (never written over automatically) and reported.
+                    switch try await store.saveAutomatically(transcript, recording: recording, replacing: previous) {
+                    case .damaged(let records) where records.contains(recording.id):
                         skip(recording.id, asDamaged: &damaged, status: &status, lastAttempt: lastAttempt)
-                    } else {
+                    case .damaged(let records):
+                        // Another record on a day this one would rewrite is damaged: reported, and the
+                        // attempt stays charged, so it is not transcribed again on every run.
+                        damaged.formUnion(records)
+                        status.damagedRecordIDs = damaged.sorted()
+                        if !lastAttempt { status.queuedCount -= 1 }
+                    case .saved, .kept:
                         status.attempts?[recording.id] = nil
                         if !lastAttempt { status.queuedCount -= 1 }
                     }

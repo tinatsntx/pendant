@@ -333,7 +333,7 @@ func temporaryDirectory() throws -> URL {
 }
 
 /// Gemini round 4, 6: a time-zone change that fails (a transcript file that cannot be read, here a
-/// folder where a record should be: a storage error, unlike a damaged record, which is left out) keeps the
+/// folder where a record should be: a storage error; a damaged record stops it too) keeps the
 /// old zone, formatters and projection stamp: once the file is fixed, the store names days and writes
 /// its stamp in the old zone, and a later call can still move it.
 @Test func aFailedTimeZoneChangeKeepsTheOldZone() async throws {
@@ -552,39 +552,6 @@ private func words(_ id: String, _ text: String, at start: Date) -> Transcript {
     #expect(try await store.snapshot(for: "dev:1:e1:10:0")?.transcript.segments.first?.text == "Second synthetic words.")
 }
 
-/// Codex minor 8: a transcript saved before Keeper refused huge offsets no longer blocks the rebuild. Its
-/// JSON stays as it is, it is left out of the index and exports, the rest is rebuilt, and the stamp is set.
-@Test func aRebuildLeavesAMalformedTranscriptOutAndIndexesTheRest() async throws {
-    let directory = try temporaryDirectory()
-    defer { try? FileManager.default.removeItem(at: directory) }
-    let store = try TranscriptStore(directory: directory, timeZone: .gmt)
-    let start = try #require(ISO8601DateFormatter().date(from: "2026-12-01T12:00:00Z"))
-    try await store.save(words("dev:1:e1:10:0", "Bluebird synthetic words.", at: start))
-    try await store.save(words("dev:1:e1:20:0", "Kestrel synthetic words.", at: start.addingTimeInterval(600)))
-    let records = directory.appending(path: "recordings", directoryHint: .isDirectory)
-    var damaged: URL?
-    for file in try FileManager.default.contentsOfDirectory(at: records, includingPropertiesForKeys: nil) {
-        let text = try String(contentsOf: file, encoding: .utf8)
-        guard text.contains("Bluebird") else { continue }
-        try Data(text.replacingOccurrences(of: #""endOffset":5"#, with: #""endOffset":1e300"#).utf8).write(to: file)
-        damaged = file
-    }
-    let file = try #require(damaged)
-    let before = try Data(contentsOf: file)
-    try await store.rebuild()
-    #expect(await store.recordsLeftOut == 1)
-    #expect(try Data(contentsOf: file) == before)
-    #expect(try await store.search("Kestrel").map(\.recordingID) == ["dev:1:e1:20:0"])
-    #expect(try await store.search("Bluebird").isEmpty)
-    let day = try await store.daySnapshot("2026-12-01")
-    #expect(Set(day.transcripts.keys) == ["dev:1:e1:20:0"])
-    #expect(day.day.passages.map(\.recordingID) == ["dev:1:e1:20:0"])
-    #expect(try await store.searchMatches("Bluebird").isEmpty)
-    // The stamp is set, so the next read does not rebuild again.
-    let stamp = directory.appending(path: ".transcript-projections")
-    #expect(FileManager.default.fileExists(atPath: stamp.path))
-}
-
 /// Codex major 4: a scan that could not read some pages makes a recording look shorter. Automatic
 /// transcription never replaces a transcript with one made from fewer of the same recording's pages.
 @Test func aTranscriptIsNeverReplacedByOneFromFewerPages() async throws {
@@ -690,99 +657,224 @@ private func file(containing text: String, in directory: URL) throws -> URL {
     #expect(try await store.autoTranscriptionStatus().queuedCount == 0)
 }
 
-/// Round 7, Codex major 6 and Gemini G5: a record that cannot be decoded (truncated, or a missing
-/// field) is left out of the rebuild and counted, its JSON kept; the rest is indexed. Automatic
-/// transcription skips it without a failure, so it is never retried in a loop; transcribing it by hand
-/// keeps the damaged file before saving.
-@Test func aDamagedRecordIsLeftOutCountedAndNeverRetried() async throws {
-    let directory = try temporaryDirectory()
-    defer { try? FileManager.default.removeItem(at: directory) }
-    let store = try TranscriptStore(directory: directory, timeZone: .gmt)
-    let start = try #require(ISO8601DateFormatter().date(from: "2026-12-01T12:00:00Z"))
-    try await store.save(words("dev:1:e1:10:0", "Bluebird synthetic words.", at: start))
-    try await store.save(words("dev:1:e1:20:0", "Kestrel synthetic words.", at: start.addingTimeInterval(600)))
-    try await store.save(words("dev:1:e1:30:0", "Heron synthetic words.", at: start.addingTimeInterval(1200)))
-    let truncated = try file(containing: "Bluebird", in: directory)
-    let truncatedBytes = Data(try Data(contentsOf: truncated).prefix(40))
-    try truncatedBytes.write(to: truncated)
-    let missingField = try file(containing: "Heron", in: directory)
-    let missingBytes = Data(#"{"recordingID":"dev:1:e1:30:0"}"#.utf8)
-    try missingBytes.write(to: missingField)
-    try await store.rebuild()
-    #expect(await store.recordsLeftOut == 2)
-    #expect(try Data(contentsOf: truncated) == truncatedBytes && Data(contentsOf: missingField) == missingBytes)
-    #expect(try await store.search("Kestrel").count == 1)
-    #expect(try await store.search("Bluebird").isEmpty)
-    #expect(try await store.transcriptDay("2026-12-01").passages.map(\.text) == ["Kestrel synthetic words."])
-
-    let queue = AutoTranscriptionQueue(store: store, transcriber: FakeTranscriber(segments: [
-        .init(startOffset: 0, endOffset: 1, text: "Retranscribed.")])) { nil }
-    let damaged = [TranscriptionRecording(id: "dev:1:e1:10:0", start: start, duration: 30, revision: "10:12:3", unreadablePages: []),
-                   TranscriptionRecording(id: "dev:1:e1:30:0", start: start, duration: 30, revision: "30:31:2", unreadablePages: [])]
-    #expect(try await queue.refresh(damaged) == 0)
-    try await queue.run(damaged, deadline: Date().addingTimeInterval(30)) { _ in URL(fileURLWithPath: "/synthetic.wav") }
-    let status = try await store.autoTranscriptionStatus()
-    #expect(status.lastFailure == nil && status.queuedCount == 0)
-    #expect(try Data(contentsOf: truncated) == truncatedBytes)
-    // By hand: saved, and the damaged file kept.
-    try await store.save(words("dev:1:e1:10:0", "Retranscribed by hand.", at: start))
-    #expect(try await store.transcript(for: "dev:1:e1:10:0")?.segments.first?.text == "Retranscribed by hand.")
-    #expect(try await store.replacedTranscripts().map { try Data(contentsOf: $0) } == [truncatedBytes])
-}
-
-
-/// Review at 712fd00, Codex blocker 2: a rebuild that leaves out a damaged record never deletes or
-/// rewrites a day's Markdown, the last readable copy of its words, without keeping it first.
-@Test func aRebuildKeepsTheLastReadableCopyOfADamagedRecordsWords() async throws {
-    let directory = try temporaryDirectory()
-    defer { try? FileManager.default.removeItem(at: directory) }
-    let store = try TranscriptStore(directory: directory, timeZone: .gmt)
-    let start = try #require(ISO8601DateFormatter().date(from: "2026-12-01T12:00:00Z"))
-    // Alone on its day, and sharing a day with a readable record.
-    try await store.save(words("dev:1:e1:10:0", "Bluebird synthetic words.", at: start))
-    try await store.save(words("dev:1:e1:20:0", "Kestrel synthetic words.", at: start.addingTimeInterval(86_400)))
-    try await store.save(words("dev:1:e1:30:0", "Wren synthetic words.", at: start.addingTimeInterval(86_400 + 600)))
-    for name in ["Bluebird", "Wren"] {
-        let record = try file(containing: name, in: directory)
-        try Data(try Data(contentsOf: record).prefix(40)).write(to: record)
+/// Every file under `directory`, by path relative to it, with its bytes.
+private func files(in directory: URL) throws -> [String: Data] {
+    var result: [String: Data] = [:]
+    for path in FileManager.default.subpaths(atPath: directory.path) ?? [] {
+        var isDirectory: ObjCBool = false
+        let url = directory.appending(path: path)
+        guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory), !isDirectory.boolValue else { continue }
+        result[path] = try Data(contentsOf: url)
     }
-    try await store.rebuild()
-    #expect(await store.recordsLeftOut == 2)
-    let exports = directory.appending(path: "transcripts", directoryHint: .isDirectory)
-    // The day whose only record is damaged keeps its export.
-    #expect(try String(contentsOf: exports.appending(path: "2026-12-01.md"), encoding: .utf8).contains("Bluebird"))
-    // The shared day is rewritten without the damaged words, which are kept first.
-    #expect(try !String(contentsOf: exports.appending(path: "2026-12-02.md"), encoding: .utf8).contains("Wren"))
-    let kept = try await store.replacedMarkdown().map { try String(contentsOf: $0, encoding: .utf8) }
-    #expect(kept.contains { $0.contains("Bluebird") } && kept.contains { $0.contains("Wren") })
-    // Kept once per set of damaged records: later rebuilds, a time-zone change included, keep nothing more.
-    try await store.rebuild()
-    try await store.setTimeZone(TimeZone(identifier: "Asia/Tokyo")!)
-    #expect(try await store.replacedMarkdown().count == kept.count)
+    return result
 }
 
-/// A record damaged after the index was built is still listed in it: a save to its day keeps the
-/// export before rewriting it, and automatic transcription skips the record (Codex G5).
-@Test func aRecordDamagedAfterIndexingIsKeptAndSkipped() async throws {
+/// Whether these words survive in a transcript record, an export or a summary somewhere under
+/// `directory` (the search index is not counted).
+private func survives(_ text: String, in directory: URL) throws -> Bool {
+    try files(in: directory).contains { path, data in
+        !path.contains("transcript-search") && String(decoding: data, as: UTF8.self).contains(text)
+    }
+}
+
+private func damage(_ record: URL) throws -> Data {
+    let bytes = Data(try Data(contentsOf: record).prefix(40))
+    try bytes.write(to: record)
+    return bytes
+}
+
+/// Review at a32728c: a rebuild that finds a damaged record (truncated, a missing field, or an offset
+/// Keeper now refuses) changes nothing. Every file in the store, the index, exports, summaries and the
+/// projection stamp included, is byte-identical after the rebuild and a time-zone change, which is
+/// refused and keeps the old zone; and, once projections are out of date, after reads, which use the
+/// index the last save left.
+@Test func aRebuildWithADamagedRecordChangesNothing() async throws {
+    enum Kind: CaseIterable { case truncated, missingField, malformedOffset }
+    for kind in Kind.allCases {
+        let directory = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = try TranscriptStore(directory: directory, timeZone: .gmt)
+        let start = try #require(ISO8601DateFormatter().date(from: "2026-12-01T12:00:00Z"))
+        try await store.save(words("dev:1:e1:10:0", "Bluebird synthetic words.", at: start))
+        try await store.save(words("dev:1:e1:20:0", "Kestrel synthetic words.", at: start.addingTimeInterval(600)))
+        try await store.save(words("dev:1:e1:30:0", "Wren synthetic words.", at: start.addingTimeInterval(86_400)))
+        #expect(try await store.saveSummary(DailySummary(engine: .extractive, text: "Synthetic day note."),
+                                            for: store.transcriptDay("2026-12-01")))
+        let record = try file(containing: "Bluebird", in: directory)
+        switch kind {
+        case .truncated: _ = try damage(record)
+        case .missingField: try Data(#"{"recordingID":"dev:1:e1:10:0"}"#.utf8).write(to: record)
+        case .malformedOffset:
+            let text = try String(contentsOf: record, encoding: .utf8)
+            try Data(text.replacingOccurrences(of: #""endOffset":5"#, with: #""endOffset":1e300"#).utf8).write(to: record)
+        }
+        let before = try files(in: directory)
+        await #expect(throws: TranscriptDamage(records: [record.lastPathComponent])) { try await store.rebuild() }
+        await #expect(throws: TranscriptDamage.self) { try await store.setTimeZone(TimeZone(identifier: "Asia/Tokyo")!) }
+        #expect(await store.timeZone.identifier == "GMT", "\(kind)")
+        #expect(try files(in: directory) == before, "\(kind)")
+        #expect(await store.damagedRecordFiles == [record.lastPathComponent], "\(kind)")
+
+        // As after an interrupted save: reads use the index as it is, and rebuild nothing.
+        try FileManager.default.removeItem(at: directory.appending(path: ".transcript-projections"))
+        let interrupted = try files(in: directory)
+        #expect(try await store.search("Kestrel").map(\.recordingID) == ["dev:1:e1:20:0"], "\(kind)")
+        #expect(try await store.transcriptDay("2026-12-02").passages.map(\.text) == ["Wren synthetic words."], "\(kind)")
+        #expect(try await store.searchMatches("Bluebird").isEmpty, "\(kind)")
+        #expect(try files(in: directory) == interrupted, "\(kind)")
+    }
+    #expect(TranscriptDamage(records: []).localizedDescription
+        == "A transcript file is damaged, so Keeper left all transcripts as they were. Search may be out of date.")
+}
+
+/// Review at a32728c, Codex finding 1: damage, a manual Transcribe with new words, damage again, an
+/// automatic rebuild, and again, with the repaired record on its old day or moved to another each
+/// time. Every version of the words survives on disk: each manual repair copies first into a folder of
+/// its own, and a rebuild that finds damage changes nothing.
+@Test func repeatedDamageNeverLosesAVersionOfTheWords() async throws {
+    for moved in [false, true] {
+        let directory = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = try TranscriptStore(directory: directory, timeZone: .gmt)
+        let start = try #require(ISO8601DateFormatter().date(from: "2026-12-01T12:00:00Z"))
+        let id = "dev:1:e1:10:0"
+        let versions = ["Bluebird first words.", "Bluebird second words.", "Bluebird third words."]
+        try await store.save(words(id, versions[0], at: start))
+        try await store.save(words("dev:1:e1:20:0", "Kestrel shared words.", at: start.addingTimeInterval(600)))
+        let record = try file(containing: "Bluebird", in: directory)
+        let stamp = directory.appending(path: ".transcript-projections")
+        func automaticRebuild() async throws {
+            try? FileManager.default.removeItem(at: stamp)
+            await #expect(throws: TranscriptDamage.self) { try await store.rebuild() }
+            _ = try await store.search("Kestrel")
+            _ = try await store.daysNeedingSummary()
+        }
+        for (step, version) in versions.enumerated() {
+            if step > 0 {
+                let day = start.addingTimeInterval(moved ? Double(step) * 86_400 : 0)
+                try await store.save(words(id, version, at: day))
+            }
+            _ = try damage(record)
+            try await automaticRebuild()
+        }
+        for version in versions { #expect(try survives(version, in: directory), "\(version), moved: \(moved)") }
+        #expect(try survives("Kestrel shared words.", in: directory))
+        #expect(try await store.recoveryFolders().count == 2, "moved: \(moved)")
+    }
+}
+
+/// Review at a32728c, Codex finding 2: a summary save interrupted after its JSON was committed and
+/// before the Markdown, then the other of the day's two records damaged. Neither the rebuild, a summary
+/// save nor automatic transcription deletes or rewrites the committed summary or the day's export;
+/// a manual save copies both first.
+@Test func anInterruptedSummarySaveKeepsItsSummary() async throws {
     let directory = try temporaryDirectory()
     defer { try? FileManager.default.removeItem(at: directory) }
     let store = try TranscriptStore(directory: directory, timeZone: .gmt)
     let start = try #require(ISO8601DateFormatter().date(from: "2026-12-01T12:00:00Z"))
-    try await store.save(words("dev:1:e1:10:0", "Bluebird synthetic words.", at: start))
-    let record = try file(containing: "Bluebird", in: directory)
-    let damagedBytes = Data(try Data(contentsOf: record).prefix(40))
-    try damagedBytes.write(to: record)
+    let day = "2026-12-01"
+    let bluebird = "dev:1:e1:10:0"
+    try await store.save(words(bluebird, "Bluebird morning words.", at: start),
+                         sourceRevision: RecordingRevision(start: start, duration: 30, revision: "10:12:3"), wallClockAt: nil)
+    try await store.save(words("dev:1:e1:20:0", "Kestrel noon words.", at: start.addingTimeInterval(600)))
+    let export = directory.appending(path: "transcripts/\(day).md")
+    let beforeSummary = try Data(contentsOf: export)
+    #expect(try await store.saveSummary(DailySummary(engine: .extractive, text: "Synthetic committed summary."),
+                                        for: store.transcriptDay(day)))
+    let summaryFile = directory.appending(path: "summaries/\(day).json")
+    let committed = try Data(contentsOf: summaryFile)
+    // Interrupted after the summary JSON: the export not yet rewritten, the stamp not yet written.
+    try beforeSummary.write(to: export)
+    try FileManager.default.removeItem(at: directory.appending(path: ".transcript-projections"))
+    _ = try damage(file(containing: "Kestrel", in: directory))
 
+    await #expect(throws: TranscriptDamage.self) { try await store.rebuild() }
+    let shown = try await store.transcriptDay(day)
+    #expect(try await !store.saveSummary(DailySummary(engine: .extractive, text: "Without Kestrel."), for: shown))
     let queue = AutoTranscriptionQueue(store: store, transcriber: FakeTranscriber(segments: [
         .init(startOffset: 0, endOffset: 1, text: "Retranscribed.")])) { nil }
-    let damaged = [TranscriptionRecording(id: "dev:1:e1:10:0", start: start, duration: 30, revision: "10:12:3", unreadablePages: [])]
-    #expect(try await queue.pending(in: damaged).isEmpty)
-    try await queue.run(damaged, deadline: Date().addingTimeInterval(30)) { _ in URL(fileURLWithPath: "/synthetic.wav") }
-    #expect(try Data(contentsOf: record) == damagedBytes)
+    let grown = [TranscriptionRecording(id: bluebird, start: start, duration: 50, revision: "10:14:5", unreadablePages: [])]
+    try await queue.run(grown, deadline: Date().addingTimeInterval(30)) { _ in URL(fileURLWithPath: "/synthetic.wav") }
+    #expect(try Data(contentsOf: summaryFile) == committed)
+    #expect(try Data(contentsOf: export) == beforeSummary)
+    #expect(try await store.transcript(for: bluebird)?.segments.first?.text == "Bluebird morning words.")
+    let status = try await store.autoTranscriptionStatus()
+    #expect(status.damagedRecordIDs == ["dev:1:e1:20:0"] && status.lastFailure == nil && status.queuedCount == 0)
 
-    try await store.save(words("dev:1:e1:20:0", "Kestrel synthetic words.", at: start.addingTimeInterval(600)))
-    let kept = try await store.replacedMarkdown().map { try String(contentsOf: $0, encoding: .utf8) }
-    #expect(kept.count == 1 && kept[0].contains("Bluebird"))
+    // By hand: the summary and the export are copied before the day is rewritten.
+    try await store.save(words(bluebird, "Bluebird by hand.", at: start))
+    let folder = try #require(try await store.recoveryFolders().first)
+    #expect(try Data(contentsOf: folder.appending(path: "summaries/\(day).json")) == committed)
+    #expect(try Data(contentsOf: folder.appending(path: "transcripts/\(day).md")) == beforeSummary)
+}
+
+/// Review at a32728c, Codex finding 4: a damaged record whose recording has not changed is reported
+/// too. The damage check covers every recording, apart from the revision filter.
+@Test func aDamagedRecordIsReportedWhateverItsRevision() async throws {
+    let directory = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let store = try TranscriptStore(directory: directory, timeZone: .gmt)
+    let start = try #require(ISO8601DateFormatter().date(from: "2026-12-01T12:00:00Z"))
+    let id = "dev:1:e1:10:0"
+    try await store.save(words(id, "Bluebird synthetic words.", at: start),
+                         sourceRevision: RecordingRevision(start: start, duration: 30, revision: "10:12:3"), wallClockAt: nil)
+    let damagedBytes = try damage(file(containing: "Bluebird", in: directory))
+    let record = try #require(try FileManager.default.contentsOfDirectory(
+        at: directory.appending(path: "recordings"), includingPropertiesForKeys: nil).first)
+    let queue = AutoTranscriptionQueue(store: store, transcriber: FakeTranscriber(segments: [
+        .init(startOffset: 0, endOffset: 1, text: "Retranscribed.")])) { nil }
+    let unchanged = [TranscriptionRecording(id: id, start: start, duration: 30, revision: "10:12:3", unreadablePages: [])]
+    #expect(try await queue.refresh(unchanged) == 0)
+    try await queue.run(unchanged, deadline: Date().addingTimeInterval(30)) { _ in URL(fileURLWithPath: "/synthetic.wav") }
+    let status = try await store.autoTranscriptionStatus()
+    #expect(status.damagedRecordIDs == [id] && status.lastFailure == nil && status.queuedCount == 0)
+    #expect(try Data(contentsOf: record) == damagedBytes)
+}
+
+/// A record damaged after the index was built is still listed on its day. Automatic work never
+/// rewrites that day: another recording's transcript landing on it is not saved and the damaged record
+/// is reported; summary generation leaves the day out, and a summary save is refused. A manual save to
+/// the day copies the damaged record and the day's export first; a save to another day copies nothing.
+@Test func aDayListingADamagedRecordIsNeverRewrittenAutomatically() async throws {
+    let directory = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let store = try TranscriptStore(directory: directory, timeZone: .gmt)
+    let start = try #require(ISO8601DateFormatter().date(from: "2026-12-01T12:00:00Z"))
+    let day = "2026-12-01"
+    let bluebird = "dev:1:e1:10:0"
+    let kestrel = "dev:1:e1:20:0"
+    try await store.save(words(bluebird, "Bluebird synthetic words.", at: start))
+    try await store.save(words(kestrel, "Kestrel synthetic words.", at: start.addingTimeInterval(600)),
+                         sourceRevision: RecordingRevision(start: start.addingTimeInterval(600), duration: 30, revision: "20:22:3"),
+                         wallClockAt: nil)
+    let record = try file(containing: "Bluebird", in: directory)
+    let damagedBytes = try damage(record)
+    let export = directory.appending(path: "transcripts/\(day).md")
+    let exportBytes = try Data(contentsOf: export)
+
+    let queue = AutoTranscriptionQueue(store: store, transcriber: FakeTranscriber(segments: [
+        .init(startOffset: 0, endOffset: 1, text: "Kestrel retranscribed.")])) { nil }
+    let grown = [TranscriptionRecording(id: kestrel, start: start.addingTimeInterval(600), duration: 50, revision: "20:24:5",
+                                        unreadablePages: [])]
+    try await queue.run(grown, deadline: Date().addingTimeInterval(30)) { _ in URL(fileURLWithPath: "/synthetic.wav") }
+    #expect(try Data(contentsOf: export) == exportBytes)
+    #expect(try await store.transcript(for: kestrel)?.segments.first?.text == "Kestrel synthetic words.")
+    let status = try await store.autoTranscriptionStatus()
+    #expect(status.damagedRecordIDs == [bluebird] && status.lastFailure == nil && status.queuedCount == 0)
+    #expect(try await store.daysNeedingSummary().isEmpty)
+    #expect(try await !store.saveSummary(DailySummary(engine: .extractive, text: "Without Bluebird."),
+                                         for: store.transcriptDay(day)))
+    #expect(!FileManager.default.fileExists(atPath: directory.appending(path: "summaries/\(day).json").path))
+    #expect(try Data(contentsOf: export) == exportBytes)
+    #expect(try await store.recoveryFolders().isEmpty)
+
+    try await store.save(words(kestrel, "Kestrel by hand.", at: start.addingTimeInterval(600)))
+    let folders = try await store.recoveryFolders()
+    try #require(folders.count == 1)
+    #expect(try Data(contentsOf: folders[0].appending(path: "recordings/" + record.lastPathComponent)) == damagedBytes)
+    #expect(try Data(contentsOf: folders[0].appending(path: "transcripts/\(day).md")) == exportBytes)
+    try await store.save(words("dev:1:e1:30:0", "Wren next day.", at: start.addingTimeInterval(86_400)))
+    #expect(try await store.recoveryFolders().count == 1)
 }
 
 /// Review at c61f5d4, Codex blocker 2: a record damaged after the queue selected it is read as
@@ -829,41 +921,71 @@ private func file(containing text: String, in directory: URL) throws -> URL {
         let status = try await store.autoTranscriptionStatus()
         #expect(status.damagedRecordIDs == [id] && status.lastFailure == nil && status.queuedCount == 0, "\(moment)")
         #expect(try await store.replacedTranscripts().isEmpty, "\(moment)")
+        #expect(try await store.recoveryFolders().isEmpty, "\(moment)")
     }
 }
 
-/// A manual Transcribe over a damaged record keeps the damaged JSON and the Markdown of its day before
-/// writing anything.
-@Test func aManualSaveOverADamagedRecordKeepsItsMarkdownFirst() async throws {
+/// Review at a32728c: a manual Transcribe over a damaged record first copies the damaged JSON, and the
+/// export and summary of every day the index lists it on, into a new folder named for the time and the
+/// record. Each repair gets a folder of its own; nothing is compared or reused.
+@Test func aManualSaveOverADamagedRecordCopiesEverythingFirst() async throws {
     let directory = try temporaryDirectory()
     defer { try? FileManager.default.removeItem(at: directory) }
     let store = try TranscriptStore(directory: directory, timeZone: .gmt)
     let start = try #require(ISO8601DateFormatter().date(from: "2026-12-01T12:00:00Z"))
+    let day = "2026-12-01"
     let id = "dev:1:e1:10:0"
     try await store.save(words(id, "Bluebird synthetic words.", at: start))
+    #expect(try await store.saveSummary(DailySummary(engine: .extractive, text: "Synthetic day note."),
+                                        for: store.transcriptDay(day)))
     let record = try file(containing: "Bluebird", in: directory)
-    let damagedBytes = Data(try Data(contentsOf: record).prefix(40))
-    try damagedBytes.write(to: record)
+    let exportBytes = try Data(contentsOf: directory.appending(path: "transcripts/\(day).md"))
+    let summaryBytes = try Data(contentsOf: directory.appending(path: "summaries/\(day).json"))
+    let damagedBytes = try damage(record)
     try await store.save(words(id, "Retranscribed by hand.", at: start))
     #expect(try await store.transcript(for: id)?.segments.first?.text == "Retranscribed by hand.")
-    #expect(try await store.replacedTranscripts().map { try Data(contentsOf: $0) } == [damagedBytes])
-    let kept = try await store.replacedMarkdown().map { try String(contentsOf: $0, encoding: .utf8) }
-    #expect(kept.count == 1 && kept[0].contains("Bluebird"))
+    let folders = try await store.recoveryFolders()
+    try #require(folders.count == 1)
+    let stem = record.deletingPathExtension().lastPathComponent
+    #expect(folders[0].lastPathComponent.wholeMatch(of: /[0-9]{8}T[0-9]{6}\.[0-9]{3}Z-[0-9a-f]{64}(-.+)?/) != nil)
+    #expect(folders[0].lastPathComponent.contains(stem))
+    #expect(try Data(contentsOf: folders[0].appending(path: "recordings/" + record.lastPathComponent)) == damagedBytes)
+    #expect(try Data(contentsOf: folders[0].appending(path: "transcripts/\(day).md")) == exportBytes)
+    #expect(try Data(contentsOf: folders[0].appending(path: "summaries/\(day).json")) == summaryBytes)
+    #expect(try await store.replacedTranscripts().isEmpty)
+    // Damaged and repaired again: a second folder, holding the second version.
+    _ = try damage(record)
+    try await store.save(words(id, "Repaired again.", at: start))
+    let again = try await store.recoveryFolders()
+    try #require(again.count == 2)
+    #expect(try String(contentsOf: again[1].appending(path: "transcripts/\(day).md"), encoding: .utf8).contains("Retranscribed by hand."))
 }
 
-/// Codex 4: one recovery copy per damaged record per day, the first, however often the day is saved.
-@Test func tenSavesOnADamagedDayKeepOneCopy() async throws {
+/// A record damaged while a save runs, after the save's own check (here, at its write): the day the
+/// save would rewrite lists it, so that day's export is left as it is (`writeMarkdown`), and the save
+/// throws `TranscriptDamage` once its own record is written.
+@Test func aRecordDamagedDuringASaveStopsItsDayBeingRewritten() async throws {
+    final class Once: @unchecked Sendable {
+        private let lock = NSLock()
+        private var action: (@Sendable () -> Void)?
+        func set(_ action: @escaping @Sendable () -> Void) { lock.withLock { self.action = action } }
+        func run() { lock.withLock { () -> (@Sendable () -> Void)? in defer { action = nil }; return action }?() }
+    }
     let directory = try temporaryDirectory()
     defer { try? FileManager.default.removeItem(at: directory) }
-    let store = try TranscriptStore(directory: directory, timeZone: .gmt)
+    let once = Once()
+    let store = try TranscriptStore(directory: directory, timeZone: .gmt, privacyChanged: { once.run() })
     let start = try #require(ISO8601DateFormatter().date(from: "2026-12-01T12:00:00Z"))
     try await store.save(words("dev:1:e1:10:0", "Bluebird synthetic words.", at: start))
     try await store.save(words("dev:1:e1:20:0", "Kestrel synthetic words.", at: start.addingTimeInterval(600)))
-    let record = try file(containing: "Bluebird", in: directory)
-    try Data(try Data(contentsOf: record).prefix(40)).write(to: record)
-    for attempt in 1...10 {
-        try await store.save(words("dev:1:e1:20:0", "Kestrel synthetic words, take \(attempt).", at: start.addingTimeInterval(600)))
+    let export = directory.appending(path: "transcripts/2026-12-01.md")
+    let exportBytes = try Data(contentsOf: export)
+    let kestrel = try file(containing: "Kestrel", in: directory)
+    once.set { _ = try? damage(kestrel) }
+    await #expect(throws: TranscriptDamage(records: ["dev:1:e1:20:0"])) {
+        try await store.save(words("dev:1:e1:10:0", "Bluebird again.", at: start))
     }
-    let kept = try await store.replacedMarkdown().map { try String(contentsOf: $0, encoding: .utf8) }
-    #expect(kept.count == 1 && kept[0].contains("Bluebird") && kept[0].contains("Kestrel synthetic words."))
+    #expect(try Data(contentsOf: export) == exportBytes)
+    #expect(try survives("Kestrel synthetic words.", in: directory))
+    #expect(try await store.transcript(for: "dev:1:e1:10:0")?.segments.first?.text == "Bluebird again.")
 }
