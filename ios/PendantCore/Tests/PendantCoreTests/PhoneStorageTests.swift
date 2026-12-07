@@ -523,7 +523,7 @@ final class PhoneStorageTests: XCTestCase, @unchecked Sendable {
     }
 
     /// A caller with an anomaly but no coordinator fails closed: the permit is unlinked, so the next coordinator opens
-    /// unqualified. With storage freeing never set up there is nothing to revoke.
+    /// unqualified, with or without an open archive. With storage freeing never set up there is nothing to revoke.
     func testRevokingThePermitWithoutACoordinatorRequiresANewTrial() async throws {
         let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -535,6 +535,20 @@ final class PhoneStorageTests: XCTestCase, @unchecked Sendable {
             try StorageFreeingCoordinator.revokePermit(of: r.archive)
             XCTAssertFalse(FileManager.default.fileExists(atPath: r.root.appending(path: "storage-freeing/owner-trial.permit").path))
         }
+        // Without an open archive (a cold launch): from the root directory alone, and harmless when already gone.
+        do {
+            let r = try PhoneRig(directory: directory, load: true)
+            XCTAssertFalse(r.coordinator.qualified(for: r.scope))
+        }
+        let revived = directory.appending(path: "archive/storage-freeing/owner-trial.permit")
+        try Data("owner-trial-v1".utf8).write(to: revived)
+        try StorageFreeingCoordinator.revokePermit(in: directory.appending(path: "archive"))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: revived.path))
+        XCTAssertNoThrow(try StorageFreeingCoordinator.revokePermit(in: directory.appending(path: "archive")))
+        // A directory where the permit should be is refused, never removed.
+        try FileManager.default.createDirectory(at: revived, withIntermediateDirectories: false)
+        XCTAssertThrowsError(try StorageFreeingCoordinator.revokePermit(in: directory.appending(path: "archive")))
+        try FileManager.default.removeItem(at: revived)
         let reopened = try PhoneRig(directory: directory, load: true)
         XCTAssertFalse(reopened.coordinator.qualified(for: reopened.scope))
         XCTAssertFalse(reopened.coordinator.automaticEnabled(for: reopened.scope))

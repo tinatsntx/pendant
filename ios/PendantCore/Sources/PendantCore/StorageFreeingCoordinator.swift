@@ -151,7 +151,13 @@ public final class StorageFreeingCoordinator {
     /// coordinator opens unarmed and needs a new trial. It writes no review record; that evidence still needs a
     /// coordinator. Nothing to do when storage freeing was never set up in this archive.
     public nonisolated static func revokePermit(of archive: Archive) throws {
-        let directory = archive.root.appending(path: "storage-freeing")
+        try revokePermit(in: archive.root)
+    }
+
+    /// The same, from the archive's root directory, so a caller can fail closed before the archive has opened (a cold
+    /// launch). The permit must be a regular file reached without a symbolic link.
+    public nonisolated static func revokePermit(in archiveRoot: URL) throws {
+        let directory = archiveRoot.appending(path: "storage-freeing")
         try LocalFiles.checkPath(directory)
         guard try LocalFiles.exists(directory) else { return }
         try removePermit(in: directory)

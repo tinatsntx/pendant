@@ -126,6 +126,17 @@ struct SyncRecord: Codable, Equatable {
     /// any cleanup connection of a batch that never got one (nil for records from earlier builds), nothing that
     /// arrives on the radio may be persisted.
     var startConfirmed: Bool?
+    /// The unverified-batch hold (docs/keeper-downloads-on-recovery.md, "The unverified-batch hold"). Absent, and so
+    /// held, from the durable `batchRequested` entry written before START. Set only in-process: in the same write as
+    /// `startConfirmed` when nothing arrived before the START response, after every held message has been replayed
+    /// and its archive results are durable with no anomaly, or when the START write threw and nothing was submitted.
+    /// Never set by OFF, the gate clear, cleanup or retirement. Nil for records from earlier builds, which are held.
+    var verified: Bool?
+    /// The hold's storage-freeing lock was made durable (`SyncJournal.storageLockPending`), so finding the hold again
+    /// does not lock again.
+    var holdLocked: Bool?
+
+    var held: Bool { verified != true }
 }
 
 struct SyncOutcome: Codable, Equatable, Identifiable {
@@ -185,6 +196,9 @@ struct SyncJournal: Codable, Equatable {
     var history: [SyncOutcome] = []
     var events: [JournalEvent] = []
     var outstanding: [OutstandingWindow]?
+    /// A storage-freeing lock not yet recorded by a coordinator. Written before the record that needed it is cleared
+    /// or retired; the coordinator installed next records it, and only then is it removed.
+    var storageLockPending: String?
 
     static let historyLimit = 200
     static let eventLimit = 2_000
@@ -347,12 +361,51 @@ final class SyncJournalStore {
     }
 
     /// Records that the active batch's START write succeeded. Durable before any page of the batch is persisted.
-    func confirmStart(_ id: UUID) throws {
+    /// `verified` releases the hold in the same write, only when nothing arrived before the response.
+    func confirmStart(_ id: UUID, verified: Bool) throws {
         guard var record = journal.active, record.id == id, record.batchMayBeActive else { throw JournalError.wrongSync }
         guard record.startConfirmed != true else { return }
         record.startConfirmed = true
+        if verified { record.verified = true }
         var next = journal
         next.active = record
+        try commit(next)
+    }
+
+    /// Releases the active batch's hold: every message held before START was confirmed has been replayed and its
+    /// archive results are durable with no anomaly, or the START write threw and nothing was submitted.
+    func releaseHold(_ id: UUID) throws {
+        guard var record = journal.active, record.id == id, record.held else { return }
+        record.verified = true
+        var next = journal
+        next.active = record
+        try commit(next)
+    }
+
+    /// The hold found outside the process that set it, or not released: the deferred storage-freeing lock and the
+    /// record's mark, in one write, before anything clears the gate or retires the record.
+    func lockHold(_ id: UUID, reason: String) throws {
+        guard var record = journal.active, record.id == id, record.held, record.holdLocked != true else { return }
+        record.holdLocked = true
+        var next = journal
+        next.active = record
+        next.storageLockPending = journal.storageLockPending ?? reason
+        try commit(next)
+    }
+
+    /// A storage-freeing lock that no coordinator could record yet.
+    func deferStorageLock(_ reason: String) throws {
+        guard journal.storageLockPending == nil else { return }
+        var next = journal
+        next.storageLockPending = reason
+        try commit(next)
+    }
+
+    /// Only after a coordinator recorded the lock durably.
+    func clearStorageLock() throws {
+        guard journal.storageLockPending != nil else { return }
+        var next = journal
+        next.storageLockPending = nil
         try commit(next)
     }
 
@@ -418,7 +471,15 @@ final class SyncJournalStore {
         // Until-first-unlock so a locked phone can still record a stop during a background sync.
         try policy.writeSyncMetadata(JSONEncoder.keeper.encode(trimmed), to: file)
         journal = trimmed
+        #if SWIFT_PACKAGE
+        afterCommit?(trimmed)
+        #endif
     }
+
+    #if SWIFT_PACKAGE
+    /// Tests only: runs after every durable journal write, where a process death leaves exactly what is on disk.
+    var afterCommit: ((SyncJournal) -> Void)?
+    #endif
 
     static func prepare(_ path: URL, policy: any KeeperFilePolicy) throws {
         try ensureDirectory(path)

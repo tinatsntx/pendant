@@ -334,17 +334,37 @@ private struct Harness {
     let background = FakeBackground()
     let engine: SyncEngine
 
+    let store: SyncJournalStore
+
+    /// `afterJournalWrite` is installed before the engine loads the journal, so it sees every write of this launch.
+    /// `cold` launches as `SyncEngine.live` does: no archive yet, opened on `work`.
     init(root: URL? = nil, policy: any KeeperFilePolicy = TestFilePolicy(), work: any ArchiveWork = ImmediateWork(),
-         services: AutomationSpy? = nil, diagnosticsWork: any ArchiveWork = ImmediateWork()) throws {
+         services: AutomationSpy? = nil, diagnosticsWork: any ArchiveWork = ImmediateWork(),
+         afterJournalWrite: ((SyncJournal) -> Void)? = nil, cold: Bool = false,
+         revokePermit: (@MainActor () throws -> Void)? = nil) throws {
         let base = root ?? FileManager.default.temporaryDirectory.resolvingSymlinksInPath()
             .appending(path: "PendantKeeper-" + UUID().uuidString)
         self.root = base
         let clock = scheduler.clock
-        let library = try KeeperArchive(root: base.appending(path: "Support/Archive"), protectedDataAvailable: true, policy: policy,
-                                        now: { clock.date })
-        engine = SyncEngine(radio: self.radio, store: SyncJournalStore(directory: base.appending(path: "Support"), policy: policy, now: { clock.date }),
-                            library: library, work: work, background: self.background, scheduler: scheduler,
-                            automation: services.map { AutoSyncScheduler(services: $0) }, diagnosticsWork: diagnosticsWork)
+        let archiveRoot = base.appending(path: "Support/Archive")
+        let library: KeeperArchive?
+        let openArchive: (@Sendable (Bool) throws -> KeeperArchive)?
+        if cold {
+            library = nil
+            openArchive = { available in
+                try KeeperArchive(root: archiveRoot, protectedDataAvailable: available, policy: policy, now: { clock.date })
+            }
+        } else {
+            library = try KeeperArchive(root: archiveRoot, protectedDataAvailable: true, policy: policy, now: { clock.date })
+            openArchive = nil
+        }
+        let journalStore = SyncJournalStore(directory: base.appending(path: "Support"), policy: policy, now: { clock.date })
+        journalStore.afterCommit = afterJournalWrite
+        store = journalStore
+        engine = SyncEngine(radio: self.radio, store: journalStore,
+                            library: library, work: work, openArchive: openArchive, background: self.background, scheduler: scheduler,
+                            automation: services.map { AutoSyncScheduler(services: $0) }, diagnosticsWork: diagnosticsWork,
+                            revokePermit: revokePermit)
     }
 
     var documents: URL { root.appending(path: "Documents") }
@@ -1566,10 +1586,12 @@ final class SyncEngineTests: XCTestCase, @unchecked Sendable {
         work.hold = true
         let policy = TestFilePolicy()
         let archiveRoot = h.archiveRoot
+        // As `SyncEngine.live`: the permit revoker lets the interrupted batch's hold fail closed before the archive opens.
         let engine = SyncEngine(radio: radio, store: SyncJournalStore(directory: archiveRoot.deletingLastPathComponent(), policy: policy),
                                 library: nil, work: work, openArchive: { _ in
             try KeeperArchive(root: archiveRoot, protectedDataAvailable: true, policy: policy)
-        })
+        }, revokePermit: { try KeeperFreeing.revokePermit(in: archiveRoot) })
+        XCTAssertEqual(engine.journal.active?.holdLocked, true, "START was never confirmed: the hold locked at launch")
         engine.launch()
         radio.send(.found(device, "Original"))
         radio.ready()
@@ -3974,8 +3996,11 @@ private final class StorageSyncFixture {
     /// `services` and `date` stand in for the scheduler state and wall clock that a relaunch finds. `locked` launches
     /// with protected data unavailable, so no storage-freeing coordinator is installed until unlock.
     init(root: URL? = nil, work: any ArchiveWork = ImmediateWork(), services: AutomationSpy? = nil, date: Date? = nil,
-         policy: any KeeperFilePolicy = TestFilePolicy(), locked: Bool = false) throws {
-        h = try Harness(root: root, policy: policy, work: work, services: services ?? AutomationSpy())
+         policy: any KeeperFilePolicy = TestFilePolicy(), locked: Bool = false,
+         afterJournalWrite: ((SyncJournal) -> Void)? = nil, cold: Bool = false,
+         revokePermit: (@MainActor () throws -> Void)? = nil) throws {
+        h = try Harness(root: root, policy: policy, work: work, services: services ?? AutomationSpy(),
+                        afterJournalWrite: afterJournalWrite, cold: cold, revokePermit: revokePermit)
         if let date { h.clock.date = date }
         let clock = h.clock
         h.engine.makeFreeing = { library, notify in
@@ -4742,7 +4767,7 @@ final class StorageSyncIntegrationTests: XCTestCase, @unchecked Sendable {
     /// next clean sync sends no storage-free command.
     func testUnconfirmedStartLocksWhateverTheBuffersHeld() async throws {
         for traffic in ["nothing", "late conflicting page"] {
-            for exit in ["cancel", "START write error", "background expiry", "disconnect"] {
+            for exit in ["cancel", "START write error", "background expiry", "timeout", "disconnect"] {
                 let name = "\(traffic), \(exit)"
                 let f = try await qualifiedAutomatic()
                 defer { f.h.close(); try? FileManager.default.removeItem(at: f.h.root) }
@@ -4757,6 +4782,7 @@ final class StorageSyncIntegrationTests: XCTestCase, @unchecked Sendable {
                 case "cancel": h.engine.cancel()
                 case "START write error": h.radio.respondToStart(.failure)
                 case "background expiry": h.engine.backgroundTimeExpiring()
+                case "timeout": h.scheduler.fire() // The first-page timeout armed at START.
                 default: h.radio.drop()
                 }
                 if exit != "disconnect" {
@@ -4831,9 +4857,10 @@ final class StorageSyncIntegrationTests: XCTestCase, @unchecked Sendable {
     }
 
     /// Sixth review, Codex 2: the process ends while a START is unconfirmed, here with a conflicting page completed in
-    /// memory (or with nothing at all). On the next launch the journal entry is the marker: cleanup reports the anomaly
-    /// before it retires the batch, and no later sync sends a storage-free command.
-    func testProcessDeathBeforeStartConfirmationLocksAtCleanup() async throws {
+    /// memory (or with nothing at all). The record is still held, so the next launch locks storage freeing before
+    /// anything touches the record: the permit is revoked at once, and the coordinator records the lock (after unlock,
+    /// for a locked relaunch). Cleanup then finishes normally, and no later sync sends a storage-free command.
+    func testProcessDeathBeforeStartConfirmationLocksAtRelaunch() async throws {
         for traffic in ["conflicting page held complete", "nothing held", "locked relaunch"] {
             let (root, date): (URL, Date)
             do {
@@ -4852,7 +4879,7 @@ final class StorageSyncIntegrationTests: XCTestCase, @unchecked Sendable {
                     h.radio.notify(fragment(921, 1, 2, Data(variant.dropFirst(half))))
                 }
                 XCTAssertEqual(h.radio.unfinishedMessages, [], traffic)
-                XCTAssertNil(h.engine.journal.active?.startConfirmed, traffic)
+                XCTAssertEqual(h.engine.journal.active?.held, true, traffic)
                 XCTAssertTrue(lockReasons(h).isEmpty, "\(traffic): nothing reported before the process ends")
                 (root, date) = (h.root, h.clock.date)
             }
@@ -4861,29 +4888,345 @@ final class StorageSyncIntegrationTests: XCTestCase, @unchecked Sendable {
             let reopened = try StorageSyncFixture(root: root, date: date, locked: locked)
             defer { reopened.h.close() }
             let h = reopened.h
-            let permit = h.archiveRoot.appending(path: "storage-freeing/owner-trial.permit")
-            XCTAssertTrue(FileManager.default.fileExists(atPath: permit.path), traffic)
-            XCTAssertEqual(h.engine.storageTrialPassed, !locked, "\(traffic): the relaunch starts qualified")
-            reopened.connect()
-            XCTAssertEqual(h.radio.commands, [.stopBatch], traffic)
-            h.radio.send(.wrote(.stopBatch))
-            reopened.reply(oldest: 33)
-            try await reopened.until("\(traffic): cleanup confirmed OFF") { h.engine.phase == .idle }
-            // Without a coordinator the permit is revoked directly; the review record waits for issue #31.
-            XCTAssertFalse(FileManager.default.fileExists(atPath: permit.path), "\(traffic): the permit is revoked")
+            XCTAssertFalse(FileManager.default.fileExists(atPath: permit(h).path), "\(traffic): revoked at launch")
+            XCTAssertFalse(h.engine.storageTrialPassed, traffic)
+            XCTAssertEqual(h.engine.journal.active?.holdLocked, true, traffic)
+            if locked { XCTAssertNotNil(h.engine.journal.storageLockPending, "kept for the coordinator installed after unlock") }
+            try await relaunchCleanup(reopened)
+            XCTAssertNil(h.engine.journal.active, "\(traffic): retired after the lock")
             if locked {
                 h.engine.setProtectedDataAvailable(true)
-                try await reopened.until("the unarmed coordinator after unlock") {
-                    h.engine.storageFreeingNotice?.contains("Run the first storage-free trial again") == true
-                }
-            } else {
-                assertLocked(h, "START was never confirmed was retired", traffic)
+                try await reopened.until("the coordinator records the deferred lock") { h.engine.journal.storageLockPending == nil }
             }
-            XCTAssertFalse(h.engine.storageTrialPassed, "\(traffic): locked until a new trial")
-            try await nextAutomaticDecision(reopened)
-            h.clock.date += 86401
-            try await nextAutomaticDecision(reopened)
+            XCTAssertNil(h.engine.journal.storageLockPending, traffic)
+            assertLocked(h, "A batch was never verified (found when the journal was loaded)", traffic)
+            h.engine.setAutomaticStorageFreeing(true)
+            try await nextDecisions(reopened)
             XCTAssertEqual(reopened.writes, [], "\(traffic): no storage-free command after the relaunch")
+        }
+    }
+
+    // MARK: Seventh review: the unverified-batch hold
+
+    private func permit(_ h: Harness) -> URL { h.archiveRoot.appending(path: "storage-freeing/owner-trial.permit") }
+
+    /// Simulated process deaths. After every durable journal write, a copy of the whole data directory: exactly what a
+    /// process death right after that write leaves on disk.
+    private final class CrashPoints {
+        struct Point { let label: String; let root: URL; let held: Bool }
+        var root: URL?
+        var enabled = false
+        private(set) var points: [Point] = []
+
+        func record(_ journal: SyncJournal) {
+            guard enabled, let root else { return }
+            let copy = FileManager.default.temporaryDirectory.resolvingSymlinksInPath()
+                .appending(path: "PendantKeeper-crash-" + UUID().uuidString)
+            do { try FileManager.default.copyItem(at: root, to: copy) } catch { XCTFail("crash copy: \(error)"); return }
+            points.append(Point(label: Self.label(journal, after: points.count + 1), root: copy,
+                                held: journal.active?.held == true || journal.storageLockPending != nil))
+        }
+
+        static func label(_ journal: SyncJournal, after write: Int) -> String {
+            var parts: [String]
+            if let record = journal.active {
+                parts = [record.batchMayBeActive ? "gate set" : "gate cleared",
+                         record.startConfirmed == true ? "START confirmed" : "START unconfirmed",
+                         record.held ? (record.holdLocked == true ? "held, lock written" : "held") : "released"]
+            } else {
+                parts = ["retired"]
+            }
+            if journal.storageLockPending != nil { parts.append("lock pending") }
+            return "write \(write): " + parts.joined(separator: ", ")
+        }
+
+        func removeCopies() { for point in points { try? FileManager.default.removeItem(at: point.root) } }
+    }
+
+    /// One relaunch from a crash copy: the launch and the cleanup its journal asks for. With `crash`, every journal
+    /// write of this launch is a further crash point, from the first one the launch makes.
+    private func relaunch(_ root: URL, date: Date, crash: CrashPoints? = nil) async throws -> StorageSyncFixture {
+        crash?.root = root
+        crash?.enabled = true
+        defer { crash?.enabled = false }
+        let hook: ((SyncJournal) -> Void)? = crash.map { points in { journal in points.record(journal) } }
+        let r = try StorageSyncFixture(root: root, date: date, afterJournalWrite: hook)
+        try await relaunchCleanup(r)
+        return r
+    }
+
+    /// The cleanup a gated record asks for. Once the record is retired an automatic sync may start at once; the next
+    /// decision then answers it. `mayFail`: the cleanup may be refused and retried (a lock that cannot be applied yet).
+    private func relaunchCleanup(_ r: StorageSyncFixture, mayFail: Bool = false) async throws {
+        let h = r.h
+        guard h.engine.journal.active?.batchMayBeActive == true, h.engine.phase != .idle else { return }
+        r.connect()
+        XCTAssertEqual(h.radio.commands.last, .stopBatch)
+        h.radio.send(.wrote(.stopBatch))
+        r.reply(oldest: 33)
+        try await r.until("relaunch cleanup") {
+            h.engine.journal.active == nil || h.engine.phase == .idle || (mayFail && h.engine.phase == .finding)
+        }
+    }
+
+    /// The next automatic decisions: one now and, if it wrote nothing, one a day later, when freshly archived pages
+    /// are old enough to free.
+    private func nextDecisions(_ r: StorageSyncFixture) async throws {
+        try await nextAutomaticDecision(r)
+        guard r.writes.isEmpty else { return }
+        r.h.clock.date += 86401
+        try await nextAutomaticDecision(r)
+    }
+
+    private func assertEndsLocked(_ r: StorageSyncFixture, _ label: String, line: UInt = #line) async throws {
+        let h = r.h
+        XCTAssertFalse(FileManager.default.fileExists(atPath: permit(h).path), "\(label): permit revoked", line: line)
+        XCTAssertFalse(h.engine.storageTrialPassed, "\(label): locked until a new trial", line: line)
+        XCTAssertNil(h.engine.journal.storageLockPending, "\(label): the coordinator recorded the lock", line: line)
+        h.engine.setAutomaticStorageFreeing(true)
+        try await nextDecisions(r)
+        XCTAssertEqual(r.writes, [], "\(label): no storage-free command past page 32", line: line)
+    }
+
+    private func assertStaysQualified(_ r: StorageSyncFixture, _ label: String, line: UInt = #line) async throws {
+        let h = r.h
+        XCTAssertTrue(FileManager.default.fileExists(atPath: permit(h).path), "\(label): permit kept", line: line)
+        XCTAssertTrue(h.engine.storageTrialPassed, "\(label): still qualified", line: line)
+        XCTAssertEqual(lockReasons(h).filter { $0.contains("never verified") }, [], "\(label): no hold lock", line: line)
+        h.engine.setAutomaticStorageFreeing(true)
+        try await nextDecisions(r)
+        XCTAssertEqual(r.writes, [36], "\(label): the next sync frees as before", line: line)
+    }
+
+    /// The batch under test, on a qualified recorder with automatic freeing off (so the run itself writes nothing):
+    /// START held, `held` delivered before its response, then the rest of the window and a correlated OFF. Returns the
+    /// crash point after every journal write from the batch's first.
+    private func sweepBatch(holding held: Data) async throws -> (points: CrashPoints, date: Date) {
+        let f = try await qualifiedAutomatic()
+        defer { f.h.close(); try? FileManager.default.removeItem(at: f.h.root) }
+        let h = f.h
+        h.engine.setAutomaticStorageFreeing(false)
+        let crash = CrashPoints()
+        crash.root = h.root
+        h.store.afterCommit = { crash.record($0) }
+        crash.enabled = true
+        h.clock.date += 601
+        h.radio.startResponse = .held
+        h.engine.syncNow()
+        f.connect()
+        f.reply(oldest: 33)
+        h.radio.send(.payload(held))
+        h.radio.respondToStart(.success)
+        if h.engine.phase == .receiving { f.deliverAndStop(oldest: 33) }
+        else if h.engine.phase == .stopping {
+            h.radio.send(.wrote(.stopBatch))
+            f.reply(oldest: 33)
+        }
+        try await f.until("the batch under test finished") { h.engine.phase == .idle }
+        crash.enabled = false
+        h.store.afterCommit = nil
+        return (crash, h.clock.date)
+    }
+
+    /// Seventh review, Codex 1 and 2, and the crash-point sweep. One notification carrying two different versions of
+    /// page 33 is held before the START response. A process death after every journal write of that batch, and again
+    /// after every journal write of the relaunch that follows, must end with the permit revoked, the lock recorded and
+    /// no storage-free command past page 32. Among the points: right after `confirmStart`, before the held message is
+    /// replayed (Codex 1), and a death before confirmation followed by one right after the relaunch's gate clear
+    /// (Codex 2).
+    func testCrashSweepOverAConflictingHeldPageAlwaysEndsLocked() async throws {
+        let (crash, date) = try await sweepBatch(holding: notification([archivePage(33), archivePage(33, fill: 0xEE)]))
+        defer { crash.removeCopies() }
+        let labels = crash.points.map(\.label)
+        print("SWEEP conflicting:", labels)
+        XCTAssertTrue(labels.contains { $0.contains("gate set, START confirmed, held") }, "Codex 1's point: \(labels)")
+        XCTAssertTrue(crash.points.dropLast().allSatisfy(\.held), "every point before retirement is held: \(labels)")
+        XCTAssertEqual(labels.last, "write \(labels.count): retired", "retired only after the run's own lock: \(labels)")
+        var second: [String] = []
+        for point in crash.points {
+            let deeper = CrashPoints()
+            defer { deeper.removeCopies() }
+            let r = try await relaunch(point.root, date: date, crash: deeper)
+            try await assertEndsLocked(r, point.label)
+            r.h.close()
+            for inner in deeper.points {
+                let name = "\(point.label) / then \(inner.label)"
+                second.append(name)
+                let third = try await relaunch(inner.root, date: date)
+                try await assertEndsLocked(third, name)
+                third.h.close()
+            }
+        }
+        print("SWEEP conflicting, second deaths:", second)
+        XCTAssertTrue(second.contains { $0.hasPrefix(labels[0]) && $0.contains("gate cleared") },
+                      "Codex 2's sequence: a death before confirmation, then one after the relaunch's gate clear: \(second)")
+    }
+
+    /// The same sweep over a clean batch (the held page matches the archive). A death while the record is still held
+    /// locks, since nothing then proves what arrived; once the hold is released, every death keeps qualification.
+    func testCrashSweepOverACleanBatchKeepsQualificationOnceReleased() async throws {
+        let (crash, date) = try await sweepBatch(holding: notification([archivePage(33)]))
+        defer { crash.removeCopies() }
+        let labels = crash.points.map(\.label)
+        print("SWEEP clean:", labels)
+        XCTAssertTrue(labels.contains { $0.contains("released") }, labels.description)
+        XCTAssertFalse(crash.points.last?.held ?? true, "the batch ends released: \(labels)")
+        for point in crash.points {
+            let r = try await relaunch(point.root, date: date)
+            if point.held { try await assertEndsLocked(r, point.label) } else { try await assertStaysQualified(r, point.label) }
+            r.h.close()
+        }
+    }
+
+    /// Seventh review, Gemini 1, 2 and 5: a cold relaunch from every crash point of the conflicting batch, as
+    /// `SyncEngine.live` launches: no archive, and its opening held. The hold locks before anything touches the record.
+    /// With a permit revoker the permit goes at once. With one that throws, the lock stays pending and nothing is
+    /// cleared or retired, until the coordinator installed when the archive opens records the lock; cleanup then
+    /// finishes, and no storage-free command follows.
+    func testColdRelaunchFromEveryCrashPointLocksBeforeTheArchiveOpens() async throws {
+        let (crash, date) = try await sweepBatch(holding: notification([archivePage(33), archivePage(33, fill: 0xEE)]))
+        defer { crash.removeCopies() }
+        var table: [String] = []
+        for point in crash.points {
+            for throwing in [false, true] {
+                let name = "\(point.label), revoker \(throwing ? "throws" : "works")"
+                let copy = FileManager.default.temporaryDirectory.resolvingSymlinksInPath()
+                    .appending(path: "PendantKeeper-cold-" + UUID().uuidString)
+                try FileManager.default.copyItem(at: point.root, to: copy)
+                defer { try? FileManager.default.removeItem(at: copy) }
+                let archiveRoot = copy.appending(path: "Support/Archive")
+                let revoke: @MainActor @Sendable () throws -> Void
+                if throwing { revoke = { throw CocoaError(.fileWriteNoPermission) } }
+                else { revoke = { try KeeperFreeing.revokePermit(in: archiveRoot) } }
+                let work = BufferedWork()
+                work.hold = true
+                let r = try StorageSyncFixture(root: copy, work: work, date: date, cold: true, revokePermit: revoke)
+                defer { r.h.close() }
+                let h = r.h
+                XCTAssertNil(h.engine.library, "\(name): the archive is still opening")
+                let record = h.engine.journal.active
+                let permitAtLaunch = FileManager.default.fileExists(atPath: permit(h).path)
+                if !throwing { XCTAssertFalse(permitAtLaunch, "\(name): revoked before the archive opens") }
+                if let record { XCTAssertEqual(record.holdLocked, true, "\(name): the lock is written first") }
+                try await relaunchCleanup(r, mayFail: throwing)
+                if throwing, permitAtLaunch, let record {
+                    XCTAssertEqual(h.engine.journal.active?.id, record.id, "\(name): not retired while the permit may remain")
+                    XCTAssertEqual(h.engine.journal.active?.batchMayBeActive, record.batchMayBeActive, "\(name): gate unchanged")
+                    XCTAssertNotNil(h.engine.journal.storageLockPending, name)
+                }
+                work.drain()
+                try await r.until("\(name): the coordinator records the lock") { h.engine.journal.storageLockPending == nil }
+                XCTAssertFalse(h.engine.storageTrialPassed, "\(name): locked")
+                XCTAssertFalse(FileManager.default.fileExists(atPath: permit(h).path), "\(name): permit revoked")
+                if h.engine.journal.active?.batchMayBeActive == true {
+                    if h.engine.phase == .idle { h.engine.stopInterruptedSync() }
+                    try await relaunchCleanup(r)
+                }
+                XCTAssertNil(h.engine.journal.active, "\(name): the record is retired once the lock holds")
+                h.engine.setAutomaticStorageFreeing(true)
+                try await nextDecisions(r)
+                XCTAssertEqual(r.writes, [], "\(name): no storage-free command past page 32")
+                table.append("\(name): permit at launch \(permitAtLaunch)")
+            }
+        }
+        print("SWEEP cold:", table)
+    }
+
+    /// Gemini 1 and #31: an anomaly while no coordinator exists (a cold launch, the archive still opening) is not lost.
+    /// The lock is written to the journal and the permit revoked at once; the coordinator installed when the archive
+    /// opens records it with its reason. Here a malformed fragment arrives during the cleanup of a released batch.
+    func testAnomalyBeforeTheArchiveOpensIsRecordedByTheNextCoordinator() async throws {
+        let (crash, date) = try await sweepBatch(holding: notification([archivePage(33)]))
+        defer { crash.removeCopies() }
+        let point = try XCTUnwrap(crash.points.first { $0.label.contains("gate set, START confirmed, released") })
+        let archiveRoot = point.root.appending(path: "Support/Archive")
+        let work = BufferedWork()
+        work.hold = true
+        let r = try StorageSyncFixture(root: point.root, work: work, date: date, cold: true,
+                                       revokePermit: { try KeeperFreeing.revokePermit(in: archiveRoot) })
+        defer { r.h.close() }
+        let h = r.h
+        XCTAssertNil(h.engine.journal.storageLockPending, "a released record needs no lock")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: permit(h).path))
+        r.connect()
+        XCTAssertEqual(h.radio.commands.last, .stopBatch)
+        h.radio.notify(malformedFragment())
+        XCTAssertNotNil(h.engine.journal.storageLockPending, "the lock is kept in the journal")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: permit(h).path), "and the permit revoked at once")
+        work.drain()
+        try await r.until("the coordinator records the lock") { h.engine.journal.storageLockPending == nil }
+        assertLocked(h, "Invalid Pendant fragment")
+        XCTAssertFalse(h.engine.storageTrialPassed)
+    }
+
+    /// The hold waits for the replayed messages' archive results. A held page 33 that differs from the archived copy is
+    /// caught only when its archive result arrives; until then the record stays held, so a process death in between
+    /// still locks at the next launch.
+    func testHoldWaitsForTheReplayedPagesArchiveResults() async throws {
+        let work = BufferedWork()
+        let f = try StorageSyncFixture(work: work)
+        defer { f.h.close(); try? FileManager.default.removeItem(at: f.h.root) }
+        let h = f.h
+        try await f.passFirstTrial()
+        h.engine.setAutomaticStorageFreeing(false)
+        h.clock.date += 601
+        h.radio.startResponse = .held
+        h.engine.syncNow()
+        f.connect()
+        f.reply(oldest: 33)
+        h.radio.send(.payload(notification([archivePage(33, fill: 0xEE)])))
+        work.hold = true
+        h.radio.respondToStart(.success)
+        XCTAssertEqual(h.engine.journal.active?.startConfirmed, true)
+        XCTAssertTrue(lockReasons(h).isEmpty, "the conflict is not known before its archive result")
+        XCTAssertEqual(h.engine.journal.active?.held, true, "the release waits for the archive results")
+        let crash = FileManager.default.temporaryDirectory.resolvingSymlinksInPath()
+            .appending(path: "PendantKeeper-crash-" + UUID().uuidString)
+        try FileManager.default.copyItem(at: h.root, to: crash)
+        defer { try? FileManager.default.removeItem(at: crash) }
+        work.drain()
+        XCTAssertFalse(lockReasons(h).isEmpty, "the archive result is a conflict")
+        XCTAssertEqual(h.engine.journal.active?.held, true, "never released after an anomaly")
+        let r = try StorageSyncFixture(root: crash, date: h.clock.date)
+        defer { r.h.close() }
+        try await relaunchCleanup(r)
+        try await assertEndsLocked(r, "a death before the archive result")
+    }
+
+    /// Seventh review, Codex 3 and Gemini 4: a START write that throws, or background time running out between the
+    /// journal entry and the write, submits nothing. The hold is released, and the correlated, control-only OFF that the
+    /// cleanup STOP asks for is not late traffic: qualification survives, as on `main`. A page arriving during that
+    /// STOP still locks.
+    func testStartWriteThatThrowsKeepsQualificationThroughTheOffReply() async throws {
+        for (name, late) in [("START write throws", false), ("START write throws, page during the STOP", true),
+                             ("background time ran out before the START write", false)] {
+            let f = try await qualifiedAutomatic()
+            defer { f.h.close(); try? FileManager.default.removeItem(at: f.h.root) }
+            let h = f.h
+            h.clock.date += 601
+            let starts = h.radio.commands.filter { $0 == .startBatch }.count
+            if name.hasPrefix("background") { h.background.remainingBackgroundTime = 2 }
+            else { h.radio.failingWrite = .startBatch }
+            h.engine.syncNow()
+            f.connect()
+            f.reply(oldest: 33)
+            h.background.remainingBackgroundTime = nil
+            XCTAssertEqual(h.engine.phase, .stopping, name)
+            XCTAssertEqual(h.radio.commands.filter { $0 == .startBatch }.count, starts, "\(name): no START was submitted")
+            XCTAssertEqual(h.engine.journal.active?.held, false, "\(name): the hold is released")
+            h.radio.send(.wrote(.stopBatch))
+            if late { h.radio.send(.payload(notification([archivePage(33, fill: 0xEE)]))) }
+            f.reply(oldest: 33)
+            try await f.until("idle") { h.engine.phase == .idle }
+            if late {
+                XCTAssertFalse(h.engine.storageTrialPassed, "\(name): a page during the STOP locks")
+                XCTAssertFalse(lockReasons(h).isEmpty, name)
+            } else {
+                XCTAssertTrue(h.engine.storageTrialPassed, "\(name): the OFF reply alone keeps qualification")
+                XCTAssertEqual(lockReasons(h), [], name)
+                try await nextAutomaticDecision(f)
+                XCTAssertEqual(f.writes, [32, 36], name)
+            }
         }
     }
 

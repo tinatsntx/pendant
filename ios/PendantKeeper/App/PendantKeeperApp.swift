@@ -114,7 +114,10 @@ extension SyncEngine {
         let engine = SyncEngine(radio: radio, store: SyncJournalStore(directory: directory, policy: policy),
                           library: nil, protectedDataAvailable: available, openArchive: { unlocked in
             try KeeperArchive(root: directory.appending(path: "Archive"), protectedDataAvailable: unlocked, policy: policy)
-        }, background: IPhoneBackgroundTask(), automation: AutoSyncScheduler(services: services))
+        }, background: IPhoneBackgroundTask(), automation: AutoSyncScheduler(services: services), revokePermit: {
+            // The unverified-batch hold fails closed before the archive opens (a cold launch).
+            try KeeperFreeing.revokePermit(in: directory.appending(path: "Archive"))
+        })
         engine.makeFreeing = { library, notify in
             try KeeperFreeing(archive: library.archive, verifyAudio: KeeperPageDecoder.verifies,
                               prepareBackup: policy.apply, notify: notify)
