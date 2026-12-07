@@ -343,16 +343,14 @@ final class KeeperAIState {
     /// Marks or unmarks a recording's audio: `range` is its positions in the archive now. Turning it
     /// off removes exactly that audio from every mark, held or saved, so a mark that also covers
     /// another recording, a page shared with a neighbour split mid-page included, keeps that audio.
-    /// `sessionEndListing`: the accepted scan whose list showed no later recording of its session.
-    /// Turning the switch off also clears an older mark left running to the end of the session from
-    /// inside this recording only if that scan is still current when the change is applied, after any
-    /// earlier write (`AssistantLibrary.setPrivate(_:range:endingSessionListedBy:archive:)`); otherwise
-    /// only this recording's own audio is unmarked.
-    func setPrivate(_ value: Bool, recording range: RecordingRange, sessionEndListing: ArchivePageIndex.Scan?) {
-        guard let archive = services?.archiveIndex else { return }
+    /// Nothing else is removed: an older mark left running to the end of the session keeps the part
+    /// after this recording, so a later recording stays Private until it is turned off itself
+    /// (`AssistantLibrary.setPrivate(_:range:)`).
+    func setPrivate(_ value: Bool, recording range: RecordingRange) {
+        guard services != nil else { return }
         if !value { services?.pendingMarks.subtract(range) }
         changeMark(.recording(range), value: value, hold: value ? PrivateMarkSet(recordingRanges: [range]) : nil) { library in
-            try library.setPrivate(value, range: range, endingSessionListedBy: sessionEndListing, archive: archive)
+            try library.setPrivate(value, range: range)
         }
     }
 

@@ -325,21 +325,11 @@ public struct PrivateMarkSet: Sendable, Equatable {
     }
 
     /// Removes exactly this audio from every recording mark; the rest stays marked, a shared page included.
-    ///
-    /// `endingSession` is true when `range` is, for certain, the last recording Keeper lists in its
-    /// session (`SessionListing.isLast`). Then an older mark running to the end of the session that
-    /// starts inside this recording (the mark this recording got before marks stored their last page)
-    /// goes whole: past this recording it covers nothing the owner can see, so no switch could turn it
-    /// off. Nothing else goes: never a mark that starts after this recording, which may belong to a
-    /// later recording missing from the list, and never one that starts before it.
-    public mutating func unmark(_ range: RecordingRange, endingSession: Bool = false) {
-        var rest: [RecordingRange] = []
-        for mark in recordingRanges {
-            let ownTail = endingSession && mark.reachesEndOfSession && mark.sameScope(range)
-                && range.start <= mark.start && mark.start < range.end
-            if !ownTail { rest += mark.subtracting(range) }
-        }
-        recordingRanges = RecordingRange.merged(rest)
+    /// Nothing else is ever removed: an older mark left running to the end of its session (saved before
+    /// marks stored their last page) keeps the part after this recording, so a later recording, listed
+    /// or not, stays Private until the owner turns it off itself. Erring toward Private loses nothing.
+    public mutating func unmark(_ range: RecordingRange) {
+        recordingRanges = RecordingRange.merged(recordingRanges.flatMap { $0.subtracting(range) })
     }
 
     /// Whether this set already holds every mark of `other`: each day mark, and all of each range.
@@ -444,22 +434,6 @@ public struct PrivateMarkSet: Sendable, Equatable {
             result.append(interval)
         }
         return result
-    }
-}
-
-/// Whether a recording is the last one Keeper lists in its session, for turning it off
-/// (`PrivateMarkSet.unmark`'s `endingSession`). Fails closed: anything short of a complete listing
-/// that shows nothing after the recording answers false, and turning it off then removes only its own
-/// audio.
-public enum SessionListing {
-    /// `listed` is every recording in the last accepted scan (nil before one has been accepted), and
-    /// `issues` the pages that scan could not use (unreadable, missing, damaged). True only when the
-    /// recording is itself listed, no listed recording in its session starts after it, and no page of
-    /// its session after its last page had a problem (a later recording could hide there).
-    public static func isLast(_ recording: RecordingRange, listed: [RecordingRange]?, issues: [RecordingRange]) -> Bool {
-        guard let listed, listed.contains(recording) else { return false }
-        if listed.contains(where: { $0.sameScope(recording) && $0.start > recording.start }) { return false }
-        return !issues.contains { $0.sameScope(recording) && $0.lastPage > recording.lastPage }
     }
 }
 
@@ -658,8 +632,8 @@ public struct ArchivePageClock: Sendable, Equatable {
 /// Each scan takes a number when it starts (`beginScan`), so a scan that started earlier can never
 /// publish over one that started later. `archiveDidChange` marks the clock out of date at once; only a
 /// scan that started after the last change, and saw no change before it ended, makes it current again.
-/// A scan that fails or is cancelled (`scanFailed`) drops any clock from an earlier scan, so a failure
-/// never leaves older data current. Until a first scan has published, and whenever the clock is out of
+/// A scan that fails (`scanFailed`) drops any clock from an earlier scan, so a failure never leaves
+/// older data current; a cancelled scan is abandoned and changes nothing (`AcceptedScans.abandon`). Until a first scan has published, and whenever the clock is out of
 /// date, `current` is nil. Every change to which scan is accepted, a failure clearing it included,
 /// advances the privacy epoch, unless the accepted clock and its currency are unchanged.
 public final class ArchivePageIndex: @unchecked Sendable {
@@ -700,16 +674,14 @@ public final class ArchivePageIndex: @unchecked Sendable {
     /// Every change known: those reported here (`archiveDidChange`) and the archive's own. A hand-off
     /// records it when composed and is refused at release if it moved (`HandoffComposer`).
     public var generation: UInt64 {
-        let own = archiveGeneration()
-        return lock.withLock { changes &+ own }
+        lock.withLock { changes &+ archiveGeneration() }
     }
 
     /// Call before a scan reads the archive.
     public func beginScan() -> Scan {
-        let own = archiveGeneration()
-        return lock.withLock {
+        lock.withLock {
             scans += 1
-            return Scan(generation: scans, changes: changes &+ own)
+            return Scan(generation: scans, changes: changes &+ archiveGeneration())
         }
     }
 
@@ -724,11 +696,11 @@ public final class ArchivePageIndex: @unchecked Sendable {
     /// Returns whether it was taken. The epoch moves only if what is current changed.
     @discardableResult
     public func publish(_ clock: ArchivePageClock, from scan: Scan) -> Bool {
-        let own = archiveGeneration()
         let (taken, changed): (Bool, Bool) = lock.withLock {
             if scan.generation <= failedThrough { return (false, false) }
             if let published, published.scan.generation >= scan.generation { return (false, false) }
-            if scan.changes != changes &+ own { return (false, false) }
+            // The archive's counter is read inside the decision, never before taking the lock.
+            if scan.changes != changes &+ archiveGeneration() { return (false, false) }
             let unchanged = published.map { $0.clock == clock && $0.scan.changes == scan.changes } ?? false
             published = (scan, clock)
             return (true, !unchanged)
@@ -737,8 +709,9 @@ public final class ArchivePageIndex: @unchecked Sendable {
         return taken
     }
 
-    /// Call when a scan failed or was cancelled. A clock from an earlier scan is dropped, and no scan
-    /// that started before this one may publish, so the index is not current until a later scan does.
+    /// Call when a scan failed (a lock or a read error). A clock from an earlier scan is dropped, and no
+    /// scan that started before this one may publish, so the index is not current until a later scan
+    /// does. A cancelled scan is not failed: it is abandoned, never finished (`AcceptedScans.abandon`).
     public func scanFailed(_ scan: Scan) {
         epoch.advance()
         lock.withLock {
@@ -775,44 +748,27 @@ public final class ArchivePageIndex: @unchecked Sendable {
 
     /// The clock, if a scan has published and the archive has not changed since that scan started.
     public var current: ArchivePageClock? {
-        let own = archiveGeneration()
-        return lock.withLock {
-            guard let published, published.scan.changes == changes &+ own else { return nil }
+        lock.withLock {
+            guard let published, published.scan.changes == changes &+ archiveGeneration() else { return nil }
             return published.clock
         }
     }
 
     /// Whether `scan` is the accepted scan and still current: no newer scan published or failed, and the
-    /// archive has not changed since. A recording list made from a scan is fresh exactly while this
-    /// holds (`AcceptedScans.listing`, `AssistantLibrary.setPrivate(_:range:endingSessionListedBy:archive:)`).
+    /// archive has not changed since, both read in one locked decision (`AcceptedScans.finish`).
     public func isCurrent(_ scan: Scan) -> Bool {
-        let own = archiveGeneration()
-        return lock.withLock { isCurrentLocked(scan, own: own) }
-    }
-
-    private func isCurrentLocked(_ scan: Scan, own: UInt64) -> Bool {
-        guard let published else { return false }
-        return published.scan == scan && scan.changes == changes &+ own
-    }
-
-    /// Runs `body` while no scan may publish or fail and no change may be reported here, so what is
-    /// current can change during `body` only by the archive's own counter moving. `isCurrent` checks a
-    /// scan as `isCurrent(_:)` does, reading that counter afresh at each call. `body` must not call
-    /// back into this index. A write decided from a recording list uses it so the list cannot go stale
-    /// between the last check and the write without that check seeing it
-    /// (`AssistantLibrary.setPrivate(_:range:endingSessionListedBy:archive:)`).
-    public func holdingPublication<T>(_ body: (_ isCurrent: (Scan) -> Bool) throws -> T) rethrows -> T {
-        lock.lock()
-        defer { lock.unlock() }
-        return try body { scan in isCurrentLocked(scan, own: archiveGeneration()) }
+        lock.withLock {
+            guard let published else { return false }
+            return published.scan == scan && scan.changes == changes &+ archiveGeneration()
+        }
     }
 }
 
 /// The scans the recording lists and automatic transcription share, and the snapshot of the latest
 /// accepted one. Scans often overlap (at launch, at unlock, after a sync); `finish` tells each caller
 /// what to use: its own snapshot when accepted, the newer accepted snapshot when superseded (no error),
-/// nothing when rejected. The list a screen shows is stamped with the scan it came from (`listing`), so
-/// a choice made from it can be checked for freshness when it is applied.
+/// nothing when rejected. A snapshot is handed back only if its scan is still current when `finish`
+/// returns.
 public final class AcceptedScans<Snapshot: Sendable>: @unchecked Sendable {
     public enum Result: Sendable {
         case accepted(Snapshot)
@@ -859,6 +815,10 @@ public final class AcceptedScans<Snapshot: Sendable>: @unchecked Sendable {
             case .accepted:
                 guard let snapshot else { return .rejected }
                 if latest.map({ $0.scan.generation < scan.generation }) ?? true { latest = (scan, snapshot) }
+                // Checked again as it is handed back, the archive's counter read inside the index's
+                // locked decision: an archive change since it was published leaves nothing current to
+                // use (a newer scan follows the change). Not an error.
+                guard index.isCurrent(scan) else { return .superseded(newer: nil) }
                 return .accepted(snapshot)
             case .superseded:
                 // Only a newer snapshot that is still current: one a third scan or an archive change

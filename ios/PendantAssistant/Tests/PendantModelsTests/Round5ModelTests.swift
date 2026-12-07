@@ -326,34 +326,27 @@ private final class Counter: @unchecked Sendable {
         #expect(split.recordingRanges.isEmpty)
     }
 
-    /// An older mark running to the end of its session (saved without its last page) goes when the owner
-    /// turns off, as the last recording listed in its session, the recording it starts in. Round 6
-    /// (Codex blocker 2) narrowed this: a tail that starts before or after that recording stays.
-    @Test func turningOffASessionsLastRecordingClearsItsOwnOpenTail() throws {
+    /// An older mark running to the end of its session (saved without its last page) is never cleared by
+    /// turning a recording off: only that recording's audio goes, and the rest of the session stays
+    /// Private until the owner turns each later recording off itself (review at c61f5d4, Codex blocker 1,
+    /// replacing the round 5 and round 6 rule that cleared it from the last listed recording).
+    @Test func turningOffARecordingNeverClearsAnOpenTail() throws {
         let tail = try #require(RecordingRange(recordingID: "dev:1:e1:10:0")).throughEndOfSession
         #expect(tail.reachesEndOfSession)
         let r1 = pages(10, 12), r2 = pages(13, 15)
-        var notLast = PrivateMarkSet(recordingRanges: [tail])
-        notLast.unmark(r2)
-        #expect(notLast.recordingRanges.contains { $0.reachesEndOfSession })
-        // The tail starts in r1, not r2: turning off r2 removes r2's audio only.
-        var last = PrivateMarkSet(recordingRanges: [tail, pages(5, 6, session: 2).throughEndOfSession])
-        last.unmark(r2, endingSession: true)
-        #expect(last.recordingRanges == [r1, run(at(16), at(.max, PagePosition.endOfPage)), pages(5, 6, session: 2).throughEndOfSession])
-        // Turning off r1 as the last listed recording removes the tail it started, whole.
-        var own = PrivateMarkSet(recordingRanges: [tail, pages(5, 6, session: 2).throughEndOfSession])
-        own.unmark(r1, endingSession: true)
-        #expect(own.recordingRanges == [pages(5, 6, session: 2).throughEndOfSession])
-        // A tail that starts after the recording stays.
-        var later = PrivateMarkSet(recordingRanges: [r1, run(at(20), at(.max, PagePosition.endOfPage))])
-        later.unmark(r2, endingSession: true)
-        #expect(later.recordingRanges == [r1, run(at(20), at(.max, PagePosition.endOfPage))])
+        var marks = PrivateMarkSet(recordingRanges: [tail, pages(5, 6, session: 2).throughEndOfSession])
+        marks.unmark(r2)
+        #expect(marks.recordingRanges == [r1, run(at(16), at(.max, PagePosition.endOfPage)), pages(5, 6, session: 2).throughEndOfSession])
+        // Turning off the recording the tail starts in leaves the rest of the session marked.
+        var own = PrivateMarkSet(recordingRanges: [tail])
+        own.unmark(r1)
+        #expect(own.recordingRanges == [run(at(13), at(.max, PagePosition.endOfPage))])
         // Through Assistant Library.
         let (library, support) = temporaryLibrary()
         defer { try? FileManager.default.removeItem(at: support) }
         try library.setPrivate(true, range: tail)
-        try library.setPrivate(false, range: r1, endingSession: true)
-        #expect(try library.loadPrivateMarks().recordingRanges.isEmpty)
+        try library.setPrivate(false, range: r1)
+        #expect(try library.loadPrivateMarks().recordingRanges == [run(at(13), at(.max, PagePosition.endOfPage))])
     }
 
     // MARK: Gemini 3: a cold-start Shortcut waits for the archive to open, then scans.

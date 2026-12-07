@@ -22,8 +22,7 @@ final class KeeperMedia: ArchiveConsumer {
     private(set) var recordings: [String: Recording] = [:]
     /// The pages the last accepted scan could not use, as whole-page ranges.
     private(set) var issuePages: [RecordingRange] = []
-    /// The accepted scan the lists show (`AcceptedScans.listing`). A Private switch turned off from them
-    /// is checked against it when the change is applied (`AssistantLibrary.setPrivate(_:range:endingSessionListedBy:archive:)`).
+    /// The accepted scan the lists show (`AcceptedScans.listing`), so they change only when it does.
     private(set) var listedScan: ArchivePageIndex.Scan?
     /// Every scan of this archive, from the Recordings list and automatic transcription. They overlap
     /// (at launch, at unlock, after a sync), so each learns whether it was accepted, superseded by a
@@ -321,8 +320,7 @@ private struct KeeperRecordingDetail: View {
                     Label(automation.problem ?? "Transcripts unavailable", systemImage: "exclamationmark.triangle")
                 }
             }
-            PrivateMarkSection(subject: .recording(recording.id, range: recording.archiveRange,
-                                                   sessionEndListing: recording.sessionEndListing))
+            PrivateMarkSection(subject: .recording(recording.id, range: recording.archiveRange))
             // Transcript export is off in this release (`KeeperFeatures.transcriptExport`).
             if KeeperFeatures.transcriptExport, transcripts != nil {
                 AskAppsSection(selection: .recording(recording.id))
@@ -389,22 +387,6 @@ extension Recording {
 }
 
 extension Recording {
-    /// Whether this is, for certain, the last recording listed in its session, so turning it off may
-    /// also clear the older mark it started that runs to the end of the session
-    /// (`PrivateMarkSet.unmark`). Fails closed (`SessionListing.isLast`): false until a scan has been
-    /// accepted, when this recording is not in it, when a later recording of its session is listed, or
-    /// when the scan had a problem with a page of its session after its last page.
-    ///
-    /// Returns the accepted scan the list came from when it is, nil otherwise. The change is applied
-    /// only while that scan is still current (`AssistantLibrary.setPrivate(_:range:endingSessionListedBy:archive:)`);
-    /// otherwise only this recording's own audio is unmarked.
-    @MainActor var sessionEndListing: ArchivePageIndex.Scan? {
-        guard let media = KeeperMedia.active, media.hasIndexed, let scan = media.listedScan, let range = archiveRange,
-              SessionListing.isLast(range, listed: media.recordings.values.compactMap(\.archiveRange), issues: media.issuePages)
-        else { return nil }
-        return scan
-    }
-
     /// The pages of this recording's session that the accepted scan listing it could not read, for the
     /// shared transcript commit rule (`TranscriptStore.save`). Bound to the same scan as the recording:
     /// nil, so the store treats coverage as unknown (an incomplete read, which keeps a fuller saved

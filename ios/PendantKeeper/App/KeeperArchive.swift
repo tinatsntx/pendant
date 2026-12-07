@@ -474,6 +474,9 @@ public final class KeeperArchive: @unchecked Sendable {
         if let existing = known[key] {
             if existing.sha256 == hash {
                 let present = FileManager.default.fileExists(atPath: root.appending(path: existing.rawPath).path)
+                // Before and after a restore, as `retryAfterFreeingSpace` does: a scan running while
+                // the page lands is never taken as current.
+                if !present { Self.archiveChanged() }
                 do { try archive.verifyOrRestorePrimary(bytes, for: existing) }
                 catch { throw KeeperArchiveError.unreadablePrimary(index, error.localizedDescription) }
                 // A restored page is back in what a scan reads: at the restore itself.
@@ -497,6 +500,9 @@ public final class KeeperArchive: @unchecked Sendable {
             epoch = Self.repairEpoch
         }
         let scope = try PageScope(device: key.device, session: session, epoch: epoch)
+        // Before the commit as well as after it, as `retryAfterFreeingSpace` does: a scan running while
+        // the page lands is never taken as current. Only the privacy generation moves.
+        Self.archiveChanged()
         do {
             try archive.capture(storageBuffer: bytes, scope: scope, index: index, day: day(for: bytes))
         } catch {

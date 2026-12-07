@@ -30,8 +30,6 @@ public struct AssistantLibrary: Sendable {
     /// replaced (`PrivacyEpoch`). Keeper passes `PrivacyEpoch.shared`; each library made without one has
     /// its own.
     public let privacyEpoch: PrivacyEpoch
-    /// Test seams around the marks write; empty in Keeper.
-    var hooks = MarksHooks()
 
     /// `support` is the app's support folder, the parent of `Transcript Library`.
     public init(support: URL, privacyEpoch: PrivacyEpoch = PrivacyEpoch()) {
@@ -690,74 +688,15 @@ extension AssistantLibrary {
     /// recordings now, from its first position to its last (`RecordingRange`). Marking adds it;
     /// unmarking removes exactly it from every mark, so a mark that also covers other audio keeps it
     /// (pages 10 to 20 become 10 to 15 when 16 to 20 is unmarked, and a page shared with a neighbour
-    /// split mid-page keeps the neighbour's packets). Bumps `settingsRevision` once the file is replaced.
-    /// `endingSession`: the recording is the last one listed in its session, so turning it off also
-    /// clears a mark left running to the end of the session after it (`PrivateMarkSet.unmark`).
-    public func setPrivate(_ isPrivate: Bool, range: RecordingRange, endingSession: Bool = false) throws {
+    /// split mid-page keeps the neighbour's packets). Nothing else is removed: an older mark left running
+    /// to the end of its session keeps the part after the recording, whatever the list showed, so a
+    /// later recording stays Private until the owner turns it off itself (`PrivateMarkSet.unmark`).
+    /// One atomic replace of the file; bumps `settingsRevision` once it is replaced.
+    public func setPrivate(_ isPrivate: Bool, range: RecordingRange) throws {
         guard range.isValid else { throw AssistantLibraryError("That recording cannot be marked.") }
         try updateMarks { marks in
-            if isPrivate { marks.mark(range) } else { marks.unmark(range, endingSession: endingSession) }
+            if isPrivate { marks.mark(range) } else { marks.unmark(range) }
         }
-    }
-
-    /// Unmarks a recording's audio as `setPrivate(false, range:endingSession:)` does, deciding whether
-    /// it ends its session at the moment the file is replaced, not when the switch was tapped: only if
-    /// the list that showed it as the session's last recording came from `listing`, the accepted scan,
-    /// and that scan is still current (`ArchivePageIndex.isCurrent`: no newer scan, no archive change
-    /// since). Otherwise only the recording's own audio is removed, so a stale list can never clear an
-    /// older mark that runs on past a recording it did not show. Marking is unaffected. Returns whether
-    /// the session's tail was cleared.
-    ///
-    /// The last check and the replacement are atomic with respect to the scan index: they run under
-    /// the marks lock with publication held (`ArchivePageIndex.holdingPublication`), so no newer scan
-    /// can publish between them. The archive's own counter cannot be held, so the scan is checked
-    /// again once the file is replaced; if the archive changed during the write, the tail is put back
-    /// before publication resumes. A page committed meanwhile is unscanned until then, so nothing has
-    /// listed, transcribed or handed it on (only an accepted scan feeds those).
-    @discardableResult
-    public func setPrivate(_ isPrivate: Bool, range: RecordingRange, endingSessionListedBy listing: ArchivePageIndex.Scan?,
-                           archive: ArchivePageIndex) throws -> Bool {
-        guard range.isValid else { throw AssistantLibraryError("That recording cannot be marked.") }
-        guard !isPrivate, let listing else {
-            try setPrivate(isPrivate, range: range)
-            return false
-        }
-        Self.marksLock.lock()
-        defer { Self.marksLock.unlock() }
-        hooks.beforeHoldingPublication?()
-        return try archive.holdingPublication { isCurrent in
-            let before = try loadMarksForChange()
-            var kept = before
-            kept.unmark(range, endingSession: false)
-            guard isCurrent(listing) else {
-                try replaceMarks(kept, before: before)
-                return false
-            }
-            var ended = before
-            ended.unmark(range, endingSession: true)
-            do {
-                try replaceMarks(ended, before: before)
-            } catch {
-                // The write may have landed before it failed: never leave the tail cleared on a list
-                // that is no longer current.
-                if !isCurrent(listing), (try? loadPrivateMarks()) == ended { try? replaceMarks(kept, before: ended) }
-                throw error
-            }
-            hooks.afterEndingSession?()
-            guard isCurrent(listing) else {
-                try replaceMarks(kept, before: ended)
-                return false
-            }
-            return ended != kept
-        }
-    }
-
-    /// Test seams around the marks write (`setPrivate(_:range:endingSessionListedBy:archive:)`).
-    struct MarksHooks: Sendable {
-        /// Under the marks lock, before publication is held: a newer scan may still publish here.
-        var beforeHoldingPublication: (@Sendable () -> Void)?
-        /// Right after the file was replaced with the session's tail cleared, publication still held.
-        var afterEndingSession: (@Sendable () -> Void)?
     }
 
     /// Marks or unmarks a recording by its Keeper ID, from the position it names through the end of
@@ -770,29 +709,26 @@ extension AssistantLibrary {
         try setPrivate(isPrivate, range: range)
     }
 
+    /// The message when a change would make the marks file larger than Keeper reads. Removing audio from
+    /// the middle of a mark splits it in two, so even turning a recording off can grow the file.
+    static let marksFullMessage = "Private marks are full, so this change was not saved and every mark stays as it was."
+
+    /// Every change to the marks: one atomic replace of the file, or nothing. A change that would make
+    /// the file larger than Keeper reads is refused before anything is written.
     private func updateMarks(_ change: (inout PrivateMarkSet) -> Void) throws {
         Self.marksLock.lock()
         defer { Self.marksLock.unlock() }
-        let before = try loadMarksForChange()
-        var marks = before
-        change(&marks)
-        try replaceMarks(marks, before: before)
-    }
-
-    /// The marks as stored, for an edit. Call under `marksLock`.
-    private func loadMarksForChange() throws -> PrivateMarkSet {
+        var marks: PrivateMarkSet
         do {
-            return try loadPrivateMarks()
+            marks = try loadPrivateMarks()
         } catch {
             throw AssistantLibraryError("\(Self.privateMarksName): \(Self.describe(error)) Fix or remove the file before changing Private marks.")
         }
-    }
-
-    /// Replaces the stored marks, `before`, with `marks`, unless they are the same. Call under `marksLock`.
-    private func replaceMarks(_ marks: PrivateMarkSet, before: PrivateMarkSet) throws {
+        let before = marks
+        change(&marks)
         guard marks != before else { return }
         let data = try Self.encodeMarks(marks)
-        try Self.requireSize(data, name: Self.privateMarksName)
+        guard data.count <= Self.sizeLimit(Self.privateMarksName) else { throw AssistantLibraryError(Self.marksFullMessage) }
         guard (try? Self.decodeMarks(data)) == marks else { throw Self.roundTripError(Self.privateMarksName) }
         // At the write itself: text judged before it is refused at the last check, whether the write
         // lands or fails half way.

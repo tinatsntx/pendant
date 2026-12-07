@@ -609,7 +609,7 @@ private func words(_ id: String, _ text: String, at start: Date) -> Transcript {
     #expect(try await queue.pending(in: [longer]).map(\.id) == [id])
     // Even when asked directly, the save is refused and the complete transcript stays.
     let saved = try await store.transcript(for: id)
-    #expect(try await !store.saveAutomatically(words(id, "Partial.", at: start), recording: shorter, replacing: saved))
+    #expect(try await store.saveAutomatically(words(id, "Partial.", at: start), recording: shorter, replacing: saved) == .kept)
     #expect(try await store.transcript(for: id)?.segments.first?.text == "Complete synthetic words.")
 }
 
@@ -755,11 +755,10 @@ private func file(containing text: String, in directory: URL) throws -> URL {
     #expect(try !String(contentsOf: exports.appending(path: "2026-12-02.md"), encoding: .utf8).contains("Wren"))
     let kept = try await store.replacedMarkdown().map { try String(contentsOf: $0, encoding: .utf8) }
     #expect(kept.contains { $0.contains("Bluebird") } && kept.contains { $0.contains("Wren") })
-    // The same contents are kept once: rebuilding again keeps nothing new once the exports settle.
+    // Kept once per set of damaged records: later rebuilds, a time-zone change included, keep nothing more.
     try await store.rebuild()
-    let settled = try await store.replacedMarkdown().count
-    try await store.rebuild()
-    #expect(try await store.replacedMarkdown().count == settled)
+    try await store.setTimeZone(TimeZone(identifier: "Asia/Tokyo")!)
+    #expect(try await store.replacedMarkdown().count == kept.count)
 }
 
 /// A record damaged after the index was built is still listed in it: a save to its day keeps the
@@ -784,4 +783,87 @@ private func file(containing text: String, in directory: URL) throws -> URL {
     try await store.save(words("dev:1:e1:20:0", "Kestrel synthetic words.", at: start.addingTimeInterval(600)))
     let kept = try await store.replacedMarkdown().map { try String(contentsOf: $0, encoding: .utf8) }
     #expect(kept.count == 1 && kept[0].contains("Bluebird"))
+}
+
+/// Review at c61f5d4, Codex blocker 2: a record damaged after the queue selected it is read as
+/// damaged, not missing, whether the damage lands before the queue reads it for the commit (here,
+/// while the queue checks the engine) or during recognition. Automatic transcription skips it and
+/// reports it; its JSON and the day's Markdown keep the original words.
+@Test func aRecordDamagedAfterSelectionIsNeverReplaced() async throws {
+    final class Damage: @unchecked Sendable {
+        private let lock = NSLock()
+        private var action: (@Sendable () throws -> Void)?
+        func set(_ action: (@Sendable () throws -> Void)?) { lock.withLock { self.action = action } }
+        func run() throws { try lock.withLock { action }?() }
+    }
+    enum Moment: CaseIterable { case beforeTheQueueReadsIt, duringRecognition }
+    for moment in Moment.allCases {
+        let directory = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = try TranscriptStore(directory: directory, timeZone: .gmt)
+        let start = try #require(ISO8601DateFormatter().date(from: "2026-12-01T12:00:00Z"))
+        let id = "dev:1:e1:10:0"
+        let saved = RecordingRevision(start: start, duration: 30, revision: "10:12:3")
+        try await store.save(words(id, "Bluebird synthetic words.", at: start), sourceRevision: saved, wallClockAt: nil)
+        let record = try file(containing: "Bluebird", in: directory)
+        let exportFile = directory.appending(path: "transcripts/2026-12-01.md")
+        let original = try String(contentsOf: exportFile, encoding: .utf8)
+        let damagedBytes = Data(try Data(contentsOf: record).prefix(40))
+        let damage = Damage()
+        damage.set { try damagedBytes.write(to: record) }
+
+        let queue = AutoTranscriptionQueue(store: store, transcriber: FakeTranscriber(segments: [
+            .init(startOffset: 0, endOffset: 1, text: "Retranscribed.")])) {
+            // Runs after the work is selected, before any record is read for its commit.
+            if moment == .beforeTheQueueReadsIt { try damage.run() }
+            return nil
+        }
+        let longer = [TranscriptionRecording(id: id, start: start, duration: 50, revision: "10:14:5", unreadablePages: [])]
+        #expect(try await queue.pending(in: longer).map(\.id) == [id])
+        try await queue.run(longer, deadline: Date().addingTimeInterval(30)) { _ in
+            if moment == .duringRecognition { try damage.run() }
+            return URL(fileURLWithPath: "/synthetic.wav")
+        }
+        #expect(try Data(contentsOf: record) == damagedBytes, "\(moment)")
+        #expect(try String(contentsOf: exportFile, encoding: .utf8) == original, "\(moment)")
+        let status = try await store.autoTranscriptionStatus()
+        #expect(status.damagedRecordIDs == [id] && status.lastFailure == nil && status.queuedCount == 0, "\(moment)")
+        #expect(try await store.replacedTranscripts().isEmpty, "\(moment)")
+    }
+}
+
+/// A manual Transcribe over a damaged record keeps the damaged JSON and the Markdown of its day before
+/// writing anything.
+@Test func aManualSaveOverADamagedRecordKeepsItsMarkdownFirst() async throws {
+    let directory = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let store = try TranscriptStore(directory: directory, timeZone: .gmt)
+    let start = try #require(ISO8601DateFormatter().date(from: "2026-12-01T12:00:00Z"))
+    let id = "dev:1:e1:10:0"
+    try await store.save(words(id, "Bluebird synthetic words.", at: start))
+    let record = try file(containing: "Bluebird", in: directory)
+    let damagedBytes = Data(try Data(contentsOf: record).prefix(40))
+    try damagedBytes.write(to: record)
+    try await store.save(words(id, "Retranscribed by hand.", at: start))
+    #expect(try await store.transcript(for: id)?.segments.first?.text == "Retranscribed by hand.")
+    #expect(try await store.replacedTranscripts().map { try Data(contentsOf: $0) } == [damagedBytes])
+    let kept = try await store.replacedMarkdown().map { try String(contentsOf: $0, encoding: .utf8) }
+    #expect(kept.count == 1 && kept[0].contains("Bluebird"))
+}
+
+/// Codex 4: one recovery copy per damaged record per day, the first, however often the day is saved.
+@Test func tenSavesOnADamagedDayKeepOneCopy() async throws {
+    let directory = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let store = try TranscriptStore(directory: directory, timeZone: .gmt)
+    let start = try #require(ISO8601DateFormatter().date(from: "2026-12-01T12:00:00Z"))
+    try await store.save(words("dev:1:e1:10:0", "Bluebird synthetic words.", at: start))
+    try await store.save(words("dev:1:e1:20:0", "Kestrel synthetic words.", at: start.addingTimeInterval(600)))
+    let record = try file(containing: "Bluebird", in: directory)
+    try Data(try Data(contentsOf: record).prefix(40)).write(to: record)
+    for attempt in 1...10 {
+        try await store.save(words("dev:1:e1:20:0", "Kestrel synthetic words, take \(attempt).", at: start.addingTimeInterval(600)))
+    }
+    let kept = try await store.replacedMarkdown().map { try String(contentsOf: $0, encoding: .utf8) }
+    #expect(kept.count == 1 && kept[0].contains("Bluebird") && kept[0].contains("Kestrel synthetic words."))
 }

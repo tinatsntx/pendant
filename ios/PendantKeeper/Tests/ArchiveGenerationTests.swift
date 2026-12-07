@@ -66,4 +66,18 @@ final class ArchiveGenerationTests: XCTestCase {
         try keeper.setProtectedDataAvailable(false)
         XCTAssertGreaterThan(told.value, stored)
     }
+
+    /// Review at c61f5d4, Gemini 2: a stored page moves the generation before the commit as well as
+    /// after it, so a scan running while the page lands is never taken as current; a replay moves nothing.
+    func testAStoredPageMovesTheGenerationBeforeAndAfterItsCommit() throws {
+        let keeper = try KeeperArchive(root: try sandbox().appending(path: "Archive"), protectedDataAvailable: true, policy: Policy())
+        let device = UUID()
+        let bytes = Data([16, 3, 40, 1, 50, 2, 8, 1])
+        let before = KeeperArchive.privacyGeneration
+        XCTAssertEqual(try keeper.ingest(bytes, device: device), .stored(1, audioSeconds: 0))
+        let stored = KeeperArchive.privacyGeneration
+        XCTAssertGreaterThanOrEqual(stored &- before, 3, "before the capture, at the commit and on return")
+        XCTAssertEqual(try keeper.ingest(bytes, device: device), .replay(1))
+        XCTAssertEqual(KeeperArchive.privacyGeneration, stored)
+    }
 }

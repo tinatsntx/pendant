@@ -13,10 +13,9 @@ struct PrivateMarkSection: View {
         /// A day as it is listed: `shown` is the absolute interval its passages were grouped by, in
         /// `timeZone`. A mark stores exactly that interval.
         case day(String, shown: DateInterval?, timeZone: String)
-        /// A recording with its audio's positions in the archive now. A mark stores exactly them.
-        /// `sessionEndListing`: the accepted scan whose list shows no later recording of its session,
-        /// checked again when the change is applied (`Recording.sessionEndListing`).
-        case recording(String, range: RecordingRange?, sessionEndListing: ArchivePageIndex.Scan?)
+        /// A recording with its audio's positions in the archive now. A mark stores exactly them, and
+        /// turning it off removes exactly them, nothing else.
+        case recording(String, range: RecordingRange?)
     }
     let subject: Subject
     @State private var state = KeeperAIState.shared
@@ -27,7 +26,7 @@ struct PrivateMarkSection: View {
                 switch subject {
                 case let .day(day, shown?, zone): state.setPrivate(value, day: day, shown: shown, timeZone: zone)
                 case .day: break
-                case let .recording(_, range?, listing): state.setPrivate(value, recording: range, sessionEndListing: listing)
+                case let .recording(_, range?): state.setPrivate(value, recording: range)
                 case .recording: break
                 }
             }))
@@ -52,7 +51,7 @@ struct PrivateMarkSection: View {
 
     private var canMark: Bool {
         switch subject {
-        case .day(_, nil, _), .recording(_, nil, _): return false
+        case .day(_, nil, _), .recording(_, nil): return false
         default: return true
         }
     }
@@ -60,14 +59,14 @@ struct PrivateMarkSection: View {
     private var markProblem: String? {
         switch subject {
         case let .day(day, shown, zone): state.markProblem(day: day, shown: shown, timeZone: zone)
-        case let .recording(_, range, _): state.markProblem(recording: range)
+        case let .recording(_, range): state.markProblem(recording: range)
         }
     }
 
     private var isPrivate: Bool {
         switch subject {
         case let .day(day, shown, zone): state.isPrivate(day: day, shown: shown, timeZone: zone)
-        case let .recording(_, range, _): state.isPrivate(recording: range)
+        case let .recording(_, range): state.isPrivate(recording: range)
         }
     }
 }

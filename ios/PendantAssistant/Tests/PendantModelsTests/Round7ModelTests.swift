@@ -8,11 +8,6 @@ private func pages(_ first: UInt32, _ last: UInt32, session: UInt32 = 1) -> Reco
     RecordingRange.pages(device: "dev", session: session, epoch: "e1", first: first, last: last)
 }
 
-private func tail(from page: UInt32) -> RecordingRange {
-    RecordingRange(device: "dev", session: 1, epoch: "e1", start: PagePosition(page: page, packet: 0),
-                   end: PagePosition(page: .max, packet: PagePosition.endOfPage))
-}
-
 private let morning = Date(timeIntervalSince1970: 1_796_083_200)
 
 private func clock(_ numbers: [UInt32]) -> ArchivePageClock {
@@ -20,11 +15,6 @@ private func clock(_ numbers: [UInt32]) -> ArchivePageClock {
         ArchivePageClock.Page(device: "dev", session: 1, epoch: "e1", page: $0,
                               span: DateInterval(start: morning.addingTimeInterval(Double($0) * 60), duration: 60))
     })
-}
-
-private func temporaryLibrary() -> (AssistantLibrary, URL) {
-    let support = FileManager.default.temporaryDirectory.appending(path: "round7-\(UUID().uuidString)", directoryHint: .isDirectory)
-    return (AssistantLibrary(support: support), support)
 }
 
 /// A stand-in for the archive's own change counter.
@@ -97,44 +87,5 @@ private final class Generation: @unchecked Sendable {
         #expect(epoch.value == settled)
         #expect(index.finish(index.beginScan(), clock: clock([1, 2, 3]), unlockedThroughout: true) == .accepted)
         #expect(epoch.value != settled)
-    }
-
-    // MARK: Codex blocker 1: a stale list never erases an older Private tail.
-
-    /// The tail is cleared only while the scan the list came from is still the current accepted scan
-    /// when the change is applied. A newer scan (which may list a later recording), an archive change,
-    /// or no listing at all: only the recording's own audio is unmarked.
-    @Test func aStaleListCannotEraseAnOlderTail() throws {
-        let recording = pages(13, 15)
-        let generation = Generation()
-        let index = ArchivePageIndex(archiveGeneration: { generation.value })
-        let scans = AcceptedScans<String>(index: index)
-        let listed = scans.begin()
-        _ = scans.finish(listed, snapshot: "list", clock: clock([13, 14, 15]), unlockedThroughout: true)
-        let listing = try #require(scans.listing?.scan)
-
-        func unmark(after change: () -> Void, listing: ArchivePageIndex.Scan?) throws -> (Bool, [RecordingRange]) {
-            let (library, support) = temporaryLibrary()
-            defer { try? FileManager.default.removeItem(at: support) }
-            try library.setPrivate(true, range: tail(from: 14))
-            change()
-            let ended = try library.setPrivate(false, range: recording, endingSessionListedBy: listing, archive: index)
-            return (ended, Array(try library.loadPrivateMarks().recordingRanges))
-        }
-        // Fresh: the tail starting inside the recording goes.
-        let (ended, left) = try unmark(after: {}, listing: listing)
-        #expect(ended && left.isEmpty)
-        /// Only the recording's own audio went: the tail after it stays marked.
-        func keptTail(_ result: (Bool, [RecordingRange])) -> Bool {
-            !result.0 && result.1.count == 1 && result.1[0].firstPage >= 15 && result.1[0].lastPage == .max
-        }
-        // No listing.
-        #expect(keptTail(try unmark(after: {}, listing: nil)))
-        // A page committed after the list was made: the list may miss a later recording.
-        #expect(keptTail(try unmark(after: { generation.commit() }, listing: listing)))
-        // A newer scan accepted since, even of the same archive.
-        let newer = scans.begin()
-        _ = scans.finish(newer, snapshot: "newer", clock: clock([13, 14, 15, 16]), unlockedThroughout: true)
-        #expect(keptTail(try unmark(after: {}, listing: listing)))
     }
 }

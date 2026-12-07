@@ -190,16 +190,20 @@ final class HandoffSourceGuardTests: XCTestCase {
         XCTAssertTrue(media.contains("unreadablePages: recording.unreadablePagesInSession,"))
     }
 
-    /// A Private switch turned off from a list checks, when the change is applied, that the list's scan
-    /// is still current before it clears an older tail (Codex blocker 1, round 7).
-    func testTheSessionTailIsClearedOnlyFromAFreshList() throws {
+    /// A Private switch turned off from a list removes exactly the recording shown, never an older tail
+    /// past it (review at c61f5d4, Codex blocker 1): nothing about the list is passed on, so nothing
+    /// can widen the change.
+    func testARecordingSwitchRemovesOnlyTheRecordingShown() throws {
         let views = try source("HandoffViews.swift")
-        XCTAssertTrue(views.contains("case let .recording(_, range?, listing): state.setPrivate(value, recording: range, sessionEndListing: listing)"))
+        XCTAssertTrue(views.contains("case let .recording(_, range?): state.setPrivate(value, recording: range)"))
         let state = try source("KeeperHandoff.swift")
-        XCTAssertTrue(state.contains("try library.setPrivate(value, range: range, endingSessionListedBy: sessionEndListing, archive: archive)"))
-        XCTAssertFalse(state.contains("endingSession: endsSession"))
-        let media = try source("RecordingsTab.swift")
-        XCTAssertTrue(media.contains("sessionEndListing: recording.sessionEndListing"))
+        XCTAssertTrue(state.contains("try library.setPrivate(value, range: range)\n"))
+        for name in ["HandoffViews.swift", "KeeperHandoff.swift", "RecordingsTab.swift"] {
+            let text = try source(name)
+            for word in ["endingSession", "sessionEndListing", "SessionListing"] {
+                XCTAssertFalse(text.contains(word), "\(name) mentions \(word)")
+            }
+        }
     }
 
     /// Review at 712fd00: a cancelled scan is abandoned, never counted as failed (Gemini), so an older

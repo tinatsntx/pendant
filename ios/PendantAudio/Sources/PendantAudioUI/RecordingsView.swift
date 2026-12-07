@@ -53,11 +53,11 @@ public struct RecordingsView: View {
     }
 
     /// Like `init(index:refreshID:onRefresh:detail:)`, with a call before each scan starts. It returns
-    /// what to do when that scan ends: with its snapshot, or with nil when it failed or was cancelled.
-    /// That call says how the host ended the scan (`RecordingRefreshOutcome`); the list shows a scan's
-    /// recordings only once it is accepted, a newer accepted snapshot when it was superseded, and
-    /// otherwise keeps what it showed. A scan replaced by a newer one of this list before it ends calls
-    /// nothing.
+    /// what to do when that scan ends: with its snapshot, or with nil when it failed (a lock or a read
+    /// error). That call says how the host ended the scan (`RecordingRefreshOutcome`); the list shows a
+    /// scan's recordings only once it is accepted, a newer accepted snapshot when it was superseded, and
+    /// otherwise keeps what it showed. A cancelled scan is abandoned and calls nothing, as does a scan
+    /// replaced by a newer one of this list before it ends.
     public init<Detail: View>(
         index: RecordingIndex, refreshID: Int,
         beginRefresh: @escaping @MainActor () -> @MainActor (RecordingIndex.Snapshot?) -> RecordingRefreshOutcome,

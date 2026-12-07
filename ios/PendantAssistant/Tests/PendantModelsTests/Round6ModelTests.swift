@@ -38,20 +38,18 @@ private func source(_ range: RecordingRange) -> TranscriptSource {
 }
 
 @Suite struct Round6ModelTests {
-    // MARK: Codex blocker 2: turning off the last listed recording removes only its own tail.
+    // MARK: Codex blocker 2 (round 6), and since c61f5d4 every case: turning a recording off removes
+    // only its own audio.
 
-    /// A later recording, missing from the list but with a searchable transcript, keeps its own mark
-    /// when an earlier recording is turned off as if it were last; its transcript stays Private.
+    /// A later recording, missing from the list but with a searchable transcript, stays Private when an
+    /// earlier recording is turned off.
     @Test func aLaterRecordingMissingFromTheListKeepsItsMark() {
         let earlier = pages(13, 15)
         let laterFinite = pages(20, 22)
         let laterTail = tail(from: 30)
-        // The earlier recording's own older mark runs to the end of the session from inside it.
         var marks = PrivateMarkSet(recordingRanges: [tail(from: 13), laterFinite, laterTail])
-        // Kept as marks of their own, not swallowed by the earlier tail.
-        #expect(marks.recordingRanges.count == 3)
-        marks.unmark(earlier, endingSession: true)
-        #expect(marks.recordingRanges == [laterFinite, laterTail])
+        marks.unmark(earlier)
+        #expect(marks.recordingRanges.contains { $0.firstPage == 16 && $0.reachesEndOfSession })
         let blocked = StoredPrivacyMarks.privateRecordings(
             among: ["dev:1:e1:20:0", "dev:1:e1:30:0", "dev:1:e1:13:0"], marks: marks,
             sources: ["dev:1:e1:20:0": source(pages(20, 21)), "dev:1:e1:30:0": source(pages(30, 31)),
@@ -60,40 +58,18 @@ private func source(_ range: RecordingRange) -> TranscriptSource {
         #expect(blocked == ["dev:1:e1:20:0", "dev:1:e1:30:0"])
     }
 
-    /// Never a tail that starts before the recording, and never one that starts after it.
-    @Test func onlyATailStartingInsideTheRecordingGoes() {
+    /// No tail goes, wherever it starts: before, after or inside the recording.
+    @Test func noTailIsEverCleared() {
         let recording = run(at(13, 40), at(15, 10))
         var before = PrivateMarkSet(recordingRanges: [tail(from: 12)])
-        before.unmark(recording, endingSession: true)
+        before.unmark(recording)
         #expect(before.recordingRanges == [run(at(12), at(13, 40)), run(at(15, 10), at(.max, PagePosition.endOfPage))])
         var after = PrivateMarkSet(recordingRanges: [run(at(15, 10), at(.max, PagePosition.endOfPage))])
-        after.unmark(recording, endingSession: true)
+        after.unmark(recording)
         #expect(after.recordingRanges == [run(at(15, 10), at(.max, PagePosition.endOfPage))])
         var inside = PrivateMarkSet(recordingRanges: [run(at(14, 3), at(.max, PagePosition.endOfPage))])
-        inside.unmark(recording, endingSession: true)
-        #expect(inside.recordingRanges.isEmpty)
-        // Not ending the session: only the recording's own audio goes.
-        var notLast = PrivateMarkSet(recordingRanges: [run(at(14, 3), at(.max, PagePosition.endOfPage))])
-        notLast.unmark(recording)
-        #expect(notLast.recordingRanges == [run(at(15, 10), at(.max, PagePosition.endOfPage))])
-    }
-
-    // MARK: Gemini 1: "last listed" fails closed.
-
-    @Test func theLastListedCheckFailsClosed() {
-        let r1 = pages(10, 12), r2 = pages(13, 15)
-        // No accepted scan yet (as after a rejected scan): never last.
-        #expect(!SessionListing.isLast(r1, listed: nil, issues: []))
-        // An empty list, or a list without the recording: never last.
-        #expect(!SessionListing.isLast(r1, listed: [], issues: []))
-        #expect(!SessionListing.isLast(r1, listed: [r2], issues: []))
-        // A later recording of its session is listed.
-        #expect(!SessionListing.isLast(r1, listed: [r1, r2], issues: []))
-        // A page after it in its session had a problem: a later recording may hide there.
-        #expect(!SessionListing.isLast(r2, listed: [r1, r2], issues: [pages(18, 18)]))
-        // Problems elsewhere, or before it, do not matter.
-        #expect(SessionListing.isLast(r2, listed: [r1, r2], issues: [pages(11, 11), pages(40, 41, session: 2)]))
-        #expect(SessionListing.isLast(r2, listed: [r1, r2, pages(1, 2, session: 2)], issues: []))
+        inside.unmark(recording)
+        #expect(inside.recordingRanges == [run(at(15, 10), at(.max, PagePosition.endOfPage))])
     }
 
     // MARK: Codex major 3 and Gemini 3: contradictory provenance is untrusted.
