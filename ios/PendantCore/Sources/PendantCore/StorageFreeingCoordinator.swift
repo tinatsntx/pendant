@@ -1,4 +1,9 @@
 import Foundation
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#endif
 
 /// Own exactly one coordinator per archive. The transport callbacks execute on the
 /// same actor as the BLE delegate. Only the read/observe phases can suspend.
@@ -169,7 +174,11 @@ public final class StorageFreeingCoordinator {
             try LocalFiles.checkPath(permit)
             guard try FileManager.default.attributesOfItem(atPath: permit.path)[.type] as? FileAttributeType == .typeRegular
             else { throw StorageFreeingError.damagedJournal }
-            try FileManager.default.removeItem(at: permit)
+            // `unlink` removes only that one name: a directory swapped in after the check fails instead of being
+            // removed recursively, and a symlink is removed itself, never its target.
+            guard unlink(permit.path) == 0 || errno == ENOENT else {
+                throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+            }
         }
         try LocalFiles.syncDirectory(directory)
     }

@@ -116,7 +116,8 @@ extension SyncEngine {
             try KeeperArchive(root: directory.appending(path: "Archive"), protectedDataAvailable: unlocked, policy: policy)
         }, background: IPhoneBackgroundTask(), automation: AutoSyncScheduler(services: services), revokePermit: {
             // The unverified-batch hold fails closed before the archive opens (a cold launch).
-            try KeeperFreeing.revokePermit(in: directory.appending(path: "Archive"))
+            // The resolved path: Core refuses a symlinked component (`/var` on iOS) if the fallback directory is used.
+            try KeeperFreeing.revokePermit(in: policy.support.appending(path: "Archive"))
         })
         engine.makeFreeing = { library, notify in
             try KeeperFreeing(archive: library.archive, verifyAudio: KeeperPageDecoder.verifies,

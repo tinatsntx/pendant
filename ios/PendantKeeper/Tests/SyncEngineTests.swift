@@ -290,6 +290,33 @@ private struct ImmediateWork: ArchiveWork {
     }
 }
 
+@MainActor private final class FailureSwitch { var failing = false }
+
+/// Fails chosen durable writes: the sync journal's (its temporary file's backup exclusion) or the archive's capture-time
+/// provenance mark, a write every first capture of a sync makes once its mark is missing.
+private final class FaultPolicy: KeeperFilePolicy, @unchecked Sendable {
+    private let lock = NSLock()
+    private var journal = false
+    private var provenance = false
+    var failJournal: Bool {
+        get { lock.withLock { journal } }
+        set { lock.withLock { journal = newValue } }
+    }
+    var failProvenance: Bool {
+        get { lock.withLock { provenance } }
+        set { lock.withLock { provenance = newValue } }
+    }
+    var journalProtection: Data.WritingOptions { [] }
+    func excludeFromBackup(_ directory: URL) throws {
+        // The journal's temporary file, prepared inside `Support` (the archive's own folder there is not failed).
+        if failJournal, directory.deletingLastPathComponent().lastPathComponent == "Support",
+           directory.lastPathComponent != "Archive" { throw CocoaError(.fileWriteNoPermission) }
+        if failProvenance, directory.path.contains("/" + KeeperArchive.provenanceFolder + "/") {
+            throw CocoaError(.fileWriteNoPermission)
+        }
+    }
+}
+
 @MainActor private final class FakeBackground: KeeperBackgroundTask {
     /// Successive readings as iOS's remaining time shrinks. Each read takes the next one before the fixed value.
     var readings: [TimeInterval] = []
@@ -4910,6 +4937,12 @@ final class StorageSyncIntegrationTests: XCTestCase, @unchecked Sendable {
 
     private func permit(_ h: Harness) -> URL { h.archiveRoot.appending(path: "storage-freeing/owner-trial.permit") }
 
+    /// The active sync's provenance mark, written before START, removed so the first capture writes it again.
+    private func removeProvenanceMark(_ h: Harness) throws {
+        let id = try XCTUnwrap(h.engine.journal.active?.id)
+        try FileManager.default.removeItem(at: h.archiveRoot.appending(path: KeeperArchive.provenanceFolder + "/" + id.uuidString))
+    }
+
     /// Simulated process deaths. After every durable journal write, a copy of the whole data directory: exactly what a
     /// process death right after that write leaves on disk.
     private final class CrashPoints {
@@ -5157,6 +5190,369 @@ final class StorageSyncIntegrationTests: XCTestCase, @unchecked Sendable {
         try await r.until("the coordinator records the lock") { h.engine.journal.storageLockPending == nil }
         assertLocked(h, "Invalid Pendant fragment")
         XCTAssertFalse(h.engine.storageTrialPassed)
+    }
+
+    // MARK: Eighth review: the hold is released only after durable archive success
+
+    /// A qualified recorder with automatic freeing off; START held and a clean page 33 held before its response. `fault`
+    /// then injects its failure and brings the batch to its end. The hold must never be released: this process locks
+    /// when the gate clears, and a process death after every journal write of the run ends locked at relaunch.
+    private func assertFaultedBatchEndsLocked(_ name: String,
+                                              _ fault: (StorageSyncFixture, BufferedWork, FaultPolicy) async throws -> Void) async throws {
+        let work = BufferedWork()
+        let policy = FaultPolicy()
+        let f = try StorageSyncFixture(work: work, policy: policy)
+        defer { f.h.close(); try? FileManager.default.removeItem(at: f.h.root) }
+        let h = f.h
+        try await f.passFirstTrial()
+        h.engine.setAutomaticStorageFreeing(false)
+        let crash = CrashPoints()
+        defer { crash.removeCopies() }
+        crash.root = h.root
+        h.store.afterCommit = { crash.record($0) }
+        crash.enabled = true
+        h.clock.date += 601
+        h.radio.startResponse = .held
+        h.engine.syncNow()
+        f.connect()
+        f.reply(oldest: 33)
+        h.radio.send(.payload(notification([archivePage(33)])))
+        try await fault(f, work, policy)
+        work.drain()
+        try await f.until("\(name): the batch ended") { h.engine.phase == .idle && h.engine.journal.active == nil }
+        crash.enabled = false
+        h.store.afterCommit = nil
+        assertLocked(h, "A batch was never verified", name)
+        XCTAssertFalse(h.engine.storageTrialPassed, "\(name): locked in this process")
+        let labels = crash.points.map(\.label)
+        print("SWEEP \(name):", labels)
+        XCTAssertTrue(labels.contains { $0.contains("START confirmed, held") }, "\(name): \(labels)")
+        XCTAssertFalse(labels.contains { $0.contains("released") }, "\(name): never released: \(labels)")
+        for point in crash.points {
+            let r = try await relaunch(point.root, date: h.clock.date)
+            try await assertEndsLocked(r, "\(name), \(point.label)")
+            r.h.close()
+        }
+    }
+
+    /// Codex 1 (eighth review): the archive becomes unavailable between the held page's delivery and START's
+    /// confirmation. The replayed page cannot be saved, and the hold stays.
+    func testArchiveUnavailableBeforeStartConfirmationKeepsTheHold() async throws {
+        try await assertFaultedBatchEndsLocked("archive unavailable before confirmation") { f, _, policy in
+            let h = f.h
+            try removeProvenanceMark(h)
+            policy.failProvenance = true
+            h.radio.respondToStart(.success)
+            policy.failProvenance = false
+            XCTAssertEqual(h.engine.journal.active?.startConfirmed, true)
+            XCTAssertEqual(h.engine.phase, .stopping, "the replayed page could not be saved")
+            XCTAssertEqual(h.engine.journal.active?.held, true, "the hold stays")
+            h.radio.send(.wrote(.stopBatch))
+            f.reply(oldest: 33)
+        }
+    }
+
+    /// Codex 1 (eighth review): the replayed page's archive write fails after START was confirmed, while its result is
+    /// still pending. The release queued behind it finds the failure.
+    func testArchiveWriteErrorOnAReplayedPageKeepsTheHold() async throws {
+        try await assertFaultedBatchEndsLocked("write error on the replayed page") { f, work, policy in
+            let h = f.h
+            work.hold = true
+            h.radio.respondToStart(.success)
+            XCTAssertEqual(h.engine.journal.active?.startConfirmed, true)
+            XCTAssertEqual(h.engine.journal.active?.held, true)
+            try removeProvenanceMark(h)
+            policy.failProvenance = true
+            work.drain()
+            policy.failProvenance = false
+            XCTAssertEqual(h.engine.phase, .stopping, "the archive could not save the page")
+            XCTAssertEqual(h.engine.journal.active?.held, true, "the hold stays")
+            h.radio.send(.wrote(.stopBatch))
+            f.reply(oldest: 33)
+        }
+    }
+
+    /// Codex 1 and Gemini (eighth review): the link is lost before the replayed page's archive result lands. The page
+    /// is saved, but the batch was never confirmed off on that connection: the hold stays. Also when the cleanup runs
+    /// before the archive results (its `begin` resets the anomaly flags; the release is dropped with them), and when an
+    /// anomaly came first (its report alone is not the hold).
+    func testLinkLostBeforeTheReplayedResultsLandKeepsTheHold() async throws {
+        for order in ["results, then cleanup", "cleanup, then results", "anomaly, link lost, cleanup, then results"] {
+            try await assertFaultedBatchEndsLocked("link lost: \(order)") { f, work, _ in
+                let h = f.h
+                work.hold = true
+                h.radio.respondToStart(.success)
+                if order.hasPrefix("anomaly") { h.radio.notify(malformedFragment()) }
+                h.radio.drop()
+                if order.hasPrefix("results") {
+                    work.drain()
+                    XCTAssertEqual(h.engine.journal.active?.held, true, "\(order): never released after the link was lost")
+                }
+                XCTAssertEqual(h.engine.journal.active?.batchMayBeActive, true, order)
+                try await f.until("\(order): cleanup") { h.engine.phase == .idle || h.engine.phase == .finding }
+                if h.engine.phase == .idle { h.engine.stopInterruptedSync() }
+                f.connect()
+                XCTAssertEqual(h.radio.commands.last, .stopBatch, order)
+                h.radio.send(.wrote(.stopBatch))
+                f.reply(oldest: 33)
+                assertLocked(h, "A batch was never verified (its batch was confirmed off)", "\(order): the cleanup locks before the gate clears")
+            }
+        }
+    }
+
+    /// Eighth review: a multipart message begun before START's response is unfinished when START is confirmed, with
+    /// nothing held. The hold stays until that message completes and its archive result is in; a process death before
+    /// then locks at relaunch, one after keeps qualification.
+    func testUnfinishedMessageAtStartConfirmationKeepsTheHoldUntilArchived() async throws {
+        let f = try await qualifiedAutomatic()
+        defer { f.h.close(); try? FileManager.default.removeItem(at: f.h.root) }
+        let h = f.h
+        h.engine.setAutomaticStorageFreeing(false)
+        let crash = CrashPoints()
+        defer { crash.removeCopies() }
+        crash.root = h.root
+        h.store.afterCommit = { crash.record($0) }
+        crash.enabled = true
+        h.clock.date += 601
+        h.radio.startResponse = .held
+        h.engine.syncNow()
+        f.connect()
+        f.reply(oldest: 33)
+        let body = notification([archivePage(33)])
+        h.radio.notify(fragment(805, 0, 2, Data(body.prefix(body.count - 1))))
+        h.radio.respondToStart(.success)
+        XCTAssertEqual(h.engine.journal.active?.startConfirmed, true)
+        XCTAssertEqual(h.engine.journal.active?.held, true, "a message begun before START is still unfinished")
+        h.radio.notify(fragment(806, 0, 2, Data(body.prefix(body.count - 1))))
+        h.radio.notify(fragment(805, 1, 2, Data(body.suffix(1))))
+        XCTAssertEqual(h.engine.journal.active?.held, false,
+                       "released once it completed and was archived; a message begun after START does not count")
+        h.radio.notify(fragment(806, 1, 2, Data(body.suffix(1))))
+        f.deliverAndStop(oldest: 33)
+        try await f.until("the batch finished") { h.engine.phase == .idle && h.engine.journal.active == nil }
+        crash.enabled = false
+        h.store.afterCommit = nil
+        XCTAssertTrue(h.engine.storageTrialPassed, "a clean batch keeps qualification")
+        let labels = crash.points.map(\.label)
+        print("SWEEP unfinished at confirmation:", labels)
+        XCTAssertTrue(labels.contains { $0.contains("START confirmed, held") }, labels.description)
+        for point in crash.points {
+            let r = try await relaunch(point.root, date: h.clock.date)
+            if point.held { try await assertEndsLocked(r, point.label) } else { try await assertStaysQualified(r, point.label) }
+            r.h.close()
+        }
+    }
+
+    /// Codex 2 (eighth review): an OFF-confirmed record that cannot be retired, because journal writes keep failing,
+    /// blocks syncing as on `main`: idle, Retry shown, no recorder lookup. Retry retires it once writes work again.
+    func testStoppedRecordThatCannotBeRetiredBlocksSyncingBehindRetry() async throws {
+        let (crash, date) = try await sweepBatch(holding: notification([archivePage(33)]))
+        defer { crash.removeCopies() }
+        let point = try XCTUnwrap(crash.points.first { $0.label.contains("gate cleared") && $0.label.contains("released") })
+        let policy = FaultPolicy()
+        policy.failJournal = true
+        let r = try StorageSyncFixture(root: point.root, date: date, policy: policy, cold: true)
+        defer { r.h.close() }
+        let h = r.h
+        XCTAssertNotNil(h.engine.library, "the archive opened")
+        XCTAssertEqual(h.engine.journalProblem, SyncEngine.retirementProblem)
+        XCTAssertTrue(h.engine.storageFreeingNotice?.contains("could not be closed") == true,
+                      "the coordinator's notice does not replace the failure: \(h.engine.storageFreeingNotice ?? "nil")")
+        XCTAssertNotNil(h.engine.journal.active, "not retired")
+        XCTAssertEqual(h.engine.phase, .idle)
+        XCTAssertFalse(h.engine.canSync)
+        h.engine.syncNow()
+        h.engine.setAutomaticEnabled(true)
+        h.clock.date += 3600
+        h.engine.wakeAutomatic(.launch)
+        XCTAssertEqual(h.engine.phase, .idle)
+        XCTAssertEqual(h.radio.lookups, [], "no recorder lookup while the record cannot be retired")
+        XCTAssertEqual(h.engine.journalProblem, SyncEngine.retirementProblem, "Retry stays")
+        policy.failJournal = false
+        h.engine.reloadJournal()
+        h.engine.launch()
+        XCTAssertNil(h.engine.journalProblem)
+        XCTAssertNil(h.engine.journal.active, "retired on Retry")
+        try await assertStaysQualified(r, "after Retry")
+    }
+
+    /// Eighth review: an anomaly on a cold launch while journal writes fail. The deferred lock cannot be written, but
+    /// the permit is still revoked. If that fails too, the lock is kept in memory and no gate clears until it applies.
+    func testAnomalyWhoseDeferredLockCannotBeWrittenStillRevokesThePermit() async throws {
+        let (crash, date) = try await sweepBatch(holding: notification([archivePage(33)]))
+        defer { crash.removeCopies() }
+        let source = try XCTUnwrap(crash.points.first { $0.label.contains("gate set, START confirmed, released") })
+        for revokerFails in [false, true] {
+            let name = revokerFails ? "the revoker fails too" : "the revoker works"
+            let copy = FileManager.default.temporaryDirectory.resolvingSymlinksInPath()
+                .appending(path: "PendantKeeper-defer-" + UUID().uuidString)
+            try FileManager.default.copyItem(at: source.root, to: copy)
+            defer { try? FileManager.default.removeItem(at: copy) }
+            let archiveRoot = copy.appending(path: "Support/Archive")
+            let revoker = FailureSwitch()
+            let revoke: @MainActor @Sendable () throws -> Void = {
+                if revoker.failing { throw CocoaError(.fileWriteNoPermission) }
+                try KeeperFreeing.revokePermit(in: archiveRoot)
+            }
+            let policy = SwitchablePolicy()
+            let work = BufferedWork()
+            work.hold = true
+            let r = try StorageSyncFixture(root: copy, work: work, date: date, policy: policy, cold: true, revokePermit: revoke)
+            defer { r.h.close() }
+            let h = r.h
+            XCTAssertTrue(FileManager.default.fileExists(atPath: permit(h).path), name)
+            r.connect()
+            XCTAssertEqual(h.radio.commands.last, .stopBatch, name)
+            policy.failing = true
+            revoker.failing = revokerFails
+            h.radio.notify(malformedFragment())
+            policy.failing = false
+            XCTAssertNil(h.engine.journal.storageLockPending, "\(name): the journal write failed")
+            XCTAssertEqual(FileManager.default.fileExists(atPath: permit(h).path), revokerFails,
+                           "\(name): the permit is revoked whether or not the journal write succeeded")
+            if revokerFails {
+                if h.engine.phase == .idle { h.engine.stopInterruptedSync() }
+                try await relaunchCleanup(r, mayFail: true)
+                XCTAssertEqual(h.engine.journal.active?.batchMayBeActive, true, "\(name): the gate stays until the lock applies")
+                XCTAssertNotNil(h.engine.journal.storageLockPending, "\(name): the lock is now in the journal")
+                revoker.failing = false
+            }
+            if h.engine.journal.active?.batchMayBeActive == true {
+                try await r.until("\(name): ready for cleanup") { h.engine.phase == .idle || h.engine.phase == .finding }
+                if h.engine.phase == .idle { h.engine.stopInterruptedSync() }
+                try await relaunchCleanup(r)
+            }
+            XCTAssertFalse(FileManager.default.fileExists(atPath: permit(h).path), "\(name): permit revoked")
+            work.drain()
+            try await r.until("\(name): retired") { h.engine.journal.active == nil && h.engine.phase == .idle }
+            XCTAssertFalse(h.engine.storageTrialPassed, "\(name): locked until a new trial")
+            h.engine.setAutomaticStorageFreeing(true)
+            try await nextDecisions(r)
+            XCTAssertEqual(r.writes, [], "\(name): no storage-free command")
+        }
+    }
+
+    /// Gemini (eighth review): held traffic whose anomaly was reported before START was confirmed is never released,
+    /// whatever later resets the attempt's flags. The batch ends with the hold's own lock, not only the anomaly's,
+    /// so the hold stands even if the anomaly's report had not persisted.
+    func testAnomalousHeldTrafficIsNeverReleased() async throws {
+        let f = try await qualifiedAutomatic()
+        defer { f.h.close(); try? FileManager.default.removeItem(at: f.h.root) }
+        let h = f.h
+        h.engine.setAutomaticStorageFreeing(false)
+        h.clock.date += 601
+        h.radio.startResponse = .held
+        h.engine.syncNow()
+        f.connect()
+        f.reply(oldest: 33)
+        h.radio.notify(malformedFragment())
+        h.radio.send(.payload(notification([archivePage(33)])))
+        h.radio.respondToStart(.success)
+        XCTAssertEqual(h.engine.journal.active?.startConfirmed, true)
+        XCTAssertEqual(h.engine.journal.active?.held, true, "an anomaly before confirmation keeps the hold")
+        if h.engine.phase == .receiving { f.deliverAndStop(oldest: 33) }
+        else if h.engine.phase == .stopping {
+            h.radio.send(.wrote(.stopBatch))
+            f.reply(oldest: 33)
+        }
+        try await f.until("the batch ended") { h.engine.phase == .idle || h.engine.phase == .finding }
+        assertLocked(h, "A batch was never verified")
+        XCTAssertFalse(h.engine.storageTrialPassed)
+    }
+
+    /// Gemini (eighth review), the retirement backstops: a batch confirmed off while its own release was still
+    /// pending, whose replayed page then fails in the archive. The gate is already clear, so only retirement can lock.
+    /// First with the journal working (`commit` settles the hold), then with the lock's journal write failing at
+    /// retirement: the record stays, unretired and unlocked, until the next attempt retires it, locking first.
+    func testReleaseFailingAfterTheGateClearsLocksAtRetirement() async throws {
+        for journalFails in [false, true] {
+            let name = journalFails ? "the lock fails at retirement, then succeeds" : "the lock succeeds at retirement"
+            let policy = FaultPolicy()
+            let work = BufferedWork()
+            let f = try StorageSyncFixture(work: work, policy: policy)
+            defer { f.h.close(); try? FileManager.default.removeItem(at: f.h.root) }
+            let h = f.h
+            try await f.passFirstTrial()
+            h.engine.setAutomaticStorageFreeing(false)
+            h.clock.date += 601
+            h.radio.startResponse = .held
+            h.engine.syncNow()
+            f.connect()
+            f.reply(oldest: 33)
+            h.radio.send(.payload(notification([archivePage(33)])))
+            work.hold = true
+            h.radio.respondToStart(.success)
+            XCTAssertEqual(h.engine.journal.active?.held, true, name)
+            h.scheduler.fire() // No page counted yet: the first-page timeout stops the batch.
+            XCTAssertEqual(h.engine.phase, .stopping, name)
+            h.radio.send(.wrote(.stopBatch))
+            f.reply(oldest: 33)
+            XCTAssertEqual(h.engine.journal.active?.batchMayBeActive, false, "\(name): confirmed off while the release was pending")
+            XCTAssertEqual(h.engine.journal.active?.held, true, name)
+            XCTAssertNotEqual(h.engine.journal.active?.holdLocked, true, "\(name): the gate clear waited for the release")
+            try removeProvenanceMark(h)
+            policy.failProvenance = true
+            policy.failJournal = journalFails
+            work.drain()
+            policy.failProvenance = false
+            policy.failJournal = false
+            try await f.until("\(name): idle") { h.engine.phase == .idle }
+            if journalFails {
+                XCTAssertEqual(h.engine.journal.active?.held, true, "\(name): not retired without its lock")
+                XCTAssertNotEqual(h.engine.journal.active?.holdLocked, true, name)
+                XCTAssertTrue(h.engine.storageTrialPassed, "\(name): the lock is not applied yet")
+                // The next attempt retires it first (automatic sync starts without reloading the journal).
+                h.engine.setAutomaticEnabled(true)
+                XCTAssertNil(h.engine.journal.active, "\(name): retired before the next attempt searched")
+                try await f.until("\(name): the next attempt") { h.engine.phase != .idle || h.engine.journal.active == nil }
+                h.engine.cancel()
+                try await f.until("\(name): cancelled") { h.engine.phase == .idle }
+            }
+            XCTAssertNil(h.engine.journal.active, "\(name): retired")
+            assertLocked(h, "A batch was never verified (it was retired)", name)
+            XCTAssertFalse(h.engine.storageTrialPassed, "\(name): locked until a new trial")
+        }
+    }
+
+    /// Gemini (eighth review), the launch backstop: a record confirmed off and locked by its hold whose lock is still
+    /// pending (the permit revoker ran, no coordinator recorded it). On a cold relaunch whose revoker fails, the record
+    /// is not retired and syncing waits behind Retry; once the revoker works, Retry retires it.
+    func testStoppedRecordWithAnUnappliedLockIsNotRetiredAtLaunch() async throws {
+        let (crash, date) = try await sweepBatch(holding: notification([archivePage(33), archivePage(33, fill: 0xEE)]))
+        defer { crash.removeCopies() }
+        let source = try XCTUnwrap(crash.points.first { $0.label.contains("gate set, START confirmed, held") })
+        let support = source.root.appending(path: "Support")
+        let crafted = SyncJournalStore(directory: support, policy: TestFilePolicy())
+        let id = try XCTUnwrap(try crafted.load().active?.id)
+        try crafted.lockHold(id, reason: SyncEngine.holdReason("crafted"))
+        try crafted.clearGate(peripheral: device, requestID: 9, fresh: false)
+        XCTAssertEqual(crafted.journal.active?.batchMayBeActive, false)
+        XCTAssertNotNil(crafted.journal.storageLockPending)
+        let archiveRoot = source.root.appending(path: "Support/Archive")
+        let revoker = FailureSwitch()
+        revoker.failing = true
+        let revoke: @MainActor @Sendable () throws -> Void = {
+            if revoker.failing { throw CocoaError(.fileWriteNoPermission) }
+            try KeeperFreeing.revokePermit(in: archiveRoot)
+        }
+        let work = BufferedWork()
+        work.hold = true
+        let r = try StorageSyncFixture(root: source.root, work: work, date: date, cold: true, revokePermit: revoke)
+        defer { r.h.close() }
+        let h = r.h
+        XCTAssertEqual(h.engine.journal.active?.id, id, "not retired while the lock cannot be applied")
+        XCTAssertEqual(h.engine.journalProblem, SyncEngine.retirementProblem)
+        XCTAssertEqual(h.radio.lookups, [])
+        XCTAssertTrue(FileManager.default.fileExists(atPath: permit(h).path))
+        revoker.failing = false
+        h.engine.reloadJournal()
+        h.engine.launch()
+        XCTAssertNil(h.engine.journal.active, "retired on Retry once the lock applies")
+        XCTAssertNil(h.engine.journalProblem)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: permit(h).path), "permit revoked")
+        work.drain()
+        try await r.until("the coordinator records the lock") { h.engine.journal.storageLockPending == nil }
+        try await assertEndsLocked(r, "after Retry")
     }
 
     /// The hold waits for the replayed messages' archive results. A held page 33 that differs from the archived copy is
