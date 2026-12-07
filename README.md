@@ -2,21 +2,18 @@
 
 Pendant Keeper is an iPhone app that keeps a Limitless Pendant working after the Limitless service ends. It copies recordings from the Pendant over Bluetooth, transcribes them on the iPhone so you can search them and jump to the moment you heard, and writes daily notes with Apple's on-device models. Its AI settings can also connect Claude, OpenAI or a model on your Mac, but every feature starts on the iPhone, and text leaves it only for a feature you switch over. The app's code is in [`ios/`](ios/), and setup and everyday use are explained in [`ios/PendantKeeper/README.md`](ios/PendantKeeper/README.md).
 
-## Two copies you can install side by side
+## Installing and updating
 
-- **Pendant Keeper** is built and installed from a Mac with Xcode.
-- **Keeper S** (S for *sideload*) is built by GitHub Actions as an unsigned IPA, which you install through a re-signing service such as Signulous. If you don't have a Mac, this is the copy to use.
-
-Each copy has its own bundle ID, the name iOS uses to tell apps apart: `com.tinatsntx.pendantkeeper` for Pendant Keeper and `com.tinatsntx.pendantkeeper.sideload` for Keeper S. So both can be installed at once, and each keeps its own recordings and settings. Only one copy should talk to the Pendant: in the other one, let any sync finish, turn automatic sync off and leave it closed.
-
-### Getting a Keeper S build
+GitHub Actions builds Pendant Keeper as an unsigned IPA file, and you install it on your iPhone with Signulous, a service that signs apps for you. No Mac is needed. To install or update:
 
 1. In the repo's [**Actions**](https://github.com/tinatsntx/pendant/actions) tab, open the **Keeper IPA** workflow and pick the latest successful run on `main`.
-2. Download the **Keeper-S-unsigned-ipa** artifact (GitHub keeps it for 30 days), unzip it to get the `.ipa`, and upload that to Signulous.
-3. The file is named `Keeper-S-<version>-<build>-<commit>-unsigned.ipa`: the build number is the Actions run number, and the commit is the short commit ID.
-4. Builds from pull requests are named `…-TEST-do-not-install`. Don't install those.
+2. Download the **Pendant-Keeper-unsigned-ipa** artifact (GitHub keeps it for 30 days), unzip it to get the `.ipa`, and upload that to Signulous.
+3. The file is named `Pendant-Keeper-<version>-<build>-<commit>-unsigned.ipa`: the build number is the Actions run number, and the commit is the short commit ID.
+4. Builds from pull requests are named `Pendant-Keeper-unsigned-ipa-TEST-do-not-install`. Don't install those.
 
-An About screen in the app will show the installed version, build and commit; it arrives in a coming update.
+Each update installs over the app already on your phone and keeps its recordings and settings. An About section in the app shows the installed version, build and commit.
+
+For developers: Xcode builds are for development on a simulator or a test device. Don't install one on the phone you use day to day, because it would show up as a second, separate app.
 
 ## Export tools
 
