@@ -39,7 +39,7 @@ The tool only **reads** the export folder. It never renames, unzips, edits or de
 A scan does the following:
 - Records a SHA-256 fingerprint of every file, and of every file inside each `.zip`, in `manifest.json`.
 - Walks every Ogg Opus file page by page to check its structure, and works out its duration.
-- Fully decodes each audio file with **ffmpeg**, with Ogg checksum checking on, if ffmpeg is installed. It is installed on TinaUltra99.
+- Fully decodes each audio file with **ffmpeg**, with Ogg checksum checking on, if ffmpeg is installed.
 - Parses every JSON file and counts lifelog records per day.
 - Writes `report.md`. It contains PASS or FAIL, any errors, a day-by-day table (records, audio files, audio duration), the days that need explaining, and what the report **cannot** prove.
 
@@ -50,7 +50,7 @@ Requirements: Python 3.11+ (standard library only). ffmpeg is optional but recom
 Save each export download into its own folder and leave it untouched. Then run:
 
 ```bash
-python archive_verify.py scan "D:\LimitlessArchive\export-2026-10" --out "C:\Users\mstin\pendant-reports\export-2026-10"
+python archive_verify.py scan "D:\LimitlessArchive\export-2026-10" --out "C:\path\to\pendant-reports\export-2026-10"
 ```
 
 - The exit status is `0` for PASS and `1` if any file has an integrity error.
@@ -65,7 +65,7 @@ python archive_verify.py scan "D:\LimitlessArchive\export-2026-10" --out "C:\Use
 After copying the export to a backup drive, check the copy against the manifest from step 1:
 
 ```bash
-python archive_verify.py check-copy "C:\Users\mstin\pendant-reports\export-2026-10\manifest.json" "E:\LimitlessArchive\export-2026-10"
+python archive_verify.py check-copy "C:\path\to\pendant-reports\export-2026-10\manifest.json" "E:\LimitlessArchive\export-2026-10"
 ```
 
 - It re-hashes every file and lists any that are **MISSING**, **CHANGED** or **EXTRA**.
@@ -90,7 +90,7 @@ This downloads lifelogs (raw JSON) and Pendant audio (raw Ogg Opus) for a date r
 
 ```powershell
 $env:LIMITLESS_API_KEY = Read-Host "Paste Limitless API key"
-python api_export.py --from 2026-01-01 --to 2026-10-28 --timezone America/Chicago --out "C:\Users\mstin\LimitlessArchive\api-export"
+python api_export.py --from 2026-01-01 --to 2026-10-28 --timezone America/Chicago --out "C:\path\to\LimitlessArchive\api-export"
 Remove-Item Env:LIMITLESS_API_KEY
 ```
 
@@ -99,7 +99,7 @@ Remove-Item Env:LIMITLESS_API_KEY
 - **Then verify it** like any export:
 
 ```powershell
-python archive_verify.py scan "C:\Users\mstin\LimitlessArchive\api-export" --out "C:\Users\mstin\pendant-reports\api-export"
+python archive_verify.py scan "C:\path\to\LimitlessArchive\api-export" --out "C:\path\to\pendant-reports\api-export"
 ```
 
 **Request volume:** each day takes 12 audio requests (2-hour windows) plus one or more lifelog requests, at most about 150 a minute. A year of data takes roughly half an hour.
