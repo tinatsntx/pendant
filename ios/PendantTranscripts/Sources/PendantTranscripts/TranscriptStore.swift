@@ -93,36 +93,25 @@ public actor TranscriptStore {
 
     /// Resolve audio offsets through the recording's timeline and persist the resulting dates
     /// in JSON, so later saves, rebuilds and time-zone changes can regenerate daily exports.
-    /// `wallClockSpan` is the page clock's bounds (`Recording.wallClockSpan`), kept as
-    /// `Transcript.wallClockBounds` so Private days are judged against the audio's real extent.
-    /// `sourceAudio` is the archive audio the transcript was made from, kept as `Transcript.sourceAudio`.
+    /// The saved JSON holds exactly `main`'s fields, so a save writes the same bytes `main` writes.
     @discardableResult
     public func save(_ input: Transcript, sourceRevision: RecordingRevision? = nil,
                      wallClockAt: (@Sendable (TimeInterval) -> Date)?,
-                     wallClockSpan: DateInterval? = nil, sourceAudio: TranscriptAudioRange? = nil,
                      unreadablePages: [ClosedRange<UInt32>]? = nil) throws -> Transcript {
-        try commit(input, sourceRevision: sourceRevision, wallClockAt: wallClockAt, wallClockSpan: wallClockSpan,
-                   sourceAudio: sourceAudio, unreadablePages: unreadablePages)
+        try commit(input, sourceRevision: sourceRevision, wallClockAt: wallClockAt, unreadablePages: unreadablePages)
     }
 
     /// `save`, as `main`'s `save` does it, with refusals before anything is written: a malformed
-    /// transcript (`Transcript.isWellFormed`, a superset of `main`'s check), one read back with
-    /// provenance that could not be read (`Transcript.provenanceUnreadable`, so saving it again never
-    /// clears that), and a transcript from an incomplete read of fewer pages than the saved one
-    /// (`refuseIncompleteRead`). A damaged or mismatched record, or dirty projections, behave exactly as
+    /// transcript (`Transcript.isWellFormed`, a superset of `main`'s check) and a transcript from an
+    /// incomplete read of fewer pages than the saved one (`refuseIncompleteRead`). A damaged or mismatched record, or dirty projections, behave exactly as
     /// on `main`.
     private func commit(_ input: Transcript, sourceRevision: RecordingRevision?,
-                        wallClockAt: (@Sendable (TimeInterval) -> Date)?, wallClockSpan: DateInterval?,
-                        sourceAudio: TranscriptAudioRange?, unreadablePages: [ClosedRange<UInt32>]?) throws -> Transcript {
+                        wallClockAt: (@Sendable (TimeInterval) -> Date)?,
+                        unreadablePages: [ClosedRange<UInt32>]?) throws -> Transcript {
         try Task.checkCancellation()
-        guard input.isWellFormed, !input.provenanceUnreadable else { throw CocoaError(.fileWriteInapplicableStringEncoding) }
+        guard input.isWellFormed else { throw CocoaError(.fileWriteInapplicableStringEncoding) }
         var transcript = try wallClockAt.map { try input.mappingWallClock($0) } ?? input
         if let sourceRevision { transcript.sourceRevision = sourceRevision }
-        if let wallClockSpan, wallClockSpan.start.timeIntervalSinceReferenceDate.isFinite,
-           wallClockSpan.end.timeIntervalSinceReferenceDate.isFinite {
-            transcript.wallClockBounds = wallClockSpan
-        }
-        if let sourceAudio { transcript.sourceAudio = sourceAudio }
         let target = file(for: transcript.recordingID)
         try refuseIncompleteRead(at: target, by: transcript.sourceRevision, unreadablePages: unreadablePages)
         let data = try JSONEncoder().encode(transcript)
@@ -242,7 +231,6 @@ public actor TranscriptStore {
         guard current == previous else { return current?.sourceRevision == recording.source ? .saved : .raced }
         do {
             _ = try commit(input, sourceRevision: recording.source, wallClockAt: recording.wallClockAt,
-                           wallClockSpan: recording.wallClockSpan, sourceAudio: recording.sourceAudio,
                            unreadablePages: recording.unreadablePages)
         } catch TranscriptSaveRefusal.fullerTranscriptKept {
             return .kept
@@ -465,15 +453,10 @@ public actor TranscriptStore {
     /// A record that cannot be decoded (truncated, a missing field) throws `fileReadCorruptFile` wherever
     /// `main` would throw a decoding error. Reads accept exactly what `main`'s reads accept. Errors
     /// reading the file itself, such as file protection while the iPhone is locked, still throw as they are.
-    /// `JSONSerialization` reads the bytes first; only if it can does the decode enter the provenance
-    /// objects `main` does not have (`Transcript.provenanceChecked`), so a damaged key inside them can
-    /// never trap the decoder.
     private func decodeSnapshot(_ data: Data) throws -> TranscriptSnapshot {
         let transcript: Transcript
-        let decoder = JSONDecoder()
-        if (try? JSONSerialization.jsonObject(with: data)) != nil { decoder.userInfo[Transcript.provenanceChecked] = true }
         do {
-            transcript = try decoder.decode(Transcript.self, from: data)
+            transcript = try JSONDecoder().decode(Transcript.self, from: data)
         } catch is DecodingError {
             throw CocoaError(.fileReadCorruptFile)
         }

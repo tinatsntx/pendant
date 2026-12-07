@@ -342,8 +342,6 @@ private struct KeeperTranscript: View {
         TranscribeButton(recordingID: recording.id, recordingStart: recording.start, store: store,
                          sourceRevision: KeeperAutoTranscription.input(recording).source,
                          wallClockAt: { [recording] in recording.transcriptDate(at: $0) },
-                         wallClockSpan: recording.wallClockSpan,
-                         sourceAudio: recording.sourceAudio,
                          unreadablePages: recording.unreadablePagesInSession,
                          onCommitted: automation.manualTranscriptSaved) {
             try await index.prepareDownload(recording)
@@ -405,13 +403,5 @@ extension Recording {
         RecordingRange.recording(device: scope.device, session: scope.session, epoch: scope.epoch, firstPage: firstIndex,
                                  firstPacket: UInt32(clamping: firstPacket), lastPage: lastIndex,
                                  endPacket: UInt32(clamping: endPacket), ownsRestOfLastPage: ownsRestOfLastPage)
-    }
-
-    /// The same, saved with each transcript (`Transcript.sourceAudio`): no end packet when the
-    /// recording holds the rest of its last page, so the whole page counts.
-    nonisolated var sourceAudio: TranscriptAudioRange {
-        TranscriptAudioRange(device: scope.device, session: scope.session, epoch: scope.epoch, firstPage: firstIndex,
-                             firstPacket: UInt32(clamping: firstPacket), lastPage: lastIndex,
-                             endPacket: ownsRestOfLastPage ? nil : UInt32(clamping: endPacket))
     }
 }

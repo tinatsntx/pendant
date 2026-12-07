@@ -137,9 +137,7 @@ final class KeeperAutoTranscription {
         TranscriptionRecording(id: recording.id, start: recording.start, duration: recording.duration,
                                revision: "\(recording.firstIndex):\(recording.lastIndex):\(recording.pageCount)",
                                inICloudDrive: recording.inICloudDrive,
-                               wallClockAt: { recording.transcriptDate(at: $0) },
-                               wallClockSpan: recording.wallClockSpan, sourceAudio: recording.sourceAudio,
-                               unreadablePages: unreadablePages)
+                               wallClockAt: { recording.transcriptDate(at: $0) }, unreadablePages: unreadablePages)
     }
 
     private nonisolated static func background<T: Sendable>(

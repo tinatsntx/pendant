@@ -469,7 +469,8 @@ public struct TranscriptSource: Sendable, Equatable {
         RecordingRange(recordingID: id).map { TranscriptSource(range: $0, endKnown: false, span: nil) }
     }
 
-    /// A transcript's saved archive audio (`Transcript.sourceAudio`).
+    /// A transcript's archive audio, when its caller knows it. Keeper's transcripts do not save it
+    /// (their record holds exactly `main`'s fields), so Keeper passes nil.
     public struct SavedAudio: Sendable, Equatable {
         public var device: String
         public var session: UInt32
@@ -499,8 +500,7 @@ public struct TranscriptSource: Sendable, Equatable {
     /// there. Anything contradictory is untrusted (`untrusted`), never read as the narrower claim or as
     /// a start that can be relied on. A transcript with neither, saved before Keeper stored them, is
     /// known only by its start (`endKnown` false). `untrusted` is true when the caller already knows the
-    /// provenance cannot be relied on: saved provenance that is there but cannot be read
-    /// (`Transcript.provenanceUnreadable`), or a saved transcript that names another recording than the
+    /// provenance cannot be relied on, such as a saved transcript that names another recording than the
     /// one it was read under. Such a source is untrusted too. Nil for an ID that is not a Keeper
     /// recording ID.
     public static func checked(recordingID id: String, audio: SavedAudio?, revision: String?, span: DateInterval?,

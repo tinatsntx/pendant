@@ -58,9 +58,9 @@ enum KeeperTranscripts {
     }
 }
 
-/// What each saved transcript says about its source, for the outbound gate's Private check: the archive
-/// audio it was made from, checked against its ID and source revision (`TranscriptSource.checked`), and
-/// the span of its own times. A transcript that cannot be read is left out, and the check judges it by
+/// What each saved transcript says about its source, for the outbound gate's Private check: its ID and
+/// source revision, which `main`'s record already holds, checked against each other
+/// (`TranscriptSource.checked`), and the span of its own times. Nothing else is saved for it. A transcript that cannot be read is left out, and the check judges it by
 /// its ID alone, failing closed. Hand-offs and Shortcuts never use this: they judge the snapshot read
 /// with their text (`KeeperTranscriptReader`).
 struct KeeperTranscriptSources: TranscriptSourceReader {
@@ -74,19 +74,13 @@ struct KeeperTranscriptSources: TranscriptSourceReader {
         return result
     }
 
-    /// A snapshot's source, with its version, for the recording `id` it was read under. Contradictory or
-    /// unreadable provenance, or a saved transcript that names another recording, is untrusted and never
-    /// leaves.
+    /// A snapshot's source, with its version, for the recording `id` it was read under. A contradictory
+    /// revision, or a saved transcript that names another recording, is untrusted and never leaves.
     static func source(of snapshot: TranscriptSnapshot, id: String) -> TranscriptSource? {
         let transcript = snapshot.transcript
-        let audio = transcript.sourceAudio.map {
-            TranscriptSource.SavedAudio(device: $0.device, session: $0.session, epoch: $0.epoch, firstPage: $0.firstPage,
-                                        firstPacket: $0.firstPacket, lastPage: $0.lastPage, endPacket: $0.endPacket)
-        }
-        return TranscriptSource.checked(recordingID: id, audio: audio,
+        return TranscriptSource.checked(recordingID: id, audio: nil,
                                         revision: transcript.sourceRevision?.revision, span: transcript.coveredSpan,
-                                        version: snapshot.version,
-                                        untrusted: transcript.provenanceUnreadable || transcript.recordingID != id)
+                                        version: snapshot.version, untrusted: transcript.recordingID != id)
     }
 }
 
@@ -148,7 +142,7 @@ struct KeeperTranscriptReader: TranscriptReading {
         try await store.searchMatches(phrase, limit: limit).map { match in
             let source = KeeperTranscriptSources.source(of: TranscriptSnapshot(transcript: match.transcript, version: match.version),
                                                         id: match.recordingID)
-            return match.segments.map { Self.passage($0, in: match.transcript, source: source) }
+            return match.segments.map { Self.passage($0, in: match.transcript, id: match.recordingID, source: source) }
         }
     }
 
@@ -156,11 +150,13 @@ struct KeeperTranscriptReader: TranscriptReading {
     func passages(ofRecording id: String) async throws -> [HandoffPassage] {
         guard let snapshot = try await store.snapshot(for: id) else { return [] }
         let source = KeeperTranscriptSources.source(of: snapshot, id: id)
-        return snapshot.transcript.segments.map { Self.passage($0, in: snapshot.transcript, source: source) }
+        return snapshot.transcript.segments.map { Self.passage($0, in: snapshot.transcript, id: id, source: source) }
     }
 
-    static func passage(_ segment: TranscriptSegment, in transcript: Transcript, source: TranscriptSource?) -> HandoffPassage {
-        HandoffPassage(recordingID: transcript.recordingID, recordingStart: transcript.recordingStart,
+    /// A passage labelled with the ID it was read under (`id`), never the ID the saved file names.
+    static func passage(_ segment: TranscriptSegment, in transcript: Transcript, id: String,
+                        source: TranscriptSource?) -> HandoffPassage {
+        HandoffPassage(recordingID: id, recordingStart: transcript.recordingStart,
                        offset: segment.startOffset, endOffset: segment.endOffset,
                        date: segment.wallClockStart ?? transcript.recordingStart.addingTimeInterval(segment.startOffset),
                        text: segment.text, source: source)

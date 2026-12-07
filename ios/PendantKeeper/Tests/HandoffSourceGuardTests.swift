@@ -247,14 +247,24 @@ final class HandoffSourceGuardTests: XCTestCase {
         }
     }
 
-    /// A transcript whose saved provenance cannot be read, or that names another recording than the one
-    /// it was read under, is untrusted (review rounds 13 and 14), and every lookup passes the ID it read
-    /// under. Save AI result names the day in the store's zone, as Today does, without opening the store.
+    /// A transcript that names another recording than the one it was read under is untrusted (review
+    /// rounds 13 to 15), and every lookup passes the ID it read under. Save AI result names the day in the store's zone, as Today does, without opening the store.
     func testUntrustedProvenanceFailsClosedAndAINotesUseTheStoreZone() throws {
         let handoff = try source("KeeperHandoff.swift")
         let check = section(handoff, from: "static func source(of snapshot: TranscriptSnapshot, id: String)", to: "\n    }\n")
         XCTAssertTrue(check.contains("TranscriptSource.checked(recordingID: id,"))
-        XCTAssertTrue(check.contains("untrusted: transcript.provenanceUnreadable || transcript.recordingID != id)"))
+        XCTAssertTrue(check.contains("audio: nil,"))
+        XCTAssertTrue(check.contains("untrusted: transcript.recordingID != id)"))
+        // Passages carry the ID they were read under, never the one the saved file names (round 15).
+        XCTAssertTrue(handoff.contains("HandoffPassage(recordingID: id, recordingStart: transcript.recordingStart,"))
+        XCTAssertFalse(handoff.contains("HandoffPassage(recordingID: transcript.recordingID"))
+        XCTAssertEqual(occurrences(of: "id: match.recordingID, source: source)", in: handoff), 1)
+        XCTAssertEqual(occurrences(of: "in: snapshot.transcript, id: id, source: source)", in: handoff), 1)
+        // Nothing beyond `main`'s fields is saved with a transcript (round 15).
+        for file in ["KeeperHandoff.swift", "RecordingsTab.swift", "KeeperAutoTranscription.swift"] {
+            let text = try source(file)
+            XCTAssertFalse(text.contains("sourceAudio") || text.contains("wallClockSpan:") || text.contains("provenanceUnreadable"), file)
+        }
         XCTAssertEqual(occurrences(of: "source(of: snapshot, id: id)", in: handoff), 3)
         XCTAssertEqual(occurrences(of: "id: match.recordingID)", in: handoff), 1)
         XCTAssertEqual(occurrences(of: "source(of:", in: handoff), 4)
