@@ -321,7 +321,7 @@ public final class StorageFreeingCoordinator {
         var next = state
         next.qualified = nil
         next.inhibitedAttempt = state.pending?.id
-        next.message = "Storage freeing locked. Run the first storage-free trial again. \(error)"
+        next.message = "Storage freeing locked. Run the first storage-free trial again. \(Self.bounded(String(describing: error)))"
         try save(next)
         if let detail = next.message {
             notify(detail)
@@ -337,6 +337,8 @@ public final class StorageFreeingCoordinator {
     /// through the shared `writeOnce`, which reads an existing file by path: an entry that appears under its name meanwhile
     /// is checked again, never opened by a blocking read. Recording bytes keep `writeOnce` unchanged.
     private func writeReview(_ bytes: Data, to review: URL) throws {
+        // Fail closed: a record its own check would refuse is never published.
+        guard bytes.count <= Self.receiptLimit else { throw CoreError.limit }
         for _ in 0..<2 {
             switch try receiptEntry(review) {
             case .valid(let record):
@@ -373,6 +375,17 @@ public final class StorageFreeingCoordinator {
     /// Far above any record, which holds one short notice.
     private nonisolated static let receiptLimit = 64 * 1024
 
+    /// A lock's detail is kept to this many Unicode scalars, so its encoded record (at most 6 bytes a scalar, for an
+    /// escaped control character) stays well within `receiptLimit`.
+    private static let detailLimit = 4096
+
+    private static func bounded(_ detail: String) -> String {
+        guard detail.unicodeScalars.count > detailLimit else { return detail }
+        var kept = String.UnicodeScalarView()
+        kept.append(contentsOf: detail.unicodeScalars.prefix(detailLimit))
+        return String(kept) + " … [detail truncated]"
+    }
+
     /// What is under a review record's name. Only a regular file is read, without blocking or following a link, and at
     /// most `receiptLimit` bytes of it; a valid record keeps the descriptor it was read through. A read error is
     /// thrown, so an unreadable record is never taken for an invalid one.
@@ -383,7 +396,9 @@ public final class StorageFreeingCoordinator {
             guard errno == ENOENT else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
             return .absent
         }
-        guard info.st_mode & S_IFMT == S_IFREG, case let (record, read)? = try Self.openRegularFile(review), let bytes = read,
+        // A file larger than any record is set aside by its size alone, unopened, so an unreadable one cannot block.
+        guard info.st_mode & S_IFMT == S_IFREG, info.st_size <= Self.receiptLimit,
+              case let (record, read)? = try Self.openRegularFile(review), let bytes = read,
               let recorded = try? JSONDecoder().decode(String.self, from: bytes), !recorded.isEmpty else { return .invalid }
         return .valid(record)
     }

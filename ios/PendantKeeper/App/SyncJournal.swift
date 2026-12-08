@@ -393,7 +393,7 @@ final class SyncJournalStore {
         var next = journal
         next.active = record
         if journal.storageLockPending == nil {
-            next.storageLockPending = reason
+            next.storageLockPending = Self.boundedReason(reason)
             // The record names the incident, as when the same lock was kept only in memory before.
             next.storageLockIncident = id
         }
@@ -404,9 +404,19 @@ final class SyncJournalStore {
     func deferStorageLock(_ reason: String, incident: UUID = UUID()) throws {
         guard journal.storageLockPending == nil else { return }
         var next = journal
-        next.storageLockPending = reason
+        next.storageLockPending = Self.boundedReason(reason)
         next.storageLockIncident = incident
         try commit(next)
+    }
+
+    /// A lock's reason as saved: at most 4096 Unicode scalars, so the journal never keeps an unbounded one that every
+    /// retry would publish again.
+    static func boundedReason(_ reason: String) -> String {
+        let limit = 4096
+        guard reason.unicodeScalars.count > limit else { return reason }
+        var kept = String.UnicodeScalarView()
+        kept.append(contentsOf: reason.unicodeScalars.prefix(limit))
+        return String(kept) + " … [reason truncated]"
     }
 
     /// The pending lock's incident. A lock an older build saved without one gets a new one, saved before it is

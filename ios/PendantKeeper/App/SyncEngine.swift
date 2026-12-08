@@ -980,12 +980,13 @@ final class SyncEngine {
     }
 
     func setAutomaticStorageFreeing(_ enabled: Bool) {
-        guard let freeing else { return }
+        guard freeing != nil else { return }
         if enabled && maintainingStorage {
             storageFreeingNotice = "Wait for iPhone storage maintenance to finish, then turn on automatic freeing."
             return
         }
-        do { try freeing.setAutomatic(enabled, for: pendant?.id) }
+        do { try writeFreeing(.setAutomatic(enabled)) }
+        catch is ExportHoldsArchive { storageFreeingNotice = "Wait for the export to finish, then change automatic freeing." }
         catch { storageFreeingNotice = "Storage freeing setting could not be saved: \(error.localizedDescription)" }
         refreshFreeingState()
     }
@@ -1009,7 +1010,8 @@ final class SyncEngine {
     private func dispatchKeptTap() {
         guard syncAfterExport, foreground, !exporting, phase == .idle else { return }
         syncNow()
-        if phase != .idle { syncAfterExport = false }
+        // Spent once the record it waited for is retired, whatever the attempt then did; kept only while that fails.
+        if journal.active?.batchMayBeActive != false { syncAfterExport = false }
     }
 
     private func suspendFreeing() {
@@ -1142,17 +1144,19 @@ final class SyncEngine {
         batchProblem = detail
         suppressStorageWork = true
         anomalyReported = true
-        guard let freeing else {
+        guard freeing != nil, !exporting else {
             guard makeFreeing != nil else { return }
-            // No coordinator yet (or none on a locked launch): fail closed. The lock is deferred durably in the
-            // journal for the next coordinator to record, and the owner permit is revoked now.
+            // No coordinator yet (or none on a locked launch), or an export reads the archive: fail closed. The lock
+            // is deferred durably in the journal, outside the archive, for the coordinator to record (at the export's
+            // end, during one), and the owner permit is revoked now when that can be written.
             do {
                 try store.deferStorageLock(detail)
                 applyPendingStorageLock()
             } catch {
-                // The journal write failed: the permit is still revoked now, on its own. If that fails too, the lock
-                // is kept in memory and nothing retires or clears a gate until it applies.
-                do { try revokeOwnerPermit() }
+                // The journal write failed: the permit is still revoked now, on its own. If that fails too (or an
+                // export holds the archive), the lock is kept in memory and nothing retires or clears a gate until it
+                // applies.
+                do { try writeFreeing(.revokePermit) }
                 catch { unappliedStorageLock = UnappliedLock(reason: detail, incident: UUID()) }
                 let notice = "Storage freeing locked: \(detail) (\(error))"
                 storageFreeingNotice = notice
@@ -1163,7 +1167,7 @@ final class SyncEngine {
             alertStorageFreeing(detail)
             return
         }
-        do { try freeing.reportAnomaly(detail) }
+        do { try writeFreeing(.lock(detail, incident: nil)) }
         catch {
             let notice = "Storage freeing locked: \(detail) (\(error))"
             storageFreeingNotice = notice
@@ -1201,10 +1205,10 @@ final class SyncEngine {
     /// the owner permit removed. Throws, keeping it in memory, when none of these worked.
     private func persistUnappliedStorageLock() throws {
         guard let lock = unappliedStorageLock else { return }
-        if let freeing, (try? freeing.reportAnomaly(lock.reason, incident: lock.incident)) != nil {
+        if freeing != nil, (try? writeFreeing(.lock(lock.reason, incident: lock.incident))) != nil {
             refreshFreeingState()
         } else {
-            do { try store.deferStorageLock(lock.reason, incident: lock.incident) } catch { try revokeOwnerPermit() }
+            do { try store.deferStorageLock(lock.reason, incident: lock.incident) } catch { try writeFreeing(.revokePermit) }
         }
         unappliedStorageLock = nil
     }
@@ -1223,7 +1227,7 @@ final class SyncEngine {
         guard let reason = journal.storageLockPending else { return }
         var unrecorded: Error?
         if let freeing {
-            do { try freeing.reportAnomaly(reason, incident: store.storageLockIncidentForReport()) } catch { unrecorded = error }
+            do { try writeFreeing(.lock(reason, incident: store.storageLockIncidentForReport())) } catch { unrecorded = error }
             refreshFreeingState()
             if unrecorded == nil {
                 do { try store.clearStorageLock() } catch { throw JournalUpdateFailed(underlying: error) }
@@ -1233,7 +1237,7 @@ final class SyncEngine {
             }
             // Kept for a later report; the permit itself must still go.
         }
-        try revokeOwnerPermit()
+        try writeFreeing(.revokePermit)
         // The permit is gone, but the coordinator has not recorded the lock: still reported as not applied.
         if let unrecorded { throw unrecorded }
         if makeFreeing != nil, freeing == nil { storageFreeingNotice = reason }
@@ -1244,12 +1248,37 @@ final class SyncEngine {
         var description: String { "recorded, but the sync journal could not be updated: \(underlying)" }
     }
 
-    /// Removes the owner permit without a coordinator: through the injected revoker, which needs no open archive, or
-    /// the open archive. Throws when neither is available or the removal failed.
-    private func revokeOwnerPermit() throws {
-        if let revokePermit { try revokePermit() }
-        else if let library { try KeeperFreeing.revokePermit(of: library.archive) }
-        else { throw StorageFreeingError.unavailable }
+    private enum FreeingWrite {
+        /// The coordinator records a lock: its review record, the permit revoked and its state saved.
+        case lock(String, incident: UUID?)
+        /// The owner permit removed without a coordinator: through the injected revoker, which needs no open
+        /// archive, or the open archive.
+        case revokePermit
+        case setAutomatic(Bool)
+    }
+
+    private struct ExportHoldsArchive: Error, CustomStringConvertible {
+        var description: String { "an export is reading the archive" }
+    }
+
+    /// The engine's only synchronous storage-freeing writes. An export reads `storage-freeing/` and fails on any write
+    /// it finds there, so during one this writes nothing and throws: each lock is kept in the sync journal, outside the
+    /// archive (or in memory if that fails), blocks trials, freeing and reconciliation meanwhile, and is applied when
+    /// the export ends. The coordinator's own sessions (`afterSync`, `reconcile`) never start during an export.
+    private func writeFreeing(_ write: FreeingWrite) throws {
+        guard !exporting else { throw ExportHoldsArchive() }
+        switch write {
+        case .lock(let reason, let incident):
+            guard let freeing else { throw StorageFreeingError.unavailable }
+            if let incident { try freeing.reportAnomaly(reason, incident: incident) } else { try freeing.reportAnomaly(reason) }
+        case .revokePermit:
+            if let revokePermit { try revokePermit() }
+            else if let library { try KeeperFreeing.revokePermit(of: library.archive) }
+            else { throw StorageFreeingError.unavailable }
+        case .setAutomatic(let enabled):
+            guard let freeing else { throw StorageFreeingError.unavailable }
+            try freeing.setAutomatic(enabled, for: pendant?.id)
+        }
     }
 
     @discardableResult
@@ -2182,8 +2211,8 @@ final class SyncEngine {
             let confirmed = mayPersistBatchTraffic
             // Before any other condition, so an earlier disqualification never skips it.
             let resolved = fragmentsResolved(at: "the stop status")
-            if let witness = batch, confirmed, resolved, freeingAvailable, !reconciliationBlocked, protectedDataAvailable,
-               !suppressStorageWork {
+            if let witness = batch, confirmed, resolved, freeingAvailable, !reconciliationBlocked, !exporting,
+               protectedDataAvailable, !suppressStorageWork {
                 do {
                     let stop = try StorageFreeingStatus(payload: data, scope: witness.scope, connection: connection, requestID: request)
                     try batch?.finish(stop)
@@ -2199,7 +2228,7 @@ final class SyncEngine {
             batch = nil
             // `.freeing` needs every one of these; anything else is the plain cleanup path.
             if confirmed, resolved, let reserved, reserved.failure == nil, !suppressStorageWork, !reconciliationBlocked,
-               stoppedWitness != nil {
+               !exporting, stoppedWitness != nil {
                 phase = .freeing
                 cancelTimer()
                 drain()

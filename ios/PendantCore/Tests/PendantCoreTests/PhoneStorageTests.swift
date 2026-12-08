@@ -919,6 +919,51 @@ final class PhoneStorageTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: folder.path).sorted(), names.sorted())
     }
 
+    /// Codex P2 (sixteenth review): a damaged review record over the size limit that cannot be read (mode 000) is set
+    /// aside by its size alone, never opened, so it cannot block every retry. A valid record is published. Needs a
+    /// non-root user, for whom file permissions apply.
+    func testUnreadableOversizedRecordIsSetAsideUnopened() async throws {
+        guard getuid() != 0 else { throw XCTSkip("File permissions do not bind the root user") }
+        let directory = FileManager.default.temporaryDirectory.resolvingSymlinksInPath().appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let r = try PhoneRig(directory: directory)
+        let folder = r.root.appending(path: "storage-freeing")
+        let incident = UUID()
+        let review = folder.appending(path: "review-\(incident.uuidString).json")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        try Data(repeating: 0x41, count: 65_537).write(to: review)
+        XCTAssertEqual(chmod(review.path, 0), 0)
+        try r.coordinator.reportAnomaly("synthetic incident", incident: incident)
+        let aside = try FileManager.default.contentsOfDirectory(atPath: folder.path)
+            .filter { $0.hasPrefix(review.lastPathComponent + ".quarantine-") }
+        XCTAssertEqual(aside.count, 1, "set aside once")
+        var info = stat()
+        XCTAssertEqual(lstat(folder.appending(path: aside.first ?? "missing").path, &info), 0)
+        XCTAssertEqual(info.st_size, 65_537, "its bytes kept")
+        XCTAssertEqual(info.st_mode & 0o777, 0, "still unreadable: it was never opened or changed")
+        XCTAssertFalse(try JSONDecoder().decode(String.self, from: Data(contentsOf: review)).isEmpty, "a valid record")
+    }
+
+    /// Codex P2 (sixteenth review): a lock reported with a 64 KiB detail of control characters, each escaped to six bytes,
+    /// still produces a record its own check accepts: the detail is truncated with a marker. Retried, it sets nothing
+    /// aside.
+    func testMaximalDetailProducesAValidRecord() async throws {
+        let directory = FileManager.default.temporaryDirectory.resolvingSymlinksInPath().appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let r = try PhoneRig(directory: directory)
+        let incident = UUID()
+        let detail = String(repeating: "\u{1}", count: 65_536)
+        for _ in 0..<5 { try r.coordinator.reportAnomaly(detail, incident: incident) }
+        let folder = r.root.appending(path: "storage-freeing")
+        let review = folder.appending(path: "review-\(incident.uuidString).json")
+        let bytes = try Data(contentsOf: review)
+        XCTAssertLessThanOrEqual(bytes.count, 64 * 1024)
+        let recorded = try JSONDecoder().decode(String.self, from: bytes)
+        XCTAssertTrue(recorded.hasSuffix("[detail truncated]"), String(recorded.suffix(40)))
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: folder.path).filter { $0.contains(".quarantine-") }, [],
+                       "nothing set aside")
+    }
+
     func testFailedKillSwitchSaveRevokesOlderEnabledStateAcrossRelaunch() async throws {
         let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }

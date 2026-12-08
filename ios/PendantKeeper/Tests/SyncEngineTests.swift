@@ -286,6 +286,25 @@ private final class SwitchablePolicy: KeeperFilePolicy, @unchecked Sendable {
     }
 }
 
+/// Holds the next operation submitted (an export) apart from the rest, as if the export ran beside them: a sync can
+/// then reach its stop while the export still reads the archive. `hold` buffers the others, as `BufferedWork` does.
+@MainActor private final class ExportHeldWork: ArchiveWork {
+    var holdNext = false
+    var hold = false
+    private var held: (() -> Void)?
+    private var pending: [() -> Void] = []
+    func submit<T: Sendable>(_ operation: @escaping @Sendable () throws -> T,
+                             then: @escaping @MainActor @Sendable (Result<T, Error>) -> Void) {
+        let run = { then(Result(catching: operation)) }
+        if holdNext { holdNext = false; held = run } else if hold { pending.append(run) } else { run() }
+    }
+    func drain() {
+        while !pending.isEmpty { pending.removeFirst()() }
+        hold = false
+    }
+    func release() { let run = held; held = nil; run?() }
+}
+
 private struct ImmediateWork: ArchiveWork {
     @MainActor func submit<T: Sendable>(_ operation: @escaping @Sendable () throws -> T,
                                         then: @escaping @MainActor @Sendable (Result<T, Error>) -> Void) {
@@ -5773,6 +5792,21 @@ final class StorageSyncIntegrationTests: XCTestCase, @unchecked Sendable {
         }
     }
 
+    /// Every entry under `storage-freeing/` with its bytes (a directory as empty), to show nothing was written there.
+    private func freeingContents(_ h: Harness) throws -> [String: Data] {
+        let folder = h.archiveRoot.appending(path: "storage-freeing")
+        var all: [String: Data] = [:]
+        for name in try FileManager.default.contentsOfDirectory(atPath: folder.path) {
+            let url = folder.appending(path: name)
+            var isDirectory: ObjCBool = false
+            guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory), !isDirectory.boolValue else {
+                all[name] = Data(); continue
+            }
+            all[name] = try Data(contentsOf: url)
+        }
+        return all
+    }
+
     private func reviewCount(_ root: URL) -> Int {
         let folder = root.appending(path: "Support/Archive/storage-freeing")
         return ((try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? []).filter { $0.hasPrefix("review-") }.count
@@ -6357,6 +6391,161 @@ final class StorageSyncIntegrationTests: XCTestCase, @unchecked Sendable {
         f.deliverAndStop(oldest: 1)
         try await f.until("the sync finished") { h.engine.phase == .idle }
         XCTAssertEqual(h.engine.lastOutcome?.result, .complete)
+    }
+
+    /// Codex P2 (sixteenth review): a sync runs during an export, and its connection drops mid-preflight with a message
+    /// still open, a storage anomaly. Nothing is written under `storage-freeing/` while the export reads the archive:
+    /// the lock is kept in the sync journal and blocks trials. The export completes, and then the lock is applied
+    /// exactly once.
+    func testAnomalyDuringAnExportWritesNothingUntilItEnds() async throws {
+        let work = BufferedWork()
+        let f = try StorageSyncFixture(work: work)
+        defer { f.h.close(); try? FileManager.default.removeItem(at: f.h.root) }
+        let h = f.h
+        try await f.passFirstTrial()
+        let before = reviewCount(h.root)
+        let documents = h.root.appending(path: "Documents")
+        try FileManager.default.createDirectory(at: documents, withIntermediateDirectories: true)
+        try await f.until("other work finished") { !h.engine.maintainingStorage && h.engine.phase == .idle }
+        let untouched = try freeingContents(h)
+        work.hold = true
+        h.engine.exportArchive(documents: documents)
+        XCTAssertTrue(h.engine.exporting)
+        h.clock.date += 601
+        h.engine.syncNow()
+        f.connect()
+        f.reply(oldest: 33)
+        XCTAssertEqual(h.engine.phase, .checkingStatus, "the preflight waits for the archive")
+        h.radio.notify(fragment(700, 0, 2, Data([1])))
+        h.radio.drop()
+        for _ in 0..<20 { await Task.yield() }
+        XCTAssertNotNil(h.engine.journal.storageLockPending, "kept in the sync journal")
+        XCTAssertFalse(h.engine.canStartStorageTrial, "the pending lock blocks a trial")
+        XCTAssertEqual(try freeingContents(h), untouched, "nothing written under storage-freeing/ during the export")
+        work.drain()
+        try await f.until("idle") { work.drain(); return h.engine.phase == .idle }
+        XCTAssertTrue(h.engine.exportMessage?.hasPrefix("Exported") == true, h.engine.exportMessage ?? "nil")
+        XCTAssertNil(h.engine.journal.storageLockPending, "applied when the export ended")
+        XCTAssertEqual(reviewCount(h.root), before + 1, "recorded once")
+        h.engine.reloadJournal()
+        XCTAssertEqual(reviewCount(h.root), before + 1, "exactly once")
+    }
+
+    /// Codex P2 (sixteenth review): with automatic freeing on, a sync during an export ends with a confirmed stop. It
+    /// reserves nothing and never enters `.freeing`, so the coordinator writes nothing while the export reads the
+    /// archive and no storage-free command is sent. The export completes. The control, with no export, reserves.
+    func testStopDuringAnExportStartsNoFreeing() async throws {
+        for exporting in [false, true] {
+            let name = exporting ? "during an export" : "control"
+            let work = ExportHeldWork()
+            let f = try StorageSyncFixture(work: work)
+            defer { f.h.close(); try? FileManager.default.removeItem(at: f.h.root) }
+            let h = f.h
+            try await f.passFirstTrial()
+            h.engine.setAutomaticStorageFreeing(true)
+            let documents = h.root.appending(path: "Documents")
+            try FileManager.default.createDirectory(at: documents, withIntermediateDirectories: true)
+            try await f.until("\(name): other work finished") { !h.engine.maintainingStorage && h.engine.phase == .idle }
+            let writes = f.writes
+            let untouched = try freeingContents(h)
+            if exporting {
+                work.holdNext = true
+                h.engine.exportArchive(documents: documents)
+                XCTAssertTrue(h.engine.exporting, name)
+            }
+            h.clock.date += 601
+            h.engine.syncNow()
+            f.connect()
+            f.reply(oldest: 33)
+            h.radio.send(.payload(notification((33...f.high).map { archivePage($0) })))
+            XCTAssertEqual(h.engine.phase, .stopping, name)
+            h.radio.send(.wrote(.stopBatch))
+            work.hold = true
+            f.reply(oldest: 33)
+            guard exporting else {
+                XCTAssertEqual(h.engine.phase, .freeing, "\(name): a confirmed stop reserves")
+                h.engine.cancel()
+                try await f.until("\(name): idle") { work.drain(); return h.engine.phase == .idle }
+                continue
+            }
+            XCTAssertNotEqual(h.engine.phase, .freeing, "\(name): no reservation")
+            try await f.until("\(name): idle") { work.drain(); return h.engine.phase == .idle }
+            XCTAssertTrue(h.engine.exporting, name)
+            XCTAssertEqual(try freeingContents(h), untouched, "\(name): nothing written under storage-freeing/")
+            XCTAssertEqual(f.writes, writes, "\(name): no storage-free command")
+            work.release()
+            XCTAssertFalse(h.engine.exporting, name)
+            XCTAssertTrue(h.engine.exportMessage?.hasPrefix("Exported") == true, h.engine.exportMessage ?? "nil")
+        }
+    }
+
+    /// Codex P2 (sixteenth review): every synchronous storage-freeing write in the engine (a coordinator's lock record,
+    /// the permit's removal, the automatic setting) goes through `writeFreeing`, which refuses during an export. The
+    /// coordinator's own sessions are each started once, behind gates that refuse during an export.
+    func testStorageFreeingWritesGoThroughOneChokePoint() async throws {
+        let file = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .appending(path: "App/SyncEngine.swift")
+        let source = try String(contentsOf: file, encoding: .utf8)
+        let start = try XCTUnwrap(source.range(of: "    private func writeFreeing("))
+        let end = try XCTUnwrap(source.range(of: "\n    }\n", range: start.upperBound..<source.endIndex))
+        let choke = String(source[start.lowerBound..<end.upperBound])
+        XCTAssertTrue(choke.contains("guard !exporting else { throw ExportHoldsArchive() }"))
+        // The engine's own requests to the choke point (`writeFreeing(.setAutomatic(`) and the case's declaration.
+        let rest = (String(source[..<start.lowerBound]) + String(source[end.upperBound...]))
+            .replacingOccurrences(of: "writeFreeing(.setAutomatic(", with: "")
+            .replacingOccurrences(of: "case setAutomatic(", with: "")
+        for write in [".reportAnomaly(", ".setAutomatic(", "KeeperFreeing.revokePermit(", "revokePermit()", "freeing!."] {
+            XCTAssertFalse(rest.contains(write), "\(write) outside writeFreeing")
+            if write != "freeing!." { XCTAssertTrue(choke.contains(write), "\(write) in writeFreeing") }
+        }
+        for session in ["freeing.afterSync(", "freeing.reconcile("] {
+            XCTAssertEqual(rest.components(separatedBy: session).count - 1, 1, session)
+        }
+    }
+
+    /// Gemini Low 1 (sixteenth review): the tap kept during an export is spent once the record it waited for is
+    /// retired, even when its attempt ends at once (Bluetooth unavailable). A later export starts nothing.
+    func testKeptTapIsSpentWhenItsAttemptEndsAtOnce() async throws {
+        let work = BufferedWork()
+        let f = try StorageSyncFixture(work: work)
+        defer { f.h.close(); try? FileManager.default.removeItem(at: f.h.root) }
+        let h = f.h
+        try await f.initialSync()
+        var stopped = h.engine.journal
+        let window = SyncWindow(oldest: 100, newest: 105, session: 5, freePages: 94, totalPages: 100)
+        stopped.active = SyncRecord(id: UUID(), peripheral: device, window: window, started: .distantPast, batchMayBeActive: false)
+        try JSONEncoder.keeper.encode(stopped).write(to: h.engine.journalURL)
+        let documents = h.root.appending(path: "Documents")
+        try FileManager.default.createDirectory(at: documents, withIntermediateDirectories: true)
+        try await f.until("other work finished") { !h.engine.maintainingStorage && h.engine.phase == .idle }
+        let lookups = h.radio.lookups.count
+        work.hold = true
+        h.engine.exportArchive(documents: documents)
+        h.engine.syncNow()
+        let off = "Bluetooth is off or unavailable."
+        h.radio.unavailable = off
+        work.drain()
+        XCTAssertNil(h.engine.journal.active, "retired")
+        XCTAssertEqual(h.engine.message, off, "the kept tap's one attempt")
+        XCTAssertEqual(h.engine.phase, .idle)
+        h.radio.unavailable = nil
+        work.hold = true
+        h.engine.exportArchive(documents: documents)
+        work.drain()
+        h.engine.launch()
+        for _ in 0..<20 { await Task.yield() }
+        XCTAssertEqual(h.radio.lookups.count, lookups, "no second attempt")
+        XCTAssertEqual(h.engine.phase, .idle)
+    }
+
+    /// Codex P2 (sixteenth review): the sync journal never keeps an unbounded lock reason for every retry to publish.
+    func testJournalKeepsABoundedLockReason() async throws {
+        let h = try Harness()
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        try h.store.deferStorageLock(String(repeating: "\u{1}", count: 100_000))
+        let saved = try XCTUnwrap(h.store.journal.storageLockPending)
+        XCTAssertLessThanOrEqual(saved.unicodeScalars.count, 4096 + 32)
+        XCTAssertTrue(saved.hasSuffix("[reason truncated]"))
     }
 
     /// Codex 2 (tenth review): the coordinator records a pending lock, but removing it from the sync journal fails. Each
