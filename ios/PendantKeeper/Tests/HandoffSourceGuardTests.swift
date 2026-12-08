@@ -180,15 +180,26 @@ final class HandoffSourceGuardTests: XCTestCase {
         XCTAssertTrue(open.contains("_ = try await opener()"))
         XCTAssertFalse(open.contains("guard active == nil"))
 
+        // Transcription works from its own scan, as on `main` (review of 7dd4031, Codex findings 1 and 2):
+        // the privacy index's verdict never changes the snapshot, and every scan that returns schedules.
         let auto = try source("KeeperAutoTranscription.swift")
-        let refresh = section(auto, from: "switch finish(snapshot) {", to: "\n        }")
-        XCTAssertTrue(refresh.contains("case .accepted: return snapshot"))
-        XCTAssertTrue(refresh.contains("case .superseded(let newer): return newer"))
-        XCTAssertTrue(refresh.contains(
-            "    guard KeeperTranscriptionScan.mayTranscribe(locked: locked, unreadablePage: unreadablePage) else {\n"
-                + "                throw CocoaError(.fileReadNoPermission)\n            }\n            return snapshot"))
+        let refresh = section(auto, from: "private func refresh() async throws -> RecordingIndex.Snapshot {", to: "\n    }\n")
+        XCTAssertTrue(refresh.contains("return try await KeeperTranscriptionScan.scan("))
+        XCTAssertTrue(refresh.contains("finish: media.beginScan(),"))
+        XCTAssertTrue(refresh.contains("locked: { !UIApplication.shared.isProtectedDataAvailable },"))
+        XCTAssertTrue(refresh.contains("unreadablePage: { $0.issues.contains { $0.reason == .unreadablePage } })"))
+        let helper = section(auto, from: "    static func scan<Snapshot: Sendable, Outcome>(", to: "\n    }\n")
+        XCTAssertTrue(helper.hasSuffix("        _ = finish(snapshot)\n        return snapshot"))
+        for text in [auto] {
+            XCTAssertFalse(text.contains(".superseded"))
+            XCTAssertFalse(text.contains(".rejected"))
+            XCTAssertFalse(text.contains("guard let snapshot = try await refresh()"))
+            XCTAssertFalse(text.contains("RecordingIndex.Snapshot?"))
+        }
+        XCTAssertEqual(occurrences(of: "let snapshot = try await refresh()\n", in: auto), 1)
+        XCTAssertTrue(auto.contains("try await KeeperTranscriptionScan.schedule(scan: { try await refresh() },"))
         // Transcription input is `main`'s: the store's save rules are `main`'s (round 18).
-        XCTAssertEqual(occurrences(of: "snapshot.recordings.map(Self.input)", in: auto), 2)
+        XCTAssertEqual(occurrences(of: ".recordings.map(Self.input)", in: auto), 2)
         XCTAssertFalse(media.contains("unreadablePages"))
         XCTAssertFalse(auto.contains("unreadablePages:"))
     }
@@ -218,8 +229,8 @@ final class HandoffSourceGuardTests: XCTestCase {
         XCTAssertFalse(cancelled.contains("finish("))
         XCTAssertEqual(occurrences(of: "_ = finish(nil)", in: privacyScan), 1)
         let auto = try source("KeeperAutoTranscription.swift")
-        let refresh = section(auto, from: "private func refresh() async throws -> RecordingIndex.Snapshot? {", to: "switch finish(snapshot) {")
-        XCTAssertTrue(refresh.contains("} catch is CancellationError {\n            throw CancellationError()\n        } catch {\n            _ = finish(nil)"))
+        let helper = section(auto, from: "    static func scan<Snapshot: Sendable, Outcome>(", to: "\n    }\n")
+        XCTAssertTrue(helper.contains("} catch is CancellationError {\n            throw CancellationError()\n        } catch {\n            _ = finish(nil)"))
         let views = try source("HandoffViews.swift")
         XCTAssertTrue(views.contains("AI notes stay on this iPhone and in its backup, and are never handed to another app."))
         // The Recordings tab's own refresh, in PendantAudioUI.
@@ -298,11 +309,10 @@ final class HandoffSourceGuardTests: XCTestCase {
     /// `main`'s rule (`KeeperTranscriptionScan`), rather than throwing and asking for another wake.
     func testALockRejectedScanFollowsMainsRule() throws {
         let auto = try source("KeeperAutoTranscription.swift")
-        let refresh = section(auto, from: "private func refresh() async throws -> RecordingIndex.Snapshot? {", to: "\n    }\n")
-        let rejected = section(refresh, from: "case .rejected:", to: "return snapshot")
-        XCTAssertTrue(rejected.contains("KeeperTranscriptionScan.mayTranscribe(locked: locked, unreadablePage: unreadablePage)"))
-        XCTAssertTrue(rejected.contains("!UIApplication.shared.isProtectedDataAvailable"))
-        XCTAssertTrue(rejected.contains("snapshot.issues.contains { $0.reason == .unreadablePage }"))
+        let helper = section(auto, from: "    static func scan<Snapshot: Sendable, Outcome>(", to: "\n    }\n")
+        XCTAssertTrue(helper.contains(
+            "guard mayTranscribe(locked: locked(), unreadablePage: unreadablePage(snapshot)) else {\n"
+                + "            _ = finish(nil)\n            throw CocoaError(.fileReadNoPermission)\n        }"))
     }
 
     /// Transcript export is off in this release (`KeeperFeatures.transcriptExport`): no intent that
@@ -323,10 +333,32 @@ final class HandoffSourceGuardTests: XCTestCase {
         XCTAssertTrue(compiled.contains("struct SaveAIResultIntent: AppIntent {"))
         XCTAssertTrue(compiled.contains("return .result(value: message)"))
         XCTAssertEqual(occurrences(of: ".result(", in: compiled), 1)
-        // The condition is defined nowhere.
+        // Review of 7dd4031, Codex finding 4: every Shortcuts action is off in this release, so the whole
+        // file, "Save AI result to Keeper" included, compiles only under `KEEPER_SHORTCUTS`, and its
+        // `perform` refuses while `KeeperFeatures.shortcuts` is off.
+        let firstCondition = shortcuts.components(separatedBy: "\n").first { $0.hasPrefix("#if") }
+        XCTAssertEqual(firstCondition, "#if canImport(AppIntents) && KEEPER_SHORTCUTS")
+        XCTAssertEqual(occurrences(of: "\nimport ", in: shortcuts.components(separatedBy: "#if canImport(AppIntents) && KEEPER_SHORTCUTS")[0]), 0)
+        XCTAssertTrue(shortcuts.hasSuffix("#endif\n"))
+        XCTAssertEqual(occurrences(of: "#if ", in: shortcuts), 2)
+        XCTAssertEqual(occurrences(of: "#endif", in: shortcuts), 2)
+        let save = section(compiled, from: "struct SaveAIResultIntent", to: "\n}\n")
+        let savePerform = section(save, from: "func perform()", to: "let zone")
+        XCTAssertTrue(savePerform.hasPrefix("func perform() async throws -> some IntentResult & ReturnsValue<String> {\n"
+            + "        guard KeeperFeatures.shortcuts else { throw KeeperShortcutError(message: KeeperFeatures.shortcutsOffMessage) }\n"))
+        // The conditions are defined nowhere.
         let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
         let project = try String(contentsOf: root.appendingPathComponent("PendantKeeper.xcodeproj/project.pbxproj"), encoding: .utf8)
         XCTAssertFalse(project.contains("KEEPER_TRANSCRIPT_EXPORT"))
+        XCTAssertFalse(project.contains("KEEPER_SHORTCUTS"))
+        // No other app file declares an intent, an App Shortcut or an intent type.
+        for file in try FileManager.default.contentsOfDirectory(atPath: root.appendingPathComponent("App").path)
+        where file.hasSuffix(".swift") && file != "KeeperShortcuts.swift" {
+            let text = try source(file)
+            for word in [": AppIntent", "AppShortcutsProvider", ": AppEnum", ": AppEntity", "import AppIntents"] {
+                XCTAssertFalse(text.contains(word), "\(file) mentions \(word)")
+            }
+        }
         let app = root.appendingPathComponent("App")
         for file in try FileManager.default.contentsOfDirectory(atPath: app.path) where file.hasSuffix(".swift") {
             let text = try source(file)

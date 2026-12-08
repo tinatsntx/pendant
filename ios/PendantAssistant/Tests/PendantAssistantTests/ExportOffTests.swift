@@ -24,6 +24,14 @@ private struct OneDay: TranscriptReading {
         #expect(KeeperFeatures.transcriptExport == false)
     }
 
+    /// Review of 7dd4031, Codex finding 4: every Shortcuts action, "Save AI result to Keeper" included,
+    /// is off in this release (the app compiles none: `KEEPER_SHORTCUTS`, checked by
+    /// `HandoffSourceGuardTests.testNoTranscriptExportIsReachable`).
+    @Test func shortcutsAreOffInThisRelease() {
+        #expect(KeeperFeatures.shortcuts == false)
+        #expect(KeeperFeatures.shortcutsOffMessage == "Shortcuts actions are turned off in this version of Keeper.")
+    }
+
     /// The composer Keeper builds (no `exportEnabled` argument) composes, so the text can be counted,
     /// but never releases it: `release` refuses, `isReleasable` and `isCurrent` are false.
     @Test func everyReleaseEntryPointRefusesWhileExportIsOff() async throws {

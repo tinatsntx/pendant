@@ -106,7 +106,7 @@ Out-of-range checks never delay the return sync or the check that starts when Ke
 
 **Saving transcripts works as before.** Transcripts, daily notes and search are saved exactly as in the previous version, including its weakness: if the iPhone runs out of space, or Keeper is stopped, while a transcript is being saved or search is being rebuilt, search can stop working until it is rebuilt, and words that were only in search can be lost. A fix is planned ([issue #37](https://github.com/tinatsntx/pendant/issues/37)). Keep some free space on the iPhone.
 
-**Shortcuts.** Keeper adds one action to the Shortcuts app, **Save AI result to Keeper**: text, with an optional date (today if empty), title and source (shown as "AI note · from ChatGPT"). It needs this iPhone unlocked (an unlocked Apple Watch is not enough) and runs on the iPhone. The note appears on that day in Today and is found by Today's search. AI notes stay on this iPhone and in its iCloud device backup (they are kept in `Assistant Library`), and are never handed to another app.
+**Not in this release: Shortcuts.** This version of Keeper adds no actions to the Shortcuts app, including **Save AI result to Keeper**; they are switched off with sending transcripts to other apps (`KeeperFeatures.shortcuts`) and return in a later release. AI notes already saved stay on this iPhone and in its iCloud device backup (they are kept in `Assistant Library`), show in Today and are found by Today's search, and are never handed to another app.
 
 ## Freeing Pendant storage
 

@@ -15,6 +15,16 @@ public enum KeeperFeatures {
     /// `releaseForShare`).
     public static let transcriptExport = false
 
+    /// Keeper's Shortcuts actions: "Save AI result to Keeper", and "Get Keeper transcripts" with
+    /// export. Off in this release, with hand-offs and Share. App Intents registers every `AppIntent`
+    /// type an app compiles, so `KeeperShortcuts.swift` compiles only under `KEEPER_SHORTCUTS`, which is
+    /// defined nowhere: no intent and no App Shortcut registers. A build that defines it still refuses
+    /// in each `perform` while this is false.
+    public static let shortcuts = false
+
+    /// What a Shortcuts action says while `shortcuts` is off.
+    public static let shortcutsOffMessage = "Shortcuts actions are turned off in this version of Keeper."
+
     /// The outbound gate the app uses. With export off it judges every recording Private, as before
     /// phase 2b (`EveryRecordingPrivate`), so no request with transcript sources can pass, whatever
     /// the marks say; it keeps the marks' revision and holds counter.

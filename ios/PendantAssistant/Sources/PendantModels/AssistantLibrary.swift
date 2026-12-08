@@ -266,6 +266,75 @@ public struct AssistantLibrary: Sendable {
         return nil
     }
 
+    /// `loadProblem`, plus a strict check of every string's escapes, for the files this release adds:
+    /// the Private marks, the Shortcuts settings and the AI notes. Swift 6.0's decoder reaches a `try!`
+    /// on a key with an escape JSON does not allow (`"\q"`, `"\u"`, `"\uZZZZ"`), which nothing can
+    /// catch, so such a file is refused before any decoder sees it: for the marks, every recording is
+    /// then treated as Private.
+    static func strictLoadProblem(_ data: Data) -> String? {
+        if let problem = loadProblem(data) { return problem }
+        guard let text = decodedText(data) else { return "Its text encoding could not be read." }
+        if let problem = stringEscapeProblem(in: text) { return problem }
+        return nil
+    }
+
+    /// Why the strings in JSON text are not exactly what JSON allows, or nil when they are. One pass over
+    /// the whole file that tracks whether it is inside a string, so keys and values are both checked and
+    /// nothing outside a string is mistaken for one. Inside a string only `\"`, `\\`, `\/`, `\b`, `\f`,
+    /// `\n`, `\r`, `\t` and `\u` with four hex digits are allowed. A `\u` escape for a high surrogate must
+    /// be followed at once by one for a low surrogate, and a low surrogate never stands alone. A string,
+    /// or an escape, still open at the end of the file is refused too.
+    static func stringEscapeProblem(in text: String) -> String? {
+        let scalars = Array(text.unicodeScalars)
+        func hex(at index: Int) -> UInt32? {
+            guard index + 4 <= scalars.count else { return nil }
+            var value: UInt32 = 0
+            for scalar in scalars[index..<index + 4] {
+                guard let digit = Character(scalar).hexDigitValue, scalar.isASCII else { return nil }
+                value = value * 16 + UInt32(digit)
+            }
+            return value
+        }
+        var inString = false
+        var i = 0
+        while i < scalars.count {
+            let scalar = scalars[i]
+            if !inString {
+                if scalar == "\"" { inString = true }
+                i += 1
+                continue
+            }
+            switch scalar {
+            case "\"":
+                inString = false
+                i += 1
+            case "\\":
+                guard i + 1 < scalars.count else { return "A string ends inside an escape." }
+                switch scalars[i + 1] {
+                case "\"", "\\", "/", "b", "f", "n", "r", "t":
+                    i += 2
+                case "u":
+                    guard let unit = hex(at: i + 2) else { return "A string holds a \\u escape without four hex digits." }
+                    if (0xDC00...0xDFFF).contains(unit) { return "A string holds a low surrogate on its own." }
+                    if (0xD800...0xDBFF).contains(unit) {
+                        guard i + 7 < scalars.count, scalars[i + 6] == "\\", scalars[i + 7] == "u",
+                              let low = hex(at: i + 8), (0xDC00...0xDFFF).contains(low) else {
+                            return "A string holds a high surrogate without its low surrogate."
+                        }
+                        i += 12
+                    } else {
+                        i += 6
+                    }
+                default:
+                    return "A string holds an escape JSON does not allow."
+                }
+            default:
+                i += 1
+            }
+        }
+        return inString ? "A string is not closed." : nil
+    }
+
     /// Whether a string holds a scalar below U+0020 that is not escaped, which JSON forbids. Checked
     /// before decoding, so such a file is refused the same way on every platform: for the Private
     /// marks that means every recording is treated as Private, never a trap.
@@ -823,7 +892,7 @@ extension AssistantLibrary {
     }
 
     static func decodeMarks(_ data: Data) throws -> PrivateMarkSet {
-        if let problem = loadProblem(data) { throw AssistantLibraryError(problem) }
+        if let problem = strictLoadProblem(data) { throw AssistantLibraryError(problem) }
         guard let schema = try? JSONDecoder().decode(SchemaOnly.self, from: data).schema else {
             throw AssistantLibraryError("Has no schema number.")
         }
@@ -887,7 +956,7 @@ extension AssistantLibrary {
     /// The Shortcuts settings. A missing file is the defaults. A damaged one throws and is never rewritten.
     public func loadShortcutSettings() throws -> ShortcutSettings {
         guard let data = try read(Self.shortcutSettingsName) else { return ShortcutSettings() }
-        if let problem = Self.loadProblem(data) { throw AssistantLibraryError(problem) }
+        if let problem = Self.strictLoadProblem(data) { throw AssistantLibraryError(problem) }
         guard let schema = try? JSONDecoder().decode(SchemaOnly.self, from: data).schema else {
             throw AssistantLibraryError("Has no schema number.")
         }
@@ -967,7 +1036,7 @@ extension AssistantLibrary {
     }
 
     static func decodeNotes(_ data: Data) throws -> AINoteFile {
-        if let problem = loadProblem(data) { throw AssistantLibraryError(problem) }
+        if let problem = strictLoadProblem(data) { throw AssistantLibraryError(problem) }
         guard let schema = try? JSONDecoder().decode(SchemaOnly.self, from: data).schema else {
             throw AssistantLibraryError("Has no schema number.")
         }

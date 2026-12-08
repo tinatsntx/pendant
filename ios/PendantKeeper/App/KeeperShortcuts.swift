@@ -1,4 +1,8 @@
-#if canImport(AppIntents)
+// Shortcuts are off in this release (`KeeperFeatures.shortcuts`, docs/keeper-ai-design.md §11): App
+// Intents registers every `AppIntent` type the app compiles, so nothing in this file is compiled unless
+// `KEEPER_SHORTCUTS` is defined, and it is defined nowhere. A later release that turns Shortcuts back on
+// defines it with the switch. Even then, each `perform` refuses while the switch is off.
+#if canImport(AppIntents) && KEEPER_SHORTCUTS
 import AppIntents
 import Foundation
 import PendantAssistant
@@ -150,6 +154,7 @@ struct SaveAIResultIntent: AppIntent {
     }
 
     func perform() async throws -> some IntentResult & ReturnsValue<String> {
+        guard KeeperFeatures.shortcuts else { throw KeeperShortcutError(message: KeeperFeatures.shortcutsOffMessage) }
         guard let services = AIServices.shared else {
             throw KeeperShortcutError(message: "Keeper's support folder could not be found.")
         }

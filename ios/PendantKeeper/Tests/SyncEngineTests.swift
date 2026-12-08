@@ -1650,6 +1650,85 @@ final class KeeperAutoTranscriptionTests: XCTestCase, @unchecked Sendable {
             XCTAssertEqual(requests, unreadablePage ? 1 : 0)
         }
     }
+
+    /// The privacy index's verdict on a scan, as `KeeperMedia.beginScan`'s finish returns it.
+    private enum Verdict: Equatable { case accepted, superseded(newer: [String]), rejected }
+
+    /// Review of 7dd4031, Codex finding 1: transcription always works from its own scan, as on `main`.
+    /// A newer scan that could not read the last page (two pages where the run's own scan read three)
+    /// never reaches the queue, whatever the privacy index says about the run's scan.
+    func testTranscriptionAlwaysUsesItsOwnScan() async throws {
+        let own = ["dev:1:e1:10:0 10:12:3"]
+        let newerShorter = ["dev:1:e1:10:0 10:11:2"]
+        for verdict in [Verdict.accepted, .superseded(newer: newerShorter), .rejected] {
+            for locked in [false, true] {
+                var finished: [[String]?] = []
+                let used = try await KeeperTranscriptionScan.scan(
+                    read: { own }, finish: { snapshot -> Verdict in finished.append(snapshot); return verdict },
+                    locked: { locked }, unreadablePage: { _ in false })
+                XCTAssertEqual(used, own, "\(verdict), locked \(locked)")
+                XCTAssertEqual(finished, [own])
+            }
+        }
+    }
+
+    /// `main`'s lock rule, unchanged: locked with an unreadable page throws, and the scan is finished as
+    /// failed so it never publishes. A failed read is finished as failed; a cancelled one is abandoned.
+    func testAScanTheLockRuleRefusesIsNeverPublished() async throws {
+        enum Failure: Error { case read }
+        var finished: [[String]?] = []
+        do {
+            _ = try await KeeperTranscriptionScan.scan(
+                read: { ["dev:1:e1:10:0 10:11:2"] }, finish: { snapshot -> Verdict in finished.append(snapshot); return .accepted },
+                locked: { true }, unreadablePage: { _ in true })
+            XCTFail("A locked scan with an unreadable page was used")
+        } catch let error as CocoaError {
+            XCTAssertEqual(error.code, .fileReadNoPermission)
+        }
+        XCTAssertEqual(finished, [nil])
+        let unlocked = try await KeeperTranscriptionScan.scan(
+            read: { ["dev:1:e1:10:0 10:11:2"] }, finish: { snapshot -> Verdict in finished.append(snapshot); return .accepted },
+            locked: { false }, unreadablePage: { _ in true })
+        XCTAssertEqual(unlocked, ["dev:1:e1:10:0 10:11:2"])
+        do {
+            _ = try await KeeperTranscriptionScan.scan(
+                read: { () throws -> [String] in throw Failure.read },
+                finish: { snapshot -> Verdict in finished.append(snapshot); return .accepted },
+                locked: { false }, unreadablePage: { _ in false })
+            XCTFail("A failed read was used")
+        } catch Failure.read {}
+        do {
+            _ = try await KeeperTranscriptionScan.scan(
+                read: { () throws -> [String] in throw CancellationError() },
+                finish: { snapshot -> Verdict in finished.append(snapshot); return .accepted },
+                locked: { false }, unreadablePage: { _ in false })
+            XCTFail("A cancelled read was used")
+        } catch is CancellationError {}
+        XCTAssertEqual(finished, [nil, ["dev:1:e1:10:0 10:11:2"], nil])
+    }
+
+    /// Review of 7dd4031, Codex finding 2: a scan the privacy index reports superseded (an old page was
+    /// offloaded while it ran) still refreshes the queue with its own recordings and asks for a charging
+    /// run, as on `main`, so a new recording is never left unscheduled.
+    func testASupersededScanStillRefreshesTheQueueAndRequestsCharging() async throws {
+        let own = ["dev:1:e1:10:0 10:12:3", "dev:1:e1:20:0 20:21:2"]
+        for verdict in [Verdict.accepted, .superseded(newer: []), .rejected] {
+            var refreshed: [[String]] = []
+            var requests = 0
+            try await KeeperTranscriptionScan.schedule(
+                scan: {
+                    try await KeeperTranscriptionScan.scan(read: { own }, finish: { _ in verdict },
+                                                           locked: { false }, unreadablePage: { _ in false })
+                },
+                refreshQueue: { refreshed.append($0) }, needsCharging: { true }, request: { requests += 1 })
+            XCTAssertEqual(refreshed, [own], "\(verdict)")
+            XCTAssertEqual(requests, 1, "\(verdict)")
+        }
+        var requests = 0
+        try await KeeperTranscriptionScan.schedule(scan: { ["a"] }, refreshQueue: { _ in }, needsCharging: { false },
+                                                   request: { requests += 1 })
+        XCTAssertEqual(requests, 0)
+    }
 }
 
 @MainActor
