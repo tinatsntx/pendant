@@ -393,8 +393,9 @@ public struct PrivateMarkSet: Sendable, Equatable {
     /// Whether an ID has the form Keeper gives every recording (`PendantAudio.Recording.id`):
     /// `device:session:epoch:page:packet`, where the device and epoch are 1 to 80 ASCII letters, digits
     /// or hyphens (`PageScope`), the session and page are unsigned 32-bit numbers, and the packet offset
-    /// is an unsigned 32-bit number, all written without signs, spaces or leading zeros. Anything else, a
-    /// trailing space included, names no recording.
+    /// is an unsigned 32-bit number below `PagePosition.endOfPage`, all written without signs, spaces or
+    /// leading zeros. Anything else, a trailing space included, names no recording. True exactly when
+    /// `RecordingRange(recordingID:)` makes a range.
     public static func isRecordingID(_ id: String) -> Bool {
         guard id.utf8.count <= 512 else { return false }
         let parts = id.split(separator: ":", omittingEmptySubsequences: false)
@@ -410,6 +411,7 @@ public struct PrivateMarkSet: Sendable, Equatable {
         }
         return isName(parts[0]) && isCanonical(parts[1], as: UInt32.self) && isName(parts[2])
             && isCanonical(parts[3], as: UInt32.self) && isCanonical(parts[4], as: UInt32.self)
+            && UInt32(parts[4]) != PagePosition.endOfPage
     }
 
     /// Whether a stored zone name has the shape of a time zone identifier: 1 to 64 ASCII letters,
@@ -954,9 +956,6 @@ public struct StoredPrivacyMarks: PrivacyMarks {
         let valid = ids.subtracting(invalid)
         guard !valid.isEmpty else { return invalid }
         let read = await sources(valid)
-        // Untrusted provenance never leaves, marks or none.
-        let untrusted = Set(read.filter { $0.value.untrusted }.keys)
-        guard !marks.isEmpty else { return invalid.union(untrusted) }
         return Self.privateRecordings(among: valid, marks: marks, sources: read, clock: archive.current).union(invalid)
     }
 
@@ -983,7 +982,10 @@ public struct StoredPrivacyMarks: PrivacyMarks {
     /// The check itself, on what was read. `clock` is nil when the archive index is not current.
     public static func privateRecordings(among ids: Set<String>, marks: PrivateMarkSet, sources: [String: TranscriptSource],
                                          clock: ArchivePageClock?) -> Set<String> {
-        guard !marks.isEmpty else { return ids.filter { sources[$0]?.untrusted == true } }
+        // With no marks, only an untrusted source is Private, as below: untrusted provenance never leaves,
+        // and an ID with no source that names no recording range fails closed. A recording ID with no
+        // source is judged by its ID, as on `main`.
+        guard !marks.isEmpty else { return ids.filter { (sources[$0] ?? TranscriptSource.unknown($0))?.untrusted ?? true } }
         let covered = marks.coveredIntervals
         var result: Set<String> = []
         for id in ids {

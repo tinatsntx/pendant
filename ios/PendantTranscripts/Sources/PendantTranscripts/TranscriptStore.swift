@@ -26,10 +26,14 @@ public enum TranscriptSaveRefusal: Error, LocalizedError, Equatable, Sendable {
     /// The new transcript covers fewer of the recording's pages than the saved one, and the scan it came
     /// from could not read some of the saved one's pages (or could not say): the fuller one is kept.
     case fullerTranscriptKept
+    /// Free space on the store's volume is below what the write needs plus the store's reserve
+    /// (`TranscriptStore.freeSpaceReserve`). Refused before anything is read for writing or written.
+    case notEnoughSpace
 
     public var errorDescription: String? {
         switch self {
         case .fullerTranscriptKept: "Some of this recording can't be read right now, so Keeper kept the fuller transcript."
+        case .notEnoughSpace: "There isn't enough free space to save this safely, so Keeper left every transcript as it was. Free up some space and try again."
         }
     }
 }
@@ -37,6 +41,21 @@ public enum TranscriptSaveRefusal: Error, LocalizedError, Equatable, Sendable {
 /// Use a single store per directory. JSON is authoritative. Markdown and the search index
 /// are regenerated if a projection update was interrupted.
 public actor TranscriptStore {
+    /// Free space every write leaves untouched, on top of what the write itself needs. `main`'s save is
+    /// not atomic on a full disk: it replaces the JSON and drops the projection stamp before SQLite and
+    /// Markdown, so running out of space part-way loses words. A write is refused before it starts
+    /// unless this much is free beyond its own estimate (`requireFreeSpace`). 64 MiB is far more than
+    /// the stamp, a day's Markdown, a summary, SQLite's temporary files and the queue's status file
+    /// need, and small beside any iPhone's storage; each write adds its own size on top.
+    public static let freeSpaceReserve: Int64 = 64 << 20
+
+    private let root: URL
+    private var reserve = TranscriptStore.freeSpaceReserve
+    private var availableSpace: @Sendable (URL) -> Int64? = TranscriptStore.availableCapacity
+    /// Recordings whose saved record the queue last found damaged. Held in memory, never written, so the
+    /// queue's status file stays the size `main` writes; the queue finds them again on its next refresh
+    /// or run after a launch.
+    private var damagedRecordIDs: [String]?
     private let records: URL
     private let markdown: URL
     private let summaries: URL
@@ -56,6 +75,7 @@ public actor TranscriptStore {
     private let privacyChanged: @Sendable () -> Void
     public init(directory: URL, timeZone: TimeZone = .current, privacyChanged: @escaping @Sendable () -> Void = {}) throws {
         guard directory.isFileURL else { throw CocoaError(.fileWriteUnsupportedScheme) }
+        root = directory
         records = directory.appending(path: "recordings", directoryHint: .isDirectory)
         markdown = directory.appending(path: "transcripts", directoryHint: .isDirectory)
         summaries = directory.appending(path: "summaries", directoryHint: .isDirectory)
@@ -102,9 +122,10 @@ public actor TranscriptStore {
     }
 
     /// `save`, as `main`'s `save` does it, with refusals before anything is written: a malformed
-    /// transcript (`Transcript.isWellFormed`, a superset of `main`'s check) and a transcript from an
-    /// incomplete read of fewer pages than the saved one (`refuseIncompleteRead`). A damaged or mismatched record, or dirty projections, behave exactly as
-    /// on `main`.
+    /// transcript (`Transcript.isWellFormed`, a superset of `main`'s check), too little free space
+    /// (`requireFreeSpace`: eight times the record plus the search database, beyond the reserve), and a
+    /// transcript from an incomplete read of fewer pages than the saved one (`refuseIncompleteRead`). A
+    /// damaged or mismatched record, or dirty projections, behave exactly as on `main`.
     private func commit(_ input: Transcript, sourceRevision: RecordingRevision?,
                         wallClockAt: (@Sendable (TimeInterval) -> Date)?,
                         unreadablePages: [ClosedRange<UInt32>]?) throws -> Transcript {
@@ -112,9 +133,11 @@ public actor TranscriptStore {
         guard input.isWellFormed else { throw CocoaError(.fileWriteInapplicableStringEncoding) }
         var transcript = try wallClockAt.map { try input.mappingWallClock($0) } ?? input
         if let sourceRevision { transcript.sourceRevision = sourceRevision }
-        let target = file(for: transcript.recordingID)
-        try refuseIncompleteRead(at: target, by: transcript.sourceRevision, unreadablePages: unreadablePages)
         let data = try JSONEncoder().encode(transcript)
+        try requireFreeSpace(for: 8 * Int64(data.count) + databaseBytes())
+        let target = file(for: transcript.recordingID)
+        try refuseIncompleteRead(at: target, of: transcript.recordingID, by: transcript.sourceRevision,
+                                 unreadablePages: unreadablePages)
         try ensureProjections()
         let index = try TranscriptIndex(url: database)
         let oldDays = try index.days(for: transcript.recordingID)
@@ -147,8 +170,9 @@ public actor TranscriptStore {
     /// `main` would. Without a revision there is nothing to compare, and the saved file is not read, as
     /// on `main`; nothing saved, or a saved file that does not decode, is replaced as on `main` too.
     /// With a revision, a saved file that is there but cannot be read refuses the save with that error:
-    /// it may hold the fuller transcript.
-    private func refuseIncompleteRead(at target: URL, by revision: RecordingRevision?,
+    /// it may hold the fuller transcript. A saved file that names another recording says nothing about
+    /// this one's pages, so it never refuses; the save replaces it, as on `main`.
+    private func refuseIncompleteRead(at target: URL, of recordingID: String, by revision: RecordingRevision?,
                                       unreadablePages: [ClosedRange<UInt32>]?) throws {
         guard let revision else { return }
         let data: Data
@@ -157,13 +181,17 @@ public actor TranscriptStore {
         } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
             return
         }
-        guard let current = try? decodeSnapshot(data).transcript, let old = current.sourceRevision,
-              revision.coversFewerPages(than: old) else { return }
+        guard let current = try? decodeTranscript(data), current.recordingID == recordingID,
+              let old = current.sourceRevision, revision.coversFewerPages(than: old) else { return }
         if revision.isIncompleteRead(of: old, unreadablePages: unreadablePages) { throw TranscriptSaveRefusal.fullerTranscriptKept }
     }
 
     public func transcript(for recordingID: String) throws -> Transcript? {
-        try snapshot(for: recordingID)?.transcript
+        do {
+            return try decodeTranscript(Data(contentsOf: file(for: recordingID)))
+        } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
+            return nil
+        }
     }
 
     /// The saved transcript and its version, read together. Nil when none is saved. Throws for a file
@@ -195,7 +223,7 @@ public actor TranscriptStore {
             throw CocoaError(.fileReadInvalidFileName)
         }
         try ensureProjections()
-        return try read(day, using: TranscriptIndex(url: database))
+        return try read(day, using: TranscriptIndex(url: database), keepingSnapshots: true)
     }
 
     func indexedRevisions() throws -> [String: RecordingRevision] {
@@ -279,15 +307,22 @@ public actor TranscriptStore {
         return damaged
     }
 
+    /// The queue's status as `main` saves it, with the damaged records found since launch
+    /// (`damagedRecordIDs`, held in memory only).
     public func autoTranscriptionStatus() throws -> AutoTranscriptionStatus {
+        var status: AutoTranscriptionStatus
         do {
-            return try JSONDecoder().decode(AutoTranscriptionStatus.self, from: Data(contentsOf: queueStatusFile))
+            status = try JSONDecoder().decode(AutoTranscriptionStatus.self, from: Data(contentsOf: queueStatusFile))
         } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
-            return AutoTranscriptionStatus()
+            status = AutoTranscriptionStatus()
         }
+        status.damagedRecordIDs = damagedRecordIDs
+        return status
     }
 
+    /// Writes `main`'s fields; the damage list stays in memory.
     func saveStatus(_ status: AutoTranscriptionStatus) throws {
+        damagedRecordIDs = status.damagedRecordIDs
         try JSONEncoder().encode(status).write(to: queueStatusFile, options: .atomic)
         notifyObservers()
     }
@@ -305,12 +340,69 @@ public actor TranscriptStore {
     private func stopObserving(_ id: UUID) { observers.removeValue(forKey: id) }
     private func notifyObservers() { for observer in observers.values { observer.yield(()) } }
 
-    func updateQueuedCount(_ count: Int, damagedRecordIDs: [String]?) throws {
+    /// As on `main`, the status file is written only when the count changes. A change in the damaged
+    /// records only updates memory and tells observers.
+    func updateQueuedCount(_ count: Int, damagedRecordIDs damaged: [String]?) throws {
         var status = try autoTranscriptionStatus()
-        guard status.queuedCount != count || status.damagedRecordIDs != damagedRecordIDs else { return }
-        status.queuedCount = count
-        status.damagedRecordIDs = damagedRecordIDs
-        try saveStatus(status)
+        if status.queuedCount != count {
+            status.queuedCount = count
+            status.damagedRecordIDs = damaged
+            try saveStatus(status)
+        } else if damagedRecordIDs != damaged {
+            damagedRecordIDs = damaged
+            notifyObservers()
+        }
+    }
+
+    /// Whether free space is above the reserve and the search database's size, the least any write
+    /// needs (`requireFreeSpace`). Below it every write would be refused, so the queue asks for no
+    /// charging wake and starts no run.
+    public func hasRoomToWrite() -> Bool {
+        (try? requireFreeSpace(for: databaseBytes())) != nil
+    }
+
+    /// Sets the reserve, and optionally how free space is read. Tests only.
+    func useFreeSpace(reserve: Int64, available: (@Sendable (URL) -> Int64?)? = nil) {
+        self.reserve = reserve
+        if let available { availableSpace = available }
+    }
+
+    /// Refuses with `TranscriptSaveRefusal.notEnoughSpace`, before anything is written, unless the
+    /// store's volume has `bytes` free beyond the reserve. Free space that cannot be read refuses too.
+    private func requireFreeSpace(for bytes: Int64) throws {
+        let (needed, overflow) = reserve.addingReportingOverflow(max(0, bytes))
+        guard !overflow, let free = availableSpace(root), free >= needed else { throw TranscriptSaveRefusal.notEnoughSpace }
+    }
+
+    /// Free space on `url`'s volume: on Apple platforms what the system can make available for an
+    /// important write (`volumeAvailableCapacityForImportantUsage`), else the volume's available
+    /// capacity; elsewhere the file system's free size (`statvfs`).
+    static func availableCapacity(_ url: URL) -> Int64? {
+        #if canImport(Darwin)
+        if let values = try? url.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey, .volumeAvailableCapacityKey]) {
+            if let important = values.volumeAvailableCapacityForImportantUsage, important > 0 { return important }
+            if let capacity = values.volumeAvailableCapacity { return Int64(capacity) }
+        }
+        #endif
+        return ((try? FileManager.default.attributesOfFileSystem(forPath: url.path))?[.systemFreeSize] as? NSNumber)?.int64Value
+    }
+
+    /// The bytes of the regular files directly in `directory`, or of one file.
+    private func bytes(in url: URL) -> Int64 {
+        let manager = FileManager.default
+        guard let names = try? manager.contentsOfDirectory(atPath: url.path) else {
+            return ((try? manager.attributesOfItem(atPath: url.path))?[.size] as? NSNumber)?.int64Value ?? 0
+        }
+        return names.reduce(0) { total, name in
+            total + (((try? manager.attributesOfItem(atPath: url.appending(path: name).path))?[.size] as? NSNumber)?.int64Value ?? 0)
+        }
+    }
+
+    /// The search database with its journal, the headroom SQLite may need to rewrite it.
+    private func databaseBytes() -> Int64 {
+        ["", "-journal", "-wal", "-shm"].reduce(0) { total, suffix in
+            total + bytes(in: database.deletingLastPathComponent().appending(path: database.lastPathComponent + suffix))
+        }
     }
 
     /// Searches consecutive words as a literal phrase, case- and diacritic-insensitively.
@@ -376,11 +468,13 @@ public actor TranscriptStore {
         let current = try transcriptDay(original.day)
         guard current.fingerprint == original.fingerprint, !current.passages.isEmpty else { return false }
         try Task.checkCancellation()
-        try invalidateProjections()
         let saved = SavedDailySummary(fingerprint: current.fingerprint, summary: summary)
+        let data = try JSONEncoder().encode(saved)
+        try requireFreeSpace(for: 8 * Int64(data.count) + databaseBytes())
+        try invalidateProjections()
         privacyChanged()
         defer { privacyChanged() }
-        try JSONEncoder().encode(saved).write(to: summaryFile(current.day), options: .atomic)
+        try data.write(to: summaryFile(current.day), options: .atomic)
         let index = try TranscriptIndex(url: database)
         try writeMarkdown(for: current.day, using: index)
         try stampContents.write(to: projectionStamp, options: .atomic)
@@ -389,9 +483,11 @@ public actor TranscriptStore {
     }
 
     /// Recreate the SQLite database and the daily Markdown projections from the saved JSON. A record
-    /// that cannot be read stops it, as on `main`.
+    /// that cannot be read stops it, as on `main`. It does not start, and so deletes nothing, unless
+    /// twice the saved records, the exports and the database fit in free space beyond the reserve.
     public func rebuild() throws {
         try Task.checkCancellation()
+        try requireFreeSpace(for: 2 * bytes(in: records) + bytes(in: markdown) + databaseBytes())
         try invalidateProjections()
         try removeIfExists(database)
         for suffix in ["-journal", "-wal", "-shm"] {
@@ -404,7 +500,7 @@ public actor TranscriptStore {
         try index.beginUpdates()
         for url in files where url.pathExtension == "json" {
             try Task.checkCancellation()
-            let transcript = try decodeSnapshot(url).transcript
+            let transcript = try decodeTranscript(Data(contentsOf: url))
             let days = days(in: transcript)
             try index.update(transcript, days: days)
             allDays.formUnion(days)
@@ -454,13 +550,16 @@ public actor TranscriptStore {
     /// `main` would throw a decoding error. Reads accept exactly what `main`'s reads accept. Errors
     /// reading the file itself, such as file protection while the iPhone is locked, still throw as they are.
     private func decodeSnapshot(_ data: Data) throws -> TranscriptSnapshot {
-        let transcript: Transcript
+        TranscriptSnapshot(transcript: try decodeTranscript(data), version: Self.version(of: data))
+    }
+
+    /// The transcript alone, as `main` reads it, without hashing the file.
+    private func decodeTranscript(_ data: Data) throws -> Transcript {
         do {
-            transcript = try JSONDecoder().decode(Transcript.self, from: data)
+            return try JSONDecoder().decode(Transcript.self, from: data)
         } catch is DecodingError {
             throw CocoaError(.fileReadCorruptFile)
         }
-        return TranscriptSnapshot(transcript: transcript, version: Self.version(of: data))
     }
 
     static func version(of data: Data) -> String {
@@ -477,19 +576,20 @@ public actor TranscriptStore {
     private func summaryFile(_ day: String) -> URL { summaries.appending(path: day + ".json") }
 
     private func snapshot(_ day: String, using index: TranscriptIndex) throws -> TranscriptDay {
-        try read(day, using: index).day
+        try read(day, using: index, keepingSnapshots: false).day
     }
 
     /// A day's passages and summary, from the records the index lists on it. A record that cannot be
-    /// read throws, as on `main`.
-    private func read(_ day: String, using index: TranscriptIndex) throws -> TranscriptDaySnapshot {
+    /// read throws, as on `main`. Each transcript's snapshot, with its version, is kept only when asked
+    /// for (`daySnapshot`); otherwise each is read as `main` reads it and dropped once its passages are taken.
+    private func read(_ day: String, using index: TranscriptIndex, keepingSnapshots: Bool) throws -> TranscriptDaySnapshot {
         var passages: [DailyPassage] = []
         var snapshots: [String: TranscriptSnapshot] = [:]
         for id in try index.recordings(for: day) {
             try Task.checkCancellation()
-            let snapshot = try decodeSnapshot(file(for: id))
-            snapshots[id] = snapshot
-            let transcript = snapshot.transcript
+            let data = try Data(contentsOf: file(for: id))
+            let transcript = try decodeTranscript(data)
+            if keepingSnapshots { snapshots[id] = TranscriptSnapshot(transcript: transcript, version: Self.version(of: data)) }
             for segment in transcript.segments {
                 let date = transcript.startDate(for: segment)
                 let text = segment.text.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")

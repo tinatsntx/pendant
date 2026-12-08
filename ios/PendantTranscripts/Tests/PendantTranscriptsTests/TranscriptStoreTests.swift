@@ -990,6 +990,8 @@ private func flip(_ key: String, to flipped: String, inside field: String, of re
 /// Finding 3: a queue status file whose damage list cannot be read (a `null` entry, or not a list) still
 /// reads, as on `main`, which has no such field: the cursor, attempts and count are kept, bad entries
 /// are dropped, and the next run processes healthy work at once.
+/// Round 16: a damage list an earlier build saved in the status file, well formed or not, is read and
+/// ignored; the queue runs, and the file it writes holds only `main`'s fields.
 @Test func aMalformedDamageListNeverDisablesTheQueue() async throws {
     for list in [#"[null,"dev:1:e1:90:0",3]"#, "7", #"{"x":1}"#] {
         let directory = try temporaryDirectory()
@@ -1009,7 +1011,7 @@ private func flip(_ key: String, to flipped: String, inside field: String, of re
         let read = try await store.autoTranscriptionStatus()
         #expect(read.cursor == status.cursor && read.attempts == status.attempts && read.queuedCount == 1, "\(list)")
         #expect(read.lastFailure == "Synthetic failure.", "\(list)")
-        #expect(read.damagedRecordIDs == (list.hasPrefix("[") ? ["dev:1:e1:90:0"] : nil), "\(list)")
+        #expect(read.damagedRecordIDs == nil, "\(list)")
 
         let id = "dev:1:e1:10:0"
         let queue = AutoTranscriptionQueue(store: store, transcriber: FakeTranscriber(segments: [
@@ -1018,6 +1020,8 @@ private func flip(_ key: String, to flipped: String, inside field: String, of re
                             deadline: Date().addingTimeInterval(30)) { _ in URL(fileURLWithPath: "/synthetic.wav") }
         #expect(try await store.transcript(for: id)?.segments.first?.text == "Healthy synthetic words.", "\(list)")
         #expect(try await store.autoTranscriptionStatus().damagedRecordIDs == nil, "\(list)")
+        let saved = try Data(contentsOf: directory.appending(path: "auto-transcription.json"))
+        #expect(saved.range(of: Data("damagedRecordIDs".utf8)) == nil, "\(list)")
     }
 }
 
@@ -1350,20 +1354,21 @@ private func keeperWords(_ id: String, _ text: String, at start: Date, count: In
     #expect(try await store.autoTranscriptionStatus().queuedCount == 0)
 }
 
-/// Round 15, Codex blocker: Keeper's confirmed regrouping of a ~4 KB record on a nearly full disk, at
-/// budgets around the 36,864 free bytes Codex used. Whatever the save does, the record holds the old
-/// bytes or `main`'s record of the new transcript (`isMainsRecord`), the same size `main` writes, nothing in the
-/// library holds a provenance key, and once space returns both recordings still read and search.
+/// Round 16, Codex blocker: on a nearly full disk, at every budget from 24 to 48 KiB, a regrouping save
+/// is refused before anything is written (`TranscriptSaveRefusal.notEnoughSpace`): the library is
+/// byte for byte as it was and both recordings read and search, then and once space returns. With the
+/// reserve lowered to nothing, the guard's own estimate (eight times the record plus the search
+/// database) still refuses or saves whole: a save that goes ahead writes `main`'s record, and none is
+/// left part-way. `main` itself (tcmain) throws after replacing the record at 24 to 32 KiB.
 /// Runs only on a small file system named by `PENDANT_SMALL_DISK` (a tmpfs in the Linux harness).
-@Test(.enabled(if: ProcessInfo.processInfo.environment["PENDANT_SMALL_DISK"] != nil))
-func aRegroupingOnANearlyFullDiskWritesWhatMainWrites() async throws {
+private func aRegroupingOnANearlyFullDiskIsRefusedBeforeAnyWrite() async throws {
     let root = URL(fileURLWithPath: try #require(ProcessInfo.processInfo.environment["PENDANT_SMALL_DISK"]))
     let start = try #require(ISO8601DateFormatter().date(from: "2026-12-01T12:00:00Z"))
     let id = "dev:1:e1:10:0", other = "dev:1:e1:30:0"
     let full = RecordingRevision(start: start, duration: 60, revision: "10:20:11")
     let shorter = RecordingRevision(start: start, duration: 30, revision: "10:15:6")
     let mapping: @Sendable (TimeInterval) -> Date = { start.addingTimeInterval($0 + 0.25) }
-    // The bytes an unconstrained save writes, from a store on the normal disk.
+    // With ample space the save writes `main`'s record.
     let reference = try temporaryDirectory()
     defer { try? FileManager.default.removeItem(at: reference) }
     let referenceStore = try TranscriptStore(directory: reference, timeZone: .gmt)
@@ -1371,56 +1376,388 @@ func aRegroupingOnANearlyFullDiskWritesWhatMainWrites() async throws {
     let expected = try await referenceStore.save(keeperWords(id, "Regrouped", at: start), sourceRevision: shorter,
                                                  wallClockAt: mapping, unreadablePages: [])
     #expect(isMainsRecord(try Data(contentsOf: file(containing: "Regrouped", in: reference)), for: expected))
-    for budget in stride(from: 24_576, through: 49_152, by: 4_096) {
-        let directory = root.appending(path: "library-\(budget)")
-        let filler = root.appending(path: "filler")
-        defer {
-            try? FileManager.default.removeItem(at: filler)
-            try? FileManager.default.removeItem(at: directory)
-        }
-        let store = try TranscriptStore(directory: directory, timeZone: .gmt)
-        try await store.save(keeperWords(id, "Complete", at: start, count: 44), sourceRevision: full, wallClockAt: mapping)
-        try await store.save(keeperWords(other, "Kestrel", at: start.addingTimeInterval(900)),
-                             sourceRevision: RecordingRevision(start: start.addingTimeInterval(900), duration: 30, revision: "30:32:3"),
-                             wallClockAt: { start.addingTimeInterval(900 + $0) })
-        let record = try file(containing: "Complete", in: directory)
-        let before = try Data(contentsOf: record)
-        let attributes = try FileManager.default.attributesOfFileSystem(forPath: root.path)
-        let free = try #require((attributes[.systemFreeSize] as? NSNumber)?.int64Value)
-        if free > Int64(budget) {
-            _ = FileManager.default.createFile(atPath: filler.path, contents: nil)
-            let handle = try FileHandle(forWritingTo: filler)
-            var remaining = free - Int64(budget)
-            while remaining > 0 {
-                let chunk = Int(min(remaining, 65_536))
-                do { try handle.write(contentsOf: Data(count: chunk)) } catch { break }
-                remaining -= Int64(chunk)
+    for reserve in [TranscriptStore.freeSpaceReserve, 0] {
+        for budget in stride(from: 24_576, through: 49_152, by: 4_096) {
+            let directory = root.appending(path: "library-\(budget)")
+            let filler = root.appending(path: "filler")
+            defer {
+                try? FileManager.default.removeItem(at: filler)
+                try? FileManager.default.removeItem(at: directory)
             }
-            try? handle.close()
+            let store = try TranscriptStore(directory: directory, timeZone: .gmt)
+            await store.useFreeSpace(reserve: 0)
+            try await store.save(keeperWords(id, "Complete", at: start, count: 44), sourceRevision: full, wallClockAt: mapping)
+            try await store.save(keeperWords(other, "Kestrel", at: start.addingTimeInterval(900)),
+                                 sourceRevision: RecordingRevision(start: start.addingTimeInterval(900), duration: 30, revision: "30:32:3"),
+                                 wallClockAt: { start.addingTimeInterval(900 + $0) })
+            await store.useFreeSpace(reserve: reserve)
+            try fill(root, leaving: budget, with: filler)
+            let before = try everything(in: directory)
+            let outcome: String
+            do {
+                _ = try await store.save(keeperWords(id, "Regrouped", at: start), sourceRevision: shorter,
+                                         wallClockAt: mapping, unreadablePages: [])
+                outcome = "saved"
+            } catch TranscriptSaveRefusal.notEnoughSpace {
+                outcome = "refused"
+            } catch {
+                outcome = "threw \(error)"
+            }
+            let after = try everything(in: directory)
+            let record = try Data(contentsOf: file(containing: outcome == "saved" ? "Regrouped" : "Complete", in: directory))
+            print("low disk: reserve \(reserve), budget \(budget), \(outcome), record \(record.count) bytes")
+            if reserve > 0 { #expect(outcome == "refused", "budget \(budget)") }
+            #expect(outcome == "refused" || outcome == "saved", "reserve \(reserve), budget \(budget): \(outcome)")
+            if outcome == "refused" { #expect(after == before, "reserve \(reserve), budget \(budget)") }
+            if outcome == "saved" { #expect(isMainsRecord(record, for: expected), "reserve \(reserve), budget \(budget)") }
+            #expect(Set(try await store.search("Kestrel").map(\.recordingID)) == [other], "budget \(budget)")
+            try? FileManager.default.removeItem(at: filler)
+            let reopened = try TranscriptStore(directory: directory, timeZone: .gmt)
+            #expect(try await reopened.search("Kestrel").map(\.recordingID).contains(other), "budget \(budget): \(outcome)")
+            let words = try await reopened.transcript(for: id)?.segments.first?.text
+            #expect(words == (outcome == "saved" ? "Regrouped 0" : "Complete 0"), "budget \(budget): \(outcome)")
         }
-        let outcome: String
+    }
+}
+
+/// The two tests on the small file system, one after the other: each fills it.
+@Test(.enabled(if: ProcessInfo.processInfo.environment["PENDANT_SMALL_DISK"] != nil))
+func aNearlyFullDiskNeverCostsARecording() async throws {
+    try await aRegroupingOnANearlyFullDiskIsRefusedBeforeAnyWrite()
+    try await aRefreshThenASaveOnANearlyFullDiskNeverCostsAnotherRecording()
+}
+
+/// Fills the file system holding `root` until `budget` bytes are free, with `filler`.
+private func fill(_ root: URL, leaving budget: Int, with filler: URL) throws {
+    let attributes = try FileManager.default.attributesOfFileSystem(forPath: root.path)
+    let free = try #require((attributes[.systemFreeSize] as? NSNumber)?.int64Value)
+    guard free > Int64(budget) else { return }
+    _ = FileManager.default.createFile(atPath: filler.path, contents: nil)
+    let handle = try FileHandle(forWritingTo: filler)
+    defer { try? handle.close() }
+    var remaining = free - Int64(budget)
+    while remaining > 0 {
+        let chunk = Int(min(remaining, 65_536))
+        do { try handle.write(contentsOf: Data(count: chunk)) } catch { break }
+        remaining -= Int64(chunk)
+    }
+}
+
+// MARK: Round 16 review of PR #28 at 5be6cfb (Codex, Gemini). Every write is refused before it starts
+// below the free-space margin; the damaged records are held in memory, never in the status file.
+
+/// Free space a test sets, read by the store through `useFreeSpace`.
+private final class FreeSpace: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: Int64?
+    init(_ value: Int64?) { self.value = value }
+    var bytes: Int64? {
+        get { lock.withLock { value } }
+        set { lock.withLock { value = newValue } }
+    }
+    var reader: @Sendable (URL) -> Int64? { { [self] _ in bytes } }
+}
+
+/// Codex's scenario, round 16: a library holding a recording whose only copy is in the search database
+/// (its record gone) and a recording whose record is damaged, with free space set by `fill` before an
+/// idle refresh. The refresh writes nothing, the regrouping save of a third recording saves `main`'s
+/// record or is refused before anything is written, and the SQLite-only recording is still found,
+/// then and after reopening once space returns.
+private func refreshThenSave(in directory: URL, reserve: Int64 = TranscriptStore.freeSpaceReserve,
+                             fill: () throws -> Void, after: () throws -> Void) async throws -> String {
+    let start = try #require(ISO8601DateFormatter().date(from: "2026-12-01T12:00:00Z"))
+    let day = 86_400.0
+    let id = "dev:1:e1:10:0", onlyInSQLite = "dev:1:e1:50:0", damaged = "dev:1:e1:70:0"
+    let full = RecordingRevision(start: start, duration: 60, revision: "10:20:11")
+    let shorter = RecordingRevision(start: start, duration: 30, revision: "10:15:6")
+    let mapping: @Sendable (TimeInterval) -> Date = { start.addingTimeInterval($0 + 0.25) }
+    let store = try TranscriptStore(directory: directory, timeZone: .gmt)
+    await store.useFreeSpace(reserve: 0)
+    try await store.save(keeperWords(id, "Complete", at: start, count: 44), sourceRevision: full, wallClockAt: mapping)
+    try await store.save(keeperWords(onlyInSQLite, "Osprey", at: start.addingTimeInterval(2 * day), count: 10))
+    try FileManager.default.removeItem(at: file(containing: "Osprey", in: directory))
+    let heron = RecordingRevision(start: start.addingTimeInterval(4 * day), duration: 30, revision: "70:72:3")
+    try await store.save(keeperWords(damaged, "Heron", at: heron.start, count: 10), sourceRevision: heron, wallClockAt: nil)
+    _ = try damage(file(containing: "Heron", in: directory))
+    // A status file about the size of Codex's, from earlier runs.
+    var status = AutoTranscriptionStatus()
+    status.attempts = Dictionary(uniqueKeysWithValues: (0..<24).map {
+        ("dev:1:e1:\(200 + $0):0", AutoTranscriptionStatus.Attempts(revision: RecordingRevision(
+            start: start.addingTimeInterval(Double($0) * 60), duration: 30, revision: "\(200 + $0):\(202 + $0):3"), count: 3))
+    })
+    try await store.saveStatus(status)
+    #expect(try await store.search("Osprey").map(\.recordingID).contains(onlyInSQLite))
+    await store.useFreeSpace(reserve: reserve)
+    try fill()
+    let queue = AutoTranscriptionQueue(store: store, transcriber: FakeTranscriber(segments: [])) { nil }
+    let before = try everything(in: directory)
+    let recordings = [TranscriptionRecording(id: id, start: start, duration: 60, revision: "10:20:11", unreadablePages: []),
+                      TranscriptionRecording(id: damaged, start: heron.start, duration: 50, revision: "70:74:5", unreadablePages: [])]
+    #expect(try await queue.refresh(recordings) == 0)
+    #expect(try await store.autoTranscriptionStatus().damagedRecordIDs == [damaged])
+    #expect(try everything(in: directory) == before)
+    let outcome: String
+    do {
+        _ = try await store.save(keeperWords(id, "Regrouped", at: start), sourceRevision: shorter,
+                                 wallClockAt: mapping, unreadablePages: [])
+        outcome = "saved"
+    } catch TranscriptSaveRefusal.notEnoughSpace {
+        outcome = "refused"
+    } catch {
+        outcome = "threw \(error)"
+    }
+    #expect(outcome == "refused" || outcome == "saved", "\(outcome)")
+    if outcome == "refused" { #expect(try everything(in: directory) == before) }
+    #expect(try await store.search("Osprey").map(\.recordingID).contains(onlyInSQLite), "\(outcome)")
+    try after()
+    let reopened = try TranscriptStore(directory: directory, timeZone: .gmt)
+    #expect(try await reopened.search("Osprey").map(\.recordingID).contains(onlyInSQLite), "\(outcome)")
+    let words = try await reopened.transcript(for: id)?.segments.first?.text
+    #expect(words == (outcome == "saved" ? "Regrouped 0" : "Complete 0"), "\(outcome)")
+    let file = try Data(contentsOf: directory.appending(path: "auto-transcription.json"))
+    #expect(file.range(of: Data("damagedRecordIDs".utf8)) == nil)
+    return outcome
+}
+
+/// Round 16, Codex's exact scenario with ample space: the refresh writes nothing and the save writes
+/// `main`'s record, and the SQLite-only recording is still found.
+@Test func aRefreshThenASaveWithAmpleSpaceSavesAsMain() async throws {
+    let directory = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: directory) }
+    #expect(try await refreshThenSave(in: directory, fill: {}, after: {}) == "saved")
+}
+
+/// Round 16, Codex's exact scenario on a nearly full disk, the budget set before the refresh, at every
+/// budget from 24 to 48 KiB: the save is refused before anything is written and the recording whose
+/// only copy is in SQLite survives. With the reserve lowered to nothing, the save is refused or saves
+/// whole, and that recording survives either way. Runs only on a small file system named by `PENDANT_SMALL_DISK`.
+private func aRefreshThenASaveOnANearlyFullDiskNeverCostsAnotherRecording() async throws {
+    let root = URL(fileURLWithPath: try #require(ProcessInfo.processInfo.environment["PENDANT_SMALL_DISK"]))
+    for reserve in [TranscriptStore.freeSpaceReserve, 0] {
+        for budget in stride(from: 24_576, through: 49_152, by: 4_096) {
+            let directory = root.appending(path: "scenario-\(budget)")
+            let filler = root.appending(path: "filler")
+            defer {
+                try? FileManager.default.removeItem(at: filler)
+                try? FileManager.default.removeItem(at: directory)
+            }
+            let outcome = try await refreshThenSave(in: directory, reserve: reserve,
+                                                    fill: { try fill(root, leaving: budget, with: filler) },
+                                                    after: { try? FileManager.default.removeItem(at: filler) })
+            print("refresh then save: reserve \(reserve), budget \(budget), \(outcome)")
+            if reserve > 0 { #expect(outcome == "refused", "budget \(budget)") }
+        }
+    }
+}
+
+/// Round 16: below the margin a save, a summary save and a rebuild are each refused before anything is
+/// written, and free space that cannot be read refuses too. Above it the save writes `main`'s record.
+@Test func everyWriteBelowTheMarginIsRefusedBeforeItStarts() async throws {
+    let directory = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let store = try TranscriptStore(directory: directory, timeZone: .gmt)
+    let start = try #require(ISO8601DateFormatter().date(from: "2026-12-01T12:00:00Z"))
+    let id = "dev:1:e1:10:0"
+    try await store.save(keeperWords(id, "Complete", at: start), sourceRevision: RecordingRevision(start: start, duration: 60, revision: "10:20:11"),
+                         wallClockAt: nil)
+    try await store.save(words("dev:1:e1:30:0", "Kestrel synthetic words.", at: start.addingTimeInterval(600)))
+    let shown = try await store.transcriptDay("2026-12-01")
+    let space = FreeSpace(TranscriptStore.freeSpaceReserve)
+    await store.useFreeSpace(reserve: TranscriptStore.freeSpaceReserve, available: space.reader)
+    let regrouped = keeperWords(id, "Regrouped", at: start)
+    let shorter = RecordingRevision(start: start, duration: 30, revision: "10:15:6")
+    for free in [TranscriptStore.freeSpaceReserve, TranscriptStore.freeSpaceReserve + 4_096, nil, 0] as [Int64?] {
+        space.bytes = free
+        let before = try everything(in: directory)
+        #expect(await !store.hasRoomToWrite() || free == TranscriptStore.freeSpaceReserve + 4_096, "\(String(describing: free))")
+        await #expect(throws: TranscriptSaveRefusal.notEnoughSpace) {
+            try await store.save(regrouped, sourceRevision: shorter, wallClockAt: nil, unreadablePages: [])
+        }
+        await #expect(throws: TranscriptSaveRefusal.notEnoughSpace) { try await store.save(regrouped) }
+        await #expect(throws: TranscriptSaveRefusal.notEnoughSpace) {
+            try await store.saveSummary(DailySummary(engine: .extractive, text: "Synthetic day note."), for: shown)
+        }
+        await #expect(throws: TranscriptSaveRefusal.notEnoughSpace) { try await store.rebuild() }
+        #expect(try everything(in: directory) == before, "\(String(describing: free))")
+        #expect(try await store.search("Kestrel").count == 1)
+        #expect(try await store.transcript(for: id)?.segments.first?.text == "Complete 0")
+    }
+    space.bytes = 1 << 40
+    #expect(await store.hasRoomToWrite())
+    let saved = try await store.save(regrouped, sourceRevision: shorter, wallClockAt: nil, unreadablePages: [])
+    #expect(isMainsRecord(try Data(contentsOf: file(containing: "Regrouped", in: directory)), for: saved))
+    #expect(try await store.saveSummary(DailySummary(engine: .extractive, text: "Synthetic day note."),
+                                        for: store.transcriptDay("2026-12-01")))
+}
+
+/// Round 16: a rebuild a read needs, with the projection stamp gone, does not start below the margin.
+/// The stamp, the search database and every record stay exactly as they were; the read that needs it
+/// throws, reads of a saved transcript still work, and once space returns the rebuild runs as on `main`.
+@Test func aRebuildBelowTheMarginLeavesEverythingAsItWas() async throws {
+    let directory = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let store = try TranscriptStore(directory: directory, timeZone: .gmt)
+    let start = try #require(ISO8601DateFormatter().date(from: "2026-12-01T12:00:00Z"))
+    let id = "dev:1:e1:10:0"
+    try await store.save(words(id, "Bluebird synthetic words.", at: start))
+    try await store.save(words("dev:1:e1:30:0", "Kestrel synthetic words.", at: start.addingTimeInterval(600)))
+    try FileManager.default.removeItem(at: directory.appending(path: ".transcript-projections"))
+    let before = try everything(in: directory)
+    let space = FreeSpace(1_000)
+    await store.useFreeSpace(reserve: TranscriptStore.freeSpaceReserve, available: space.reader)
+    await #expect(throws: TranscriptSaveRefusal.notEnoughSpace) { try await store.search("Kestrel") }
+    await #expect(throws: TranscriptSaveRefusal.notEnoughSpace) { try await store.daySnapshot("2026-12-01") }
+    await #expect(throws: TranscriptSaveRefusal.notEnoughSpace) { try await store.rebuild() }
+    #expect(try everything(in: directory) == before)
+    #expect(try await store.transcript(for: id)?.segments.first?.text == "Bluebird synthetic words.")
+    #expect(try await store.snapshot(for: id)?.transcript.recordingID == id)
+    space.bytes = 1 << 40
+    #expect(try await store.search("Kestrel").count == 1)
+    #expect(FileManager.default.fileExists(atPath: directory.appending(path: ".transcript-projections").path))
+}
+
+/// Speech that lowers free space while it runs, so the save after it is refused.
+private actor SpaceTakingSpeech: Transcriber {
+    let space: FreeSpace
+    var calls = 0
+    var takeSpace = false
+    init(_ space: FreeSpace) { self.space = space }
+    func takeSpaceNextTime() { takeSpace = true }
+    func transcribe(audioURL: URL, recordingID: String, recordingStart: Date,
+                    progress: @escaping @Sendable (Double) -> Void) async throws -> TranscriptionResult {
+        calls += 1
+        if takeSpace { space.bytes = 1_000; takeSpace = false }
+        return .transcribed(Transcript(recordingID: recordingID, recordingStart: recordingStart,
+                                       segments: [.init(startOffset: 0, endOffset: 1, text: "Synthetic words \(calls).")],
+                                       engine: .speechAnalyzer, localeIdentifier: "en_US"))
+    }
+}
+
+/// Round 16: below the margin the queue asks for no charging wake. `KeeperChargingRun.perform` asks
+/// for one after a run only while `needsCharging()` is true, and after a failed run unless it is false;
+/// both are mirrored here. A run below the margin does not start: no speech, no status write, no
+/// attempt. A save refused part-way through a run counts as `main`'s failed save (an attempt and the
+/// last failure), and no wake follows. Once space returns the recording is transcribed and saved.
+@Test func belowTheMarginTheQueueAsksForNoWakeAndCountsARefusalAsAFailedSave() async throws {
+    let directory = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let store = try TranscriptStore(directory: directory, timeZone: .gmt)
+    let space = FreeSpace(1 << 40)
+    await store.useFreeSpace(reserve: TranscriptStore.freeSpaceReserve, available: space.reader)
+    let speech = SpaceTakingSpeech(space)
+    let queue = AutoTranscriptionQueue(store: store, transcriber: speech) { nil }
+    let start = try #require(ISO8601DateFormatter().date(from: "2026-12-01T12:00:00Z"))
+    let id = "dev:1:e1:10:0"
+    let recordings = [TranscriptionRecording(id: id, start: start, duration: 30, revision: "10:12:3", unreadablePages: [])]
+    var wakes = 0
+    func chargingRun() async {
         do {
-            _ = try await store.save(keeperWords(id, "Regrouped", at: start), sourceRevision: shorter,
-                                     wallClockAt: mapping, unreadablePages: [])
-            outcome = "saved"
+            try await queue.run(recordings, deadline: Date().addingTimeInterval(30)) { _ in URL(fileURLWithPath: "/synthetic.wav") }
         } catch {
-            outcome = "threw"
+            if (try? await queue.needsCharging()) != false { wakes += 1 }
+            return
         }
-        let after = try Data(contentsOf: record)
-        let left = (try FileManager.default.attributesOfFileSystem(forPath: root.path)[.systemFreeSize] as? NSNumber)?.int64Value
-        print("low disk: budget \(budget), \(outcome), record \(after == before ? "old" : "new") \(after.count) bytes, \(left ?? -1) bytes free")
-        #expect(after == before || isMainsRecord(after, for: expected), "budget \(budget): \(outcome)")
-        if outcome == "saved" { #expect(isMainsRecord(after, for: expected), "budget \(budget)") }
-        for path in FileManager.default.subpaths(atPath: directory.path) ?? [] {
-            let data = (try? Data(contentsOf: directory.appending(path: path))) ?? Data()
-            #expect(data.range(of: Data("sourceAudio".utf8)) == nil && data.range(of: Data("wallClockBounds".utf8)) == nil,
-                    "budget \(budget): \(path)")
-        }
-        try? FileManager.default.removeItem(at: filler)
-        let reopened = try TranscriptStore(directory: directory, timeZone: .gmt)
-        #expect(try await reopened.search("Kestrel").map(\.recordingID).contains(other), "budget \(budget): \(outcome)")
-        let words = try await reopened.transcript(for: id)?.segments.first?.text
-        #expect(words == "Complete 0" || words == "Regrouped 0", "budget \(budget): \(outcome)")
-        print("low disk: budget \(budget), after space returns: Kestrel found true, A reads \(words ?? "unreadable")")
+        if (try? await queue.needsCharging()) == true { wakes += 1 }
+    }
+    #expect(try await queue.refresh(recordings) == 1)
+    #expect(try await queue.needsCharging())
+
+    space.bytes = 1_000
+    #expect(try await !queue.needsCharging())
+    let status = directory.appending(path: "auto-transcription.json")
+    let before = try Data(contentsOf: status)
+    await #expect(throws: TranscriptSaveRefusal.notEnoughSpace) {
+        try await queue.run(recordings, deadline: Date().addingTimeInterval(30)) { _ in URL(fileURLWithPath: "/synthetic.wav") }
+    }
+    await chargingRun()
+    #expect(wakes == 0)
+    #expect(await speech.calls == 0)
+    #expect(try Data(contentsOf: status) == before)
+
+    space.bytes = 1 << 40
+    await speech.takeSpaceNextTime()
+    await chargingRun()
+    #expect(wakes == 0)
+    #expect(await speech.calls == 1)
+    var read = try await store.autoTranscriptionStatus()
+    #expect(read.attempts?[id]?.count == 1 && read.queuedCount == 1)
+    #expect(read.lastFailure == "\(id): \(TranscriptSaveRefusal.notEnoughSpace.localizedDescription)")
+    #expect(try await store.transcript(for: id) == nil)
+
+    space.bytes = 1 << 40
+    #expect(try await queue.needsCharging())
+    try await queue.run(recordings, deadline: Date().addingTimeInterval(30)) { _ in URL(fileURLWithPath: "/synthetic.wav") }
+    read = try await store.autoTranscriptionStatus()
+    #expect(read.queuedCount == 0 && read.lastFailure == nil)
+    #expect(try await store.transcript(for: id)?.segments.first?.text == "Synthetic words 2.")
+}
+
+/// Round 16, Codex: the damaged records are held in memory. The status file holds `main`'s fields only,
+/// before and after a run; a refresh that changes only the damage writes nothing and tells observers;
+/// a reopened store knows no damage until its queue looks again.
+@Test func theDamagedRecordsAreHeldInMemoryAndTheStatusFileIsMains() async throws {
+    let directory = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let store = try TranscriptStore(directory: directory, timeZone: .gmt)
+    let start = try #require(ISO8601DateFormatter().date(from: "2026-12-01T12:00:00Z"))
+    let id = "dev:1:e1:10:0", other = "dev:1:e1:30:0"
+    try await store.save(words(id, "Bluebird synthetic words.", at: start),
+                         sourceRevision: RecordingRevision(start: start, duration: 30, revision: "10:12:3"), wallClockAt: nil)
+    let queue = AutoTranscriptionQueue(store: store, transcriber: FakeTranscriber(segments: [
+        .init(startOffset: 0, endOffset: 1, text: "Healthy synthetic words.")])) { nil }
+    let healthy = TranscriptionRecording(id: other, start: start.addingTimeInterval(2 * 86_400), duration: 30, revision: "30:32:3",
+                                         unreadablePages: [])
+    #expect(try await queue.refresh([healthy]) == 1)
+    let statusFile = directory.appending(path: "auto-transcription.json")
+    let written = try Data(contentsOf: statusFile)
+    _ = try damage(file(containing: "Bluebird", in: directory))
+    let grown = TranscriptionRecording(id: id, start: start, duration: 50, revision: "10:14:5", unreadablePages: [])
+    let notified = FreeSpace(0)
+    let updates = await store.updates()
+    let watcher = Task { for await _ in updates { notified.bytes = (notified.bytes ?? 0) + 1 } }
+    defer { watcher.cancel() }
+    // `updates()` yields once at once; the refresh must yield again.
+    for _ in 0..<100 where notified.bytes == 0 { try await Task.sleep(for: .milliseconds(20)) }
+    #expect(notified.bytes == 1)
+    #expect(try await queue.refresh([grown, healthy]) == 1)
+    #expect(try await store.autoTranscriptionStatus().damagedRecordIDs == [id])
+    #expect(try Data(contentsOf: statusFile) == written)
+    for _ in 0..<100 where notified.bytes == 1 { try await Task.sleep(for: .milliseconds(20)) }
+    #expect(notified.bytes == 2)
+
+    try await queue.run([grown, healthy], deadline: Date().addingTimeInterval(30)) { _ in URL(fileURLWithPath: "/synthetic.wav") }
+    #expect(try await store.autoTranscriptionStatus().damagedRecordIDs == [id])
+    let main: Set<String> = ["cursor", "attempts", "queuedCount", "lastRun", "engineUnavailableReason", "lastFailure"]
+    let keys = try #require(try JSONSerialization.jsonObject(with: Data(contentsOf: statusFile)) as? [String: Any]).keys
+    #expect(Set(keys).isSubset(of: main))
+
+    let reopened = try TranscriptStore(directory: directory, timeZone: .gmt)
+    #expect(try await reopened.autoTranscriptionStatus().damagedRecordIDs == nil)
+    let again = AutoTranscriptionQueue(store: reopened, transcriber: FakeTranscriber(segments: [])) { nil }
+    #expect(try await again.refresh([grown, healthy]) == 0)
+    #expect(try await reopened.autoTranscriptionStatus().damagedRecordIDs == [id])
+}
+
+/// Round 16, Codex low: a saved file that names another recording says nothing about this recording's
+/// pages, so it never keeps a "fuller" transcript; the save replaces it, as on `main`.
+@Test func aRecordNamingAnotherRecordingNeverBlocksTheRealOne() async throws {
+    let directory = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let store = try TranscriptStore(directory: directory, timeZone: .gmt)
+    let start = try #require(ISO8601DateFormatter().date(from: "2026-12-01T12:00:00Z"))
+    let id = "dev:1:e1:10:0", other = "dev:1:e1:10:5"
+    let full = RecordingRevision(start: start, duration: 60, revision: "10:20:11")
+    try await store.save(words(other, "Complete other words.", at: start), sourceRevision: full, wallClockAt: nil)
+    try await store.save(words(id, "Wren synthetic words.", at: start), sourceRevision: full, wallClockAt: nil)
+    let mine = try file(containing: "Wren", in: directory)
+    try Data(contentsOf: file(containing: "Complete other", in: directory)).write(to: mine)
+    let shorter = RecordingRevision(start: start, duration: 30, revision: "10:15:6")
+    try await store.save(words(id, "Partial synthetic words.", at: start), sourceRevision: shorter, wallClockAt: nil,
+                         unreadablePages: [16...16])
+    #expect(try await store.transcript(for: id)?.segments.first?.text == "Partial synthetic words.")
+    // The same record under its own ID still keeps the fuller transcript.
+    await #expect(throws: TranscriptSaveRefusal.fullerTranscriptKept) {
+        try await store.save(words(other, "Partial other words.", at: start), sourceRevision: shorter, wallClockAt: nil,
+                             unreadablePages: [16...16])
     }
 }

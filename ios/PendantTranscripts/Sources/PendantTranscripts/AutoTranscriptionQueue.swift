@@ -76,40 +76,17 @@ public struct AutoTranscriptionStatus: Codable, Equatable, Sendable {
     public internal(set) var lastRun: Date?
     public internal(set) var engineUnavailableReason: String?
     public internal(set) var lastFailure: String?
-    /// Recordings the last run skipped because their saved transcript file is damaged. Automatic
-    /// transcription never replaces one; it is reported, not retried.
+    /// Recordings the queue last found with a damaged saved transcript file. Automatic transcription
+    /// never replaces one; it is reported, not retried. Held in memory by the store and never saved, so
+    /// the status file holds exactly `main`'s fields; a list an earlier build saved is ignored.
     public internal(set) var damagedRecordIDs: [String]?
 
     /// What Keeper tells the owner while `damagedRecordIDs` names any recording.
     public static let damagedRecordsMessage = "A transcript file is damaged, so Keeper left all transcripts as they were. Search and Today may not work until it's fixed."
 
-    init() {}
-
+    /// `main`'s fields, encoded and decoded as `main` does. `damagedRecordIDs` is not among them.
     private enum CodingKeys: String, CodingKey {
-        case cursor, attempts, queuedCount, lastRun, engineUnavailableReason, lastFailure, damagedRecordIDs
-    }
-
-    /// Decodes `main`'s fields exactly as `main` does. `damagedRecordIDs`, which `main` does not have, is
-    /// advisory and never stops a read: entries that are not text are dropped, and a list that cannot
-    /// be read at all is left out until the next run finds the damage again.
-    public init(from decoder: any Decoder) throws {
-        let container = try decoder.container(keyedBy: CodingKeys.self)
-        cursor = try container.decodeIfPresent(Cursor.self, forKey: .cursor)
-        attempts = try container.decodeIfPresent([String: Attempts].self, forKey: .attempts)
-        queuedCount = try container.decode(Int.self, forKey: .queuedCount)
-        lastRun = try container.decodeIfPresent(Date.self, forKey: .lastRun)
-        engineUnavailableReason = try container.decodeIfPresent(String.self, forKey: .engineUnavailableReason)
-        lastFailure = try container.decodeIfPresent(String.self, forKey: .lastFailure)
-        let ids = (try? container.decodeIfPresent([LenientText].self, forKey: .damagedRecordIDs))?.compactMap(\.text)
-        damagedRecordIDs = ids?.isEmpty == false ? ids : nil
-    }
-
-    /// Text, or nil for any other JSON value.
-    private struct LenientText: Decodable {
-        let text: String?
-        init(from decoder: any Decoder) throws {
-            text = try? decoder.singleValueContainer().decode(String.self)
-        }
+        case cursor, attempts, queuedCount, lastRun, engineUnavailableReason, lastFailure
     }
 }
 
@@ -182,14 +159,18 @@ public actor AutoTranscriptionQueue {
 
     /// Refresh the displayed backlog after a sync, without starting recognition.
     @discardableResult
-    /// The damaged records it finds are reported with the count (`AutoTranscriptionStatus.damagedRecordIDs`).
+    /// While the queue is idle, the damaged records it finds are reported with the count
+    /// (`AutoTranscriptionStatus.damagedRecordIDs`, in memory).
     public func refresh(_ recordings: [TranscriptionRecording]) async throws -> Int {
         let (work, damaged) = try await select(recordings)
         if !running { try await store.updateQueuedCount(work.count, damagedRecordIDs: damaged.isEmpty ? nil : damaged.sorted()) }
         return work.count
     }
 
+    /// False while free space is below what any write needs (`TranscriptStore.hasRoomToWrite`): every
+    /// save would be refused, so a charging wake could do nothing. The work resumes once space is free.
     public func needsCharging() async throws -> Bool {
+        guard await store.hasRoomToWrite() else { return false }
         if try await store.autoTranscriptionStatus().queuedCount > 0 { return true }
         return try await !store.daysNeedingSummary().isEmpty
     }
@@ -197,6 +178,9 @@ public actor AutoTranscriptionQueue {
     public func run(_ recordings: [TranscriptionRecording], deadline: Date,
                     exportWAV: @escaping @Sendable (String) async throws -> URL) async throws {
         guard !running else { throw TranscriptionWorkError.alreadyRunning }
+        // Below the free-space margin every save would be refused: the run does not start, so it neither
+        // writes nor spends an attempt. A save refused mid-run counts as `main`'s failed attempt.
+        guard await store.hasRoomToWrite() else { throw TranscriptSaveRefusal.notEnoughSpace }
         running = true
         defer { running = false }
         try await withTranscriptionDeadline(deadline) {
