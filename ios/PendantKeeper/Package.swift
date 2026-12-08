@@ -3,8 +3,9 @@ import PackageDescription
 
 let package = Package(
     name: "PendantKeeper",
-    platforms: [.macOS(.v14)],
-    dependencies: [.package(path: "../PendantCore")],
+    // macOS 15 matches PendantTranscripts, whose pure PendantTodayListing the tests check.
+    platforms: [.macOS(.v15)],
+    dependencies: [.package(path: "../PendantCore"), .package(path: "../PendantTranscripts")],
     targets: [
         .target(
             name: "PendantKeeper",
@@ -18,7 +19,8 @@ let package = Package(
         ),
         .testTarget(
             name: "PendantKeeperTests",
-            dependencies: ["PendantKeeper", .product(name: "PendantCore", package: "PendantCore")],
+            dependencies: ["PendantKeeper", .product(name: "PendantCore", package: "PendantCore"),
+                           .product(name: "PendantTodayListing", package: "PendantTranscripts")],
             path: "Tests"
         ),
     ]

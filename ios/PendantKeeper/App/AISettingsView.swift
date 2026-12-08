@@ -55,12 +55,18 @@ final class AISettingsModel {
         let settings = library.loadFeatureSettings()
         policies = settings.policies
         settingsState = settings.state
-        do {
-            shortcutsWithoutAsking = try library.loadShortcutSettings().getTranscriptsWithoutAsking
-            shortcutsProblem = nil
-        } catch {
+        // Shortcuts are off in this release (`KeeperFeatures.shortcuts`): their setting is not read.
+        if KeeperFeatures.shortcuts {
+            do {
+                shortcutsWithoutAsking = try library.loadShortcutSettings().getTranscriptsWithoutAsking
+                shortcutsProblem = nil
+            } catch {
+                shortcutsWithoutAsking = false
+                shortcutsProblem = "The Shortcuts setting could not be read, so Shortcuts asks every time. \(AssistantLibrary.describe(error))"
+            }
+        } else {
             shortcutsWithoutAsking = false
-            shortcutsProblem = "The Shortcuts setting could not be read, so Shortcuts asks every time. \(AssistantLibrary.describe(error))"
+            shortcutsProblem = nil
         }
         guard let registry else { return }
         // Routes and switches decide which keys background use needs; a config edit can change them.

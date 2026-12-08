@@ -231,8 +231,9 @@ struct KeeperLibraryTab: View {
             }
         }
         .onChange(of: scenePhase) { _, phase in
-            // A Shortcut may have saved an AI note while Keeper was in the background.
-            if phase == .active { aiState.reload() }
+            // A Shortcut may have saved an AI note while Keeper was in the background. Both library tabs
+            // share one state, so only Today's tab reloads it, once per resume.
+            if phase == .active, section == .today { aiState.reload() }
         }
         // Transcript export is off in this release: no hand-off can be presented, and the sheet would
         // only say so (`KeeperFeatures.transcriptExport`).
@@ -259,6 +260,9 @@ struct KeeperLibraryTab: View {
                 TodayView(store: store, onSelectPassage: openPassage, extraDays: { await KeeperAIState.noteDays($0) },
                           extrasRevision: aiState.revision, listedDayAccessory: { listed in
                     KeeperDayAccessory(listed: listed)
+                }, notesOnlyDay: { day in
+                    // A day listed only for its AI notes shows just them (`TodayListing.content`).
+                    AINotesSection(day: day)
                 })
             } else {
                 transcriptsUnavailable

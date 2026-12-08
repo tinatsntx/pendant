@@ -1042,10 +1042,18 @@ extension AssistantLibrary {
         }
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
+        let file: AINoteFile
         do {
-            return try decoder.decode(AINoteFile.self, from: data)
+            file = try decoder.decode(AINoteFile.self, from: data)
         } catch {
             throw AssistantLibraryError("The AI notes could not be read.")
         }
+        // Each note's day must be one Keeper writes (`AINoteRules.make`): `yyyy-MM-dd`, a real calendar
+        // date, nothing more. Like the Private marks, a file holding anything else is refused whole and
+        // never rewritten, so no bogus day reaches Today (Gemini, review of 8409fc4).
+        guard file.notes.allSatisfy({ PrivateMarkSet.isDay($0.day) }) else {
+            throw AssistantLibraryError("An AI note holds a day Keeper does not write.")
+        }
+        return file
     }
 }

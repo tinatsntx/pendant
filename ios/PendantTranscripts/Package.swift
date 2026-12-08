@@ -10,10 +10,13 @@ let package = Package(
     products: [
         .library(name: "PendantTranscripts", targets: ["PendantTranscripts"]),
         .library(name: "PendantTranscriptsUI", targets: ["PendantTranscriptsUI"]),
+        // Pure, with no dependencies, so Linux tests can check what Today shows for a day.
+        .library(name: "PendantTodayListing", targets: ["PendantTodayListing"]),
     ],
     targets: [
         .target(name: "PendantTranscripts", swiftSettings: speechAssetSettings),
-        .target(name: "PendantTranscriptsUI", dependencies: ["PendantTranscripts"], swiftSettings: speechAssetSettings),
+        .target(name: "PendantTodayListing"),
+        .target(name: "PendantTranscriptsUI", dependencies: ["PendantTranscripts", "PendantTodayListing"], swiftSettings: speechAssetSettings),
         .testTarget(name: "PendantTranscriptsTests", dependencies: ["PendantTranscripts", "PendantTranscriptsUI"],
                     swiftSettings: speechAssetSettings),
     ]
