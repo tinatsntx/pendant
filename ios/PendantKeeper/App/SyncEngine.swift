@@ -246,13 +246,13 @@ final class SyncEngine {
     /// START was submitted and its write response has not arrived. ATT lets notifications arrive before the response
     /// (Core spec Vol 3 Part F §3.3.2), so they are held in `earlyTraffic` instead of being dropped or persisted.
     private var startResponsePending = false
-    private struct WindowEvidence {
+    private struct EnvelopeEvidence {
         let index: UInt32
         let detail: String
     }
     private struct HeldTraffic {
         let event: KeeperRadioEvent
-        var windowEvidence: WindowEvidence?
+        var evidence: EnvelopeEvidence?
     }
     /// Messages received while `startResponsePending`, in arrival order, in memory only. After `confirmStart` has
     /// journaled the confirmation they are replayed through `receive`. A write error, STOP, disconnect or the end of
@@ -1491,7 +1491,7 @@ final class SyncEngine {
         fail(reason)
     }
 
-    private func receive(_ event: KeeperRadioEvent, heldWindowEvidence: WindowEvidence? = nil) {
+    private func receive(_ event: KeeperRadioEvent, heldEvidence: EnvelopeEvidence? = nil) {
         guard phase != .idle else { return }
         let releasing = holdRelease != nil && !replayingHeldTraffic
         if releasing, case .disconnected = event {
@@ -1549,14 +1549,14 @@ final class SyncEngine {
                 if rejected == nil, let reason = batch?.rejection {
                     // A held message's rejection was reported when it arrived (`examineEarly`).
                     if !(replayingHeldTraffic && anomalyReported) { storageAnomaly(reason) }
-                    if heldWindowEvidence == nil, freeing == nil, makeFreeing != nil {
+                    if heldEvidence == nil, freeing == nil, makeFreeing != nil {
                         preserveUnexpected(data, index: 0, detail: reason)
                     }
                 }
-                if let heldWindowEvidence {
+                if let heldEvidence {
                     // The evidence decision belongs to arrival. A coordinator installed while START was pending
                     // can apply the lock, but it has never seen the original envelope.
-                    preserveUnexpected(data, index: heldWindowEvidence.index, detail: heldWindowEvidence.detail)
+                    preserveUnexpected(data, index: heldEvidence.index, detail: heldEvidence.detail)
                 } else if !anomalyReported, let window = progress?.window,
                    let outside = FlashPage.storageBufferPrefix(in: data).buffers.lazy.compactMap({ try? FlashPage.trialIndex(of: $0) })
                        .first(where: { isOutside($0, window) }) {
@@ -1960,16 +1960,15 @@ final class SyncEngine {
         if earlyProbe != nil {
             let rejected = earlyProbe?.rejection
             earlyProbe?.receive(data)
-            if rejected == nil, let reason = earlyProbe?.rejection { storageAnomaly(reason) }
+            if rejected == nil, let reason = earlyProbe?.rejection {
+                reportHeldAnomaly(reason, evidenceIndex: 0, heldAt: heldIndex)
+            }
         }
         let buffers = FlashPage.storageBufferPrefix(in: data).buffers
         if !anomalyReported, let window = progress?.window,
            let outside = buffers.lazy.compactMap({ try? FlashPage.trialIndex(of: $0) }).first(where: { isOutside($0, window) }) {
             let detail = "Page \(outside) outside \(window.oldest)–\(window.newest), session \(window.session), on \(recorder)."
-            if freeing == nil, makeFreeing != nil {
-                earlyTraffic[heldIndex].windowEvidence = WindowEvidence(index: outside, detail: detail)
-            }
-            storageAnomaly(detail)
+            reportHeldAnomaly(detail, evidenceIndex: outside, heldAt: heldIndex)
         }
         guard let library, let record = journal.active, let device = record.peripheral else { return }
         work.submit({ buffers.lazy.compactMap { library.examine($0, device: device) }.first }) { [weak self] result in
@@ -1980,6 +1979,13 @@ final class SyncEngine {
             default: break
             }
         }
+    }
+
+    private func reportHeldAnomaly(_ detail: String, evidenceIndex: UInt32, heldAt heldIndex: Int) {
+        if freeing == nil, makeFreeing != nil {
+            earlyTraffic[heldIndex].evidence = EnvelopeEvidence(index: evidenceIndex, detail: detail)
+        }
+        storageAnomaly(detail)
     }
 
     /// The GATT write response for START succeeded. A write error arrives as `.failed` instead and leaves the batch
@@ -2019,7 +2025,7 @@ final class SyncEngine {
                 break
             }
             replayingHeldTraffic = true
-            receive(traffic.event, heldWindowEvidence: traffic.windowEvidence)
+            receive(traffic.event, heldEvidence: traffic.evidence)
             replayingHeldTraffic = false
         }
         // The hold stays until the replayed messages' archive results are durable: archive work runs in order, so this

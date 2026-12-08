@@ -6530,46 +6530,54 @@ final class StorageSyncIntegrationTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(library.state, .faulted(.integrity), "confirmed ingestion still reports the corrupt primary")
     }
 
-    func testEarlyOutOfWindowEnvelopeIsPreservedOnReplayWithoutCoordinator() async throws {
-        for coordinatorRecovers in [false, true] {
-            let h = try Harness()
-            defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
-            h.engine.makeFreeing = { _, _ in throw CocoaError(.fileReadCorruptFile) }
-            h.engine.setStorageForeground(true)
-            h.engine.setProtectedDataAvailable(true)
-            let delivery = notification([archivePage(5)])
-            let file = "unverified/5-\(KeeperArchive.hash(delivery)).page"
-
-            h.radio.startResponse = .held
-            startSync(h, oldest: 33, newest: 100)
-            h.radio.send(.payload(delivery))
-            let reason = try XCTUnwrap(h.engine.journal.storageLockPending)
-            XCTAssertTrue(reason.contains("Page 5 outside 33–100"), reason)
-            let incident = try XCTUnwrap(h.engine.journal.storageLockIncident)
-            XCTAssertNil(h.engine.journal.active?.startConfirmed)
-
-            if coordinatorRecovers {
-                h.engine.makeFreeing = { library, notify in
-                    try KeeperFreeing(archive: library.archive, verifyAudio: { _ in false }, prepareBackup: {}, notify: notify)
-                }
+    func testHeldAnomalyEnvelopeIsPreservedOnReplayWithoutCoordinator() async throws {
+        let page = archivePage(5)
+        let wrongSession = scalar(2, 9) + page.dropFirst(2)
+        let anomalies = [
+            (page: page, evidenceIndex: 5, reason: "Page 5 outside 33–100"),
+            (page: wrongSession, evidenceIndex: 0, reason: "Unexpected page 5, session 9"),
+        ]
+        for anomaly in anomalies {
+            for coordinatorRecovers in [false, true] {
+                let h = try Harness()
+                defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+                h.engine.makeFreeing = { _, _ in throw CocoaError(.fileReadCorruptFile) }
+                h.engine.setStorageForeground(true)
                 h.engine.setProtectedDataAvailable(true)
-                XCTAssertNil(h.engine.journal.storageLockPending, "the coordinator applied the deferred lock")
-                assertLocked(h, reason)
-                XCTAssertEqual(lockReasons(h).count, 1)
-            }
-            XCTAssertTrue(evidence(h).isEmpty, "evidence cannot be written before START confirmation")
+                let delivery = notification([anomaly.page])
+                let file = "unverified/\(anomaly.evidenceIndex)-\(KeeperArchive.hash(delivery)).page"
 
-            h.radio.respondToStart(.success)
-            XCTAssertTrue(h.engine.library?.storageEntries.contains { $0.index == 5 } == true)
-            XCTAssertEqual(evidence(h).filter { $0.hasPrefix("unverified/") }, [file])
-            XCTAssertEqual(try Data(contentsOf: h.archiveRoot.appending(path: file)), delivery)
-            if coordinatorRecovers {
-                XCTAssertNil(h.engine.journal.storageLockPending)
-                assertLocked(h, reason)
-                XCTAssertEqual(lockReasons(h).count, 1, "replay did not report a second lock")
-            } else {
-                XCTAssertEqual(h.engine.journal.storageLockPending, reason)
-                XCTAssertEqual(h.engine.journal.storageLockIncident, incident, "replay did not raise another incident")
+                h.radio.startResponse = .held
+                startSync(h, oldest: 33, newest: 100)
+                h.radio.send(.payload(delivery))
+                let reason = try XCTUnwrap(h.engine.journal.storageLockPending)
+                XCTAssertTrue(reason.contains(anomaly.reason), reason)
+                let incident = try XCTUnwrap(h.engine.journal.storageLockIncident)
+                XCTAssertNil(h.engine.journal.active?.startConfirmed)
+
+                if coordinatorRecovers {
+                    h.engine.makeFreeing = { library, notify in
+                        try KeeperFreeing(archive: library.archive, verifyAudio: { _ in false }, prepareBackup: {}, notify: notify)
+                    }
+                    h.engine.setProtectedDataAvailable(true)
+                    XCTAssertNil(h.engine.journal.storageLockPending, "the coordinator applied the deferred lock")
+                    assertLocked(h, reason)
+                    XCTAssertEqual(lockReasons(h).count, 1)
+                }
+                XCTAssertTrue(evidence(h).isEmpty, "evidence cannot be written before START confirmation")
+
+                h.radio.respondToStart(.success)
+                XCTAssertTrue(h.engine.library?.storageEntries.contains { $0.index == 5 } == true)
+                XCTAssertEqual(evidence(h).filter { $0.hasPrefix("unverified/") }, [file])
+                XCTAssertEqual(try Data(contentsOf: h.archiveRoot.appending(path: file)), delivery)
+                if coordinatorRecovers {
+                    XCTAssertNil(h.engine.journal.storageLockPending)
+                    assertLocked(h, reason)
+                    XCTAssertEqual(lockReasons(h).count, 1, "replay did not report a second lock")
+                } else {
+                    XCTAssertEqual(h.engine.journal.storageLockPending, reason)
+                    XCTAssertEqual(h.engine.journal.storageLockIncident, incident, "replay did not raise another incident")
+                }
             }
         }
     }
