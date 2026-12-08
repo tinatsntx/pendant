@@ -6495,6 +6495,164 @@ final class StorageSyncIntegrationTests: XCTestCase, @unchecked Sendable {
         }
     }
 
+    // MARK: PR #30 eighteenth review: journal damage that still decodes fails closed for storage freeing
+
+    /// A qualified recorder with automatic freeing on, its journal replaced by `damage` of `journal` (as JSON), then
+    /// reopened. Returns the reopened fixture once any pending lock is recorded, and the review count before.
+    private func reopenDamaged(_ name: String, _ journal: (SyncJournal) -> SyncJournal,
+                               _ damage: (inout [String: Any]) -> Void) async throws -> (StorageSyncFixture, Int) {
+        let root: URL, date: Date, before: Int
+        do {
+            // Scoped, so this process's archive and coordinator are released before the relaunch.
+            let f = try StorageSyncFixture()
+            defer { f.h.close() }
+            let h = f.h
+            try await f.passFirstTrial()
+            h.engine.setAutomaticStorageFreeing(true)
+            try await f.until("\(name): other work finished") { !h.engine.maintainingStorage && h.engine.phase == .idle }
+            XCTAssertTrue(h.engine.storageTrialPassed, name)
+            before = reviewCount(h.root)
+            var object = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder.keeper.encode(journal(h.engine.journal))) as? [String: Any])
+            damage(&object)
+            (root, date) = (h.root, h.clock.date)
+            try JSONSerialization.data(withJSONObject: object).write(to: h.engine.journalURL)
+        }
+        let r = try StorageSyncFixture(root: root, date: date)
+        try await r.until("\(name): launched") {
+            r.h.engine.library != nil && !r.h.engine.maintainingStorage && !r.h.engine.journal.storageLockIsPending
+                && [.idle, .finding].contains(r.h.engine.phase)
+        }
+        // Automatic sync searches at launch; the ordinary sync under test is the owner's own.
+        if r.h.engine.phase != .idle { r.h.engine.cancel() }
+        try await r.until("\(name): idle") { r.h.engine.phase == .idle }
+        return (r, before)
+    }
+
+    /// An ordinary sync after reopening: it captures as usual and sends no storage-free command.
+    private func assertOrdinarySyncCaptures(_ r: StorageSyncFixture, _ name: String) async throws {
+        let h = r.h
+        h.engine.syncNow()
+        r.connect()
+        r.reply(oldest: 33)
+        r.deliverAndStop(oldest: 33)
+        try await r.until("\(name): the sync finished") { h.engine.phase == .idle }
+        XCTAssertEqual(h.engine.lastOutcome?.result, .complete, "\(name): captured")
+        XCTAssertEqual(r.writes, [], "\(name): no storage-free command")
+    }
+
+    /// Codex P1 (eighteenth review): Keeper journals a lock and its incident, then ends before revoking the permit, and
+    /// a bit flip changes one lock key's case (or the reason is missing outright). The JSON still decodes. Either
+    /// surviving field keeps the lock: after
+    /// reopening, the recorder is not qualified, the lock is recorded (under the surviving incident when it is the
+    /// one left) and an ordinary sync captures and frees nothing.
+    func testJournalLockMissingOneFieldStillLocks() async throws {
+        for (flipped, dropped) in [("storageLockPending", false), ("storageLockIncident", false), ("storageLockPending", true)] {
+            let name = "\(flipped) \(dropped ? "missing" : "case-flipped")"
+            let incident = UUID()
+            let (r, before) = try await reopenDamaged(name, { journal in
+                var locked = journal
+                locked.storageLockPending = "Synthetic lock journaled before the process ended"
+                locked.storageLockIncident = incident
+                return locked
+            }, { object in
+                let value = object.removeValue(forKey: flipped)
+                // Missing outright leaves no unknown key: only the surviving incident shows the lock.
+                if !dropped { object[flipped.prefix(1).uppercased() + flipped.dropFirst()] = value }
+            })
+            defer { r.h.close(); try? FileManager.default.removeItem(at: r.h.root) }
+            let h = r.h
+            XCTAssertFalse(h.engine.storageTrialPassed, "\(name): not qualified after reopening")
+            XCTAssertFalse(FileManager.default.fileExists(atPath: permit(h).path), "\(name): the permit is revoked")
+            XCTAssertEqual(reviewCount(h.root), before + 1, "\(name): recorded once")
+            if flipped == "storageLockPending" {
+                let review = h.archiveRoot.appending(path: "storage-freeing/review-\(incident.uuidString).json")
+                XCTAssertTrue(FileManager.default.fileExists(atPath: review.path), "\(name): under the surviving incident")
+            } else {
+                assertLocked(h, "Synthetic lock journaled before the process ended", name)
+            }
+            try await assertOrdinarySyncCaptures(r, name)
+        }
+    }
+
+    /// Eighteenth review: a key no build wrote, at the top level or in the active record, may be a lock or hold field
+    /// whose name was damaged. A lock is recorded and the recorder is no longer qualified; ordinary capture goes on.
+    func testUnrecognisedJournalKeyLocksAndCaptureGoesOn() async throws {
+        for place in ["top level", "active record"] {
+            let name = "unknown key at the \(place)"
+            let (r, before) = try await reopenDamaged(name, { journal in
+                var next = journal
+                if place == "active record" {
+                    let window = SyncWindow(oldest: 33, newest: 100, session: 3, freePages: 956, totalPages: 1024)
+                    var record = SyncRecord(id: UUID(), peripheral: device, window: window, started: .distantPast, batchMayBeActive: false)
+                    record.startConfirmed = true
+                    record.verified = true
+                    next.active = record
+                }
+                return next
+            }, { object in
+                if place == "top level" { object["storageLockPendinG"] = "flipped" } else {
+                    var active = object["active"] as? [String: Any] ?? [:]
+                    active["holdLockeD"] = false
+                    object["active"] = active
+                }
+            })
+            defer { r.h.close(); try? FileManager.default.removeItem(at: r.h.root) }
+            let h = r.h
+            XCTAssertNil(h.engine.journal.active, "\(name): a stopped record is retired as usual")
+            XCTAssertFalse(h.engine.storageTrialPassed, "\(name): not qualified after reopening")
+            XCTAssertEqual(reviewCount(h.root), before + 1, "\(name): recorded once")
+            assertLocked(h, "does not recognise", name)
+            try await assertOrdinarySyncCaptures(r, name)
+        }
+    }
+
+    /// Eighteenth review: journals without damage raise no lock. A journal in `main`'s format (only its six keys), one
+    /// written as this build and earlier rounds write it, and one with a stopped, verified record each load and keep
+    /// the recorder qualified.
+    func testJournalsWithoutDamageLoadWithoutALock() async throws {
+        for format in ["main", "this build", "verified stopped record"] {
+            let (r, before) = try await reopenDamaged(format, { journal in
+                var next = journal
+                if format == "verified stopped record" {
+                    let window = SyncWindow(oldest: 33, newest: 100, session: 3, freePages: 956, totalPages: 1024)
+                    var record = SyncRecord(id: UUID(), peripheral: device, window: window, started: .distantPast, batchMayBeActive: false)
+                    record.startConfirmed = true
+                    record.verified = true
+                    next.active = record
+                }
+                return next
+            }, { object in
+                if format == "main" { object = object.filter { ["version", "pendant", "active", "history", "events", "outstanding"].contains($0.key) } }
+            })
+            defer { r.h.close(); try? FileManager.default.removeItem(at: r.h.root) }
+            let h = r.h
+            XCTAssertNil(h.engine.journal.active, format)
+            XCTAssertTrue(h.engine.storageTrialPassed, "\(format): still qualified")
+            XCTAssertEqual(reviewCount(h.root), before, "\(format): no lock")
+            XCTAssertTrue(FileManager.default.fileExists(atPath: permit(h).path), format)
+        }
+    }
+
+    /// Eighteenth review: the known keys are exactly what a fully populated journal encodes, so a field added later
+    /// without its key fails closed in this test rather than in an owner's journal.
+    func testJournalFieldKeysMatchTheEncoding() async throws {
+        var journal = SyncJournal()
+        journal.pendant = RememberedPendant(id: device, name: "Synthetic")
+        let window = SyncWindow(oldest: 1, newest: 2, session: 3, freePages: 4, totalPages: 6)
+        var record = SyncRecord(id: UUID(), peripheral: device, window: window, started: .distantPast, batchMayBeActive: true)
+        record.startConfirmed = true
+        record.verified = true
+        record.holdLocked = true
+        journal.active = record
+        journal.outstanding = []
+        journal.storageLockPending = "Synthetic"
+        journal.storageLockIncident = UUID()
+        let object = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder.keeper.encode(journal)) as? [String: Any])
+        XCTAssertEqual(Set(object.keys), SyncJournal.fieldKeys)
+        XCTAssertEqual(Set((object["active"] as? [String: Any] ?? [:]).keys), SyncRecord.fieldKeys)
+        XCTAssertEqual(SyncJournalStore.unrecognisedKeys(in: try JSONEncoder.keeper.encode(journal)), [])
+    }
+
     /// Gemini Low 1 (sixteenth review): the tap kept during an export is spent once the record it waited for is
     /// retired, even when its attempt ends at once (Bluetooth unavailable). A later export starts nothing.
     func testKeptTapIsSpentWhenItsAttemptEndsAtOnce() async throws {

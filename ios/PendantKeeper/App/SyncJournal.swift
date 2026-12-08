@@ -137,6 +137,12 @@ struct SyncRecord: Codable, Equatable {
     var holdLocked: Bool?
 
     var held: Bool { verified != true }
+
+    /// The key of every field any build has written. Each one this PR added is optional and fails toward holding when
+    /// it is lost: no `startConfirmed` persists nothing, no `verified` is held and no `holdLocked` locks again.
+    static let fieldKeys: Set<String> = [
+        "id", "peripheral", "window", "started", "batchMayBeActive", "startConfirmed", "verified", "holdLocked",
+    ]
 }
 
 struct SyncOutcome: Codable, Equatable, Identifiable {
@@ -205,6 +211,18 @@ struct SyncJournal: Codable, Equatable {
 
     static let historyLimit = 200
     static let eventLimit = 2_000
+
+    /// The key of every field any build has written (`main`'s are the first six). No field was ever renamed or removed,
+    /// so no other key is tolerated.
+    static let fieldKeys: Set<String> = [
+        "version", "pendant", "active", "history", "events", "outstanding", "storageLockPending", "storageLockIncident",
+    ]
+
+    /// The reason recorded for a lock whose incident survived without its reason.
+    static let incompleteLockReason = "Recovered: the sync journal's storage-freeing lock record was incomplete."
+
+    /// Either lock field means a lock is pending: a damaged journal may keep only one of them.
+    var storageLockIsPending: Bool { storageLockPending != nil || storageLockIncident != nil }
 
     var hasValidWindows: Bool {
         let windows = history.compactMap(\.window) + (active?.window.map { [$0] } ?? [])
@@ -290,6 +308,8 @@ final class SyncJournalStore {
             return journal
         }
         if var decoded = try? JSONDecoder.keeper.decode(SyncJournal.self, from: bytes), decoded.hasValidWindows {
+            // Damage that still decodes fails closed for storage freeing; capture goes on.
+            Self.lockIfDamaged(&decoded, bytes)
             // Older history recorded counts only. Keep every uncertain index outstanding
             // until archive verification can replace the provisional ranges.
             var migrated = false
@@ -331,6 +351,33 @@ final class SyncJournalStore {
                                         detail: copy.lastPathComponent, date: now()))
         try commit(replacement)
         return journal
+    }
+
+    /// A journal that decodes can still be damaged, such as a bit flip in a key: the decoder skips a key it does not
+    /// know, so the field it named reads as absent. A key no build wrote, at the top level or in the active record
+    /// (where the lock and hold fields live), or a lock incident without its reason, makes a storage-freeing lock
+    /// pending. It keeps any surviving incident, blocks trials, freeing and reconciliation, and is applied like any
+    /// other lock (the permit revoked and a review record written); ordinary capture is unaffected. A wrong type or a
+    /// lost required field does not decode at all, and the journal is preserved and replaced by a held record.
+    static func lockIfDamaged(_ journal: inout SyncJournal, _ bytes: Data) {
+        guard journal.storageLockPending == nil else { return }
+        let unknown = unrecognisedKeys(in: bytes)
+        if !unknown.isEmpty {
+            journal.storageLockPending = boundedReason("Recovered: the sync journal had fields \(KeeperAppName.display) "
+                + "does not recognise (\(unknown.joined(separator: ", "))), so a storage-freeing safeguard may have been lost.")
+        } else if journal.storageLockIncident != nil {
+            journal.storageLockPending = SyncJournal.incompleteLockReason
+        }
+    }
+
+    /// Keys at the top level, or in the active record, that no build wrote.
+    static func unrecognisedKeys(in bytes: Data) -> [String] {
+        guard let top = (try? JSONSerialization.jsonObject(with: bytes)) as? [String: Any] else { return ["(unreadable)"] }
+        var unknown = top.keys.filter { !SyncJournal.fieldKeys.contains($0) }
+        if let active = top["active"] as? [String: Any] {
+            unknown += active.keys.filter { !SyncRecord.fieldKeys.contains($0) }.map { "active." + $0 }
+        }
+        return unknown.sorted()
     }
 
     func remember(_ pendant: RememberedPendant) throws {
@@ -392,7 +439,7 @@ final class SyncJournalStore {
         record.holdLocked = true
         var next = journal
         next.active = record
-        if journal.storageLockPending == nil {
+        if !journal.storageLockIsPending {
             next.storageLockPending = Self.boundedReason(reason)
             // The record names the incident, as when the same lock was kept only in memory before.
             next.storageLockIncident = id
@@ -402,7 +449,7 @@ final class SyncJournalStore {
 
     /// A storage-freeing lock that no coordinator could record yet.
     func deferStorageLock(_ reason: String, incident: UUID = UUID()) throws {
-        guard journal.storageLockPending == nil else { return }
+        guard !journal.storageLockIsPending else { return }
         var next = journal
         next.storageLockPending = Self.boundedReason(reason)
         next.storageLockIncident = incident
@@ -440,7 +487,7 @@ final class SyncJournalStore {
 
     /// Only after a coordinator recorded the lock durably.
     func clearStorageLock() throws {
-        guard journal.storageLockPending != nil else { return }
+        guard journal.storageLockIsPending else { return }
         var next = journal
         next.storageLockPending = nil
         next.storageLockIncident = nil

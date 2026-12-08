@@ -1198,7 +1198,7 @@ final class SyncEngine {
 
     /// A storage-freeing lock is waiting: in the journal for a coordinator to record, or only in memory. Nothing frees
     /// storage until it is recorded.
-    private var storageLockOutstanding: Bool { journal.storageLockPending != nil || unappliedStorageLock != nil }
+    private var storageLockOutstanding: Bool { journal.storageLockIsPending || unappliedStorageLock != nil }
 
     /// A lock kept only in memory is made durable: recorded by a coordinator, written to the journal or, failing both,
     /// the owner permit removed. Throws, keeping it in memory, when none of these worked.
@@ -1223,7 +1223,9 @@ final class SyncEngine {
     /// that removal is what a retry repeats, and the failure is reported like any other journal write's.
     private func enforcePendingStorageLock() throws {
         try persistUnappliedStorageLock()
-        guard let reason = journal.storageLockPending else { return }
+        // Either field: a damaged journal may keep the incident without its reason.
+        guard journal.storageLockIsPending else { return }
+        let reason = journal.storageLockPending ?? SyncJournal.incompleteLockReason
         var unrecorded: Error?
         if let freeing {
             do { try freeing.reportAnomaly(reason, incident: store.storageLockIncidentForReport()) } catch { unrecorded = error }
