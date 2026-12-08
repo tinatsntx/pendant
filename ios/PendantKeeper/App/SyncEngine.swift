@@ -253,6 +253,9 @@ final class SyncEngine {
     private var earlyTrafficBytes = 0
     /// True only while `confirmStart` replays `earlyTraffic`. Every held fragment error was already reported.
     private var replayingHeldTraffic = false
+    /// The held messages examined on arrival (`examineEarly`) by the batch's rules, on a copy of the batch: among them,
+    /// two held copies of one page that differ.
+    private var earlyProbe: StorageFreeingBatch?
     /// The confirmed batch whose hold this process may still release (`verifyHeld`): its START was confirmed while
     /// messages were held or multipart messages were unfinished (`awaiting`, their group indices). The release is
     /// queued behind the archive results once the replay is done and none of those messages is still unfinished, on
@@ -1507,6 +1510,8 @@ final class SyncEngine {
                 return
             case let .payload(bytes):
                 holdEarly(event, size: bytes.count)
+                // Examined now, as `main` examines every delivery on arrival; only persisting waits.
+                if startResponsePending { examineEarly(bytes) }
                 return
             default: break
             }
@@ -1532,7 +1537,8 @@ final class SyncEngine {
                 let rejected = batch?.rejection
                 batch?.receive(data)
                 if rejected == nil, let reason = batch?.rejection {
-                    storageAnomaly(reason)
+                    // A held message's rejection was reported when it arrived (`examineEarly`).
+                    if !(replayingHeldTraffic && anomalyReported) { storageAnomaly(reason) }
                     if freeing == nil, makeFreeing != nil { preserveUnexpected(data, index: 0, detail: reason) }
                 }
                 if !anomalyReported, let window = progress?.window,
@@ -1924,6 +1930,36 @@ final class SyncEngine {
         earlyTraffic = []
         earlyTrafficBytes = 0
         earlyNotifications = (0, 0)
+        earlyProbe = nil
+    }
+
+    /// A message held before its START is confirmed is not persisted until then, but it is examined on arrival, exactly
+    /// where `main` examines every delivery: the batch's rejection rule (on a copy of the batch, so the replay still
+    /// receives it), the batch window, and the archive (read only, on the archive queue, as a capture would be).
+    /// A detected anomaly revokes the permit on disk immediately. While an archive comparison is still queued,
+    /// the journal hold keeps the batch unverified.
+    private func examineEarly(_ data: Data) {
+        let recorder = target?.uuidString ?? "?"
+        if earlyProbe == nil { earlyProbe = batch }
+        if earlyProbe != nil {
+            let rejected = earlyProbe?.rejection
+            earlyProbe?.receive(data)
+            if rejected == nil, let reason = earlyProbe?.rejection { storageAnomaly(reason) }
+        }
+        let buffers = FlashPage.storageBufferPrefix(in: data).buffers
+        if !anomalyReported, let window = progress?.window,
+           let outside = buffers.lazy.compactMap({ try? FlashPage.trialIndex(of: $0) }).first(where: { isOutside($0, window) }) {
+            storageAnomaly("Page \(outside) outside \(window.oldest)–\(window.newest), session \(window.session), on \(recorder).")
+        }
+        guard let library, let record = journal.active, let device = record.peripheral else { return }
+        work.submit({ buffers.lazy.compactMap { library.examine($0, device: device) }.first }) { [weak self] result in
+            guard let self, self.journal.active?.id == record.id, !self.anomalyReported, case let .success(found?) = result else { return }
+            switch found {
+            case let .conflict(index): self.storageAnomaly("Conflicting archived bytes for page \(index) on \(recorder).")
+            case let .unverified(index): self.storageAnomaly("Unverified page \(index.map(String.init) ?? "?") on \(recorder).")
+            default: break
+            }
+        }
     }
 
     /// The GATT write response for START succeeded. A write error arrives as `.failed` instead and leaves the batch

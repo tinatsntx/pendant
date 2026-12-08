@@ -5013,10 +5013,9 @@ final class StorageSyncIntegrationTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(f.writes, [32])
     }
 
-    /// Sixth review, Codex 2: the process ends while a START is unconfirmed, here with a conflicting page completed in
-    /// memory (or with nothing at all). The record is still held, so the next launch locks storage freeing before
-    /// anything touches the record: the permit is revoked at once, and the coordinator records the lock (after unlock,
-    /// for a locked relaunch). Cleanup then finishes normally, and no later sync sends a storage-free command.
+    /// If a process ends before START is confirmed, detected conflicts have already revoked the permit. With no traffic,
+    /// the saved hold still revokes the permit at launch. Cleanup finishes normally in either case, even if the
+    /// coordinator has to wait for unlock, and no later sync sends a storage-free command.
     func testProcessDeathBeforeStartConfirmationLocksAtRelaunch() async throws {
         for traffic in ["conflicting page held complete", "nothing held", "locked relaunch"] {
             let (root, date): (URL, Date)
@@ -5037,7 +5036,13 @@ final class StorageSyncIntegrationTests: XCTestCase, @unchecked Sendable {
                 }
                 XCTAssertEqual(h.radio.unfinishedMessages, [], traffic)
                 XCTAssertEqual(h.engine.journal.active?.held, true, traffic)
-                XCTAssertTrue(lockReasons(h).isEmpty, "\(traffic): nothing reported before the process ends")
+                let conflictArrived = traffic != "nothing held"
+                XCTAssertEqual(FileManager.default.fileExists(atPath: permit(h).path), !conflictArrived, traffic)
+                if conflictArrived {
+                    assertLocked(h, "Conflicting archived bytes for page 33", traffic)
+                } else {
+                    XCTAssertTrue(lockReasons(h).isEmpty, "the launch hold must revoke the permit")
+                }
                 (root, date) = (h.root, h.clock.date)
             }
             defer { try? FileManager.default.removeItem(at: root) }
@@ -5654,7 +5659,8 @@ final class StorageSyncIntegrationTests: XCTestCase, @unchecked Sendable {
     /// fails, the record is retired anyway, since its lock is durable in the journal; the lock stays pending and
     /// storage freeing blocked until the coordinator installed when the archive opens records it.
     func testStoppedRecordWithAPendingLockIsRetiredWithFreeingBlocked() async throws {
-        let (crash, date) = try await sweepBatch(holding: notification([archivePage(33), archivePage(33, fill: 0xEE)]))
+        // Start with a clean held page so the fixture still has its permit when the failed revoker runs.
+        let (crash, date) = try await sweepBatch(holding: notification([archivePage(33)]))
         defer { crash.removeCopies() }
         let source = try XCTUnwrap(crash.points.first { $0.label.contains("gate set, START confirmed, held") })
         let support = source.root.appending(path: "Support")
@@ -6495,6 +6501,135 @@ final class StorageSyncIntegrationTests: XCTestCase, @unchecked Sendable {
         }
     }
 
+    // MARK: PR #30 nineteenth review: an anomaly locks on arrival, as on main
+
+    /// Nineteenth review (`main` parity): every delivery `main` examines on arrival is examined on arrival here too, even
+    /// while it is held before its START is confirmed. An anomaly revokes the permit on disk and locks storage freeing
+    /// before the next radio step, whatever any later journal write says. The replay after START is confirmed does not
+    /// report it again.
+    func testHeldAnomalyRevokesThePermitBeforeTheNextRadioStep() async throws {
+        var wrongSession = scalar(2, 9)
+        wrongSession.append(archivePage(40).dropFirst(2)) // `archivePage` starts with session 3, two bytes.
+        var unverified = realPage(40, session: 3, boundary: 9)
+        unverified[unverified.count - 1] = 2
+        for site in ["conflicting page", "unverified page", "page below the window", "wrong-session page",
+                     "two held copies that differ", "invalid fragment"] {
+            let f = try await qualifiedAutomatic()
+            defer { f.h.close(); try? FileManager.default.removeItem(at: f.h.root) }
+            let h = f.h
+            h.clock.date += 601
+            h.radio.startResponse = .held
+            h.engine.syncNow()
+            f.connect()
+            f.reply(oldest: 33, newest: site == "two held copies that differ" ? 105 : nil)
+            XCTAssertEqual(h.engine.phase, .receiving, site)
+            XCTAssertNil(h.engine.journal.active?.startConfirmed, "\(site): START unconfirmed")
+            XCTAssertTrue(FileManager.default.fileExists(atPath: permit(h).path), site)
+            switch site {
+            case "conflicting page": h.radio.send(.payload(notification([archivePage(33, fill: 0xEE)])))
+            case "unverified page": h.radio.send(.payload(notification([unverified])))
+            case "page below the window": h.radio.send(.payload(notification([archivePage(5)])))
+            case "wrong-session page": h.radio.send(.payload(notification([wrongSession])))
+            case "two held copies that differ":
+                h.radio.send(.payload(notification([archivePage(102)])))
+                XCTAssertTrue(FileManager.default.fileExists(atPath: permit(h).path), "\(site): one copy alone is no anomaly")
+                h.radio.send(.payload(notification([archivePage(102, fill: 0xEE)])))
+            default: h.radio.notify(malformedFragment())
+            }
+            XCTAssertFalse(FileManager.default.fileExists(atPath: permit(h).path), "\(site): revoked on arrival")
+            XCTAssertFalse(h.engine.storageTrialPassed, site)
+            XCTAssertNil(h.engine.journal.active?.startConfirmed, "\(site): before any later radio step")
+            // The replay once START is confirmed reports nothing again.
+            let reviews = reviewCount(h.root)
+            h.radio.respondToStart(.success)
+            XCTAssertEqual(h.engine.journal.active?.startConfirmed, true, site)
+            XCTAssertEqual(reviewCount(h.root), reviews, "\(site): reported once")
+            finishStop(f, newest: site == "two held copies that differ" ? 105 : nil)
+            try await f.until("\(site): idle") { h.engine.phase == .idle }
+        }
+    }
+
+    /// Cancels the attempt and answers its STOP with the OFF status, so it ends.
+    private func finishStop(_ f: StorageSyncFixture, newest: UInt32? = nil) {
+        f.h.engine.cancel()
+        guard f.h.engine.phase == .stopping else { return }
+        f.h.radio.send(.wrote(.stopBatch))
+        f.reply(oldest: 33, newest: newest)
+    }
+
+    /// Relaunches a copy of a process's files, as after a crash, once it has settled.
+    private func relaunch(_ root: URL, date: Date, _ name: String) async throws -> StorageSyncFixture {
+        let r = try StorageSyncFixture(root: root, date: date)
+        try await r.until("\(name): launched") {
+            r.h.engine.library != nil && !r.h.engine.maintainingStorage && [.idle, .finding].contains(r.h.engine.phase)
+        }
+        if r.h.engine.phase != .idle { r.h.engine.cancel() }
+        try await r.until("\(name): idle") { r.h.engine.phase == .idle }
+        return r
+    }
+
+    /// Codex P1s (nineteenth review): a conflicting page 33 arrives before START is confirmed, and the process ends. The
+    /// copy of its journal then loses the record that held the batch (`active` removed), or keeps only recognised keys
+    /// that wrongly release it (`startConfirmed` renamed to `verified` or `holdLocked` in a snapshot taken after START was
+    /// confirmed, before the replay), or is an older journal that kept `holdLocked` without its lock. As on `main`, the
+    /// permit was revoked when the conflict arrived, so each relaunch finds the recorder not qualified, and nothing is
+    /// freed.
+    func testConflictBeforeACrashLocksWhateverTheJournalSays() async throws {
+        for damage in ["active removed", "startConfirmed renamed to verified", "startConfirmed renamed to holdLocked",
+                       "older journal: holdLocked without its lock"] {
+            let f = try await qualifiedAutomatic()
+            defer { f.h.close(); try? FileManager.default.removeItem(at: f.h.root) }
+            let h = f.h
+            var snapshot: URL?
+            defer { snapshot.map { try? FileManager.default.removeItem(at: $0) } }
+            let afterConfirmation = damage.hasPrefix("startConfirmed")
+            h.store.afterCommit = { journal in
+                guard afterConfirmation, snapshot == nil, journal.active?.startConfirmed == true else { return }
+                snapshot = try? self.copyOf(h.root, "confirmed")
+            }
+            h.clock.date += 601
+            h.radio.startResponse = .held
+            h.engine.syncNow()
+            f.connect()
+            f.reply(oldest: 33)
+            h.radio.send(.payload(notification([archivePage(33, fill: 0xEE)])))
+            if afterConfirmation { h.radio.respondToStart(.success) } else { snapshot = try copyOf(h.root, "held") }
+            let copy = try XCTUnwrap(snapshot, damage)
+            let url = copy.appending(path: "Support/sync-journal.json")
+            var object = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
+            var active = object["active"] as? [String: Any] ?? [:]
+            switch damage {
+            case "active removed": object.removeValue(forKey: "active")
+            case "older journal: holdLocked without its lock":
+                active["holdLocked"] = true
+                object["active"] = active
+                object.removeValue(forKey: "storageLockPending")
+                object.removeValue(forKey: "storageLockIncident")
+            default:
+                let value = active.removeValue(forKey: "startConfirmed")
+                active[damage.hasSuffix("verified") ? "verified" : "holdLocked"] = value
+                object["active"] = active
+            }
+            XCTAssertEqual(SyncJournalStore.unrecognisedKeys(in: try JSONSerialization.data(withJSONObject: object)), [],
+                           "\(damage): only recognised keys")
+            try JSONSerialization.data(withJSONObject: object).write(to: url)
+            let r = try await relaunch(copy, date: h.clock.date, damage)
+            defer { r.h.close() }
+            XCTAssertFalse(r.h.engine.storageTrialPassed, "\(damage): not qualified after relaunch")
+            XCTAssertFalse(FileManager.default.fileExists(atPath: permit(r.h).path), "\(damage): no permit")
+            if damage == "active removed" {
+                r.h.engine.syncNow()
+                r.connect()
+                r.reply(oldest: 33)
+                r.deliverAndStop(oldest: 33)
+                try await r.until("\(damage): the sync finished") { r.h.engine.phase == .idle }
+                XCTAssertEqual(r.writes, [], "\(damage): no storage-free command")
+            }
+            finishStop(f)
+            try await f.until("\(damage): idle") { h.engine.phase == .idle }
+        }
+    }
+
     // MARK: PR #30 eighteenth review: journal damage that still decodes fails closed for storage freeing
 
     /// A qualified recorder with automatic freeing on, its journal replaced by `damage` of `journal` (as JSON), then
@@ -7144,9 +7279,9 @@ final class StorageSyncIntegrationTests: XCTestCase, @unchecked Sendable {
         print("SWEEP full journal:", table)
     }
 
-    /// The hold waits for the replayed messages' archive results. A held page 33 that differs from the archived copy is
-    /// caught only when its archive result arrives; until then the record stays held, so a process death in between
-    /// still locks at the next launch.
+    /// The incoming page can arrive while the archive queue is busy. Keep the hold through START confirmation while
+    /// the comparison is still queued. As soon as that comparison finds the conflict, revoke the permit. A process
+    /// death before the result still locks at the next launch.
     func testHoldWaitsForTheReplayedPagesArchiveResults() async throws {
         let work = BufferedWork()
         let f = try StorageSyncFixture(work: work)
@@ -7159,8 +7294,9 @@ final class StorageSyncIntegrationTests: XCTestCase, @unchecked Sendable {
         h.engine.syncNow()
         f.connect()
         f.reply(oldest: 33)
-        h.radio.send(.payload(notification([archivePage(33, fill: 0xEE)])))
         work.hold = true
+        h.radio.send(.payload(notification([archivePage(33, fill: 0xEE)])))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: permit(h).path), "the archive comparison is queued")
         h.radio.respondToStart(.success)
         XCTAssertEqual(h.engine.journal.active?.startConfirmed, true)
         XCTAssertTrue(lockReasons(h).isEmpty, "the conflict is not known before its archive result")
@@ -7170,7 +7306,8 @@ final class StorageSyncIntegrationTests: XCTestCase, @unchecked Sendable {
         try FileManager.default.copyItem(at: h.root, to: crash)
         defer { try? FileManager.default.removeItem(at: crash) }
         work.drain()
-        XCTAssertFalse(lockReasons(h).isEmpty, "the archive result is a conflict")
+        assertLocked(h, "Conflicting archived bytes for page 33")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: permit(h).path), "revoked when the comparison found the conflict")
         XCTAssertEqual(h.engine.journal.active?.held, true, "never released after an anomaly")
         let r = try StorageSyncFixture(root: crash, date: h.clock.date)
         defer { r.h.close() }

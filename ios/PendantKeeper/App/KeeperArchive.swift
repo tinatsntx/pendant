@@ -524,6 +524,19 @@ public final class KeeperArchive: @unchecked Sendable {
         return .stored(index, audioSeconds: playable ? Double(page.frames.count) / 50 : 0)
     }
 
+    /// Read only, for a message held before its batch's START is confirmed: the anomaly `ingest` would report for one
+    /// storage buffer (a copy that conflicts with the archived page, or a page that does not verify), with nothing
+    /// written. Run on the archive queue, as `ingest` is. An archived copy that cannot be read is left to `ingest`.
+    func examine(_ bytes: Data, device: UUID) -> IngestResult? {
+        guard let page = Self.validPage(bytes), let index = page.index, let session = page.session else {
+            return .unverified(try? FlashPage.trialIndex(of: bytes))
+        }
+        guard let existing = known[Key(device: device.uuidString, session: session, index: index)],
+              existing.sha256 != Self.hash(bytes),
+              let original = try? archive.verifiedPrimary(existing), Self.validPage(original) != nil else { return nil }
+        return .conflict(index)
+    }
+
     private static func validPage(_ bytes: Data) -> FlashPage? {
         // TrialFiles.fingerprint verifies the flash payload independently of audio decoding.
         let page = FlashPage.trialPage(storageBuffer: bytes)
