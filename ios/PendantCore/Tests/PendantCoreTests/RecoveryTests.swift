@@ -847,6 +847,74 @@ final class RecoveryTests: XCTestCase {
         #endif
     }
 
+    /// Fails each publication a capture makes after its bytes were synced and read back: the route, the primary page,
+    /// the backup page, conflict evidence and an unverified capture. Every failure keeps an exact staged copy of what it
+    /// was publishing. Relaunch keeps it: in place under the capture's fault, in quarantine for a conflict, or as
+    /// pending-write evidence when nothing faulted.
+    func testFailedPublicationKeepsAnExactStagedCopyForRecovery() throws {
+        enum Write: String, CaseIterable { case route, primary, backup, conflict, unverified }
+        for write in Write.allCases {
+            let sandbox = try sandbox()
+            let root = sandbox.appendingPathComponent("primary")
+            let backup = sandbox.appendingPathComponent("backup")
+            try FileManager.default.createDirectory(at: backup, withIntermediateDirectories: true)
+            let initial = try Archive(root: root, backupRoot: backup)
+            try capture(initial, index: 0)
+            initial.close()
+
+            let blocker = PublicationBlocker()
+            blocker.matches = { url in
+                switch write {
+                case .route: return url.pathExtension == "path"
+                case .primary: return url.pathExtension == "page" && url.path.hasPrefix(root.path + "/raw/")
+                case .backup: return url.path.hasPrefix(backup.path + "/")
+                case .conflict: return url.path.hasPrefix(root.path + "/quarantine/")
+                case .unverified: return url.path.hasPrefix(root.path + "/unverified/")
+                }
+            }
+            let archive = try Archive(root: root, backupRoot: backup, local: LocalFiles(beforePublish: blocker.block))
+            switch write {
+            case .conflict:
+                XCTAssertThrowsError(try archive.capture(storageBuffer: synthetic(9), scope: scope(), index: 0,
+                                                         day: "2026-11-17"), write.rawValue)
+            case .unverified:
+                XCTAssertThrowsError(try archive.preserveUnverifiedCapture(synthetic(1), index: 1, conflictingReplay: false),
+                                     write.rawValue)
+            default:
+                XCTAssertThrowsError(try capture(archive, index: 1), write.rawValue)
+            }
+            let target = try XCTUnwrap(blocker.blocked, write.rawValue)
+            let staged = try XCTUnwrap(blocker.staged, write.rawValue)
+            let parent = target.deletingLastPathComponent()
+            let kept = try FileManager.default.contentsOfDirectory(at: parent, includingPropertiesForKeys: nil)
+                .filter { $0.lastPathComponent.hasPrefix(".pending-") }
+            XCTAssertEqual(try kept.map { try Data(contentsOf: $0) }, [staged], "\(write): an exact staged copy is kept")
+            archive.close()
+            try FileManager.default.removeItem(at: target)
+
+            let reopened = try Archive(root: root, backupRoot: backup, decodeVerified: { _, _ in true })
+            defer { reopened.close() }
+            switch write {
+            case .conflict:
+                XCTAssertEqual(reopened.state, .faulted(.conflictingReplay), "the conflict evidence stays in quarantine")
+                XCTAssertEqual(try kept.map { try Data(contentsOf: $0) }, [staged])
+            case .unverified:
+                // No fault: the next open preserves the staged copy as pending-write evidence.
+                XCTAssertEqual(reopened.state, .ready)
+                let saved = try FileManager.default.contentsOfDirectory(at: root.appendingPathComponent("recovery/pending"),
+                                                                        includingPropertiesForKeys: nil)
+                XCTAssertEqual(try saved.map { try Data(contentsOf: $0) }, [staged], "\(write): preserved on relaunch")
+            default:
+                // The failed capture faulted the archive, and the fault holds across relaunch with the staged copy
+                // untouched where it was written, for the owner's recovery.
+                XCTAssertEqual(reopened.state, .faulted(.io), write.rawValue)
+                XCTAssertEqual(try kept.map { try Data(contentsOf: $0) }, [staged], "\(write): kept across relaunch")
+            }
+            XCTAssertEqual(try Data(contentsOf: root.appendingPathComponent("raw/2026-11-17/\(scope().directoryName)/0.page")),
+                           synthetic(0))
+        }
+    }
+
     #if os(Linux)
     private func residentMemoryKB() throws -> Int {
         let raw = try String(contentsOfFile: "/proc/self/status", encoding: .utf8)
@@ -948,6 +1016,22 @@ final class RecoveryTests: XCTestCase {
         }
     }
     #endif
+}
+
+/// Makes one matching publication fail after its temporary file was synced and read back, by occupying the target.
+private final class PublicationBlocker: @unchecked Sendable {
+    var matches: (URL) -> Bool = { _ in false }
+    private(set) var blocked: URL?
+    private(set) var staged: Data?
+
+    func block(_ target: URL) {
+        guard blocked == nil, matches(target) else { return }
+        let parent = target.deletingLastPathComponent()
+        let pending = (try? FileManager.default.contentsOfDirectory(at: parent, includingPropertiesForKeys: nil)) ?? []
+        staged = pending.first { $0.lastPathComponent.hasPrefix(".pending-") }.flatMap { try? Data(contentsOf: $0) }
+        blocked = target
+        FileManager.default.createFile(atPath: target.path, contents: Data("occupied".utf8))
+    }
 }
 
 private final class NoReopenFiles: DurableFiles {

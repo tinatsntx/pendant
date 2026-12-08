@@ -11,6 +11,8 @@ final class KeeperFreeing {
     var needsReconciliation: Bool { core.needsReconciliation }
     var notice: String? { core.notice }
     var hasConfirmedFrees: Bool { core.hasConfirmedFrees }
+    var faulted: Bool { core.faulted }
+    func reopen() throws { try core.reopen() }
 
     init(archive: Archive, verifyAudio: @escaping (FlashPage) -> Bool,
          prepareBackup: @escaping () throws -> Void, notify: @escaping (String) -> Void) throws {
@@ -27,9 +29,10 @@ final class KeeperFreeing {
         try core.setAutomatic(enabled, for: recorder?.uuidString, epoch: KeeperArchive.epoch)
     }
     func reportAnomaly(_ detail: String) throws { try core.reportAnomaly(detail) }
-    /// One durable incident, recorded once however often it is reported (Core's `reportAnomaly(_:incident:)`).
+    /// One durable incident, recorded once however often it is reported (Core's `reportAnomaly(_:incident:)`). A lock
+    /// an older build saved without an incident takes a stable one from its reason, so a retry writes no new record.
     func reportAnomaly(_ detail: String, incident: UUID?) throws {
-        if let incident { try core.reportAnomaly(detail, incident: incident) } else { try core.reportAnomaly(detail) }
+        try core.reportAnomaly(detail, incident: incident ?? StorageFreeingCoordinator.legacyIncident(for: detail))
     }
     /// Without a coordinator: unlink the owner permit so no storage-free write can use it (Core's `revokePermit(of:)`).
     static func revokePermit(of archive: Archive) throws { try StorageFreeingCoordinator.revokePermit(of: archive) }

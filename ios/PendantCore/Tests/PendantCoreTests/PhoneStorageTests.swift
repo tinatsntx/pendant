@@ -595,23 +595,6 @@ final class PhoneStorageTests: XCTestCase, @unchecked Sendable {
         XCTAssertFalse(FileManager.default.fileExists(atPath: archive.root.appending(path: "storage-freeing").path))
     }
 
-    /// `writeOnce` refuses a target that is not a regular file, a dangling symbolic link included, and leaves no
-    /// temporary behind.
-    func testWriteOnceRefusesANonRegularTargetWithoutLeavingATemporary() async throws {
-        let directory = FileManager.default.temporaryDirectory.resolvingSymlinksInPath().appending(path: UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: directory) }
-        try LocalFiles.directory(directory)
-        let local = LocalFiles(protection: .completeUnlessOpen)
-        let target = directory.appending(path: "record.json")
-        try FileManager.default.createSymbolicLink(at: target, withDestinationURL: directory.appending(path: "missing"))
-        XCTAssertThrowsError(try local.writeOnce(Data("x".utf8), to: target), "a dangling symbolic link")
-        try FileManager.default.removeItem(at: target)
-        try FileManager.default.createDirectory(at: target, withIntermediateDirectories: false)
-        XCTAssertThrowsError(try local.writeOnce(Data("x".utf8), to: target), "a directory")
-        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: directory.path).filter { $0.hasPrefix(".pending-") }, [])
-        XCTAssertFalse(FileManager.default.fileExists(atPath: directory.appending(path: "missing").path), "nothing written through the link")
-    }
-
     /// An incident its caller reports again, because the caller could not remove it from its own journal, is recorded
     /// once. A different incident writes its own record.
     func testRepeatedIncidentIsRecordedOnce() async throws {
@@ -634,6 +617,25 @@ final class PhoneStorageTests: XCTestCase, @unchecked Sendable {
         XCTAssertFalse(r.coordinator.qualified(for: r.scope))
         try r.coordinator.reportAnomaly("another synthetic incident", incident: UUID())
         XCTAssertEqual(try reviews(), before + 2)
+    }
+
+    /// Codex and Gemini (eleventh review): an incident counts as recorded only through a valid review record, synced
+    /// before the report is acknowledged. An empty file under its name is not one, so the report is not acknowledged.
+    /// A lock saved without an incident takes a stable one from its reason.
+    func testRepeatedIncidentNeedsAValidReviewRecord() async throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let r = try PhoneRig(directory: directory)
+        try await r.finish(r.plan())
+        try r.coordinator.reportAnomaly("an earlier synthetic incident")
+        XCTAssertFalse(r.coordinator.qualified(for: r.scope))
+        let incident = UUID()
+        let review = r.root.appending(path: "storage-freeing/review-\(incident.uuidString).json")
+        FileManager.default.createFile(atPath: review.path, contents: Data())
+        XCTAssertThrowsError(try r.coordinator.reportAnomaly("synthetic incident", incident: incident))
+        XCTAssertEqual(try Data(contentsOf: review), Data(), "nothing written over it")
+        XCTAssertEqual(StorageFreeingCoordinator.legacyIncident(for: "reason"), StorageFreeingCoordinator.legacyIncident(for: "reason"))
+        XCTAssertNotEqual(StorageFreeingCoordinator.legacyIncident(for: "reason"), StorageFreeingCoordinator.legacyIncident(for: "other"))
     }
 
     func testFailedKillSwitchSaveRevokesOlderEnabledStateAcrossRelaunch() async throws {

@@ -557,7 +557,8 @@ final class SyncEngine {
         guard let trigger = AutoSyncScheduler.Trigger.allCases.first(where: { $0 != .interval && wakes.contains($0) })
                 ?? wakes.first else { return }
         if activeFreeingJobs > 0 || maintainingStorage { pendingWakes = wakes; return }
-        if storagePending, !recoveryNeeded, storageLockOutstanding {
+        reopenFaultedFreeing()
+        if storagePending, !recoveryNeeded, reconciliationBlocked {
             // The check waits for the pending lock; the request is kept and ordinary capture goes on below.
             reconciliationRequested = true
         } else if storagePending, !recoveryNeeded {
@@ -644,7 +645,7 @@ final class SyncEngine {
         // A pending storage check waits for both its own spacing and a real fault's retry.
         let reconciliation = [nextReconciliation, backoffPending ? automation.state.retryAt : nil].compactMap { $0 }.max()
         guard id != nil, !isBusy, !recoveryNeeded, automaticArchiveReady, !diskFull,
-              let date = storagePending && !storageLockOutstanding ? reconciliation : automation.nextExpected else { return }
+              let date = storagePending && !reconciliationBlocked ? reconciliation : automation.nextExpected else { return }
         // This timer only runs while iOS grants execution. BG refresh and BLE are independent wakes.
         autoTimer = scheduler.after(max(1, date.timeIntervalSince(now()))) { [weak self] in
             self?.wakeAutomatic(.interval)
@@ -966,6 +967,8 @@ final class SyncEngine {
     }
 
     func startStorageTrial() {
+        // The reload retires a stopped record and applies its lock first, so a lock it finds blocks this trial.
+        reloadJournal()
         guard canStartStorageTrial, let id = pendant?.id else { return }
         trialRecorder = id
         syncNow()
@@ -987,17 +990,30 @@ final class SyncEngine {
     }
 
     private func requestReconciliation() -> Bool {
+        reopenFaultedFreeing()
         guard storagePending, !recoveryNeeded else { return false }
-        // A pending storage-freeing lock blocks the check. The request is kept for when the lock is recorded, and
-        // this Sync now is an ordinary capture, as when storage freeing is unavailable.
-        if storageLockOutstanding {
-            reconciliationRequested = true
-            return false
-        }
         reconciliationRequested = true
         ownerRequestedReconciliation = true
+        // A pending storage-freeing lock blocks the check. The owner's request is kept for when the lock is recorded,
+        // and this Sync now is an ordinary capture, as when storage freeing is unavailable.
+        if reconciliationBlocked { return false }
         _ = beginReconciliationIfReady()
         return true
+    }
+
+    /// No check can start: a storage-freeing lock is pending, or the coordinator's own state save failed and it
+    /// could not be reopened yet.
+    private var reconciliationBlocked: Bool { storageLockOutstanding || freeing?.faulted == true }
+
+    /// A coordinator whose state save failed refuses every check until it reads its saved state again. It is reopened
+    /// before a check is chosen, so no request is spent on a check it would refuse. While it cannot be, the request is
+    /// kept and syncing goes on as an ordinary capture; the next choice tries again.
+    private func reopenFaultedFreeing() {
+        guard let freeing, freeing.faulted, phase == .idle, activeFreeingJobs == 0 else { return }
+        do { try freeing.reopen() } catch { return }
+        // As when a coordinator is installed: a lock still pending in the journal is recorded first.
+        applyPendingStorageLock()
+        refreshFreeingState()
     }
 
     private enum ReconciliationStart {
@@ -1010,7 +1026,11 @@ final class SyncEngine {
     }
 
     private func beginReconciliationIfReady() -> ReconciliationStart {
-        guard phase == .idle, activeFreeingJobs == 0, !maintainingStorage, storagePending, freeingAvailable, !storageLockOutstanding, !recoveryNeeded, journalProblem == nil, archiveReady,
+        guard phase == .idle, activeFreeingJobs == 0 else { return .unavailable }
+        reopenFaultedFreeing()
+        // Retired before the checks below, as `begin` would: a lock its hold creates keeps the request waiting.
+        retireStoppedRecord()
+        guard !maintainingStorage, storagePending, freeingAvailable, !reconciliationBlocked, !recoveryNeeded, journalProblem == nil, archiveReady,
               protectedDataAvailable, !exporting, let scope = freeing?.pendingScope,
               UUID(uuidString: scope.device) != nil else { return .unavailable }
         guard ownerRequestedReconciliation || !backoffPending else { return .unavailable }
@@ -1180,16 +1200,21 @@ final class SyncEngine {
     private func enforcePendingStorageLock() throws {
         try persistUnappliedStorageLock()
         guard let reason = journal.storageLockPending else { return }
+        var unrecorded: Error?
         if let freeing {
-            let recorded = (try? freeing.reportAnomaly(reason, incident: journal.storageLockIncident)) != nil
+            do { try freeing.reportAnomaly(reason, incident: journal.storageLockIncident) } catch { unrecorded = error }
             refreshFreeingState()
-            if recorded {
+            if unrecorded == nil {
                 do { try store.clearStorageLock() } catch { throw JournalUpdateFailed(underlying: error) }
+                // A retry that only cleared the journal replaces the earlier failure notice with the lock's own.
+                storageFreeingNotice = freeing.notice
                 return
             }
             // Kept for a later report; the permit itself must still go.
         }
         try revokeOwnerPermit()
+        // The permit is gone, but the coordinator has not recorded the lock: still reported as not applied.
+        if let unrecorded { throw unrecorded }
         if makeFreeing != nil, freeing == nil { storageFreeingNotice = reason }
     }
 
@@ -2165,10 +2190,12 @@ final class SyncEngine {
         if purpose == .cleanup(thenSync: true) {
             disconnect(then: { [weak self] in
                 guard let self else { return }
-                if self.storagePending, !self.storageLockOutstanding {
-                    // Still the owner's Sync now, so a backoff does not hold it.
+                if self.storagePending {
+                    // Still the owner's Sync now, so a backoff does not hold it, also when it must wait for a lock.
                     self.reconciliationRequested = true
                     self.ownerRequestedReconciliation = true
+                }
+                if self.storagePending, !self.reconciliationBlocked {
                     self.end("Interrupted download stopped. Checking the pending storage request.")
                 } else {
                     self.purpose = .sync
