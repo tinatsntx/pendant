@@ -404,6 +404,45 @@
       isa = PBXBuildFile;
       fileRef = 00000000000000000000006B;
     };
+    00000000000000000000006D = {
+      isa = PBXFileReference;
+      lastKnownFileType = sourcecode.swift;
+      path = KeeperHandoff.swift;
+      sourceTree = "<group>";
+    };
+    00000000000000000000006E = {
+      isa = PBXBuildFile;
+      fileRef = 00000000000000000000006D;
+    };
+    00000000000000000000006F = {
+      isa = PBXFileReference;
+      lastKnownFileType = sourcecode.swift;
+      path = HandoffViews.swift;
+      sourceTree = "<group>";
+    };
+    000000000000000000000070 = {
+      isa = PBXBuildFile;
+      fileRef = 00000000000000000000006F;
+    };
+    000000000000000000000071 = {
+      isa = PBXFileReference;
+      lastKnownFileType = sourcecode.swift;
+      path = KeeperShortcuts.swift;
+      sourceTree = "<group>";
+    };
+    000000000000000000000072 = {
+      isa = PBXBuildFile;
+      fileRef = 000000000000000000000071;
+    };
+    000000000000000000000073 = {
+      isa = XCSwiftPackageProductDependency;
+      package = 000000000000000000000062;
+      productName = PendantAssistant;
+    };
+    000000000000000000000074 = {
+      isa = PBXBuildFile;
+      productRef = 000000000000000000000073;
+    };
     000000000000000000000001 = {
       isa = PBXFileReference;
       lastKnownFileType = sourcecode.swift;
@@ -478,6 +517,9 @@
         000000000000000000000C20,
         000000000000000000000060,
         00000000000000000000006B,
+        00000000000000000000006D,
+        00000000000000000000006F,
+        000000000000000000000071,
       );
       path = App;
       sourceTree = "<group>";
@@ -580,6 +622,9 @@
         000000000000000000000C21,
         000000000000000000000061,
         00000000000000000000006C,
+        00000000000000000000006E,
+        000000000000000000000070,
+        000000000000000000000072,
       );
       runOnlyForDeploymentPostprocessing = 0;
     };
@@ -611,6 +656,7 @@
         000000000000000000000047,
         000000000000000000000064,
         000000000000000000000066,
+        000000000000000000000074,
       );
       runOnlyForDeploymentPostprocessing = 0;
     };
@@ -753,6 +799,7 @@
         000000000000000000000043,
         000000000000000000000063,
         000000000000000000000065,
+        000000000000000000000073,
       );
       productName = PendantKeeper;
       productReference = 000000000000000000000006;

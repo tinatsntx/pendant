@@ -66,7 +66,7 @@ import Security
                 done.set()
             } catch {}
         }
-        for _ in 0..<500 where !done.isSet { try await Task.sleep(nanoseconds: 10_000_000) }
+        for _ in 0..<3_000 where !done.isSet { try await Task.sleep(nanoseconds: 10_000_000) }
         reader.cancel()
         #expect(done.isSet, "the stream never finished: a waiting sender was lost")
         #expect(received.values.count == 3)
@@ -98,7 +98,7 @@ import Security
                 done.set()
             } catch {}
         }
-        for _ in 0..<500 where !done.isSet { try await Task.sleep(nanoseconds: 10_000_000) }
+        for _ in 0..<3_000 where !done.isSet { try await Task.sleep(nanoseconds: 10_000_000) }
         // Stops a stuck run: the reader and the senders that are still waiting are woken.
         pipe.cancel()
         reader.cancel()

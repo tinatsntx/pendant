@@ -299,7 +299,8 @@ struct ProviderTransport: Sendable {
     /// switches, model list and Private marks read once, with the policy revision they were read at.
     func verdicts(for wire: WireRequest, purpose: OutboundGate.Purpose) async -> OutboundGate.Verdicts {
         guard let url = url(for: wire.path) else {
-            return OutboundGate.Verdicts(foreground: .hostNotInConfig, background: .hostNotInConfig, revision: environment.gate.revision())
+            return OutboundGate.Verdicts(foreground: .hostNotInConfig, background: .hostNotInConfig, revision: environment.gate.revision(),
+                                         holds: environment.gate.holds())
         }
         return await environment.gate.verdicts(provider: spec, url: url, purpose: purpose)
     }

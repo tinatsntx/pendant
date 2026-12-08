@@ -332,7 +332,7 @@ import PendantModelsTesting
 @Test func theModelLayerUsesNoURLLoaders() throws {
     let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
     let loader = try NSRegularExpression(pattern: urlLoaderPattern)
-    let folders = ["Sources/PendantModels", "Sources/PendantModelsTesting"]
+    let folders = ["Sources/PendantModels", "Sources/PendantModelsTesting", "Sources/PendantAssistant"]
     var checked = 0
     for folder in folders {
         let enumerator = try #require(FileManager.default.enumerator(at: root.appending(path: folder), includingPropertiesForKeys: nil))

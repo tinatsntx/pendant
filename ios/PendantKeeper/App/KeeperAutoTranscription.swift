@@ -17,6 +17,56 @@ enum KeeperChargingRun {
     }
 }
 
+/// The scan automatic transcription works from: always its own, exactly as on `main`.
+@MainActor
+enum KeeperTranscriptionScan {
+    /// `main`'s lock rule: closed, protected pages can look like a shorter recording, so a scan made
+    /// while the iPhone is locked that met an unreadable page is not used.
+    static func mayTranscribe(locked: Bool, unreadablePage: Bool) -> Bool {
+        !(locked && unreadablePage)
+    }
+
+    /// `main`'s refresh: scan, apply `main`'s lock rule, and return this scan's own snapshot. `finish` only
+    /// tells the privacy index about the scan (`KeeperMedia.beginScan`); its outcome
+    /// (accepted, superseded by a newer scan, or rejected) never changes what transcription sees (review
+    /// of 7dd4031, Codex finding 1: transcribing from a newer scan let one that could not read a page
+    /// replace a complete transcript). A scan that fails, or that the lock rule refuses, is finished as
+    /// failed and never published; a cancelled one is abandoned (left unfinished, it changes nothing).
+    static func scan<Snapshot: Sendable, Outcome>(
+        read: () async throws -> Snapshot, finish: @MainActor (Snapshot?) -> Outcome,
+        locked: () -> Bool, unreadablePage: (Snapshot) -> Bool
+    ) async throws -> Snapshot {
+        let snapshot: Snapshot
+        do {
+            snapshot = try await read()
+            try Task.checkCancellation()
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            _ = finish(nil)
+            throw error
+        }
+        guard mayTranscribe(locked: locked(), unreadablePage: unreadablePage(snapshot)) else {
+            _ = finish(nil)
+            throw CocoaError(.fileReadNoPermission)
+        }
+        _ = finish(snapshot)
+        return snapshot
+    }
+
+    /// `main`'s scheduling after a sync: refresh the queue from the scan, then ask for a charging run if
+    /// work remains. Every scan that returns schedules, superseded or not (Codex finding 2).
+    static func schedule<Snapshot: Sendable>(
+        scan: () async throws -> Snapshot, refreshQueue: (Snapshot) async throws -> Void,
+        needsCharging: () async throws -> Bool, request: () throws -> Void
+    ) async throws {
+        let snapshot = try await scan()
+        try await refreshQueue(snapshot)
+        try Task.checkCancellation()
+        if try await needsCharging() { try request() }
+    }
+}
+
 #if !SWIFT_PACKAGE
 import PendantAudio
 import PendantTranscripts
@@ -41,10 +91,10 @@ final class KeeperAutoTranscription {
 
     /// Call after the archive commits a sync. The owner submits its existing charging request.
     func scheduleIfNeeded() async throws {
-        let snapshot = try await refresh()
-        try await queue.refresh(snapshot.recordings.map(Self.input))
-        try Task.checkCancellation()
-        if try await queue.needsCharging() { try requestCharging() }
+        let queue = queue
+        try await KeeperTranscriptionScan.schedule(scan: { try await refresh() },
+                                                   refreshQueue: { try await queue.refresh($0.recordings.map(Self.input)) },
+                                                   needsCharging: { try await queue.needsCharging() }, request: requestCharging)
     }
 
     /// Cancel the enclosing task from the BGProcessingTask expiration handler.
@@ -78,15 +128,15 @@ final class KeeperAutoTranscription {
         try await summarizer.regenerateChangedDays(in: store)
     }
 
+    /// This run's own scan, as on `main` (`KeeperTranscriptionScan.scan`), shown in the lists as on `main`
+    /// (`KeeperMedia.update`). The privacy index hears of it through `KeeperMedia.beginScan`, which numbers
+    /// it before it reads, so an older scan never publishes over a newer one there.
     private func refresh() async throws -> RecordingIndex.Snapshot {
         let index = media.index
-        let snapshot = try await Self.background { try index.refresh() }
-        try Task.checkCancellation()
-        // Closed, protected pages can look like a shorter recording while locked.
-        if !UIApplication.shared.isProtectedDataAvailable,
-           snapshot.issues.contains(where: { $0.reason == .unreadablePage }) {
-            throw CocoaError(.fileReadNoPermission)
-        }
+        let snapshot = try await KeeperTranscriptionScan.scan(
+            read: { try await Self.background { try index.refresh() } }, finish: media.beginScan(),
+            locked: { !UIApplication.shared.isProtectedDataAvailable },
+            unreadablePage: { $0.issues.contains { $0.reason == .unreadablePage } })
         media.update(snapshot)
         return snapshot
     }

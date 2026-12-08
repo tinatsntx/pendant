@@ -41,6 +41,30 @@ struct RecordingClock: Sendable {
         return anchor.date.addingTimeInterval(offset - anchor.offset)
     }
 
+    /// The earliest and latest wall-clock instants any part of the audio maps to. Each page slice runs
+    /// from its anchor's date for its own length, so a gap between pages (or a clock that steps back)
+    /// is accounted for: the span is the union of every slice's start and end, not start plus duration.
+    var wallClockSpan: DateInterval? {
+        let spans = sliceSpans
+        guard let first = spans.first else { return nil }
+        var earliest = first.start
+        var latest = first.end
+        for span in spans {
+            earliest = min(earliest, span.start)
+            latest = max(latest, span.end)
+        }
+        return DateInterval(start: earliest, end: latest)
+    }
+
+    /// Each page slice's wall-clock span, in the order the slices were appended: from its anchor's
+    /// date for its own length.
+    var sliceSpans: [DateInterval] {
+        anchors.enumerated().map { index, anchor in
+            let nextOffset = index + 1 < anchors.count ? anchors[index + 1].offset : duration
+            return DateInterval(start: anchor.date, duration: max(0, nextOffset - anchor.offset))
+        }
+    }
+
     private func seconds(_ count: Int) -> TimeInterval {
         Double(count) / Double(packetsPerSecond)
     }
