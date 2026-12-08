@@ -984,12 +984,18 @@ public struct StoredPrivacyMarks: PrivacyMarks {
                                          clock: ArchivePageClock?) -> Set<String> {
         // With no marks, only an untrusted source is Private, as below: untrusted provenance never leaves,
         // and an ID with no source that names no recording range fails closed. A recording ID with no
-        // source is judged by its ID, as on `main`.
-        guard !marks.isEmpty else { return ids.filter { (sources[$0] ?? TranscriptSource.unknown($0))?.untrusted ?? true } }
+        // source is judged by its ID, as on `main`. Whatever the sources say, an ID that is not a
+        // recording ID is Private: a source never vouches for a malformed ID.
+        guard !marks.isEmpty else {
+            return ids.filter {
+                !PrivateMarkSet.isRecordingID($0) || ((sources[$0] ?? TranscriptSource.unknown($0))?.untrusted ?? true)
+            }
+        }
         let covered = marks.coveredIntervals
         var result: Set<String> = []
         for id in ids {
-            guard let source = sources[id] ?? TranscriptSource.unknown(id), !source.untrusted else {
+            guard PrivateMarkSet.isRecordingID(id), let source = sources[id] ?? TranscriptSource.unknown(id),
+                  !source.untrusted else {
                 result.insert(id)
                 continue
             }

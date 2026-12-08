@@ -3,7 +3,15 @@ import SQLite3
 
 struct SQLiteFailure: LocalizedError {
     let detail: String
+    /// SQLite's result code, 0 when not known.
+    var code: Int32 = 0
     var errorDescription: String? { "Transcript index: \(detail)" }
+
+    /// The database holds nothing that can be read back: it is not a database, is corrupt, or lacks the
+    /// tables. Storage errors (full, I/O, busy, can't open) are not this: the data may still be there.
+    var meansNothingReadable: Bool {
+        [SQLITE_CORRUPT, SQLITE_NOTADB, SQLITE_ERROR].contains(code & 0xff)
+    }
 }
 
 final class SQLiteDatabase {
@@ -16,7 +24,7 @@ final class SQLiteDatabase {
         guard code == SQLITE_OK, let db else {
             let message = db.map { String(cString: sqlite3_errmsg($0)) } ?? "Could not open the database."
             sqlite3_close(db)
-            throw SQLiteFailure(detail: message)
+            throw SQLiteFailure(detail: message, code: code)
         }
         connection = db
         sqlite3_busy_timeout(db, 5_000)
@@ -45,7 +53,7 @@ final class SQLiteDatabase {
             let result = sqlite3_step(statement)
             if result == SQLITE_DONE { return }
             guard result == SQLITE_ROW else {
-                throw SQLiteFailure(detail: String(cString: sqlite3_errmsg(connection)))
+                throw SQLiteFailure(detail: String(cString: sqlite3_errmsg(connection)), code: result)
             }
             try row(statement)
         }
@@ -59,7 +67,7 @@ final class SQLiteDatabase {
 
     private func check(_ code: Int32) throws {
         guard code == SQLITE_OK else {
-            throw SQLiteFailure(detail: String(cString: sqlite3_errmsg(connection)))
+            throw SQLiteFailure(detail: String(cString: sqlite3_errmsg(connection)), code: code)
         }
     }
 }

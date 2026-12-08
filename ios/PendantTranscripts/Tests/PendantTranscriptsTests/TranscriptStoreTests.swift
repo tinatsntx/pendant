@@ -469,12 +469,21 @@ private func words(_ id: String, _ text: String, at start: Date) -> Transcript {
     try? FileManager.default.removeItem(at: blocker)
     try FileManager.default.createDirectory(at: blocker, withIntermediateDirectories: true)
     try Data("x".utf8).write(to: blocker.appending(path: "keep"))
-    await #expect(throws: (any Error).self) {
-        try await store.save(words("dev:1:e1:10:0", "Second synthetic words.", at: start))
-    }
+    // Round 17: the record and the search index are committed before the export, so the save stands
+    // and the day is listed as stale.
+    try await store.save(words("dev:1:e1:10:0", "Second synthetic words.", at: start))
     #expect(epoch.value > afterFirst)
     // The JSON, the authoritative copy, was replaced.
     #expect(try await store.snapshot(for: "dev:1:e1:10:0")?.transcript.segments.first?.text == "Second synthetic words.")
+    let marker = directory.appending(path: ".transcript-exports-stale")
+    #expect(try JSONDecoder().decode([String].self, from: Data(contentsOf: marker)) == ["2026-12-01"])
+    #expect(try await store.search("Second").map(\.recordingID) == ["dev:1:e1:10:0"])
+    // Once the export can be written, the next read after a write rewrites it and clears the list.
+    try FileManager.default.removeItem(at: blocker)
+    try await store.save(words("dev:1:e1:20:0", "Kestrel synthetic words.", at: start.addingTimeInterval(86_400)))
+    #expect(try await store.transcriptDay("2026-12-01").passages.map(\.text) == ["Second synthetic words."])
+    #expect(!FileManager.default.fileExists(atPath: marker.path))
+    #expect(try String(contentsOf: blocker, encoding: .utf8).contains("Second synthetic words."))
 }
 
 /// Codex major 4: a scan that could not read some pages makes a recording look shorter. Automatic
@@ -638,9 +647,12 @@ private func damage(_ record: URL) throws -> Data {
     return bytes
 }
 
-/// Review at f340bd5: a damaged record (truncated, or a missing field) stops the store exactly as on
-/// `main`. The rebuild throws, and once it has, every read and every save, manual or automatic, throws
-/// too. No record, export or summary changes.
+/// Review at f340bd5, as changed in round 17: a damaged record (truncated, or a missing field) stops the
+/// rebuild as on `main`, and the rebuild now leaves everything exactly as it was, the search database
+/// and its stamp included, so reads of other days keep working. The damaged record's day is never read
+/// or rewritten: its snapshot and a save of another recording on that day throw, and automatic
+/// transcription skips it. No record, export or summary changes. A manual save of the damaged
+/// recording itself replaces it, as `main` does while its projections are current.
 @Test func aDamagedRecordStopsTheStoreAsOnMain() async throws {
     enum Kind: CaseIterable { case truncated, missingField }
     for kind in Kind.allCases {
@@ -660,22 +672,26 @@ private func damage(_ record: URL) throws -> Data {
         case .truncated: _ = try damage(record)
         case .missingField: try Data(#"{"recordingID":"dev:1:e1:10:0"}"#.utf8).write(to: record)
         }
+        let all = try everything(in: directory)
         let before = try files(in: directory)
         await #expect(throws: (any Error).self, "\(kind)") { try await store.rebuild() }
-        await #expect(throws: (any Error).self, "\(kind)") { try await store.search("Kestrel") }
-        await #expect(throws: (any Error).self, "\(kind)") { try await store.transcriptDay("2026-12-02") }
+        #expect(try everything(in: directory) == all, "\(kind)")
+        #expect(Set(try await store.search("Kestrel").map(\.recordingID)) == ["dev:1:e1:20:0"], "\(kind)")
+        #expect(try await store.transcriptDay("2026-12-02").passages.map(\.text) == ["Wren synthetic words."], "\(kind)")
         await #expect(throws: (any Error).self, "\(kind)") { try await store.daySnapshot("2026-12-01") }
         await #expect(throws: (any Error).self, "\(kind)") {
             try await store.save(words("dev:1:e1:20:0", "Kestrel by hand.", at: start.addingTimeInterval(600)))
         }
-        await #expect(throws: (any Error).self, "\(kind)") { try await store.save(words(bluebird, "Bluebird by hand.", at: start)) }
+        #expect(try files(in: directory) == before, "\(kind)")
         let queue = AutoTranscriptionQueue(store: store, transcriber: FakeTranscriber(segments: [
             .init(startOffset: 0, endOffset: 1, text: "Retranscribed.")])) { nil }
         let grown = [TranscriptionRecording(id: bluebird, start: start, duration: 50, revision: "10:14:5", unreadablePages: [])]
-        await #expect(throws: (any Error).self, "\(kind)") {
-            try await queue.run(grown, deadline: Date().addingTimeInterval(30)) { _ in URL(fileURLWithPath: "/synthetic.wav") }
-        }
+        try await queue.run(grown, deadline: Date().addingTimeInterval(30)) { _ in URL(fileURLWithPath: "/synthetic.wav") }
         #expect(try files(in: directory) == before, "\(kind)")
+        #expect(try await store.autoTranscriptionStatus().damagedRecordIDs == [bluebird], "\(kind)")
+        try await store.save(words(bluebird, "Bluebird by hand.", at: start))
+        #expect(try await store.transcript(for: bluebird)?.segments.first?.text == "Bluebird by hand.", "\(kind)")
+        #expect(Set(try await store.search("Kestrel").map(\.recordingID)) == ["dev:1:e1:20:0"], "\(kind)")
     }
 }
 
@@ -734,9 +750,9 @@ private func damage(_ record: URL) throws -> Data {
     #expect(before.values.contains(damagedBytes))
 }
 
-/// Review at f340bd5, Codex regression 2: a record that decodes but names another recording (one digit
-/// changed) stops the rebuild, as on `main`, before its day's export or summary changes; every save
-/// is then refused.
+/// Review at f340bd5, Codex regression 2, as changed in round 17: a record that decodes but names
+/// another recording (one digit changed) stops the rebuild, as on `main`, and the rebuild leaves every
+/// file exactly as it was, the search database and stamp included; the day still reads, with its summary.
 @Test func aRecordWithAnotherRecordingsIDStopsTheRebuild() async throws {
     let directory = try temporaryDirectory()
     defer { try? FileManager.default.removeItem(at: directory) }
@@ -751,13 +767,12 @@ private func damage(_ record: URL) throws -> Data {
     let renamed = text.replacingOccurrences(of: #""dev:1:e1:10:0""#, with: #""dev:1:e1:11:0""#)
     try #require(renamed != text)
     try Data(renamed.utf8).write(to: record)
-    let before = try files(in: directory)
+    let before = try everything(in: directory)
     await #expect(throws: (any Error).self) { try await store.rebuild() }
-    await #expect(throws: (any Error).self) { try await store.transcriptDay("2026-12-01") }
-    await #expect(throws: (any Error).self) {
-        try await store.save(words("dev:1:e1:20:0", "Kestrel by hand.", at: start.addingTimeInterval(600)))
-    }
-    #expect(try files(in: directory) == before)
+    #expect(try everything(in: directory) == before)
+    #expect(try await store.transcriptDay("2026-12-01").summary?.text == "Synthetic day note.")
+    #expect(Set(try await store.search("Kestrel").map(\.recordingID)) == ["dev:1:e1:20:0"])
+    #expect(try everything(in: directory) == before)
     #expect(try survives("Synthetic day note.", in: directory))
 }
 
@@ -1425,6 +1440,7 @@ private func aRegroupingOnANearlyFullDiskIsRefusedBeforeAnyWrite() async throws 
 func aNearlyFullDiskNeverCostsARecording() async throws {
     try await aRegroupingOnANearlyFullDiskIsRefusedBeforeAnyWrite()
     try await aRefreshThenASaveOnANearlyFullDiskNeverCostsAnotherRecording()
+    try await theDiskFillingDuringAWriteNeverCostsARecording()
 }
 
 /// Fills the file system holding `root` until `budget` bytes are free, with `filler`.
@@ -1495,7 +1511,15 @@ private func refreshThenSave(in directory: URL, reserve: Int64 = TranscriptStore
                       TranscriptionRecording(id: damaged, start: heron.start, duration: 50, revision: "70:74:5", unreadablePages: [])]
     #expect(try await queue.refresh(recordings) == 0)
     #expect(try await store.autoTranscriptionStatus().damagedRecordIDs == [damaged])
-    #expect(try everything(in: directory) == before)
+    // Round 17: the status file is written when `main` writes it, with `main`'s count, which includes
+    // the damaged Heron (tcmain: `mainRefreshThenSaveOnANearlyFullDisk`); the screen shows 0. Nothing
+    // else is written.
+    let statusName = "auto-transcription.json"
+    let refreshed = try everything(in: directory)
+    #expect(refreshed.filter { $0.key != statusName } == before.filter { $0.key != statusName })
+    let written = try JSONDecoder().decode(AutoTranscriptionStatus.self, from: try #require(refreshed[statusName]))
+    #expect(written.queuedCount == 1)
+    #expect(try await store.autoTranscriptionStatus().queuedCount == 0)
     let outcome: String
     do {
         _ = try await store.save(keeperWords(id, "Regrouped", at: start), sourceRevision: shorter,
@@ -1507,7 +1531,7 @@ private func refreshThenSave(in directory: URL, reserve: Int64 = TranscriptStore
         outcome = "threw \(error)"
     }
     #expect(outcome == "refused" || outcome == "saved", "\(outcome)")
-    if outcome == "refused" { #expect(try everything(in: directory) == before) }
+    if outcome == "refused" { #expect(try everything(in: directory) == refreshed) }
     #expect(try await store.search("Osprey").map(\.recordingID).contains(onlyInSQLite), "\(outcome)")
     try after()
     let reopened = try TranscriptStore(directory: directory, timeZone: .gmt)
@@ -1636,9 +1660,10 @@ private actor SpaceTakingSpeech: Transcriber {
 /// Round 16: below the margin the queue asks for no charging wake. `KeeperChargingRun.perform` asks
 /// for one after a run only while `needsCharging()` is true, and after a failed run unless it is false;
 /// both are mirrored here. A run below the margin does not start: no speech, no status write, no
-/// attempt. A save refused part-way through a run counts as `main`'s failed save (an attempt and the
-/// last failure), and no wake follows. Once space returns the recording is transcribed and saved.
-@Test func belowTheMarginTheQueueAsksForNoWakeAndCountsARefusalAsAFailedSave() async throws {
+/// attempt. Round 17 (Codex medium 1): a save refused part-way through a run for space uses no attempt;
+/// the recording stays queued with the reason as the last failure, and no wake follows. Once space
+/// returns the recording is transcribed and saved.
+@Test func belowTheMarginTheQueueAsksForNoWakeAndARefusalUsesNoAttempt() async throws {
     let directory = try temporaryDirectory()
     defer { try? FileManager.default.removeItem(at: directory) }
     let store = try TranscriptStore(directory: directory, timeZone: .gmt)
@@ -1680,7 +1705,7 @@ private actor SpaceTakingSpeech: Transcriber {
     #expect(wakes == 0)
     #expect(await speech.calls == 1)
     var read = try await store.autoTranscriptionStatus()
-    #expect(read.attempts?[id]?.count == 1 && read.queuedCount == 1)
+    #expect(read.attempts?[id] == nil && read.queuedCount == 1)
     #expect(read.lastFailure == "\(id): \(TranscriptSaveRefusal.notEnoughSpace.localizedDescription)")
     #expect(try await store.transcript(for: id) == nil)
 
@@ -1693,8 +1718,8 @@ private actor SpaceTakingSpeech: Transcriber {
 }
 
 /// Round 16, Codex: the damaged records are held in memory. The status file holds `main`'s fields only,
-/// before and after a run; a refresh that changes only the damage writes nothing and tells observers;
-/// a reopened store knows no damage until its queue looks again.
+/// before and after a run, written only when `main`'s count changes; a refresh tells observers of the
+/// damage it finds; a reopened store knows no damage until its queue looks again.
 @Test func theDamagedRecordsAreHeldInMemoryAndTheStatusFileIsMains() async throws {
     let directory = try temporaryDirectory()
     defer { try? FileManager.default.removeItem(at: directory) }
@@ -1721,9 +1746,17 @@ private actor SpaceTakingSpeech: Transcriber {
     #expect(notified.bytes == 1)
     #expect(try await queue.refresh([grown, healthy]) == 1)
     #expect(try await store.autoTranscriptionStatus().damagedRecordIDs == [id])
-    #expect(try Data(contentsOf: statusFile) == written)
+    // Round 17, Codex low: the file is written exactly when `main` writes it, with `main`'s count, which
+    // includes the damaged recording; the count shown leaves it out. A refresh that changes neither
+    // writes nothing.
+    #expect(try JSONDecoder().decode(AutoTranscriptionStatus.self, from: Data(contentsOf: statusFile)).queuedCount == 2)
+    #expect(try await store.autoTranscriptionStatus().queuedCount == 1)
+    #expect(try Data(contentsOf: statusFile) != written)
+    let rewritten = try Data(contentsOf: statusFile)
+    #expect(try await queue.refresh([grown, healthy]) == 1)
+    #expect(try Data(contentsOf: statusFile) == rewritten)
     for _ in 0..<100 where notified.bytes == 1 { try await Task.sleep(for: .milliseconds(20)) }
-    #expect(notified.bytes == 2)
+    #expect((notified.bytes ?? 0) >= 2)
 
     try await queue.run([grown, healthy], deadline: Date().addingTimeInterval(30)) { _ in URL(fileURLWithPath: "/synthetic.wav") }
     #expect(try await store.autoTranscriptionStatus().damagedRecordIDs == [id])
@@ -1734,8 +1767,18 @@ private actor SpaceTakingSpeech: Transcriber {
     let reopened = try TranscriptStore(directory: directory, timeZone: .gmt)
     #expect(try await reopened.autoTranscriptionStatus().damagedRecordIDs == nil)
     let again = AutoTranscriptionQueue(store: reopened, transcriber: FakeTranscriber(segments: [])) { nil }
+    // `main`'s count is unchanged, so this refresh writes nothing; finding the damage still tells observers.
+    let saved = try Data(contentsOf: statusFile)
+    let seen = FreeSpace(0)
+    let reopenedUpdates = await reopened.updates()
+    let reopenedWatcher = Task { for await _ in reopenedUpdates { seen.bytes = (seen.bytes ?? 0) + 1 } }
+    defer { reopenedWatcher.cancel() }
+    for _ in 0..<100 where seen.bytes == 0 { try await Task.sleep(for: .milliseconds(20)) }
     #expect(try await again.refresh([grown, healthy]) == 0)
     #expect(try await reopened.autoTranscriptionStatus().damagedRecordIDs == [id])
+    #expect(try Data(contentsOf: statusFile) == saved)
+    for _ in 0..<100 where seen.bytes == 1 { try await Task.sleep(for: .milliseconds(20)) }
+    #expect(seen.bytes == 2)
 }
 
 /// Round 16, Codex low: a saved file that names another recording says nothing about this recording's

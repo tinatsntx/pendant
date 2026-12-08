@@ -2,18 +2,32 @@ import Foundation
 
 @MainActor
 enum KeeperChargingRun {
+    /// `deferred` names a work error that asks for no wake, as a run refused because free space is
+    /// below what transcripts need (`TranscriptSaveRefusal.notEnoughSpace`): another charge could do
+    /// nothing until space is freed, and the next sync or charge looks again.
     static func perform(work: () async throws -> Void, needsCharging: () async throws -> Bool,
+                        deferred: (any Error) -> Bool = { _ in false },
                         request: () throws -> Void) async throws {
         do { try await work() }
         catch {
             // Retry an inaccessible backlog. Keep the work error if rescheduling also fails.
-            if (try? await needsCharging()) != false {
+            if !deferred(error), (try? await needsCharging()) != false {
                 do { try request() }
                 catch { NSLog("Keeper could not reschedule transcription: %@", error.localizedDescription) }
             }
             throw error
         }
         if try await needsCharging() { try request() }
+    }
+}
+
+/// Whether the archive just came back from a full disk, so automatic transcription should be
+/// scheduled again. "Retry after freeing space" reopens the archive without asking for transcription
+/// (`SyncEngine` is unchanged), so the Sync tab asks once `diskFull` clears while unlocked, the same
+/// condition the archive-open path uses. Sync, the ACK and storage freeing are untouched.
+enum KeeperSpaceRecovery {
+    static func reschedules(wasFull: Bool, isFull: Bool, unlocked: Bool) -> Bool {
+        wasFull && !isFull && unlocked
     }
 }
 
@@ -70,7 +84,8 @@ final class KeeperAutoTranscription {
             try await withTranscriptionDeadline(deadline) {
                 try await self.process(deadline: deadline, expiration: expiration)
             }
-        }, needsCharging: { try await queue.needsCharging() }, request: requestCharging)
+        }, needsCharging: { try await queue.needsCharging() },
+           deferred: { ($0 as? TranscriptSaveRefusal) == .notEnoughSpace }, request: requestCharging)
     }
 
     private func process(deadline: Date, expiration: ChargingExpiration) async throws {

@@ -80,6 +80,10 @@ public struct AutoTranscriptionStatus: Codable, Equatable, Sendable {
     /// never replaces one; it is reported, not retried. Held in memory by the store and never saved, so
     /// the status file holds exactly `main`'s fields; a list an earlier build saved is ignored.
     public internal(set) var damagedRecordIDs: [String]?
+    /// Recordings `main` would count as queued that Keeper skips: damaged records, and recordings an
+    /// incomplete read would shorten. The saved count includes them, as `main`'s does; `queuedCount`
+    /// as read does not. Held in memory, never saved.
+    var uncountedRecordings = 0
 
     /// What Keeper tells the owner while `damagedRecordIDs` names any recording.
     public static let damagedRecordsMessage = "A transcript file is damaged, so Keeper left all transcripts as they were. Search and Today may not work until it's fixed."
@@ -137,24 +141,31 @@ public actor AutoTranscriptionQueue {
         try await select(recordings).work
     }
 
-    /// The work `pending` returns, and the recordings skipped because their saved record is damaged.
-    private func select(_ recordings: [TranscriptionRecording]) async throws -> (work: [TranscriptionRecording], damaged: Set<String>) {
+    /// The work `pending` returns, the recordings skipped because their saved record is damaged, and
+    /// how many recordings `main` would count that are not in the work.
+    private func select(_ recordings: [TranscriptionRecording]) async throws
+        -> (work: [TranscriptionRecording], damaged: Set<String>, uncounted: Int) {
         let saved = try await store.indexedRevisions()
         let candidates = recordings.filter { !$0.inICloudDrive && saved[$0.id] != $0.source }
         let damaged = try await store.damagedRecords(among: candidates.map(\.id))
         let status = try await store.autoTranscriptionStatus()
-        let eligible = candidates.filter { recording in
+        // `main`'s rule.
+        let counted = candidates.filter { recording in
+            let prior = status.attempts?[recording.id]
+            return prior?.revision != recording.source || (prior?.count ?? 0) < Self.attemptLimit
+        }
+        let eligible = counted.filter { recording in
             guard !damaged.contains(recording.id) else { return false }
             if let old = saved[recording.id], recording.source.isIncompleteRead(of: old, unreadablePages: recording.unreadablePages) {
                 return false
             }
-            let prior = status.attempts?[recording.id]
-            return prior?.revision != recording.source || (prior?.count ?? 0) < Self.attemptLimit
+            return true
         }.sorted { ($0.source.start, $0.id) < ($1.source.start, $1.id) }
+        let uncounted = counted.count - eligible.count
         guard let cursor = status.cursor,
               let split = eligible.firstIndex(where: { ($0.source.start, $0.id) > (cursor.start, cursor.id) })
-        else { return (eligible, damaged) }
-        return (Array(eligible[split...] + eligible[..<split]), damaged)
+        else { return (eligible, damaged, uncounted) }
+        return (Array(eligible[split...] + eligible[..<split]), damaged, uncounted)
     }
 
     /// Refresh the displayed backlog after a sync, without starting recognition.
@@ -162,24 +173,32 @@ public actor AutoTranscriptionQueue {
     /// While the queue is idle, the damaged records it finds are reported with the count
     /// (`AutoTranscriptionStatus.damagedRecordIDs`, in memory).
     public func refresh(_ recordings: [TranscriptionRecording]) async throws -> Int {
-        let (work, damaged) = try await select(recordings)
-        if !running { try await store.updateQueuedCount(work.count, damagedRecordIDs: damaged.isEmpty ? nil : damaged.sorted()) }
+        let (work, damaged, uncounted) = try await select(recordings)
+        if !running {
+            try await store.updateQueuedCount(work.count, uncounted: uncounted,
+                                              damagedRecordIDs: damaged.isEmpty ? nil : damaged.sorted())
+        }
         return work.count
     }
 
-    /// False while free space is below what any write needs (`TranscriptStore.hasRoomToWrite`): every
-    /// save would be refused, so a charging wake could do nothing. The work resumes once space is free.
+    /// False while free space is below what a write needs (`TranscriptStore.hasRoomToWrite`, which
+    /// remembers the last refused write), and when finding the days to summarise is itself refused for
+    /// space: a charging wake could do nothing. The work is looked at again on the next sync or charge.
     public func needsCharging() async throws -> Bool {
         guard await store.hasRoomToWrite() else { return false }
         if try await store.autoTranscriptionStatus().queuedCount > 0 { return true }
-        return try await !store.daysNeedingSummary().isEmpty
+        do {
+            return try await !store.daysNeedingSummary().isEmpty
+        } catch TranscriptSaveRefusal.notEnoughSpace {
+            return false
+        }
     }
 
     public func run(_ recordings: [TranscriptionRecording], deadline: Date,
                     exportWAV: @escaping @Sendable (String) async throws -> URL) async throws {
         guard !running else { throw TranscriptionWorkError.alreadyRunning }
         // Below the free-space margin every save would be refused: the run does not start, so it neither
-        // writes nor spends an attempt. A save refused mid-run counts as `main`'s failed attempt.
+        // writes nor spends an attempt. A save refused mid-run gives its attempt back and ends the run.
         guard await store.hasRoomToWrite() else { throw TranscriptSaveRefusal.notEnoughSpace }
         running = true
         defer { running = false }
@@ -194,16 +213,21 @@ public actor AutoTranscriptionQueue {
         damaged.insert(id)
         status.damagedRecordIDs = damaged.sorted()
         status.attempts?[id] = nil
-        if !lastAttempt { status.queuedCount -= 1 }
+        if !lastAttempt {
+            // Still counted as `main` counts it; no longer shown as queued.
+            status.queuedCount -= 1
+            status.uncountedRecordings += 1
+        }
     }
 
     private func process(_ recordings: [TranscriptionRecording],
                          exportWAV: @Sendable (String) async throws -> URL) async throws {
-        let (work, skipped) = try await select(recordings)
+        let (work, skipped, uncounted) = try await select(recordings)
         var damaged = skipped
         var status = try await store.autoTranscriptionStatus()
         status.damagedRecordIDs = damaged.isEmpty ? nil : damaged.sorted()
         status.queuedCount = work.count
+        status.uncountedRecordings = uncounted
         status.lastRun = Date()
         status.engineUnavailableReason = nil
         if !work.isEmpty { status.lastFailure = nil }
@@ -239,7 +263,8 @@ public actor AutoTranscriptionQueue {
                     continue
                 }
                 // Saved meanwhile from the same pages, or from more pages than this incomplete read shows.
-                if previous?.sourceRevision == recording.source
+                // A saved file naming another recording says nothing about this one, so it is replaced.
+                if previous?.recordingID == recording.id, previous?.sourceRevision == recording.source
                     || previous?.sourceRevision.map({ recording.source.isIncompleteRead(of: $0, unreadablePages: recording.unreadablePages) }) == true {
                     status.attempts?[recording.id] = nil
                     if !lastAttempt { status.queuedCount -= 1 }
@@ -277,6 +302,15 @@ public actor AutoTranscriptionQueue {
                 }
             } catch is CancellationError {
                 throw CancellationError()
+            } catch TranscriptSaveRefusal.notEnoughSpace {
+                // Refused before anything was written: the attempt is given back and the run ends. The
+                // store remembers what the save needed, so no charging wake is asked for and no run
+                // starts until that much is free (`TranscriptStore.hasRoomToWrite`).
+                status.attempts?[recording.id] = prior
+                if lastAttempt { status.queuedCount += 1 }
+                status.lastFailure = "\(recording.id): \(TranscriptSaveRefusal.notEnoughSpace.localizedDescription)"
+                try await store.saveStatus(status)
+                return
             } catch {
                 try Task.checkCancellation()
                 status.lastFailure = "\(recording.id): \(error.localizedDescription)"

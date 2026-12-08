@@ -262,7 +262,29 @@ public struct AssistantLibrary: Sendable {
     static func loadProblem(_ data: Data) -> String? {
         guard let text = decodedText(data) else { return "Its text encoding could not be read to check for repeated keys." }
         if let key = repeatedKey(in: text) { return "The key \"\(key)\" appears more than once in one object." }
+        if hasRawControlCharacter(in: text) { return "A string holds a control character JSON allows only escaped." }
         return nil
+    }
+
+    /// Whether a string holds a scalar below U+0020 that is not escaped, which JSON forbids. Checked
+    /// before decoding, so such a file is refused the same way on every platform: for the Private
+    /// marks that means every recording is treated as Private, never a trap.
+    static func hasRawControlCharacter(in text: String) -> Bool {
+        var inString = false, escaped = false
+        for scalar in text.unicodeScalars {
+            if !inString {
+                if scalar == "\"" { inString = true }
+            } else if escaped {
+                escaped = false
+            } else if scalar == "\\" {
+                escaped = true
+            } else if scalar == "\"" {
+                inString = false
+            } else if scalar.value < 0x20 {
+                return true
+            }
+        }
+        return false
     }
 
     /// The text of JSON bytes in the encodings JSON allows. A byte-order mark decides first. Without

@@ -1,5 +1,6 @@
 import PendantTranscriptsUI
 import SwiftUI
+import UIKit
 
 struct SyncTab: View {
     @Environment(SyncEngine.self) private var engine
@@ -129,6 +130,12 @@ struct SyncTab: View {
                 }
             }
             .navigationTitle("Pendant Keeper")
+            .onChange(of: engine.diskFull) { wasFull, isFull in
+                guard KeeperSpaceRecovery.reschedules(wasFull: wasFull, isFull: isFull,
+                                                      unlocked: UIApplication.shared.isProtectedDataAvailable),
+                      let library = engine.library else { return }
+                engine.onArchiveNeedsScheduling?(library)
+            }
         }
     }
 }
