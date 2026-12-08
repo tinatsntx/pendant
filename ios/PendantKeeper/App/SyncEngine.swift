@@ -246,13 +246,13 @@ final class SyncEngine {
     /// START was submitted and its write response has not arrived. ATT lets notifications arrive before the response
     /// (Core spec Vol 3 Part F §3.3.2), so they are held in `earlyTraffic` instead of being dropped or persisted.
     private var startResponsePending = false
-    private struct WindowAnomaly {
+    private struct WindowEvidence {
         let index: UInt32
         let detail: String
     }
     private struct HeldTraffic {
         let event: KeeperRadioEvent
-        var windowAnomaly: WindowAnomaly?
+        var windowEvidence: WindowEvidence?
     }
     /// Messages received while `startResponsePending`, in arrival order, in memory only. After `confirmStart` has
     /// journaled the confirmation they are replayed through `receive`. A write error, STOP, disconnect or the end of
@@ -1491,7 +1491,7 @@ final class SyncEngine {
         fail(reason)
     }
 
-    private func receive(_ event: KeeperRadioEvent, heldWindowAnomaly: WindowAnomaly? = nil) {
+    private func receive(_ event: KeeperRadioEvent, heldWindowEvidence: WindowEvidence? = nil) {
         guard phase != .idle else { return }
         let releasing = holdRelease != nil && !replayingHeldTraffic
         if releasing, case .disconnected = event {
@@ -1549,12 +1549,14 @@ final class SyncEngine {
                 if rejected == nil, let reason = batch?.rejection {
                     // A held message's rejection was reported when it arrived (`examineEarly`).
                     if !(replayingHeldTraffic && anomalyReported) { storageAnomaly(reason) }
-                    if freeing == nil, makeFreeing != nil { preserveUnexpected(data, index: 0, detail: reason) }
-                } else if let heldWindowAnomaly {
-                    // The lock was reported on arrival. Keep the original envelope only after START is confirmed.
-                    if freeing == nil, makeFreeing != nil {
-                        preserveUnexpected(data, index: heldWindowAnomaly.index, detail: heldWindowAnomaly.detail)
+                    if heldWindowEvidence == nil, freeing == nil, makeFreeing != nil {
+                        preserveUnexpected(data, index: 0, detail: reason)
                     }
+                }
+                if let heldWindowEvidence {
+                    // The evidence decision belongs to arrival. A coordinator installed while START was pending
+                    // can apply the lock, but it has never seen the original envelope.
+                    preserveUnexpected(data, index: heldWindowEvidence.index, detail: heldWindowEvidence.detail)
                 } else if !anomalyReported, let window = progress?.window,
                    let outside = FlashPage.storageBufferPrefix(in: data).buffers.lazy.compactMap({ try? FlashPage.trialIndex(of: $0) })
                        .first(where: { isOutside($0, window) }) {
@@ -1964,7 +1966,9 @@ final class SyncEngine {
         if !anomalyReported, let window = progress?.window,
            let outside = buffers.lazy.compactMap({ try? FlashPage.trialIndex(of: $0) }).first(where: { isOutside($0, window) }) {
             let detail = "Page \(outside) outside \(window.oldest)–\(window.newest), session \(window.session), on \(recorder)."
-            earlyTraffic[heldIndex].windowAnomaly = WindowAnomaly(index: outside, detail: detail)
+            if freeing == nil, makeFreeing != nil {
+                earlyTraffic[heldIndex].windowEvidence = WindowEvidence(index: outside, detail: detail)
+            }
             storageAnomaly(detail)
         }
         guard let library, let record = journal.active, let device = record.peripheral else { return }
@@ -2015,7 +2019,7 @@ final class SyncEngine {
                 break
             }
             replayingHeldTraffic = true
-            receive(traffic.event, heldWindowAnomaly: traffic.windowAnomaly)
+            receive(traffic.event, heldWindowEvidence: traffic.windowEvidence)
             replayingHeldTraffic = false
         }
         // The hold stays until the replayed messages' archive results are durable: archive work runs in order, so this
