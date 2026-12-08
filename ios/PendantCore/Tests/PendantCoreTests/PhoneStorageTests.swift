@@ -545,19 +545,23 @@ final class PhoneStorageTests: XCTestCase, @unchecked Sendable {
         try StorageFreeingCoordinator.revokePermit(in: directory.appending(path: "archive"))
         XCTAssertFalse(FileManager.default.fileExists(atPath: revived.path))
         XCTAssertNoThrow(try StorageFreeingCoordinator.revokePermit(in: directory.appending(path: "archive")))
-        // A directory where the permit should be leaves a coordinator locked but openable. Revoking renames it aside in
-        // the same directory, never deleting what it holds; a symbolic link is set aside itself, its target untouched.
+        // Over anything but a regular permit file (a directory, a symbolic link, a dangling one) no coordinator opens, as
+        // on `main`, so no trial can start from it. Revoking renames it aside in the same directory, never deleting what
+        // it holds; a symbolic link is set aside itself, its target untouched.
         let freeingDirectory = directory.appending(path: "archive/storage-freeing")
         func quarantined() throws -> [String] {
             try FileManager.default.contentsOfDirectory(atPath: freeingDirectory.path)
                 .filter { $0.hasPrefix("owner-trial.permit.quarantine-") }.sorted()
         }
+        func coordinatorOpens() throws -> Bool {
+            let archive = try Archive(root: directory.appending(path: "archive"), backupRoot: nil)
+            defer { archive.close() }
+            return (try? StorageFreeingCoordinator(archive: archive, verifyAudio: { _ in true }, prepareBackup: {},
+                                                   notify: { _ in })) != nil
+        }
         try FileManager.default.createDirectory(at: revived, withIntermediateDirectories: false)
         try Data("owner-trial-v1".utf8).write(to: revived.appending(path: "kept"))
-        do {
-            let locked = try PhoneRig(directory: directory, load: true)
-            XCTAssertFalse(locked.coordinator.qualified(for: locked.scope))
-        }
+        XCTAssertFalse(try coordinatorOpens(), "a directory")
         XCTAssertNoThrow(try StorageFreeingCoordinator.revokePermit(in: directory.appending(path: "archive")))
         XCTAssertFalse(try LocalFiles.exists(revived))
         let aside = try quarantined()
@@ -566,10 +570,19 @@ final class PhoneStorageTests: XCTestCase, @unchecked Sendable {
         let target = directory.appending(path: "elsewhere")
         try Data("owner-trial-v1".utf8).write(to: target)
         try FileManager.default.createSymbolicLink(at: revived, withDestinationURL: target)
+        XCTAssertFalse(try coordinatorOpens(), "a symbolic link")
         XCTAssertNoThrow(try StorageFreeingCoordinator.revokePermit(in: directory.appending(path: "archive")))
         XCTAssertFalse(try LocalFiles.exists(revived))
         XCTAssertEqual(try quarantined().count, 2)
         XCTAssertEqual(try Data(contentsOf: target), Data("owner-trial-v1".utf8))
+        try FileManager.default.createSymbolicLink(at: revived, withDestinationURL: directory.appending(path: "missing"))
+        XCTAssertFalse(try coordinatorOpens(), "a dangling symbolic link")
+        XCTAssertNoThrow(try StorageFreeingCoordinator.revokePermit(in: directory.appending(path: "archive")))
+        XCTAssertFalse(try LocalFiles.exists(revived))
+        XCTAssertEqual(try quarantined().count, 3)
+        XCTAssertTrue(try coordinatorOpens(), "once set aside")
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: freeingDirectory.path)
+            .filter { $0.hasPrefix(".pending-") }, [], "no temporary left behind")
         let reopened = try PhoneRig(directory: directory, load: true)
         XCTAssertFalse(reopened.coordinator.qualified(for: reopened.scope))
         XCTAssertFalse(reopened.coordinator.automaticEnabled(for: reopened.scope))
@@ -580,6 +593,47 @@ final class PhoneStorageTests: XCTestCase, @unchecked Sendable {
         defer { archive.close() }
         XCTAssertNoThrow(try StorageFreeingCoordinator.revokePermit(of: archive))
         XCTAssertFalse(FileManager.default.fileExists(atPath: archive.root.appending(path: "storage-freeing").path))
+    }
+
+    /// `writeOnce` refuses a target that is not a regular file, a dangling symbolic link included, and leaves no
+    /// temporary behind.
+    func testWriteOnceRefusesANonRegularTargetWithoutLeavingATemporary() async throws {
+        let directory = FileManager.default.temporaryDirectory.resolvingSymlinksInPath().appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        try LocalFiles.directory(directory)
+        let local = LocalFiles(protection: .completeUnlessOpen)
+        let target = directory.appending(path: "record.json")
+        try FileManager.default.createSymbolicLink(at: target, withDestinationURL: directory.appending(path: "missing"))
+        XCTAssertThrowsError(try local.writeOnce(Data("x".utf8), to: target), "a dangling symbolic link")
+        try FileManager.default.removeItem(at: target)
+        try FileManager.default.createDirectory(at: target, withIntermediateDirectories: false)
+        XCTAssertThrowsError(try local.writeOnce(Data("x".utf8), to: target), "a directory")
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: directory.path).filter { $0.hasPrefix(".pending-") }, [])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: directory.appending(path: "missing").path), "nothing written through the link")
+    }
+
+    /// An incident its caller reports again, because the caller could not remove it from its own journal, is recorded
+    /// once. A different incident writes its own record.
+    func testRepeatedIncidentIsRecordedOnce() async throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let r = try PhoneRig(directory: directory)
+        try await r.finish(r.plan())
+        XCTAssertTrue(r.coordinator.qualified(for: r.scope))
+        let folder = r.root.appending(path: "storage-freeing")
+        func reviews() throws -> Int {
+            try FileManager.default.contentsOfDirectory(atPath: folder.path).filter { $0.hasPrefix("review-") }.count
+        }
+        let before = try reviews()
+        let incident = UUID()
+        for _ in 0..<4 { try r.coordinator.reportAnomaly("synthetic incident", incident: incident) }
+        XCTAssertEqual(try reviews(), before + 1)
+        // Already recorded: even a reworded report of it writes nothing and does not conflict.
+        XCTAssertNoThrow(try r.coordinator.reportAnomaly("synthetic incident, reworded", incident: incident))
+        XCTAssertEqual(try reviews(), before + 1)
+        XCTAssertFalse(r.coordinator.qualified(for: r.scope))
+        try r.coordinator.reportAnomaly("another synthetic incident", incident: UUID())
+        XCTAssertEqual(try reviews(), before + 2)
     }
 
     func testFailedKillSwitchSaveRevokesOlderEnabledStateAcrossRelaunch() async throws {

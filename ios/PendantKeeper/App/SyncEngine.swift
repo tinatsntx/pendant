@@ -261,9 +261,11 @@ final class SyncEngine {
         var queued = false
     }
     private var holdRelease: HoldRelease?
-    /// An anomaly found with no coordinator whose lock neither reached the journal nor removed the permit. Until it is
-    /// applied, no gate clears and no record retires (`settleHold`).
-    private var unappliedStorageLock: String?
+    /// A storage-freeing lock that neither reached the journal nor removed the permit: an anomaly found with no
+    /// coordinator, or a hold whose lock could not be written at launch. Until it is durable, no gate clears and no
+    /// record retires (`settleHold`). Its incident names it for the coordinator, which records it once.
+    private struct UnappliedLock { let reason: String; let incident: UUID }
+    private var unappliedStorageLock: UnappliedLock?
     /// The stopped record could not be retired: syncing waits behind Retry, as it does for an unreadable journal.
     private var retirementBlocked = false
     /// Raw GATT notifications (`KeeperRadioEvent.notified`) while `startResponsePending`, counted before reassembly,
@@ -363,7 +365,8 @@ final class SyncEngine {
                     // The journal was read; only this write failed (such as a full disk). The lock is kept in memory,
                     // storage freeing stays blocked and `settleHold` keeps the gate until the lock can be saved. The
                     // validated record still drives the cleanup STOP, as without a hold.
-                    unappliedStorageLock = unappliedStorageLock ?? reason
+                    // The record's own ID names the incident, so a lock found again at every Retry is recorded once.
+                    unappliedStorageLock = unappliedStorageLock ?? UnappliedLock(reason: reason, incident: record.id)
                 }
             }
             applyPendingStorageLock()
@@ -554,7 +557,10 @@ final class SyncEngine {
         guard let trigger = AutoSyncScheduler.Trigger.allCases.first(where: { $0 != .interval && wakes.contains($0) })
                 ?? wakes.first else { return }
         if activeFreeingJobs > 0 || maintainingStorage { pendingWakes = wakes; return }
-        if storagePending, !recoveryNeeded {
+        if storagePending, !recoveryNeeded, storageLockOutstanding {
+            // The check waits for the pending lock; the request is kept and ordinary capture goes on below.
+            reconciliationRequested = true
+        } else if storagePending, !recoveryNeeded {
             // Reconciliation stays ahead of any sync. A wake with too little time to search keeps itself and the
             // reconciliation schedule, so the next wake with enough time, such as the recorder's return, checks.
             // Like a sync, an automatic check waits out the spacing and a real fault's backoff; the timer is set
@@ -638,7 +644,7 @@ final class SyncEngine {
         // A pending storage check waits for both its own spacing and a real fault's retry.
         let reconciliation = [nextReconciliation, backoffPending ? automation.state.retryAt : nil].compactMap { $0 }.max()
         guard id != nil, !isBusy, !recoveryNeeded, automaticArchiveReady, !diskFull,
-              let date = storagePending ? reconciliation : automation.nextExpected else { return }
+              let date = storagePending && !storageLockOutstanding ? reconciliation : automation.nextExpected else { return }
         // This timer only runs while iOS grants execution. BG refresh and BLE are independent wakes.
         autoTimer = scheduler.after(max(1, date.timeIntervalSince(now()))) { [weak self] in
             self?.wakeAutomatic(.interval)
@@ -982,6 +988,12 @@ final class SyncEngine {
 
     private func requestReconciliation() -> Bool {
         guard storagePending, !recoveryNeeded else { return false }
+        // A pending storage-freeing lock blocks the check. The request is kept for when the lock is recorded, and
+        // this Sync now is an ordinary capture, as when storage freeing is unavailable.
+        if storageLockOutstanding {
+            reconciliationRequested = true
+            return false
+        }
         reconciliationRequested = true
         ownerRequestedReconciliation = true
         _ = beginReconciliationIfReady()
@@ -1100,7 +1112,7 @@ final class SyncEngine {
                 // The journal write failed: the permit is still revoked now, on its own. If that fails too, the lock
                 // is kept in memory and nothing retires or clears a gate until it applies.
                 do { try revokeOwnerPermit() }
-                catch { unappliedStorageLock = detail }
+                catch { unappliedStorageLock = UnappliedLock(reason: detail, incident: UUID()) }
                 let notice = "Storage freeing locked: \(detail) (\(error))"
                 storageFreeingNotice = notice
                 alertStorageFreeing(notice)
@@ -1147,11 +1159,11 @@ final class SyncEngine {
     /// A lock kept only in memory is made durable: recorded by a coordinator, written to the journal or, failing both,
     /// the owner permit removed. Throws, keeping it in memory, when none of these worked.
     private func persistUnappliedStorageLock() throws {
-        guard let detail = unappliedStorageLock else { return }
-        if let freeing, (try? freeing.reportAnomaly(detail)) != nil {
+        guard let lock = unappliedStorageLock else { return }
+        if let freeing, (try? freeing.reportAnomaly(lock.reason, incident: lock.incident)) != nil {
             refreshFreeingState()
         } else {
-            do { try store.deferStorageLock(detail) } catch { try revokeOwnerPermit() }
+            do { try store.deferStorageLock(lock.reason, incident: lock.incident) } catch { try revokeOwnerPermit() }
         }
         unappliedStorageLock = nil
     }
@@ -1163,22 +1175,27 @@ final class SyncEngine {
     /// The journal's deferred storage-freeing lock is enforced when a coordinator has recorded it (it is then removed)
     /// or, with no coordinator, when the owner permit is gone (it is kept for the coordinator installed next). Throws
     /// when neither happened; the lock then stays pending. A lock kept only in memory is made durable first.
+    /// The coordinator records the lock under its journal incident, once: if removing it from the journal then fails,
+    /// that removal is what a retry repeats, and the failure is reported like any other journal write's.
     private func enforcePendingStorageLock() throws {
         try persistUnappliedStorageLock()
         guard let reason = journal.storageLockPending else { return }
         if let freeing {
-            do {
-                try freeing.reportAnomaly(reason)
-                refreshFreeingState()
-                try? store.clearStorageLock()
+            let recorded = (try? freeing.reportAnomaly(reason, incident: journal.storageLockIncident)) != nil
+            refreshFreeingState()
+            if recorded {
+                do { try store.clearStorageLock() } catch { throw JournalUpdateFailed(underlying: error) }
                 return
-            } catch {
-                // Kept for a later report; the permit itself must still go.
-                refreshFreeingState()
             }
+            // Kept for a later report; the permit itself must still go.
         }
         try revokeOwnerPermit()
         if makeFreeing != nil, freeing == nil { storageFreeingNotice = reason }
+    }
+
+    private struct JournalUpdateFailed: Error, CustomStringConvertible {
+        let underlying: Error
+        var description: String { "recorded, but the sync journal could not be updated: \(underlying)" }
     }
 
     /// Removes the owner permit without a coordinator: through the injected revoker, which needs no open archive, or
@@ -2148,7 +2165,7 @@ final class SyncEngine {
         if purpose == .cleanup(thenSync: true) {
             disconnect(then: { [weak self] in
                 guard let self else { return }
-                if self.storagePending {
+                if self.storagePending, !self.storageLockOutstanding {
                     // Still the owner's Sync now, so a backoff does not hold it.
                     self.reconciliationRequested = true
                     self.ownerRequestedReconciliation = true

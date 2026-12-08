@@ -27,6 +27,10 @@ final class KeeperFreeing {
         try core.setAutomatic(enabled, for: recorder?.uuidString, epoch: KeeperArchive.epoch)
     }
     func reportAnomaly(_ detail: String) throws { try core.reportAnomaly(detail) }
+    /// One durable incident, recorded once however often it is reported (Core's `reportAnomaly(_:incident:)`).
+    func reportAnomaly(_ detail: String, incident: UUID?) throws {
+        if let incident { try core.reportAnomaly(detail, incident: incident) } else { try core.reportAnomaly(detail) }
+    }
     /// Without a coordinator: unlink the owner permit so no storage-free write can use it (Core's `revokePermit(of:)`).
     static func revokePermit(of archive: Archive) throws { try StorageFreeingCoordinator.revokePermit(of: archive) }
     /// The same before the archive has opened, from its root directory (Core's `revokePermit(in:)`).

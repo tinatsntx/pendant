@@ -138,11 +138,7 @@ public final class StorageFreeingCoordinator {
         let path = directory.appending(path: "state.json")
         state = try LocalFiles.exists(path)
             ? JSONDecoder().decode(Record.self, from: local.read(path)).read(State.self) : State()
-        // Anything but the regular file this app writes leaves storage freeing locked; the coordinator still opens, so
-        // it can record a lock and set the entry aside.
-        armed = try LocalFiles.exists(armFile)
-            && FileManager.default.attributesOfItem(atPath: armFile.path)[.type] as? FileAttributeType == .typeRegular
-            && local.read(armFile) == Self.armBytes
+        armed = try LocalFiles.exists(armFile) && local.read(armFile) == Self.armBytes
         if !armed, state.qualified != nil {
             state.qualified = nil
             state.message = "Storage freeing is locked. Run the first storage-free trial again."
@@ -174,10 +170,11 @@ public final class StorageFreeingCoordinator {
 
     private nonisolated static func removePermit(in directory: URL) throws {
         let permit = directory.appending(path: permitName)
-        if try LocalFiles.exists(permit) {
-            try LocalFiles.checkPath(directory)
-            // `attributesOfItem` does not follow a final symbolic link.
-            if try FileManager.default.attributesOfItem(atPath: permit.path)[.type] as? FileAttributeType == .typeRegular {
+        try LocalFiles.checkPath(directory)
+        // One `lstat`: it does not follow a final symbolic link, and an entry already gone is the outcome wanted.
+        var info = stat()
+        if lstat(permit.path, &info) == 0 {
+            if info.st_mode & S_IFMT == S_IFREG {
                 // `unlink` removes only that one name: a directory swapped in after the check fails instead of being
                 // removed recursively, and a symlink is removed itself, never its target.
                 guard unlink(permit.path) == 0 || errno == ENOENT else {
@@ -191,6 +188,8 @@ public final class StorageFreeingCoordinator {
                     throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
                 }
             }
+        } else if errno != ENOENT {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
         }
         try LocalFiles.syncDirectory(directory)
     }
@@ -227,6 +226,18 @@ public final class StorageFreeingCoordinator {
     /// on the reserved connection. Keep the reason after a restart.
     public func reportAnomaly(_ reason: String) throws {
         try lockForReview(StorageFreeingObservation(detail: reason))
+    }
+
+    /// The same for one durable incident that a caller may report again (a retry after its own journal write failed):
+    /// its review record is named by the incident, and a repeat report of an incident already recorded, with storage
+    /// freeing still locked, writes nothing.
+    public func reportAnomaly(_ reason: String, incident: UUID) throws {
+        let review = directory.appending(path: "review-\(incident.uuidString).json")
+        if try LocalFiles.exists(review), !armed, state.qualified == nil,
+           try FileManager.default.attributesOfItem(atPath: review.path)[.type] as? FileAttributeType == .typeRegular {
+            return
+        }
+        try lockForReview(StorageFreeingObservation(detail: reason), review: review)
     }
 
     private struct StorageFreeingObservation: Error, CustomStringConvertible {
@@ -297,7 +308,7 @@ public final class StorageFreeingCoordinator {
         }
     }
 
-    private func lockForReview(_ error: Error) throws {
+    private func lockForReview(_ error: Error, review: URL? = nil) throws {
         offered = nil
         try revokePermit()
         var next = state
@@ -307,7 +318,7 @@ public final class StorageFreeingCoordinator {
         try save(next)
         if let detail = next.message {
             notify(detail)
-            try local.writeOnce(JSONEncoder().encode(detail), to: directory.appending(path: "review-\(UUID().uuidString).json"))
+            try local.writeOnce(JSONEncoder().encode(detail), to: review ?? directory.appending(path: "review-\(UUID().uuidString).json"))
         }
     }
 

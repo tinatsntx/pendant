@@ -132,7 +132,10 @@ final class LocalFiles: DurableFiles {
         try Self.checkPath(url)
         let parent = url.deletingLastPathComponent()
         try Self.directory(parent)
-        if FileManager.default.fileExists(atPath: url.path) {
+        if try Self.exists(url) {
+            // Without following a final symbolic link: only a regular file this writer published can match.
+            guard try FileManager.default.attributesOfItem(atPath: url.path)[.type] as? FileAttributeType == .typeRegular
+            else { throw CoreError.unsafePath }
             let existing = try FileHandle(forUpdating: url)
             defer { try? existing.close() }
             guard try existing.read(upToCount: bytes.count + 1) ?? Data() == bytes else { throw CoreError.conflict }
@@ -144,6 +147,9 @@ final class LocalFiles: DurableFiles {
         let temporary = parent.appendingPathComponent(".pending-" + UUID().uuidString)
         let handle = try create(temporary)
         defer { try? handle.close() }
+        // A write that fails before publication leaves no temporary behind, as `DurableReplacement` does.
+        var published = false
+        defer { if !published { try? FileManager.default.removeItem(at: temporary) } }
         try handle.write(contentsOf: bytes)
         if url.pathExtension == "page" { stage(.pageWritten) }
         try Self.sync(handle)
@@ -152,6 +158,7 @@ final class LocalFiles: DurableFiles {
         try handle.close()
         beforePublish(url)
         try FileManager.default.moveItem(at: temporary, to: url)
+        published = true
         if url.pathExtension == "page" { stage(.pageRenamed) }
         try Self.syncDirectory(parent)
     }

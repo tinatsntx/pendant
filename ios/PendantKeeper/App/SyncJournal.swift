@@ -199,6 +199,9 @@ struct SyncJournal: Codable, Equatable {
     /// A storage-freeing lock not yet recorded by a coordinator. Written before the record that needed it is cleared
     /// or retired; the coordinator installed next records it, and only then is it removed.
     var storageLockPending: String?
+    /// Identifies `storageLockPending`, so a coordinator that already recorded it writes nothing when it is reported
+    /// again because removing it from the journal failed. Absent in journals written before it existed.
+    var storageLockIncident: UUID?
 
     static let historyLimit = 200
     static let eventLimit = 2_000
@@ -389,15 +392,20 @@ final class SyncJournalStore {
         record.holdLocked = true
         var next = journal
         next.active = record
-        next.storageLockPending = journal.storageLockPending ?? reason
+        if journal.storageLockPending == nil {
+            next.storageLockPending = reason
+            // The record names the incident, as when the same lock was kept only in memory before.
+            next.storageLockIncident = id
+        }
         try commit(next)
     }
 
     /// A storage-freeing lock that no coordinator could record yet.
-    func deferStorageLock(_ reason: String) throws {
+    func deferStorageLock(_ reason: String, incident: UUID = UUID()) throws {
         guard journal.storageLockPending == nil else { return }
         var next = journal
         next.storageLockPending = reason
+        next.storageLockIncident = incident
         try commit(next)
     }
 
@@ -406,6 +414,7 @@ final class SyncJournalStore {
         guard journal.storageLockPending != nil else { return }
         var next = journal
         next.storageLockPending = nil
+        next.storageLockIncident = nil
         try commit(next)
     }
 
