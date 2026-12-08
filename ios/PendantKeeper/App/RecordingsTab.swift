@@ -1,10 +1,15 @@
 import Foundation
 import Observation
+import PendantAssistant
 import PendantAudio
 import PendantAudioUI
+import PendantModels
 import PendantTranscripts
 import PendantTranscriptsUI
 import SwiftUI
+#if canImport(UIKit)
+import UIKit
+#endif
 
 @MainActor
 @Observable
@@ -15,6 +20,10 @@ final class KeeperMedia: ArchiveConsumer {
     private(set) var refreshID = 0
     private(set) var hasIndexed = false
     private var recordings: [String: Recording] = [:]
+    /// The privacy index (`KeeperPrivacy.archiveIndex`). Scans tell it how they ended so it can judge
+    /// Private days; it never changes which recordings a list, Transcribe or scheduling sees: each of
+    /// them uses its own scan, as on `main` (review of 808ec7d, Codex finding 1).
+    let privacyIndex: ArchivePageIndex
 
     init(library: KeeperArchive) throws {
         let support = library.root.deletingLastPathComponent()
@@ -22,13 +31,23 @@ final class KeeperMedia: ArchiveConsumer {
         try Self.prepare(audio)
         index = try RecordingIndex(archive: library.archive, derivedRoot: audio)
         transcriptDirectory = support.appending(path: "Transcript Library", directoryHint: .isDirectory)
+        privacyIndex = KeeperPrivacy.shared?.archiveIndex
+            ?? ArchivePageIndex(archiveGeneration: { KeeperArchive.privacyGeneration })
         library.addConsumer(self)
+        Self.active = self
     }
+
+    /// The media for the open archive, if any, so a hand-off or Shortcut can bring the privacy index up
+    /// to date (`ensurePrivacyIndex`).
+    private(set) weak static var active: KeeperMedia?
+    /// Opens the shared archive and its media, waiting for an open already under way, as a cold-launch
+    /// charging wake does (`KeeperAutomation.openMedia`). Set at launch.
+    static var opener: (@MainActor () async throws -> KeeperMedia)?
 
     func openTranscriptStore() throws -> TranscriptStore {
         if let transcripts { return transcripts }
-        try Self.prepare(transcriptDirectory)
-        let store = try TranscriptStore(directory: transcriptDirectory)
+        // One store per process, shared with the Shortcuts actions and the Private marks.
+        let store = try KeeperTranscripts.store(at: transcriptDirectory)
         transcripts = store
         return store
     }
@@ -40,12 +59,112 @@ final class KeeperMedia: ArchiveConsumer {
     }
 
     func archiveDidChange(archive: KeeperArchive) {
+        // The privacy index already went stale when the archive changed (`KeeperArchive.privacyGeneration`
+        // moves at each commit, before anyone is told), so a scan started since stays current.
         refreshID += 1
     }
 
     func update(_ snapshot: RecordingIndex.Snapshot) {
         recordings = Dictionary(uniqueKeysWithValues: snapshot.recordings.map { ($0.id, $0) })
         hasIndexed = true
+    }
+
+    /// Whether the iPhone is unlocked now.
+    static var isUnlocked: Bool {
+        #if canImport(UIKit)
+        UIApplication.shared.isProtectedDataAvailable
+        #else
+        true
+        #endif
+    }
+
+    /// Counts locks and unlocks (`protectedDataChanged`), so a scan that spans one is rejected even if
+    /// the iPhone is unlocked again by the time it ends.
+    private(set) static var protectedDataChanges = 0
+
+    /// Call synchronously when the iPhone locks or unlocks, before anything else hears of it: pages
+    /// become readable or unreadable, so an earlier scan may have missed some. Moves the archive's
+    /// generation and with it the privacy epoch (`KeeperArchive.archiveChanged`).
+    static func protectedDataChanged() {
+        protectedDataChanges += 1
+        KeeperArchive.archiveChanged()
+    }
+
+    /// Call before a scan of the archive starts, for the privacy index only. Returns what to call when it
+    /// ends, with its snapshot or with nil when it failed; that says how the index took it
+    /// (`ArchivePageIndex.finish`). A cancelled scan is abandoned instead: the caller does not call it.
+    /// It is accepted only when it read to the end with the iPhone unlocked from start to end, with no
+    /// lock or unlock between, no newer scan published or failed first, and no archive change while it
+    /// ran. Pages it could not read do not reject it: the privacy index records them, and only
+    /// transcripts that touch them are refused. The outcome only says whether the scan was published to
+    /// the privacy index: the caller always goes on with its own snapshot, as on `main`.
+    func beginScan() -> @MainActor (RecordingIndex.Snapshot?) -> ArchivePageIndex.ScanOutcome {
+        let startedUnlocked = Self.isUnlocked
+        let changesAtStart = Self.protectedDataChanges
+        let index = privacyIndex
+        let scan = index.beginScan()
+        return { snapshot in
+            let unlockedThroughout = startedUnlocked && Self.isUnlocked && Self.protectedDataChanges == changesAtStart
+            return index.finish(scan, clock: snapshot.map(Self.pageClock), unlockedThroughout: unlockedThroughout)
+        }
+    }
+
+    /// Every page's wall-clock span in a snapshot, and the pages it could not use, for the privacy index.
+    nonisolated static func pageClock(_ snapshot: RecordingIndex.Snapshot) -> ArchivePageClock {
+        ArchivePageClock(pages: snapshot.recordings.flatMap { recording in
+            recording.pageSpans.map {
+                ArchivePageClock.Page(device: recording.scope.device, session: recording.scope.session,
+                                      epoch: recording.scope.epoch, page: $0.page, span: $0.span)
+            }
+        }, unreadable: problemPages(snapshot))
+    }
+
+    /// The pages a snapshot reports a problem with, any problem, as whole-page ranges.
+    nonisolated static func problemPages(_ snapshot: RecordingIndex.Snapshot) -> [RecordingRange] {
+        snapshot.issues.map {
+            RecordingRange.pages(device: $0.scope.device, session: $0.scope.session, epoch: $0.scope.epoch,
+                                 first: $0.indices.lowerBound, last: $0.indices.upperBound)
+        }
+    }
+
+    /// How long a hand-off or Shortcut waits for the archive to open on a cold launch.
+    static let archiveOpenTimeout: Duration = .seconds(20)
+
+    /// Scans the archive now if the privacy index is not current, as automatic transcription does,
+    /// first waiting for the archive to open if Keeper was just launched (a Shortcut run by an
+    /// automation). Read-only. Called before a hand-off or a Shortcut is composed or released while a
+    /// day is marked. The action is refused afterwards only if the archive did not open in time, the
+    /// iPhone is locked, or the scan failed (`PrivacyIndexRefresh`).
+    static func ensurePrivacyIndex() async {
+        guard let index = KeeperPrivacy.shared?.archiveIndex else { return }
+        _ = await PrivacyIndexRefresh.ensure(index: index, timeout: archiveOpenTimeout,
+                                             open: { try await openForPrivacy() }, scan: { await scanForPrivacy() })
+    }
+
+    /// Waits for the archive to be ready to read, even when its media is already open (a launch while
+    /// locked opens the media before the ledger can be read): the opener waits for the archive as a
+    /// charging wake does (`SyncEngine.archiveForProcessing`), within `ensurePrivacyIndex`'s timeout.
+    private static func openForPrivacy() async throws {
+        guard let opener else {
+            if active != nil { return }
+            throw KeeperArchiveError.notIndexed
+        }
+        _ = try await opener()
+    }
+
+    private static func scanForPrivacy() async {
+        guard let media = active else { return }
+        let finish = media.beginScan()
+        let index = media.index
+        let worker = Task.detached(priority: .userInitiated) { try index.refresh() }
+        do {
+            let snapshot = try await withTaskCancellationHandler { try await worker.value } onCancel: { worker.cancel() }
+            _ = finish(snapshot)
+        } catch is CancellationError {
+            // Abandoned, not failed: an unfinished scan changes nothing.
+        } catch {
+            _ = finish(nil)
+        }
     }
 
     func recording(id: String) -> Recording? { recordings[id] }
@@ -61,7 +180,10 @@ struct KeeperLibraryTab: View {
     let section: Section
     @Environment(SyncEngine.self) private var engine
     @Environment(KeeperAutomation.self) private var automation
+    @Environment(\.scenePhase) private var scenePhase
     @State private var path = NavigationPath()
+    @State private var aiState = KeeperAIState.shared
+    @State private var handoff: HandoffRequest?
 
     init(section: Section) { self.section = section }
 
@@ -73,8 +195,12 @@ struct KeeperLibraryTab: View {
                         switch destination {
                         case .search:
                             if let store = media.transcripts {
-                                TranscriptSearchView(store: store, onSelect: openPassage)
-                                    .navigationTitle("Search Transcripts")
+                                TranscriptSearchView(store: store, onSelect: openPassage) { query, _ in
+                                    if KeeperFeatures.transcriptExport {
+                                        AskAppsMenu(selection: .search(query: query))
+                                    }
+                                }
+                                .navigationTitle("Search Transcripts")
                             } else {
                                 transcriptsUnavailable
                             }
@@ -104,13 +230,40 @@ struct KeeperLibraryTab: View {
                 ProgressView("Opening library")
             }
         }
+        .onChange(of: scenePhase) { _, phase in
+            // A Shortcut may have saved an AI note while Keeper was in the background. Both library tabs
+            // share one state, so only Today's tab reloads it, once per resume.
+            if phase == .active, section == .today { aiState.reload() }
+        }
+        // Transcript export is off in this release: no hand-off can be presented, and the sheet would
+        // only say so (`KeeperFeatures.transcriptExport`).
+        .environment(\.presentHandoff, presentHandoff)
+        .sheet(item: $handoff) { request in
+            if KeeperFeatures.transcriptExport {
+                NavigationStack { HandoffSheet(target: request.target, selection: request.selection) }
+            } else {
+                Text(HandoffRefusal.turnedOff.message).padding()
+            }
+        }
+    }
+
+    /// Opens the hand-off sheet; nil while transcript export is off, so no hand-off can be presented.
+    private var presentHandoff: (@MainActor @Sendable (HandoffRequest) -> Void)? {
+        guard KeeperFeatures.transcriptExport else { return nil }
+        return { [binding = $handoff] request in binding.wrappedValue = request }
     }
 
     @ViewBuilder private func root(_ media: KeeperMedia) -> some View {
         switch section {
         case .today:
             if let store = media.transcripts {
-                TodayView(store: store, onSelectPassage: openPassage)
+                TodayView(store: store, onSelectPassage: openPassage, extraDays: { await KeeperAIState.noteDays($0) },
+                          extrasRevision: aiState.revision, listedDayAccessory: { listed in
+                    KeeperDayAccessory(listed: listed)
+                }, notesOnlyDay: { day in
+                    // A day listed only for its AI notes shows just them (`TodayListing.content`).
+                    AINotesSection(day: day)
+                })
             } else {
                 transcriptsUnavailable
             }
@@ -154,6 +307,11 @@ private struct KeeperRecordingDetail: View {
                 } else {
                     Label(automation.problem ?? "Transcripts unavailable", systemImage: "exclamationmark.triangle")
                 }
+            }
+            PrivateMarkSection(subject: .recording(recording.id, range: recording.archiveRange))
+            // Transcript export is off in this release (`KeeperFeatures.transcriptExport`).
+            if KeeperFeatures.transcriptExport, transcripts != nil {
+                AskAppsSection(selection: .recording(recording.id))
             }
         }
     }
@@ -210,5 +368,15 @@ private struct KeeperTranscript: View {
 extension Recording {
     func transcriptDate(at offset: TimeInterval) -> Date {
         wallClockDate(atAudioOffset: min(max(0, offset), duration)) ?? start.addingTimeInterval(offset)
+    }
+}
+
+extension Recording {
+    /// A recording that holds the rest of its last page ends at that page's end
+    /// (`RecordingRange.recording`), so marks stay exact when recordings are regrouped.
+    var archiveRange: RecordingRange? {
+        RecordingRange.recording(device: scope.device, session: scope.session, epoch: scope.epoch, firstPage: firstIndex,
+                                 firstPacket: UInt32(clamping: firstPacket), lastPage: lastIndex,
+                                 endPacket: UInt32(clamping: endPacket), ownsRestOfLastPage: ownsRestOfLastPage)
     }
 }

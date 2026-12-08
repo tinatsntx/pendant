@@ -43,6 +43,46 @@ public struct Transcript: Codable, Equatable, Sendable {
     func startDate(for segment: TranscriptSegment) -> Date {
         segment.wallClockStart ?? recordingStart.addingTimeInterval(segment.startOffset)
     }
+
+    /// Every instant this recording may cover, as one absolute span from its earliest to its latest:
+    /// the recording's start; each segment from its wall-clock start to that plus its length, and from
+    /// the recording's start plus its start offset to plus its end offset; and the recorded audio's start
+    /// and end when the source is known. A span, not a list of days, so it holds silence before the
+    /// first words and after the last, a passage that runs past midnight, and any time zone. Keeper's
+    /// Private days are judged against it.
+    ///
+    /// Keeper's privacy check takes a recording's span, gaps between pages included, from the audio
+    /// archive's page clock. It uses this span as well, and a transcript the archive cannot place counts
+    /// as Private while any day is marked (`StoredPrivacyMarks` in PendantModels).
+    public var coveredSpan: DateInterval {
+        var earliest = recordingStart
+        var latest = recordingStart
+        func include(_ date: Date) {
+            guard date.timeIntervalSinceReferenceDate.isFinite else { return }
+            earliest = min(earliest, date)
+            latest = max(latest, date)
+        }
+        for segment in segments {
+            let length = max(0, segment.endOffset - segment.startOffset)
+            let start = startDate(for: segment)
+            include(start)
+            include(start.addingTimeInterval(length))
+            include(recordingStart.addingTimeInterval(segment.startOffset))
+            include(recordingStart.addingTimeInterval(max(segment.startOffset, segment.endOffset)))
+        }
+        if let source = sourceRevision {
+            include(source.start)
+            include(source.start.addingTimeInterval(max(0, source.duration)))
+        }
+        return DateInterval(start: earliest, end: latest)
+    }
+
+    /// The segments a search hit's match covers, from the segment it starts in to the one it ends in.
+    /// A phrase can run across a segment boundary, so the starting segment alone may not hold all of it.
+    public func segments(for hit: TranscriptSearchHit) -> [TranscriptSegment] {
+        let last = max(hit.offsetSeconds, hit.endOffsetSeconds)
+        return segments.filter { $0.startOffset >= hit.offsetSeconds && $0.startOffset <= last }
+    }
 }
 
 public struct TranscriptSegment: Codable, Equatable, Sendable {

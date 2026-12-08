@@ -1,5 +1,6 @@
 import Foundation
 import Observation
+import PendantAssistant
 import PendantModels
 import SwiftUI
 
@@ -28,6 +29,10 @@ final class AISettingsModel {
     private(set) var setupResult: [String: String] = [:]
     private(set) var busy: Set<String> = []
     var problem: String?
+    /// "Let Shortcuts get transcripts without asking" (phase 2b). Off unless the owner turns it on.
+    private(set) var shortcutsWithoutAsking = false
+    /// Why the Shortcuts setting could not be read. Until fixed, Shortcuts asks every time.
+    private(set) var shortcutsProblem: String?
 
     init(services: AIServices? = .shared) {
         self.services = services
@@ -50,6 +55,19 @@ final class AISettingsModel {
         let settings = library.loadFeatureSettings()
         policies = settings.policies
         settingsState = settings.state
+        // Shortcuts are off in this release (`KeeperFeatures.shortcuts`): their setting is not read.
+        if KeeperFeatures.shortcuts {
+            do {
+                shortcutsWithoutAsking = try library.loadShortcutSettings().getTranscriptsWithoutAsking
+                shortcutsProblem = nil
+            } catch {
+                shortcutsWithoutAsking = false
+                shortcutsProblem = "The Shortcuts setting could not be read, so Shortcuts asks every time. \(AssistantLibrary.describe(error))"
+            }
+        } else {
+            shortcutsWithoutAsking = false
+            shortcutsProblem = nil
+        }
         guard let registry else { return }
         // Routes and switches decide which keys background use needs; a config edit can change them.
         do {
@@ -249,6 +267,17 @@ final class AISettingsModel {
         await reload()
     }
 
+    func setShortcutsWithoutAsking(_ value: Bool) async {
+        guard let library else { return }
+        do {
+            try library.setShortcutsGetTranscriptsWithoutAsking(value)
+            problem = nil
+        } catch {
+            problem = "The setting was not saved. \(AssistantLibrary.describe(error))"
+        }
+        await reload()
+    }
+
     func providerName(_ id: String) -> String { catalog?.provider(id)?.name ?? id }
 }
 
@@ -306,6 +335,23 @@ struct AISettingsView: View {
                     Text("Activity")
                 } footer: {
                     Text("Each request off the iPhone is listed with its time, provider, model, tokens and estimated cost. The log holds no text.")
+                }
+                // Hidden while transcript export is off: no Shortcuts action returns transcripts
+                // (`KeeperFeatures.transcriptExport`).
+                if KeeperFeatures.transcriptExport {
+                Section {
+                    Toggle("Let Shortcuts get transcripts without asking", isOn: Binding(
+                        get: { model.shortcutsWithoutAsking },
+                        set: { value in Task { await model.setShortcutsWithoutAsking(value) } }))
+                        .disabled(model.shortcutsProblem != nil)
+                    if let problem = model.shortcutsProblem {
+                        Label(problem, systemImage: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                    }
+                } header: {
+                    Text("Shortcuts")
+                } footer: {
+                    Text("When off, Get Keeper transcripts asks you before it gives a shortcut any text, and says how much. Turn on to let an automation run without asking; the shortcut can then pass transcripts to other apps unattended. Private days and recordings are never included either way.")
+                }
                 }
                 ConfigStatusSection(catalog: registry.catalog, settingsState: model.settingsState)
             } else if model.problem == nil {

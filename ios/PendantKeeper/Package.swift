@@ -3,8 +3,9 @@ import PackageDescription
 
 let package = Package(
     name: "PendantKeeper",
-    platforms: [.macOS(.v14)],
-    dependencies: [.package(path: "../PendantCore")],
+    // macOS 15 matches PendantTranscripts, whose pure PendantTodayListing the tests check.
+    platforms: [.macOS(.v15)],
+    dependencies: [.package(path: "../PendantCore"), .package(path: "../PendantTranscripts")],
     targets: [
         .target(
             name: "PendantKeeper",
@@ -13,11 +14,13 @@ let package = Package(
             exclude: ["AboutView.swift", "DiagnosticsView.swift", "Info.plist", "Info-Provisioning.plist", "KeeperViews.swift", "KeeperBluetooth.swift", "KeeperAutomation.swift",
                       "PendantKeeperApp.swift", "RecordingsTab.swift", "StorageTrial.swift",
                       "Info-iCloud.plist", "PendantKeeper-iCloud.entitlements",
-                      "AISettingsView.swift", "AIServices.swift"]
+                      "AISettingsView.swift", "AIServices.swift",
+                      "KeeperHandoff.swift", "HandoffViews.swift", "KeeperShortcuts.swift"]
         ),
         .testTarget(
             name: "PendantKeeperTests",
-            dependencies: ["PendantKeeper", .product(name: "PendantCore", package: "PendantCore")],
+            dependencies: ["PendantKeeper", .product(name: "PendantCore", package: "PendantCore"),
+                           .product(name: "PendantTodayListing", package: "PendantTranscripts")],
             path: "Tests"
         ),
     ]

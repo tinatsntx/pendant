@@ -48,6 +48,24 @@ public enum OutboundRefusal: String, Sendable, Codable, Equatable, CaseIterable 
 public protocol PrivacyMarks: Sendable {
     /// The recordings among `ids` that are Private now, either themselves or through their day.
     func privateRecordings(among ids: Set<String>) async -> Set<String>
+    /// The same check on sources read in the same step as the text being judged, never looked up again
+    /// by ID. Marks that do not read transcript sources answer as `privateRecordings(among:)`.
+    func privateRecordings(among ids: Set<String>, snapshots: [String: TranscriptSource]) async -> Set<String>
+    /// Whether the answer depends on the archive's page clock now, as when a day is marked, so a change
+    /// to the archive can change it. Default false.
+    func dependsOnArchive() async -> Bool
+    /// Why the marks cannot judge recordings now, such as an archive Keeper is still checking; nil when
+    /// they can. Meanwhile `privateRecordings` counts every recording it cannot judge as Private, so
+    /// callers that show a message refuse with this one instead of "everything is Private".
+    func unavailable() async -> String?
+}
+
+extension PrivacyMarks {
+    public func unavailable() async -> String? { nil }
+    public func privateRecordings(among ids: Set<String>, snapshots: [String: TranscriptSource]) async -> Set<String> {
+        await privateRecordings(among: ids)
+    }
+    public func dependsOnArchive() async -> Bool { false }
 }
 
 /// Treats every recording as Private. Keeper uses this until phase 2b stores real marks, so no
@@ -105,11 +123,14 @@ public struct OutboundGate: Sendable {
         public let foreground: OutboundRefusal?
         public let background: OutboundRefusal?
         public let revision: UInt64
+        /// The gate's holds counter (`OutboundGate.holds`) read with `revision`.
+        public let holds: UInt64
 
-        public init(foreground: OutboundRefusal?, background: OutboundRefusal?, revision: UInt64 = 0) {
+        public init(foreground: OutboundRefusal?, background: OutboundRefusal?, revision: UInt64 = 0, holds: UInt64 = 0) {
             self.foreground = foreground
             self.background = background
             self.revision = revision
+            self.holds = holds
         }
 
         public func refusal(inForeground: Bool) -> OutboundRefusal? { inForeground ? foreground : background }
@@ -124,16 +145,22 @@ public struct OutboundGate: Sendable {
     /// phase 2b must change it whenever a Private mark changes. The default never changes, for gates
     /// whose inputs are fixed, such as tests.
     public let revision: @Sendable () -> UInt64
+    /// A counter that changes whenever a Private mark still being written is held or released
+    /// (`PendingPrivateMarks.generation`). Kept apart from `revision`, which model lists are stamped
+    /// with, so a held mark makes a decision stale without making the model list stale.
+    public let holds: @Sendable () -> UInt64
 
     public init(policies: @escaping @Sendable () async -> [Feature: FeaturePolicy], marks: any PrivacyMarks,
-                revision: @escaping @Sendable () -> UInt64 = { 0 }) {
+                revision: @escaping @Sendable () -> UInt64 = { 0 }, holds: @escaping @Sendable () -> UInt64 = { 0 }) {
         self.policies = policies
         self.marks = marks
         self.revision = revision
+        self.holds = holds
     }
 
-    /// Whether nothing the verdicts were derived from has changed since they were taken.
-    public func isCurrent(_ verdicts: Verdicts) -> Bool { revision() == verdicts.revision }
+    /// Whether nothing the verdicts were derived from has changed since they were taken: neither the
+    /// revision nor the Private marks still being written.
+    public func isCurrent(_ verdicts: Verdicts) -> Bool { revision() == verdicts.revision && holds() == verdicts.holds }
 
     /// Nil when the request may go. Locality is computed from the address, never from the config.
     public func check(provider: ProviderSpec, url: URL, purpose: Purpose) async -> OutboundRefusal? {
@@ -155,8 +182,9 @@ public struct OutboundGate: Sendable {
     public func verdicts(provider: ProviderSpec, url: URL, purpose: Purpose) async -> Verdicts {
         // Read before the snapshot: a change while it is taken leaves the snapshot stale, never current.
         let current = revision()
+        let holds = holds()
         let revision = provider.catalogRevision ?? current
-        func both(_ refusal: OutboundRefusal?) -> Verdicts { Verdicts(foreground: refusal, background: refusal, revision: revision) }
+        func both(_ refusal: OutboundRefusal?) -> Verdicts { Verdicts(foreground: refusal, background: refusal, revision: revision, holds: holds) }
         guard revision == current else { return both(.policyChanged) }
         guard let base = provider.baseURL, Self.sameEndpoint(url, base) else { return both(.hostNotInConfig) }
         guard let host = HostLocality.host(of: url) else { return both(.hostNotInConfig) }
@@ -168,7 +196,7 @@ public struct OutboundGate: Sendable {
         }
         switch purpose {
         case .setup(let background):
-            return Verdicts(foreground: background ? .setupNotForeground : nil, background: .setupNotForeground, revision: revision)
+            return Verdicts(foreground: background ? .setupNotForeground : nil, background: .setupNotForeground, revision: revision, holds: holds)
         case .feature(let feature, let background, let sources):
             guard locality.leavesPhone else { return both(nil) }
             let policy = await policies()[feature] ?? .onDeviceOnly
@@ -189,7 +217,7 @@ public struct OutboundGate: Sendable {
                     privacy = await marks.privateRecordings(among: ids).isEmpty ? nil : .privateMaterial
                 }
             }
-            return Verdicts(foreground: privacy, background: backgroundRefusal ?? privacy, revision: revision)
+            return Verdicts(foreground: privacy, background: backgroundRefusal ?? privacy, revision: revision, holds: holds)
         }
     }
 

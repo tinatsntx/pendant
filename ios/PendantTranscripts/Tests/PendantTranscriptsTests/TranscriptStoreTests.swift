@@ -101,6 +101,13 @@ func temporaryDirectory() throws -> URL {
     #expect(abs(first.offsetSeconds - 14.25) <= 2)
     #expect(first.snippet.contains("synthetic lantern"))
     #expect(hits.last?.offsetSeconds == 28)
+    // Codex P2-6: the first match runs from "A synthetic" into "lantern shines here."; the hit keeps
+    // both segments, so a hand-off quotes the whole match.
+    #expect(first.endOffsetSeconds == 16.1)
+    #expect(earlier.segments(for: first).map(\.text) == ["A synthetic", "lantern shines here."])
+    #expect(hits.last?.endOffsetSeconds == 28)
+    #expect(try #require(hits.last).recordingID == earlier.recordingID)
+    #expect(earlier.segments(for: try #require(hits.last)).map(\.text) == ["Another synthetic lantern."])
     #expect(try await store.search("creme brulee").count == 1)
     #expect(try await store.search("synthetic OR later").isEmpty)
     #expect(try await store.search("%%").isEmpty)
@@ -213,4 +220,255 @@ func temporaryDirectory() throws -> URL {
     let segment = try #require(decoded.segments.first)
     #expect(segment.wallClockStart == nil)
     #expect(decoded.startDate(for: segment) == Date(timeIntervalSinceReferenceDate: 107))
+}
+
+/// Phase 2b: Keeper judges Private days against each recording's absolute span, not the day index.
+@Test func spansCoverAPassageAcrossMidnightAndSkipUnknown() async throws {
+    let directory = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let store = try TranscriptStore(directory: directory, timeZone: .gmt)
+    let iso = ISO8601DateFormatter()
+    let start = try #require(iso.date(from: "2026-12-01T23:59:55Z"))
+    // One passage from 23:59:55 to 00:00:10: the index files it under Dec 1 only.
+    try await store.save(Transcript(recordingID: "night", recordingStart: start, segments: [
+        TranscriptSegment(startOffset: 0, endOffset: 15, text: "Across midnight."),
+    ], engine: .speechAnalyzer, localeIdentifier: "en_US"))
+    #expect(try await store.transcriptDay("2026-12-02").passages.isEmpty)
+    let end = try #require(iso.date(from: "2026-12-02T00:00:10Z"))
+    #expect(try await store.transcript(for: "night")?.coveredSpan == DateInterval(start: start, end: end))
+    #expect(try await store.transcript(for: "missing") == nil)
+}
+
+/// The span starts at the recording's start, before its first words, and runs to the end of the
+/// recorded audio when the source is known.
+@Test func spanIncludesSilenceBeforeTheFirstWordsAndAfterTheLast() async throws {
+    let iso = ISO8601DateFormatter()
+    let start = try #require(iso.date(from: "2026-12-01T23:55:00Z"))
+    var transcript = Transcript(recordingID: "quiet", recordingStart: start, segments: [
+        TranscriptSegment(startOffset: 360, endOffset: 370, text: "First words at 00:01."),
+    ], engine: .speechAnalyzer, localeIdentifier: "en_US")
+    #expect(transcript.coveredSpan == DateInterval(start: start, end: start.addingTimeInterval(370)))
+    transcript.sourceRevision = RecordingRevision(start: start, duration: 7_200, revision: "r1")
+    #expect(transcript.coveredSpan == DateInterval(start: start, end: start.addingTimeInterval(7_200)))
+}
+
+/// Round 12, Codex finding 2, as on `main`: the open store keeps the zone it was opened in for its
+/// whole life. Nothing moves it, so its day index, exports and a committed summary stay in that zone;
+/// a store opened later in another zone names days there (its open-time rebuild, as on `main`).
+@Test func theOpenStoreKeepsItsZoneAndSummary() async throws {
+    let directory = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let chicago = try #require(TimeZone(identifier: "America/Chicago"))
+    let losAngeles = try #require(TimeZone(identifier: "America/Los_Angeles"))
+    let store = try TranscriptStore(directory: directory, timeZone: chicago)
+    let iso = ISO8601DateFormatter()
+    let start = try #require(iso.date(from: "2026-12-02T06:15:00Z"))
+    try await store.save(Transcript(recordingID: "trip", recordingStart: start, segments: [
+        TranscriptSegment(startOffset: 0, endOffset: 30, text: "Late words."),
+    ], engine: .speechAnalyzer, localeIdentifier: "en_US"))
+    #expect(try await store.saveSummary(DailySummary(engine: .extractive, text: "Synthetic committed summary."),
+                                        for: store.transcriptDay("2026-12-02")))
+    let summaryFile = directory.appending(path: "summaries/2026-12-02.json")
+    let committed = try Data(contentsOf: summaryFile)
+    #expect(await store.timeZone.identifier == "America/Chicago")
+    let day = try await store.transcriptDay("2026-12-02")
+    #expect(day.passages.map(\.text) == ["Late words."])
+    #expect(day.summary?.text == "Synthetic committed summary.")
+    #expect(day.timeZoneIdentifier == "America/Chicago")
+    let dayStart = try #require(iso.date(from: "2026-12-02T06:00:00Z"))
+    let dayEnd = try #require(iso.date(from: "2026-12-03T06:00:00Z"))
+    #expect(day.shown == DateInterval(start: dayStart, end: dayEnd))
+    #expect(try await store.daysWithSummaries() == ["2026-12-02"])
+    #expect(try await store.daysNeedingSummary().isEmpty)
+    #expect(try Data(contentsOf: summaryFile) == committed)
+    let stamp = try Data(contentsOf: directory.appending(path: ".transcript-projections"))
+    #expect(String(decoding: stamp, as: UTF8.self) == "3 America/Chicago")
+    // Keeper's next launch after the iPhone moved: the store opens in the new zone, as on `main`.
+    let reopened = try TranscriptStore(directory: directory, timeZone: losAngeles)
+    #expect(await reopened.timeZone.identifier == "America/Los_Angeles")
+    #expect(try await reopened.transcriptDay("2026-12-01").passages.map(\.text) == ["Late words."])
+    #expect(try Data(contentsOf: summaryFile) == committed)
+}
+
+/// A store opened in one zone reports the same absolute spans after the iPhone moves to another, so a
+/// long-lived store never judges Private days in a stale zone.
+@Test func spansDoNotDependOnTheStoreTimeZone() async throws {
+    let directory = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let start = try #require(ISO8601DateFormatter().date(from: "2026-12-02T06:15:00Z"))
+    let chicago = try TranscriptStore(directory: directory, timeZone: try #require(TimeZone(identifier: "America/Chicago")))
+    try await chicago.save(Transcript(recordingID: "trip", recordingStart: start, segments: [
+        TranscriptSegment(startOffset: 0, endOffset: 30, text: "Early words."),
+    ], engine: .speechAnalyzer, localeIdentifier: "en_US"))
+    let losAngeles = try TranscriptStore(directory: directory, timeZone: try #require(TimeZone(identifier: "America/Los_Angeles")))
+    let fromChicago = try await chicago.transcript(for: "trip")?.coveredSpan
+    #expect(try await losAngeles.transcript(for: "trip")?.coveredSpan == fromChicago)
+    #expect(fromChicago == DateInterval(start: start, end: start.addingTimeInterval(30)))
+}
+
+/// Codex round 4, 6: one actor call searches and reads each match's segments from the saved
+/// transcript, so a retranscribed recording is quoted as it is now, never by old offsets.
+@Test func searchMatchesReadTheTranscriptAsItIsNow() async throws {
+    let directory = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let store = try TranscriptStore(directory: directory, timeZone: .gmt)
+    let start = try #require(ISO8601DateFormatter().date(from: "2026-12-01T12:00:00Z"))
+    try await store.save(Transcript(recordingID: "dev:1:e1:0:0", recordingStart: start, segments: [
+        TranscriptSegment(startOffset: 0, endOffset: 5, text: "Synthetic lantern at the old offset."),
+        TranscriptSegment(startOffset: 5, endOffset: 9, text: "Something else."),
+    ], engine: .speechAnalyzer, localeIdentifier: "en_US"))
+    let first = try await store.searchMatches("lantern")
+    #expect(first.map { $0.segments.map(\.text) } == [["Synthetic lantern at the old offset."]])
+    try await store.save(Transcript(recordingID: "dev:1:e1:0:0", recordingStart: start, segments: [
+        TranscriptSegment(startOffset: 0, endOffset: 4, text: "Opening words."),
+        TranscriptSegment(startOffset: 40, endOffset: 48, text: "Synthetic lantern, retranscribed."),
+    ], engine: .speechAnalyzer, localeIdentifier: "en_US"))
+    let again = try await store.searchMatches("lantern")
+    #expect(again.count == 1)
+    #expect(again.first?.segments.map(\.startOffset) == [40])
+    #expect(again.first?.segments.map(\.text) == ["Synthetic lantern, retranscribed."])
+    #expect(again.first?.transcript.recordingID == "dev:1:e1:0:0")
+    #expect(try await store.searchMatches("old offset").isEmpty)
+}
+
+/// Round 5, Codex 1: a transcript's text and its version are read together, the version changes when
+/// it is saved again, and a day is read with a snapshot of each transcript in one call.
+@Test func snapshotsCarryAVersionThatMovesWithEachSave() async throws {
+    let directory = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let store = try TranscriptStore(directory: directory, timeZone: .gmt)
+    let start = try #require(ISO8601DateFormatter().date(from: "2026-12-01T12:00:00Z"))
+    func save(_ text: String) async throws {
+        try await store.save(Transcript(recordingID: "dev:1:e1:10:0", recordingStart: start,
+                                        segments: [TranscriptSegment(startOffset: 0, endOffset: 5, text: text)],
+                                        engine: .speechAnalyzer, localeIdentifier: "en_US"))
+    }
+    try await save("First words.")
+    let first = try #require(try await store.snapshot(for: "dev:1:e1:10:0"))
+    #expect(first.transcript.segments.map(\.text) == ["First words."])
+    #expect(await store.versions(of: ["dev:1:e1:10:0", "dev:1:e1:99:0"]) == ["dev:1:e1:10:0": first.version])
+    let day = try await store.daySnapshot("2026-12-01")
+    #expect(day.day.passages.map(\.text) == ["First words."])
+    #expect(day.transcripts["dev:1:e1:10:0"] == first)
+    try await save("Second words.")
+    let second = try #require(try await store.snapshot(for: "dev:1:e1:10:0"))
+    #expect(second.version != first.version)
+    #expect(await store.versions(of: ["dev:1:e1:10:0"]) == ["dev:1:e1:10:0": second.version])
+    let matches = try await store.searchMatches("second", limit: 5)
+    #expect(matches.map(\.version) == [second.version])
+}
+
+// MARK: Read-only APIs the AI features use. Synthetic data only.
+
+/// Round 14, Codex finding 3: a search match carries the recording it was found under, so Keeper can tell a saved
+/// transcript that names another recording and treat it as untrusted.
+@Test func aSearchMatchCarriesTheRecordingItWasFoundUnder() async throws {
+    let directory = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let store = try TranscriptStore(directory: directory, timeZone: .gmt)
+    let start = try #require(ISO8601DateFormatter().date(from: "2026-12-01T12:00:00Z"))
+    try await store.save(words("dev:1:e1:10:0", "Bluebird synthetic words.", at: start))
+    let record = try file(containing: "Bluebird", in: directory)
+    let text = try String(contentsOf: record, encoding: .utf8)
+    let renamed = text.replacingOccurrences(of: #""dev:1:e1:10:0""#, with: #""dev:1:e1:11:0""#)
+    try #require(renamed != text)
+    try Data(renamed.utf8).write(to: record)
+    let match = try #require(try await store.searchMatches("Bluebird").first)
+    #expect(match.recordingID == "dev:1:e1:10:0")
+    #expect(match.transcript.recordingID == "dev:1:e1:11:0")
+}
+
+/// Counts calls, standing in for Keeper's privacy epoch.
+private final class EpochCounter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var count = 0
+    var value: Int { lock.withLock { count } }
+    func advance() { lock.withLock { count += 1 } }
+}
+
+private func words(_ id: String, _ text: String, at start: Date) -> Transcript {
+    Transcript(recordingID: id, recordingStart: start, segments: [TranscriptSegment(startOffset: 0, endOffset: 5, text: text)],
+               engine: .speechAnalyzer, localeIdentifier: "en_US")
+}
+
+private func file(containing text: String, in directory: URL) throws -> URL {
+    let records = directory.appending(path: "recordings", directoryHint: .isDirectory)
+    for file in try FileManager.default.contentsOfDirectory(at: records, includingPropertiesForKeys: nil)
+    where (try? String(contentsOf: file, encoding: .utf8))?.contains(text) == true {
+        return file
+    }
+    throw CocoaError(.fileNoSuchFile)
+}
+
+/// Every file under the store's directory, by relative path.
+private func everything(in directory: URL) throws -> [String: Data] {
+    var result: [String: Data] = [:]
+    let base = directory.standardizedFileURL.path
+    guard let walker = FileManager.default.enumerator(at: directory, includingPropertiesForKeys: [.isRegularFileKey]) else { return result }
+    for case let url as URL in walker where (try? url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true {
+        result[String(url.standardizedFileURL.path.dropFirst(base.count))] = try Data(contentsOf: url)
+    }
+    return result
+}
+
+/// Round 6, Codex 1: the privacy epoch moves before the transcript's JSON is written and again when
+/// the save ends, even when its projections then fail, as `main`'s save does after its JSON write.
+/// The callback is in memory only; the save writes what `main` writes.
+@Test func everySaveMovesThePrivacyEpochAroundTheWriteEvenWhenProjectionsFail() async throws {
+    let directory = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let epoch = EpochCounter()
+    let store = try TranscriptStore(directory: directory, timeZone: .gmt, privacyChanged: { epoch.advance() })
+    let start = try #require(ISO8601DateFormatter().date(from: "2026-12-01T12:00:00Z"))
+    try await store.save(words("dev:1:e1:10:0", "First synthetic words.", at: start))
+    #expect(epoch.value == 2)
+    #expect(try await store.saveSummary(DailySummary(engine: .extractive, text: "Synthetic summary."),
+                                        for: store.transcriptDay("2026-12-01")))
+    #expect(epoch.value == 4)
+    // The day's export cannot be written: a folder stands where the file goes.
+    let blocker = directory.appending(path: "transcripts/2026-12-01.md", directoryHint: .isDirectory)
+    try FileManager.default.removeItem(at: blocker)
+    try FileManager.default.createDirectory(at: blocker, withIntermediateDirectories: true)
+    try Data("x".utf8).write(to: blocker.appending(path: "keep"))
+    await #expect(throws: (any Error).self) {
+        try await store.save(words("dev:1:e1:10:0", "Second synthetic words.", at: start))
+    }
+    #expect(epoch.value == 6)
+    // As on `main`: the JSON, the authoritative copy, was replaced before the export failed.
+    #expect(try await store.snapshot(for: "dev:1:e1:10:0")?.transcript.segments.first?.text == "Second synthetic words.")
+    #expect(!FileManager.default.fileExists(atPath: directory.appending(path: ".transcript-projections").path))
+}
+
+/// Round 18: the reads the AI features use write nothing once projections are current, and throw where
+/// `main`'s `transcript(for:)` and `transcriptDay` throw.
+@Test func theAIReadsWriteNothingAndThrowWhereMainThrows() async throws {
+    let directory = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let store = try TranscriptStore(directory: directory, timeZone: .gmt)
+    let start = try #require(ISO8601DateFormatter().date(from: "2026-12-01T12:00:00Z"))
+    try await store.save(words("dev:1:e1:10:0", "Bluebird synthetic words.", at: start))
+    try await store.save(words("dev:1:e1:20:0", "Kestrel synthetic words.", at: start.addingTimeInterval(600)))
+    let before = try everything(in: directory)
+    _ = try await store.snapshot(for: "dev:1:e1:10:0")
+    _ = try await store.snapshot(for: "dev:1:e1:99:0")
+    _ = await store.versions(of: ["dev:1:e1:10:0", "dev:1:e1:20:0", "dev:1:e1:99:0"])
+    _ = try await store.daySnapshot("2026-12-01")
+    _ = try await store.searchMatches("synthetic")
+    #expect(try everything(in: directory) == before)
+
+    await #expect(throws: CocoaError.self) { try await store.daySnapshot("../2026-12-01") }
+    await #expect(throws: CocoaError.self) { try await store.transcriptDay("../2026-12-01") }
+    // A record that no longer decodes: each read throws where `main`'s reads throw.
+    let record = try file(containing: "Bluebird", in: directory)
+    try Data("{\"recordingID\":".utf8).write(to: record)
+    await #expect(throws: (any Error).self) { try await store.transcript(for: "dev:1:e1:10:0") }
+    await #expect(throws: (any Error).self) { try await store.snapshot(for: "dev:1:e1:10:0") }
+    await #expect(throws: (any Error).self) { try await store.transcriptDay("2026-12-01") }
+    await #expect(throws: (any Error).self) { try await store.daySnapshot("2026-12-01") }
+    await #expect(throws: (any Error).self) { try await store.searchMatches("Bluebird") }
+    // The version is a digest of the bytes, so it still names the file as it is; it never matches the
+    // version of the transcript read before.
+    #expect(await store.versions(of: ["dev:1:e1:10:0"]).count == 1)
+    // A missing record is nil, as on `main`.
+    #expect(try await store.snapshot(for: "dev:1:e1:99:0") == nil)
 }

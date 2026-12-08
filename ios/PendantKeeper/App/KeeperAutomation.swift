@@ -58,6 +58,16 @@ final class KeeperAutomation {
         if let archive { schedule(in: archive) }
     }
 
+    /// The media for the shared archive, waiting for the archive open that launch started, as a
+    /// charging wake does. For a Shortcut run before Keeper's screens have opened anything.
+    func openMedia(engine: SyncEngine) async throws -> KeeperMedia {
+        let library = try await engine.archiveForProcessing()
+        try Task.checkCancellation()
+        _ = try coordinator(for: library)
+        guard let media else { throw KeeperArchiveError.notIndexed }
+        return media
+    }
+
     func onChargingProcessing(engine: SyncEngine, deadline: Date, expiration: ChargingExpiration) async throws {
         let coordinator: KeeperAutoTranscription
         do {

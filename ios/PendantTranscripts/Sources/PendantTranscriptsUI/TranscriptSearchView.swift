@@ -1,19 +1,24 @@
 import PendantTranscripts
 import SwiftUI
 
-public struct TranscriptSearchView: View {
+/// Phrase search over transcripts. A host can add a toolbar item for the current results, such as a
+/// hand-off of the matching passages, with `resultsAccessory`.
+public struct TranscriptSearchView<ResultsAccessory: View>: View {
     private enum SearchState {
         case idle, searching, results([TranscriptSearchHit]), failed(String)
     }
 
     private let store: TranscriptStore
     private let onSelect: (String, TimeInterval) -> Void
+    private let resultsAccessory: (String, [TranscriptSearchHit]) -> ResultsAccessory
     @State private var query = ""
     @State private var state = SearchState.idle
 
-    public init(store: TranscriptStore, onSelect: @escaping (String, TimeInterval) -> Void) {
+    public init(store: TranscriptStore, onSelect: @escaping (String, TimeInterval) -> Void,
+                @ViewBuilder resultsAccessory: @escaping (String, [TranscriptSearchHit]) -> ResultsAccessory) {
         self.store = store
         self.onSelect = onSelect
+        self.resultsAccessory = resultsAccessory
     }
 
     public var body: some View {
@@ -37,6 +42,11 @@ public struct TranscriptSearchView: View {
                 ContentUnavailableView("Search Unavailable", systemImage: "exclamationmark.circle", description: Text(detail))
             }
         }
+        .toolbar {
+            if case .results(let hits) = state, !hits.isEmpty {
+                ToolbarItem(placement: .primaryAction) { resultsAccessory(query, hits) }
+            }
+        }
         .searchable(text: $query, prompt: "Search transcripts")
         .task(id: query) { await search(query) }
     }
@@ -57,5 +67,11 @@ public struct TranscriptSearchView: View {
         } catch {
             if !Task.isCancelled { state = .failed(error.localizedDescription) }
         }
+    }
+}
+
+extension TranscriptSearchView where ResultsAccessory == EmptyView {
+    public init(store: TranscriptStore, onSelect: @escaping (String, TimeInterval) -> Void) {
+        self.init(store: store, onSelect: onSelect, resultsAccessory: { _, _ in EmptyView() })
     }
 }

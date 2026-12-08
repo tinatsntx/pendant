@@ -26,10 +26,15 @@ public struct AssistantLibrary: Sendable {
 
     public let support: URL
     public let directory: URL
+    /// Advanced synchronously at every write of the Private marks, before and after the file is
+    /// replaced (`PrivacyEpoch`). Keeper passes `PrivacyEpoch.shared`; each library made without one has
+    /// its own.
+    public let privacyEpoch: PrivacyEpoch
 
     /// `support` is the app's support folder, the parent of `Transcript Library`.
-    public init(support: URL) {
+    public init(support: URL, privacyEpoch: PrivacyEpoch = PrivacyEpoch()) {
         self.support = support
+        self.privacyEpoch = privacyEpoch
         directory = support.appending(path: Self.folderName, directoryHint: .isDirectory)
     }
 
@@ -257,7 +262,95 @@ public struct AssistantLibrary: Sendable {
     static func loadProblem(_ data: Data) -> String? {
         guard let text = decodedText(data) else { return "Its text encoding could not be read to check for repeated keys." }
         if let key = repeatedKey(in: text) { return "The key \"\(key)\" appears more than once in one object." }
+        if hasRawControlCharacter(in: text) { return "A string holds a control character JSON allows only escaped." }
         return nil
+    }
+
+    /// Why a file this release adds cannot be read, or nil when it can (`SafeJSON`): UTF-8 only, then a
+    /// strict scan of every string's escapes, control characters and repeated keys.
+    static func strictLoadProblem(_ data: Data) -> String? { SafeJSON.problem(data) }
+
+    /// The bytes `SafeJSON` checked, for the decoder, or the reason as an `AssistantLibraryError`.
+    static func checkedBytes(_ data: Data) throws -> Data {
+        do { return try SafeJSON.checked(data) } catch let refusal as SafeJSON.Refusal { throw AssistantLibraryError(refusal.reason) }
+    }
+
+    /// Why the strings in JSON text are not exactly what JSON allows, or nil when they are. One pass over
+    /// the whole file that tracks whether it is inside a string, so keys and values are both checked and
+    /// nothing outside a string is mistaken for one. Inside a string only `\"`, `\\`, `\/`, `\b`, `\f`,
+    /// `\n`, `\r`, `\t` and `\u` with four hex digits are allowed. A `\u` escape for a high surrogate must
+    /// be followed at once by one for a low surrogate, and a low surrogate never stands alone. A string,
+    /// or an escape, still open at the end of the file is refused too.
+    static func stringEscapeProblem(in text: String) -> String? {
+        let scalars = Array(text.unicodeScalars)
+        func hex(at index: Int) -> UInt32? {
+            guard index + 4 <= scalars.count else { return nil }
+            var value: UInt32 = 0
+            for scalar in scalars[index..<index + 4] {
+                guard let digit = Character(scalar).hexDigitValue, scalar.isASCII else { return nil }
+                value = value * 16 + UInt32(digit)
+            }
+            return value
+        }
+        var inString = false
+        var i = 0
+        while i < scalars.count {
+            let scalar = scalars[i]
+            if !inString {
+                if scalar == "\"" { inString = true }
+                i += 1
+                continue
+            }
+            switch scalar {
+            case "\"":
+                inString = false
+                i += 1
+            case "\\":
+                guard i + 1 < scalars.count else { return "A string ends inside an escape." }
+                switch scalars[i + 1] {
+                case "\"", "\\", "/", "b", "f", "n", "r", "t":
+                    i += 2
+                case "u":
+                    guard let unit = hex(at: i + 2) else { return "A string holds a \\u escape without four hex digits." }
+                    if (0xDC00...0xDFFF).contains(unit) { return "A string holds a low surrogate on its own." }
+                    if (0xD800...0xDBFF).contains(unit) {
+                        guard i + 7 < scalars.count, scalars[i + 6] == "\\", scalars[i + 7] == "u",
+                              let low = hex(at: i + 8), (0xDC00...0xDFFF).contains(low) else {
+                            return "A string holds a high surrogate without its low surrogate."
+                        }
+                        i += 12
+                    } else {
+                        i += 6
+                    }
+                default:
+                    return "A string holds an escape JSON does not allow."
+                }
+            default:
+                i += 1
+            }
+        }
+        return inString ? "A string is not closed." : nil
+    }
+
+    /// Whether a string holds a scalar below U+0020 that is not escaped, which JSON forbids. Checked
+    /// before decoding, so such a file is refused the same way on every platform: for the Private
+    /// marks that means every recording is treated as Private, never a trap.
+    static func hasRawControlCharacter(in text: String) -> Bool {
+        var inString = false, escaped = false
+        for scalar in text.unicodeScalars {
+            if !inString {
+                if scalar == "\"" { inString = true }
+            } else if escaped {
+                escaped = false
+            } else if scalar == "\\" {
+                escaped = true
+            } else if scalar == "\"" {
+                inString = false
+            } else if scalar.value < 0x20 {
+                return true
+            }
+        }
+        return false
     }
 
     /// The text of JSON bytes in the encodings JSON allows. A byte-order mark decides first. Without
@@ -354,13 +447,21 @@ public struct AssistantLibrary: Sendable {
     /// Edits read a file, change it and replace it. Two edits at once could each start from the same
     /// file and one would be lost, so every edit in this process runs alone.
     private static let editLock = NSLock()
+    /// The marks and the AI notes are files of their own, so each has its own lock: writing a mark never
+    /// waits behind an AI-notes write of up to 8 MB, nor behind a settings edit.
+    private static let marksLock = NSLock()
+    private static let notesLock = NSLock()
 
     // MARK: Policy revision
 
     /// The files the outbound gate's decisions depend on: the switches, and the owner's config and
     /// the discovered model lists that make up the model list. The usage ledger and activity log are
     /// not among them, so recording a request never invalidates its own decision.
-    static let policyFileNames: Set<String> = [featureSettingsName, userConfigName, discoveredModelsName]
+    /// The Private marks are among them (phase 2b): a mark change invalidates every decision made before it.
+    /// So is "Let Shortcuts get transcripts without asking", which decides whether transcript text leaves
+    /// through Shortcuts without the owner's confirmation.
+    static let policyFileNames: Set<String> = [featureSettingsName, userConfigName, discoveredModelsName, privateMarksName,
+                                               shortcutSettingsName]
 
     /// A counter that changes after every write to a file the outbound gate's decisions depend on
     /// (`policyFileNames`), for `OutboundGate.revision`. It is per folder and per process, read without
@@ -488,11 +589,16 @@ public struct AssistantLibrary: Sendable {
     private static func requireOrdinaryFile(_ info: stat, name: String) throws {
         guard info.st_mode & S_IFMT == S_IFREG else { throw AssistantLibraryError("\(name) is not a regular file.") }
         guard info.st_nlink == 1 else { throw AssistantLibraryError("\(name) has other links, so it may live outside this folder.") }
-        guard info.st_size <= maximumFileSize else { throw AssistantLibraryError("\(name) is too large.") }
+        guard info.st_size <= sizeLimit(name) else { throw AssistantLibraryError("\(name) is too large.") }
     }
 
     private static func requireSize(_ data: Data, name: String) throws {
-        guard data.count <= maximumFileSize else { throw AssistantLibraryError("\(name) is too large.") }
+        guard data.count <= sizeLimit(name) else { throw AssistantLibraryError("\(name) is too large.") }
+    }
+
+    /// Every file is at most 1 MB except the AI notes, which grow with each saved result.
+    static func sizeLimit(_ name: String) -> Int {
+        name == aiNotesName ? maximumAINotesSize : maximumFileSize
     }
 
     // MARK: Helpers
@@ -612,5 +718,342 @@ extension AssistantLibrary: UsageStorage {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
         try save(try encoder.encode(lists), name: Self.discoveredModelsName)
+    }
+}
+
+// MARK: - Private marks and AI notes (phase 2b)
+
+extension AssistantLibrary {
+    static let privateMarksName = "private-marks.json"
+    static let aiNotesName = "ai-notes.json"
+    /// About 400 notes of the longest kind, and thousands of typical ones.
+    static let maximumAINotesSize = 8 << 20
+
+    /// The owner's Private marks. A missing file means nothing is marked. A file that cannot be read,
+    /// repeats a key, has another schema or holds a day, zone or recording the write API would refuse
+    /// throws; callers then treat every recording as Private, and the file is never rewritten until it
+    /// is fixed or removed.
+    public func loadPrivateMarks() throws -> PrivateMarkSet {
+        guard let data = try read(Self.privateMarksName) else { return PrivateMarkSet() }
+        return try Self.decodeMarks(data)
+    }
+
+    /// Marks or unmarks a day (`yyyy-MM-dd`) as it is listed. `shown` is the absolute interval the
+    /// day's passages were grouped by on the screen the owner used, and `timeZone` the zone it was
+    /// listed in, kept for display. The mark covers exactly `shown`, wherever the iPhone is later.
+    /// Marking a day already marked with another interval adds this one; unmarking removes only the
+    /// listing's own marks by exact identity (`PrivateMarkSet.owns`), and keeps marks made as listed in
+    /// another zone, even ones that cover these hours. Bumps `settingsRevision` once the file is replaced.
+    public func setPrivate(_ isPrivate: Bool, day: String, shown: DateInterval, timeZone: String) throws {
+        guard PrivateMarkSet.isDay(day) else { throw AssistantLibraryError("\(day) is not a day Keeper can mark.") }
+        guard PrivateMarkSet.isTimeZoneID(timeZone) else { throw AssistantLibraryError("This iPhone's time zone cannot be recorded with the mark.") }
+        let mark = PrivateDayMark(day: day, timeZone: timeZone, shown: shown)
+        guard mark.shown != nil else { throw AssistantLibraryError("\(day) cannot be marked with the hours it was listed with.") }
+        try updateMarks { marks in
+            if isPrivate {
+                marks.dayMarks.insert(mark)
+            } else {
+                marks.unmarkDay(day, shown: shown, timeZone: timeZone)
+            }
+        }
+    }
+
+    /// Marks or unmarks a day as it is listed in `timeZone`.
+    public func setPrivate(_ isPrivate: Bool, day: String, timeZone: TimeZone) throws {
+        guard let shown = PrivateDayMark.interval(of: day, in: timeZone) else {
+            throw AssistantLibraryError("\(day) is not a day Keeper can mark.")
+        }
+        try setPrivate(isPrivate, day: day, shown: shown, timeZone: timeZone.identifier)
+    }
+
+    /// Unmarks a day with every interval it was marked with.
+    public func unmarkDay(_ day: String) throws {
+        guard PrivateMarkSet.isDay(day) else { throw AssistantLibraryError("\(day) is not a day Keeper can mark.") }
+        try updateMarks { marks in marks.dayMarks = marks.dayMarks.filter { $0.day != day } }
+    }
+
+    /// Marks or unmarks a recording's audio: `range` is the recording the owner toggled, as Keeper groups
+    /// recordings now, from its first position to its last (`RecordingRange`). Marking adds it;
+    /// unmarking removes exactly it from every mark, so a mark that also covers other audio keeps it
+    /// (pages 10 to 20 become 10 to 15 when 16 to 20 is unmarked, and a page shared with a neighbour
+    /// split mid-page keeps the neighbour's packets). Nothing else is removed: an older mark left running
+    /// to the end of its session keeps the part after the recording, whatever the list showed, so a
+    /// later recording stays Private until the owner turns it off itself (`PrivateMarkSet.unmark`).
+    /// One atomic replace of the file; bumps `settingsRevision` once it is replaced.
+    public func setPrivate(_ isPrivate: Bool, range: RecordingRange) throws {
+        guard range.isValid else { throw AssistantLibraryError("That recording cannot be marked.") }
+        try updateMarks { marks in
+            if isPrivate { marks.mark(range) } else { marks.unmark(range) }
+        }
+    }
+
+    /// Marks or unmarks a recording by its Keeper ID, from the position it names through the end of
+    /// `lastPage` (the end of its first page when nil).
+    public func setPrivate(_ isPrivate: Bool, recording id: String, lastPage: UInt32? = nil) throws {
+        let end = lastPage.map { PagePosition(page: $0, packet: PagePosition.endOfPage) }
+        guard let range = RecordingRange(recordingID: id, end: end) else {
+            throw AssistantLibraryError("That recording cannot be marked.")
+        }
+        try setPrivate(isPrivate, range: range)
+    }
+
+    /// The message when a change would make the marks file larger than Keeper reads. Removing audio from
+    /// the middle of a mark splits it in two, so even turning a recording off can grow the file.
+    static let marksFullMessage = "Private marks are full, so this change was not saved and every mark stays as it was."
+
+    /// Every change to the marks: one atomic replace of the file, or nothing. A change that would make
+    /// the file larger than Keeper reads is refused before anything is written.
+    private func updateMarks(_ change: (inout PrivateMarkSet) -> Void) throws {
+        Self.marksLock.lock()
+        defer { Self.marksLock.unlock() }
+        var marks: PrivateMarkSet
+        do {
+            marks = try loadPrivateMarks()
+        } catch {
+            throw AssistantLibraryError("\(Self.privateMarksName): \(Self.describe(error)) Fix or remove the file before changing Private marks.")
+        }
+        let before = marks
+        change(&marks)
+        guard marks != before else { return }
+        let data = try Self.encodeMarks(marks)
+        guard data.count <= Self.sizeLimit(Self.privateMarksName) else { throw AssistantLibraryError(Self.marksFullMessage) }
+        guard (try? Self.decodeMarks(data)) == marks else { throw Self.roundTripError(Self.privateMarksName) }
+        // At the write itself: text judged before it is refused at the last check, whether the write
+        // lands or fails half way.
+        privacyEpoch.advance()
+        defer { privacyEpoch.advance() }
+        try write(data, named: Self.privateMarksName)
+    }
+
+    /// Schema 1, written before day marks kept their time zone.
+    struct MarksFileV1: Codable {
+        var schema: Int
+        var days: [String]
+        var recordings: [String]
+    }
+
+    /// Schema 2: days with their zone.
+    struct MarksFileV2: Codable {
+        var schema: Int
+        var days: [PrivateDayMark]
+        var recordings: [String]
+    }
+
+    /// Schema 3: days with their listed interval, recordings by ID with their last page.
+    struct MarksFileV3: Codable {
+        struct RecordingMark: Codable {
+            var id: String
+            var lastPage: UInt32?
+        }
+        var schema: Int
+        var days: [PrivateDayMark]
+        var recordings: [RecordingMark]
+    }
+
+    /// Schema 4: days with their listed interval, recordings as ranges of audio positions.
+    struct MarksFileV4: Codable {
+        var schema: Int
+        var days: [PrivateDayMark]
+        var recordings: [RecordingRange]
+    }
+
+    /// Always schema 4, sorted so the file is stable.
+    static func encodeMarks(_ marks: PrivateMarkSet) throws -> Data {
+        let days = marks.dayMarks.sorted {
+            ($0.day, $0.timeZone ?? "", $0.start?.timeIntervalSinceReferenceDate ?? 0)
+                < ($1.day, $1.timeZone ?? "", $1.start?.timeIntervalSinceReferenceDate ?? 0)
+        }
+        let recordings = marks.recordingRanges.sorted { ($0.device, $0.session, $0.epoch, $0.start) < ($1.device, $1.session, $1.epoch, $1.start) }
+        let file = MarksFileV4(schema: PrivateMarkSet.schema, days: days, recordings: recordings)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys, .prettyPrinted]
+        return try encoder.encode(file)
+    }
+
+    /// The audio an older file's recording mark covers: from the position its ID names through the end
+    /// of its last page, or through the end of its session when the last page was not stored. Nil for
+    /// an ID Keeper does not write, which makes the whole file unreadable.
+    private static func olderMark(_ id: String, lastPage: UInt32?) -> RecordingRange? {
+        guard let first = RecordingRange(recordingID: id) else { return nil }
+        guard let lastPage else { return first.throughEndOfSession }
+        return RecordingRange(recordingID: id, end: PagePosition(page: lastPage, packet: PagePosition.endOfPage))
+    }
+
+    private static func olderMarks(_ marks: [(String, UInt32?)]) throws -> [RecordingRange] {
+        guard Set(marks.map(\.0)).count == marks.count else { throw AssistantLibraryError("A recording is listed twice.") }
+        let pages = marks.compactMap { olderMark($0.0, lastPage: $0.1) }
+        guard pages.count == marks.count else {
+            throw AssistantLibraryError("The Private marks hold a day, time zone, interval, recording or page Keeper does not write.")
+        }
+        return pages
+    }
+
+    static func decodeMarks(_ data: Data) throws -> PrivateMarkSet {
+        let data = try checkedBytes(data)
+        guard let schema = try? JSONDecoder().decode(SchemaOnly.self, from: data).schema else {
+            throw AssistantLibraryError("Has no schema number.")
+        }
+        let marks: PrivateMarkSet
+        do {
+            switch schema {
+            case 1:
+                let file = try JSONDecoder().decode(MarksFileV1.self, from: data)
+                // No zone was stored: each day covers that date in every zone (`PrivateDayMark`).
+                marks = PrivateMarkSet(days: Set(file.days), recordingRanges: try olderMarks(file.recordings.map { ($0, nil) }))
+            case 2:
+                let file = try JSONDecoder().decode(MarksFileV2.self, from: data)
+                guard file.days.allSatisfy({ $0.start == nil && $0.end == nil }) else {
+                    throw AssistantLibraryError("A schema 2 file holds no day intervals.")
+                }
+                marks = PrivateMarkSet(dayMarks: Set(file.days), recordingRanges: try olderMarks(file.recordings.map { ($0, nil) }))
+            case 3:
+                let file = try JSONDecoder().decode(MarksFileV3.self, from: data)
+                marks = PrivateMarkSet(dayMarks: Set(file.days), recordingRanges: try olderMarks(file.recordings.map { ($0.id, $0.lastPage) }))
+            case PrivateMarkSet.schema:
+                let file = try JSONDecoder().decode(MarksFileV4.self, from: data)
+                guard file.recordings.allSatisfy(\.isValid) else {
+                    throw AssistantLibraryError("The Private marks hold a day, time zone, interval, recording or page Keeper does not write.")
+                }
+                marks = PrivateMarkSet(dayMarks: Set(file.days), recordingRanges: file.recordings)
+            default:
+                throw AssistantLibraryError("Schema \(schema) is not supported. This build reads schemas 1 to \(PrivateMarkSet.schema).")
+            }
+        } catch let error as AssistantLibraryError {
+            throw error
+        } catch {
+            throw AssistantLibraryError("The Private marks could not be read.")
+        }
+        // A value the write API would refuse, such as a day with a trailing newline, would match
+        // nothing and silently unmark the day, so the whole file is refused instead.
+        guard marks.isValid else {
+            throw AssistantLibraryError("The Private marks hold a day, time zone, interval, recording or page Keeper does not write.")
+        }
+        return marks
+    }
+
+    // MARK: Shortcuts settings
+
+    static let shortcutSettingsName = "shortcut-settings.json"
+
+    /// How the Shortcuts actions behave. A policy file: a change bumps `settingsRevision`.
+    public struct ShortcutSettings: Codable, Sendable, Equatable {
+        public static let schema = 1
+        public var schema: Int
+        /// "Let Shortcuts get transcripts without asking". Off by default: "Get Keeper transcripts"
+        /// then asks the owner to confirm before it returns any text, so an automation cannot export
+        /// transcripts silently.
+        public var getTranscriptsWithoutAsking: Bool
+
+        public init(getTranscriptsWithoutAsking: Bool = false) {
+            schema = Self.schema
+            self.getTranscriptsWithoutAsking = getTranscriptsWithoutAsking
+        }
+    }
+
+    /// The Shortcuts settings. A missing file is the defaults. A damaged one throws and is never rewritten.
+    public func loadShortcutSettings() throws -> ShortcutSettings {
+        guard let raw = try read(Self.shortcutSettingsName) else { return ShortcutSettings() }
+        let data = try Self.checkedBytes(raw)
+        guard let schema = try? JSONDecoder().decode(SchemaOnly.self, from: data).schema else {
+            throw AssistantLibraryError("Has no schema number.")
+        }
+        guard schema == ShortcutSettings.schema else {
+            throw AssistantLibraryError("Schema \(schema) is not supported. This build reads schema \(ShortcutSettings.schema).")
+        }
+        do {
+            return try JSONDecoder().decode(ShortcutSettings.self, from: data)
+        } catch {
+            throw AssistantLibraryError("The Shortcuts settings could not be read.")
+        }
+    }
+
+    /// Whether "Get Keeper transcripts" may return text without asking. False when the file cannot be
+    /// read, so a damaged file means asking.
+    public var shortcutsMayGetTranscriptsWithoutAsking: Bool {
+        (try? loadShortcutSettings())?.getTranscriptsWithoutAsking ?? false
+    }
+
+    /// Sets "Let Shortcuts get transcripts without asking". Bumps `settingsRevision` once the file is replaced.
+    public func setShortcutsGetTranscriptsWithoutAsking(_ value: Bool) throws {
+        Self.editLock.lock()
+        defer { Self.editLock.unlock() }
+        var settings: ShortcutSettings
+        do {
+            settings = try loadShortcutSettings()
+        } catch {
+            throw AssistantLibraryError("\(Self.shortcutSettingsName): \(Self.describe(error)) Fix or remove the file before changing this setting.")
+        }
+        guard settings.getTranscriptsWithoutAsking != value else { return }
+        settings.getTranscriptsWithoutAsking = value
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys, .prettyPrinted]
+        let data = try encoder.encode(settings)
+        try Self.requireSize(data, name: Self.shortcutSettingsName)
+        try write(data, named: Self.shortcutSettingsName)
+    }
+
+    // MARK: AI notes
+
+    /// Every saved AI note, oldest first. A missing file is an empty list; a damaged one throws and is
+    /// never rewritten.
+    public func loadAINotes() throws -> [AINote] {
+        guard let data = try read(Self.aiNotesName) else { return [] }
+        return try Self.decodeNotes(data).notes
+    }
+
+    /// Adds a note. Refuses, keeping the file as it is, when the file cannot be read or would grow past its limit.
+    public func addAINote(_ note: AINote) throws {
+        try updateNotes { $0.append(note) }
+    }
+
+    public func deleteAINote(id: String) throws {
+        try updateNotes { $0.removeAll { $0.id == id } }
+    }
+
+    private func updateNotes(_ change: (inout [AINote]) -> Void) throws {
+        Self.notesLock.lock()
+        defer { Self.notesLock.unlock() }
+        var notes: [AINote]
+        do {
+            notes = try loadAINotes()
+        } catch {
+            throw AssistantLibraryError("\(Self.aiNotesName): \(Self.describe(error)) Fix or remove the file before saving AI notes.")
+        }
+        let before = notes
+        change(&notes)
+        guard notes != before else { return }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        encoder.dateEncodingStrategy = .iso8601
+        let data = try encoder.encode(AINoteFile(notes: notes))
+        guard data.count <= Self.maximumAINotesSize else {
+            throw AssistantLibraryError("AI notes are full. Delete older AI notes in Today to save more.")
+        }
+        try write(data, named: Self.aiNotesName)
+    }
+
+    static func decodeNotes(_ data: Data) throws -> AINoteFile {
+        let data = try checkedBytes(data)
+        guard let schema = try? JSONDecoder().decode(SchemaOnly.self, from: data).schema else {
+            throw AssistantLibraryError("Has no schema number.")
+        }
+        guard schema == AINoteFile.schema else {
+            throw AssistantLibraryError("Schema \(schema) is not supported. This build reads schema \(AINoteFile.schema).")
+        }
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        let file: AINoteFile
+        do {
+            file = try decoder.decode(AINoteFile.self, from: data)
+        } catch {
+            throw AssistantLibraryError("The AI notes could not be read.")
+        }
+        // Each note's day must be one Keeper writes (`AINoteRules.make`): `yyyy-MM-dd`, a real calendar
+        // date, nothing more. Like the Private marks, a file holding anything else is refused whole and
+        // never rewritten, so no bogus day reaches Today (Gemini, review of 8409fc4).
+        guard file.notes.allSatisfy({ PrivateMarkSet.isDay($0.day) }) else {
+            throw AssistantLibraryError("An AI note holds a day Keeper does not write.")
+        }
+        return file
     }
 }

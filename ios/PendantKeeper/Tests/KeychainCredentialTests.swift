@@ -115,7 +115,7 @@ final class AIServicesGateRevisionTests: XCTestCase {
         let support = FileManager.default.temporaryDirectory.appending(path: "gate-revision-\(UUID().uuidString)", directoryHint: .isDirectory)
         try FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: support) }
-        let services = AIServices(library: AssistantLibrary(support: support), credentials: InMemoryCredentialStore())
+        let services = AIServices(privacy: KeeperPrivacy(library: AssistantLibrary(support: support)), credentials: InMemoryCredentialStore())
         let before = services.gate.revision()
         try services.library.savePolicies([.ask: FeaturePolicy(allowCloud: true)])
         XCTAssertNotEqual(services.gate.revision(), before)

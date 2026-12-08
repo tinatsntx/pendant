@@ -6,8 +6,10 @@ import PackageDescription
 // PendantModels holds no network code. Every networking reference is in Sources/PendantModels/Transport,
 // built as its own module, PendantModelsTransport, so the app's linkage check can tell it apart (§4.1).
 // A build without the network flag compiles that module empty: see KEEPER_AI_NETWORK_DISABLED in
-// Transport/README.md. The PendantAssistant target (retrieval, Ask, suggestions, translation cache)
-// arrives with phases 2-4.
+// Transport/README.md. The PendantAssistant target holds what features build on the model layer: from
+// phase 2b the hand-off composer and the Shortcuts handlers; retrieval, Ask and suggestions follow in
+// phases 3-4. It depends on PendantModels only and holds no network code: hand-offs leave through
+// another app, never through Keeper.
 let package = Package(
     name: "PendantAssistant",
     platforms: [.iOS(.v18), .macOS(.v15)],
@@ -15,13 +17,16 @@ let package = Package(
         .library(name: "PendantModels", targets: ["PendantModels"]),
         .library(name: "PendantModelsTransport", targets: ["PendantModelsTransport"]),
         .library(name: "PendantModelsTesting", targets: ["PendantModelsTesting"]),
+        .library(name: "PendantAssistant", targets: ["PendantAssistant"]),
     ],
     targets: [
         .target(name: "PendantModels", exclude: ["Transport"], resources: [.copy("Resources/providers.default.json")]),
         .target(name: "PendantModelsTransport", dependencies: ["PendantModels"], path: "Sources/PendantModels/Transport",
                 exclude: ["README.md"]),
         .target(name: "PendantModelsTesting", dependencies: ["PendantModels"]),
+        .target(name: "PendantAssistant", dependencies: ["PendantModels"]),
         .testTarget(name: "PendantModelsTests", dependencies: ["PendantModels", "PendantModelsTesting"]),
+        .testTarget(name: "PendantAssistantTests", dependencies: ["PendantAssistant", "PendantModels"]),
         .testTarget(name: "PendantModelsTransportTests",
                     dependencies: ["PendantModels", "PendantModelsTransport", "PendantModelsTesting"],
                     resources: [.copy("Fixtures")]),

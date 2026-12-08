@@ -124,12 +124,39 @@ public final class KeeperArchive: @unchecked Sendable {
         consumers.append(Weak(consumer))
     }
 
+    private static let generationLock = NSLock()
+    nonisolated(unsafe) private static var generation: UInt64 = 0
+    nonisolated(unsafe) private static var privacyObserver: (@Sendable () -> Void)?
+
+    /// Moves synchronously at every change to what an archive scan reads: a page stored, restored or
+    /// conflicting (on the ingest queue, the moment it commits), the archive opening or reindexing, the
+    /// iPhone unlocking, and storage maintenance moving pages. The privacy index compares it, so text
+    /// judged before a change is refused at release while a day is marked (`ArchivePageIndex`). Telling
+    /// consumers (`notifyConsumers`) does not move it, so a scan started after the changes stays current.
+    static var privacyGeneration: UInt64 { generationLock.withLock { generation } }
+
+    /// Called synchronously at every change, right after `privacyGeneration` moves. Keeper advances its
+    /// privacy epoch here (`PrivacyEpoch`), which this package does not know of.
+    static func observePrivacyChanges(_ observer: (@Sendable () -> Void)?) {
+        generationLock.withLock { privacyObserver = observer }
+    }
+
+    static func archiveChanged() {
+        let observer = generationLock.withLock { () -> (@Sendable () -> Void)? in
+            generation &+= 1
+            return privacyObserver
+        }
+        observer?()
+    }
+
     @MainActor func notifyConsumers() {
         consumers.removeAll { $0.value == nil }
         for consumer in consumers { consumer.value?.archiveDidChange(archive: self) }
     }
 
     func setProtectedDataAvailable(_ available: Bool) throws {
+        // Pages become readable or unreadable: an earlier scan may have missed some.
+        defer { Self.archiveChanged() }
         try archive.setProtectedDataAvailable(available)
         if available && !indexed { try buildIndex() }
         if available, indexed, !backupMigrated, let backup = policy as? KeeperArchiveBackupPolicy {
@@ -205,6 +232,8 @@ public final class KeeperArchive: @unchecked Sendable {
     private static let repairEpoch = "keeper-repaired"
 
     func retryAfterFreeingSpace() throws {
+        Self.archiveChanged()
+        defer { Self.archiveChanged() }
         indexed = false
         try archive.retryAfterFreeingSpace()
         try buildIndex()
@@ -416,8 +445,20 @@ public final class KeeperArchive: @unchecked Sendable {
         indexed && (archive.state == .ready || archive.state == .paused)
     }
 
-    /// Persists one storage buffer. Throws only when the archive itself cannot store anything.
+    /// Persists one storage buffer. Throws only when the archive itself cannot store anything. Moves
+    /// `privacyGeneration` before returning whenever the archive may have changed, a failure included.
     func ingest(_ bytes: Data, device: UUID) throws -> IngestResult {
+        do {
+            let result = try ingestPage(bytes, device: device)
+            if result.changesArchive { Self.archiveChanged() }
+            return result
+        } catch {
+            Self.archiveChanged()
+            throw error
+        }
+    }
+
+    private func ingestPage(_ bytes: Data, device: UUID) throws -> IngestResult {
         guard indexed else { throw KeeperArchiveError.notIndexed }
         guard canCapture else { throw KeeperArchiveError.unavailable(String(describing: archive.state)) }
         guard let page = Self.validPage(bytes), let index = page.index, let session = page.session else {
@@ -433,8 +474,13 @@ public final class KeeperArchive: @unchecked Sendable {
         if let existing = known[key] {
             if existing.sha256 == hash {
                 let present = FileManager.default.fileExists(atPath: root.appending(path: existing.rawPath).path)
+                // Before and after a restore, as `retryAfterFreeingSpace` does: a scan running while
+                // the page lands is never taken as current.
+                if !present { Self.archiveChanged() }
                 do { try archive.verifyOrRestorePrimary(bytes, for: existing) }
                 catch { throw KeeperArchiveError.unreadablePrimary(index, error.localizedDescription) }
+                // A restored page is back in what a scan reads: at the restore itself.
+                if !present { Self.archiveChanged() }
                 return present ? .replay(index) : .restored(index)
             }
             let original: Data
@@ -454,7 +500,18 @@ public final class KeeperArchive: @unchecked Sendable {
             epoch = Self.repairEpoch
         }
         let scope = try PageScope(device: key.device, session: session, epoch: epoch)
-        try archive.capture(storageBuffer: bytes, scope: scope, index: index, day: day(for: bytes))
+        // Before the commit as well as after it, as `retryAfterFreeingSpace` does: a scan running while
+        // the page lands is never taken as current. Only the privacy generation moves.
+        Self.archiveChanged()
+        do {
+            try archive.capture(storageBuffer: bytes, scope: scope, index: index, day: day(for: bytes))
+        } catch {
+            // A capture can fail after its page landed.
+            Self.archiveChanged()
+            throw error
+        }
+        // At the commit itself, before the ledger lookup or anything else can fail or suspend.
+        Self.archiveChanged()
         guard let entry = try archive.committedEntry(scope: scope, index: index) else { throw CoreError.corruptLedger }
         known[key] = entry
         // Omi fab07e226686d94f8ae506f5f83c64de947f53b6
