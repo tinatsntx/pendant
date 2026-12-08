@@ -20,8 +20,6 @@ final class KeeperMedia: ArchiveConsumer {
     private(set) var refreshID = 0
     private(set) var hasIndexed = false
     private(set) var recordings: [String: Recording] = [:]
-    /// The pages the last accepted scan could not use, as whole-page ranges.
-    private(set) var issuePages: [RecordingRange] = []
     /// The accepted scan the lists show (`AcceptedScans.listing`), so they change only when it does.
     private(set) var listedScan: ArchivePageIndex.Scan?
     /// Every scan of this archive, from the Recordings list and automatic transcription. They overlap
@@ -72,7 +70,6 @@ final class KeeperMedia: ArchiveConsumer {
     private func showLatestAccepted() {
         guard let listing = scans.listing, listing.scan != listedScan else { return }
         recordings = Dictionary(uniqueKeysWithValues: listing.snapshot.recordings.map { ($0.id, $0) })
-        issuePages = Self.problemPages(listing.snapshot)
         listedScan = listing.scan
         hasIndexed = true
     }
@@ -342,7 +339,6 @@ private struct KeeperTranscript: View {
         TranscribeButton(recordingID: recording.id, recordingStart: recording.start, store: store,
                          sourceRevision: KeeperAutoTranscription.input(recording).source,
                          wallClockAt: { [recording] in recording.transcriptDate(at: $0) },
-                         unreadablePages: recording.unreadablePagesInSession,
                          onCommitted: automation.manualTranscriptSaved) {
             try await index.prepareDownload(recording)
             let export = Task.detached(priority: .userInitiated) { [index, recording] in
@@ -385,18 +381,6 @@ extension Recording {
 }
 
 extension Recording {
-    /// The pages of this recording's session that the accepted scan listing it could not read, for the
-    /// shared transcript commit rule (`TranscriptStore.save`). Bound to the same scan as the recording:
-    /// nil, so the store treats coverage as unknown (an incomplete read, which keeps a fuller saved
-    /// transcript), until a scan has been accepted or when the latest accepted scan does not list this
-    /// recording with the same audio (an older detail screen paired with a newer scan's problem list).
-    /// `KeeperMedia.issuePages` holds every problem that scan reported, in any recording.
-    @MainActor var unreadablePagesInSession: [ClosedRange<UInt32>]? {
-        guard let media = KeeperMedia.active, media.hasIndexed, let range = archiveRange,
-              media.recordings[id]?.archiveRange == range else { return nil }
-        return media.issuePages.filter { $0.sameScope(range) }.map { $0.firstPage...$0.lastPage }
-    }
-
     /// A recording that holds the rest of its last page ends at that page's end
     /// (`RecordingRange.recording`), so marks stay exact when recordings are regrouped.
     var archiveRange: RecordingRange? {

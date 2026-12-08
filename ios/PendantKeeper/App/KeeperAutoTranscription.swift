@@ -2,32 +2,18 @@ import Foundation
 
 @MainActor
 enum KeeperChargingRun {
-    /// `deferred` names a work error that asks for no wake, as a run refused because free space is
-    /// below what transcripts need (`TranscriptSaveRefusal.notEnoughSpace`): another charge could do
-    /// nothing until space is freed, and the next sync or charge looks again.
     static func perform(work: () async throws -> Void, needsCharging: () async throws -> Bool,
-                        deferred: (any Error) -> Bool = { _ in false },
                         request: () throws -> Void) async throws {
         do { try await work() }
         catch {
             // Retry an inaccessible backlog. Keep the work error if rescheduling also fails.
-            if !deferred(error), (try? await needsCharging()) != false {
+            if (try? await needsCharging()) != false {
                 do { try request() }
                 catch { NSLog("Keeper could not reschedule transcription: %@", error.localizedDescription) }
             }
             throw error
         }
         if try await needsCharging() { try request() }
-    }
-}
-
-/// Whether the archive just came back from a full disk, so automatic transcription should be
-/// scheduled again. "Retry after freeing space" reopens the archive without asking for transcription
-/// (`SyncEngine` is unchanged), so the Sync tab asks once `diskFull` clears while unlocked, the same
-/// condition the archive-open path uses. Sync, the ACK and storage freeing are untouched.
-enum KeeperSpaceRecovery {
-    static func reschedules(wasFull: Bool, isFull: Bool, unlocked: Bool) -> Bool {
-        wasFull && !isFull && unlocked
     }
 }
 
@@ -69,7 +55,7 @@ final class KeeperAutoTranscription {
         // Superseded by an archive change with no newer accepted scan yet: the scan that change
         // schedules does this. Not an error.
         guard let snapshot = try await refresh() else { return }
-        try await queue.refresh(Self.inputs(snapshot))
+        try await queue.refresh(snapshot.recordings.map(Self.input))
         try Task.checkCancellation()
         if try await queue.needsCharging() { try requestCharging() }
     }
@@ -84,8 +70,7 @@ final class KeeperAutoTranscription {
             try await withTranscriptionDeadline(deadline) {
                 try await self.process(deadline: deadline, expiration: expiration)
             }
-        }, needsCharging: { try await queue.needsCharging() },
-           deferred: { ($0 as? TranscriptSaveRefusal) == .notEnoughSpace }, request: requestCharging)
+        }, needsCharging: { try await queue.needsCharging() }, request: requestCharging)
     }
 
     private func process(deadline: Date, expiration: ChargingExpiration) async throws {
@@ -93,7 +78,7 @@ final class KeeperAutoTranscription {
         // All later input is a local file read. Neither recognition nor summaries
         // enter the archive or an NSFileCoordinator accessor.
         expiration.finishedReadingArchive()
-        let recordings = Self.inputs(snapshot)
+        let recordings = snapshot.recordings.map(Self.input)
         let byID = Dictionary(uniqueKeysWithValues: snapshot.recordings.map { ($0.id, $0) })
         let index = media.index
         let summarizer = DailySummarizer()
@@ -140,19 +125,11 @@ final class KeeperAutoTranscription {
         }
     }
 
-    /// Each recording of an accepted snapshot, with the pages of its session the scan could not read.
-    nonisolated static func inputs(_ snapshot: RecordingIndex.Snapshot) -> [TranscriptionRecording] {
-        snapshot.recordings.map { recording in
-            input(recording, unreadablePages: snapshot.issues.filter { $0.scope == recording.scope }.map(\.indices))
-        }
-    }
-
-    /// `unreadablePages`: nil when not known, which keeps a fuller saved transcript.
-    nonisolated static func input(_ recording: Recording, unreadablePages: [ClosedRange<UInt32>]? = nil) -> TranscriptionRecording {
+    nonisolated static func input(_ recording: Recording) -> TranscriptionRecording {
         TranscriptionRecording(id: recording.id, start: recording.start, duration: recording.duration,
                                revision: "\(recording.firstIndex):\(recording.lastIndex):\(recording.pageCount)",
                                inICloudDrive: recording.inICloudDrive,
-                               wallClockAt: { recording.transcriptDate(at: $0) }, unreadablePages: unreadablePages)
+                               wallClockAt: { recording.transcriptDate(at: $0) })
     }
 
     private nonisolated static func background<T: Sendable>(

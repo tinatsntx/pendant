@@ -187,9 +187,10 @@ final class HandoffSourceGuardTests: XCTestCase {
         XCTAssertTrue(refresh.contains(
             "    guard KeeperTranscriptionScan.mayTranscribe(locked: locked, unreadablePage: unreadablePage) else {\n"
                 + "                throw CocoaError(.fileReadNoPermission)\n            }\n            return snapshot"))
-        // Every input carries the pages its scan could not read, for the shared commit rule (Codex 3).
-        XCTAssertEqual(occurrences(of: "Self.inputs(snapshot)", in: auto), 2)
-        XCTAssertTrue(media.contains("unreadablePages: recording.unreadablePagesInSession,"))
+        // Transcription input is `main`'s: the store's save rules are `main`'s (round 18).
+        XCTAssertEqual(occurrences(of: "snapshot.recordings.map(Self.input)", in: auto), 2)
+        XCTAssertFalse(media.contains("unreadablePages"))
+        XCTAssertFalse(auto.contains("unreadablePages:"))
     }
 
     /// A Private switch turned off from a list removes exactly the recording shown, never an older tail
@@ -209,9 +210,8 @@ final class HandoffSourceGuardTests: XCTestCase {
     }
 
     /// Review at 712fd00: a cancelled scan is abandoned, never counted as failed (Gemini), so an older
-    /// scan still running can be accepted; a detail screen's unreadable pages come from the scan that
-    /// lists that recording (Codex 6, Gemini); and the AI notes footer names the device backup (Codex 3).
-    func testCancelledScansAreAbandonedAndDetailPagesAreBoundToTheirScan() throws {
+    /// scan still running can be accepted; and the AI notes footer names the device backup (Codex 3).
+    func testCancelledScansAreAbandoned() throws {
         let media = try source("RecordingsTab.swift")
         let privacyScan = section(media, from: "private static func scanForPrivacy() async {", to: "\n    }\n")
         let cancelled = section(privacyScan, from: "} catch is CancellationError {", to: "} catch {")
@@ -220,8 +220,6 @@ final class HandoffSourceGuardTests: XCTestCase {
         let auto = try source("KeeperAutoTranscription.swift")
         let refresh = section(auto, from: "private func refresh() async throws -> RecordingIndex.Snapshot? {", to: "switch finish(snapshot) {")
         XCTAssertTrue(refresh.contains("} catch is CancellationError {\n            throw CancellationError()\n        } catch {\n            _ = finish(nil)"))
-        let pages = section(media, from: "@MainActor var unreadablePagesInSession: [ClosedRange<UInt32>]? {", to: "\n    }")
-        XCTAssertTrue(pages.contains("media.recordings[id]?.archiveRange == range else { return nil }"))
         let views = try source("HandoffViews.swift")
         XCTAssertTrue(views.contains("AI notes stay on this iPhone and in its backup, and are never handed to another app."))
         // The Recordings tab's own refresh, in PendantAudioUI.

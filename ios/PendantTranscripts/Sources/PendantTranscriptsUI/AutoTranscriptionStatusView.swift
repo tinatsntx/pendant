@@ -21,9 +21,6 @@ public struct AutoTranscriptionStatusView: View {
                 if let failure = status.lastFailure {
                     Label(failure, systemImage: "exclamationmark.circle")
                 }
-                if status.damagedRecordIDs?.isEmpty == false {
-                    Label(AutoTranscriptionStatus.damagedRecordsMessage, systemImage: "exclamationmark.triangle")
-                }
             } else {
                 ProgressView("Loading transcription status")
             }

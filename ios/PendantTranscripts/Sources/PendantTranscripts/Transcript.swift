@@ -77,21 +77,6 @@ public struct Transcript: Codable, Equatable, Sendable {
         return DateInterval(start: earliest, end: latest)
     }
 
-    /// No audio offset beyond this is accepted on save: about three years.
-    public static let maximumOffset: TimeInterval = 100_000_000
-
-    /// Whether every segment's offsets are finite, from zero to `maximumOffset`, and end at or after
-    /// they start, and the recording's start and any wall-clock times are finite. A transcript that
-    /// fails this is refused on save; a saved one is read as `main` reads it.
-    public var isWellFormed: Bool {
-        guard !recordingID.isEmpty, recordingStart.timeIntervalSinceReferenceDate.isFinite else { return false }
-        return segments.allSatisfy {
-            $0.startOffset.isFinite && $0.endOffset.isFinite && $0.startOffset >= 0 && $0.endOffset >= $0.startOffset
-                && $0.endOffset <= Self.maximumOffset && ($0.confidence?.isFinite ?? true)
-                && ($0.wallClockStart?.timeIntervalSinceReferenceDate.isFinite ?? true)
-        }
-    }
-
     /// The segments a search hit's match covers, from the segment it starts in to the one it ends in.
     /// A phrase can run across a segment boundary, so the starting segment alone may not hold all of it.
     public func segments(for hit: TranscriptSearchHit) -> [TranscriptSegment] {

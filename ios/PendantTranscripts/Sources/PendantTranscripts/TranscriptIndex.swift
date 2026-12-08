@@ -58,55 +58,6 @@ struct TranscriptIndex {
 
     func beginUpdates() throws { try db.execute("BEGIN IMMEDIATE") }
     func commitUpdates() throws { try db.execute("COMMIT") }
-    /// Undoes an open transaction; nothing when none is open.
-    func rollbackUpdates() { try? db.execute("ROLLBACK") }
-
-    /// A recording's rows as stored, to carry into a rebuilt index when its record is gone.
-    struct StoredRecording {
-        let revision: String?
-        let days: [String]
-        let body: String
-        let anchors: String
-    }
-
-    func recordingIDs() throws -> [String] {
-        var ids: [String] = []
-        try db.query("SELECT id FROM recordings") { ids.append(SQLiteDatabase.text($0, 0)) }
-        return ids
-    }
-
-    func storedRecording(_ id: String) throws -> StoredRecording? {
-        var revision: String??
-        try db.query("SELECT revision IS NULL, revision FROM recordings WHERE id = ?", [id]) {
-            revision = SQLiteDatabase.text($0, 0) == "1" ? .some(nil) : .some(SQLiteDatabase.text($0, 1))
-        }
-        guard let revision else { return nil }
-        var text: (String, String)?
-        try db.query("SELECT body, anchors FROM transcript_fts WHERE rowid = (SELECT rowid FROM recordings WHERE id = ?)", [id]) {
-            text = (SQLiteDatabase.text($0, 0), SQLiteDatabase.text($0, 1))
-        }
-        return StoredRecording(revision: revision, days: try days(for: id).sorted(), body: text?.0 ?? "", anchors: text?.1 ?? "[]")
-    }
-
-    func insert(_ stored: StoredRecording, as id: String) throws {
-        try db.execute("INSERT INTO recordings (id, revision) VALUES (?, ?)", [id, stored.revision ?? ""])
-        if stored.revision == nil { try db.execute("UPDATE recordings SET revision = NULL WHERE id = ?", [id]) }
-        for day in stored.days {
-            try db.execute("INSERT INTO transcript_days (recording_id, day) VALUES (?, ?)", [id, day])
-        }
-        try db.execute("INSERT INTO transcript_fts (rowid, body, anchors) SELECT rowid, ?, ? FROM recordings WHERE id = ?",
-                       [stored.body, stored.anchors, id])
-    }
-
-    func summaryText(for day: String) throws -> String? {
-        var text: String?
-        try db.query("SELECT body FROM summary_fts WHERE day = ?", [day]) { text = SQLiteDatabase.text($0, 0) }
-        return text
-    }
-
-    func insertSummaryText(_ text: String, for day: String) throws {
-        try db.execute("INSERT INTO summary_fts (day, body) VALUES (?, ?)", [day, text])
-    }
 
     func update(_ transcript: Transcript, days: Set<String>) throws {
         let key = [transcript.recordingID]

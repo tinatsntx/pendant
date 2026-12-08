@@ -190,24 +190,3 @@ private let wave: @Sendable (String) async throws -> URL = { _ in URL(fileURLWit
     #expect(try await store.transcript(for: old.id) == previous)
     #expect(try await second.pending(in: [grown]).count == 1)
 }
-
-/// Round 6, Codex 4: a recording that a scan saw with fewer of its pages (one it could not read) is not
-/// queued, so a complete transcript is never replaced by a partial one; a recording that grew is.
-@Test func aRecordingSeenWithFewerPagesIsNotTranscribedAgain() async throws {
-    let root = try temporaryDirectory()
-    defer { try? FileManager.default.removeItem(at: root) }
-    let store = try TranscriptStore(directory: root)
-    let speech = QueueSpeech()
-    let queue = AutoTranscriptionQueue(store: store, transcriber: speech) { nil }
-    let whole = recording("dev:1:e1:10:0", 1, 6, "10:15:6")
-    try await queue.run([whole], deadline: Date().addingTimeInterval(30), exportWAV: wave)
-    #expect(await speech.calls == ["dev:1:e1:10:0"])
-    #expect(try await queue.pending(in: [recording("dev:1:e1:10:0", 1, 3, "10:12:3")]).isEmpty)
-    // A malformed revision (5 pages from 10 to 15) names no pages, so it is compared as any other form.
-    #expect(try await queue.pending(in: [recording("dev:1:e1:10:0", 1, 6, "10:15:5")]).count == 1)
-    #expect(try await queue.pending(in: [recording("dev:1:e1:10:0", 1, 7, "10:16:7")]).count == 1)
-    // A revision in another form, or from another first page, is compared as before.
-    #expect(try await queue.pending(in: [recording("dev:1:e1:10:0", 1, 6, "b")]).count == 1)
-    #expect(!RecordingRevision(start: .distantPast, duration: 1, revision: "11:12:2")
-        .coversFewerPages(than: RecordingRevision(start: .distantPast, duration: 1, revision: "10:15:6")))
-}
