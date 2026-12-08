@@ -5792,21 +5792,6 @@ final class StorageSyncIntegrationTests: XCTestCase, @unchecked Sendable {
         }
     }
 
-    /// Every entry under `storage-freeing/` with its bytes (a directory as empty), to show nothing was written there.
-    private func freeingContents(_ h: Harness) throws -> [String: Data] {
-        let folder = h.archiveRoot.appending(path: "storage-freeing")
-        var all: [String: Data] = [:]
-        for name in try FileManager.default.contentsOfDirectory(atPath: folder.path) {
-            let url = folder.appending(path: name)
-            var isDirectory: ObjCBool = false
-            guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory), !isDirectory.boolValue else {
-                all[name] = Data(); continue
-            }
-            all[name] = try Data(contentsOf: url)
-        }
-        return all
-    }
-
     private func reviewCount(_ root: URL) -> Int {
         let folder = root.appending(path: "Support/Archive/storage-freeing")
         return ((try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? []).filter { $0.hasPrefix("review-") }.count
@@ -6311,28 +6296,16 @@ final class StorageSyncIntegrationTests: XCTestCase, @unchecked Sendable {
         }
     }
 
-    /// Gemini Low (fifteenth review): a lock found on a journal reload during an export is not applied until the export
-    /// ends, so the export never finds a coordinator write under `storage-freeing/` and completes. Then the lock is
-    /// applied exactly once, and until then it blocks trials.
-    func testLockFoundDuringAnExportIsAppliedWhenItEnds() async throws {
+    /// Round 17 (`main` parity, the owner's decision): a lock found on a journal reload during an export is applied at
+    /// once, as on `main`: the review record is written, the permit revoked and nothing stays pending. A relaunch
+    /// finds the recorder no longer qualified.
+    func testLockFoundDuringAnExportIsAppliedAtOnce() async throws {
         let work = BufferedWork()
         let f = try StorageSyncFixture(work: work)
-        defer { f.h.close(); try? FileManager.default.removeItem(at: f.h.root) }
+        let root = f.h.root
+        defer { try? FileManager.default.removeItem(at: root) }
         let h = f.h
         try await f.passFirstTrial()
-        let folder = h.archiveRoot.appending(path: "storage-freeing")
-        func contents() throws -> [String: Data] {
-            var all: [String: Data] = [:]
-            for name in try FileManager.default.contentsOfDirectory(atPath: folder.path) {
-                let url = folder.appending(path: name)
-                var isDirectory: ObjCBool = false
-                guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory), !isDirectory.boolValue else {
-                    all[name] = Data(); continue
-                }
-                all[name] = try Data(contentsOf: url)
-            }
-            return all
-        }
         let before = reviewCount(h.root)
         var locked = h.engine.journal
         locked.storageLockPending = "Synthetic lock found during an export"
@@ -6341,22 +6314,24 @@ final class StorageSyncIntegrationTests: XCTestCase, @unchecked Sendable {
         let documents = h.root.appending(path: "Documents")
         try FileManager.default.createDirectory(at: documents, withIntermediateDirectories: true)
         try await f.until("other work finished") { !h.engine.maintainingStorage && h.engine.phase == .idle }
-        let untouched = try contents()
         work.hold = true
         h.engine.exportArchive(documents: documents)
         XCTAssertTrue(h.engine.exporting)
         h.engine.reloadJournal()
-        XCTAssertNotNil(h.engine.journal.storageLockPending, "pending during the export")
-        XCTAssertFalse(h.engine.canStartStorageTrial, "the pending lock blocks a trial")
-        XCTAssertEqual(try contents(), untouched, "nothing written under storage-freeing/ during the export")
+        XCTAssertNil(h.engine.journal.storageLockPending, "applied during the export")
+        XCTAssertEqual(reviewCount(h.root), before + 1, "recorded at once")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: permit(h).path), "the permit is revoked at once")
+        XCTAssertFalse(h.engine.storageTrialPassed)
+        assertLocked(h, "Synthetic lock found during an export")
         work.drain()
         XCTAssertFalse(h.engine.exporting)
-        XCTAssertTrue(h.engine.exportMessage?.hasPrefix("Exported") == true, h.engine.exportMessage ?? "nil")
-        XCTAssertNil(h.engine.journal.storageLockPending, "applied when the export ended")
-        XCTAssertEqual(reviewCount(h.root), before + 1, "recorded once")
         h.engine.reloadJournal()
         XCTAssertEqual(reviewCount(h.root), before + 1, "exactly once")
-        assertLocked(h, "Synthetic lock found during an export")
+        let date = h.clock.date
+        h.close()
+        let reopened = try StorageSyncFixture(root: root, date: date)
+        defer { reopened.h.close() }
+        XCTAssertFalse(reopened.h.engine.storageTrialPassed, "not qualified after reopening")
     }
 
     /// Gemini Low (fifteenth review): "Choose a different Pendant" while a stopped record waits for an export to end
@@ -6393,48 +6368,100 @@ final class StorageSyncIntegrationTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(h.engine.lastOutcome?.result, .complete)
     }
 
-    /// Codex P2 (sixteenth review): a sync runs during an export, and its connection drops mid-preflight with a message
-    /// still open, a storage anomaly. Nothing is written under `storage-freeing/` while the export reads the archive:
-    /// the lock is kept in the sync journal and blocks trials. The export completes, and then the lock is applied
-    /// exactly once.
-    func testAnomalyDuringAnExportWritesNothingUntilItEnds() async throws {
-        let work = BufferedWork()
-        let f = try StorageSyncFixture(work: work)
-        defer { f.h.close(); try? FileManager.default.removeItem(at: f.h.root) }
-        let h = f.h
-        try await f.passFirstTrial()
-        let before = reviewCount(h.root)
-        let documents = h.root.appending(path: "Documents")
-        try FileManager.default.createDirectory(at: documents, withIntermediateDirectories: true)
-        try await f.until("other work finished") { !h.engine.maintainingStorage && h.engine.phase == .idle }
-        let untouched = try freeingContents(h)
-        work.hold = true
-        h.engine.exportArchive(documents: documents)
-        XCTAssertTrue(h.engine.exporting)
-        h.clock.date += 601
-        h.engine.syncNow()
-        f.connect()
-        f.reply(oldest: 33)
-        XCTAssertEqual(h.engine.phase, .checkingStatus, "the preflight waits for the archive")
-        h.radio.notify(fragment(700, 0, 2, Data([1])))
-        h.radio.drop()
-        for _ in 0..<20 { await Task.yield() }
-        XCTAssertNotNil(h.engine.journal.storageLockPending, "kept in the sync journal")
-        XCTAssertFalse(h.engine.canStartStorageTrial, "the pending lock blocks a trial")
-        XCTAssertEqual(try freeingContents(h), untouched, "nothing written under storage-freeing/ during the export")
-        work.drain()
-        try await f.until("idle") { work.drain(); return h.engine.phase == .idle }
-        XCTAssertTrue(h.engine.exportMessage?.hasPrefix("Exported") == true, h.engine.exportMessage ?? "nil")
-        XCTAssertNil(h.engine.journal.storageLockPending, "applied when the export ended")
-        XCTAssertEqual(reviewCount(h.root), before + 1, "recorded once")
-        h.engine.reloadJournal()
-        XCTAssertEqual(reviewCount(h.root), before + 1, "exactly once")
+    /// Round 17 (`main` parity, the owner's decision): a sync runs during an export, and its connection drops
+    /// mid-preflight with a message still open, a storage anomaly. As on `main`, the coordinator records the lock and
+    /// revokes the permit at once, during the export; `journalFails` is Codex's P1 (seventeenth review), with every
+    /// sync journal write failing meanwhile, which the coordinator's lock never needs. A relaunch finds the recorder
+    /// no longer qualified.
+    func testAnomalyDuringAnExportRevokesThePermitAtOnce() async throws {
+        for journalFails in [false, true] {
+            let name = journalFails ? "journal writes fail" : "journal writes work"
+            let work = BufferedWork()
+            let policy = FaultPolicy()
+            let f = try StorageSyncFixture(work: work, policy: policy)
+            let root = f.h.root
+            defer { try? FileManager.default.removeItem(at: root) }
+            let h = f.h
+            try await f.passFirstTrial()
+            let before = reviewCount(h.root)
+            let documents = h.root.appending(path: "Documents")
+            try FileManager.default.createDirectory(at: documents, withIntermediateDirectories: true)
+            try await f.until("\(name): other work finished") { !h.engine.maintainingStorage && h.engine.phase == .idle }
+            XCTAssertTrue(FileManager.default.fileExists(atPath: permit(h).path), name)
+            work.hold = true
+            h.engine.exportArchive(documents: documents)
+            XCTAssertTrue(h.engine.exporting, name)
+            h.clock.date += 601
+            h.engine.syncNow()
+            f.connect()
+            f.reply(oldest: 33)
+            XCTAssertEqual(h.engine.phase, .checkingStatus, "\(name): the preflight waits for the archive")
+            policy.failJournal = journalFails
+            h.radio.notify(fragment(700, 0, 2, Data([1])))
+            h.radio.drop()
+            for _ in 0..<20 { await Task.yield() }
+            XCTAssertTrue(h.engine.exporting, name)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: permit(h).path), "\(name): revoked during the export")
+            XCTAssertEqual(reviewCount(h.root), before + 1, "\(name): recorded during the export")
+            XCTAssertFalse(h.engine.storageTrialPassed, name)
+            assertLocked(h, "1 unfinished message(s)", name)
+            policy.failJournal = false
+            try await f.until("\(name): idle") { work.drain(); return h.engine.phase == .idle }
+            XCTAssertFalse(h.engine.exporting, name)
+            XCTAssertEqual(reviewCount(h.root), before + 1, "\(name): recorded once")
+            let date = h.clock.date
+            h.close()
+            let reopened = try StorageSyncFixture(root: root, date: date)
+            defer { reopened.h.close() }
+            XCTAssertFalse(reopened.h.engine.storageTrialPassed, "\(name): not qualified after reopening")
+            XCTAssertFalse(FileManager.default.fileExists(atPath: permit(reopened.h).path), name)
+            XCTAssertEqual(reviewCount(root), before + 1, "\(name): one incident")
+        }
     }
 
-    /// Codex P2 (sixteenth review): with automatic freeing on, a sync during an export ends with a confirmed stop. It
-    /// reserves nothing and never enters `.freeing`, so the coordinator writes nothing while the export reads the
-    /// archive and no storage-free command is sent. The export completes. The control, with no export, reserves.
-    func testStopDuringAnExportStartsNoFreeing() async throws {
+    /// Codex P2 (seventeenth review): an anomaly with no coordinator yet. Its lock's journal rename lands but the
+    /// directory sync fails, and removing the permit fails too, so the lock is also kept in memory. Both name the same
+    /// incident, so the coordinator installed when the archive opens leaves exactly one review record.
+    func testLockWhoseJournalSyncFailsIsOneIncident() async throws {
+        struct DirectorySyncFailed: Error {}
+        let (crash, date) = try await sweepBatch(holding: notification([archivePage(33)]))
+        defer { crash.removeCopies() }
+        let source = try XCTUnwrap(crash.points.first { $0.label.contains("gate set, START confirmed, released") })
+        let copy = try copyOf(source.root, "one incident")
+        defer { try? FileManager.default.removeItem(at: copy) }
+        let before = reviewCount(copy)
+        let revoker = FailureSwitch()
+        let revoke: @MainActor @Sendable () throws -> Void = {
+            if revoker.failing { throw CocoaError(.fileWriteNoPermission) }
+        }
+        let work = BufferedWork()
+        work.hold = true
+        let r = try StorageSyncFixture(root: copy, work: work, date: date, cold: true, revokePermit: revoke)
+        defer { r.h.close() }
+        let h = r.h
+        r.connect()
+        XCTAssertEqual(h.radio.commands.last, .stopBatch)
+        h.store.directorySyncFault = { throw DirectorySyncFailed() }
+        revoker.failing = true
+        h.radio.notify(malformedFragment())
+        let onDisk = try JSONDecoder.keeper.decode(SyncJournal.self, from: Data(contentsOf: h.engine.journalURL))
+        XCTAssertNotNil(onDisk.storageLockIncident, "the rename landed")
+        XCTAssertFalse(h.engine.canStartStorageTrial)
+        h.store.directorySyncFault = nil
+        revoker.failing = false
+        if h.engine.phase != .idle { h.engine.cancel() }
+        work.drain()
+        try await r.until("the archive opened") { work.drain(); return h.engine.library != nil && h.engine.phase == .idle }
+        h.engine.reloadJournal()
+        h.engine.reloadJournal()
+        assertLocked(h, "Invalid Pendant fragment")
+        XCTAssertNil(h.engine.journal.storageLockPending)
+        XCTAssertEqual(reviewCount(copy), before + 1, "one incident, one review record")
+    }
+
+    /// Round 17 (`main` parity): with automatic freeing on, a sync during an export that ends with a confirmed stop
+    /// opens its reservation, as without an export.
+    func testStopDuringAnExportReservesAsOnMain() async throws {
         for exporting in [false, true] {
             let name = exporting ? "during an export" : "control"
             let work = ExportHeldWork()
@@ -6446,8 +6473,6 @@ final class StorageSyncIntegrationTests: XCTestCase, @unchecked Sendable {
             let documents = h.root.appending(path: "Documents")
             try FileManager.default.createDirectory(at: documents, withIntermediateDirectories: true)
             try await f.until("\(name): other work finished") { !h.engine.maintainingStorage && h.engine.phase == .idle }
-            let writes = f.writes
-            let untouched = try freeingContents(h)
             if exporting {
                 work.holdNext = true
                 h.engine.exportArchive(documents: documents)
@@ -6462,44 +6487,11 @@ final class StorageSyncIntegrationTests: XCTestCase, @unchecked Sendable {
             h.radio.send(.wrote(.stopBatch))
             work.hold = true
             f.reply(oldest: 33)
-            guard exporting else {
-                XCTAssertEqual(h.engine.phase, .freeing, "\(name): a confirmed stop reserves")
-                h.engine.cancel()
-                try await f.until("\(name): idle") { work.drain(); return h.engine.phase == .idle }
-                continue
-            }
-            XCTAssertNotEqual(h.engine.phase, .freeing, "\(name): no reservation")
+            XCTAssertEqual(h.engine.phase, .freeing, "\(name): a confirmed stop reserves")
+            h.engine.cancel()
             try await f.until("\(name): idle") { work.drain(); return h.engine.phase == .idle }
-            XCTAssertTrue(h.engine.exporting, name)
-            XCTAssertEqual(try freeingContents(h), untouched, "\(name): nothing written under storage-freeing/")
-            XCTAssertEqual(f.writes, writes, "\(name): no storage-free command")
             work.release()
             XCTAssertFalse(h.engine.exporting, name)
-            XCTAssertTrue(h.engine.exportMessage?.hasPrefix("Exported") == true, h.engine.exportMessage ?? "nil")
-        }
-    }
-
-    /// Codex P2 (sixteenth review): every synchronous storage-freeing write in the engine (a coordinator's lock record,
-    /// the permit's removal, the automatic setting) goes through `writeFreeing`, which refuses during an export. The
-    /// coordinator's own sessions are each started once, behind gates that refuse during an export.
-    func testStorageFreeingWritesGoThroughOneChokePoint() async throws {
-        let file = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
-            .appending(path: "App/SyncEngine.swift")
-        let source = try String(contentsOf: file, encoding: .utf8)
-        let start = try XCTUnwrap(source.range(of: "    private func writeFreeing("))
-        let end = try XCTUnwrap(source.range(of: "\n    }\n", range: start.upperBound..<source.endIndex))
-        let choke = String(source[start.lowerBound..<end.upperBound])
-        XCTAssertTrue(choke.contains("guard !exporting else { throw ExportHoldsArchive() }"))
-        // The engine's own requests to the choke point (`writeFreeing(.setAutomatic(`) and the case's declaration.
-        let rest = (String(source[..<start.lowerBound]) + String(source[end.upperBound...]))
-            .replacingOccurrences(of: "writeFreeing(.setAutomatic(", with: "")
-            .replacingOccurrences(of: "case setAutomatic(", with: "")
-        for write in [".reportAnomaly(", ".setAutomatic(", "KeeperFreeing.revokePermit(", "revokePermit()", "freeing!."] {
-            XCTAssertFalse(rest.contains(write), "\(write) outside writeFreeing")
-            if write != "freeing!." { XCTAssertTrue(choke.contains(write), "\(write) in writeFreeing") }
-        }
-        for session in ["freeing.afterSync(", "freeing.reconcile("] {
-            XCTAssertEqual(rest.components(separatedBy: session).count - 1, 1, session)
         }
     }
 
