@@ -6501,6 +6501,61 @@ final class StorageSyncIntegrationTests: XCTestCase, @unchecked Sendable {
         }
     }
 
+    func testEarlyInspectionLeavesArchiveWritableUntilConfirmedIngestion() async throws {
+        let h = try Harness()
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        let library = try XCTUnwrap(h.engine.library)
+        _ = try library.ingest(archivePage(33), device: device)
+        let primary = try XCTUnwrap(library.storageEntries.first { $0.index == 33 })
+        let primaryURL = h.archiveRoot.appending(path: primary.rawPath)
+        let damagedPrimary = Data("damaged synthetic primary".utf8)
+        try damagedPrimary.write(to: primaryURL)
+        let clean = archivePage(32)
+        let conflict = archivePage(33, fill: 0xEE)
+        let conflictFile = h.archiveRoot.appending(path: "conflicts/33-\(KeeperArchive.hash(conflict)).page")
+
+        h.radio.startResponse = .held
+        startSync(h, oldest: 32, newest: 100)
+        h.radio.send(.payload(notification([clean, conflict])))
+        XCTAssertNil(h.engine.journal.active?.startConfirmed)
+        XCTAssertEqual(library.state, .ready, "early inspection must leave archive state alone")
+        XCTAssertFalse(library.storageEntries.contains { $0.index == 32 })
+        XCTAssertFalse(FileManager.default.fileExists(atPath: conflictFile.path))
+
+        h.radio.respondToStart(.success)
+        let archived = try XCTUnwrap(library.storageEntries.first { $0.index == 32 })
+        XCTAssertEqual(try Data(contentsOf: h.archiveRoot.appending(path: archived.rawPath)), clean)
+        XCTAssertEqual(try Data(contentsOf: conflictFile), conflict)
+        XCTAssertEqual(try Data(contentsOf: primaryURL), damagedPrimary)
+        XCTAssertEqual(library.state, .faulted(.integrity), "confirmed ingestion still reports the corrupt primary")
+    }
+
+    func testEarlyOutOfWindowEnvelopeIsPreservedOnReplayWithoutCoordinator() async throws {
+        let h = try Harness()
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        h.engine.makeFreeing = { _, _ in throw CocoaError(.fileReadCorruptFile) }
+        h.engine.setStorageForeground(true)
+        h.engine.setProtectedDataAvailable(true)
+        let delivery = notification([archivePage(5)])
+        let file = "unverified/5-\(KeeperArchive.hash(delivery)).page"
+
+        h.radio.startResponse = .held
+        startSync(h, oldest: 33, newest: 100)
+        h.radio.send(.payload(delivery))
+        let reason = try XCTUnwrap(h.engine.journal.storageLockPending)
+        XCTAssertTrue(reason.contains("Page 5 outside 33–100"), reason)
+        let incident = try XCTUnwrap(h.engine.journal.storageLockIncident)
+        XCTAssertNil(h.engine.journal.active?.startConfirmed)
+        XCTAssertTrue(evidence(h).isEmpty, "evidence cannot be written before confirmation")
+
+        h.radio.respondToStart(.success)
+        XCTAssertTrue(h.engine.library?.storageEntries.contains { $0.index == 5 } == true)
+        XCTAssertEqual(evidence(h).filter { $0.hasPrefix("unverified/") }, [file])
+        XCTAssertEqual(try Data(contentsOf: h.archiveRoot.appending(path: file)), delivery)
+        XCTAssertEqual(h.engine.journal.storageLockPending, reason)
+        XCTAssertEqual(h.engine.journal.storageLockIncident, incident, "replay does not raise another incident")
+    }
+
     // MARK: PR #30 nineteenth review: an anomaly locks on arrival, as on main
 
     /// Nineteenth review (`main` parity): every delivery `main` examines on arrival is examined on arrival here too, even

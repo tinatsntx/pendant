@@ -246,10 +246,18 @@ final class SyncEngine {
     /// START was submitted and its write response has not arrived. ATT lets notifications arrive before the response
     /// (Core spec Vol 3 Part F §3.3.2), so they are held in `earlyTraffic` instead of being dropped or persisted.
     private var startResponsePending = false
+    private struct WindowAnomaly {
+        let index: UInt32
+        let detail: String
+    }
+    private struct HeldTraffic {
+        let event: KeeperRadioEvent
+        var windowAnomaly: WindowAnomaly?
+    }
     /// Messages received while `startResponsePending`, in arrival order, in memory only. After `confirmStart` has
-    /// journaled the confirmation they are replayed through `receive`, exactly as live notifications. A write error,
-    /// a STOP, a disconnect or the end of the attempt discards them unread.
-    private var earlyTraffic: [KeeperRadioEvent] = []
+    /// journaled the confirmation they are replayed through `receive`. A write error, STOP, disconnect or the end of
+    /// the attempt discards them without capture.
+    private var earlyTraffic: [HeldTraffic] = []
     private var earlyTrafficBytes = 0
     /// True only while `confirmStart` replays `earlyTraffic`. Every held fragment error was already reported.
     private var replayingHeldTraffic = false
@@ -1483,7 +1491,7 @@ final class SyncEngine {
         fail(reason)
     }
 
-    private func receive(_ event: KeeperRadioEvent) {
+    private func receive(_ event: KeeperRadioEvent, heldWindowAnomaly: WindowAnomaly? = nil) {
         guard phase != .idle else { return }
         let releasing = holdRelease != nil && !replayingHeldTraffic
         if releasing, case .disconnected = event {
@@ -1511,7 +1519,9 @@ final class SyncEngine {
             case let .payload(bytes):
                 holdEarly(event, size: bytes.count)
                 // Examined now, as `main` examines every delivery on arrival; only persisting waits.
-                if startResponsePending { examineEarly(bytes) }
+                if startResponsePending, let heldIndex = earlyTraffic.indices.last {
+                    examineEarly(bytes, heldAt: heldIndex)
+                }
                 return
             default: break
             }
@@ -1540,8 +1550,12 @@ final class SyncEngine {
                     // A held message's rejection was reported when it arrived (`examineEarly`).
                     if !(replayingHeldTraffic && anomalyReported) { storageAnomaly(reason) }
                     if freeing == nil, makeFreeing != nil { preserveUnexpected(data, index: 0, detail: reason) }
-                }
-                if !anomalyReported, let window = progress?.window,
+                } else if let heldWindowAnomaly {
+                    // The lock was reported on arrival. Keep the original envelope only after START is confirmed.
+                    if freeing == nil, makeFreeing != nil {
+                        preserveUnexpected(data, index: heldWindowAnomaly.index, detail: heldWindowAnomaly.detail)
+                    }
+                } else if !anomalyReported, let window = progress?.window,
                    let outside = FlashPage.storageBufferPrefix(in: data).buffers.lazy.compactMap({ try? FlashPage.trialIndex(of: $0) })
                        .first(where: { isOutside($0, window) }) {
                     let reason = "Page \(outside) outside \(window.oldest)–\(window.newest), session \(window.session), on \(target?.uuidString ?? "?")."
@@ -1904,7 +1918,7 @@ final class SyncEngine {
     }
 
     private func holdEarly(_ event: KeeperRadioEvent, size: Int) {
-        earlyTraffic.append(event)
+        earlyTraffic.append(HeldTraffic(event: event))
         earlyTrafficBytes += size
         if earlyTraffic.count > Self.earlyTrafficLimit.notifications || earlyTrafficBytes > Self.earlyTrafficLimit.bytes {
             overflowEarlyTraffic()
@@ -1938,7 +1952,7 @@ final class SyncEngine {
     /// receives it), the batch window, and the archive (read only, on the archive queue, as a capture would be).
     /// A detected anomaly revokes the permit on disk immediately. While an archive comparison is still queued,
     /// the journal hold keeps the batch unverified.
-    private func examineEarly(_ data: Data) {
+    private func examineEarly(_ data: Data, heldAt heldIndex: Int) {
         let recorder = target?.uuidString ?? "?"
         if earlyProbe == nil { earlyProbe = batch }
         if earlyProbe != nil {
@@ -1949,7 +1963,9 @@ final class SyncEngine {
         let buffers = FlashPage.storageBufferPrefix(in: data).buffers
         if !anomalyReported, let window = progress?.window,
            let outside = buffers.lazy.compactMap({ try? FlashPage.trialIndex(of: $0) }).first(where: { isOutside($0, window) }) {
-            storageAnomaly("Page \(outside) outside \(window.oldest)–\(window.newest), session \(window.session), on \(recorder).")
+            let detail = "Page \(outside) outside \(window.oldest)–\(window.newest), session \(window.session), on \(recorder)."
+            earlyTraffic[heldIndex].windowAnomaly = WindowAnomaly(index: outside, detail: detail)
+            storageAnomaly(detail)
         }
         guard let library, let record = journal.active, let device = record.peripheral else { return }
         work.submit({ buffers.lazy.compactMap { library.examine($0, device: device) }.first }) { [weak self] result in
@@ -1991,7 +2007,7 @@ final class SyncEngine {
         let held = earlyTraffic
         discardEarlyTraffic()
         var replayedAll = true
-        for (replayed, event) in held.enumerated() {
+        for (replayed, traffic) in held.enumerated() {
             guard connection == generation, confirmedBatch == id, journal.active?.id == id,
                   phase == .receiving || phase == .stopping else {
                 unresolvedTraffic("\(held.count - replayed) held message(s) or fragment error(s) dropped unreplayed")
@@ -1999,7 +2015,7 @@ final class SyncEngine {
                 break
             }
             replayingHeldTraffic = true
-            receive(event)
+            receive(traffic.event, heldWindowAnomaly: traffic.windowAnomaly)
             replayingHeldTraffic = false
         }
         // The hold stays until the replayed messages' archive results are durable: archive work runs in order, so this
