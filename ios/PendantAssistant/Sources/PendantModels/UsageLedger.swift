@@ -98,7 +98,8 @@ public actor UsageLedger {
         var file = File(schema: Self.schema, settled: [:], open: [])
         do {
             if let data = try storage.load(Self.fileName) {
-                let decoded = try JSONDecoder().decode(File.self, from: data)
+                // Checked before decoding (`SafeJSON`): a damaged file pauses paid models, never a crash.
+                let decoded = try SafeJSON.decode(File.self, from: data)
                 guard decoded.schema == Self.schema else { throw CocoaError(.fileReadCorruptFile) }
                 file = decoded
             }

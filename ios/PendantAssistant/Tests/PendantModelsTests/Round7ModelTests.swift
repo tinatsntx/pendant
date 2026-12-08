@@ -28,53 +28,44 @@ private final class Generation: @unchecked Sendable {
 @Suite struct Round7ModelTests {
     // MARK: Gemini G1: overlapping scans never reject each other.
 
-    /// Two unlocked scans that overlap, finishing in either order: each caller gets an accepted snapshot
-    /// to show and feed transcription (its own, or the newer one), and neither is a failure to report.
+    /// Two unlocked scans that overlap, finishing in either order: neither is a failure, and the index is
+    /// current. The outcome only says whether a scan was published to the privacy index; every caller
+    /// goes on with its own snapshot (review of 808ec7d, Codex finding 1).
     @Test func overlappingScansFinishInEitherOrderWithoutAFailure() {
         for newerFirst in [true, false] {
-            let scans = AcceptedScans<String>(index: ArchivePageIndex())
-            let first = scans.begin()
-            let second = scans.begin()
-            let results: [AcceptedScans<String>.Result]
+            let index = ArchivePageIndex()
+            let first = index.beginScan()
+            let second = index.beginScan()
             if newerFirst {
-                let late = scans.finish(second, snapshot: "second", clock: clock([1, 2]), unlockedThroughout: true)
-                let early = scans.finish(first, snapshot: "first", clock: clock([1, 2]), unlockedThroughout: true)
-                results = [late, early]
-                #expect(early.snapshot == "second", "a superseded scan hands over the newer accepted snapshot")
+                #expect(index.finish(second, clock: clock([1, 2]), unlockedThroughout: true) == .accepted)
+                #expect(index.finish(first, clock: clock([1, 2]), unlockedThroughout: true) == .superseded)
             } else {
-                let early = scans.finish(first, snapshot: "first", clock: clock([1, 2]), unlockedThroughout: true)
-                let late = scans.finish(second, snapshot: "second", clock: clock([1, 2]), unlockedThroughout: true)
-                results = [early, late]
-                #expect(early.snapshot == "first" && late.snapshot == "second")
+                #expect(index.finish(first, clock: clock([1, 2]), unlockedThroughout: true) == .accepted)
+                #expect(index.finish(second, clock: clock([1, 2]), unlockedThroughout: true) == .accepted)
             }
-            #expect(results.allSatisfy { !$0.isFailure && $0.snapshot != nil })
-            // The list shows the newest accepted scan, and the index is current.
-            #expect(scans.listing?.snapshot == "second" && scans.listing?.scan == second)
-            #expect(scans.index.current != nil)
+            #expect(index.current != nil)
         }
     }
 
-    /// The archive changing while a scan runs supersedes it quietly: nothing is shown from it, nothing
-    /// is reported, and the index waits for the scan the change schedules. A locked scan is rejected.
+    /// The archive changing while a scan runs supersedes it quietly, and the index waits for the scan the
+    /// change schedules. A locked scan is rejected.
     @Test func anArchiveChangeSupersedesAndALockRejects() {
         let generation = Generation()
         let index = ArchivePageIndex(archiveGeneration: { generation.value })
-        let scans = AcceptedScans<String>(index: index)
-        let during = scans.begin()
+        let during = index.beginScan()
         generation.commit()
-        let result = scans.finish(during, snapshot: "during", clock: clock([1]), unlockedThroughout: true)
-        #expect(!result.isFailure && result.snapshot == nil)
-        #expect(index.current == nil && scans.listing == nil)
-        let after = scans.begin()
-        #expect(scans.finish(after, snapshot: "after", clock: clock([1, 2]), unlockedThroughout: true).snapshot == "after")
-        let locked = scans.begin()
-        #expect(scans.finish(locked, snapshot: "locked", clock: clock([1, 2]), unlockedThroughout: false).isFailure)
+        #expect(index.finish(during, clock: clock([1]), unlockedThroughout: true) == .superseded)
+        #expect(index.current == nil)
+        let after = index.beginScan()
+        #expect(index.finish(after, clock: clock([1, 2]), unlockedThroughout: true) == .accepted)
+        let locked = index.beginScan()
+        #expect(index.finish(locked, clock: clock([1, 2]), unlockedThroughout: false) == .rejected)
         #expect(index.current == nil)
         // A failed scan reports nothing for an older scan still running: that one is superseded.
-        let older = scans.begin()
-        let failing = scans.begin()
-        #expect(scans.finish(failing, snapshot: nil, clock: nil, unlockedThroughout: true).isFailure)
-        #expect(!scans.finish(older, snapshot: nil, clock: nil, unlockedThroughout: true).isFailure)
+        let older = index.beginScan()
+        let failing = index.beginScan()
+        #expect(index.finish(failing, clock: nil, unlockedThroughout: true) == .rejected)
+        #expect(index.finish(older, clock: nil, unlockedThroughout: true) == .superseded)
     }
 
     /// Publishing the same clock again moves no epoch; a different one does.

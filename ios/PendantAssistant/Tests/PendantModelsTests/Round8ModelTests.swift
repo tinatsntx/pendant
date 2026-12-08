@@ -61,8 +61,7 @@ private func isPrivate(_ page: UInt32, in library: AssistantLibrary) throws -> B
         for scenario in Case.allCases {
             let generation = Generation()
             let index = ArchivePageIndex(archiveGeneration: { generation.value })
-            let scans = AcceptedScans<String>(index: index)
-            _ = scans.finish(scans.begin(), snapshot: "13-15", clock: clock([13, 14, 15]), unlockedThroughout: true)
+            _ = index.finish(index.beginScan(), clock: clock([13, 14, 15]), unlockedThroughout: true)
             let (library, support) = temporaryLibrary()
             defer { try? FileManager.default.removeItem(at: support) }
             try library.setPrivate(true, range: tail(from: 14))
@@ -73,12 +72,12 @@ private func isPrivate(_ page: UInt32, in library: AssistantLibrary) throws -> B
             case .staleAfterAnArchiveChange: generation.commit()
             case .newerScanBeforeTheWrite:
                 generation.commit()
-                _ = scans.finish(scans.begin(), snapshot: "13-16", clock: clock([13, 14, 15, 16]), unlockedThroughout: true)
+                _ = index.finish(index.beginScan(), clock: clock([13, 14, 15, 16]), unlockedThroughout: true)
             case .scansDuringTheWrite:
                 let thread = Thread {
                     while !stop.isSet {
                         generation.commit()
-                        _ = scans.finish(scans.begin(), snapshot: "13-16", clock: clock([13, 14, 15, 16]), unlockedThroughout: true)
+                        _ = index.finish(index.beginScan(), clock: clock([13, 14, 15, 16]), unlockedThroughout: true)
                     }
                 }
                 thread.start()
@@ -142,7 +141,7 @@ private func isPrivate(_ page: UInt32, in library: AssistantLibrary) throws -> B
 
     /// A scripted interleaving: the archive changes right after the scan is published, before
     /// `finish` hands its snapshot back. The snapshot is not handed back as current.
-    @Test func anAcceptedSnapshotStaleOnReturnIsNotHandedBack() {
+    @Test func anAcceptedScanStaleOnReturnLeavesTheIndexNotCurrent() {
         final class Script: @unchecked Sendable {
             private let lock = NSLock()
             private var values: [UInt64]
@@ -151,34 +150,9 @@ private func isPrivate(_ page: UInt32, in library: AssistantLibrary) throws -> B
         }
         // Read at the scan's start, at publication, then as it is handed back.
         let script = Script([0, 0, 1])
-        let scans = AcceptedScans<String>(index: ArchivePageIndex(archiveGeneration: { script.next() }))
-        let result = scans.finish(scans.begin(), snapshot: "list", clock: clock([1]), unlockedThroughout: true)
-        #expect(!result.isFailure && result.snapshot == nil)
-        #expect(scans.index.current == nil)
-    }
-
-    // MARK: Codex finding 3 (a32728c): a superseded snapshot never reaches the Recordings list.
-
-    /// A snapshot found stale as it is handed back is never kept for `listing`, and one accepted while
-    /// current leaves `listing` as soon as an archive change overtakes it.
-    @Test func aSupersededSnapshotNeverReachesTheListing() {
-        final class Script: @unchecked Sendable {
-            private let lock = NSLock()
-            private var values: [UInt64]
-            init(_ values: [UInt64]) { self.values = values }
-            func next() -> UInt64 { lock.withLock { values.count > 1 ? values.removeFirst() : values[0] } }
-        }
-        let script = Script([0, 0, 1])
-        let stale = AcceptedScans<String>(index: ArchivePageIndex(archiveGeneration: { script.next() }))
-        _ = stale.finish(stale.begin(), snapshot: "list", clock: clock([1]), unlockedThroughout: true)
-        #expect(stale.listing == nil)
-
-        let generation = Generation()
-        let scans = AcceptedScans<String>(index: ArchivePageIndex(archiveGeneration: { generation.value }))
-        #expect(scans.finish(scans.begin(), snapshot: "accepted", clock: clock([1]), unlockedThroughout: true).snapshot == "accepted")
-        #expect(scans.listing?.snapshot == "accepted")
-        generation.commit()
-        #expect(scans.listing == nil)
+        let index = ArchivePageIndex(archiveGeneration: { script.next() })
+        #expect(index.finish(index.beginScan(), clock: clock([1]), unlockedThroughout: true) == .accepted)
+        #expect(index.current == nil)
     }
 
     /// The counter is read while the index's lock is held: a call into the index from another thread,
@@ -214,54 +188,49 @@ private func isPrivate(_ page: UInt32, in library: AssistantLibrary) throws -> B
         #expect(probe.sawWait)
     }
 
-    // MARK: Codex G1: a superseded scan is handed a newer snapshot only while it is current.
+    // MARK: Codex G1: an older scan finishing after a newer one is superseded, never accepted.
 
-    @Test func aSupersededScanGetsOnlyACurrentSnapshot() throws {
-        // An archive change after the newer scan was accepted.
+    @Test func anOlderScanAfterANewerOneIsSuperseded() throws {
         let generation = Generation()
         let index = ArchivePageIndex(archiveGeneration: { generation.value })
-        let scans = AcceptedScans<String>(index: index)
-        let older = scans.begin()
-        let newer = scans.begin()
-        #expect(scans.finish(newer, snapshot: "newer", clock: clock([1]), unlockedThroughout: true).snapshot == "newer")
-        #expect(scans.finish(older, snapshot: "older", clock: clock([1]), unlockedThroughout: true).snapshot == "newer")
-        let first = scans.begin()
-        let second = scans.begin()
-        _ = scans.finish(second, snapshot: "second", clock: clock([1]), unlockedThroughout: true)
+        let older = index.beginScan()
+        let newer = index.beginScan()
+        #expect(index.finish(newer, clock: clock([1]), unlockedThroughout: true) == .accepted)
+        #expect(index.finish(older, clock: clock([1]), unlockedThroughout: true) == .superseded)
+        let first = index.beginScan()
+        let second = index.beginScan()
+        _ = index.finish(second, clock: clock([1]), unlockedThroughout: true)
         generation.commit()
-        let late = scans.finish(first, snapshot: "first", clock: clock([1]), unlockedThroughout: true)
-        #expect(!late.isFailure && late.snapshot == nil)
+        #expect(index.finish(first, clock: clock([1]), unlockedThroughout: true) == .superseded)
 
         // Three scans: the second is accepted, the third fails, then the first finishes.
-        let three = AcceptedScans<String>(index: ArchivePageIndex())
-        let a = three.begin()
-        let b = three.begin()
-        let c = three.begin()
-        _ = three.finish(b, snapshot: "b", clock: clock([1]), unlockedThroughout: true)
-        #expect(three.finish(c, snapshot: nil, clock: nil, unlockedThroughout: true).isFailure)
+        let three = ArchivePageIndex()
+        let a = three.beginScan()
+        let b = three.beginScan()
+        let c = three.beginScan()
+        _ = three.finish(b, clock: clock([1]), unlockedThroughout: true)
+        #expect(three.finish(c, clock: nil, unlockedThroughout: true) == .rejected)
         for unlocked in [true, false] {
-            let result = three.finish(a, snapshot: "a", clock: clock([1]), unlockedThroughout: unlocked)
-            #expect(!result.isFailure && result.snapshot == nil)
+            #expect(three.finish(a, clock: clock([1]), unlockedThroughout: unlocked) == .superseded)
         }
     }
 
     // MARK: Gemini: a cancelled scan is abandoned, not failed.
 
     @Test func aCancelledNewerScanLeavesAnOlderOneAccepted() {
-        let scans = AcceptedScans<String>(index: ArchivePageIndex())
-        let older = scans.begin()
-        let newer = scans.begin()
-        scans.abandon(newer)
-        #expect(scans.finish(older, snapshot: "older", clock: clock([1]), unlockedThroughout: true).snapshot == "older")
-        #expect(scans.index.current != nil)
+        let index = ArchivePageIndex()
+        let older = index.beginScan()
+        _ = index.beginScan() // cancelled: never finished
+        #expect(index.finish(older, clock: clock([1]), unlockedThroughout: true) == .accepted)
+        #expect(index.current != nil)
 
         // A newer scan that really failed still overtakes it.
-        let failing = AcceptedScans<String>(index: ArchivePageIndex())
-        let first = failing.begin()
-        let second = failing.begin()
-        _ = failing.finish(second, snapshot: nil, clock: nil, unlockedThroughout: true)
-        #expect(failing.finish(first, snapshot: "first", clock: clock([1]), unlockedThroughout: true).snapshot == nil)
-        #expect(failing.index.current == nil)
+        let failing = ArchivePageIndex()
+        let first = failing.beginScan()
+        let second = failing.beginScan()
+        _ = failing.finish(second, clock: nil, unlockedThroughout: true)
+        #expect(failing.finish(first, clock: clock([1]), unlockedThroughout: true) == .superseded)
+        #expect(failing.current == nil)
     }
 
     // MARK: Codex: AI notes and marks are written only inside Assistant Library.

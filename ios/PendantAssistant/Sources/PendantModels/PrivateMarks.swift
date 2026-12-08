@@ -641,7 +641,7 @@ public struct ArchivePageClock: Sendable, Equatable {
 /// publish over one that started later. `archiveDidChange` marks the clock out of date at once; only a
 /// scan that started after the last change, and saw no change before it ended, makes it current again.
 /// A scan that fails (`scanFailed`) drops any clock from an earlier scan, so a failure never leaves
-/// older data current; a cancelled scan is abandoned and changes nothing (`AcceptedScans.abandon`). Until a first scan has published, and whenever the clock is out of
+/// older data current; a cancelled scan is abandoned (never finished) and changes nothing. Until a first scan has published, and whenever the clock is out of
 /// date, `current` is nil. Every change to which scan is accepted, a failure clearing it included,
 /// advances the privacy epoch, unless the accepted clock and its currency are unchanged.
 public final class ArchivePageIndex: @unchecked Sendable {
@@ -655,7 +655,7 @@ public final class ArchivePageIndex: @unchecked Sendable {
         /// Published: the scan read to the end, unlocked throughout, and nothing changed meanwhile.
         case accepted
         /// Not an error: a newer scan has published or failed already, or the archive changed while it
-        /// ran (a newer scan follows). Its result is not used; the index keeps the newer state.
+        /// ran (a newer scan follows). The index keeps the newer state.
         case superseded
         /// Unsafe: it did not read to the end, or the iPhone was locked at its start or end, or locked or
         /// unlocked while it ran. The index is not current until a later scan is accepted.
@@ -719,7 +719,7 @@ public final class ArchivePageIndex: @unchecked Sendable {
 
     /// Call when a scan failed (a lock or a read error). A clock from an earlier scan is dropped, and no
     /// scan that started before this one may publish, so the index is not current until a later scan
-    /// does. A cancelled scan is not failed: it is abandoned, never finished (`AcceptedScans.abandon`).
+    /// does. A cancelled scan is not failed: it is abandoned, never finished.
     public func scanFailed(_ scan: Scan) {
         epoch.advance()
         lock.withLock {
@@ -735,8 +735,8 @@ public final class ArchivePageIndex: @unchecked Sendable {
     /// (`ArchivePageClock.unreadable`) and refuse only the transcripts that touch them. A scan overtaken
     /// by a newer one, or by an archive change, is superseded: not an error, and it changes nothing.
     /// Anything else is rejected and counts as a failed scan (`scanFailed`), which refuses every export
-    /// while a day is marked until a later scan is accepted. Only an accepted scan may update the
-    /// recording lists or feed automatic transcription.
+    /// while a day is marked until a later scan is accepted. The outcome only decides what the privacy
+    /// index holds: lists, Transcribe and automatic transcription always use their own scan, as on `main`.
     @discardableResult
     public func finish(_ scan: Scan, clock: ArchivePageClock?, unlockedThroughout: Bool) -> ScanOutcome {
         guard let clock, unlockedThroughout else {
@@ -763,87 +763,12 @@ public final class ArchivePageIndex: @unchecked Sendable {
     }
 
     /// Whether `scan` is the accepted scan and still current: no newer scan published or failed, and the
-    /// archive has not changed since, both read in one locked decision (`AcceptedScans.finish`).
+    /// archive has not changed since, both read in one locked decision.
     public func isCurrent(_ scan: Scan) -> Bool {
         lock.withLock {
             guard let published else { return false }
             return published.scan == scan && scan.changes == changes &+ archiveGeneration()
         }
-    }
-}
-
-/// The scans the recording lists and automatic transcription share, and the snapshot of the latest
-/// accepted one. Scans often overlap (at launch, at unlock, after a sync); `finish` tells each caller
-/// what to use: its own snapshot when accepted, the newer accepted snapshot when superseded (no error),
-/// nothing when rejected. A snapshot is handed back only if its scan is still current when `finish`
-/// returns.
-public final class AcceptedScans<Snapshot: Sendable>: @unchecked Sendable {
-    public enum Result: Sendable {
-        case accepted(Snapshot)
-        case superseded(newer: Snapshot?)
-        case rejected
-
-        /// What the caller should show or use, if anything.
-        public var snapshot: Snapshot? {
-            switch self {
-            case .accepted(let snapshot): snapshot
-            case .superseded(let newer): newer
-            case .rejected: nil
-            }
-        }
-
-        /// Only a rejected scan is a problem to tell the owner about.
-        public var isFailure: Bool {
-            if case .rejected = self { return true }
-            return false
-        }
-    }
-
-    public let index: ArchivePageIndex
-    private let lock = NSLock()
-    private var latest: (scan: ArchivePageIndex.Scan, snapshot: Snapshot)?
-
-    public init(index: ArchivePageIndex) { self.index = index }
-
-    public func begin() -> ArchivePageIndex.Scan { index.beginScan() }
-
-    /// A scan that was cancelled (the screen went away, the task expired) is abandoned, not failed: it
-    /// is simply never finished, which changes nothing, so an older scan still running can still be
-    /// accepted. Only a lock or a read error is a failure (`finish` with nil). This method does nothing
-    /// and exists to name that rule at the call sites.
-    public func abandon(_ scan: ArchivePageIndex.Scan) {}
-
-    /// Ends a scan with its snapshot and clock, or nil for both when it failed. A cancelled scan is
-    /// abandoned instead (`abandon`).
-    public func finish(_ scan: ArchivePageIndex.Scan, snapshot: Snapshot?, clock: ArchivePageClock?,
-                       unlockedThroughout: Bool) -> Result {
-        let outcome = index.finish(scan, clock: snapshot == nil ? nil : clock, unlockedThroughout: unlockedThroughout)
-        return lock.withLock {
-            switch outcome {
-            case .accepted:
-                guard let snapshot else { return .rejected }
-                // Checked again as it is handed back, the archive's counter read inside the index's
-                // locked decision: an archive change since it was published leaves nothing current to
-                // use (a newer scan follows the change). Not an error, and never kept for `listing`.
-                guard index.isCurrent(scan) else { return .superseded(newer: nil) }
-                if latest.map({ $0.scan.generation < scan.generation }) ?? true { latest = (scan, snapshot) }
-                return .accepted(snapshot)
-            case .superseded:
-                // Only a newer snapshot that is still current: one a third scan or an archive change
-                // has overtaken since is no fresher than this one.
-                return .superseded(newer: latest.flatMap {
-                    $0.scan.generation > scan.generation && index.isCurrent($0.scan) ? $0.snapshot : nil
-                })
-            case .rejected:
-                return .rejected
-            }
-        }
-    }
-
-    /// The latest accepted snapshot and the scan it came from, while it is still current: nil once a
-    /// newer scan or an archive change has overtaken it.
-    public var listing: (scan: ArchivePageIndex.Scan, snapshot: Snapshot)? {
-        lock.withLock { latest.flatMap { index.isCurrent($0.scan) ? $0 : nil } }
     }
 }
 

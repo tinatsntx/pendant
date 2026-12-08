@@ -168,9 +168,11 @@ struct KeeperTranscriptReader: TranscriptReading {
 @MainActor
 @Observable
 final class KeeperAIState {
-    static let shared = KeeperAIState(services: AIServices.shared)
+    /// Uses the Private-marks plumbing only (`KeeperPrivacy`), never `AIServices`, so showing Today or
+    /// Recordings reads no usage ledger or activity log (round 20).
+    static let shared = KeeperAIState(services: KeeperPrivacy.shared)
 
-    private let services: AIServices?
+    private let services: KeeperPrivacy?
     private(set) var marks = PrivateMarkSet()
     private(set) var notes: [AINote] = []
     /// Why the marks could not be read. Until fixed, every recording counts as Private.
@@ -182,7 +184,7 @@ final class KeeperAIState {
     private(set) var noteChangeProblem: String?
     private(set) var revision = 0
 
-    init(services: AIServices?) {
+    init(services: KeeperPrivacy?) {
         self.services = services
         reload()
     }

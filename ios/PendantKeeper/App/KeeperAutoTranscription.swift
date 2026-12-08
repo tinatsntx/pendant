@@ -27,7 +27,7 @@ enum KeeperTranscriptionScan {
     }
 
     /// `main`'s refresh: scan, apply `main`'s lock rule, and return this scan's own snapshot. `finish` only
-    /// tells the privacy index and the lists about the scan (`KeeperMedia.beginScan`); its outcome
+    /// tells the privacy index about the scan (`KeeperMedia.beginScan`); its outcome
     /// (accepted, superseded by a newer scan, or rejected) never changes what transcription sees (review
     /// of 7dd4031, Codex finding 1: transcribing from a newer scan let one that could not read a page
     /// replace a complete transcript). A scan that fails, or that the lock rule refuses, is finished as
@@ -128,15 +128,17 @@ final class KeeperAutoTranscription {
         try await summarizer.regenerateChangedDays(in: store)
     }
 
-    /// This run's own scan, as on `main` (`KeeperTranscriptionScan.scan`). The privacy index and the lists
-    /// hear of it through `KeeperMedia.beginScan`, which numbers it before it reads, so an older scan never
-    /// publishes over a newer one.
+    /// This run's own scan, as on `main` (`KeeperTranscriptionScan.scan`), shown in the lists as on `main`
+    /// (`KeeperMedia.update`). The privacy index hears of it through `KeeperMedia.beginScan`, which numbers
+    /// it before it reads, so an older scan never publishes over a newer one there.
     private func refresh() async throws -> RecordingIndex.Snapshot {
         let index = media.index
-        return try await KeeperTranscriptionScan.scan(
+        let snapshot = try await KeeperTranscriptionScan.scan(
             read: { try await Self.background { try index.refresh() } }, finish: media.beginScan(),
             locked: { !UIApplication.shared.isProtectedDataAvailable },
             unreadablePage: { $0.issues.contains { $0.reason == .unreadablePage } })
+        media.update(snapshot)
+        return snapshot
     }
 
     nonisolated static func input(_ recording: Recording) -> TranscriptionRecording {

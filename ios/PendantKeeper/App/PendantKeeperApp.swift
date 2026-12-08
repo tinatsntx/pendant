@@ -52,8 +52,10 @@ final class KeeperAppDelegate: NSObject, UIApplicationDelegate {
 
     func application(_ application: UIApplication,
                      didFinishLaunchingWithOptions options: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
-        // The privacy epoch's writers are wired before any archive commit or transcript save.
-        _ = AIServices.shared
+        // The privacy epoch's writers are wired before any archive commit or transcript save. This reads
+        // no file: AI files (the usage ledger, the activity log) are read only when an AI feature first
+        // needs them, so they can never delay sync or Bluetooth restoration.
+        _ = KeeperPrivacy.shared
         engine.onArchiveNeedsScheduling = automation.schedule(in:)
         services.register(engine: engine, automation: automation)
         // A Shortcut can run while Keeper is still opening its archive after a cold launch.

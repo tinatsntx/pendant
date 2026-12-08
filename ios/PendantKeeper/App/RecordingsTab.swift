@@ -19,13 +19,11 @@ final class KeeperMedia: ArchiveConsumer {
     private(set) var transcripts: TranscriptStore?
     private(set) var refreshID = 0
     private(set) var hasIndexed = false
-    private(set) var recordings: [String: Recording] = [:]
-    /// The accepted scan the lists show (`AcceptedScans.listing`), so they change only when it does.
-    private(set) var listedScan: ArchivePageIndex.Scan?
-    /// Every scan of this archive, from the Recordings list and automatic transcription. They overlap
-    /// (at launch, at unlock, after a sync), so each learns whether it was accepted, superseded by a
-    /// newer one (not an error) or rejected (`AcceptedScans`).
-    let scans: AcceptedScans<RecordingIndex.Snapshot>
+    private var recordings: [String: Recording] = [:]
+    /// The privacy index (`KeeperPrivacy.archiveIndex`). Scans tell it how they ended so it can judge
+    /// Private days; it never changes which recordings a list, Transcribe or scheduling sees: each of
+    /// them uses its own scan, as on `main` (review of 808ec7d, Codex finding 1).
+    let privacyIndex: ArchivePageIndex
 
     init(library: KeeperArchive) throws {
         let support = library.root.deletingLastPathComponent()
@@ -33,8 +31,8 @@ final class KeeperMedia: ArchiveConsumer {
         try Self.prepare(audio)
         index = try RecordingIndex(archive: library.archive, derivedRoot: audio)
         transcriptDirectory = support.appending(path: "Transcript Library", directoryHint: .isDirectory)
-        scans = AcceptedScans(index: AIServices.shared?.archiveIndex
-            ?? ArchivePageIndex(archiveGeneration: { KeeperArchive.privacyGeneration }))
+        privacyIndex = KeeperPrivacy.shared?.archiveIndex
+            ?? ArchivePageIndex(archiveGeneration: { KeeperArchive.privacyGeneration })
         library.addConsumer(self)
         Self.active = self
     }
@@ -66,11 +64,8 @@ final class KeeperMedia: ArchiveConsumer {
         refreshID += 1
     }
 
-    /// Shows the latest accepted scan, whichever finished last.
-    private func showLatestAccepted() {
-        guard let listing = scans.listing, listing.scan != listedScan else { return }
-        recordings = Dictionary(uniqueKeysWithValues: listing.snapshot.recordings.map { ($0.id, $0) })
-        listedScan = listing.scan
+    func update(_ snapshot: RecordingIndex.Snapshot) {
+        recordings = Dictionary(uniqueKeysWithValues: snapshot.recordings.map { ($0.id, $0) })
         hasIndexed = true
     }
 
@@ -95,30 +90,22 @@ final class KeeperMedia: ArchiveConsumer {
         KeeperArchive.archiveChanged()
     }
 
-    /// Call before a scan of the archive starts. Returns what to do when it ends, with its snapshot or
-    /// with nil when it failed; that call says how it ended (`AcceptedScans.finish`). A cancelled scan
-    /// is abandoned instead: the caller does not call it (`AcceptedScans.abandon`).
+    /// Call before a scan of the archive starts, for the privacy index only. Returns what to call when it
+    /// ends, with its snapshot or with nil when it failed; that says how the index took it
+    /// (`ArchivePageIndex.finish`). A cancelled scan is abandoned instead: the caller does not call it.
     /// It is accepted only when it read to the end with the iPhone unlocked from start to end, with no
     /// lock or unlock between, no newer scan published or failed first, and no archive change while it
     /// ran. Pages it could not read do not reject it: the privacy index records them, and only
-    /// transcripts that touch them are refused. A scan overtaken by a newer one or by an archive change
-    /// is superseded: not an error, and the caller may use the newer accepted snapshot. Only an accepted
-    /// scan updates the lists, and only an accepted snapshot may feed automatic transcription.
-    func beginScan() -> @MainActor (RecordingIndex.Snapshot?) -> RecordingRefreshOutcome {
+    /// transcripts that touch them are refused. The outcome only says whether the scan was published to
+    /// the privacy index: the caller always goes on with its own snapshot, as on `main`.
+    func beginScan() -> @MainActor (RecordingIndex.Snapshot?) -> ArchivePageIndex.ScanOutcome {
         let startedUnlocked = Self.isUnlocked
         let changesAtStart = Self.protectedDataChanges
-        let scans = self.scans
-        let scan = scans.begin()
-        return { [weak self] snapshot in
+        let index = privacyIndex
+        let scan = index.beginScan()
+        return { snapshot in
             let unlockedThroughout = startedUnlocked && Self.isUnlocked && Self.protectedDataChanges == changesAtStart
-            let result = scans.finish(scan, snapshot: snapshot, clock: snapshot.map(Self.pageClock),
-                                      unlockedThroughout: unlockedThroughout)
-            self?.showLatestAccepted()
-            switch result {
-            case .accepted: return .accepted
-            case .superseded(let newer): return .superseded(newer)
-            case .rejected: return .rejected
-            }
+            return index.finish(scan, clock: snapshot.map(Self.pageClock), unlockedThroughout: unlockedThroughout)
         }
     }
 
@@ -149,7 +136,7 @@ final class KeeperMedia: ArchiveConsumer {
     /// day is marked. The action is refused afterwards only if the archive did not open in time, the
     /// iPhone is locked, or the scan failed (`PrivacyIndexRefresh`).
     static func ensurePrivacyIndex() async {
-        guard let index = AIServices.shared?.archiveIndex else { return }
+        guard let index = KeeperPrivacy.shared?.archiveIndex else { return }
         _ = await PrivacyIndexRefresh.ensure(index: index, timeout: archiveOpenTimeout,
                                              open: { try await openForPrivacy() }, scan: { await scanForPrivacy() })
     }
@@ -174,7 +161,7 @@ final class KeeperMedia: ArchiveConsumer {
             let snapshot = try await withTaskCancellationHandler { try await worker.value } onCancel: { worker.cancel() }
             _ = finish(snapshot)
         } catch is CancellationError {
-            // Abandoned, not failed (`AcceptedScans.abandon`).
+            // Abandoned, not failed: an unfinished scan changes nothing.
         } catch {
             _ = finish(nil)
         }
@@ -277,7 +264,7 @@ struct KeeperLibraryTab: View {
                 transcriptsUnavailable
             }
         case .recordings:
-            RecordingsView(index: media.index, refreshID: media.refreshID, beginRefresh: media.beginScan) { recording, index in
+            RecordingsView(index: media.index, refreshID: media.refreshID, onRefresh: media.update) { recording, index in
                 KeeperRecordingDetail(recording: recording, index: index, transcripts: media.transcripts)
             }
             .toolbar {

@@ -8,53 +8,30 @@ import UIKit
 #endif
 #endif
 
-/// Keeper's AI plumbing, one per app run (docs/keeper-ai-design.md §4): keys in the iPhone Keychain,
-/// the usage ledger and activity log under Assistant Library, and the outbound gate. With
-/// `KEEPER_AI_NETWORK` it also holds the network adapters; without it Keeper has Apple's on-device
-/// model only and links no networking at all.
-final class AIServices: Sendable {
+/// The Private-marks plumbing, one per app run (docs/keeper-ai-design.md §11). Making it reads no file,
+/// so launch can wire the privacy epoch before any archive commit or transcript save without reading
+/// an AI file (round 20): the marks are read at each check, never here.
+final class KeeperPrivacy: Sendable {
     /// Nil when the support folder cannot be found.
-    static let shared: AIServices? = (try? SyncJournalStore.defaultDirectory()).map {
-        AIServices(library: AssistantLibrary(support: $0, privacyEpoch: .shared))
+    static let shared: KeeperPrivacy? = (try? SyncJournalStore.defaultDirectory()).map {
+        KeeperPrivacy(library: AssistantLibrary(support: $0, privacyEpoch: .shared))
     }
 
-    #if KEEPER_AI_NETWORK
-    static let networkEnabled = true
-    #else
-    static let networkEnabled = false
-    #endif
-
     let library: AssistantLibrary
-    let credentials: any CredentialStore
-    let ledger: UsageLedger
-    let activity: ActivityLog
-    let gate: OutboundGate
     /// The owner's Private marks, read from Assistant Library on every check (§4.3).
     let marks: StoredPrivacyMarks
     /// Private marks tapped but not yet written. Every privacy check counts them (§4.3).
     let pendingMarks: PendingPrivateMarks
-    /// Each archive page's wall-clock span from the newest finished scan, current only until the archive
-    /// changes. Day marks are judged by it; while it is not current, exports are refused (§4.3).
+    /// Each archive page's wall-clock span from the newest accepted scan, current only until the archive
+    /// changes. Day marks are judged by it; while it is not current, exports are refused (§4.3). It only
+    /// judges privacy: no list, Transcribe or scheduling ever uses a scan other than its own.
     let archiveIndex: ArchivePageIndex
-    #if KEEPER_AI_NETWORK
-    let environment: TransportEnvironment
-    #endif
 
-    init(library: AssistantLibrary, credentials: (any CredentialStore)? = nil) {
+    init(library: AssistantLibrary) {
         self.library = library
-        #if canImport(Security)
-        self.credentials = credentials ?? KeychainCredentialStore.app()
-        #else
-        self.credentials = credentials ?? InMemoryCredentialStore()
-        #endif
-        ledger = UsageLedger(storage: library)
-        activity = ActivityLog(storage: library)
-        // The owner's Private marks (phase 2b), read as they stand at each check, with marks still being
-        // written (`PendingPrivateMarks`). A transcript is Private when its own source audio (archive
-        // positions) overlaps a marked recording's audio, or when its pages' wall-clock span, from the
-        // current archive index, overlaps a marked day's stored interval. No time zone is read. The gate is bound to the persisted settings revision, the same one model lists are
-        // stamped with (`StoredPrivacyMarks.settingsRevision`); only hand-off text also moves with
-        // marks still being written (`handoffRevision`).
+        // A transcript is Private when its own source audio (archive positions) overlaps a marked
+        // recording's audio, or when its pages' wall-clock span, from the current archive index, overlaps
+        // a marked day's stored interval. No time zone is read.
         // One privacy epoch for every writer and every last check (`PrivacyEpoch.shared`): the marks
         // file (Assistant Library), the holds, the accepted scan, the archive's commits and lock changes
         // (`KeeperArchive.observePrivacyChanges`) and transcript saves (`KeeperTranscripts.store`).
@@ -66,9 +43,61 @@ final class AIServices: Sendable {
         archiveIndex = archive
         marks = StoredPrivacyMarks(library: library, transcripts: KeeperTranscriptSources(), archive: archive, pending: pending,
                                    epoch: .shared)
-        // With transcript export off, every recording counts as Private for requests leaving the
-        // iPhone, as before phase 2b (`KeeperFeatures.outboundGate`).
-        gate = KeeperFeatures.outboundGate(marks: marks, policies: { library.loadFeatureSettings().policies })
+    }
+
+    /// Builds hand-off and Shortcuts text through the shared source check, bound to the settings
+    /// revision so text composed before a mark change is composed again before it is sent.
+    var composer: HandoffComposer {
+        // The revision also moves when a Private mark is tapped, before its write lands, so text
+        // composed before the tap is stale at once.
+        HandoffComposer(keeperMarks: marks, versions: KeeperTranscriptVersions())
+    }
+}
+
+/// Keeper's AI plumbing, one per app run (docs/keeper-ai-design.md §4): keys in the iPhone Keychain,
+/// the usage ledger and activity log under Assistant Library, and the outbound gate. With
+/// `KEEPER_AI_NETWORK` it also holds the network adapters; without it Keeper has Apple's on-device
+/// model only and links no networking at all.
+///
+/// Made the first time an AI feature needs it (AI settings, Ask), never at launch: making it reads the
+/// usage ledger and the activity log, and AI files must never delay sync or Bluetooth restoration
+/// (round 20). The Private marks are `KeeperPrivacy`, which launch makes instead.
+final class AIServices: Sendable {
+    /// Nil when the support folder cannot be found.
+    static let shared: AIServices? = KeeperPrivacy.shared.map { AIServices(privacy: $0) }
+
+    #if KEEPER_AI_NETWORK
+    static let networkEnabled = true
+    #else
+    static let networkEnabled = false
+    #endif
+
+    let privacy: KeeperPrivacy
+    var library: AssistantLibrary { privacy.library }
+    var marks: StoredPrivacyMarks { privacy.marks }
+    let credentials: any CredentialStore
+    let ledger: UsageLedger
+    let activity: ActivityLog
+    let gate: OutboundGate
+    #if KEEPER_AI_NETWORK
+    let environment: TransportEnvironment
+    #endif
+
+    init(privacy: KeeperPrivacy, credentials: (any CredentialStore)? = nil) {
+        self.privacy = privacy
+        let library = privacy.library
+        #if canImport(Security)
+        self.credentials = credentials ?? KeychainCredentialStore.app()
+        #else
+        self.credentials = credentials ?? InMemoryCredentialStore()
+        #endif
+        ledger = UsageLedger(storage: library)
+        activity = ActivityLog(storage: library)
+        // The gate is bound to the persisted settings revision, the same one model lists are stamped
+        // with (`StoredPrivacyMarks.settingsRevision`). With transcript export off, every recording
+        // counts as Private for requests leaving the iPhone, as before phase 2b
+        // (`KeeperFeatures.outboundGate`).
+        gate = KeeperFeatures.outboundGate(marks: privacy.marks, policies: { library.loadFeatureSettings().policies })
         #if KEEPER_AI_NETWORK
         environment = TransportEnvironment(
             credentials: self.credentials, ledger: ledger, activity: activity, gate: gate,
@@ -83,13 +112,8 @@ final class AIServices: Sendable {
         #endif
     }
 
-    /// Builds hand-off and Shortcuts text through the shared source check, bound to the settings
-    /// revision so text composed before a mark change is composed again before it is sent.
-    var composer: HandoffComposer {
-        // The revision also moves when a Private mark is tapped, before its write lands, so text
-        // composed before the tap is stale at once.
-        HandoffComposer(keeperMarks: marks, versions: KeeperTranscriptVersions())
-    }
+    /// Hand-off and Shortcuts text (`KeeperPrivacy.composer`).
+    var composer: HandoffComposer { privacy.composer }
 
     /// The registry with every adapter this build has. Its providers are bound to the settings revision
     /// their model list was read under, so a request through one after the list or the switches have

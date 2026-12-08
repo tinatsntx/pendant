@@ -266,16 +266,13 @@ public struct AssistantLibrary: Sendable {
         return nil
     }
 
-    /// `loadProblem`, plus a strict check of every string's escapes, for the files this release adds:
-    /// the Private marks, the Shortcuts settings and the AI notes. Swift 6.0's decoder reaches a `try!`
-    /// on a key with an escape JSON does not allow (`"\q"`, `"\u"`, `"\uZZZZ"`), which nothing can
-    /// catch, so such a file is refused before any decoder sees it: for the marks, every recording is
-    /// then treated as Private.
-    static func strictLoadProblem(_ data: Data) -> String? {
-        if let problem = loadProblem(data) { return problem }
-        guard let text = decodedText(data) else { return "Its text encoding could not be read." }
-        if let problem = stringEscapeProblem(in: text) { return problem }
-        return nil
+    /// Why a file this release adds cannot be read, or nil when it can (`SafeJSON`): UTF-8 only, then a
+    /// strict scan of every string's escapes, control characters and repeated keys.
+    static func strictLoadProblem(_ data: Data) -> String? { SafeJSON.problem(data) }
+
+    /// The bytes `SafeJSON` checked, for the decoder, or the reason as an `AssistantLibraryError`.
+    static func checkedBytes(_ data: Data) throws -> Data {
+        do { return try SafeJSON.checked(data) } catch let refusal as SafeJSON.Refusal { throw AssistantLibraryError(refusal.reason) }
     }
 
     /// Why the strings in JSON text are not exactly what JSON allows, or nil when they are. One pass over
@@ -892,7 +889,7 @@ extension AssistantLibrary {
     }
 
     static func decodeMarks(_ data: Data) throws -> PrivateMarkSet {
-        if let problem = strictLoadProblem(data) { throw AssistantLibraryError(problem) }
+        let data = try checkedBytes(data)
         guard let schema = try? JSONDecoder().decode(SchemaOnly.self, from: data).schema else {
             throw AssistantLibraryError("Has no schema number.")
         }
@@ -955,8 +952,8 @@ extension AssistantLibrary {
 
     /// The Shortcuts settings. A missing file is the defaults. A damaged one throws and is never rewritten.
     public func loadShortcutSettings() throws -> ShortcutSettings {
-        guard let data = try read(Self.shortcutSettingsName) else { return ShortcutSettings() }
-        if let problem = Self.strictLoadProblem(data) { throw AssistantLibraryError(problem) }
+        guard let raw = try read(Self.shortcutSettingsName) else { return ShortcutSettings() }
+        let data = try Self.checkedBytes(raw)
         guard let schema = try? JSONDecoder().decode(SchemaOnly.self, from: data).schema else {
             throw AssistantLibraryError("Has no schema number.")
         }
@@ -1036,7 +1033,7 @@ extension AssistantLibrary {
     }
 
     static func decodeNotes(_ data: Data) throws -> AINoteFile {
-        if let problem = strictLoadProblem(data) { throw AssistantLibraryError(problem) }
+        let data = try checkedBytes(data)
         guard let schema = try? JSONDecoder().decode(SchemaOnly.self, from: data).schema else {
             throw AssistantLibraryError("Has no schema number.")
         }

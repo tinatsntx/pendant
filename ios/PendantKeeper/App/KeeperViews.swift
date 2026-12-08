@@ -238,7 +238,7 @@ struct ArchiveTab: View {
                         .font(.footnote).foregroundStyle(.secondary)
                 }
                 Section {
-                    NavigationLink("AI settings") { AISettingsView() }
+                    NavigationLink("AI settings") { AISettingsDestination() }
                     NavigationLink("Diagnostics") { DiagnosticsView() }
                     NavigationLink("About") { AboutView() }
                 }
@@ -263,4 +263,11 @@ extension SyncOutcome.Result {
         case .interrupted: "Interrupted, then stopped safely"
         }
     }
+}
+
+/// Builds AI settings only when it is opened. A `NavigationLink` makes its destination as soon as the
+/// Archive tab is drawn, and AI settings makes `AIServices`, which reads the usage ledger and the
+/// activity log; those are read the first time an AI feature is used, never just by showing a tab.
+private struct AISettingsDestination: View {
+    var body: some View { AISettingsView() }
 }

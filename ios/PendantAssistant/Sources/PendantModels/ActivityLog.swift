@@ -105,7 +105,9 @@ public actor ActivityLog {
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
         var file: File
-        if let data = try? storage.load(Self.fileName), let decoded = try? decoder.decode(File.self, from: data), decoded.schema == 1 {
+        // Checked before decoding (`SafeJSON`): a damaged file starts an empty log, never a crash.
+        if let data = try? storage.load(Self.fileName), let decoded = try? SafeJSON.decode(File.self, from: data, using: decoder),
+           decoded.schema == 1 {
             file = decoded
         } else {
             file = File(schema: 1, entries: [], months: [:])

@@ -161,33 +161,53 @@ final class HandoffSourceGuardTests: XCTestCase {
         XCTAssertTrue(services.contains("KeeperArchive.observePrivacyChanges { PrivacyEpoch.shared.advance() }"))
     }
 
-    /// Only an accepted scan updates the lists or feeds automatic transcription (Codex 4, round 6); a
-    /// superseded scan is not an error (Gemini G1, round 7); and the privacy check waits for the archive
-    /// even when its media is already open (Gemini 5).
-    func testOnlyAnAcceptedScanIsUsed() throws {
+    /// Every consumer that acts on recordings uses its own scan, as on `main` (review of 808ec7d, Codex
+    /// finding 1): the Recordings list, its Transcribe, playback and the passage links, and automatic
+    /// transcription and scheduling. A scan's verdict only decides what the privacy index holds. The
+    /// privacy check still waits for the archive even when its media is already open (Gemini 5).
+    func testEveryConsumerUsesItsOwnScan() throws {
         let media = try source("RecordingsTab.swift")
-        let scan = section(media, from: "func beginScan() -> @MainActor (RecordingIndex.Snapshot?) -> RecordingRefreshOutcome {", to: "\n    }\n")
-        let finish = offset(of: "let result = scans.finish(scan, snapshot: snapshot, clock: snapshot.map(Self.pageClock),", in: scan)
-        let show = offset(of: "self?.showLatestAccepted()", in: scan)
-        XCTAssertTrue(finish >= 0 && finish < show)
-        XCTAssertTrue(scan.contains("case .superseded(let newer): return .superseded(newer)"))
+        // The privacy index hears how a scan ended, and nothing else does.
+        let scan = section(media, from: "func beginScan() -> @MainActor (RecordingIndex.Snapshot?) -> ArchivePageIndex.ScanOutcome {", to: "\n    }\n")
+        XCTAssertTrue(scan.contains("return index.finish(scan, clock: snapshot.map(Self.pageClock), unlockedThroughout: unlockedThroughout)"))
         XCTAssertTrue(scan.contains("startedUnlocked && Self.isUnlocked && Self.protectedDataChanges == changesAtStart"))
-        // The lists change only from the latest accepted scan.
+        // `main`'s list wiring: the list shows its own scan and hands it to `update`, exactly as on `main`.
+        XCTAssertTrue(media.contains("RecordingsView(index: media.index, refreshID: media.refreshID, onRefresh: media.update) { recording, index in"))
+        XCTAssertTrue(media.contains("    func update(_ snapshot: RecordingIndex.Snapshot) {\n"
+            + "        recordings = Dictionary(uniqueKeysWithValues: snapshot.recordings.map { ($0.id, $0) })\n"
+            + "        hasIndexed = true\n    }\n"))
         XCTAssertEqual(occurrences(of: "recordings = ", in: media), 1)
-        let show_ = section(media, from: "private func showLatestAccepted() {", to: "\n    }")
-        XCTAssertTrue(show_.contains("guard let listing = scans.listing"))
+        XCTAssertTrue(media.contains("    private var recordings: [String: Recording] = [:]\n"))
+        for word in ["AcceptedScans", "showLatestAccepted", "listing", "beginRefresh", "RecordingRefreshOutcome", ".superseded", "let newer"] {
+            XCTAssertFalse(media.contains(word), "RecordingsTab.swift mentions " + word)
+        }
+        // The list itself is `main`'s, so Transcribe exports the recording of the list's own scan.
+        let ios = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        let list = try String(contentsOf: ios.appendingPathComponent("PendantAudio/Sources/PendantAudioUI/RecordingsView.swift"),
+                              encoding: .utf8).replacingOccurrences(of: "\r\n", with: "\n")
+        XCTAssertTrue(list.contains("            guard refreshAttempt == attempt else { return }\n"
+            + "            library = updated\n            loadedRefreshID = refreshID\n            onRefresh(updated.1)\n"))
+        for word in ["beginRefresh", "RecordingRefreshOutcome", "superseded", "newer"] {
+            XCTAssertFalse(list.contains(word), "RecordingsView.swift mentions " + word)
+        }
+        // Nothing in PendantModels hands a scan a snapshot other than its own.
+        let marks = try String(contentsOf: ios.appendingPathComponent("PendantAssistant/Sources/PendantModels/PrivateMarks.swift"),
+                               encoding: .utf8)
+        XCTAssertFalse(marks.contains("AcceptedScans"))
+        XCTAssertFalse(marks.contains("Snapshot"))
         let open = section(media, from: "private static func openForPrivacy() async throws {", to: "\n    }")
         XCTAssertTrue(open.contains("_ = try await opener()"))
         XCTAssertFalse(open.contains("guard active == nil"))
 
-        // Transcription works from its own scan, as on `main` (review of 7dd4031, Codex findings 1 and 2):
-        // the privacy index's verdict never changes the snapshot, and every scan that returns schedules.
+        // Automatic transcription: its own scan, shown in the lists as on `main` (Codex findings 1 and 2
+        // of the review of 7dd4031).
         let auto = try source("KeeperAutoTranscription.swift")
         let refresh = section(auto, from: "private func refresh() async throws -> RecordingIndex.Snapshot {", to: "\n    }\n")
-        XCTAssertTrue(refresh.contains("return try await KeeperTranscriptionScan.scan("))
+        XCTAssertTrue(refresh.contains("let snapshot = try await KeeperTranscriptionScan.scan("))
         XCTAssertTrue(refresh.contains("finish: media.beginScan(),"))
         XCTAssertTrue(refresh.contains("locked: { !UIApplication.shared.isProtectedDataAvailable },"))
         XCTAssertTrue(refresh.contains("unreadablePage: { $0.issues.contains { $0.reason == .unreadablePage } })"))
+        XCTAssertTrue(refresh.hasSuffix("        media.update(snapshot)\n        return snapshot"))
         let helper = section(auto, from: "    static func scan<Snapshot: Sendable, Outcome>(", to: "\n    }\n")
         XCTAssertTrue(helper.hasSuffix("        _ = finish(snapshot)\n        return snapshot"))
         for text in [auto] {
@@ -202,6 +222,43 @@ final class HandoffSourceGuardTests: XCTestCase {
         XCTAssertEqual(occurrences(of: ".recordings.map(Self.input)", in: auto), 2)
         XCTAssertFalse(media.contains("unreadablePages"))
         XCTAssertFalse(auto.contains("unreadablePages:"))
+    }
+
+    /// AI files can never delay sync or Bluetooth restoration (review of 808ec7d, Codex finding 3): launch
+    /// makes only `KeeperPrivacy`, which reads no file, and `AIServices`, which reads the usage ledger and
+    /// the activity log, is made the first time an AI feature needs it.
+    func testAIFilesAreNotReadAtLaunch() throws {
+        let app = try source("PendantKeeperApp.swift")
+        XCTAssertFalse(app.contains("AIServices"))
+        let launch = section(app, from: "didFinishLaunchingWithOptions", to: "\n    }\n")
+        let privacy = offset(of: "_ = KeeperPrivacy.shared", in: launch)
+        let restore = offset(of: "radio.openForRestoration()", in: launch)
+        let sync = offset(of: "engine.launch()", in: launch)
+        XCTAssertTrue(privacy >= 0 && privacy < restore && restore < sync)
+        let services = try source("AIServices.swift")
+        let plumbing = section(services, from: "final class KeeperPrivacy: Sendable {", to: "/// Keeper's AI plumbing, one per app run")
+        for word in ["UsageLedger", "ActivityLog", "ledger", "activity", "AIServices.shared", "load", "read("] {
+            XCTAssertFalse(plumbing.contains(word), "KeeperPrivacy mentions " + word)
+        }
+        XCTAssertTrue(services.contains("    static let shared: AIServices? = KeeperPrivacy.shared.map { AIServices(privacy: $0) }\n"))
+        XCTAssertEqual(occurrences(of: "UsageLedger(storage:", in: services), 1)
+        XCTAssertEqual(occurrences(of: "ActivityLog(storage:", in: services), 1)
+        // The screens shown at launch use `KeeperPrivacy`; only AI settings and the (compiled-out)
+        // Shortcuts actions make `AIServices`, and AI settings is built only when it is opened.
+        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+        for file in try FileManager.default.contentsOfDirectory(atPath: root.appendingPathComponent("App").path)
+        where file.hasSuffix(".swift") && !["AIServices.swift", "AISettingsView.swift", "KeeperShortcuts.swift"].contains(file) {
+            let text = try source(file)
+            XCTAssertFalse(text.contains("AIServices.shared"), file + " makes AIServices")
+            XCTAssertFalse(text.contains("AIServices?"), file + " holds AIServices")
+            XCTAssertFalse(text.contains("AISettingsModel("), file + " makes AI settings")
+        }
+        let views = try source("KeeperViews.swift")
+        XCTAssertTrue(views.contains("NavigationLink(\"AI settings\") { AISettingsDestination() }"))
+        XCTAssertEqual(occurrences(of: "AISettingsView()", in: views), 1)
+        XCTAssertTrue(views.contains("private struct AISettingsDestination: View {\n    var body: some View { AISettingsView() }\n}"))
+        let state = try source("KeeperHandoff.swift")
+        XCTAssertTrue(state.contains("static let shared = KeeperAIState(services: KeeperPrivacy.shared)"))
     }
 
     /// A Private switch turned off from a list removes exactly the recording shown, never an older tail
@@ -392,7 +449,7 @@ final class HandoffSourceGuardTests: XCTestCase {
         XCTAssertTrue(toggle.contains("Let Shortcuts get transcripts without asking"))
         XCTAssertEqual(occurrences(of: "Toggle(\"Let Shortcuts get transcripts without asking\"", in: settings), 1)
         let services = try source("AIServices.swift")
-        XCTAssertTrue(services.contains("gate = KeeperFeatures.outboundGate(marks: marks, policies:"))
+        XCTAssertTrue(services.contains("gate = KeeperFeatures.outboundGate(marks: privacy.marks, policies:"))
         XCTAssertFalse(services.contains("gate = marks.outboundGate("))
     }
 }

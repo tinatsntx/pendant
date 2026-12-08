@@ -3,17 +3,6 @@ import PendantAudio
 import PendantCore
 import SwiftUI
 
-/// How the host ended a scan the list made (`RecordingsView.init(index:refreshID:beginRefresh:detail:)`).
-public enum RecordingRefreshOutcome: Sendable {
-    /// Show this scan's recordings.
-    case accepted
-    /// Overtaken by a newer scan or an archive change: not an error. Shows the newer accepted
-    /// snapshot when there is one, and otherwise keeps what the list showed, without a message.
-    case superseded(RecordingIndex.Snapshot?)
-    /// Unsafe (the iPhone locked, or the scan did not finish): keeps what the list showed, with a message.
-    case rejected
-}
-
 /// A browsable recording library. Present inside the app's NavigationStack.
 public struct RecordingsView: View {
     private struct LibraryID: Hashable {
@@ -23,14 +12,14 @@ public struct RecordingsView: View {
     }
     private let libraryID: LibraryID?
     private let refreshID: Int
-    private let beginRefresh: @MainActor () -> @MainActor (RecordingIndex.Snapshot?) -> RecordingRefreshOutcome
+    private let onRefresh: (RecordingIndex.Snapshot) -> Void
     private let detail: (Recording, RecordingIndex) -> AnyView
     private let makeIndex: @Sendable () throws -> RecordingIndex
 
     /// Uses the app's open archive. Put regenerable files in a separate app-owned directory.
     public init(archive: Archive, derivedRoot: URL, maximumGap: TimeInterval = 30) {
         refreshID = 0
-        beginRefresh = { { snapshot in snapshot == nil ? .rejected : .accepted } }
+        onRefresh = { _ in }
         detail = { AnyView(RecordingDetailView(recording: $0, index: $1)) }
         libraryID = LibraryID(archive: ObjectIdentifier(archive), derivedRoot: derivedRoot, maximumGap: maximumGap)
         makeIndex = RecordingIndex.loader(archive: archive, derivedRoot: derivedRoot, maximumGap: maximumGap)
@@ -44,34 +33,12 @@ public struct RecordingsView: View {
         libraryID = nil
         makeIndex = { index }
         self.refreshID = refreshID
-        beginRefresh = { { snapshot in
-            guard let snapshot else { return .rejected }
-            onRefresh(snapshot)
-            return .accepted
-        } }
-        self.detail = { AnyView(detail($0, $1)) }
-    }
-
-    /// Like `init(index:refreshID:onRefresh:detail:)`, with a call before each scan starts. It returns
-    /// what to do when that scan ends: with its snapshot, or with nil when it failed (a lock or a read
-    /// error). That call says how the host ended the scan (`RecordingRefreshOutcome`); the list shows a
-    /// scan's recordings only once it is accepted, a newer accepted snapshot when it was superseded, and
-    /// otherwise keeps what it showed. A cancelled scan is abandoned and calls nothing, as does a scan
-    /// replaced by a newer one of this list before it ends.
-    public init<Detail: View>(
-        index: RecordingIndex, refreshID: Int,
-        beginRefresh: @escaping @MainActor () -> @MainActor (RecordingIndex.Snapshot?) -> RecordingRefreshOutcome,
-        @ViewBuilder detail: @escaping (Recording, RecordingIndex) -> Detail
-    ) {
-        libraryID = nil
-        makeIndex = { index }
-        self.refreshID = refreshID
-        self.beginRefresh = beginRefresh
+        self.onRefresh = onRefresh
         self.detail = { AnyView(detail($0, $1)) }
     }
 
     public var body: some View {
-        RecordingLibrary(makeIndex: makeIndex, refreshID: refreshID, beginRefresh: beginRefresh, detail: detail)
+        RecordingLibrary(makeIndex: makeIndex, refreshID: refreshID, onRefresh: onRefresh, detail: detail)
             .id(libraryID)
     }
 }
@@ -79,7 +46,7 @@ public struct RecordingsView: View {
 private struct RecordingLibrary: View {
     let makeIndex: @Sendable () throws -> RecordingIndex
     let refreshID: Int
-    let beginRefresh: @MainActor () -> @MainActor (RecordingIndex.Snapshot?) -> RecordingRefreshOutcome
+    let onRefresh: (RecordingIndex.Snapshot) -> Void
     let detail: (Recording, RecordingIndex) -> AnyView
     @Environment(\.calendar) private var calendar
     @Environment(\.timeZone) private var timeZone
@@ -89,11 +56,11 @@ private struct RecordingLibrary: View {
     @State private var failure: String?
 
     init(makeIndex: @escaping @Sendable () throws -> RecordingIndex, refreshID: Int,
-         beginRefresh: @escaping @MainActor () -> @MainActor (RecordingIndex.Snapshot?) -> RecordingRefreshOutcome,
+         onRefresh: @escaping (RecordingIndex.Snapshot) -> Void,
          detail: @escaping (Recording, RecordingIndex) -> AnyView) {
         self.makeIndex = makeIndex
         self.refreshID = refreshID
-        self.beginRefresh = beginRefresh
+        self.onRefresh = onRefresh
         self.detail = detail
     }
 
@@ -163,7 +130,6 @@ private struct RecordingLibrary: View {
         refreshAttempt = attempt
         failure = nil
         defer { if refreshAttempt == attempt { refreshAttempt = nil } }
-        let finish = beginRefresh()
         do {
             let makeIndex = self.makeIndex
             let updated = try await performAudioWork {
@@ -171,26 +137,12 @@ private struct RecordingLibrary: View {
                 return (index, try index.refresh())
             }
             guard refreshAttempt == attempt else { return }
-            // Shown only once the host accepts it: a scan made while the iPhone locked can miss pages.
-            switch finish(updated.1) {
-            case .accepted:
-                library = updated
-                loadedRefreshID = refreshID
-            case .superseded(let newer):
-                // Another scan got there first: show its recordings, with no message.
-                if let newer {
-                    library = (updated.0, newer)
-                    loadedRefreshID = refreshID
-                }
-            case .rejected:
-                failure = "Keeper couldn't read every recording just now. Unlock your iPhone and pull to refresh."
-            }
+            library = updated
+            loadedRefreshID = refreshID
+            onRefresh(updated.1)
         } catch is CancellationError {
-            // Abandoned, not failed: the screen went away or refreshed again. Leaving the scan
-            // unfinished changes nothing, so an older scan still running (automatic transcription's)
-            // can still be accepted. A lock or a read error is a failure and is reported below.
+            return
         } catch {
-            _ = finish(nil)
             if refreshAttempt == attempt { failure = error.localizedDescription }
         }
     }
