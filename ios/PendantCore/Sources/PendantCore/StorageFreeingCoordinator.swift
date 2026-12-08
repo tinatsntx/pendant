@@ -238,10 +238,8 @@ public final class StorageFreeingCoordinator {
     /// Otherwise the lock is applied again in full.
     public func reportAnomaly(_ reason: String, incident: UUID) throws {
         let review = directory.appending(path: "review-\(incident.uuidString).json")
-        if try LocalFiles.exists(review), !journalFault, !armed, try !LocalFiles.exists(armFile), state.qualified == nil,
-           state.pending == nil || state.inhibitedAttempt == state.pending?.id,
-           try FileManager.default.attributesOfItem(atPath: review.path)[.type] as? FileAttributeType == .typeRegular,
-           isReceipt(review) {
+        if !journalFault, !armed, try !LocalFiles.exists(armFile), state.qualified == nil,
+           state.pending == nil || state.inhibitedAttempt == state.pending?.id, try receiptEntry(review) == .valid {
             offered = nil
             try syncReceipt(review)
             return
@@ -331,24 +329,51 @@ public final class StorageFreeingCoordinator {
         }
     }
 
-    /// A review record. Any other entry under its name (a directory, a symbolic link, dangling or not, or a regular file
-    /// that is not a valid record, such as one truncated by a crash) is set aside first, keeping its contents, so no retry
-    /// stages a temporary file that can never be published. A valid record already there is this incident's from an
-    /// earlier attempt: it is kept and acknowledged once durable, after this attempt's revoke and save succeeded.
+    /// A review record. Any other entry under its name (a directory, a FIFO, a symbolic link, dangling or not, or a
+    /// regular file whose bytes were read and are not a valid record, such as one truncated by a crash) is set aside
+    /// first, keeping its contents, so no retry stages a temporary file that can never be published. A valid record
+    /// already there is this incident's from an earlier attempt: it is kept and acknowledged once durable, after this
+    /// attempt's revoke and save succeeded. A record that cannot be read is never replaced: the error is thrown.
     /// Recording bytes never come here: they keep the shared `writeOnce` unchanged.
     private func writeReview(_ bytes: Data, to review: URL) throws {
-        try Self.setAside(review, in: directory, keepingRegular: isReceipt(review))
-        if try LocalFiles.exists(review) {
+        switch try receiptEntry(review) {
+        case .valid:
             try syncReceipt(review)
             return
+        case .invalid: try Self.setAside(review, in: directory)
+        case .absent: break
         }
         try local.writeOnce(bytes, to: review)
     }
 
-    /// A review record holds its non-empty notice.
-    private func isReceipt(_ review: URL) -> Bool {
-        guard let recorded = try? JSONDecoder().decode(String.self, from: local.read(review)) else { return false }
-        return !recorded.isEmpty
+    private enum ReceiptEntry { case absent, valid, invalid }
+
+    /// What is under a review record's name. Only a regular file is read, without blocking or following a link; a read
+    /// error is thrown, so an unreadable record is never taken for an invalid one.
+    private func receiptEntry(_ review: URL) throws -> ReceiptEntry {
+        try LocalFiles.checkPath(directory)
+        var info = stat()
+        guard lstat(review.path, &info) == 0 else {
+            guard errno == ENOENT else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
+            return .absent
+        }
+        guard info.st_mode & S_IFMT == S_IFREG, let bytes = try Self.readRegularFile(review),
+              let recorded = try? JSONDecoder().decode(String.self, from: bytes), !recorded.isEmpty else { return .invalid }
+        return .valid
+    }
+
+    /// The file's bytes, or nil when the entry is no longer a regular file.
+    private nonisolated static func readRegularFile(_ url: URL) throws -> Data? {
+        let fd = open(url.path, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC)
+        guard fd >= 0 else {
+            if errno == ELOOP { return nil }
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        var info = stat()
+        guard fstat(fd, &info) == 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
+        guard info.st_mode & S_IFMT == S_IFREG else { return nil }
+        return try handle.readToEnd() ?? Data()
     }
 
     /// The earlier writer may have failed before syncing the record or its directory.
@@ -359,13 +384,12 @@ public final class StorageFreeingCoordinator {
         try LocalFiles.syncDirectory(directory)
     }
 
-    /// Renames an entry aside in the same directory, keeping its contents, and syncs the directory. No entry, or a
-    /// regular file when `keepingRegular` is set, is left as it is.
-    private nonisolated static func setAside(_ entry: URL, in directory: URL, keepingRegular: Bool) throws {
+    /// Renames any entry aside in the same directory, keeping its contents, and syncs the directory. No entry is left
+    /// as it is.
+    private nonisolated static func setAside(_ entry: URL, in directory: URL) throws {
         try LocalFiles.checkPath(directory)
         var info = stat()
         if lstat(entry.path, &info) == 0 {
-            guard info.st_mode & S_IFMT != S_IFREG || !keepingRegular else { return }
             let aside = directory.appending(path: "\(entry.lastPathComponent).quarantine-\(UUID().uuidString)")
             guard rename(entry.path, aside.path) == 0 || errno == ENOENT else {
                 throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))

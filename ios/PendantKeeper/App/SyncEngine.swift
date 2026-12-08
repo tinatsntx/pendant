@@ -110,6 +110,8 @@ final class SyncEngine {
     private(set) var diskFull = false
     private(set) var outstanding: [OutstandingWindow] = []
     private(set) var exporting = false
+    /// The owner's Sync now, kept while a stopped record waits for the export to end.
+    private var syncAfterExport = false
     private var archiveReady = false
     private var protectedDataAvailable: Bool
     private var lockedCaptureReady = false
@@ -459,9 +461,11 @@ final class SyncEngine {
         reloadJournal()
         if requestReconciliation() { return }
         guard journalProblem == nil else { return }
-        // A stopped record waits for the export to end before it is retired, and nothing syncs before then.
+        // A stopped record waits for the export to end before it is retired, and nothing syncs before then. The tap
+        // is kept: the export's end retires the record and starts one ordinary attempt for it.
         if exporting, journal.active?.batchMayBeActive == false {
-            message = "Sync now waits for the export to finish."
+            syncAfterExport = true
+            message = "Sync now will start when the export finishes."
             return
         }
         guard canSync else {
@@ -796,6 +800,10 @@ final class SyncEngine {
                 guard let self else { return }
                 self.exporting = false
                 if self.phase == .idle { _ = self.retireStoppedRecord() }
+                if self.syncAfterExport {
+                    self.syncAfterExport = false
+                    self.syncNow()
+                }
                 self.startDueMaintenance()
                 // The export held the archive. Deferred wakes retry through `wake`. Otherwise a storage check
                 // queued meanwhile, such as the owner's Sync now, retries once here through the same gates and

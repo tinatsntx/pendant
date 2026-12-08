@@ -775,6 +775,61 @@ final class PhoneStorageTests: XCTestCase, @unchecked Sendable {
         }
     }
 
+    /// Codex P2 (fourteenth review): a FIFO with no writer under a review record's name is set aside without being
+    /// opened, so recording the incident never blocks. A watchdog opens it for writing after five seconds, which would
+    /// release a blocked reader and fail the timing check.
+    func testReviewRecordNameHeldByAFIFONeverBlocks() async throws {
+        let directory = FileManager.default.temporaryDirectory.resolvingSymlinksInPath().appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let r = try PhoneRig(directory: directory)
+        try await r.finish(r.plan())
+        let folder = r.root.appending(path: "storage-freeing")
+        let incident = UUID()
+        let review = folder.appending(path: "review-\(incident.uuidString).json")
+        XCTAssertEqual(mkfifo(review.path, 0o600), 0)
+        let path = review.path
+        DispatchQueue.global().asyncAfter(deadline: .now() + 5) {
+            let fd = open(path, O_WRONLY | O_NONBLOCK)
+            if fd >= 0 { close(fd) }
+        }
+        let started = Date()
+        for _ in 0..<3 { try r.coordinator.reportAnomaly("synthetic incident", incident: incident) }
+        XCTAssertLessThan(Date().timeIntervalSince(started), 4, "never waited on the FIFO")
+        let aside = try FileManager.default.contentsOfDirectory(atPath: folder.path)
+            .filter { $0.hasPrefix(review.lastPathComponent + ".quarantine-") }
+        XCTAssertEqual(aside.count, 1, "set aside once")
+        var info = stat()
+        XCTAssertEqual(lstat(folder.appending(path: aside.first ?? "missing").path, &info), 0)
+        XCTAssertEqual(info.st_mode & S_IFMT, S_IFIFO, "the FIFO itself is kept")
+        XCTAssertFalse(try JSONDecoder().decode(String.self, from: Data(contentsOf: review)).isEmpty, "a valid record")
+        XCTAssertFalse(r.coordinator.qualified(for: r.scope))
+    }
+
+    /// Codex P2 (fourteenth review): a valid review record that cannot be read (no read permission, its directory
+    /// writable) is never taken for an invalid one. The report fails, so the caller keeps the lock pending, and the
+    /// record stays in place byte for byte with nothing set aside or published. Once readable, the repeat is
+    /// acknowledged. Needs a non-root user, for whom file permissions apply.
+    func testUnreadableValidRecordIsNeverReplaced() async throws {
+        guard getuid() != 0 else { throw XCTSkip("File permissions do not bind the root user") }
+        let directory = FileManager.default.temporaryDirectory.resolvingSymlinksInPath().appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let r = try PhoneRig(directory: directory)
+        let incident = UUID()
+        try r.coordinator.reportAnomaly("synthetic incident", incident: incident)
+        let folder = r.root.appending(path: "storage-freeing")
+        let review = folder.appending(path: "review-\(incident.uuidString).json")
+        let original = try Data(contentsOf: review)
+        let names = try FileManager.default.contentsOfDirectory(atPath: folder.path)
+        XCTAssertEqual(chmod(review.path, 0), 0)
+        for _ in 0..<3 { XCTAssertThrowsError(try r.coordinator.reportAnomaly("synthetic incident", incident: incident)) }
+        XCTAssertEqual(chmod(review.path, 0o600), 0)
+        XCTAssertEqual(try Data(contentsOf: review), original, "kept byte for byte")
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: folder.path).sorted(), names.sorted(),
+                       "nothing set aside or published")
+        try r.coordinator.reportAnomaly("synthetic incident", incident: incident)
+        XCTAssertEqual(try Data(contentsOf: review), original)
+    }
+
     func testFailedKillSwitchSaveRevokesOlderEnabledStateAcrossRelaunch() async throws {
         let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }

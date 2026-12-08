@@ -6071,31 +6071,47 @@ final class StorageSyncIntegrationTests: XCTestCase, @unchecked Sendable {
     }
 
     /// Codex Low (thirteenth review): Sync now reloads the journal during an export and finds a stopped record. It is
-    /// retired only when the export ends, and nothing syncs before then.
+    /// retired only when the export ends, and nothing syncs before then. Codex P2 (fourteenth review): the owner's tap is
+    /// kept, so the export's end starts exactly one ordinary lookup for it, as `main` honours the tap, whether automatic
+    /// sync is off or on. A reload alone (Retry) during the export starts nothing; the export's end still retires.
     func testStoppedRecordIsRetiredWhenTheExportEnds() async throws {
-        let work = BufferedWork()
-        let f = try StorageSyncFixture(work: work)
-        defer { f.h.close(); try? FileManager.default.removeItem(at: f.h.root) }
-        let h = f.h
-        try await f.initialSync()
-        var stopped = h.engine.journal
-        let window = SyncWindow(oldest: 100, newest: 105, session: 5, freePages: 94, totalPages: 100)
-        stopped.active = SyncRecord(id: UUID(), peripheral: device, window: window, started: .distantPast, batchMayBeActive: false)
-        try JSONEncoder.keeper.encode(stopped).write(to: h.engine.journalURL)
-        let documents = h.root.appending(path: "Documents")
-        try FileManager.default.createDirectory(at: documents, withIntermediateDirectories: true)
-        try await f.until("other work finished") { !h.engine.maintainingStorage && h.engine.phase == .idle }
-        let lookups = h.radio.lookups.count
-        work.hold = true
-        h.engine.exportArchive(documents: documents)
-        XCTAssertTrue(h.engine.exporting, h.engine.exportMessage ?? "nil")
-        h.engine.syncNow()
-        XCTAssertNotNil(h.engine.journal.active, "kept during the export")
-        XCTAssertEqual(h.engine.phase, .idle)
-        work.drain()
-        XCTAssertFalse(h.engine.exporting)
-        XCTAssertNil(h.engine.journal.active, "retired when the export ended")
-        XCTAssertEqual(h.radio.lookups.count, lookups, "nothing synced")
+        for (automatic, tap) in [(false, true), (true, true), (false, false)] {
+            let name = "\(automatic ? "automatic sync on" : "automatic sync off"), \(tap ? "Sync now" : "a journal reload only")"
+            let work = BufferedWork()
+            let f = try StorageSyncFixture(work: work)
+            defer { f.h.close(); try? FileManager.default.removeItem(at: f.h.root) }
+            let h = f.h
+            try await f.initialSync()
+            h.engine.setAutomaticEnabled(automatic)
+            // Turning automatic sync on searches at once; that attempt is not the one under test.
+            if h.engine.phase != .idle { h.engine.cancel() }
+            try await f.until("\(name): idle") { h.engine.phase == .idle }
+            var stopped = h.engine.journal
+            let window = SyncWindow(oldest: 100, newest: 105, session: 5, freePages: 94, totalPages: 100)
+            stopped.active = SyncRecord(id: UUID(), peripheral: device, window: window, started: .distantPast, batchMayBeActive: false)
+            try JSONEncoder.keeper.encode(stopped).write(to: h.engine.journalURL)
+            let documents = h.root.appending(path: "Documents")
+            try FileManager.default.createDirectory(at: documents, withIntermediateDirectories: true)
+            try await f.until("\(name): other work finished") { !h.engine.maintainingStorage && h.engine.phase == .idle }
+            let lookups = h.radio.lookups.count
+            work.hold = true
+            h.engine.exportArchive(documents: documents)
+            XCTAssertTrue(h.engine.exporting, h.engine.exportMessage ?? "nil")
+            if tap { h.engine.syncNow() } else { h.engine.reloadJournal() }
+            XCTAssertNotNil(h.engine.journal.active, "\(name): kept during the export")
+            XCTAssertEqual(h.engine.phase, .idle, name)
+            XCTAssertEqual(h.radio.lookups.count, lookups, "\(name): nothing synced during the export")
+            work.drain()
+            XCTAssertFalse(h.engine.exporting, name)
+            XCTAssertNil(h.engine.journal.active, "\(name): retired when the export ended")
+            for _ in 0..<20 { await Task.yield() }
+            let expected = lookups + (tap ? 1 : 0)
+            XCTAssertEqual(h.radio.lookups.count, expected, "\(name): exactly one lookup for a kept tap, none without")
+            XCTAssertEqual(h.engine.phase, tap ? .finding : .idle, name)
+            h.engine.cancel()
+            try await f.until("\(name): cancelled") { h.engine.phase == .idle }
+            XCTAssertEqual(h.radio.lookups.count, expected, name)
+        }
     }
 
     /// Codex 2 (tenth review): the coordinator records a pending lock, but removing it from the sync journal fails. Each
