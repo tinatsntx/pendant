@@ -114,7 +114,7 @@ public final class StorageFreeingCoordinator {
     public var hasConfirmedFrees: Bool { !state.confirmedThrough.isEmpty }
     public var notice: String? { state.message }
     /// A state save failed in this instance, so its memory may not match what is on disk. It refuses every check and
-    /// write until `reopen` reads the saved state again.
+    /// write until a fresh launch opens the coordinator again, as on `main`.
     public var faulted: Bool { journalFault }
 
     public convenience init(archive: Archive, policy: PhoneStoragePolicy = .init(),
@@ -146,24 +146,6 @@ public final class StorageFreeingCoordinator {
             state.qualified = nil
             state.message = "Storage freeing is locked. Run the first storage-free trial again."
         }
-    }
-
-    /// After a failed save: reads the saved state and the permit again, as `init` does, under the writer lock this
-    /// instance still holds, and clears the fault only once that read succeeds. Otherwise it stays faulted.
-    public func reopen() throws {
-        guard journalFault, !busy else { return }
-        let path = directory.appending(path: "state.json")
-        var saved = try LocalFiles.exists(path)
-            ? JSONDecoder().decode(Record.self, from: local.read(path)).read(State.self) : State()
-        let permit = try LocalFiles.exists(armFile) && local.read(armFile) == Self.armBytes
-        if !permit, saved.qualified != nil {
-            saved.qualified = nil
-            saved.message = "Storage freeing is locked. Run the first storage-free trial again."
-        }
-        state = saved
-        armed = permit
-        offered = nil
-        journalFault = false
     }
 
     /// Unlinking the previously synced permit needs no new data blocks. Even if
@@ -250,11 +232,14 @@ public final class StorageFreeingCoordinator {
     }
 
     /// The same for one durable incident that a caller may report again (a retry after its own journal write failed):
-    /// its review record is named by the incident, and a repeat report of an incident already recorded, with storage
-    /// freeing still locked, writes nothing.
+    /// its review record is named by the incident, and a repeat report of an incident already recorded writes nothing.
+    /// Only while the lock is in force on disk: no state save has failed, no permit is on disk (the in-memory flag
+    /// alone is not enough, as a failed removal clears it), nothing is qualified, and any pending trial is inhibited.
+    /// Otherwise the lock is applied again in full.
     public func reportAnomaly(_ reason: String, incident: UUID) throws {
         let review = directory.appending(path: "review-\(incident.uuidString).json")
-        if try LocalFiles.exists(review), !armed, state.qualified == nil,
+        if try LocalFiles.exists(review), !journalFault, !armed, try !LocalFiles.exists(armFile), state.qualified == nil,
+           state.pending == nil || state.inhibitedAttempt == state.pending?.id,
            try FileManager.default.attributesOfItem(atPath: review.path)[.type] as? FileAttributeType == .typeRegular,
            let recorded = try? JSONDecoder().decode(String.self, from: local.read(review)), !recorded.isEmpty {
             // Acknowledged only once durable: the earlier writer may have failed before syncing its directory.
@@ -266,14 +251,6 @@ public final class StorageFreeingCoordinator {
             return
         }
         try lockForReview(StorageFreeingObservation(detail: reason), review: review)
-    }
-
-    /// A stable incident for a lock that an older build saved without one: the same reason names the same incident.
-    public static func legacyIncident(for reason: String) -> UUID {
-        let hex = Array(SHA256.hex(Data(("storage-lock-without-incident:" + reason).utf8)).prefix(32))
-        let text = [0..<8, 8..<12, 12..<16, 16..<20, 20..<32].map { String(hex[$0]) }.joined(separator: "-")
-        // Thirty-two hexadecimal digits always form a UUID.
-        return UUID(uuidString: text)!
     }
 
     private struct StorageFreeingObservation: Error, CustomStringConvertible {
@@ -354,7 +331,32 @@ public final class StorageFreeingCoordinator {
         try save(next)
         if let detail = next.message {
             notify(detail)
-            try local.writeOnce(JSONEncoder().encode(detail), to: review ?? directory.appending(path: "review-\(UUID().uuidString).json"))
+            try writeReview(JSONEncoder().encode(detail), to: review ?? directory.appending(path: "review-\(UUID().uuidString).json"))
+        }
+    }
+
+    /// A review record. An entry under its name that is not a regular file (a directory, a symbolic link, dangling or
+    /// not) is set aside first, as the permit's is, so no retry stages a temporary file that can never be published.
+    /// Recording bytes never come here: they keep the shared `writeOnce` unchanged.
+    private func writeReview(_ bytes: Data, to review: URL) throws {
+        try Self.setAside(review, in: directory)
+        try local.writeOnce(bytes, to: review)
+    }
+
+    /// Renames an entry that is not a regular file aside in the same directory, keeping its contents, and syncs the
+    /// directory. A regular file or no entry is left as it is.
+    private nonisolated static func setAside(_ entry: URL, in directory: URL) throws {
+        try LocalFiles.checkPath(directory)
+        var info = stat()
+        if lstat(entry.path, &info) == 0 {
+            guard info.st_mode & S_IFMT != S_IFREG else { return }
+            let aside = directory.appending(path: "\(entry.lastPathComponent).quarantine-\(UUID().uuidString)")
+            guard rename(entry.path, aside.path) == 0 || errno == ENOENT else {
+                throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+            }
+            try LocalFiles.syncDirectory(directory)
+        } else if errno != ENOENT {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
         }
     }
 

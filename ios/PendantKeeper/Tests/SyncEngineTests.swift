@@ -5,6 +5,9 @@ import Foundation
 import PendantCore
 #endif
 import XCTest
+#if canImport(Glibc)
+import Glibc
+#endif
 @testable import PendantKeeper
 
 // Synthetic protobuf shapes only. No recordings: page payloads carry a timestamp and nothing else.
@@ -5757,12 +5760,12 @@ final class StorageSyncIntegrationTests: XCTestCase, @unchecked Sendable {
 
     private func statusRequests(_ h: Harness) -> Int { h.radio.commands.filter { $0 == .status }.count }
 
-    /// Codex P2 (eleventh review), swept: with a storage-free write pending, one coordinator state save fails while
-    /// it records a lock. The faulted coordinator refuses every check, so it reads its saved state again before a check
-    /// is chosen. With the state file restored, it checks the pending write on the first Sync now or automatic wake, as
-    /// on `main`. With it still broken, it stays faulted: each is an ordinary capture that completes, and the storage
-    /// request and the lock are kept. Nothing is freed either way.
-    func testFaultedCoordinatorIsReopenedBeforeACheckIsChosen() async throws {
+    /// Codex P2 (eleventh review), swept, after the twelfth review's scope cut: with a storage-free write pending, one
+    /// coordinator state save fails while it records a lock. The faulted coordinator refuses every check until a fresh
+    /// launch opens it, as on `main`, so no check is chosen meanwhile. Whether the state file is restored or still
+    /// broken, Sync now and an automatic wake each run an ordinary capture that completes, the storage request is kept
+    /// and nothing is freed. After a relaunch with the state file restored, the first Sync now checks the pending write.
+    func testFaultedCoordinatorKeepsTheRequestUntilRelaunch() async throws {
         for restored in [true, false] {
             for automatic in [false, true] {
                 let name = "\(restored ? "restored" : "still broken"), \(automatic ? "automatic wake" : "Sync now")"
@@ -5787,7 +5790,6 @@ final class StorageSyncIntegrationTests: XCTestCase, @unchecked Sendable {
                     XCTAssertEqual(reviewCount(h.root), reviews + 1, name)
                 }
                 let lookups = h.radio.lookups.count
-                let statuses = statusRequests(h)
                 if automatic {
                     h.engine.setAutomaticEnabled(true)
                     h.clock.date += 3600
@@ -5799,42 +5801,52 @@ final class StorageSyncIntegrationTests: XCTestCase, @unchecked Sendable {
                 }
                 XCTAssertEqual(h.radio.lookups.count, lookups + 1, name)
                 f.connect()
-                if restored {
-                    try await f.until("\(name): the pending write is checked") {
-                        h.engine.phase == .freeing && statusRequests(h) > statuses
-                    }
-                    h.radio.drop()
-                    try await f.until("\(name): idle") { h.engine.phase == .idle }
-                } else {
-                    XCTAssertEqual(h.engine.phase, .checkingStatus, "\(name): an ordinary capture")
-                    f.reply(oldest: 37)
-                    f.deliverAndStop(oldest: 37)
-                    try await f.until("\(name): the sync finished") { h.engine.phase == .idle }
-                    XCTAssertEqual(h.engine.lastOutcome?.result, .complete, name)
-                    XCTAssertNotNil(h.engine.journal.storageLockPending, "\(name): still pending for a coordinator")
-                    XCTAssertTrue(h.engine.storagePending, "\(name): the storage request is kept")
-                }
+                XCTAssertEqual(h.engine.phase, .checkingStatus, "\(name): an ordinary capture, not a check")
+                f.reply(oldest: 37)
+                f.deliverAndStop(oldest: 37)
+                try await f.until("\(name): the sync finished") { h.engine.phase == .idle }
+                XCTAssertEqual(h.engine.lastOutcome?.result, .complete, name)
+                XCTAssertTrue(h.engine.storagePending, "\(name): the storage request is kept")
                 XCTAssertEqual(f.writes, [32, 36], "\(name): no storage-free command")
+                guard restored, !automatic else { continue }
+                let copy = try copyOf(h.root, "faulted-relaunch")
+                defer { try? FileManager.default.removeItem(at: copy) }
+                let r = try StorageSyncFixture(root: copy, date: h.clock.date)
+                defer { r.h.close() }
+                if r.h.engine.phase != .idle { r.h.engine.cancel() }
+                try await r.until("\(name): relaunched idle") { r.h.engine.phase == .idle }
+                let relaunched = r.h.radio.lookups.count
+                try await r.until("\(name): the relaunch's Sync now searches") {
+                    r.h.engine.syncNow()
+                    return r.h.radio.lookups.count > relaunched
+                }
+                r.connect()
+                try await r.until("\(name): the relaunch checks the pending write") { r.h.engine.phase == .freeing }
+                r.h.radio.drop()
+                try await r.until("\(name): relaunch idle") { r.h.engine.phase == .idle }
+                XCTAssertEqual(r.writes, [], "\(name): nothing freed after the relaunch")
             }
         }
     }
 
     /// Codex P3 (eleventh review): the owner's Sync now, kept while a lock blocks the check, stays the owner's. Once the
-    /// lock is recorded, the next chance to check, here the end of an export, dispatches it at once without waiting
-    /// out the backoff of a failed automatic attempt.
+    /// lock is cleared from the journal, the next chance to check, here the end of an export, dispatches it at once
+    /// without waiting out the backoff of a failed automatic attempt.
     func testOwnersKeptRequestIsDispatchedWhenAnExportEnds() async throws {
         let services = AutomationSpy()
-        let f = try StorageSyncFixture(services: services)
+        let policy = FaultPolicy()
+        let f = try StorageSyncFixture(services: services, policy: policy)
         defer { f.h.close(); try? FileManager.default.removeItem(at: f.h.root) }
         let h = f.h
         try await f.passFirstTrial()
         h.engine.setAutomaticStorageFreeing(true)
         h.engine.setAutomaticEnabled(true)
         try await pendingWrite(f)
-        let stateFile = h.archiveRoot.appending(path: "storage-freeing/state.json")
-        let saved = try Data(contentsOf: stateFile)
-        try breakCoordinatorSaves(h)
+        // The coordinator records the lock, but the journal keeps it: the check stays blocked.
         try h.store.deferStorageLock("Synthetic lock")
+        policy.failJournal = true
+        h.engine.reloadJournal()
+        XCTAssertNotNil(h.engine.journal.storageLockPending)
         // An automatic attempt, an ordinary capture while the lock blocks the check, fails and backs off.
         var lookups = h.radio.lookups.count
         h.clock.date += 3600
@@ -5851,10 +5863,9 @@ final class StorageSyncIntegrationTests: XCTestCase, @unchecked Sendable {
         }
         h.engine.cancel()
         try await f.until("cancelled") { h.engine.phase == .idle }
-        try FileManager.default.removeItem(at: stateFile)
-        try saved.write(to: stateFile)
+        policy.failJournal = false
         h.engine.reloadJournal()
-        XCTAssertNil(h.engine.journal.storageLockPending, "recorded")
+        XCTAssertNil(h.engine.journal.storageLockPending, "cleared")
         let before = h.radio.lookups.count
         let documents = h.root.appending(path: "Documents")
         try FileManager.default.createDirectory(at: documents, withIntermediateDirectories: true)
@@ -5867,8 +5878,40 @@ final class StorageSyncIntegrationTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(f.writes, [32, 36])
     }
 
-    /// Codex P2 (eleventh review): a lock an older build saved without an incident, recorded while removing it from
-    /// the sync journal fails. It takes a stable incident from its reason, so retries write one review record.
+    /// Codex P1 (twelfth review): turning automatic freeing off fails twice, saving the setting and removing the
+    /// permit, because the coordinator's directory is read-only. Once it is writable again, no Sync now in this process
+    /// sends a storage-free command past the trial's page 32: the faulted coordinator refuses until a fresh launch.
+    /// Needs a non-root user, for whom directory permissions apply.
+    func testFailedTurnOffSendsNothingPastTheTrialInProcess() async throws {
+        guard getuid() != 0 else { throw XCTSkip("Directory permissions do not bind the root user") }
+        let f = try await qualifiedAutomatic()
+        defer { f.h.close(); try? FileManager.default.removeItem(at: f.h.root) }
+        let h = f.h
+        let folder = h.archiveRoot.appending(path: "storage-freeing")
+        XCTAssertEqual(chmod(folder.path, 0o555), 0)
+        h.engine.setAutomaticStorageFreeing(false)
+        XCTAssertEqual(chmod(folder.path, 0o755), 0)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: folder.appending(path: "owner-trial.permit").path),
+                      "the permit survived")
+        for tap in 1...2 {
+            h.clock.date += 601
+            let lookups = h.radio.lookups.count
+            try await f.until("tap \(tap): searches") {
+                h.engine.syncNow()
+                return h.radio.lookups.count > lookups
+            }
+            f.connect()
+            f.reply(oldest: 33)
+            f.deliverAndStop(oldest: 33)
+            try await f.until("tap \(tap): idle") { h.engine.phase == .idle }
+            XCTAssertEqual(f.writes, [32], "tap \(tap): nothing past the trial")
+        }
+    }
+
+    /// Codex P2 (eleventh review) and Gemini P1 (twelfth review): a lock an older build saved without an incident gets
+    /// a new one, saved to the journal before it is reported. While the journal cannot be written nothing is reported,
+    /// the permit is revoked and the lock stays pending, so retries write no review record. Once it can, the lock is
+    /// recorded once. A second such lock with the same reason is a different incident and is recorded too.
     func testRetriedLockWithoutAnIncidentIsRecordedOnce() async throws {
         let policy = FaultPolicy()
         let f = try StorageSyncFixture(policy: policy)
@@ -5876,22 +5919,31 @@ final class StorageSyncIntegrationTests: XCTestCase, @unchecked Sendable {
         let h = f.h
         try await f.passFirstTrial()
         let before = reviewCount(h.root)
-        var legacy = h.engine.journal
-        legacy.storageLockPending = "Synthetic incident from an older build"
-        legacy.storageLockIncident = nil
-        try JSONEncoder.keeper.encode(legacy).write(to: h.engine.journalURL)
+        func saveLegacyLock() throws {
+            var legacy = h.engine.journal
+            legacy.storageLockPending = "Synthetic incident from an older build"
+            legacy.storageLockIncident = nil
+            try JSONEncoder.keeper.encode(legacy).write(to: h.engine.journalURL)
+        }
+        try saveLegacyLock()
         policy.failJournal = true
         for _ in 0..<5 { h.engine.reloadJournal() }
         XCTAssertNotNil(h.engine.journal.storageLockPending)
         XCTAssertNil(h.engine.journal.storageLockIncident, "the older form")
-        XCTAssertEqual(reviewCount(h.root), before + 1, "recorded once")
+        XCTAssertEqual(reviewCount(h.root), before, "nothing reported without a saved incident")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: h.archiveRoot.appending(path: "storage-freeing/owner-trial.permit").path),
+                       "the permit is revoked meanwhile")
         policy.failJournal = false
         h.engine.reloadJournal()
         XCTAssertNil(h.engine.journal.storageLockPending)
-        XCTAssertEqual(reviewCount(h.root), before + 1)
-        XCTAssertEqual(h.engine.storageFreeingNotice?.contains("could not be updated"), false,
+        XCTAssertEqual(reviewCount(h.root), before + 1, "recorded once")
+        XCTAssertEqual(h.engine.storageFreeingNotice?.contains("could not be"), false,
                        "the lock's own notice replaces the failure: \(h.engine.storageFreeingNotice ?? "nil")")
         assertLocked(h, "Synthetic incident from an older build")
+        try saveLegacyLock()
+        h.engine.reloadJournal()
+        XCTAssertNil(h.engine.journal.storageLockPending)
+        XCTAssertEqual(reviewCount(h.root), before + 2, "the same reason, a different incident")
     }
 
     /// Codex P2 (eleventh review): a trial chosen from the journal in memory, while the journal on disk holds a lock

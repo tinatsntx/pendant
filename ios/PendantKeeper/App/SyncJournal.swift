@@ -409,6 +409,17 @@ final class SyncJournalStore {
         try commit(next)
     }
 
+    /// The pending lock's incident. A lock an older build saved without one gets a new one, saved before it is
+    /// reported, so a retry reports the same incident and two such locks never share one.
+    func storageLockIncidentForReport() throws -> UUID {
+        if let incident = journal.storageLockIncident { return incident }
+        var next = journal
+        let incident = UUID()
+        next.storageLockIncident = incident
+        try commit(next)
+        return incident
+    }
+
     /// Only after a coordinator recorded the lock durably.
     func clearStorageLock() throws {
         guard journal.storageLockPending != nil else { return }
