@@ -5,6 +5,21 @@ import XCTest
 import Glibc
 #endif
 
+/// Releases any reader blocked on the FIFO at `path` after `seconds`, by opening it for writing and writing 4 KiB, more
+/// than any record, so a read waiting for a record's length returns too.
+/// Only a FIFO is touched, so a regular file published under the same name meanwhile is left as it is.
+private func releaseFIFOReaders(at path: String, after seconds: Double) {
+    DispatchQueue.global().asyncAfter(deadline: .now() + seconds) {
+        let fd = open(path, O_WRONLY | O_NONBLOCK)
+        guard fd >= 0 else { return }
+        defer { close(fd) }
+        var info = stat()
+        guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFIFO else { return }
+        let bytes = [UInt8](repeating: 0x7b, count: 4096)
+        _ = bytes.withUnsafeBytes { write(fd, $0.baseAddress, $0.count) }
+    }
+}
+
 private func assertNilValue<T>(_ value: T?, file: StaticString = #filePath, line: UInt = #line) {
     XCTAssertNil(value, file: file, line: line)
 }
@@ -122,6 +137,99 @@ final class PhoneStorageTests: XCTestCase, @unchecked Sendable {
             XCTAssertThrowsError(try r.coordinator.setAutomatic(true, for: scope.device, epoch: scope.epoch))
         }
         XCTAssertTrue(r.coordinator.automaticEnabled(for: r.scope))
+    }
+
+    private struct Refused: Error {}
+
+    /// The caller's last check runs with the fresh status before any intent is saved. Refused there, nothing was or
+    /// could have been submitted, so nothing is left pending to reconcile.
+    func testRefusalBeforeTheIntentLeavesNothingPending() async throws {
+        let r = try PhoneRig()
+        let plan = try await r.plan()
+        var checked: UInt32?
+        do {
+            try await r.coordinator.perform(plan, readStatus: { try r.status() }, eligible: { latest in
+                checked = latest.requestID
+                throw Refused()
+            }, write: { _, _ in XCTFail("refused write submitted") }, observeBatch: { _ in throw Refused() })
+            XCTFail("refused write performed")
+        } catch is Refused {}
+        XCTAssertEqual(checked, r.request)
+        XCTAssertEqual(r.writes, 0)
+        XCTAssertFalse(r.coordinator.needsReconciliation)
+        XCTAssertNil(r.coordinator.pendingScope)
+        XCTAssertFalse(r.coordinator.qualified(for: r.scope))
+    }
+
+    /// The caller's commit check runs after the post-write status, and for a trial after the follow-up observation
+    /// returns, in the same step as the commit. Refused there, the trial does not pass and an automatic write is not
+    /// recorded as confirmed; either way storage freeing locks until a new trial.
+    func testRefusalAtTheCommitPassesNoTrialAndConfirmsNoWrite() async throws {
+        let trial = try PhoneRig()
+        var observed = false
+        do {
+            try await trial.coordinator.perform(trial.plan(), readStatus: { try trial.status(oldest: trial.writes == 0 ? 10 : 12) },
+                write: { try trial.submit($0, $1) }, observeBatch: { after in
+                    observed = true
+                    return try trial.batch(oldest: after.state.oldest)
+                }, confirm: { after in
+                    XCTAssertTrue(observed)
+                    XCTAssertEqual(after.state.oldest, 12)
+                    throw Refused()
+                })
+            XCTFail("refused trial passed")
+        } catch is Refused {}
+        XCTAssertEqual(trial.writes, 1)
+        XCTAssertFalse(trial.coordinator.qualified(for: trial.scope))
+        XCTAssertFalse(trial.coordinator.needsReconciliation)
+        XCTAssertFalse(trial.coordinator.hasConfirmedFrees)
+
+        let r = try PhoneRig(newest: 109, margin: 64)
+        r.elapsed = 0
+        assertNilValue(try await r.coordinator.planAfterSync(r.batch(), supervisedTrial: true))
+        r.elapsed = 86_400
+        try await r.finish(requiredPlan(try await r.coordinator.planAfterSync(r.batch(), supervisedTrial: true)))
+        XCTAssertTrue(r.coordinator.automaticEnabled(for: r.scope))
+        let automatic = try requiredPlan(try await r.coordinator.planAfterSync(r.batch(oldest: 42)))
+        var reads = 0
+        do {
+            try await r.coordinator.perform(automatic, readStatus: {
+                reads += 1
+                return try r.status(oldest: reads == 1 ? 42 : 46)
+            }, write: { try r.submit($0, $1) }, observeBatch: { _ in throw StorageFreeingError.unexpectedBatch },
+               confirm: { _ in throw Refused() })
+            XCTFail("refused automatic write recorded")
+        } catch is Refused {}
+        XCTAssertEqual(r.writes, 2)
+        XCTAssertFalse(r.coordinator.qualified(for: r.scope))
+        XCTAssertFalse(r.coordinator.needsReconciliation)
+    }
+
+    /// Gemini 3: the same commit check applies when a pending trial settles on a later connection.
+    func testRefusalAtTheCommitAlsoAppliesToReconciliation() async throws {
+        let r = try PhoneRig()
+        let plan = try await r.plan()
+        var reads = 0
+        do {
+            try await r.coordinator.perform(plan, readStatus: {
+                reads += 1
+                if reads == 2 { throw CancellationError() } // The link is lost after the write.
+                return try r.status()
+            }, write: { try r.submit($0, $1) }, observeBatch: { _ in throw Refused() })
+            XCTFail("settled without a post-write status")
+        } catch is CancellationError {}
+        XCTAssertEqual(r.writes, 1)
+        XCTAssertTrue(r.coordinator.needsReconciliation)
+        do {
+            try await r.coordinator.reconcile(readStatus: { try r.status(oldest: plan.upTo + 1) },
+                                              observeBatch: { after in try r.batch(oldest: after.state.oldest) },
+                                              confirm: { _ in throw Refused() })
+            XCTFail("refused reconciliation passed the trial")
+        } catch is Refused {}
+        XCTAssertEqual(r.writes, 1)
+        XCTAssertFalse(r.coordinator.needsReconciliation)
+        XCTAssertFalse(r.coordinator.qualified(for: r.scope))
+        XCTAssertFalse(r.coordinator.hasConfirmedFrees)
     }
 
     func testInterruptedAgeReplacementStartsFreshDayAtNextVerification() async throws {
@@ -427,6 +535,433 @@ final class PhoneStorageTests: XCTestCase, @unchecked Sendable {
         r.backupAllowed = true
         try r.coordinator.setAutomatic(true, for: r.scope.device, epoch: r.scope.epoch)
         XCTAssertTrue(r.coordinator.automaticEnabled(for: r.scope))
+    }
+
+    /// A caller with an anomaly but no coordinator fails closed: the permit is unlinked, so the next coordinator opens
+    /// unqualified, with or without an open archive. With storage freeing never set up there is nothing to revoke.
+    func testRevokingThePermitWithoutACoordinatorRequiresANewTrial() async throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        do {
+            let r = try PhoneRig(directory: directory)
+            try await r.finish(r.plan())
+            XCTAssertTrue(r.coordinator.qualified(for: r.scope))
+            r.coordinator = nil
+            try StorageFreeingCoordinator.revokePermit(of: r.archive)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: r.root.appending(path: "storage-freeing/owner-trial.permit").path))
+        }
+        // Without an open archive (a cold launch): from the root directory alone, and harmless when already gone.
+        do {
+            let r = try PhoneRig(directory: directory, load: true)
+            XCTAssertFalse(r.coordinator.qualified(for: r.scope))
+        }
+        let revived = directory.appending(path: "archive/storage-freeing/owner-trial.permit")
+        try Data("owner-trial-v1".utf8).write(to: revived)
+        try StorageFreeingCoordinator.revokePermit(in: directory.appending(path: "archive"))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: revived.path))
+        XCTAssertNoThrow(try StorageFreeingCoordinator.revokePermit(in: directory.appending(path: "archive")))
+        // Over anything but a regular permit file (a directory, a symbolic link, a dangling one) no coordinator opens, as
+        // on `main`, so no trial can start from it. Revoking renames it aside in the same directory, never deleting what
+        // it holds; a symbolic link is set aside itself, its target untouched.
+        let freeingDirectory = directory.appending(path: "archive/storage-freeing")
+        func quarantined() throws -> [String] {
+            try FileManager.default.contentsOfDirectory(atPath: freeingDirectory.path)
+                .filter { $0.hasPrefix("owner-trial.permit.quarantine-") }.sorted()
+        }
+        func coordinatorOpens() throws -> Bool {
+            let archive = try Archive(root: directory.appending(path: "archive"), backupRoot: nil)
+            defer { archive.close() }
+            return (try? StorageFreeingCoordinator(archive: archive, verifyAudio: { _ in true }, prepareBackup: {},
+                                                   notify: { _ in })) != nil
+        }
+        try FileManager.default.createDirectory(at: revived, withIntermediateDirectories: false)
+        try Data("owner-trial-v1".utf8).write(to: revived.appending(path: "kept"))
+        XCTAssertFalse(try coordinatorOpens(), "a directory")
+        XCTAssertNoThrow(try StorageFreeingCoordinator.revokePermit(in: directory.appending(path: "archive")))
+        XCTAssertFalse(try LocalFiles.exists(revived))
+        let aside = try quarantined()
+        XCTAssertEqual(aside.count, 1)
+        XCTAssertEqual(try Data(contentsOf: freeingDirectory.appending(path: "\(aside[0])/kept")), Data("owner-trial-v1".utf8))
+        let target = directory.appending(path: "elsewhere")
+        try Data("owner-trial-v1".utf8).write(to: target)
+        try FileManager.default.createSymbolicLink(at: revived, withDestinationURL: target)
+        XCTAssertFalse(try coordinatorOpens(), "a symbolic link")
+        XCTAssertNoThrow(try StorageFreeingCoordinator.revokePermit(in: directory.appending(path: "archive")))
+        XCTAssertFalse(try LocalFiles.exists(revived))
+        XCTAssertEqual(try quarantined().count, 2)
+        XCTAssertEqual(try Data(contentsOf: target), Data("owner-trial-v1".utf8))
+        try FileManager.default.createSymbolicLink(at: revived, withDestinationURL: directory.appending(path: "missing"))
+        XCTAssertFalse(try coordinatorOpens(), "a dangling symbolic link")
+        XCTAssertNoThrow(try StorageFreeingCoordinator.revokePermit(in: directory.appending(path: "archive")))
+        XCTAssertFalse(try LocalFiles.exists(revived))
+        XCTAssertEqual(try quarantined().count, 3)
+        XCTAssertTrue(try coordinatorOpens(), "once set aside")
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: freeingDirectory.path)
+            .filter { $0.hasPrefix(".pending-") }, [], "no temporary left behind")
+        let reopened = try PhoneRig(directory: directory, load: true)
+        XCTAssertFalse(reopened.coordinator.qualified(for: reopened.scope))
+        XCTAssertFalse(reopened.coordinator.automaticEnabled(for: reopened.scope))
+
+        let fresh = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: fresh) }
+        let archive = try Archive(root: fresh.appending(path: "archive"), backupRoot: nil)
+        defer { archive.close() }
+        XCTAssertNoThrow(try StorageFreeingCoordinator.revokePermit(of: archive))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: archive.root.appending(path: "storage-freeing").path))
+    }
+
+    /// An incident its caller reports again, because the caller could not remove it from its own journal, is recorded
+    /// once. A different incident writes its own record.
+    func testRepeatedIncidentIsRecordedOnce() async throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let r = try PhoneRig(directory: directory)
+        try await r.finish(r.plan())
+        XCTAssertTrue(r.coordinator.qualified(for: r.scope))
+        let folder = r.root.appending(path: "storage-freeing")
+        func reviews() throws -> Int {
+            try FileManager.default.contentsOfDirectory(atPath: folder.path).filter { $0.hasPrefix("review-") }.count
+        }
+        let before = try reviews()
+        let incident = UUID()
+        for _ in 0..<4 { try r.coordinator.reportAnomaly("synthetic incident", incident: incident) }
+        XCTAssertEqual(try reviews(), before + 1)
+        // Already recorded: even a reworded report of it writes nothing and does not conflict.
+        XCTAssertNoThrow(try r.coordinator.reportAnomaly("synthetic incident, reworded", incident: incident))
+        XCTAssertEqual(try reviews(), before + 1)
+        XCTAssertFalse(r.coordinator.qualified(for: r.scope))
+        try r.coordinator.reportAnomaly("another synthetic incident", incident: UUID())
+        XCTAssertEqual(try reviews(), before + 2)
+    }
+
+    /// Codex and Gemini (eleventh review): an incident counts as recorded only through a valid review record, synced
+    /// before the report is acknowledged. Codex P2 (thirteenth review): an empty file under its name, as a crash can
+    /// leave, is not one: it is set aside, and a valid record is written once, so the lock can clear.
+    func testRepeatedIncidentNeedsAValidReviewRecord() async throws {
+        let directory = FileManager.default.temporaryDirectory.resolvingSymlinksInPath().appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let r = try PhoneRig(directory: directory)
+        try await r.finish(r.plan())
+        try r.coordinator.reportAnomaly("an earlier synthetic incident")
+        XCTAssertFalse(r.coordinator.qualified(for: r.scope))
+        let incident = UUID()
+        let folder = r.root.appending(path: "storage-freeing")
+        let review = folder.appending(path: "review-\(incident.uuidString).json")
+        FileManager.default.createFile(atPath: review.path, contents: Data())
+        for _ in 0..<5 { try r.coordinator.reportAnomaly("synthetic incident", incident: incident) }
+        let recorded = try JSONDecoder().decode(String.self, from: Data(contentsOf: review))
+        XCTAssertTrue(recorded.contains("synthetic incident"), recorded)
+        let aside = try FileManager.default.contentsOfDirectory(atPath: folder.path)
+            .filter { $0.hasPrefix(review.lastPathComponent + ".quarantine-") }
+        XCTAssertEqual(aside.count, 1, "set aside once")
+        XCTAssertEqual(try Data(contentsOf: folder.appending(path: aside[0])), Data(), "its contents kept")
+    }
+
+    /// Gemini Low 2 (thirteenth review): an incident recorded once is reported again, with a different detail, after a
+    /// newer supervised trial was submitted and its link dropped, so its permit is on disk and the lock is applied in
+    /// full. The incident's valid record is kept rather than refused as a conflict, and the trial never qualifies.
+    func testValidRecordIsKeptWhenTheLockIsAppliedAgain() async throws {
+        let directory = FileManager.default.temporaryDirectory.resolvingSymlinksInPath().appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let r = try PhoneRig(directory: directory)
+        let incident = UUID()
+        try r.coordinator.reportAnomaly("synthetic incident", incident: incident)
+        let review = r.root.appending(path: "storage-freeing/review-\(incident.uuidString).json")
+        let first = try Data(contentsOf: review)
+        let plan = try await r.plan()
+        do {
+            try await r.coordinator.perform(plan, readStatus: {
+                guard r.writes == 0 else { throw CoreError.storageFailure }
+                return try r.status()
+            }, write: { try r.submit($0, $1) }, observeBatch: { _ in XCTFail(); return try r.batch() })
+            XCTFail("Expected the link to drop")
+        } catch CoreError.storageFailure {}
+        XCTAssertTrue(FileManager.default.fileExists(atPath: r.root.appending(path: "storage-freeing/owner-trial.permit").path))
+        try r.coordinator.reportAnomaly("synthetic incident, worded differently when found again", incident: incident)
+        XCTAssertEqual(try Data(contentsOf: review), first)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: r.root.appending(path: "storage-freeing/owner-trial.permit").path),
+                       "applied in full")
+        try await r.coordinator.reconcile(readStatus: { try r.status(oldest: plan.upTo + 1) },
+                                           observeBatch: { after in try r.batch(oldest: after.state.oldest) })
+        XCTAssertFalse(r.coordinator.qualified(for: r.scope), "not qualified")
+    }
+
+    /// Gemini P1 (twelfth review): an incident already recorded is reported again after a supervised trial was
+    /// submitted and its link dropped, and the first report's permit removal failed (a read-only directory), clearing
+    /// only the in-memory flag. With the permit still on disk and the pending trial not inhibited, the repeat applies
+    /// the lock in full: the permit goes, and the trial never qualifies, in this process or after a relaunch.
+    /// Needs a non-root user, for whom directory permissions apply.
+    func testRepeatedIncidentAppliesTheLockAgainUntilItIsInForceOnDisk() async throws {
+        guard getuid() != 0 else { throw XCTSkip("Directory permissions do not bind the root user") }
+        for reconcileAfterRelaunch in [false, true] {
+            let name = reconcileAfterRelaunch ? "reconciled after a relaunch" : "reconciled in this process"
+            let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+            defer { try? FileManager.default.removeItem(at: directory) }
+            var upTo: UInt32 = 0
+            do {
+                let r = try PhoneRig(directory: directory)
+                let incident = UUID()
+                let reason = "synthetic lock found when the journal was loaded"
+                try r.coordinator.reportAnomaly(reason, incident: incident)
+                let plan = try await r.plan()
+                upTo = plan.upTo
+                do {
+                    try await r.coordinator.perform(plan, readStatus: {
+                        guard r.writes == 0 else { throw CoreError.storageFailure }
+                        return try r.status()
+                    }, write: { try r.submit($0, $1) }, observeBatch: { _ in XCTFail(); return try r.batch() })
+                    XCTFail("Expected the link to drop")
+                } catch CoreError.storageFailure {}
+                XCTAssertTrue(r.coordinator.needsReconciliation, name)
+                let folder = r.root.appending(path: "storage-freeing")
+                let permit = folder.appending(path: "owner-trial.permit")
+                XCTAssertTrue(FileManager.default.fileExists(atPath: permit.path), "\(name): the trial's permit")
+                XCTAssertEqual(chmod(folder.path, 0o555), 0)
+                XCTAssertThrowsError(try r.coordinator.reportAnomaly(reason, incident: incident), name)
+                XCTAssertEqual(chmod(folder.path, 0o755), 0)
+                XCTAssertTrue(FileManager.default.fileExists(atPath: permit.path), "\(name): the failed removal left it")
+                try r.coordinator.reportAnomaly(reason, incident: incident)
+                XCTAssertFalse(FileManager.default.fileExists(atPath: permit.path), "\(name): applied in full")
+                if !reconcileAfterRelaunch {
+                    try await r.coordinator.reconcile(readStatus: { try r.status(oldest: plan.upTo + 1) },
+                                                       observeBatch: { after in try r.batch(oldest: after.state.oldest) })
+                    XCTAssertFalse(r.coordinator.qualified(for: r.scope), "\(name): not qualified")
+                }
+                r.coordinator = nil
+            }
+            let r = try PhoneRig(directory: directory, load: true)
+            r.elapsed = 86_400
+            if reconcileAfterRelaunch {
+                XCTAssertTrue(r.coordinator.needsReconciliation, name)
+                try await r.coordinator.reconcile(readStatus: { try r.status(oldest: upTo + 1) },
+                                                   observeBatch: { after in try r.batch(oldest: after.state.oldest) })
+            }
+            XCTAssertFalse(r.coordinator.needsReconciliation, name)
+            XCTAssertFalse(r.coordinator.qualified(for: r.scope), "\(name): not qualified after the relaunch")
+        }
+    }
+
+    /// Codex P2 (twelfth and thirteenth reviews): an entry under a review record's name that is not a valid record (a
+    /// dangling or live symbolic link, a directory, an empty or corrupt file) is set aside with its contents kept, and
+    /// the record is written once. Retrying the incident stages nothing more: no `.pending-` file is left behind.
+    func testReviewRecordNameHeldByANonRegularEntryIsSetAside() async throws {
+        for kind in ["dangling symbolic link", "symbolic link to a file", "directory", "empty file", "corrupt file"] {
+            let directory = FileManager.default.temporaryDirectory.resolvingSymlinksInPath().appending(path: UUID().uuidString)
+            defer { try? FileManager.default.removeItem(at: directory) }
+            let r = try PhoneRig(directory: directory)
+            try await r.finish(r.plan())
+            let folder = r.root.appending(path: "storage-freeing")
+            let incident = UUID()
+            let review = folder.appending(path: "review-\(incident.uuidString).json")
+            let outside = directory.appending(path: "outside.json")
+            switch kind {
+            case "dangling symbolic link":
+                try FileManager.default.createSymbolicLink(at: review, withDestinationURL: directory.appending(path: "missing"))
+            case "symbolic link to a file":
+                try Data("outside".utf8).write(to: outside)
+                try FileManager.default.createSymbolicLink(at: review, withDestinationURL: outside)
+            case "empty file":
+                try Data().write(to: review)
+            case "corrupt file":
+                try Data("{\"trunc".utf8).write(to: review)
+            default:
+                try FileManager.default.createDirectory(at: review, withIntermediateDirectories: false)
+                try Data("kept".utf8).write(to: review.appending(path: "inside"))
+            }
+            for _ in 0..<5 { try r.coordinator.reportAnomaly("synthetic incident", incident: incident) }
+            let names = try FileManager.default.contentsOfDirectory(atPath: folder.path)
+            XCTAssertEqual(names.filter { $0.hasPrefix(".pending-") }, [], kind)
+            let aside = names.filter { $0.hasPrefix(review.lastPathComponent + ".quarantine-") }
+            XCTAssertEqual(aside.count, 1, kind)
+            XCTAssertEqual(try FileManager.default.attributesOfItem(atPath: review.path)[.type] as? FileAttributeType,
+                           .typeRegular, kind)
+            XCTAssertFalse(r.coordinator.qualified(for: r.scope), kind)
+            if kind == "directory" {
+                XCTAssertEqual(try Data(contentsOf: folder.appending(path: aside[0]).appending(path: "inside")), Data("kept".utf8))
+            }
+            if kind == "empty file" || kind == "corrupt file" {
+                XCTAssertEqual(try Data(contentsOf: folder.appending(path: aside[0])), kind == "empty file" ? Data() : Data("{\"trunc".utf8))
+                XCTAssertFalse(try JSONDecoder().decode(String.self, from: Data(contentsOf: review)).isEmpty, kind)
+            }
+            if kind == "symbolic link to a file" {
+                XCTAssertEqual(try Data(contentsOf: outside), Data("outside".utf8), "nothing written through the link")
+            }
+            XCTAssertFalse(FileManager.default.fileExists(atPath: directory.appending(path: "missing").path), kind)
+        }
+    }
+
+    /// Codex P2 (fourteenth review): a FIFO with no writer under a review record's name is set aside without being
+    /// opened, so recording the incident never blocks. A watchdog opens it for writing after five seconds, which would
+    /// release a blocked reader and fail the timing check.
+    func testReviewRecordNameHeldByAFIFONeverBlocks() async throws {
+        let directory = FileManager.default.temporaryDirectory.resolvingSymlinksInPath().appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let r = try PhoneRig(directory: directory)
+        try await r.finish(r.plan())
+        let folder = r.root.appending(path: "storage-freeing")
+        let incident = UUID()
+        let review = folder.appending(path: "review-\(incident.uuidString).json")
+        XCTAssertEqual(mkfifo(review.path, 0o600), 0)
+        releaseFIFOReaders(at: review.path, after: 5)
+        let started = Date()
+        for _ in 0..<3 { try r.coordinator.reportAnomaly("synthetic incident", incident: incident) }
+        XCTAssertLessThan(Date().timeIntervalSince(started), 4, "never waited on the FIFO")
+        let aside = try FileManager.default.contentsOfDirectory(atPath: folder.path)
+            .filter { $0.hasPrefix(review.lastPathComponent + ".quarantine-") }
+        XCTAssertEqual(aside.count, 1, "set aside once")
+        var info = stat()
+        XCTAssertEqual(lstat(folder.appending(path: aside.first ?? "missing").path, &info), 0)
+        XCTAssertEqual(info.st_mode & S_IFMT, S_IFIFO, "the FIFO itself is kept")
+        XCTAssertFalse(try JSONDecoder().decode(String.self, from: Data(contentsOf: review)).isEmpty, "a valid record")
+        XCTAssertFalse(r.coordinator.qualified(for: r.scope))
+    }
+
+    /// Codex P2 (fourteenth review): a valid review record that cannot be read (no read permission, its directory
+    /// writable) is never taken for an invalid one. The report fails, so the caller keeps the lock pending, and the
+    /// record stays in place byte for byte with nothing set aside or published. Once readable, the repeat is
+    /// acknowledged. Needs a non-root user, for whom file permissions apply.
+    func testUnreadableValidRecordIsNeverReplaced() async throws {
+        guard getuid() != 0 else { throw XCTSkip("File permissions do not bind the root user") }
+        let directory = FileManager.default.temporaryDirectory.resolvingSymlinksInPath().appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let r = try PhoneRig(directory: directory)
+        let incident = UUID()
+        try r.coordinator.reportAnomaly("synthetic incident", incident: incident)
+        let folder = r.root.appending(path: "storage-freeing")
+        let review = folder.appending(path: "review-\(incident.uuidString).json")
+        let original = try Data(contentsOf: review)
+        let names = try FileManager.default.contentsOfDirectory(atPath: folder.path)
+        XCTAssertEqual(chmod(review.path, 0), 0)
+        for _ in 0..<3 { XCTAssertThrowsError(try r.coordinator.reportAnomaly("synthetic incident", incident: incident)) }
+        XCTAssertEqual(chmod(review.path, 0o600), 0)
+        XCTAssertEqual(try Data(contentsOf: review), original, "kept byte for byte")
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: folder.path).sorted(), names.sorted(),
+                       "nothing set aside or published")
+        try r.coordinator.reportAnomaly("synthetic incident", incident: incident)
+        XCTAssertEqual(try Data(contentsOf: review), original)
+    }
+
+    /// Codex P2 (fifteenth review): a FIFO appears under a review record's name after it was checked and before the
+    /// record is created. The exclusive create refuses it, and it is checked again without a blocking read, set aside
+    /// and replaced by a valid record. A watchdog writes to it after five seconds, which would release a blocked reader
+    /// and fail the timing check.
+    func testFIFOSwappedInBeforeTheRecordIsPublishedNeverBlocks() async throws {
+        let directory = FileManager.default.temporaryDirectory.resolvingSymlinksInPath().appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let r = try PhoneRig(directory: directory)
+        try await r.finish(r.plan())
+        let folder = r.root.appending(path: "storage-freeing")
+        let incident = UUID()
+        let review = folder.appending(path: "review-\(incident.uuidString).json")
+        var swapped = false
+        r.coordinator.beforeReceiptPublish = { url in
+            guard !swapped, url == review else { return }
+            swapped = true
+            XCTAssertEqual(mkfifo(url.path, 0o600), 0)
+        }
+        releaseFIFOReaders(at: review.path, after: 5)
+        let started = Date()
+        try r.coordinator.reportAnomaly("synthetic incident", incident: incident)
+        XCTAssertLessThan(Date().timeIntervalSince(started), 4, "never waited on the FIFO")
+        XCTAssertTrue(swapped)
+        let aside = try FileManager.default.contentsOfDirectory(atPath: folder.path)
+            .filter { $0.hasPrefix(review.lastPathComponent + ".quarantine-") }
+        XCTAssertEqual(aside.count, 1, "set aside once")
+        var info = stat()
+        XCTAssertEqual(lstat(folder.appending(path: aside.first ?? "missing").path, &info), 0)
+        XCTAssertEqual(info.st_mode & S_IFMT, S_IFIFO, "the FIFO itself is kept")
+        XCTAssertFalse(try JSONDecoder().decode(String.self, from: Data(contentsOf: review)).isEmpty, "a valid record")
+    }
+
+    /// Codex P2 (fifteenth review): a damaged review record far larger than any record (a sparse 4 GiB file) is never
+    /// read whole. It is set aside by rename, its bytes kept, and a valid record is published.
+    func testOversizedReviewRecordIsSetAsideUnread() async throws {
+        let directory = FileManager.default.temporaryDirectory.resolvingSymlinksInPath().appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let r = try PhoneRig(directory: directory)
+        try await r.finish(r.plan())
+        let folder = r.root.appending(path: "storage-freeing")
+        let incident = UUID()
+        let review = folder.appending(path: "review-\(incident.uuidString).json")
+        let size: UInt64 = 4 << 30
+        FileManager.default.createFile(atPath: review.path, contents: Data("\"synthetic\"".utf8))
+        let handle = try FileHandle(forWritingTo: review)
+        try handle.truncate(atOffset: size)
+        try handle.close()
+        let started = Date()
+        try r.coordinator.reportAnomaly("synthetic incident", incident: incident)
+        XCTAssertLessThan(Date().timeIntervalSince(started), 1, "never read whole")
+        let aside = try FileManager.default.contentsOfDirectory(atPath: folder.path)
+            .filter { $0.hasPrefix(review.lastPathComponent + ".quarantine-") }
+        XCTAssertEqual(aside.count, 1, "set aside once")
+        let kept = try FileManager.default.attributesOfItem(atPath: folder.appending(path: aside.first ?? "missing").path)
+        XCTAssertEqual((kept[.size] as? NSNumber)?.uint64Value, size, "its bytes kept")
+        XCTAssertFalse(try JSONDecoder().decode(String.self, from: Data(contentsOf: review)).isEmpty, "a valid record")
+    }
+
+    /// Codex P2 (fifteenth review): a valid review record is synced through the descriptor it was validated through,
+    /// never reopened by path, so a record without write permission is still acknowledged and left as it is. Needs a
+    /// non-root user, for whom file permissions apply.
+    func testValidRecordIsSyncedThroughTheDescriptorItWasReadThrough() async throws {
+        guard getuid() != 0 else { throw XCTSkip("File permissions do not bind the root user") }
+        let directory = FileManager.default.temporaryDirectory.resolvingSymlinksInPath().appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let r = try PhoneRig(directory: directory)
+        let incident = UUID()
+        try r.coordinator.reportAnomaly("synthetic incident", incident: incident)
+        let folder = r.root.appending(path: "storage-freeing")
+        let review = folder.appending(path: "review-\(incident.uuidString).json")
+        let original = try Data(contentsOf: review)
+        let names = try FileManager.default.contentsOfDirectory(atPath: folder.path)
+        XCTAssertEqual(chmod(review.path, 0o400), 0)
+        try r.coordinator.reportAnomaly("synthetic incident", incident: incident)
+        XCTAssertEqual(try Data(contentsOf: review), original)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: folder.path).sorted(), names.sorted())
+    }
+
+    /// Codex P2 (sixteenth review): a damaged review record over the size limit that cannot be read (mode 000) is set
+    /// aside by its size alone, never opened, so it cannot block every retry. A valid record is published. Needs a
+    /// non-root user, for whom file permissions apply.
+    func testUnreadableOversizedRecordIsSetAsideUnopened() async throws {
+        guard getuid() != 0 else { throw XCTSkip("File permissions do not bind the root user") }
+        let directory = FileManager.default.temporaryDirectory.resolvingSymlinksInPath().appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let r = try PhoneRig(directory: directory)
+        let folder = r.root.appending(path: "storage-freeing")
+        let incident = UUID()
+        let review = folder.appending(path: "review-\(incident.uuidString).json")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        try Data(repeating: 0x41, count: 65_537).write(to: review)
+        XCTAssertEqual(chmod(review.path, 0), 0)
+        try r.coordinator.reportAnomaly("synthetic incident", incident: incident)
+        let aside = try FileManager.default.contentsOfDirectory(atPath: folder.path)
+            .filter { $0.hasPrefix(review.lastPathComponent + ".quarantine-") }
+        XCTAssertEqual(aside.count, 1, "set aside once")
+        var info = stat()
+        XCTAssertEqual(lstat(folder.appending(path: aside.first ?? "missing").path, &info), 0)
+        XCTAssertEqual(info.st_size, 65_537, "its bytes kept")
+        XCTAssertEqual(info.st_mode & 0o777, 0, "still unreadable: it was never opened or changed")
+        XCTAssertFalse(try JSONDecoder().decode(String.self, from: Data(contentsOf: review)).isEmpty, "a valid record")
+    }
+
+    /// Codex P2 (sixteenth review): a lock reported with a 64 KiB detail of control characters, each escaped to six bytes,
+    /// still produces a record its own check accepts: the detail is truncated with a marker. Retried, it sets nothing
+    /// aside.
+    func testMaximalDetailProducesAValidRecord() async throws {
+        let directory = FileManager.default.temporaryDirectory.resolvingSymlinksInPath().appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let r = try PhoneRig(directory: directory)
+        let incident = UUID()
+        let detail = String(repeating: "\u{1}", count: 65_536)
+        for _ in 0..<5 { try r.coordinator.reportAnomaly(detail, incident: incident) }
+        let folder = r.root.appending(path: "storage-freeing")
+        let review = folder.appending(path: "review-\(incident.uuidString).json")
+        let bytes = try Data(contentsOf: review)
+        XCTAssertLessThanOrEqual(bytes.count, 64 * 1024)
+        let recorded = try JSONDecoder().decode(String.self, from: bytes)
+        XCTAssertTrue(recorded.hasSuffix("[detail truncated]"), String(recorded.suffix(40)))
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: folder.path).filter { $0.contains(".quarantine-") }, [],
+                       "nothing set aside")
     }
 
     func testFailedKillSwitchSaveRevokesOlderEnabledStateAcrossRelaunch() async throws {

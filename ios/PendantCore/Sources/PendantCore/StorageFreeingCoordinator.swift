@@ -1,4 +1,9 @@
 import Foundation
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#endif
 
 /// Own exactly one coordinator per archive. The transport callbacks execute on the
 /// same actor as the BLE delegate. Only the read/observe phases can suspend.
@@ -8,6 +13,11 @@ public final class StorageFreeingCoordinator {
     public typealias ReadStatus = @MainActor () async throws -> StorageFreeingStatus
     public typealias ObserveBatch = @MainActor (StorageFreeingStatus) async throws -> StorageFreeingBatch
     public typealias Write = @MainActor (AckBoundary.Token, StorageFreeingStatus) throws -> Void
+    /// The caller's last refusal before a durable step. `perform` calls `eligible` with the fresh pre-write status
+    /// before it saves any intent; `settle` calls `confirm` with the post-write status immediately before it records
+    /// a confirmed write or a passed trial. Each runs in the same synchronous step as what it guards: nothing can
+    /// arrive between the check and the commit. A refusal before the intent leaves nothing pending.
+    public typealias Eligible = @MainActor (StorageFreeingStatus) throws -> Void
 
     public struct Plan {
         public let upTo: UInt32
@@ -103,6 +113,9 @@ public final class StorageFreeingCoordinator {
     /// The recorder confirmed at least one earlier storage-free request. Presentation only.
     public var hasConfirmedFrees: Bool { !state.confirmedThrough.isEmpty }
     public var notice: String? { state.message }
+    /// A state save failed in this instance, so its memory may not match what is on disk. It refuses every check and
+    /// write until a fresh launch opens the coordinator again, as on `main`.
+    public var faulted: Bool { journalFault }
 
     public convenience init(archive: Archive, policy: PhoneStoragePolicy = .init(),
                             verifyAudio: @escaping (FlashPage) -> Bool, prepareBackup: @escaping () throws -> Void,
@@ -142,13 +155,44 @@ public final class StorageFreeingCoordinator {
         try Self.removePermit(in: directory)
     }
 
+    /// Fails closed for a caller that has an anomaly but no coordinator yet: unlinks the owner permit, so the next
+    /// coordinator opens unarmed and needs a new trial. It writes no review record; that evidence still needs a
+    /// coordinator. Nothing to do when storage freeing was never set up in this archive.
+    public nonisolated static func revokePermit(of archive: Archive) throws {
+        try revokePermit(in: archive.root)
+    }
+
+    /// The same, from the archive's root directory, so a caller can fail closed before the archive has opened (a cold
+    /// launch). A regular file is unlinked; any other entry under the permit's name is renamed aside, never deleted.
+    public nonisolated static func revokePermit(in archiveRoot: URL) throws {
+        let directory = archiveRoot.appending(path: "storage-freeing")
+        try LocalFiles.checkPath(directory)
+        guard try LocalFiles.exists(directory) else { return }
+        try removePermit(in: directory)
+    }
+
     private nonisolated static func removePermit(in directory: URL) throws {
         let permit = directory.appending(path: permitName)
-        if try LocalFiles.exists(permit) {
-            try LocalFiles.checkPath(permit)
-            guard try FileManager.default.attributesOfItem(atPath: permit.path)[.type] as? FileAttributeType == .typeRegular
-            else { throw StorageFreeingError.damagedJournal }
-            try FileManager.default.removeItem(at: permit)
+        try LocalFiles.checkPath(directory)
+        // One `lstat`: it does not follow a final symbolic link, and an entry already gone is the outcome wanted.
+        var info = stat()
+        if lstat(permit.path, &info) == 0 {
+            if info.st_mode & S_IFMT == S_IFREG {
+                // `unlink` removes only that one name: a directory swapped in after the check fails instead of being
+                // removed recursively, and a symlink is removed itself, never its target.
+                guard unlink(permit.path) == 0 || errno == ENOENT else {
+                    throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+                }
+            } else {
+                // Not a permit this app wrote (a directory, a symbolic link or anything else): set aside under a
+                // name no reader uses, in the same directory, so nothing in it is deleted and the name is free.
+                let aside = directory.appending(path: "\(permitName).quarantine-\(UUID().uuidString)")
+                guard rename(permit.path, aside.path) == 0 || errno == ENOENT else {
+                    throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+                }
+            }
+        } else if errno != ENOENT {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
         }
         try LocalFiles.syncDirectory(directory)
     }
@@ -185,6 +229,22 @@ public final class StorageFreeingCoordinator {
     /// on the reserved connection. Keep the reason after a restart.
     public func reportAnomaly(_ reason: String) throws {
         try lockForReview(StorageFreeingObservation(detail: reason))
+    }
+
+    /// The same for one durable incident that a caller may report again (a retry after its own journal write failed):
+    /// its review record is named by the incident, and a repeat report of an incident already recorded writes nothing.
+    /// Only while the lock is in force on disk: no state save has failed, no permit is on disk (the in-memory flag
+    /// alone is not enough, as a failed removal clears it), nothing is qualified, and any pending trial is inhibited.
+    /// Otherwise the lock is applied again in full.
+    public func reportAnomaly(_ reason: String, incident: UUID) throws {
+        let review = directory.appending(path: "review-\(incident.uuidString).json")
+        if !journalFault, !armed, try !LocalFiles.exists(armFile), state.qualified == nil,
+           state.pending == nil || state.inhibitedAttempt == state.pending?.id, case .valid(let record) = try receiptEntry(review) {
+            offered = nil
+            try syncReceipt(record)
+            return
+        }
+        try lockForReview(StorageFreeingObservation(detail: reason), review: review)
     }
 
     private struct StorageFreeingObservation: Error, CustomStringConvertible {
@@ -255,21 +315,136 @@ public final class StorageFreeingCoordinator {
         }
     }
 
-    private func lockForReview(_ error: Error) throws {
+    private func lockForReview(_ error: Error, review: URL? = nil) throws {
         offered = nil
         try revokePermit()
         var next = state
         next.qualified = nil
         next.inhibitedAttempt = state.pending?.id
-        next.message = "Storage freeing locked. Run the first storage-free trial again. \(error)"
+        next.message = "Storage freeing locked. Run the first storage-free trial again. \(Self.bounded(String(describing: error)))"
         try save(next)
         if let detail = next.message {
             notify(detail)
-            try local.writeOnce(JSONEncoder().encode(detail), to: directory.appending(path: "review-\(UUID().uuidString).json"))
+            try writeReview(JSONEncoder().encode(detail), to: review ?? directory.appending(path: "review-\(UUID().uuidString).json"))
         }
     }
 
-    public func perform(_ plan: Plan, readStatus: ReadStatus, write: Write, observeBatch: ObserveBatch) async throws {
+    /// A review record. Any other entry under its name (a directory, a FIFO, a symbolic link, dangling or not, or a
+    /// regular file whose bytes were read and are not a valid record, such as one truncated by a crash or one larger
+    /// than any record) is set aside first, keeping its contents. A valid record already there is this incident's from
+    /// an earlier attempt: it is kept and acknowledged once durable, after this attempt's revoke and save succeeded. A
+    /// record that cannot be read is never replaced: the error is thrown. The record is published here rather than
+    /// through the shared `writeOnce`, which reads an existing file by path: an entry that appears under its name meanwhile
+    /// is checked again, never opened by a blocking read. Recording bytes keep `writeOnce` unchanged.
+    private func writeReview(_ bytes: Data, to review: URL) throws {
+        // Fail closed: a record its own check would refuse is never published.
+        guard bytes.count <= Self.receiptLimit else { throw CoreError.limit }
+        for _ in 0..<2 {
+            switch try receiptEntry(review) {
+            case .valid(let record):
+                try syncReceipt(record)
+                return
+            case .invalid: try Self.setAside(review, in: directory)
+            case .absent: break
+            }
+            if try publishReceipt(bytes, to: review) { return }
+        }
+        throw CoreError.conflict
+    }
+
+    /// Creates the record exclusively, without following a link, then syncs it and its directory. False when an entry
+    /// appeared under its name first; that entry is never opened here.
+    private func publishReceipt(_ bytes: Data, to review: URL) throws -> Bool {
+        beforeReceiptPublish?(review)
+        let handle: FileHandle
+        do { handle = try local.create(review) }
+        catch let error as NSError where error.domain == NSPOSIXErrorDomain && error.code == Int(EEXIST) { return false }
+        defer { try? handle.close() }
+        try handle.write(contentsOf: bytes)
+        try LocalFiles.sync(handle)
+        try handle.close()
+        try LocalFiles.syncDirectory(directory)
+        return true
+    }
+
+    /// Tests only: runs just before a review record is created, where another entry can appear under its name.
+    var beforeReceiptPublish: ((URL) -> Void)?
+
+    private enum ReceiptEntry { case absent, valid(FileHandle), invalid }
+
+    /// Far above any record, which holds one short notice.
+    private nonisolated static let receiptLimit = 64 * 1024
+
+    /// A lock's detail is kept to this many Unicode scalars, so its encoded record (at most 6 bytes a scalar, for an
+    /// escaped control character) stays well within `receiptLimit`.
+    private static let detailLimit = 4096
+
+    private static func bounded(_ detail: String) -> String {
+        guard detail.unicodeScalars.count > detailLimit else { return detail }
+        var kept = String.UnicodeScalarView()
+        kept.append(contentsOf: detail.unicodeScalars.prefix(detailLimit))
+        return String(kept) + " … [detail truncated]"
+    }
+
+    /// What is under a review record's name. Only a regular file is read, without blocking or following a link, and at
+    /// most `receiptLimit` bytes of it; a valid record keeps the descriptor it was read through. A read error is
+    /// thrown, so an unreadable record is never taken for an invalid one.
+    private func receiptEntry(_ review: URL) throws -> ReceiptEntry {
+        try LocalFiles.checkPath(directory)
+        var info = stat()
+        guard lstat(review.path, &info) == 0 else {
+            guard errno == ENOENT else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
+            return .absent
+        }
+        // A file larger than any record is set aside by its size alone, unopened, so an unreadable one cannot block.
+        guard info.st_mode & S_IFMT == S_IFREG, info.st_size <= Self.receiptLimit,
+              case let (record, read)? = try Self.openRegularFile(review), let bytes = read,
+              let recorded = try? JSONDecoder().decode(String.self, from: bytes), !recorded.isEmpty else { return .invalid }
+        return .valid(record)
+    }
+
+    /// The file's descriptor and its bytes (nil when it is larger than `receiptLimit`), or nil when the entry is no
+    /// longer a regular file.
+    private nonisolated static func openRegularFile(_ url: URL) throws -> (FileHandle, Data?)? {
+        let fd = open(url.path, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC)
+        guard fd >= 0 else {
+            if errno == ELOOP { return nil }
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        var info = stat()
+        guard fstat(fd, &info) == 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
+        guard info.st_mode & S_IFMT == S_IFREG else { return nil }
+        guard info.st_size <= receiptLimit else { return (handle, nil) }
+        let bytes = try handle.read(upToCount: receiptLimit + 1) ?? Data()
+        return (handle, bytes.count > receiptLimit ? nil : bytes)
+    }
+
+    /// The earlier writer may have failed before syncing the record or its directory. The record is synced through the
+    /// descriptor it was validated through, never reopened by path.
+    private func syncReceipt(_ record: FileHandle) throws {
+        try LocalFiles.sync(record)
+        try LocalFiles.syncDirectory(directory)
+    }
+
+    /// Renames any entry aside in the same directory, keeping its contents, and syncs the directory. No entry is left
+    /// as it is.
+    private nonisolated static func setAside(_ entry: URL, in directory: URL) throws {
+        try LocalFiles.checkPath(directory)
+        var info = stat()
+        if lstat(entry.path, &info) == 0 {
+            let aside = directory.appending(path: "\(entry.lastPathComponent).quarantine-\(UUID().uuidString)")
+            guard rename(entry.path, aside.path) == 0 || errno == ENOENT else {
+                throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+            }
+            try LocalFiles.syncDirectory(directory)
+        } else if errno != ENOENT {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
+    }
+
+    public func perform(_ plan: Plan, readStatus: ReadStatus, eligible: Eligible = { _ in }, write: Write,
+                        observeBatch: ObserveBatch, confirm: Eligible = { _ in }) async throws {
         guard !busy, !journalFault, state.pending == nil, offered == plan.id else { throw StorageFreeingError.unavailable }
         busy = true
         defer { offered = nil; busy = false }
@@ -303,6 +478,8 @@ public final class StorageFreeingCoordinator {
             }
             try prepareBackup()
             try archive.requirePhoneArchiveHealthy()
+            // Before the intent: a refusal here submits nothing, so it must leave nothing to reconcile.
+            try eligible(latest)
             let before = latest.state
             let intent = Intent(id: plan.id, scope: latest.scope, connection: latest.connection,
                                 statusRequestID: latest.requestID, time: date(), oldest: before.oldest,
@@ -329,19 +506,20 @@ public final class StorageFreeingCoordinator {
             try lockForReview(error)
             throw error
         }
-        try await settle(readStatus: readStatus, observeBatch: observeBatch, reconnectAllowed: false)
+        try await settle(readStatus: readStatus, observeBatch: observeBatch, confirm: confirm, reconnectAllowed: false)
     }
 
     /// The relaunch path deliberately has no write capability.
-    public func reconcile(readStatus: ReadStatus, observeBatch: ObserveBatch) async throws {
+    public func reconcile(readStatus: ReadStatus, observeBatch: ObserveBatch, confirm: Eligible = { _ in }) async throws {
         guard !busy, !journalFault else { throw StorageFreeingError.busy }
         guard state.pending != nil else { return }
         busy = true
         defer { busy = false }
-        try await settle(readStatus: readStatus, observeBatch: observeBatch, reconnectAllowed: true)
+        try await settle(readStatus: readStatus, observeBatch: observeBatch, confirm: confirm, reconnectAllowed: true)
     }
 
-    private func settle(readStatus: ReadStatus, observeBatch: ObserveBatch, reconnectAllowed: Bool) async throws {
+    private func settle(readStatus: ReadStatus, observeBatch: ObserveBatch, confirm: Eligible,
+                        reconnectAllowed: Bool) async throws {
         guard let intent = state.pending else { throw StorageFreeingError.damagedJournal }
         let final = directory.appending(path: "\(intent.id.uuidString).json")
         if try LocalFiles.exists(final) {
@@ -397,6 +575,8 @@ public final class StorageFreeingCoordinator {
                 }
                 try archive.requirePhoneArchiveHealthy()
             }
+            // No suspension point from here to `finish`: the caller's refusal and the commit are one step.
+            try confirm(after)
             outcome = Outcome(intent: intent, confirmed: true, detail: "Confirmed at oldest \(s.oldest), free \(s.freePages).", time: date())
         } catch {
             let detail = "Storage freeing locked. Expected oldest \(intent.upTo + 1); observed \(after.state.oldest), free \(after.state.freePages), request \(after.requestID). \(error)"

@@ -11,6 +11,7 @@ final class KeeperFreeing {
     var needsReconciliation: Bool { core.needsReconciliation }
     var notice: String? { core.notice }
     var hasConfirmedFrees: Bool { core.hasConfirmedFrees }
+    var faulted: Bool { core.faulted }
 
     init(archive: Archive, verifyAudio: @escaping (FlashPage) -> Bool,
          prepareBackup: @escaping () throws -> Void, notify: @escaping (String) -> Void) throws {
@@ -27,29 +28,38 @@ final class KeeperFreeing {
         try core.setAutomatic(enabled, for: recorder?.uuidString, epoch: KeeperArchive.epoch)
     }
     func reportAnomaly(_ detail: String) throws { try core.reportAnomaly(detail) }
+    /// One durable incident, recorded once however often it is reported (Core's `reportAnomaly(_:incident:)`).
+    func reportAnomaly(_ detail: String, incident: UUID) throws { try core.reportAnomaly(detail, incident: incident) }
+    /// Without a coordinator: unlink the owner permit so no storage-free write can use it (Core's `revokePermit(of:)`).
+    static func revokePermit(of archive: Archive) throws { try StorageFreeingCoordinator.revokePermit(of: archive) }
+    /// The same before the archive has opened, from its root directory (Core's `revokePermit(in:)`).
+    static func revokePermit(in archiveRoot: URL) throws { try StorageFreeingCoordinator.revokePermit(in: archiveRoot) }
 
-    /// Even before qualification, a clean window starts the age of each verified phone copy.
+    /// Even before qualification, a clean window starts the age of each verified phone copy. `validate` runs again
+    /// with the fresh pre-write status before Core saves any intent, so a refusal leaves nothing pending; `confirm`
+    /// runs in the same step as Core's commit of a confirmed write or a passed trial.
     func afterSync(_ batch: StorageFreeingBatch, supervised: Bool, on link: KeeperFreeingConnection,
-                   validate: () throws -> Void, submitted: () -> Void,
+                   validate: () throws -> Void, confirm: () throws -> Void, submitted: () -> Void,
                    observe: @MainActor (StorageFreeingStatus) async throws -> StorageFreeingBatch) async throws -> Bool {
         guard let plan = try await core.planAfterSync(batch, supervisedTrial: supervised) else { return false }
         try validate()
         guard supervised || core.automaticEnabled(for: link.scope) else { throw CancellationError() }
-        try await core.perform(plan, readStatus: link.readStatus, write: { token, status in
+        try await core.perform(plan, readStatus: link.readStatus, eligible: { status in
             try validate()
             guard status.connection == link.generation, status.scope == link.scope,
                   supervised || (core.qualified(for: status.scope) && core.ownerWantsAutomatic) else {
                 throw StorageFreeingError.unavailable
             }
+        }, write: { token, _ in
             try link.write(token)
             submitted()
-        }, observeBatch: observe)
+        }, observeBatch: observe, confirm: { _ in try confirm() })
         return true
     }
 
-    func reconcile(on link: KeeperFreeingConnection,
+    func reconcile(on link: KeeperFreeingConnection, confirm: () throws -> Void,
                    observe: @MainActor (StorageFreeingStatus) async throws -> StorageFreeingBatch) async throws {
-        try await core.reconcile(readStatus: link.readStatus, observeBatch: observe)
+        try await core.reconcile(readStatus: link.readStatus, observeBatch: observe, confirm: { _ in try confirm() })
     }
 }
 

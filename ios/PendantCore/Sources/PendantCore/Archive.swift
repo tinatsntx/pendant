@@ -974,6 +974,17 @@ public final class Archive {
         catch CoreError.corruptLedger { recordFault(.integrity); throw CoreError.corruptLedger }
     }
 
+    /// Verify a local primary for early inspection without recording a fault or requesting an offloaded copy.
+    /// Confirmed ingestion handles either failure in arrival order.
+    public func inspectLocalPrimary(_ entry: LedgerEntry) throws -> Data {
+        try lock.withLock {
+            guard !closed, let ledger, try ledger.entry(entry.scope, entry.index) == entry else {
+                throw CoreError.storageFailure
+            }
+            return try readVerified(entry, in: root)
+        }
+    }
+
     private func readVerified(_ entry: LedgerEntry, in directory: URL, using reader: (any DurableFiles)? = nil) throws -> Data {
         let url = try rawURL(entry.rawPath, in: directory, scope: entry.scope, index: entry.index)
         if directory == root, try !LocalFiles.exists(url), try uploadedReceipt(entry) != nil {

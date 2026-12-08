@@ -190,4 +190,30 @@ public struct FragmentReassembler {
         groups.removeValue(forKey: fragment.index)
         return (0..<group.count).reduce(into: Data()) { $0.append(group.pieces[$1]!) }
     }
+
+    /// An unfinished multipart message. Structural only: no payload bytes, and nothing in it is parsed. An
+    /// unfinished message may hold any page, even a whole one, so a caller treats it as unexamined data.
+    public struct Unfinished: Equatable, Sendable {
+        public let index: UInt32
+        public let received: Int
+        public let count: Int
+        public let bytes: Int
+    }
+
+    /// Every group still waiting for pieces, without changing anything.
+    public var unfinished: [Unfinished] {
+        groups.keys.sorted().map { index -> Unfinished in
+            let group = groups[index]!
+            return Unfinished(index: index, received: group.pieces.count, count: group.count, bytes: group.size)
+        }
+    }
+
+    /// Drops every unfinished group, and forgets poisoned group IDs, exactly as a new reassembler would, and reports
+    /// each dropped group so the caller can treat it as unexamined data.
+    public mutating func discardUnfinished() -> [Unfinished] {
+        let report = unfinished
+        groups = [:]
+        poisoned = []
+        return report
+    }
 }

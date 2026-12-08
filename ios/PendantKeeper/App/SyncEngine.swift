@@ -110,6 +110,11 @@ final class SyncEngine {
     private(set) var diskFull = false
     private(set) var outstanding: [OutstandingWindow] = []
     private(set) var exporting = false
+    /// A stopped record found during an export: retired when the export ends, and no batch starts before then.
+    private var retirementWaitsForExport: Bool { exporting && journal.active?.batchMayBeActive == false }
+    /// The owner's Sync now, kept while a stopped record waits for the export to end. Spent only when its attempt
+    /// starts; dropped when the owner leaves Keeper, since nothing they asked for in the foreground starts later.
+    private var syncAfterExport = false
     private var archiveReady = false
     private var protectedDataAvailable: Bool
     private var lockedCaptureReady = false
@@ -126,6 +131,13 @@ final class SyncEngine {
     private var trialRecorder: UUID?
     private var batchProblem: String?
     private var suppressStorageWork = false
+    /// `storageAnomaly` already ran this attempt. Only this gates the one-shot anomaly reports; `suppressStorageWork`
+    /// (this attempt cannot be used for freeing) never silences them.
+    private var anomalyReported = false
+    /// This attempt's reassembler held a message that did not complete through the normal path: one discarded (at
+    /// START, at STOP, at the early-traffic limit, at the end of the attempt or by a closed link) or found still open
+    /// at a storage-freeing decision. Set together with a storage anomaly; every commit point refuses while it is set.
+    private var sawUnresolvedFragment = false
     private var foreground = false
     private var reconciliationRequested = false
     /// The owner asked for the pending storage request to be checked. A real fault's backoff does not hold that.
@@ -158,7 +170,8 @@ final class SyncEngine {
     /// Mirrors `diagnosticsStore.problem` on the main actor; updated when a background diagnostics write completes.
     private(set) var diagnosticsProblem: String?
     var canStartStorageTrial: Bool {
-        foreground && freeingAvailable && !storageTrialPassed && pendant != nil && !isBusy && !recoveryNeeded &&
+        foreground && freeingAvailable && !storageLockOutstanding && freeing?.faulted != true && !storageTrialPassed && pendant != nil &&
+            !isBusy && !recoveryNeeded &&
             !storagePending && !exporting && protectedDataAvailable && canSync
     }
     var onArchiveNeedsScheduling: (@MainActor (KeeperArchive) -> Void)?
@@ -181,6 +194,9 @@ final class SyncEngine {
     private var pendingWakes: Set<AutoSyncScheduler.Trigger> = []
     private var refreshCompletion: ((Bool) -> Void)?
     private let openArchive: (@Sendable (Bool) throws -> KeeperArchive)?
+    /// Removes the owner permit without an open archive or a coordinator (Core's `revokePermit(in:)`), so the
+    /// unverified-batch hold can fail closed on a cold launch. Without it, only an open archive can.
+    private let revokePermit: (@MainActor () throws -> Void)?
     private let work: any ArchiveWork
     private let background: (any KeeperBackgroundTask)?
     private var connection = UUID()
@@ -214,9 +230,73 @@ final class SyncEngine {
     /// STOP that ends a journaled Keeper batch, which this flag never counts or limits. A successful recovery
     /// therefore writes two STOPs in one attempt: the recovery STOP, then the batch's own STOP.
     private var downloadsOnStopUsed = false
-    /// The active batch's START write was submitted without error. Until then nothing that arrives is captured,
-    /// persisted as evidence or observed for storage freeing, including during a STOP that began before START.
-    private var startWritten = false
+    /// The batch of this attempt whose START the Pendant acknowledged, kept after its journal entry completes so the
+    /// storage-freeing session that follows it still counts as its traffic. Cleared when the attempt ends.
+    private var confirmedBatch: UUID?
+    /// The one rule for persisting anything that arrives on the radio: archiving or preserving pages, unverified
+    /// evidence, quiescent-delivery evidence, finishing the batch observation and opening a storage-freeing
+    /// reservation, and stop-status anomalies. True only when the current journaled batch's START write completed
+    /// successfully, as recorded durably on its journal entry, or, once that entry has completed, for the rest of the
+    /// same attempt. A cleanup connection for a batch whose START was never confirmed keeps refusing, and so does
+    /// everything before a batch: preflight, recovery from downloads left on, and a storage check with no batch.
+    private var mayPersistBatchTraffic: Bool {
+        if let record = journal.active { return record.startConfirmed == true }
+        return confirmedBatch != nil
+    }
+    /// START was submitted and its write response has not arrived. ATT lets notifications arrive before the response
+    /// (Core spec Vol 3 Part F §3.3.2), so they are held in `earlyTraffic` instead of being dropped or persisted.
+    private var startResponsePending = false
+    private struct EnvelopeEvidence {
+        let index: UInt32
+        let detail: String
+    }
+    private struct HeldTraffic {
+        let event: KeeperRadioEvent
+        var evidence: EnvelopeEvidence?
+    }
+    /// Messages received while `startResponsePending`, in arrival order, in memory only. After `confirmStart` has
+    /// journaled the confirmation they are replayed through `receive`. A write error, STOP, disconnect or the end of
+    /// the attempt discards them without capture.
+    private var earlyTraffic: [HeldTraffic] = []
+    private var earlyTrafficBytes = 0
+    /// True only while `confirmStart` replays `earlyTraffic`. Every held fragment error was already reported.
+    private var replayingHeldTraffic = false
+    /// The held messages examined on arrival (`examineEarly`) by the batch's rules, on a copy of the batch: among them,
+    /// two held copies of one page that differ.
+    private var earlyProbe: StorageFreeingBatch?
+    /// The confirmed batch whose hold this process may still release (`verifyHeld`): its START was confirmed while
+    /// messages were held or multipart messages were unfinished (`awaiting`, their group indices). The release is
+    /// queued behind the archive results once the replay is done and none of those messages is still unfinished, on
+    /// the connection that confirmed START. Any archive failure, skipped capture or link loss while the gate is set
+    /// marks it failed for good: the hold then stays and is settled as a lock. Only this process's own release can
+    /// be waited for.
+    private struct HoldRelease {
+        let id: UUID
+        let generation: UUID
+        let awaiting: Set<UInt32>
+        var failure: String?
+        var queued = false
+    }
+    private var holdRelease: HoldRelease?
+    /// A storage-freeing lock that neither reached the journal nor removed the permit: an anomaly found with no
+    /// coordinator, or a hold whose lock could not be written at launch. Until it is durable, no gate clears and no
+    /// record retires (`settleHold`). Its incident names it for the coordinator, which records it once.
+    private struct UnappliedLock { let reason: String; let incident: UUID }
+    private var unappliedStorageLock: UnappliedLock?
+    /// The stopped record could not be retired: syncing waits behind Retry, as it does for an unreadable journal.
+    private var retirementBlocked = false
+    /// Raw GATT notifications (`KeeperRadioEvent.notified`) while `startResponsePending`, counted before reassembly,
+    /// so fragments of messages that never complete count as well.
+    private var earlyNotifications = (count: 0, bytes: 0)
+    /// Memory limits, applied to the raw notifications and, separately, to the held messages. Together they bound what
+    /// is held unexamined, partial messages included, to about 1 MiB; 512 KiB is 1024 notifications of 512 bytes, just
+    /// under the ATT maximum. Not a timing guarantee: ATT bounds the write response only by its 30-second transaction
+    /// timeout. As an estimate, 1024 notifications last about a second at the fastest iOS link and several seconds at
+    /// ordinary intervals; the Pendant's real rate is unmeasured. Exceeding either stops the batch, unconfirmed, keeps
+    /// nothing, and disqualifies it from storage freeing; its pages stay on the Pendant for the next sync.
+    static let earlyTrafficLimit = (notifications: 1024, bytes: 512 << 10)
+    static let earlyTrafficOverflow = "The Pendant sent more than Keeper holds before it confirmed the download request. "
+        + "Nothing from this batch is kept and storage freeing will not use it. Tap Sync now to try again."
     /// The batch stopped because every required index arrived but some only as unverified evidence.
     /// A valid copy arriving before OFF supersedes that evidence when the sync finishes.
     private var stoppedForUnverified = false
@@ -224,6 +304,8 @@ final class SyncEngine {
     /// Every in-window index the Pendant delivered, including pages kept only as evidence.
     private var deliveredIndices = Set<UInt32>()
     private var afterDisconnect: (() -> Void)?
+    /// `afterDisconnect` is the automatic cleanup reconnect. `end` never replaces it.
+    private var cleanupScheduled = false
     private var automaticCleanupUsed = false
     private var launched = false
     private var archiveChanged = false
@@ -251,7 +333,8 @@ final class SyncEngine {
          work: any ArchiveWork = SerialArchiveWork(), protectedDataAvailable: Bool = true,
          openArchive: (@Sendable (Bool) throws -> KeeperArchive)? = nil, background: (any KeeperBackgroundTask)? = nil,
          scheduler: any SyncScheduler = TaskScheduler(), timing: Timing = Timing(), automation: AutoSyncScheduler? = nil,
-         diagnosticsWork: (any ArchiveWork)? = nil) {
+         diagnosticsWork: (any ArchiveWork)? = nil, revokePermit: (@MainActor () throws -> Void)? = nil) {
+        self.revokePermit = revokePermit
         self.automation = automation
         self.work = work
         self.protectedDataAvailable = protectedDataAvailable
@@ -289,22 +372,35 @@ final class SyncEngine {
     func reloadJournal() {
         guard phase == .idle else { return }
         do {
-            var journal = try store.load()
-            // Killed after a correlated OFF but before completion: the batch is known to be stopped.
-            if let record = journal.active, !record.batchMayBeActive {
-                try commit(outcome(for: record, result: .interrupted,
-                                   note: "The app stopped after the Pendant confirmed downloads were off."))
-                journal = store.journal
+            let loaded = try store.load()
+            // The unverified-batch hold, found by a new process: the deferred lock is written before anything else
+            // touches the record, so a later process death cannot skip it, then applied (or the permit revoked).
+            if let record = loaded.active, record.held, record.holdLocked != true {
+                let reason = Self.holdReason("found when the journal was loaded")
+                do { try store.lockHold(record.id, reason: reason) }
+                catch {
+                    // The journal was read; only this write failed (such as a full disk). The lock is kept in memory,
+                    // storage freeing stays blocked and `settleHold` keeps the gate until the lock can be saved. The
+                    // validated record still drives the cleanup STOP, as without a hold.
+                    // The record's own ID names the incident, so a lock found again at every Retry is recorded once.
+                    unappliedStorageLock = unappliedStorageLock ?? UnappliedLock(reason: reason, incident: record.id)
+                }
             }
-            journalProblem = nil
+            applyPendingStorageLock()
+            // Killed after a correlated OFF but before completion: the batch is known to be stopped. Until that
+            // record is retired nothing else runs: Retry stays, as for an unreadable journal. During an export it is
+            // retired when the export ends.
+            let retired = exporting || retireStoppedRecord()
+            let journal = store.journal
+            journalProblem = retired ? nil : Self.retirementProblem
             automation?.migrate(journal.history)
             pendant = journal.pendant
             lastOutcome = journal.history.last
             outstanding = journal.outstanding ?? []
             recoveryNeeded = journal.active?.batchMayBeActive == true
-            message = recoveryNeeded
+            message = journalProblem ?? (recoveryNeeded
                 ? "The last sync was interrupted. \(KeeperAppName.display) must first stop the Pendant’s download on a fresh connection."
-                : Self.idleHint
+                : Self.idleHint)
         } catch {
             journalProblem = "The sync journal could not be read. Unlock the iPhone and tap Retry. Syncing is blocked until then."
             message = journalProblem ?? ""
@@ -327,6 +423,8 @@ final class SyncEngine {
         if journalProblem != nil && protectedDataAvailable && automation?.state.enabled == true {
             automation?.alert(.recovery, active: true)
         }
+        // Retry after a retirement that failed when the export ended.
+        dispatchKeptTap()
         guard library == nil, !archiveOpening, let openArchive else { return }
         archiveOpening = true
         let available = protectedDataAvailable
@@ -379,6 +477,13 @@ final class SyncEngine {
         reloadJournal()
         if requestReconciliation() { return }
         guard journalProblem == nil else { return }
+        // A stopped record waits for the export to end before it is retired, and nothing syncs before then. The tap
+        // is kept: the export's end retires the record and starts one ordinary attempt for it.
+        if retirementWaitsForExport {
+            syncAfterExport = true
+            message = "Sync now will start when the export finishes."
+            return
+        }
         guard canSync else {
             message = libraryProblem ?? KeeperArchiveError.notIndexed.errorDescription ?? ""
             return
@@ -403,6 +508,11 @@ final class SyncEngine {
 
     func chooseDifferentPendant() {
         guard canSync, !recoveryNeeded, !storagePending else { return }
+        // A choice would connect and start a batch the waiting record still blocks.
+        if retirementWaitsForExport {
+            message = "Wait for the export to finish, then choose a Pendant."
+            return
+        }
         attempt = .manual
         purpose = .sync
         startChoosing()
@@ -479,7 +589,10 @@ final class SyncEngine {
         guard let trigger = AutoSyncScheduler.Trigger.allCases.first(where: { $0 != .interval && wakes.contains($0) })
                 ?? wakes.first else { return }
         if activeFreeingJobs > 0 || maintainingStorage { pendingWakes = wakes; return }
-        if storagePending, !recoveryNeeded {
+        if storagePending, !recoveryNeeded, reconciliationBlocked {
+            // The check waits for the pending lock; the request is kept and ordinary capture goes on below.
+            reconciliationRequested = true
+        } else if storagePending, !recoveryNeeded {
             // Reconciliation stays ahead of any sync. A wake with too little time to search keeps itself and the
             // reconciliation schedule, so the next wake with enough time, such as the recorder's return, checks.
             // Like a sync, an automatic check waits out the spacing and a real fault's backoff; the timer is set
@@ -563,7 +676,7 @@ final class SyncEngine {
         // A pending storage check waits for both its own spacing and a real fault's retry.
         let reconciliation = [nextReconciliation, backoffPending ? automation.state.retryAt : nil].compactMap { $0 }.max()
         guard id != nil, !isBusy, !recoveryNeeded, automaticArchiveReady, !diskFull,
-              let date = storagePending ? reconciliation : automation.nextExpected else { return }
+              let date = storagePending && !reconciliationBlocked ? reconciliation : automation.nextExpected else { return }
         // This timer only runs while iOS grants execution. BG refresh and BLE are independent wakes.
         autoTimer = scheduler.after(max(1, date.timeIntervalSince(now()))) { [weak self] in
             self?.wakeAutomatic(.interval)
@@ -707,6 +820,9 @@ final class SyncEngine {
             work.submit({ try library.export(documents: documents, staging: staging, extra: extra, complete: complete) }) { [weak self] result in
                 guard let self else { return }
                 self.exporting = false
+                // A stopped record found during the export is retired now.
+                if self.phase == .idle { _ = self.retireStoppedRecord() }
+                self.dispatchKeptTap()
                 self.startDueMaintenance()
                 // The export held the archive. Deferred wakes retry through `wake`. Otherwise a storage check
                 // queued meanwhile, such as the owner's Sync now, retries once here through the same gates and
@@ -848,10 +964,19 @@ final class SyncEngine {
                 self?.refreshFreeingState()
             }
             freeing = coordinator
+            // A lock deferred while no coordinator was installed is recorded before anything reads its state.
+            let applied = applyPendingStorageLock()
+            // A retirement that blocked syncing can now succeed; a launch it held back then continues.
+            let blocked = retirementBlocked
+            let retired = phase == .idle && !exporting ? retireStoppedRecord() : true
             refreshFreeingState()
-            storageFreeingNotice = coordinator.notice
-            if let notice = coordinator.notice, notice.contains("locked") { alertStorageFreeing(notice) }
+            // A failure notice from either step stays shown; the coordinator's own notice does not replace it.
+            if applied && retired {
+                storageFreeingNotice = coordinator.notice
+                if let notice = coordinator.notice, notice.contains("locked") { alertStorageFreeing(notice) }
+            }
             reconciliationRequested = coordinator.needsReconciliation
+            if blocked, retired, phase == .idle { launch() }
         } catch {
             storageFreeingNotice = "Storage freeing unavailable: \(error.localizedDescription)"
         }
@@ -876,6 +1001,8 @@ final class SyncEngine {
     }
 
     func startStorageTrial() {
+        // The reload retires a stopped record and applies its lock first, so a lock it finds blocks this trial.
+        reloadJournal()
         guard canStartStorageTrial, let id = pendant?.id else { return }
         trialRecorder = id
         syncNow()
@@ -884,7 +1011,16 @@ final class SyncEngine {
 
     func setStorageForeground(_ active: Bool) {
         foreground = active
+        if !active { syncAfterExport = false }
         if !active, trialRecorder != nil { suspendFreeing() }
+    }
+
+    /// The owner's tap kept during an export, once nothing holds it back. A failed retirement keeps it for Retry.
+    private func dispatchKeptTap() {
+        guard syncAfterExport, foreground, !exporting, phase == .idle else { return }
+        syncNow()
+        // Spent once the record it waited for is retired, whatever the attempt then did; kept only while that fails.
+        if journal.active?.batchMayBeActive != false { syncAfterExport = false }
     }
 
     private func suspendFreeing() {
@@ -900,9 +1036,17 @@ final class SyncEngine {
         guard storagePending, !recoveryNeeded else { return false }
         reconciliationRequested = true
         ownerRequestedReconciliation = true
+        // A pending storage-freeing lock blocks the check. The owner's request is kept for when the lock is recorded,
+        // and this Sync now is an ordinary capture, as when storage freeing is unavailable.
+        if reconciliationBlocked { return false }
         _ = beginReconciliationIfReady()
         return true
     }
+
+    /// No check can start: a storage-freeing lock is pending, or the coordinator's own state save failed. A faulted
+    /// coordinator refuses every check until a fresh launch opens it again, as on `main`; until then the request is
+    /// kept and syncing is an ordinary capture.
+    private var reconciliationBlocked: Bool { storageLockOutstanding || freeing?.faulted == true }
 
     private enum ReconciliationStart {
         case started
@@ -914,8 +1058,12 @@ final class SyncEngine {
     }
 
     private func beginReconciliationIfReady() -> ReconciliationStart {
-        guard phase == .idle, activeFreeingJobs == 0, !maintainingStorage, storagePending, freeingAvailable, !recoveryNeeded, journalProblem == nil, archiveReady,
-              protectedDataAvailable, !exporting, let scope = freeing?.pendingScope,
+        // Nothing is written while an export or maintenance holds the archive; each retries the request when it ends.
+        guard phase == .idle, activeFreeingJobs == 0, !maintainingStorage, !exporting else { return .unavailable }
+        // Retired before the checks below, as `begin` would: a lock its hold creates keeps the request waiting.
+        retireStoppedRecord()
+        guard storagePending, freeingAvailable, !reconciliationBlocked, !recoveryNeeded, journalProblem == nil, archiveReady,
+              protectedDataAvailable, let scope = freeing?.pendingScope,
               UUID(uuidString: scope.device) != nil else { return .unavailable }
         guard ownerRequestedReconciliation || !backoffPending else { return .unavailable }
         // The same minimum search window as an automatic sync, from a single reading. A search that expires
@@ -940,10 +1088,16 @@ final class SyncEngine {
         return link
     }
 
+    private func requireResolvedFragments(at decision: String) throws {
+        guard fragmentsResolved(at: decision) else {
+            throw StorageFreeingError.unexpectedDelivery(batchProblem ?? "Unfinished message at \(decision).")
+        }
+    }
+
     private func checkReservation(_ link: KeeperFreeingConnection, supervised: Bool = false) throws {
         try Task.checkCancellation()
         guard !maintainingStorage, reserved === link, link.generation == connection, target?.uuidString == link.scope.device,
-              !radioClosed, freeingAvailable, protectedDataAvailable, !suppressStorageWork,
+              !radioClosed, freeingAvailable, !storageLockOutstanding, protectedDataAvailable, !suppressStorageWork,
               !supervised || (foreground && trialRecorder == target) else { throw CancellationError() }
         if let error = link.failure { throw error }
     }
@@ -995,10 +1149,32 @@ final class SyncEngine {
     }
 
     private func storageAnomaly(_ detail: String) {
+        holdReleaseFailed(detail)
         batchProblem = detail
         suppressStorageWork = true
+        anomalyReported = true
         guard let freeing else {
-            if makeFreeing != nil { storageFreeingNotice = detail; alertStorageFreeing(detail) }
+            guard makeFreeing != nil else { return }
+            // No coordinator yet (or none on a locked launch): fail closed. The lock is deferred durably in the
+            // journal for the next coordinator to record, and the owner permit is revoked now.
+            // One incident for this anomaly, whichever write lands: a journal write that reached the disk and then
+            // failed its directory sync must not leave a second incident in memory.
+            let incident = UUID()
+            do {
+                try store.deferStorageLock(detail, incident: incident)
+                applyPendingStorageLock()
+            } catch {
+                // The journal write failed: the permit is still revoked now, on its own. If that fails too, the lock
+                // is kept in memory and nothing retires or clears a gate until it applies.
+                do { try revokeOwnerPermit() }
+                catch { unappliedStorageLock = UnappliedLock(reason: detail, incident: incident) }
+                let notice = "Storage freeing locked: \(detail) (\(error))"
+                storageFreeingNotice = notice
+                alertStorageFreeing(notice)
+                return
+            }
+            storageFreeingNotice = detail
+            alertStorageFreeing(detail)
             return
         }
         do { try freeing.reportAnomaly(detail) }
@@ -1009,6 +1185,130 @@ final class SyncEngine {
         }
         refreshFreeingState()
     }
+
+    /// The unverified-batch hold (docs/keeper-downloads-on-recovery.md). A record still held when it is found by a new
+    /// process, cleared by OFF (unless this process's own clean replay is queued for release) or retired, locks storage
+    /// freeing: the deferred lock and the record's mark in one journal write. Only then may the gate clear or the record
+    /// retire. Only the gate clear may wait for this process's pending release: retirement never does.
+    /// The gate guards capture and ACK; the lock guards storage freeing. So the gate needs the lock to be durable, not
+    /// applied: a lock that reached neither the journal, a coordinator nor the permit is made durable first, and this
+    /// throws, leaving the gate and the record as they are, only when that or the hold's write fails. Applying the lock
+    /// (the coordinator's record or the permit's removal) may fail without holding the gate: the lock then stays
+    /// pending, and storage freeing blocked, until a coordinator records it.
+    private func settleHold(_ record: SyncRecord, _ event: String, releaseQueued: Bool = false) throws {
+        try persistUnappliedStorageLock()
+        // Only a release already queued behind its archive work may be waited for; one still awaiting a message is not.
+        let releasing = holdRelease.map { $0.id == record.id && $0.queued && $0.failure == nil } ?? false
+        if record.held, !(releaseQueued && releasing), record.holdLocked != true {
+            try store.lockHold(record.id, reason: Self.holdReason(event))
+            suppressStorageWork = true
+            sawUnresolvedFragment = true
+        }
+        applyPendingStorageLock()
+    }
+
+    /// A storage-freeing lock is waiting: in the journal for a coordinator to record, or only in memory. Nothing frees
+    /// storage until it is recorded.
+    private var storageLockOutstanding: Bool { journal.storageLockIsPending || unappliedStorageLock != nil }
+
+    /// A lock kept only in memory is made durable: recorded by a coordinator, written to the journal or, failing both,
+    /// the owner permit removed. Throws, keeping it in memory, when none of these worked.
+    private func persistUnappliedStorageLock() throws {
+        guard let lock = unappliedStorageLock else { return }
+        if let freeing, (try? freeing.reportAnomaly(lock.reason, incident: lock.incident)) != nil {
+            refreshFreeingState()
+        } else {
+            do { try store.deferStorageLock(lock.reason, incident: lock.incident) } catch { try revokeOwnerPermit() }
+        }
+        unappliedStorageLock = nil
+    }
+
+    static func holdReason(_ event: String) -> String {
+        "A batch was never verified (\(event)): anything it received before its START was confirmed may have been lost unexamined."
+    }
+
+    /// The journal's deferred storage-freeing lock is enforced when a coordinator has recorded it (it is then removed)
+    /// or, with no coordinator, when the owner permit is gone (it is kept for the coordinator installed next). Throws
+    /// when neither happened; the lock then stays pending. A lock kept only in memory is made durable first.
+    /// The coordinator records the lock under its journal incident, once: if removing it from the journal then fails,
+    /// that removal is what a retry repeats, and the failure is reported like any other journal write's.
+    private func enforcePendingStorageLock() throws {
+        try persistUnappliedStorageLock()
+        // Either field: a damaged journal may keep the incident without its reason.
+        guard journal.storageLockIsPending else { return }
+        let reason = journal.storageLockPending ?? SyncJournal.incompleteLockReason
+        var unrecorded: Error?
+        if let freeing {
+            do { try freeing.reportAnomaly(reason, incident: store.storageLockIncidentForReport()) } catch { unrecorded = error }
+            refreshFreeingState()
+            if unrecorded == nil {
+                do { try store.clearStorageLock() } catch { throw JournalUpdateFailed(underlying: error) }
+                // A retry that only cleared the journal replaces the earlier failure notice with the lock's own.
+                storageFreeingNotice = freeing.notice
+                return
+            }
+            // Kept for a later report; the permit itself must still go.
+        }
+        try revokeOwnerPermit()
+        // The permit is gone, but the coordinator has not recorded the lock: still reported as not applied.
+        if let unrecorded { throw unrecorded }
+        if makeFreeing != nil, freeing == nil { storageFreeingNotice = reason }
+    }
+
+    private struct JournalUpdateFailed: Error, CustomStringConvertible {
+        let underlying: Error
+        var description: String { "recorded, but the sync journal could not be updated: \(underlying)" }
+    }
+
+    /// Removes the owner permit without a coordinator: through the injected revoker, which needs no open archive, or
+    /// the open archive. Throws when neither is available or the removal failed.
+    private func revokeOwnerPermit() throws {
+        if let revokePermit { try revokePermit() }
+        else if let library { try KeeperFreeing.revokePermit(of: library.archive) }
+        else { throw StorageFreeingError.unavailable }
+    }
+
+    @discardableResult
+    private func applyPendingStorageLock() -> Bool {
+        do {
+            try enforcePendingStorageLock()
+            return true
+        } catch {
+            let notice = "Storage freeing is locked, but the lock could not be applied yet (\(error)). \(KeeperAppName.display) will retry."
+            storageFreeingNotice = notice
+            alertStorageFreeing(notice)
+            return false
+        }
+    }
+
+    /// A record whose batch was confirmed off but not yet retired: the process ended first, or its hold's lock could
+    /// not be saved yet. Retired only through `commit`, which settles the hold first; retried at launch, when a
+    /// coordinator is installed and before every attempt, so it never blocks syncing for good.
+    @discardableResult
+    private func retireStoppedRecord() -> Bool {
+        guard let record = journal.active, !record.batchMayBeActive else { return true }
+        do {
+            try commit(outcome(for: record, result: .interrupted,
+                               note: "The app stopped after the Pendant confirmed downloads were off."))
+            lastOutcome = journal.history.last
+            outstanding = journal.outstanding ?? []
+            if retirementBlocked {
+                retirementBlocked = false
+                if journalProblem == Self.retirementProblem { journalProblem = nil; message = Self.idleHint }
+            }
+            return true
+        } catch {
+            let notice = "The last sync could not be closed yet (\(error)). \(KeeperAppName.display) will retry before the next sync."
+            storageFreeingNotice = notice
+            alertStorageFreeing(notice)
+            retirementBlocked = true
+            journalProblem = Self.retirementProblem
+            message = Self.retirementProblem
+            return false
+        }
+    }
+
+    static let retirementProblem = "The last sync could not be closed. Unlock the iPhone and tap Retry. Syncing is blocked until then."
 
     /// Presentation only: the notice is already saved and shown in Archive → Pendant storage. While freeing
     /// is not in use the alert is replaced by a quiet Diagnostics entry. No freeing or ACK gate reads this.
@@ -1067,7 +1367,7 @@ final class SyncEngine {
             + "reported session \(session.map(String.init) ?? "?"), reserved session \(link.scope.session)."
         storageAnomaly(detail)
         link.invalidate(StorageFreeingError.unexpectedDelivery(detail))
-        preserveUnexpected(data, index: index ?? 0, detail: detail)
+        if mayPersistBatchTraffic { preserveUnexpected(data, index: index ?? 0, detail: detail) }
         return true
     }
 
@@ -1084,8 +1384,13 @@ final class SyncEngine {
     /// An automatic sync passes the grant its wake was checked against. A second reading could fall below the
     /// reserve and expire the attempt before any search, after its wake was spent.
     private func begin(_ next: Purpose, grant: BackgroundGrant? = nil) {
+        // No discovery, sync or reconciliation while a stopped record cannot be retired.
+        guard retireStoppedRecord() else { abandonAttemptBeforeDiscovery(); return }
+        holdRelease = nil
         purpose = next
         suppressStorageWork = false
+        anomalyReported = false
+        sawUnresolvedFragment = false
         batchProblem = nil
         progress = next == .sync ? nil : progress
         let wanted: UUID?
@@ -1121,6 +1426,21 @@ final class SyncEngine {
         // Bluetooth that is already off or unauthorized is the owner's problem, not the recorder's range.
         if let problem = radio.unavailable { fail(problem); return }
         find(previous: wanted)
+    }
+
+    /// An attempt that cannot start because the stopped record cannot be retired: no search. The background time and
+    /// the refresh are given back as a failure (an automatic attempt backs off), and Retry stays shown.
+    private func abandonAttemptBeforeDiscovery() {
+        cancelTimer()
+        backgroundDeadline?.cancel()
+        backgroundDeadline = nil
+        background?.end()
+        if let automation, attempt == .automatic, !waitForUnlock, automation.state.enabled { automation.failed(now: now()) }
+        attempt = nil
+        completeRefresh(false)
+        message = journalProblem ?? Self.retirementProblem
+        configureAutomation()
+        refreshSummary()
     }
 
     private func startChoosing() {
@@ -1171,35 +1491,85 @@ final class SyncEngine {
         fail(reason)
     }
 
-    private func receive(_ event: KeeperRadioEvent) {
+    private func receive(_ event: KeeperRadioEvent, heldEvidence: EnvelopeEvidence? = nil) {
         guard phase != .idle else { return }
+        let releasing = holdRelease != nil && !replayingHeldTraffic
+        if releasing, case .disconnected = event {
+            holdReleaseFailed("the link closed before the batch was confirmed off", onlyWhileGated: true)
+        }
+        // After the message is handled, so its archive work is queued ahead of the release.
+        defer { if releasing { queueHoldRelease() } }
+        if case let .notified(size) = event {
+            if startResponsePending, phase == .receiving, countEarlyNotification(size) {
+                // The overflow consumed this notification: neither its message nor its error is delivered, so it
+                // cannot interrupt the STOP the overflow just sent.
+                radio.consumeCurrentNotification()
+            }
+            return
+        }
+        if startResponsePending, phase == .receiving {
+            switch event {
+            case let .invalidPayload(bytes, detail):
+                // Reported now, as live traffic is; only its evidence and the attempt's failure wait for the START
+                // response, so nothing is persisted before then.
+                sawUnresolvedFragment = true
+                storageAnomaly(detail)
+                holdEarly(event, size: bytes.count)
+                return
+            case let .payload(bytes):
+                holdEarly(event, size: bytes.count)
+                // Examined now, as `main` examines every delivery on arrival; only persisting waits.
+                if startResponsePending, let heldIndex = earlyTraffic.indices.last {
+                    examineEarly(bytes, heldAt: heldIndex)
+                }
+                return
+            default: break
+            }
+        }
         if case let .invalidPayload(bytes, detail) = event {
-            // Recovery from downloads left on is decided first: no Keeper batch is journaled, so nothing arriving is
-            // evidence. Only a structural diagnostic is kept, never the fragment's bytes, and no evidence is written.
-            // The storage-freeing anomaly report below is unchanged.
+            // Evidence only under `mayPersistBatchTraffic`, which is false during recovery from downloads left on;
+            // recovery keeps only a structural diagnostic, never the fragment's bytes. The storage-freeing anomaly
+            // report below is unchanged.
             let recovering = downloadsOnRecovery != nil
             if recovering { noteRecoveryFragment(bytes, detail: detail) }
-            storageAnomaly(detail)
+            // A fragment the reassembler refused, or a group it dropped itself on a conflicting piece, was never
+            // examined: the fragment rule applies.
+            sawUnresolvedFragment = true
+            // A held error was reported when it arrived; its replay keeps only the evidence and the failure.
+            if !replayingHeldTraffic { storageAnomaly(detail) }
             reserved?.invalidate(StorageFreeingError.unexpectedDelivery(detail))
-            if !recovering, batch == nil || startWritten { preserveUnexpected(bytes, index: 0, detail: detail) }
+            if mayPersistBatchTraffic { preserveUnexpected(bytes, index: 0, detail: detail) }
             if endingBatch == nil { fail(detail) }
             return
         }
         if case let .payload(data) = event {
-            if batch != nil, startWritten {
+            if batch != nil, mayPersistBatchTraffic {
                 let rejected = batch?.rejection
                 batch?.receive(data)
                 if rejected == nil, let reason = batch?.rejection {
-                    storageAnomaly(reason)
-                    if freeing == nil, makeFreeing != nil { preserveUnexpected(data, index: 0, detail: reason) }
+                    // A held message's rejection was reported when it arrived (`examineEarly`).
+                    if !(replayingHeldTraffic && anomalyReported) { storageAnomaly(reason) }
+                    if heldEvidence == nil, freeing == nil, makeFreeing != nil {
+                        preserveUnexpected(data, index: 0, detail: reason)
+                    }
                 }
-                if !suppressStorageWork, let window = progress?.window,
+                if let heldEvidence {
+                    // The evidence decision belongs to arrival. A coordinator installed while START was pending
+                    // can apply the lock, but it has never seen the original envelope.
+                    preserveUnexpected(data, index: heldEvidence.index, detail: heldEvidence.detail)
+                } else if !anomalyReported, let window = progress?.window,
                    let outside = FlashPage.storageBufferPrefix(in: data).buffers.lazy.compactMap({ try? FlashPage.trialIndex(of: $0) })
-                       .first(where: { $0 < window.oldest || (reserved?.observing == true && $0 > window.newest) }) {
+                       .first(where: { isOutside($0, window) }) {
                     let reason = "Page \(outside) outside \(window.oldest)–\(window.newest), session \(window.session), on \(target?.uuidString ?? "?")."
                     storageAnomaly(reason)
                     if freeing == nil, makeFreeing != nil { preserveUnexpected(data, index: outside, detail: reason) }
                 }
+            } else if batch != nil, phase == .stopping, !sawUnresolvedFragment,
+                      !(StorageFreeingStatus.isControlEnvelope(data) && stopStatusRequest.map({
+                          (try? TrialStorageSnapshot.confirmsBatchStopped(data, requestID: $0)) == true }) == true) {
+                // An unconfirmed batch already locked at STOP; this only backs that up. The correlated, control-only OFF
+                // reply the STOP asked for is exempt, so a START that was never submitted does not lock.
+                unresolvedTraffic("Traffic after STOP of a batch whose START was never confirmed")
             } else if phase == .freeing, let reserved, quiescentDelivery(data, on: reserved) { return }
         }
         if endingBatch != nil {
@@ -1218,7 +1588,7 @@ final class SyncEngine {
         }
         do {
             switch event {
-            case .invalidPayload: break // Preserved before the phase-specific routing.
+            case .invalidPayload, .notified: break // Handled before the phase-specific routing.
             case let .found(id, name):
                 if phase == .choosing { candidates[id] = name }
                 else if phase == .finding, id == target { connect() }
@@ -1235,7 +1605,9 @@ final class SyncEngine {
                     }
                     let link = reserve(scope)
                     runFreeing(link) {
-                        try await freeing.reconcile(on: link, observe: { after in
+                        try await freeing.reconcile(on: link, confirm: {
+                            try self.requireResolvedFragments(at: "the pending write's settlement")
+                        }, observe: { after in
                             try await self.observeFollowingBatch(after, on: link)
                         })
                     }
@@ -1277,6 +1649,7 @@ final class SyncEngine {
                 }
             case let .statusWritten(id): reserved?.didWriteStatus(id)
             case .storageFreeWritten: reserved?.didWriteStorageFree()
+            case .wrote(.startBatch): confirmStart()
             case let .wrote(command):
                 if (phase == .stopping || phase == .stoppingInterrupted), purpose != .freshStatus, command == .stopBatch, stopStatusRequest == nil {
                     stopStatusRequest = try send(.status)
@@ -1447,17 +1820,19 @@ final class SyncEngine {
         guard let library else { throw KeeperArchiveError.notIndexed }
         try library.writeProvenanceMark(of: record.id, device: target)
         try store.begin(record)
-        startWritten = false
-        if downloadsOnRecovery == .offConfirmed {
-            // Recovery exclusion ends here: after archive readiness and the durable journal entry, with no radio event
-            // possible before START. Every exit from here on, including a stop before START is written, has a
-            // journaled batch, an empty reassembler and no recovery state, so no earlier fragment can complete a
-            // later message and an invalid fragment is classified as the batch's.
-            radio.discardPartialMessages()
-            downloadsOnRecovery = nil
-        }
+        // A new batch, such as a storage-freeing follow-up, is unconfirmed until its own START is acknowledged.
+        confirmedBatch = nil
+        // Every batch, including a storage-freeing follow-up: no fragment received before START can complete a later
+        // message. No radio event can arrive between here and the START write below, so this is immediately before
+        // it, and it also covers every exit before START. Fragments that begin after START are reassembled normally.
+        let dropped = radio.discardPartialMessages()
+        // Recovery exclusion ends here, after archive readiness and the durable journal entry. An invalid fragment
+        // from now on is the batch's.
+        if downloadsOnRecovery == .offConfirmed { downloadsOnRecovery = nil }
         batchProblem = nil
         batch = StorageFreeingBatch(scope: scope, connection: connection, startingAt: state)
+        abandonUnconfirmedStart("left from an earlier batch")
+        unresolvedFragments(dropped, "dropped unexamined at this batch's START")
         recoveryNeeded = true
         receivedIndices = []
         deliveredIndices = []
@@ -1473,16 +1848,242 @@ final class SyncEngine {
             background?.begin { [weak self] in self?.backgroundTimeExpiring() }
         }
         if let remaining = background?.remainingBackgroundTime { sceneBackgroundTimeChanged(remaining: remaining) }
-        guard phase == .receiving else { return }
-        try send(.startBatch)
-        // Capture, evidence and storage-freeing observation begin only once START was submitted.
-        startWritten = true
+        guard phase == .receiving else {
+            // Stopped (background time ran out) before the START write: nothing was submitted, so release the hold,
+            // unless an anomaly is already known.
+            releaseUnsubmittedHold(record.id)
+            return
+        }
+        // Nothing is persisted until the Pendant acknowledges this write (`confirmStart`); what arrives before then is
+        // held in `earlyTraffic`.
+        do { try send(.startBatch) } catch {
+            // The write threw, so no START was submitted and nothing can arrive for this batch: release its hold. A
+            // process death before this keeps the hold, which locks.
+            releaseUnsubmittedHold(record.id)
+            throw error
+        }
+        startResponsePending = true
+    }
+
+    /// The rule every delivered page gets: below the batch window, or above it during a follow-up observation.
+    private func isOutside(_ index: UInt32, _ window: SyncWindow) -> Bool {
+        index < window.oldest || (reserved?.observing == true && index > window.newest)
+    }
+
+    /// The fragment rule (docs/keeper-downloads-on-recovery.md, "Unresolved fragments"). A message the reassembler held
+    /// that did not complete through the normal path was never examined, and it may hold any page, even a whole
+    /// conflicting one or a redelivery of freed pages. Nothing in it is parsed: it is a storage anomaly, which locks
+    /// storage freeing until a new trial. The report is never skipped because this attempt is already disqualified or
+    /// an anomaly was already reported; locking again is harmless.
+    private func unresolvedFragments(_ messages: [FragmentReassembler.Unfinished], _ event: String) {
+        guard !messages.isEmpty else { return }
+        let bytes = messages.reduce(0) { $0 + $1.bytes }
+        unresolvedTraffic("\(messages.count) unfinished message(s) (\(bytes) bytes) \(event)")
+    }
+
+    /// The same rule for anything else that reached Keeper and was never examined: early traffic an unconfirmed batch
+    /// abandons (held messages and held fragment errors, among them a group the reassembler dropped itself on a
+    /// conflicting piece), and the notification an overflow consumes.
+    private func unresolvedTraffic(_ detail: String) {
+        sawUnresolvedFragment = true
+        storageAnomaly("\(detail) on \(target?.uuidString ?? "?").")
+    }
+
+    /// The structural rule: a START that was submitted but never confirmed is a storage anomaly, whatever the buffers
+    /// held. The Pendant may have sent, and Keeper may have completed and discarded, any page before the batch was
+    /// abandoned, even with nothing held or open now. Every exit of an unconfirmed batch comes here: STOP (cancel, a
+    /// timeout, background expiry, a START write error) and the end of the attempt (a disconnect). OFF still completes
+    /// normally. The overflow reports its own drop first and leaves nothing pending.
+    private func abandonUnconfirmedStart(_ event: String) {
+        guard startResponsePending else { return }
+        let held = (count: earlyTraffic.count, bytes: earlyTrafficBytes)
+        discardEarlyTraffic()
+        unresolvedTraffic("START never confirmed; \(held.count) held message(s) or fragment error(s) (\(held.bytes) bytes) \(event)")
+    }
+
+    /// Every storage-freeing commit point calls this in the same synchronous step as its commit: accepting the stopped
+    /// observation at stop status, the trial pass and the record of a confirmed write (Core's `confirm`), and the
+    /// storage-free write before Core saves its intent (Core's `eligible`).
+    private func fragmentsResolved(at decision: String) -> Bool {
+        unresolvedFragments(radio.unfinishedMessages, "still open at \(decision)")
+        return !sawUnresolvedFragment
+    }
+
+    /// True when this notification overflowed the limits.
+    private func countEarlyNotification(_ size: Int) -> Bool {
+        earlyNotifications.count += 1
+        earlyNotifications.bytes += size
+        guard earlyNotifications.count > Self.earlyTrafficLimit.notifications
+                || earlyNotifications.bytes > Self.earlyTrafficLimit.bytes else { return false }
+        overflowEarlyTraffic()
+        return true
+    }
+
+    private func holdEarly(_ event: KeeperRadioEvent, size: Int) {
+        earlyTraffic.append(HeldTraffic(event: event))
+        earlyTrafficBytes += size
+        if earlyTraffic.count > Self.earlyTrafficLimit.notifications || earlyTrafficBytes > Self.earlyTrafficLimit.bytes {
+            overflowEarlyTraffic()
+        }
+    }
+
+    /// Never dropped silently: the partial messages, the held ones and the crossing notification are dropped unexamined,
+    /// which is a storage anomaly; the batch stops unconfirmed, keeps nothing, and is not used for storage freeing.
+    /// Nothing is lost: the pages stay on the Pendant.
+    private func overflowEarlyTraffic() {
+        let open = radio.discardPartialMessages()
+        let held = earlyTraffic.count
+        discardEarlyTraffic()
+        unresolvedTraffic("\(open.count) unfinished message(s), \(held) held message(s) or fragment error(s) and the "
+                          + "crossing notification dropped at the early-traffic limit")
+        batchProblem = Self.earlyTrafficOverflow
+        suppressStorageWork = true
+        stopBatch(reason: Self.earlyTrafficOverflow)
+    }
+
+    private func discardEarlyTraffic() {
+        startResponsePending = false
+        earlyTraffic = []
+        earlyTrafficBytes = 0
+        earlyNotifications = (0, 0)
+        earlyProbe = nil
+    }
+
+    /// A message held before its START is confirmed is not persisted until then, but it is examined on arrival, exactly
+    /// where `main` examines every delivery: the batch's rejection rule (on a copy of the batch, so the replay still
+    /// receives it), the batch window, and the archive (read only, on the archive queue, as a capture would be).
+    /// A detected anomaly revokes the permit on disk immediately. While an archive comparison is still queued,
+    /// the journal hold keeps the batch unverified.
+    private func examineEarly(_ data: Data, heldAt heldIndex: Int) {
+        let recorder = target?.uuidString ?? "?"
+        if earlyProbe == nil { earlyProbe = batch }
+        if earlyProbe != nil {
+            let rejected = earlyProbe?.rejection
+            earlyProbe?.receive(data)
+            if rejected == nil, let reason = earlyProbe?.rejection {
+                reportHeldAnomaly(reason, evidenceIndex: 0, heldAt: heldIndex)
+            }
+        }
+        let buffers = FlashPage.storageBufferPrefix(in: data).buffers
+        if !anomalyReported, let window = progress?.window,
+           let outside = buffers.lazy.compactMap({ try? FlashPage.trialIndex(of: $0) }).first(where: { isOutside($0, window) }) {
+            let detail = "Page \(outside) outside \(window.oldest)–\(window.newest), session \(window.session), on \(recorder)."
+            reportHeldAnomaly(detail, evidenceIndex: outside, heldAt: heldIndex)
+        }
+        guard let library, let record = journal.active, let device = record.peripheral else { return }
+        work.submit({ buffers.lazy.compactMap { library.examine($0, device: device) }.first }) { [weak self] result in
+            guard let self, self.journal.active?.id == record.id, !self.anomalyReported, case let .success(found?) = result else { return }
+            switch found {
+            case let .conflict(index): self.storageAnomaly("Conflicting archived bytes for page \(index) on \(recorder).")
+            case let .unverified(index): self.storageAnomaly("Unverified page \(index.map(String.init) ?? "?") on \(recorder).")
+            default: break
+            }
+        }
+    }
+
+    private func reportHeldAnomaly(_ detail: String, evidenceIndex: UInt32, heldAt heldIndex: Int) {
+        if freeing == nil, makeFreeing != nil {
+            earlyTraffic[heldIndex].evidence = EnvelopeEvidence(index: evidenceIndex, detail: detail)
+        }
+        storageAnomaly(detail)
+    }
+
+    /// The GATT write response for START succeeded. A write error arrives as `.failed` instead and leaves the batch
+    /// unconfirmed.
+    private func confirmStart() {
+        // A response after STOP, a write error or a disconnect confirms nothing: that batch was only cleanup.
+        guard startResponsePending, phase == .receiving, batch != nil, let record = journal.active,
+              record.batchMayBeActive, record.startConfirmed != true else { return }
+        do {
+            // With nothing held and no message unfinished, the hold is released in the same write.
+            let unfinished = Set(radio.unfinishedMessages.map(\.index))
+            let anomalous = anomalyReported || sawUnresolvedFragment
+            let clean = earlyTraffic.isEmpty && unfinished.isEmpty && !anomalous
+            try store.confirmStart(record.id, verified: clean)
+            confirmedBatch = record.id
+            if !clean {
+                holdRelease = HoldRelease(id: record.id, generation: connection, awaiting: unfinished,
+                                          failure: anomalous ? batchProblem ?? "an anomaly before confirmation" : nil)
+            }
+        } catch {
+            fail("The sync record could not be saved (\(error)). Nothing from this batch is kept.")
+            return
+        }
+        // Durable first, then everything held, in arrival order, through the live path: observation, conflict
+        // detection, batch receive and capture. Each item is delivered only while this confirmed batch is still
+        // receiving, or stopping, on this connection, exactly as live trailing traffic would be. Once a disconnect
+        // begins or the batch ends, the rest is dropped.
+        let id = record.id, generation = connection
+        let held = earlyTraffic
+        discardEarlyTraffic()
+        var replayedAll = true
+        for (replayed, traffic) in held.enumerated() {
+            guard connection == generation, confirmedBatch == id, journal.active?.id == id,
+                  phase == .receiving || phase == .stopping else {
+                unresolvedTraffic("\(held.count - replayed) held message(s) or fragment error(s) dropped unreplayed")
+                replayedAll = false
+                break
+            }
+            replayingHeldTraffic = true
+            receive(traffic.event, heldEvidence: traffic.evidence)
+            replayingHeldTraffic = false
+        }
+        // The hold stays until the replayed messages' archive results are durable: archive work runs in order, so this
+        // runs after all of them.
+        if !replayedAll { holdReleaseFailed("held messages were dropped unreplayed") }
+        queueHoldRelease()
+    }
+
+    /// A START that was never submitted: its hold is released, unless an anomaly is already known in this attempt.
+    private func releaseUnsubmittedHold(_ id: UUID) {
+        guard !anomalyReported, !sawUnresolvedFragment else { return }
+        try? store.releaseHold(id)
+    }
+
+    /// The release is queued once: when no message unfinished at confirmation is still unfinished (each completed or
+    /// was reported dropped), on the connection that confirmed START, behind every archive operation submitted so
+    /// far (archive work runs in order).
+    private func queueHoldRelease() {
+        guard var release = holdRelease, !release.queued, release.failure == nil,
+              !anomalyReported, !sawUnresolvedFragment, phase == .receiving || phase == .stopping else { return }
+        guard connection == release.generation,
+              !radio.unfinishedMessages.contains(where: { release.awaiting.contains($0.index) }) else { return }
+        release.queued = true
+        holdRelease = release
+        let id = release.id
+        work.submit({}) { [weak self] _ in self?.verifyHeld(id) }
+    }
+
+    /// Marks the pending release failed for good: the hold then stays and is settled as a lock. A lost link or an
+    /// ended attempt counts only while the batch's gate is set; an archive failure or an anomaly always counts.
+    private func holdReleaseFailed(_ reason: String, onlyWhileGated: Bool = false) {
+        guard var release = holdRelease, release.failure == nil else { return }
+        if onlyWhileGated {
+            guard let record = journal.active, record.id == release.id, record.batchMayBeActive else { return }
+        }
+        release.failure = reason
+        holdRelease = release
+    }
+
+    /// Releases the hold only if every held, replayed or completed early message reached the archive and its result is
+    /// durable, on the same connection, with no failure or anomaly since.
+    private func verifyHeld(_ id: UUID) {
+        guard let release = holdRelease, release.id == id else { return }
+        holdRelease = nil
+        // The connection that confirmed START, unless that batch was already confirmed off: its link may then close.
+        guard release.failure == nil, let record = journal.active, record.id == id,
+              connection == release.generation || !record.batchMayBeActive,
+              record.held, !anomalyReported, !sawUnresolvedFragment else { return }
+        try? store.releaseHold(id)
     }
 
     private func capture(_ data: Data) {
-        guard startWritten, let library, let record = journal.active, progress != nil else { return }
         let parsed = FlashPage.storageBufferPrefix(in: data)
         guard !parsed.buffers.isEmpty || !parsed.complete else { return }
+        guard mayPersistBatchTraffic, let library, let record = journal.active, progress != nil else {
+            holdReleaseFailed("a page could not be passed to the archive")
+            return
+        }
         work.submit({
             var results: [IngestResult] = []
             do {
@@ -1520,10 +2121,10 @@ final class SyncEngine {
             case .replay, .restored: current.replayed += 1
             case let .conflict(index):
                 current.conflicts += 1
-                if !suppressStorageWork { storageAnomaly("Conflicting archived bytes for page \(index) on \(target?.uuidString ?? "?").") }
+                if !anomalyReported { storageAnomaly("Conflicting archived bytes for page \(index) on \(target?.uuidString ?? "?").") }
             case let .unverified(index):
                 current.unverified += 1
-                if !suppressStorageWork { storageAnomaly("Unverified page \(index.map(String.init) ?? "?") on \(target?.uuidString ?? "?").") }
+                if !anomalyReported { storageAnomaly("Unverified page \(index.map(String.init) ?? "?") on \(target?.uuidString ?? "?").") }
             }
             if let index = result.index {
                 if current.window.contains(index) {
@@ -1552,6 +2153,7 @@ final class SyncEngine {
         }
         progress = current
         if let failure {
+            holdReleaseFailed("the archive could not save a page")
             if !protectedDataAvailable { waitForUnlock = true }
             let reason = "The archive couldn’t save pages (\(failure)). Previously saved pages remain in the archive."
             if phase == .receiving {
@@ -1594,6 +2196,10 @@ final class SyncEngine {
 
     private func stopBatch(reason: String?) {
         guard phase == .receiving else { return }
+        // Unconfirmed: nothing open in the reassembler can belong to a usable batch, and 64 open groups would make
+        // the reassembler refuse the OFF status itself.
+        if startResponsePending { unresolvedFragments(radio.discardPartialMessages(), "dropped at STOP of an unconfirmed batch") }
+        abandonUnconfirmedStart("dropped at STOP of an unconfirmed batch")
         stopReason = reason
         stopStatusRequest = nil
         stopRejection = ""
@@ -1610,15 +2216,19 @@ final class SyncEngine {
     private func confirmStop(_ data: Data) throws {
         observeStorage(data, request: stopStatusRequest)
         noteStopRejection(data)
-        if let request = stopStatusRequest, batch != nil, startWritten,
+        // Reported for every batch, confirmed or not; it persists no radio bytes. Only a confirmed follow-up
+        // observation fails here, so an unconfirmed STOP still finishes to OFF.
+        if let request = stopStatusRequest, batch != nil,
            (try? StorageFreeingStatus.matchesResponse(data, requestID: request)) == true,
            (try? TrialStorageSnapshot.confirmsBatchStopped(data, requestID: request)) != true {
             storageAnomaly("Invalid matching stop status for request \(request).")
-            if reserved?.observing == true { throw StorageFreeingError.unexpectedStatus }
+            if reserved?.observing == true, mayPersistBatchTraffic { throw StorageFreeingError.unexpectedStatus }
         }
         guard let request = stopStatusRequest, let target,
               (try? TrialStorageSnapshot.confirmsBatchStopped(data, requestID: request)) == true,
               let record = journal.active, record.batchMayBeActive else { return }
+        // Only a batch this attempt confirmed may wait for its own release; cleanup never does.
+        try settleHold(record, "its batch was confirmed off", releaseQueued: phase == .stopping)
         try store.clearGate(peripheral: target, requestID: request, fresh: purpose == .freshStatus)
         stopStatusRequest = nil
         recoveryNeeded = false
@@ -1632,8 +2242,12 @@ final class SyncEngine {
                     self?.finishSync(for: record.id)
                 }
             }
-            // A batch whose START was never written has no observation to finish and opens no reservation.
-            if let witness = batch, startWritten, freeingAvailable, protectedDataAvailable, !suppressStorageWork {
+            // A batch whose START was never confirmed is only cleanup: no observation, no reservation, no `.freeing`.
+            let confirmed = mayPersistBatchTraffic
+            // Before any other condition, so an earlier disqualification never skips it.
+            let resolved = fragmentsResolved(at: "the stop status")
+            if let witness = batch, confirmed, resolved, freeingAvailable, !reconciliationBlocked, protectedDataAvailable,
+               !suppressStorageWork {
                 do {
                     let stop = try StorageFreeingStatus(payload: data, scope: witness.scope, connection: connection, requestID: request)
                     try batch?.finish(stop)
@@ -1646,13 +2260,10 @@ final class SyncEngine {
                     if witness.rejection == nil { storageAnomaly("Invalid batch observation on \(target): \(error)") }
                 }
             }
-            // A batch whose START was never written was only cleanup: it stays set, unstarted, until the attempt
-            // ends, so nothing arriving while it disconnects and drains is observed or kept as evidence.
-            if startWritten {
-                batch = nil
-                startWritten = false
-            }
-            if reserved != nil {
+            batch = nil
+            // `.freeing` needs every one of these; anything else is the plain cleanup path.
+            if confirmed, resolved, let reserved, reserved.failure == nil, !suppressStorageWork, !reconciliationBlocked,
+               stoppedWitness != nil {
                 phase = .freeing
                 cancelTimer()
                 drain()
@@ -1660,8 +2271,8 @@ final class SyncEngine {
             return
         }
         // An interrupted batch is now confirmed off. Retire it; its saved pages stay in the archive.
-        try commit(outcome(for: journal.active ?? record, result: .interrupted,
-                           note: "Stopped on a later connection."))
+        // A held record was already locked by `settleHold` before the gate cleared.
+        try commit(outcome(for: journal.active ?? record, result: .interrupted, note: "Stopped on a later connection."))
         lastOutcome = journal.history.last
         outstanding = journal.outstanding ?? []
         if archiveReady { reconcileHistory() }
@@ -1669,9 +2280,11 @@ final class SyncEngine {
             disconnect(then: { [weak self] in
                 guard let self else { return }
                 if self.storagePending {
-                    // Still the owner's Sync now, so a backoff does not hold it.
+                    // Still the owner's Sync now, so a backoff does not hold it, also when it must wait for a lock.
                     self.reconciliationRequested = true
                     self.ownerRequestedReconciliation = true
+                }
+                if self.storagePending, !self.reconciliationBlocked {
                     self.end("Interrupted download stopped. Checking the pending storage request.")
                 } else {
                     self.purpose = .sync
@@ -1737,6 +2350,7 @@ final class SyncEngine {
                 return
             }
             if link.observing {
+                // Core's `confirm` checks for unresolved fragments when the trial would pass.
                 phase = .freeing
                 link.finishObservation(witness)
                 return
@@ -1745,6 +2359,10 @@ final class SyncEngine {
             runFreeing(link) {
                 let performed = try await freeing.afterSync(witness, supervised: supervised, on: link, validate: {
                     try self.checkReservation(link, supervised: supervised)
+                    // Also run with the fresh pre-write status, before Core saves its intent.
+                    try self.requireResolvedFragments(at: "the storage-free write")
+                }, confirm: {
+                    try self.requireResolvedFragments(at: supervised ? "the trial pass" : "the confirmed storage-free write")
                 }, submitted: self.refreshFreeingState, observe: { after in
                     try await self.observeFollowingBatch(after, on: link)
                 })
@@ -1756,6 +2374,7 @@ final class SyncEngine {
     }
 
     private func commit(_ outcome: SyncOutcome, covered: [UInt32] = []) throws {
+        if let record = journal.active, record.id == outcome.id { try settleHold(record, "it was retired") }
         try store.complete(outcome, covered: covered)
         if let library { onArchiveNeedsScheduling?(library) }
     }
@@ -1771,10 +2390,11 @@ final class SyncEngine {
         return outcome
     }
 
-    private func disconnect(then next: @escaping () -> Void, onTimeout: (() -> Void)? = nil) {
+    private func disconnect(then next: @escaping () -> Void, onTimeout: (() -> Void)? = nil, cleanup: Bool = false) {
         if radioClosed { next(); return }
         phase = .disconnecting
         afterDisconnect = next
+        cleanupScheduled = cleanup
         arm(timing.disconnect) { [weak self] in
             guard let self, self.phase == .disconnecting, self.afterDisconnect != nil else { return }
             self.connection = UUID()
@@ -1782,6 +2402,7 @@ final class SyncEngine {
             self.radio.retire()
             self.radioClosed = true
             self.afterDisconnect = nil
+            self.cleanupScheduled = false
             self.automaticCleanupUsed = true
             if let onTimeout { onTimeout() }
             else {
@@ -1796,6 +2417,7 @@ final class SyncEngine {
     private func runAfterDisconnect() {
         guard phase == .disconnecting, let next = afterDisconnect else { return }
         afterDisconnect = nil
+        cleanupScheduled = false
         cancelTimer()
         next()
     }
@@ -1811,10 +2433,18 @@ final class SyncEngine {
     }
 
     private func end(_ text: String) {
+        // Before anything else, even a repeated end: an open or link-dropped message is reported, never lost.
+        if downloadsOnRecovery != nil || !radio.unfinishedMessages.isEmpty {
+            unresolvedFragments(radio.discardPartialMessages(), "dropped when the attempt ended")
+        }
+        abandonUnconfirmedStart("dropped when the attempt ended")
+        holdReleaseFailed("the attempt ended before the batch was confirmed off", onlyWhileGated: true)
+        // A cleanup reconnect is already scheduled for when this link closes. A second end (a replayed or trailing
+        // error, a failure while disconnecting) neither replaces nor cancels it, nor its disconnect timeout.
+        if cleanupScheduled, phase == .disconnecting { return }
         cancelTimer()
         if let recovery = downloadsOnRecovery {
             downloadsOnRecovery = nil
-            radio.discardPartialMessages()
             // Best effort: no gate depends on this record, and the next attempt checks the mode again. A STOP already
             // confirmed OFF (`offConfirmed`) is not recorded again as unconfirmed.
             if recovery != .offConfirmed, let target {
@@ -1827,7 +2457,8 @@ final class SyncEngine {
         freeingJob?.cancel()
         freeingJob = nil
         batch = nil
-        startWritten = false
+        confirmedBatch = nil
+        discardEarlyTraffic()
         stoppedWitness = nil
         trialRecorder = nil
         endingBatch = nil
@@ -1839,7 +2470,7 @@ final class SyncEngine {
         if gate && purpose != .freshStatus && !automaticCleanupUsed {
             automaticCleanupUsed = true
             message = text + " Reconnecting to make sure the Pendant stopped sending…"
-            disconnect(then: { [weak self] in self?.begin(.cleanup(thenSync: false)) })
+            disconnect(then: { [weak self] in self?.begin(.cleanup(thenSync: false)) }, cleanup: true)
             return
         }
         if !radioClosed {

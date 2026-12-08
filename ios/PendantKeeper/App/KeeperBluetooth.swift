@@ -169,7 +169,7 @@ final class KeeperBluetooth: NSObject, KeeperRadio, @preconcurrency CBCentralMan
         central.stopScan()
         closing = false
         pending = []
-        assembler = FragmentReassembler(allowUnindexedSingle: true)
+        resetAssembler()
         inboundBytes = 0
         target = p
         p.delegate = self
@@ -273,9 +273,23 @@ final class KeeperBluetooth: NSObject, KeeperRadio, @preconcurrency CBCentralMan
         pending.append(.storageFree)
     }
 
-    func discardPartialMessages() {
+    @discardableResult func discardPartialMessages() -> [FragmentReassembler.Unfinished] {
+        defer { closedPartials = [] }
+        return closedPartials + assembler.discardUnfinished()
+    }
+
+    var unfinishedMessages: [FragmentReassembler.Unfinished] { closedPartials + assembler.unfinished }
+
+    /// Open messages a closed link or a new connection dropped, kept until the engine is told of them.
+    private var closedPartials: [FragmentReassembler.Unfinished] = []
+    private func resetAssembler() {
+        closedPartials += assembler.discardUnfinished()
         assembler = FragmentReassembler(allowUnindexedSingle: true)
     }
+
+    /// Set while `.notified` is handled; the rest of that notification is then not delivered.
+    private var currentNotificationConsumed = false
+    func consumeCurrentNotification() { currentNotificationConsumed = true }
 
     func peripheral(_ p: CBPeripheral, didWriteValueFor c: CBCharacteristic, error: Error?) {
         guard !closing, target === p, c === tx, !pending.isEmpty else { return }
@@ -293,6 +307,11 @@ final class KeeperBluetooth: NSObject, KeeperRadio, @preconcurrency CBCentralMan
         guard error == nil, let bytes = c.value else { event?(.failed("Pendant notification failed.")); return }
         inboundBytes += bytes.count
         guard inboundBytes <= receiveLimit else { event?(.failed("Receive limit reached for this connection.")); return }
+        // Counted before the reassembler sees it, so unfinished messages count too, and a consumed notification
+        // never completes or poisons a group the engine is about to discard and report.
+        currentNotificationConsumed = false
+        event?(.notified(bytes.count))
+        guard !closing, target === p, !currentNotificationConsumed else { currentNotificationConsumed = false; return }
         do {
             guard let message = try assembler.receive(bytes) else { return }
             if let id = statusRequest, let generation,
@@ -354,7 +373,7 @@ final class KeeperBluetooth: NSObject, KeeperRadio, @preconcurrency CBCentralMan
         tx = nil
         rx = nil
         pending = []
-        assembler = FragmentReassembler(allowUnindexedSingle: true)
+        resetAssembler()
     }
 
     func centralManager(_ central: CBCentralManager, didFailToConnect p: CBPeripheral, error: Error?) {

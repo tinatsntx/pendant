@@ -46,6 +46,9 @@ extension KeeperWriteBoundary {
 enum KeeperRadioEvent {
     /// `linked` is the physical connection. `ready` follows once service discovery and notifications succeed.
     case found(UUID, String), linked, ready, payload(Data), invalidPayload(Data, String), wrote(KeeperCommand), statusWritten(UInt32), storageFreeWritten, disconnected(String?), failed(String)
+    /// One raw GATT notification of this many bytes. Sent for every notification before the reassembler sees it, and
+    /// so before any `payload` or `invalidPayload` it produces, so traffic that completes no message still counts.
+    case notified(Int)
     /// The system ended a connect request before the physical link because the recorder never answered.
     case unreachable(String)
 }
@@ -127,8 +130,15 @@ protocol KeeperRadio: AnyObject {
     func write(_ command: KeeperCommand) throws -> UInt32
     func writeStorageFree(_ token: AckBoundary.Token) throws
     /// Drops every incomplete multipart message on this connection, so no fragment received before now can complete
-    /// a later message. Complete messages already delivered are unaffected.
-    func discardPartialMessages()
+    /// a later message, and reports each one dropped, including any the radio dropped itself when a link closed or a
+    /// new one began since the last call. Complete messages already delivered are unaffected.
+    @discardableResult func discardPartialMessages() -> [FragmentReassembler.Unfinished]
+    /// The incomplete multipart messages, unchanged: those still open and those a closed link dropped that no
+    /// `discardPartialMessages` has reported yet. Storage freeing proceeds only while this is empty.
+    var unfinishedMessages: [FragmentReassembler.Unfinished] { get }
+    /// Called while handling `.notified`: the radio does nothing more with that notification. The reassembler never
+    /// sees it, so it neither completes nor poisons a group, and no message or error from it is delivered.
+    func consumeCurrentNotification()
     func disconnect()
     /// Detach a closing central and its peripheral callbacks before starting a new search.
     func retire()
