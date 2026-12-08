@@ -5,6 +5,21 @@ import XCTest
 import Glibc
 #endif
 
+/// Releases any reader blocked on the FIFO at `path` after `seconds`, by opening it for writing and writing 4 KiB, more
+/// than any record, so a read waiting for a record's length returns too.
+/// Only a FIFO is touched, so a regular file published under the same name meanwhile is left as it is.
+private func releaseFIFOReaders(at path: String, after seconds: Double) {
+    DispatchQueue.global().asyncAfter(deadline: .now() + seconds) {
+        let fd = open(path, O_WRONLY | O_NONBLOCK)
+        guard fd >= 0 else { return }
+        defer { close(fd) }
+        var info = stat()
+        guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFIFO else { return }
+        let bytes = [UInt8](repeating: 0x7b, count: 4096)
+        _ = bytes.withUnsafeBytes { write(fd, $0.baseAddress, $0.count) }
+    }
+}
+
 private func assertNilValue<T>(_ value: T?, file: StaticString = #filePath, line: UInt = #line) {
     XCTAssertNil(value, file: file, line: line)
 }
@@ -787,11 +802,7 @@ final class PhoneStorageTests: XCTestCase, @unchecked Sendable {
         let incident = UUID()
         let review = folder.appending(path: "review-\(incident.uuidString).json")
         XCTAssertEqual(mkfifo(review.path, 0o600), 0)
-        let path = review.path
-        DispatchQueue.global().asyncAfter(deadline: .now() + 5) {
-            let fd = open(path, O_WRONLY | O_NONBLOCK)
-            if fd >= 0 { close(fd) }
-        }
+        releaseFIFOReaders(at: review.path, after: 5)
         let started = Date()
         for _ in 0..<3 { try r.coordinator.reportAnomaly("synthetic incident", incident: incident) }
         XCTAssertLessThan(Date().timeIntervalSince(started), 4, "never waited on the FIFO")
@@ -828,6 +839,84 @@ final class PhoneStorageTests: XCTestCase, @unchecked Sendable {
                        "nothing set aside or published")
         try r.coordinator.reportAnomaly("synthetic incident", incident: incident)
         XCTAssertEqual(try Data(contentsOf: review), original)
+    }
+
+    /// Codex P2 (fifteenth review): a FIFO appears under a review record's name after it was checked and before the
+    /// record is created. The exclusive create refuses it, and it is checked again without a blocking read, set aside
+    /// and replaced by a valid record. A watchdog writes to it after five seconds, which would release a blocked reader
+    /// and fail the timing check.
+    func testFIFOSwappedInBeforeTheRecordIsPublishedNeverBlocks() async throws {
+        let directory = FileManager.default.temporaryDirectory.resolvingSymlinksInPath().appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let r = try PhoneRig(directory: directory)
+        try await r.finish(r.plan())
+        let folder = r.root.appending(path: "storage-freeing")
+        let incident = UUID()
+        let review = folder.appending(path: "review-\(incident.uuidString).json")
+        var swapped = false
+        r.coordinator.beforeReceiptPublish = { url in
+            guard !swapped, url == review else { return }
+            swapped = true
+            XCTAssertEqual(mkfifo(url.path, 0o600), 0)
+        }
+        releaseFIFOReaders(at: review.path, after: 5)
+        let started = Date()
+        try r.coordinator.reportAnomaly("synthetic incident", incident: incident)
+        XCTAssertLessThan(Date().timeIntervalSince(started), 4, "never waited on the FIFO")
+        XCTAssertTrue(swapped)
+        let aside = try FileManager.default.contentsOfDirectory(atPath: folder.path)
+            .filter { $0.hasPrefix(review.lastPathComponent + ".quarantine-") }
+        XCTAssertEqual(aside.count, 1, "set aside once")
+        var info = stat()
+        XCTAssertEqual(lstat(folder.appending(path: aside.first ?? "missing").path, &info), 0)
+        XCTAssertEqual(info.st_mode & S_IFMT, S_IFIFO, "the FIFO itself is kept")
+        XCTAssertFalse(try JSONDecoder().decode(String.self, from: Data(contentsOf: review)).isEmpty, "a valid record")
+    }
+
+    /// Codex P2 (fifteenth review): a damaged review record far larger than any record (a sparse 4 GiB file) is never
+    /// read whole. It is set aside by rename, its bytes kept, and a valid record is published.
+    func testOversizedReviewRecordIsSetAsideUnread() async throws {
+        let directory = FileManager.default.temporaryDirectory.resolvingSymlinksInPath().appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let r = try PhoneRig(directory: directory)
+        try await r.finish(r.plan())
+        let folder = r.root.appending(path: "storage-freeing")
+        let incident = UUID()
+        let review = folder.appending(path: "review-\(incident.uuidString).json")
+        let size: UInt64 = 4 << 30
+        FileManager.default.createFile(atPath: review.path, contents: Data("\"synthetic\"".utf8))
+        let handle = try FileHandle(forWritingTo: review)
+        try handle.truncate(atOffset: size)
+        try handle.close()
+        let started = Date()
+        try r.coordinator.reportAnomaly("synthetic incident", incident: incident)
+        XCTAssertLessThan(Date().timeIntervalSince(started), 1, "never read whole")
+        let aside = try FileManager.default.contentsOfDirectory(atPath: folder.path)
+            .filter { $0.hasPrefix(review.lastPathComponent + ".quarantine-") }
+        XCTAssertEqual(aside.count, 1, "set aside once")
+        let kept = try FileManager.default.attributesOfItem(atPath: folder.appending(path: aside.first ?? "missing").path)
+        XCTAssertEqual((kept[.size] as? NSNumber)?.uint64Value, size, "its bytes kept")
+        XCTAssertFalse(try JSONDecoder().decode(String.self, from: Data(contentsOf: review)).isEmpty, "a valid record")
+    }
+
+    /// Codex P2 (fifteenth review): a valid review record is synced through the descriptor it was validated through,
+    /// never reopened by path, so a record without write permission is still acknowledged and left as it is. Needs a
+    /// non-root user, for whom file permissions apply.
+    func testValidRecordIsSyncedThroughTheDescriptorItWasReadThrough() async throws {
+        guard getuid() != 0 else { throw XCTSkip("File permissions do not bind the root user") }
+        let directory = FileManager.default.temporaryDirectory.resolvingSymlinksInPath().appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let r = try PhoneRig(directory: directory)
+        let incident = UUID()
+        try r.coordinator.reportAnomaly("synthetic incident", incident: incident)
+        let folder = r.root.appending(path: "storage-freeing")
+        let review = folder.appending(path: "review-\(incident.uuidString).json")
+        let original = try Data(contentsOf: review)
+        let names = try FileManager.default.contentsOfDirectory(atPath: folder.path)
+        XCTAssertEqual(chmod(review.path, 0o400), 0)
+        try r.coordinator.reportAnomaly("synthetic incident", incident: incident)
+        XCTAssertEqual(try Data(contentsOf: review), original)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: folder.path).sorted(), names.sorted())
     }
 
     func testFailedKillSwitchSaveRevokesOlderEnabledStateAcrossRelaunch() async throws {

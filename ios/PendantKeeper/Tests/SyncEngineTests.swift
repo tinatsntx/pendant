@@ -6114,6 +6114,143 @@ final class StorageSyncIntegrationTests: XCTestCase, @unchecked Sendable {
         }
     }
 
+    /// Codex P2 (fifteenth review): the owner's Sync now kept during an export is dropped when the owner leaves Keeper,
+    /// so no lookup starts after the export; and a retirement that fails when the export ends keeps the tap, so Retry,
+    /// once it retires the record, starts exactly one lookup for it.
+    func testKeptTapIsDroppedOnDepartureAndKeptThroughRetry() async throws {
+        for departure in [true, false] {
+            let name = departure ? "the owner left" : "retirement failed, then Retry"
+            let work = BufferedWork()
+            let policy = FaultPolicy()
+            let f = try StorageSyncFixture(work: work, policy: policy)
+            defer { f.h.close(); try? FileManager.default.removeItem(at: f.h.root) }
+            let h = f.h
+            try await f.initialSync()
+            var stopped = h.engine.journal
+            let window = SyncWindow(oldest: 100, newest: 105, session: 5, freePages: 94, totalPages: 100)
+            stopped.active = SyncRecord(id: UUID(), peripheral: device, window: window, started: .distantPast, batchMayBeActive: false)
+            try JSONEncoder.keeper.encode(stopped).write(to: h.engine.journalURL)
+            let documents = h.root.appending(path: "Documents")
+            try FileManager.default.createDirectory(at: documents, withIntermediateDirectories: true)
+            try await f.until("\(name): other work finished") { !h.engine.maintainingStorage && h.engine.phase == .idle }
+            let lookups = h.radio.lookups.count
+            work.hold = true
+            h.engine.exportArchive(documents: documents)
+            XCTAssertTrue(h.engine.exporting, name)
+            h.engine.syncNow()
+            XCTAssertNotNil(h.engine.journal.active, "\(name): kept during the export")
+            if departure { h.engine.setStorageForeground(false) } else { policy.failJournal = true }
+            work.drain()
+            for _ in 0..<20 { await Task.yield() }
+            XCTAssertEqual(h.radio.lookups.count, lookups, "\(name): no lookup when the export ends")
+            XCTAssertEqual(h.engine.phase, .idle, name)
+            if departure {
+                XCTAssertNil(h.engine.journal.active, "\(name): retired")
+                h.engine.setStorageForeground(true)
+                h.engine.launch()
+                for _ in 0..<20 { await Task.yield() }
+                XCTAssertEqual(h.radio.lookups.count, lookups, "\(name): nothing on return either")
+                continue
+            }
+            XCTAssertNotNil(h.engine.journal.active, "\(name): not retired yet")
+            XCTAssertNotNil(h.engine.journalProblem, name)
+            policy.failJournal = false
+            h.engine.reloadJournal()
+            h.engine.launch()
+            for _ in 0..<20 { await Task.yield() }
+            XCTAssertNil(h.engine.journal.active, "\(name): retired by Retry")
+            XCTAssertEqual(h.radio.lookups.count, lookups + 1, "\(name): exactly one lookup for the kept tap")
+            h.engine.cancel()
+            try await f.until("\(name): cancelled") { h.engine.phase == .idle }
+            h.engine.reloadJournal()
+            h.engine.launch()
+            for _ in 0..<20 { await Task.yield() }
+            XCTAssertEqual(h.radio.lookups.count, lookups + 1, "\(name): spent once")
+        }
+    }
+
+    /// Gemini Low (fifteenth review): a lock found on a journal reload during an export is not applied until the export
+    /// ends, so the export never finds a coordinator write under `storage-freeing/` and completes. Then the lock is
+    /// applied exactly once, and until then it blocks trials.
+    func testLockFoundDuringAnExportIsAppliedWhenItEnds() async throws {
+        let work = BufferedWork()
+        let f = try StorageSyncFixture(work: work)
+        defer { f.h.close(); try? FileManager.default.removeItem(at: f.h.root) }
+        let h = f.h
+        try await f.passFirstTrial()
+        let folder = h.archiveRoot.appending(path: "storage-freeing")
+        func contents() throws -> [String: Data] {
+            var all: [String: Data] = [:]
+            for name in try FileManager.default.contentsOfDirectory(atPath: folder.path) {
+                let url = folder.appending(path: name)
+                var isDirectory: ObjCBool = false
+                guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory), !isDirectory.boolValue else {
+                    all[name] = Data(); continue
+                }
+                all[name] = try Data(contentsOf: url)
+            }
+            return all
+        }
+        let before = reviewCount(h.root)
+        var locked = h.engine.journal
+        locked.storageLockPending = "Synthetic lock found during an export"
+        locked.storageLockIncident = UUID()
+        try JSONEncoder.keeper.encode(locked).write(to: h.engine.journalURL)
+        let documents = h.root.appending(path: "Documents")
+        try FileManager.default.createDirectory(at: documents, withIntermediateDirectories: true)
+        try await f.until("other work finished") { !h.engine.maintainingStorage && h.engine.phase == .idle }
+        let untouched = try contents()
+        work.hold = true
+        h.engine.exportArchive(documents: documents)
+        XCTAssertTrue(h.engine.exporting)
+        h.engine.reloadJournal()
+        XCTAssertNotNil(h.engine.journal.storageLockPending, "pending during the export")
+        XCTAssertFalse(h.engine.canStartStorageTrial, "the pending lock blocks a trial")
+        XCTAssertEqual(try contents(), untouched, "nothing written under storage-freeing/ during the export")
+        work.drain()
+        XCTAssertFalse(h.engine.exporting)
+        XCTAssertTrue(h.engine.exportMessage?.hasPrefix("Exported") == true, h.engine.exportMessage ?? "nil")
+        XCTAssertNil(h.engine.journal.storageLockPending, "applied when the export ended")
+        XCTAssertEqual(reviewCount(h.root), before + 1, "recorded once")
+        h.engine.reloadJournal()
+        XCTAssertEqual(reviewCount(h.root), before + 1, "exactly once")
+        assertLocked(h, "Synthetic lock found during an export")
+    }
+
+    /// Gemini Low (fifteenth review): "Choose a different Pendant" while a stopped record waits for an export to end
+    /// would connect and then fail to start its batch. The choice is refused until the export ends; after the record
+    /// is retired, the same choice connects and syncs.
+    func testChoosingAPendantWaitsForADeferredRetirement() async throws {
+        let work = BufferedWork()
+        let f = try StorageSyncFixture(work: work)
+        defer { f.h.close(); try? FileManager.default.removeItem(at: f.h.root) }
+        let h = f.h
+        try await f.initialSync()
+        var stopped = h.engine.journal
+        let window = SyncWindow(oldest: 100, newest: 105, session: 5, freePages: 94, totalPages: 100)
+        stopped.active = SyncRecord(id: UUID(), peripheral: device, window: window, started: .distantPast, batchMayBeActive: false)
+        try JSONEncoder.keeper.encode(stopped).write(to: h.engine.journalURL)
+        let documents = h.root.appending(path: "Documents")
+        try FileManager.default.createDirectory(at: documents, withIntermediateDirectories: true)
+        try await f.until("other work finished") { !h.engine.maintainingStorage && h.engine.phase == .idle }
+        work.hold = true
+        h.engine.exportArchive(documents: documents)
+        h.engine.reloadJournal()
+        XCTAssertNotNil(h.engine.journal.active, "kept during the export")
+        h.engine.chooseDifferentPendant()
+        XCTAssertEqual(h.engine.phase, .idle, "no choice while the record waits")
+        work.drain()
+        XCTAssertNil(h.engine.journal.active, "retired when the export ended")
+        h.engine.chooseDifferentPendant()
+        XCTAssertEqual(h.engine.phase, .choosing)
+        f.connect()
+        f.reply(oldest: 1)
+        XCTAssertEqual(h.engine.phase, .receiving, "the batch starts")
+        f.deliverAndStop(oldest: 1)
+        try await f.until("the sync finished") { h.engine.phase == .idle }
+        XCTAssertEqual(h.engine.lastOutcome?.result, .complete)
+    }
+
     /// Codex 2 (tenth review): the coordinator records a pending lock, but removing it from the sync journal fails. Each
     /// retry repeats only that removal: the lock is recorded once, under its incident, however often it is retried.
     /// The failure is reported, and the lock stays pending until the journal can be written.

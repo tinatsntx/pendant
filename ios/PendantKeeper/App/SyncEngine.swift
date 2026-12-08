@@ -110,7 +110,10 @@ final class SyncEngine {
     private(set) var diskFull = false
     private(set) var outstanding: [OutstandingWindow] = []
     private(set) var exporting = false
-    /// The owner's Sync now, kept while a stopped record waits for the export to end.
+    /// A stopped record found during an export: retired when the export ends, and no batch starts before then.
+    private var retirementWaitsForExport: Bool { exporting && journal.active?.batchMayBeActive == false }
+    /// The owner's Sync now, kept while a stopped record waits for the export to end. Spent only when its attempt
+    /// starts; dropped when the owner leaves Keeper, since nothing they asked for in the foreground starts later.
     private var syncAfterExport = false
     private var archiveReady = false
     private var protectedDataAvailable: Bool
@@ -409,6 +412,8 @@ final class SyncEngine {
         if journalProblem != nil && protectedDataAvailable && automation?.state.enabled == true {
             automation?.alert(.recovery, active: true)
         }
+        // Retry after a retirement that failed when the export ended.
+        dispatchKeptTap()
         guard library == nil, !archiveOpening, let openArchive else { return }
         archiveOpening = true
         let available = protectedDataAvailable
@@ -463,7 +468,7 @@ final class SyncEngine {
         guard journalProblem == nil else { return }
         // A stopped record waits for the export to end before it is retired, and nothing syncs before then. The tap
         // is kept: the export's end retires the record and starts one ordinary attempt for it.
-        if exporting, journal.active?.batchMayBeActive == false {
+        if retirementWaitsForExport {
             syncAfterExport = true
             message = "Sync now will start when the export finishes."
             return
@@ -492,6 +497,11 @@ final class SyncEngine {
 
     func chooseDifferentPendant() {
         guard canSync, !recoveryNeeded, !storagePending else { return }
+        // A choice would connect and start a batch the waiting record still blocks.
+        if retirementWaitsForExport {
+            message = "Wait for the export to finish, then choose a Pendant."
+            return
+        }
         attempt = .manual
         purpose = .sync
         startChoosing()
@@ -799,11 +809,10 @@ final class SyncEngine {
             work.submit({ try library.export(documents: documents, staging: staging, extra: extra, complete: complete) }) { [weak self] result in
                 guard let self else { return }
                 self.exporting = false
+                // Coordinator writes and retirement deferred during the export.
+                _ = self.applyPendingStorageLock()
                 if self.phase == .idle { _ = self.retireStoppedRecord() }
-                if self.syncAfterExport {
-                    self.syncAfterExport = false
-                    self.syncNow()
-                }
+                self.dispatchKeptTap()
                 self.startDueMaintenance()
                 // The export held the archive. Deferred wakes retry through `wake`. Otherwise a storage check
                 // queued meanwhile, such as the owner's Sync now, retries once here through the same gates and
@@ -949,7 +958,7 @@ final class SyncEngine {
             let applied = applyPendingStorageLock()
             // A retirement that blocked syncing can now succeed; a launch it held back then continues.
             let blocked = retirementBlocked
-            let retired = phase == .idle ? retireStoppedRecord() : true
+            let retired = phase == .idle && !exporting ? retireStoppedRecord() : true
             refreshFreeingState()
             // A failure notice from either step stays shown; the coordinator's own notice does not replace it.
             if applied && retired {
@@ -992,7 +1001,15 @@ final class SyncEngine {
 
     func setStorageForeground(_ active: Bool) {
         foreground = active
+        if !active { syncAfterExport = false }
         if !active, trialRecorder != nil { suspendFreeing() }
+    }
+
+    /// The owner's tap kept during an export, once nothing holds it back. A failed retirement keeps it for Retry.
+    private func dispatchKeptTap() {
+        guard syncAfterExport, foreground, !exporting, phase == .idle else { return }
+        syncNow()
+        if phase != .idle { syncAfterExport = false }
     }
 
     private func suspendFreeing() {
@@ -1237,6 +1254,9 @@ final class SyncEngine {
 
     @discardableResult
     private func applyPendingStorageLock() -> Bool {
+        // An export reads storage-freeing/ and fails on a write it finds there; the lock is applied when the export ends.
+        // Until then the pending lock blocks trials, freeing and reconciliation.
+        guard !exporting else { return false }
         do {
             try enforcePendingStorageLock()
             return true
