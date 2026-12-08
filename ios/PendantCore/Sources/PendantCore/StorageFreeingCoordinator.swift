@@ -241,13 +241,9 @@ public final class StorageFreeingCoordinator {
         if try LocalFiles.exists(review), !journalFault, !armed, try !LocalFiles.exists(armFile), state.qualified == nil,
            state.pending == nil || state.inhibitedAttempt == state.pending?.id,
            try FileManager.default.attributesOfItem(atPath: review.path)[.type] as? FileAttributeType == .typeRegular,
-           let recorded = try? JSONDecoder().decode(String.self, from: local.read(review)), !recorded.isEmpty {
-            // Acknowledged only once durable: the earlier writer may have failed before syncing its directory.
+           isReceipt(review) {
             offered = nil
-            let handle = try FileHandle(forUpdating: review)
-            defer { try? handle.close() }
-            try LocalFiles.sync(handle)
-            try LocalFiles.syncDirectory(directory)
+            try syncReceipt(review)
             return
         }
         try lockForReview(StorageFreeingObservation(detail: reason), review: review)
@@ -335,21 +331,41 @@ public final class StorageFreeingCoordinator {
         }
     }
 
-    /// A review record. An entry under its name that is not a regular file (a directory, a symbolic link, dangling or
-    /// not) is set aside first, as the permit's is, so no retry stages a temporary file that can never be published.
+    /// A review record. Any other entry under its name (a directory, a symbolic link, dangling or not, or a regular file
+    /// that is not a valid record, such as one truncated by a crash) is set aside first, keeping its contents, so no retry
+    /// stages a temporary file that can never be published. A valid record already there is this incident's from an
+    /// earlier attempt: it is kept and acknowledged once durable, after this attempt's revoke and save succeeded.
     /// Recording bytes never come here: they keep the shared `writeOnce` unchanged.
     private func writeReview(_ bytes: Data, to review: URL) throws {
-        try Self.setAside(review, in: directory)
+        try Self.setAside(review, in: directory, keepingRegular: isReceipt(review))
+        if try LocalFiles.exists(review) {
+            try syncReceipt(review)
+            return
+        }
         try local.writeOnce(bytes, to: review)
     }
 
-    /// Renames an entry that is not a regular file aside in the same directory, keeping its contents, and syncs the
-    /// directory. A regular file or no entry is left as it is.
-    private nonisolated static func setAside(_ entry: URL, in directory: URL) throws {
+    /// A review record holds its non-empty notice.
+    private func isReceipt(_ review: URL) -> Bool {
+        guard let recorded = try? JSONDecoder().decode(String.self, from: local.read(review)) else { return false }
+        return !recorded.isEmpty
+    }
+
+    /// The earlier writer may have failed before syncing the record or its directory.
+    private func syncReceipt(_ review: URL) throws {
+        let handle = try FileHandle(forUpdating: review)
+        defer { try? handle.close() }
+        try LocalFiles.sync(handle)
+        try LocalFiles.syncDirectory(directory)
+    }
+
+    /// Renames an entry aside in the same directory, keeping its contents, and syncs the directory. No entry, or a
+    /// regular file when `keepingRegular` is set, is left as it is.
+    private nonisolated static func setAside(_ entry: URL, in directory: URL, keepingRegular: Bool) throws {
         try LocalFiles.checkPath(directory)
         var info = stat()
         if lstat(entry.path, &info) == 0 {
-            guard info.st_mode & S_IFMT != S_IFREG else { return }
+            guard info.st_mode & S_IFMT != S_IFREG || !keepingRegular else { return }
             let aside = directory.appending(path: "\(entry.lastPathComponent).quarantine-\(UUID().uuidString)")
             guard rename(entry.path, aside.path) == 0 || errno == ENOENT else {
                 throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))

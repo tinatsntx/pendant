@@ -165,7 +165,8 @@ final class SyncEngine {
     /// Mirrors `diagnosticsStore.problem` on the main actor; updated when a background diagnostics write completes.
     private(set) var diagnosticsProblem: String?
     var canStartStorageTrial: Bool {
-        foreground && freeingAvailable && !storageLockOutstanding && !storageTrialPassed && pendant != nil && !isBusy && !recoveryNeeded &&
+        foreground && freeingAvailable && !storageLockOutstanding && freeing?.faulted != true && !storageTrialPassed && pendant != nil &&
+            !isBusy && !recoveryNeeded &&
             !storagePending && !exporting && protectedDataAvailable && canSync
     }
     var onArchiveNeedsScheduling: (@MainActor (KeeperArchive) -> Void)?
@@ -371,8 +372,9 @@ final class SyncEngine {
             }
             applyPendingStorageLock()
             // Killed after a correlated OFF but before completion: the batch is known to be stopped. Until that
-            // record is retired nothing else runs: Retry stays, as for an unreadable journal.
-            let retired = retireStoppedRecord()
+            // record is retired nothing else runs: Retry stays, as for an unreadable journal. During an export it is
+            // retired when the export ends.
+            let retired = exporting || retireStoppedRecord()
             let journal = store.journal
             journalProblem = retired ? nil : Self.retirementProblem
             automation?.migrate(journal.history)
@@ -457,6 +459,11 @@ final class SyncEngine {
         reloadJournal()
         if requestReconciliation() { return }
         guard journalProblem == nil else { return }
+        // A stopped record waits for the export to end before it is retired, and nothing syncs before then.
+        if exporting, journal.active?.batchMayBeActive == false {
+            message = "Sync now waits for the export to finish."
+            return
+        }
         guard canSync else {
             message = libraryProblem ?? KeeperArchiveError.notIndexed.errorDescription ?? ""
             return
@@ -788,6 +795,7 @@ final class SyncEngine {
             work.submit({ try library.export(documents: documents, staging: staging, extra: extra, complete: complete) }) { [weak self] result in
                 guard let self else { return }
                 self.exporting = false
+                if self.phase == .idle { _ = self.retireStoppedRecord() }
                 self.startDueMaintenance()
                 // The export held the archive. Deferred wakes retry through `wake`. Otherwise a storage check
                 // queued meanwhile, such as the owner's Sync now, retries once here through the same gates and
@@ -1019,7 +1027,7 @@ final class SyncEngine {
         // Retired before the checks below, as `begin` would: a lock its hold creates keeps the request waiting.
         retireStoppedRecord()
         guard storagePending, freeingAvailable, !reconciliationBlocked, !recoveryNeeded, journalProblem == nil, archiveReady,
-              protectedDataAvailable, !exporting, let scope = freeing?.pendingScope,
+              protectedDataAvailable, let scope = freeing?.pendingScope,
               UUID(uuidString: scope.device) != nil else { return .unavailable }
         guard ownerRequestedReconciliation || !backoffPending else { return .unavailable }
         // The same minimum search window as an automatic sync, from a single reading. A search that expires
@@ -2146,7 +2154,7 @@ final class SyncEngine {
             let confirmed = mayPersistBatchTraffic
             // Before any other condition, so an earlier disqualification never skips it.
             let resolved = fragmentsResolved(at: "the stop status")
-            if let witness = batch, confirmed, resolved, freeingAvailable, !storageLockOutstanding, protectedDataAvailable,
+            if let witness = batch, confirmed, resolved, freeingAvailable, !reconciliationBlocked, protectedDataAvailable,
                !suppressStorageWork {
                 do {
                     let stop = try StorageFreeingStatus(payload: data, scope: witness.scope, connection: connection, requestID: request)
@@ -2162,7 +2170,8 @@ final class SyncEngine {
             }
             batch = nil
             // `.freeing` needs every one of these; anything else is the plain cleanup path.
-            if confirmed, resolved, let reserved, reserved.failure == nil, !suppressStorageWork, stoppedWitness != nil {
+            if confirmed, resolved, let reserved, reserved.failure == nil, !suppressStorageWork, !reconciliationBlocked,
+               stoppedWitness != nil {
                 phase = .freeing
                 cancelTimer()
                 drain()

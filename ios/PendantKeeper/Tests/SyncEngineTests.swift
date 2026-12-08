@@ -5802,11 +5802,16 @@ final class StorageSyncIntegrationTests: XCTestCase, @unchecked Sendable {
                 XCTAssertEqual(h.radio.lookups.count, lookups + 1, name)
                 f.connect()
                 XCTAssertEqual(h.engine.phase, .checkingStatus, "\(name): an ordinary capture, not a check")
+                let notice = h.engine.storageFreeingNotice
                 f.reply(oldest: 37)
                 f.deliverAndStop(oldest: 37)
+                XCTAssertNotEqual(h.engine.phase, .freeing, "\(name): no reservation while the coordinator is faulted")
                 try await f.until("\(name): the sync finished") { h.engine.phase == .idle }
+                // Still broken, the lock's own retry rewrites the notice; otherwise nothing replaces it.
+                if restored { XCTAssertEqual(h.engine.storageFreeingNotice, notice, "\(name): the notice is kept") }
                 XCTAssertEqual(h.engine.lastOutcome?.result, .complete, name)
                 XCTAssertTrue(h.engine.storagePending, "\(name): the storage request is kept")
+                if !restored { XCTAssertNotNil(h.engine.journal.storageLockPending, "\(name): the journal lock survives the capture") }
                 XCTAssertEqual(f.writes, [32, 36], "\(name): no storage-free command")
                 guard restored, !automatic else { continue }
                 let copy = try copyOf(h.root, "faulted-relaunch")
@@ -5969,6 +5974,128 @@ final class StorageSyncIntegrationTests: XCTestCase, @unchecked Sendable {
         f.deliverAndStop(oldest: 1)
         try await f.until("the sync finished") { h.engine.phase == .idle }
         XCTAssertEqual(f.writes, [], "nothing freed")
+    }
+
+    /// Gemini Low 1 (thirteenth review): a coordinator state save fails while it records a lock. Once the state file is
+    /// back the lock is recorded and cleared, but the faulted coordinator offers no supervised trial until a relaunch.
+    func testFaultedCoordinatorOffersNoTrial() async throws {
+        let f = try StorageSyncFixture()
+        defer { f.h.close(); try? FileManager.default.removeItem(at: f.h.root) }
+        let h = f.h
+        try await f.passFirstTrial()
+        let stateFile = h.archiveRoot.appending(path: "storage-freeing/state.json")
+        let saved = try Data(contentsOf: stateFile)
+        try breakCoordinatorSaves(h)
+        try h.store.deferStorageLock("Synthetic lock")
+        h.engine.reloadJournal()
+        XCTAssertNotNil(h.engine.journal.storageLockPending)
+        try FileManager.default.removeItem(at: stateFile)
+        try saved.write(to: stateFile)
+        h.engine.reloadJournal()
+        XCTAssertNil(h.engine.journal.storageLockPending, "recorded")
+        XCTAssertFalse(h.engine.storagePending)
+        XCTAssertFalse(h.engine.canStartStorageTrial, "faulted until a relaunch")
+    }
+
+    /// Codex P2 (thirteenth review): the coordinator records a lock's incident, removing it from the journal fails, and
+    /// the review record is then damaged (truncated to nothing, or corrupt). Once the journal can be written, the damaged
+    /// record is set aside with its bytes kept, a valid one replaces it, the lock clears once, and a new supervised
+    /// trial can start, as on `main`.
+    func testDamagedReviewRecordIsSetAsideAndTheLockClearsOnce() async throws {
+        for damage in [Data(), Data("{\"trunc".utf8)] {
+            let name = damage.isEmpty ? "truncated" : "corrupt"
+            let policy = FaultPolicy()
+            let f = try StorageSyncFixture(policy: policy)
+            defer { f.h.close(); try? FileManager.default.removeItem(at: f.h.root) }
+            let h = f.h
+            try await f.passFirstTrial()
+            let folder = h.archiveRoot.appending(path: "storage-freeing")
+            let incident = UUID()
+            let review = folder.appending(path: "review-\(incident.uuidString).json")
+            try h.store.deferStorageLock("Synthetic incident", incident: incident)
+            policy.failJournal = true
+            h.engine.reloadJournal()
+            XCTAssertNotNil(h.engine.journal.storageLockPending, name)
+            XCTAssertTrue(FileManager.default.fileExists(atPath: review.path), "\(name): recorded")
+            try damage.write(to: review)
+            policy.failJournal = false
+            for _ in 0..<5 { h.engine.reloadJournal() }
+            XCTAssertNil(h.engine.journal.storageLockPending, "\(name): the lock clears")
+            XCTAssertFalse(try JSONDecoder().decode(String.self, from: Data(contentsOf: review)).isEmpty, name)
+            let aside = try FileManager.default.contentsOfDirectory(atPath: folder.path)
+                .filter { $0.hasPrefix(review.lastPathComponent + ".quarantine-") }
+            XCTAssertEqual(aside.count, 1, "\(name): set aside once")
+            XCTAssertEqual(try aside.first.map { try Data(contentsOf: folder.appending(path: $0)) }, damage, "\(name): its bytes kept")
+            XCTAssertTrue(h.engine.canStartStorageTrial, "\(name): a new supervised trial can start")
+            let lookups = h.radio.lookups.count
+            h.engine.startStorageTrial()
+            try await f.until("\(name): the trial searches") { h.radio.lookups.count > lookups }
+            h.engine.cancel()
+            try await f.until("\(name): cancelled") { h.engine.phase == .idle }
+        }
+    }
+
+    /// Codex P2 (thirteenth review): a lock from an older build gets its incident saved, and that journal's rename lands
+    /// but its directory sync fails. The incident read back is not reported until it is durable, so a power loss back to
+    /// the last durable journal, without it, never leaves a record for an incident the journal no longer names. Repeated
+    /// three times, nothing is recorded; once the directory syncs, the lock is recorded once.
+    func testIncidentVisibleBeforeItsDirectorySyncIsNotReported() async throws {
+        struct DirectorySyncFailed: Error {}
+        let f = try StorageSyncFixture()
+        defer { f.h.close(); try? FileManager.default.removeItem(at: f.h.root) }
+        let h = f.h
+        try await f.passFirstTrial()
+        let before = reviewCount(h.root)
+        var legacy = h.engine.journal
+        legacy.storageLockPending = "Synthetic incident from an older build"
+        legacy.storageLockIncident = nil
+        let durable = try JSONEncoder.keeper.encode(legacy)
+        try durable.write(to: h.engine.journalURL)
+        h.store.directorySyncFault = { throw DirectorySyncFailed() }
+        for round in 1...3 {
+            h.engine.reloadJournal()
+            XCTAssertNotNil(try JSONDecoder.keeper.decode(SyncJournal.self, from: Data(contentsOf: h.engine.journalURL)).storageLockIncident,
+                            "round \(round): the incident is visible")
+            h.engine.reloadJournal()
+            XCTAssertEqual(reviewCount(h.root), before, "round \(round): nothing recorded")
+            XCTAssertNotNil(h.engine.journal.storageLockPending, "round \(round)")
+            XCTAssertFalse(FileManager.default.fileExists(atPath: h.archiveRoot.appending(path: "storage-freeing/owner-trial.permit").path),
+                           "round \(round): the permit is revoked meanwhile")
+            try durable.write(to: h.engine.journalURL)
+        }
+        h.store.directorySyncFault = nil
+        h.engine.reloadJournal()
+        XCTAssertNil(h.engine.journal.storageLockPending)
+        XCTAssertEqual(reviewCount(h.root), before + 1, "recorded once")
+        assertLocked(h, "Synthetic incident from an older build")
+    }
+
+    /// Codex Low (thirteenth review): Sync now reloads the journal during an export and finds a stopped record. It is
+    /// retired only when the export ends, and nothing syncs before then.
+    func testStoppedRecordIsRetiredWhenTheExportEnds() async throws {
+        let work = BufferedWork()
+        let f = try StorageSyncFixture(work: work)
+        defer { f.h.close(); try? FileManager.default.removeItem(at: f.h.root) }
+        let h = f.h
+        try await f.initialSync()
+        var stopped = h.engine.journal
+        let window = SyncWindow(oldest: 100, newest: 105, session: 5, freePages: 94, totalPages: 100)
+        stopped.active = SyncRecord(id: UUID(), peripheral: device, window: window, started: .distantPast, batchMayBeActive: false)
+        try JSONEncoder.keeper.encode(stopped).write(to: h.engine.journalURL)
+        let documents = h.root.appending(path: "Documents")
+        try FileManager.default.createDirectory(at: documents, withIntermediateDirectories: true)
+        try await f.until("other work finished") { !h.engine.maintainingStorage && h.engine.phase == .idle }
+        let lookups = h.radio.lookups.count
+        work.hold = true
+        h.engine.exportArchive(documents: documents)
+        XCTAssertTrue(h.engine.exporting, h.engine.exportMessage ?? "nil")
+        h.engine.syncNow()
+        XCTAssertNotNil(h.engine.journal.active, "kept during the export")
+        XCTAssertEqual(h.engine.phase, .idle)
+        work.drain()
+        XCTAssertFalse(h.engine.exporting)
+        XCTAssertNil(h.engine.journal.active, "retired when the export ended")
+        XCTAssertEqual(h.radio.lookups.count, lookups, "nothing synced")
     }
 
     /// Codex 2 (tenth review): the coordinator records a pending lock, but removing it from the sync journal fails. Each

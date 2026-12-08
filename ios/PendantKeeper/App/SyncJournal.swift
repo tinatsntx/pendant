@@ -411,8 +411,16 @@ final class SyncJournalStore {
 
     /// The pending lock's incident. A lock an older build saved without one gets a new one, saved before it is
     /// reported, so a retry reports the same incident and two such locks never share one.
+    /// An incident read from disk is first made durable: a rename can be visible before its directory sync, so one
+    /// a power loss could still roll back is never reported. If that sync fails the lock stays pending.
     func storageLockIncidentForReport() throws -> UUID {
-        if let incident = journal.storageLockIncident { return incident }
+        if let incident = journal.storageLockIncident {
+            if incident != durableIncident {
+                try syncJournalDirectory()
+                durableIncident = incident
+            }
+            return incident
+        }
         var next = journal
         let incident = UUID()
         next.storageLockIncident = incident
@@ -490,15 +498,31 @@ final class SyncJournalStore {
         try Self.prepare(directory, policy: policy)
         // Until-first-unlock so a locked phone can still record a stop during a background sync.
         try policy.writeSyncMetadata(JSONEncoder.keeper.encode(trimmed), to: file)
+        #if SWIFT_PACKAGE
+        try directorySyncFault?()
+        #endif
         journal = trimmed
+        durableIncident = trimmed.storageLockIncident
         #if SWIFT_PACKAGE
         afterCommit?(trimmed)
         #endif
     }
 
+    /// The lock incident this process saved with a completed directory sync.
+    private var durableIncident: UUID?
+
+    private func syncJournalDirectory() throws {
+        #if SWIFT_PACKAGE
+        try directorySyncFault?()
+        #endif
+        try DurableReplacement.syncDirectory(directory)
+    }
+
     #if SWIFT_PACKAGE
     /// Tests only: runs after every durable journal write, where a process death leaves exactly what is on disk.
     var afterCommit: ((SyncJournal) -> Void)?
+    /// Tests only: a directory sync that fails after the journal's rename has landed.
+    var directorySyncFault: (() throws -> Void)?
     #endif
 
     static func prepare(_ path: URL, policy: any KeeperFilePolicy) throws {
