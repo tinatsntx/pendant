@@ -157,6 +157,14 @@ struct JournalEvent: Codable, Equatable {
     enum Action: String, Codable {
         case rememberedPendant, batchRequested, correlatedStopStatus, correlatedFreshStatus
         case completed, interruptedAfterStop, unreadableJournalPreserved
+        /// Preflight found downloads on with no Keeper batch journaled; Keeper sends its one STOP next.
+        case foundDownloadsOn
+        /// A correlated reply to the status sent after that STOP confirmed downloads OFF.
+        case downloadsOnStopConfirmed
+        /// That STOP was not confirmed OFF before the attempt ended.
+        case downloadsOnStopUnconfirmed
+
+        static let downloadsOnRecovery: Set<Action> = [.foundDownloadsOn, .downloadsOnStopConfirmed, .downloadsOnStopUnconfirmed]
     }
     let action: Action
     let sync: UUID?
@@ -324,6 +332,16 @@ final class SyncJournalStore {
         try commit(next)
     }
 
+    /// Records Keeper's recovery from downloads left on with no Keeper batch. Allowed only while no batch is
+    /// journaled, so this stop can never clear, replace or stand in for a batch gate.
+    func recordDownloadsOnRecovery(_ action: JournalEvent.Action, peripheral: UUID, requestID: UInt32?, detail: String) throws {
+        guard JournalEvent.Action.downloadsOnRecovery.contains(action) else { throw JournalError.wrongSync }
+        guard journal.active == nil else { throw JournalError.batchAlreadyActive }
+        var next = journal
+        next.events.append(.init(action: action, sync: nil, peripheral: peripheral, requestID: requestID, detail: detail, date: now()))
+        try commit(next)
+    }
+
     /// Clears the batch gate. Requires a nonzero request ID that the same reassembled reply echoed with OFF.
     func clearGate(peripheral: UUID, requestID: UInt32, fresh: Bool) throws {
         guard var record = journal.active, record.batchMayBeActive else { throw JournalError.gateNotPending }
@@ -420,5 +438,238 @@ extension JSONDecoder {
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
         return decoder
+    }
+}
+
+/// A status reply Keeper refused before or after a batch, described by structure only.
+struct StatusRejectionEvent: Codable, Equatable {
+    enum Phase: String, Codable {
+        /// The reply to the status request sent before a batch.
+        case preflight
+        /// The reply to the status request sent after STOP at the end of a batch.
+        case stopConfirmation
+        /// The reply after STOP on a reconnection that cleans up an interrupted batch.
+        case cleanupStop
+        /// The reply to a status request on a fresh connection that checks downloads are off.
+        case freshStatus
+    }
+    let date: Date
+    let phase: Phase
+    /// The request ID Keeper sent and expected echoed, when one was outstanding.
+    let requestID: UInt32?
+    /// `BatchStopDiagnosis.code`, or "noOutstandingRequest" / "storageUnreadable".
+    let code: String
+    let diagnosis: String
+    let payload: StatusPayloadDump
+
+    var label: String { "\(phase.rawValue)" + (requestID.map { " · request \($0)" } ?? "") + " · \(diagnosis)" }
+}
+
+/// A storage-freeing notice Keeper recorded instead of presenting, because freeing is not in use.
+struct StorageFreeingQuietNotice: Codable, Equatable {
+    let first: Date
+    var last: Date
+    var repeats: Int
+    let detail: String
+}
+
+struct KeeperDiagnostics: Codable, Equatable {
+    var version = 1
+    var statusRejections: [StatusRejectionEvent] = []
+    var storageFreeing: [StorageFreeingQuietNotice] = []
+
+    static let limit = 20
+}
+
+/// Library/Application Support/Pendant Keeper/Diagnostics/status-diagnostics.json, in its own folder beside the sync
+/// journal, written the same durable way and excluded from backup. Holds at most `KeeperDiagnostics.limit` entries
+/// of each kind. It records field numbers, wire types, varint values and lengths, never payload bytes. Diagnostics
+/// never block a sync: a failed read starts empty and a failed write keeps the entry in memory.
+///
+/// Entries update `diagnostics` at once, on the main actor. Encoding and the durable write run on `work`, never on
+/// the main actor, so recording a refused reply cannot delay the radio handling that follows it, such as a STOP.
+/// Entries recorded before a queued write starts are coalesced into that one write. No background time is held for
+/// it: a write still queued when iOS suspends Keeper may be lost, and the file, replaced atomically, keeps its
+/// earlier contents.
+///
+/// The folder keeps the writer's `.pending-*` temporaries out of the support directory that the journal's backup
+/// policy enumerates, and preparing it only flags the folder itself: the writer never runs that policy's scan of the
+/// support directory or the archive. The folder must be a real directory, never a symbolic link; otherwise nothing is
+/// read or written and `problem` says so. A file left at the earlier location, beside the journal, is read only
+/// while the new file is missing or undecodable, and is never deleted: diagnostics are best effort.
+@MainActor
+final class KeeperDiagnosticsStore {
+    let directory: URL
+    let policy: any KeeperFilePolicy
+    private let now: () -> Date
+    private let work: any ArchiveWork
+    private let pending = PendingDiagnosticsWrite()
+    private(set) var diagnostics = KeeperDiagnostics()
+    private(set) var problem: String? {
+        didSet { if problem != oldValue { onProblemChange?(problem) } }
+    }
+    /// Called on the main actor whenever `problem` changes, including when a background write completes.
+    var onProblemChange: ((String?) -> Void)?
+    private var loaded = false
+    /// Why the saved files were not read, such as a Diagnostics folder that is not a real directory.
+    private var loadProblem: String?
+    static let folderProblem = "Diagnostics are not saved: the Diagnostics folder is not a plain directory."
+
+    var folder: URL { directory.appending(path: "Diagnostics") }
+    var file: URL { folder.appending(path: "status-diagnostics.json") }
+    /// Where builds before the Diagnostics folder kept the file.
+    var legacyFile: URL { directory.appending(path: "status-diagnostics.json") }
+
+    init(directory: URL, policy: any KeeperFilePolicy, now: @escaping () -> Date = Date.init,
+         work: any ArchiveWork = SerialArchiveWork(label: "PendantKeeper.diagnostics", qos: .utility)) {
+        self.directory = directory
+        self.policy = policy
+        self.now = now
+        self.work = work
+    }
+
+    /// Reads the saved entries and appends any recorded before the read, keeping the newest
+    /// `KeeperDiagnostics.limit` of each kind. A valid file in the Diagnostics folder is authoritative. Only when it
+    /// is missing or undecodable is the legacy file beside the journal read; the first write then carries its
+    /// entries into the new file. The legacy file is never deleted. A file that cannot be read yet (before first
+    /// unlock) is retried on the next entry, and nothing is written until it has been read. A Diagnostics folder
+    /// that is not a real directory is reported at once and nothing is read or written.
+    func load() {
+        guard !loaded else { return }
+        do { try Self.checkFolder(folder) } catch {
+            refuseLoad((error as? CoreError) == .unsafePath ? Self.folderProblem : Self.readProblem(error))
+            return
+        }
+        var saved = KeeperDiagnostics()
+        for candidate in [file, legacyFile] {
+            let bytes: Data
+            do { bytes = try Data(contentsOf: candidate) }
+            catch let error where KeeperArchiveBackupPolicy.isNotFound(error) { continue }
+            catch { refuseLoad(Self.readProblem(error)); return }
+            if let decoded = try? JSONDecoder.keeper.decode(KeeperDiagnostics.self, from: bytes), decoded.version == 1 {
+                saved = decoded
+                break
+            }
+        }
+        loaded = true
+        loadProblem = nil
+        saved.statusRejections += diagnostics.statusRejections
+        saved.storageFreeing += diagnostics.storageFreeing
+        diagnostics = Self.bounded(saved)
+    }
+
+    /// Not loaded: published at once, and kept until a write succeeds.
+    private func refuseLoad(_ text: String) {
+        loadProblem = text
+        problem = text
+    }
+
+    static func readProblem(_ error: Error) -> String {
+        "Diagnostics could not be read: \(error.localizedDescription). New entries are kept in memory until it can be read."
+    }
+
+    /// Throws unless the Diagnostics folder is absent or a real directory. The lookup never follows a final symbolic
+    /// link, so a folder replaced by a link is refused before any read, flag change or write.
+    nonisolated static func checkFolder(_ folder: URL) throws {
+        let attributes: [FileAttributeKey: Any]
+        do { attributes = try FileManager.default.attributesOfItem(atPath: folder.path) }
+        catch let error where KeeperArchiveBackupPolicy.isNotFound(error) { return }
+        guard attributes[.type] as? FileAttributeType == .typeDirectory else { throw CoreError.unsafePath }
+    }
+
+    func recordStatusRejection(phase: StatusRejectionEvent.Phase, requestID: UInt32?, code: String, diagnosis: String, payload: Data) {
+        recordStatusRejection(phase: phase, requestID: requestID, code: code, diagnosis: diagnosis, dump: StatusPayloadDump(payload: payload))
+    }
+
+    /// Records a refusal with an already structural dump, such as `StatusPayloadDump(fragment:)`.
+    func recordStatusRejection(phase: StatusRejectionEvent.Phase, requestID: UInt32?, code: String, diagnosis: String,
+                               dump: StatusPayloadDump) {
+        var next = current()
+        next.statusRejections.append(StatusRejectionEvent(date: now(), phase: phase, requestID: requestID, code: code,
+                                                          diagnosis: diagnosis, payload: dump))
+        commit(next)
+    }
+
+    /// Repeats of the latest notice update it in place, so a notice restored at every launch keeps one entry.
+    /// The repeat count saturates at `Int.max`.
+    func recordQuietStorageFreeing(_ detail: String) {
+        var next = current()
+        let date = now()
+        if let last = next.storageFreeing.indices.last, next.storageFreeing[last].detail == detail {
+            next.storageFreeing[last].last = date
+            let (sum, overflow) = next.storageFreeing[last].repeats.addingReportingOverflow(1)
+            next.storageFreeing[last].repeats = overflow ? Int.max : sum
+        } else {
+            next.storageFreeing.append(StorageFreeingQuietNotice(first: date, last: date, repeats: 1, detail: detail))
+        }
+        commit(next)
+    }
+
+    private func current() -> KeeperDiagnostics {
+        if !loaded { load() }
+        return diagnostics
+    }
+
+    static func bounded(_ next: KeeperDiagnostics) -> KeeperDiagnostics {
+        var trimmed = next
+        if trimmed.statusRejections.count > KeeperDiagnostics.limit {
+            trimmed.statusRejections.removeFirst(trimmed.statusRejections.count - KeeperDiagnostics.limit)
+        }
+        if trimmed.storageFreeing.count > KeeperDiagnostics.limit {
+            trimmed.storageFreeing.removeFirst(trimmed.storageFreeing.count - KeeperDiagnostics.limit)
+        }
+        return trimmed
+    }
+
+    private func commit(_ next: KeeperDiagnostics) {
+        let trimmed = Self.bounded(next)
+        diagnostics = trimmed
+        guard loaded else { problem = loadProblem; return }
+        // Only the first entry since the last write started queues one; later ones replace its snapshot.
+        guard pending.offer(trimmed) else { return }
+        let pending = pending, folder = folder, policy = policy, file = file
+        work.submit({ () throws -> Bool in
+            guard let snapshot = pending.take() else { return false }
+            let bytes = try JSONEncoder.keeper.encode(snapshot)
+            // A real directory before any flag change and again before the write; never a symbolic link.
+            try Self.checkFolder(folder)
+            // Flags only the Diagnostics folder; never the support directory's scan.
+            try SyncJournalStore.prepare(folder, policy: policy)
+            try Self.checkFolder(folder)
+            try policy.writeSyncMetadata(bytes, to: file)
+            return true
+        }) { [weak self] result in
+            guard let self else { return }
+            switch result {
+            case .success(true): self.problem = nil
+            case .success(false): break
+            case let .failure(error as CoreError) where error == .unsafePath: self.problem = Self.folderProblem
+            case let .failure(error): self.problem = "Diagnostics could not be saved: \(error.localizedDescription)"
+            }
+        }
+    }
+}
+
+/// The newest diagnostics snapshot waiting for the background write. Shared between the main actor, which offers
+/// snapshots, and the write queue, which takes the latest one when the write starts.
+private final class PendingDiagnosticsWrite: @unchecked Sendable {
+    private let lock = NSLock()
+    private var latest: KeeperDiagnostics?
+
+    /// Stores the snapshot. Returns true when no write was waiting, so the caller must queue one.
+    func offer(_ snapshot: KeeperDiagnostics) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        let queue = latest == nil
+        latest = snapshot
+        return queue
+    }
+
+    func take() -> KeeperDiagnostics? {
+        lock.lock()
+        defer { lock.unlock() }
+        let snapshot = latest
+        latest = nil
+        return snapshot
     }
 }

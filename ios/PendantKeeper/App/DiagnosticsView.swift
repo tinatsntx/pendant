@@ -31,6 +31,39 @@ struct DiagnosticsView: View {
                 }
             }
             Section {
+                if engine.diagnostics.statusRejections.isEmpty {
+                    Text("None recorded.").foregroundStyle(.secondary)
+                }
+                ForEach(Array(engine.diagnostics.statusRejections.reversed().enumerated()), id: \.offset) { _, event in
+                    VStack(alignment: .leading) {
+                        Text(event.diagnosis).font(.caption.bold())
+                        Text(event.date.formatted(date: .abbreviated, time: .standard) + " · " + event.phase.rawValue
+                             + (event.requestID.map { " · request \($0)" } ?? ""))
+                            .font(.caption2).foregroundStyle(.secondary)
+                        Text(event.payload.compact).font(.caption2.monospaced()).textSelection(.enabled)
+                    }
+                }
+                Text(engine.diagnosticsURL.path).font(.caption2).textSelection(.enabled)
+                if let problem = engine.diagnosticsProblem { Text(problem).font(.caption2) }
+            } header: {
+                Text("Refused status replies")
+            } footer: {
+                Text("Field numbers, wire types, values and lengths of the last \(KeeperDiagnostics.limit) replies Keeper refused. No payload bytes.")
+            }
+            if !engine.diagnostics.storageFreeing.isEmpty {
+                Section("Storage freeing notices (not shown)") {
+                    ForEach(Array(engine.diagnostics.storageFreeing.reversed().enumerated()), id: \.offset) { _, notice in
+                        VStack(alignment: .leading) {
+                            Text(notice.detail).font(.caption)
+                            Text(notice.last.formatted(date: .abbreviated, time: .standard)
+                                 + (notice.repeats > 1 ? " · \(notice.repeats) times since "
+                                    + notice.first.formatted(date: .abbreviated, time: .shortened) : ""))
+                                .font(.caption2).foregroundStyle(.secondary)
+                        }
+                    }
+                }
+            }
+            Section {
                 NavigationLink("Synthetic storage test (M1)") { StorageTrialView() }
             }
         }

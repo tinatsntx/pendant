@@ -1,6 +1,15 @@
 import Foundation
 import PendantCore
 
+/// The name the owner sees: the bundle's display name, which the project sets to "Pendant Keeper" for
+/// every build, from Xcode or GitHub Actions.
+enum KeeperAppName {
+    static let display: String = {
+        let name = Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String
+        return name.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.flatMap { $0.isEmpty ? nil : $0 } ?? "Pendant Keeper"
+    }()
+}
+
 /// Ordinary sync commands. Storage freeing uses a separate typed sink.
 enum KeeperCommand: String, CaseIterable, Codable {
     case status, startBatch, stopBatch
@@ -77,7 +86,7 @@ enum KeeperStandbyLink: Equatable {
 enum KeeperRadioPower: Equatable {
     case unknown, resetting, unsupported, unauthorized, poweredOff, poweredOn
 
-    static let permissionOff = "Bluetooth permission is off for Pendant Keeper. Turn it on in Settings › Pendant Keeper."
+    static let permissionOff = "Bluetooth permission is off for \(KeeperAppName.display). Turn it on in Settings › \(KeeperAppName.display)."
     static let off = "Bluetooth is off or unavailable."
 
     /// A settled state that no range change can fix. Unknown and resetting are transient.
@@ -117,6 +126,9 @@ protocol KeeperRadio: AnyObject {
     func beginGeneration(_ generation: UUID)
     func write(_ command: KeeperCommand) throws -> UInt32
     func writeStorageFree(_ token: AckBoundary.Token) throws
+    /// Drops every incomplete multipart message on this connection, so no fragment received before now can complete
+    /// a later message. Complete messages already delivered are unaffected.
+    func discardPartialMessages()
     func disconnect()
     /// Detach a closing central and its peripheral callbacks before starting a new search.
     func retire()
@@ -141,7 +153,11 @@ protocol ArchiveWork: Sendable {
 }
 
 final class SerialArchiveWork: ArchiveWork {
-    private let queue = DispatchQueue(label: "PendantKeeper.archive", qos: .userInitiated)
+    private let queue: DispatchQueue
+
+    init(label: String = "PendantKeeper.archive", qos: DispatchQoS = .userInitiated) {
+        queue = DispatchQueue(label: label, qos: qos)
+    }
 
     @MainActor func submit<T: Sendable>(_ operation: @escaping @Sendable () throws -> T,
                                         then: @escaping @MainActor @Sendable (Result<T, Error>) -> Void) {

@@ -273,6 +273,10 @@ final class KeeperBluetooth: NSObject, KeeperRadio, @preconcurrency CBCentralMan
         pending.append(.storageFree)
     }
 
+    func discardPartialMessages() {
+        assembler = FragmentReassembler(allowUnindexedSingle: true)
+    }
+
     func peripheral(_ p: CBPeripheral, didWriteValueFor c: CBCharacteristic, error: Error?) {
         guard !closing, target === p, c === tx, !pending.isEmpty else { return }
         let completed = pending.removeFirst()

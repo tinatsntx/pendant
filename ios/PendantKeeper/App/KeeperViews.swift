@@ -63,8 +63,8 @@ struct SyncTab: View {
                         if auto.state.enabled {
                             LabeledContent("Next expected", value: engine.automaticExpectation)
                         }
-                        LabeledContent("Pendant storage used", value: auto.state.storageFraction?.formatted(
-                            .percent.precision(.fractionLength(0))) ?? "Awaiting status")
+                        LabeledContent("Pendant storage used", value: AutoSyncScheduler.storageUsedLabel(
+                            fraction: auto.state.storageFraction, observed: auto.state.storageObserved))
                         Toggle("Daily audio summary", isOn: Binding(get: { auto.state.dailyEnabled },
                             set: { auto.setDailyEnabled($0, now: Date()) }))
                             .disabled(!auto.state.qualified)
@@ -129,7 +129,7 @@ struct SyncTab: View {
                         .font(.footnote).foregroundStyle(.secondary)
                 }
             }
-            .navigationTitle("Pendant Keeper")
+            .navigationTitle(KeeperAppName.display)
             .onChange(of: engine.diskFull) { wasFull, isFull in
                 guard KeeperSpaceRecovery.reschedules(wasFull: wasFull, isFull: isFull,
                                                       unlocked: UIApplication.shared.isProtectedDataAvailable),
@@ -241,12 +241,13 @@ struct ArchiveTab: View {
                     if let message = engine.exportMessage {
                         Text(message).font(.footnote)
                     }
-                    Text("Copies local pages, the ledger and manifests to Files › On My iPhone › Pendant Keeper › Exports. The manifest lists originals held in iCloud Drive.")
+                    Text("Copies local pages, the ledger and manifests to Files › On My iPhone › \(KeeperAppName.display) › Exports. The manifest lists originals held in iCloud Drive.")
                         .font(.footnote).foregroundStyle(.secondary)
                 }
                 Section {
                     NavigationLink("AI settings") { AISettingsView() }
                     NavigationLink("Diagnostics") { DiagnosticsView() }
+                    NavigationLink("About") { AboutView() }
                 }
             }
             .navigationTitle("Archive")

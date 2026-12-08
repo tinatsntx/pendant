@@ -247,7 +247,7 @@ final class IPhoneAutomation: KeeperAutomationServices {
         Task {
             if let permission, !(await permission.value) { return }
             let content = UNMutableNotificationContent()
-            content.title = "Pendant Keeper"
+            content.title = KeeperAppName.display
             content.body = body
             content.sound = .default
             let request = UNNotificationRequest(identifier: id, content: content, trigger: trigger)
