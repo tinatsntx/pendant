@@ -6,6 +6,9 @@ struct PendantKeeperApp: App {
     @UIApplicationDelegateAdaptor(KeeperAppDelegate.self) private var delegate
     private var engine: SyncEngine { delegate.engine }
     @Environment(\.scenePhase) private var scenePhase
+    private var libraryWorkActive: Bool {
+        engine.archiveOpening || delegate.automation.media?.recordingLibrary.isLoading == true
+    }
 
     var body: some Scene {
         WindowGroup {
@@ -32,10 +35,14 @@ struct PendantKeeperApp: App {
                 Button("OK") { engine.storageFreeingAlert = nil }
             } message: { Text(engine.storageFreeingAlert ?? "") }
             .onChange(of: engine.phase) { _, phase in UIApplication.shared.isIdleTimerDisabled = phase != .idle }
+            .onChange(of: libraryWorkActive, initial: true) { _, active in
+                delegate.setLibraryWorkActive(active)
+            }
             .onChange(of: scenePhase) { _, next in
                 engine.setStorageForeground(next == .active)
                 engine.sceneBackgroundTimeChanged(remaining: next == .background ? UIApplication.shared.backgroundTimeRemaining : nil)
                 if next == .active {
+                    delegate.setLibraryWorkActive(libraryWorkActive)
                     engine.automation?.setReminderForeground(true)
                     engine.returnToForeground(protectedDataAvailable: UIApplication.shared.isProtectedDataAvailable)
                 } else if next == .background {
@@ -50,6 +57,7 @@ struct PendantKeeperApp: App {
 final class KeeperAppDelegate: NSObject, UIApplicationDelegate {
     private let radio = KeeperBluetooth()
     private let services = IPhoneAutomation()
+    private let libraryBackground = IPhoneBackgroundTask(name: "Open recording library")
     lazy var automation = KeeperAutomation(requestCharging: services.submitChargingRequest)
     lazy var engine = SyncEngine.live(protectedDataAvailable: UIApplication.shared.isProtectedDataAvailable,
                                       radio: radio, services: services)
@@ -80,6 +88,16 @@ final class KeeperAppDelegate: NSObject, UIApplicationDelegate {
         KeeperMedia.protectedDataChanged()
         engine.setProtectedDataAvailable(true)
     }
+
+    func setLibraryWorkActive(_ active: Bool) {
+        if active {
+            guard UIApplication.shared.applicationState != .background else { return }
+            // Expiration releases the assertion. Work resumes with the process if iOS suspends it.
+            libraryBackground.begin(expiration: {})
+        } else {
+            libraryBackground.end()
+        }
+    }
 }
 
 struct IPhoneFilePolicy: KeeperFilePolicy {
@@ -96,14 +114,18 @@ struct IPhoneFilePolicy: KeeperFilePolicy {
 @MainActor
 private final class IPhoneBackgroundTask: KeeperBackgroundTask {
     private var task = UIBackgroundTaskIdentifier.invalid
+    private let name: String
+
+    init(name: String = "Pendant sync") { self.name = name }
+
     var remainingBackgroundTime: TimeInterval? {
         UIApplication.shared.applicationState == .background ? UIApplication.shared.backgroundTimeRemaining : nil
     }
 
     func begin(expiration: @escaping @MainActor () -> Void) {
         guard task == .invalid else { return }
-        task = UIApplication.shared.beginBackgroundTask(withName: "Pendant sync") { [weak self] in
-            // UIKit calls its expiration handler on the main thread. Issue STOP before yielding the assertion.
+        task = UIApplication.shared.beginBackgroundTask(withName: name) { [weak self] in
+            // UIKit calls its expiration handler on the main thread.
             MainActor.assumeIsolated {
                 expiration()
                 self?.end()

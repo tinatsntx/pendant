@@ -15,6 +15,7 @@ import UIKit
 @Observable
 final class KeeperMedia: ArchiveConsumer {
     let index: RecordingIndex
+    let recordingLibrary = RecordingLibraryLoad()
     private let transcriptDirectory: URL
     private(set) var transcripts: TranscriptStore?
     private(set) var refreshID = 0
@@ -61,6 +62,7 @@ final class KeeperMedia: ArchiveConsumer {
     func archiveDidChange(archive: KeeperArchive) {
         // The privacy index already went stale when the archive changed (`KeeperArchive.privacyGeneration`
         // moves at each commit, before anyone is told), so a scan started since stays current.
+        recordingLibrary.invalidate()
         refreshID += 1
     }
 
@@ -88,6 +90,7 @@ final class KeeperMedia: ArchiveConsumer {
     static func protectedDataChanged() {
         protectedDataChanges += 1
         KeeperArchive.archiveChanged()
+        active?.recordingLibrary.invalidate()
     }
 
     /// Call before a scan of the archive starts, for the privacy index only. Returns what to call when it
@@ -268,7 +271,8 @@ struct KeeperLibraryTab: View {
                 transcriptsUnavailable
             }
         case .recordings:
-            RecordingsView(index: media.index, refreshID: media.refreshID, onRefresh: media.update) { recording, index in
+            RecordingsView(index: media.index, refreshID: media.refreshID, load: media.recordingLibrary,
+                           onRefresh: media.update) { recording, index in
                 KeeperRecordingDetail(recording: recording, index: index, transcripts: media.transcripts)
             }
             .toolbar {

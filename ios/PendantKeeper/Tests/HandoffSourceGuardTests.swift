@@ -172,7 +172,8 @@ final class HandoffSourceGuardTests: XCTestCase {
         XCTAssertTrue(scan.contains("return index.finish(scan, clock: snapshot.map(Self.pageClock), unlockedThroughout: unlockedThroughout)"))
         XCTAssertTrue(scan.contains("startedUnlocked && Self.isUnlocked && Self.protectedDataChanges == changesAtStart"))
         // `main`'s list wiring: the list shows its own scan and hands it to `update`, exactly as on `main`.
-        XCTAssertTrue(media.contains("RecordingsView(index: media.index, refreshID: media.refreshID, onRefresh: media.update) { recording, index in"))
+        XCTAssertTrue(media.contains("RecordingsView(index: media.index, refreshID: media.refreshID, load: media.recordingLibrary,"))
+        XCTAssertTrue(media.contains("onRefresh: media.update) { recording, index in"))
         XCTAssertTrue(media.contains("    func update(_ snapshot: RecordingIndex.Snapshot) {\n"
             + "        recordings = Dictionary(uniqueKeysWithValues: snapshot.recordings.map { ($0.id, $0) })\n"
             + "        hasIndexed = true\n    }\n"))
@@ -185,10 +186,15 @@ final class HandoffSourceGuardTests: XCTestCase {
         let ios = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
         let list = try String(contentsOf: ios.appendingPathComponent("PendantAudio/Sources/PendantAudioUI/RecordingsView.swift"),
                               encoding: .utf8).replacingOccurrences(of: "\r\n", with: "\n")
-        XCTAssertTrue(list.contains("            guard refreshAttempt == attempt else { return }\n"
-            + "            library = updated\n            loadedRefreshID = refreshID\n            onRefresh(updated.1)\n"))
+        let load = try String(contentsOf: ios.appendingPathComponent("PendantAudio/Sources/PendantAudio/RecordingLibraryLoad.swift"),
+                              encoding: .utf8).replacingOccurrences(of: "\r\n", with: "\n")
+        XCTAssertTrue(list.contains("await load.refresh(id: refreshID, force: force, makeIndex: makeIndex, onRefresh: onRefresh)"))
+        XCTAssertTrue(load.contains("let snapshot = try index.refresh(reporting: { reporter.yield($0) })"))
+        XCTAssertTrue(load.contains("guard attempt == activeAttempt else { return }\n"
+            + "                loadedLibrary = result\n                loadedID = id\n                onRefresh(result.1)\n"))
         for word in ["beginRefresh", "RecordingRefreshOutcome", "superseded", "newer"] {
             XCTAssertFalse(list.contains(word), "RecordingsView.swift mentions " + word)
+            XCTAssertFalse(load.contains(word), "RecordingLibraryLoad.swift mentions " + word)
         }
         // Nothing in PendantModels hands a scan a snapshot other than its own.
         let marks = try String(contentsOf: ios.appendingPathComponent("PendantAssistant/Sources/PendantModels/PrivateMarks.swift"),
@@ -290,12 +296,13 @@ final class HandoffSourceGuardTests: XCTestCase {
         XCTAssertTrue(helper.contains("} catch is CancellationError {\n            throw CancellationError()\n        } catch {\n            _ = finish(nil)"))
         let views = try source("HandoffViews.swift")
         XCTAssertTrue(views.contains("AI notes stay on this iPhone and in its backup, and are never handed to another app."))
-        // The Recordings tab's own refresh, in PendantAudioUI.
+        // The Recordings tab's own refresh, owned by the library.
         let ios = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
-        let list = try String(contentsOf: ios.appendingPathComponent("PendantAudio/Sources/PendantAudioUI/RecordingsView.swift"),
+        let load = try String(contentsOf: ios.appendingPathComponent("PendantAudio/Sources/PendantAudio/RecordingLibraryLoad.swift"),
                               encoding: .utf8).replacingOccurrences(of: "\r\n", with: "\n")
-        let refreshing = section(list, from: "} catch is CancellationError {", to: "} catch {")
+        let refreshing = section(load, from: "} catch is CancellationError {", to: "} catch {")
         XCTAssertFalse(refreshing.contains("finish("))
+        XCTAssertFalse(refreshing.contains("onRefresh("))
     }
 
     /// The one transcript store is opened in the iPhone's zone and keeps it until Keeper closes, as on

@@ -120,7 +120,7 @@ final class SyncEngine {
     private var protectedDataAvailable: Bool
     private var lockedCaptureReady = false
     private var waitForUnlock = false
-    private var archiveOpening = false
+    private(set) var archiveOpening = false
     private var archiveWaiters: [AsyncStream<Result<KeeperArchive, Error>>.Continuation] = []
     var makeFreeing: (@MainActor (KeeperArchive, @escaping (String) -> Void) throws -> KeeperFreeing)?
     private var freeing: KeeperFreeing?

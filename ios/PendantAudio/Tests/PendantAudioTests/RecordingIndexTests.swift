@@ -10,6 +10,54 @@ final class RecordingIndexTests: XCTestCase {
     }
 
     @MainActor
+    func testRecordingLibraryKeepsTheSameScanWhenItsViewLeavesAndReturns() async throws {
+        let rig = try SyntheticArchive()
+        defer { rig.close() }
+        try rig.capture(1)
+        let index = try RecordingIndex(archive: rig.archive, derivedRoot: rig.derivedRoot)
+        let load = RecordingLibraryLoad()
+        let (started, signal) = AsyncStream<Void>.makeStream()
+        let resume = DispatchSemaphore(value: 0)
+        var publications = 0
+        let firstView = Task {
+            await load.refresh(id: 0, makeIndex: {
+                signal.yield(())
+                guard resume.wait(timeout: .now() + 5) == .success else { throw CancellationError() }
+                return index
+            }, onRefresh: { _ in publications += 1 })
+        }
+        for await _ in started { break }
+        XCTAssertTrue(load.isLoading)
+        firstView.cancel()
+
+        let returningView = Task {
+            await load.refresh(id: 0, makeIndex: {
+                XCTFail("Returning must reuse the active scan")
+                return index
+            }, onRefresh: { _ in XCTFail("The active scan publishes its result") })
+        }
+        resume.signal()
+        await returningView.value
+        await firstView.value
+        signal.finish()
+        XCTAssertEqual(publications, 1)
+        XCTAssertEqual(load.library?.snapshot.recordings.first?.pageCount, 1)
+        XCTAssertFalse(load.isLoading)
+
+        await load.refresh(id: 0, makeIndex: {
+            XCTFail("Returning to the finished list must reuse the snapshot")
+            return index
+        }, onRefresh: { _ in XCTFail("The finished list is already published") })
+
+        try rig.capture(2, offset: 20)
+        load.invalidate()
+        XCTAssertEqual(load.library?.snapshot.recordings.first?.pageCount, 1, "Keep the previous list during a refresh")
+        await load.refresh(id: 1, makeIndex: { index }, onRefresh: { _ in publications += 1 })
+        XCTAssertEqual(publications, 2)
+        XCTAssertEqual(load.library?.snapshot.recordings.first?.pageCount, 2)
+    }
+
+    @MainActor
     func testOffloadPreservesRecordingAndTranscriptIdentityAfterIndexCacheRemoval() async throws {
         final class Drive: ArchiveCloudStore, @unchecked Sendable {
             var available = true
