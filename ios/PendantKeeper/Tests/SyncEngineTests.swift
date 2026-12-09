@@ -1931,7 +1931,7 @@ final class KeeperAutoTranscriptionTests: XCTestCase, @unchecked Sendable {
 
 @MainActor
 final class AutoSyncTests: XCTestCase, @unchecked Sendable {
-    func testReopenReminderIsOptionalAndTracksConfirmedBackgroundSync() async throws {
+    func testReopenReminderWorksWithManualOrAutomaticSync() async throws {
         let services = AutomationSpy()
         services.state.enabled = true
         services.state.qualified = true
@@ -1958,11 +1958,12 @@ final class AutoSyncTests: XCTestCase, @unchecked Sendable {
         policy.setReminderForeground(true)
         XCTAssertEqual(services.reopenReminders, [nil, delay, delay, nil])
 
-        policy.setReminderForeground(false)
         policy.setEnabled(false)
+        policy.setReminderForeground(false)
+        XCTAssertEqual(services.reopenReminders, [nil, delay, delay, nil, delay])
         policy.setEnabled(true)
         policy.setReopenReminderEnabled(false)
-        XCTAssertEqual(services.reopenReminders, [nil, delay, delay, nil, delay, nil, delay, nil])
+        XCTAssertEqual(services.reopenReminders, [nil, delay, delay, nil, delay, nil])
     }
 
     func testChargingExpirationWaitsForBothArchiveReleaseAndGraceInEitherOrder() async {

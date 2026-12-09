@@ -78,7 +78,6 @@ final class AutoSyncScheduler {
         guard state.qualified else { return }
         state.enabled = value
         services.setRefreshEnabled(value)
-        updateReopenReminder()
     }
 
     func setReopenReminderEnabled(_ enabled: Bool) {
@@ -100,7 +99,7 @@ final class AutoSyncScheduler {
 
     private func updateReopenReminder() {
         guard state.reopenReminderEnabled == true else { return }
-        let delay = state.enabled && !reminderForeground ? TimeInterval(Self.reopenReminderHours * 3600) : nil
+        let delay = reminderForeground ? nil : TimeInterval(Self.reopenReminderHours * 3600)
         services.setReopenReminder(after: delay)
     }
 
