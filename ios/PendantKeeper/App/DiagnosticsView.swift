@@ -38,8 +38,7 @@ struct DiagnosticsView: View {
                 ForEach(Array(events.reversed().enumerated()), id: \.offset) { _, event in
                     VStack(alignment: .leading) {
                         Text(event.detail).font(.caption.bold())
-                        Text(event.date.formatted(date: .abbreviated, time: .standard) + " · " + event.phase
-                             + (event.received.flatMap { r in event.total.map { " · \(r.formatted())/\($0.formatted()) pages" } } ?? ""))
+                        Text(bluetoothEventSubtitle(event))
                             .font(.caption2).foregroundStyle(.secondary)
                     }
                 }
@@ -82,6 +81,12 @@ struct DiagnosticsView: View {
             }
         }
         .navigationTitle("Diagnostics")
+    }
+
+    private func bluetoothEventSubtitle(_ event: BluetoothDiagnosticEvent) -> String {
+        let base = "\(event.date.formatted(date: .abbreviated, time: .standard)) · \(event.phase)"
+        guard let received = event.received, let total = event.total else { return base }
+        return "\(base) · \(received.formatted())/\(total.formatted()) pages"
     }
 }
 
