@@ -609,16 +609,16 @@ public final class KeeperArchive: @unchecked Sendable {
         // Before the commit as well as after it, as `retryAfterFreeingSpace` does: a scan running while
         // the page lands is never taken as current. Only the privacy generation moves.
         Self.archiveChanged()
+        let entry: LedgerEntry
         do {
-            try archive.capture(storageBuffer: bytes, scope: scope, index: index, day: day(for: bytes))
+            (_, entry) = try archive.captureEntry(storageBuffer: bytes, scope: scope, index: index, day: day(for: bytes))
         } catch {
             // A capture can fail after its page landed.
             Self.archiveChanged()
             throw error
         }
-        // At the commit itself, before the ledger lookup or anything else can fail or suspend.
+        // At the commit itself, before anything else can fail or suspend.
         Self.archiveChanged()
-        guard let entry = try archive.committedEntry(scope: scope, index: index) else { throw CoreError.corruptLedger }
         known[key] = entry
         // Omi fab07e226686d94f8ae506f5f83c64de947f53b6
         // app/ios/Runner/Batch/LimitlessBatchAudioWriter.swift:28,91-95 (50 packets/second).

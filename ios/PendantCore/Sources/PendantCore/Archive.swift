@@ -563,6 +563,11 @@ public final class Archive {
 
     @discardableResult
     public func capture(storageBuffer: Data, scope: PageScope, index: UInt32, day: String) throws -> FlashPage {
+        try captureEntry(storageBuffer: storageBuffer, scope: scope, index: index, day: day).page
+    }
+
+    @discardableResult
+    public func captureEntry(storageBuffer: Data, scope: PageScope, index: UInt32, day: String) throws -> (page: FlashPage, entry: LedgerEntry) {
         lock.lock()
         defer { lock.unlock() }
         guard !closed, let ledger, currentState == .ready ||
@@ -588,14 +593,18 @@ public final class Archive {
                 try files.writeOnce(storageBuffer, to: backup)
                 backupVerified = true
             }
-            if previous == nil {
+            let committed: LedgerEntry
+            if let previous {
+                committed = previous
+            } else {
                 let classification = page.index == index && page.session == scope.session ? page.classification : .unverified
                 let entry = LedgerEntry(scope: scope, index: index, rawPath: path, sha256: hash,
                                         classification: classification, verified: true, backupVerified: backupVerified,
                                         ackable: classification == .audio)
                 try ledger.append(entry)
+                committed = entry
             }
-            return page
+            return (page, committed)
         } catch CoreError.conflict {
             recordFault(.conflictingReplay)
             try files.writeOnce(storageBuffer, to: quarantine.appendingPathComponent("\(UUID().uuidString).page"))
@@ -614,7 +623,16 @@ public final class Archive {
         guard !closed, writer != nil, bytes.count <= 4 * 1024 * 1024 else { throw CoreError.storageFailure }
         let folder = conflictingReplay ? conflicts : unverified
         let path = "\(index)-\(SHA256.hex(bytes)).page"
-        try files.writeOnce(bytes, to: folder.appendingPathComponent(path))
+        let target = folder.appendingPathComponent(path)
+        do {
+            try files.writeOnce(bytes, to: target)
+        } catch where !dataAvailable && protection == .completeUnlessOpen && Self.isAccessError(error as NSError) {
+            guard try LocalFiles.exists(target),
+                  try fileType(target) == .typeRegular,
+                  (try FileManager.default.attributesOfItem(atPath: target.path)[.size] as? NSNumber)?.intValue == bytes.count else {
+                throw error
+            }
+        }
     }
 
     public func boundary(scope: PageScope, oldest: UInt32, newest: UInt32) -> AckBoundary {
@@ -954,16 +972,28 @@ public final class Archive {
     public func verifyOrRestorePrimary(_ bytes: Data, for entry: LedgerEntry) throws {
         lock.lock()
         defer { lock.unlock() }
-        guard !closed, writer != nil, currentState == .ready || (currentState == .paused && protection == .completeUnlessOpen),
+        guard !closed, writer != nil, let ledger,
+              currentState == .ready || (currentState == .paused && protection == .completeUnlessOpen),
               bytes.count <= 4 * 1024 * 1024, SHA256.hex(bytes) == entry.sha256 else { throw CoreError.storageFailure }
+        let lockedUnlessOpen = !dataAvailable && protection == .completeUnlessOpen
         do {
-            guard try committedEntry(scope: entry.scope, index: entry.index) == entry else { throw CoreError.corruptLedger }
+            do {
+                guard try ledger.entry(entry.scope, entry.index) == entry else { throw CoreError.corruptLedger }
+            } catch where lockedUnlessOpen && Self.isAccessError(error as NSError) {
+                guard try ledger.hasLookup(entry.scope, entry.index) else { throw CoreError.corruptLedger }
+            }
             let primary = try rawURL(entry.rawPath, in: root, scope: entry.scope, index: entry.index)
             if try LocalFiles.exists(primary) {
                 guard try fileType(primary) == .typeRegular else { throw CoreError.conflict }
                 let size = try FileManager.default.attributesOfItem(atPath: primary.path)[.size] as? NSNumber
                 guard size?.intValue == bytes.count else { throw CoreError.conflict }
-                guard try files.read(primary) == bytes else { throw CoreError.conflict }
+                do {
+                    guard try files.read(primary) == bytes else { throw CoreError.conflict }
+                } catch where lockedUnlessOpen && Self.isAccessError(error as NSError) {
+                    // Under Class B (CompleteUnlessOpen), closed existing files cannot be opened for reading
+                    // while locked. Hash, lookup presence, regular-file type and exact byte size are verified;
+                    // storage freeing remains disabled while locked and always re-reads bytes when unlocked.
+                }
             } else {
                 try files.writeOnce(bytes, to: primary)
             }

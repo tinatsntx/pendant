@@ -98,7 +98,7 @@ final class SyncEngine {
         var reconnectDelay: Double = 2
     }
 
-    private(set) var phase = Phase.idle
+    private(set) var phase = Phase.idle { didSet { notifyKeepScreenAwakeIfNeeded() } }
     private(set) var message = ""
     private(set) var progress: Progress?
     /// Throttled snapshot of `progress` for SwiftUI views so rapid page ingestion doesn't saturate `.main`.
@@ -117,14 +117,14 @@ final class SyncEngine {
     private(set) var storageRevision = 0
     private(set) var maintenanceProblem: String?
     private var maintenanceDue = false
-    private var maintenanceProgress: Foundation.Progress?
+    private var maintenanceProgress: Foundation.Progress? { didSet { notifyKeepScreenAwakeIfNeeded() } }
     private var maintenanceWaiters: [CheckedContinuation<Bool, Never>] = []
     private var activeFreeingJobs = 0
     var maintainingStorage: Bool { maintenanceProgress != nil }
     private(set) var libraryProblem: String?
     private(set) var diskFull = false
     private(set) var outstanding: [OutstandingWindow] = []
-    private(set) var exporting = false
+    private(set) var exporting = false { didSet { notifyKeepScreenAwakeIfNeeded() } }
     /// A stopped record found during an export: retired when the export ends, and no batch starts before then.
     private var retirementWaitsForExport: Bool { exporting && journal.active?.batchMayBeActive == false }
     /// The owner's Sync now, kept while a stopped record waits for the export to end. Spent only when its attempt
@@ -134,7 +134,12 @@ final class SyncEngine {
     private var protectedDataAvailable: Bool
     private var lockedCaptureReady = false
     private var waitForUnlock = false
-    private(set) var archiveOpening = false
+    private(set) var archiveOpening = false { didSet { notifyKeepScreenAwakeIfNeeded() } }
+    var onKeepScreenAwakeChanged: (@MainActor (Bool) -> Void)?
+    var shouldKeepScreenAwake: Bool {
+        phase != .idle || archiveOpening || exporting || maintainingStorage
+    }
+    private var lastKeepScreenAwake = false
     private var archiveWaiters: [AsyncStream<Result<KeeperArchive, Error>>.Continuation] = []
     var makeFreeing: (@MainActor (KeeperArchive, @escaping (String) -> Void) throws -> KeeperFreeing)?
     private var freeing: KeeperFreeing?
@@ -603,8 +608,24 @@ final class SyncEngine {
         protectedDataAvailable ? archiveReady : lockedCaptureReady && !waitForUnlock
     }
 
+    private var canContinueLockedCapture: Bool {
+        protectedDataAvailable || (lockedCaptureReady && !waitForUnlock && library != nil)
+    }
+
+    /// True while a confirmed BLE batch is actively streaming pages over `bluetooth-central`
+    /// without a BGAppRefreshTask or storage-freeing operation requiring a hard stop.
+    private var canContinueStreamingInBackground: Bool {
+        phase == .receiving &&
+        !startResponsePending &&
+        reserved == nil &&
+        refreshCompletion == nil &&
+        (progress?.delivered ?? 0) > 0 &&
+        canContinueLockedCapture
+    }
+
     private var canStartArchive: Bool {
-        let ready = attempt == .automatic ? automaticArchiveReady : archiveReady && protectedDataAvailable
+        let allowLocked = attempt == .automatic || (attempt == .manual && activeManualRetryLabel != nil)
+        let ready = allowLocked ? automaticArchiveReady : archiveReady && protectedDataAvailable
         return ready && journalProblem == nil && !recoveryNeeded
     }
 
@@ -762,14 +783,18 @@ final class SyncEngine {
             if library == nil && journalProblem == nil { launch() }
         }
         if !available {
-            manualReconnectRetries = 0
             cancelHistoryCheck()
             maintenanceProgress?.cancel()
             freeingAvailable = false
             suspendFreeing()
             archiveReady = false
             if phase == .receiving {
-                stopBatch(reason: "Protected storage became unavailable. Unlock the iPhone to resume.")
+                if lockedCaptureReady && !waitForUnlock && library != nil && reserved == nil {
+                    recordBluetoothDiagnostic(detail: "Screen locked; continuing sync with open archive")
+                } else {
+                    manualReconnectRetries = 0
+                    stopBatch(reason: "Protected storage became unavailable. Unlock the iPhone to resume.")
+                }
             }
         }
         if available && phase == .idle && journalProblem != nil { reloadJournal(); launch() }
@@ -940,6 +965,17 @@ final class SyncEngine {
         } catch { exportMessage = "Export failed: \(error.localizedDescription)" }
     }
 
+    private func backgroundTaskExpired() {
+        if canContinueStreamingInBackground {
+            backgroundDeadline?.cancel()
+            backgroundDeadline = nil
+            background?.end()
+            recordBluetoothDiagnostic(detail: "Background task window ended; continuing sync over Bluetooth")
+            return
+        }
+        backgroundTimeExpiring()
+    }
+
     func backgroundTimeExpiring() {
         manualReconnectRetries = 0
         suspendFreeing()
@@ -966,7 +1002,7 @@ final class SyncEngine {
     /// range and would consume the recorder's return, so the wake stays pending for the next execution.
     private func backgroundGrant() -> BackgroundGrant? {
         guard let background else { return BackgroundGrant(remaining: nil) }
-        background.begin { [weak self] in self?.backgroundTimeExpiring() }
+        background.begin { [weak self] in self?.backgroundTaskExpired() }
         let remaining = background.remainingBackgroundTime
         if let time = searchTime(remaining), time < timing.minimumSearch {
             background.end()
@@ -981,9 +1017,9 @@ final class SyncEngine {
         guard let delay = searchTime(remaining),
               phase == .receiving || phase == .checkingStatus || phase == .connecting
                 || phase == .freeing || (phase == .finding && (attempt == .automatic || purpose == .reconcile)) else { return }
-        if delay <= 0 { backgroundTimeExpiring() }
+        if delay <= 0 { backgroundTaskExpired() }
         else {
-            backgroundDeadline = scheduler.after(delay) { [weak self] in self?.backgroundTimeExpiring() }
+            backgroundDeadline = scheduler.after(delay) { [weak self] in self?.backgroundTaskExpired() }
         }
     }
 
@@ -1115,11 +1151,8 @@ final class SyncEngine {
 
     func setStorageForeground(_ active: Bool) {
         foreground = active
-        if !active {
-            syncAfterExport = false
-            manualReconnectRetries = 0
-            activeManualRetryLabel = nil
-        }
+        if active, let current = progress { setProgress(current, forceDisplay: true) }
+        if !active { syncAfterExport = false }
         if !active, trialRecorder != nil { suspendFreeing() }
     }
 
@@ -1530,11 +1563,13 @@ final class SyncEngine {
             let remaining: TimeInterval?
             if let grant { remaining = grant.remaining }
             else {
-                background?.begin { [weak self] in self?.backgroundTimeExpiring() }
+                background?.begin { [weak self] in self?.backgroundTaskExpired() }
                 remaining = background?.remainingBackgroundTime
             }
             if let remaining { sceneBackgroundTimeChanged(remaining: remaining) }
             guard phase == .finding else { return }
+        } else if attempt == .manual {
+            background?.begin { [weak self] in self?.backgroundTaskExpired() }
         }
         // Bluetooth that is already off or unauthorized is the owner's problem, not the recorder's range.
         if let problem = radio.unavailable { fail(problem); return }
@@ -1877,7 +1912,7 @@ final class SyncEngine {
         guard canStartArchive, let library else { end("The archive is unavailable."); return }
         message = "Preparing the iPhone archive…"
         let generation = connection
-        let allowOpenFiles = attempt == .automatic
+        let allowOpenFiles = attempt == .automatic || (attempt == .manual && activeManualRetryLabel != nil)
         arm(timing.archiveReadiness) { [weak self] in
             guard let self, self.phase == .checkingStatus, self.connection == generation else { return }
             self.fail("The iPhone archive is taking too long to get ready. Saved pages are kept. Tap Sync now to try again.")
@@ -1984,7 +2019,7 @@ final class SyncEngine {
             self?.stopBatch(reason: "The Pendant didn’t start sending pages. Tap Sync now to try again.")
         }
         if attempt != .automatic && reserved?.observing != true {
-            background?.begin { [weak self] in self?.backgroundTimeExpiring() }
+            background?.begin { [weak self] in self?.backgroundTaskExpired() }
         }
         if let remaining = background?.remainingBackgroundTime { sceneBackgroundTimeChanged(remaining: remaining) }
         guard phase == .receiving else {
@@ -2348,6 +2383,9 @@ final class SyncEngine {
         stopRejection = ""
         phase = .stopping
         message = "Stopping the download and confirming the Pendant is idle…"
+        if reserved?.observing != true {
+            background?.begin { [weak self] in self?.background?.end() }
+        }
         arm(timing.stop) { [weak self] in
             guard let self else { return }
             self.fail("The Pendant didn’t confirm that the download stopped." + self.stopRejection)
@@ -2520,7 +2558,7 @@ final class SyncEngine {
     private func commit(_ outcome: SyncOutcome, covered: [UInt32] = []) throws {
         if let record = journal.active, record.id == outcome.id { try settleHold(record, "it was retired") }
         try store.complete(outcome, covered: covered)
-        if let library { onArchiveNeedsScheduling?(library) }
+        if let library, protectedDataAvailable { onArchiveNeedsScheduling?(library) }
     }
 
     private func outcome(for record: SyncRecord, result: SyncOutcome.Result, note: String) -> SyncOutcome {
@@ -2589,7 +2627,7 @@ final class SyncEngine {
         if cleanupScheduled, phase == .disconnecting { return }
         cancelTimer()
         let allowRetry = retryAfterDisconnect && !sawUnresolvedFragment && !storageFreeingInUse &&
-            foreground && attempt == .manual && protectedDataAvailable && manualReconnectRetries > 0
+            attempt == .manual && canContinueLockedCapture && manualReconnectRetries > 0
         if let recovery = downloadsOnRecovery {
             downloadsOnRecovery = nil
             // Best effort: no gate depends on this record, and the next attempt checks the mode again. A STOP already
@@ -2724,12 +2762,18 @@ final class SyncEngine {
         return text + "."
     }
 
+    private func notifyKeepScreenAwakeIfNeeded() {
+        let active = shouldKeepScreenAwake
+        guard active != lastKeepScreenAwake else { return }
+        lastKeepScreenAwake = active
+        onKeepScreenAwakeChanged?(active)
+    }
+
     private func canAutoRetryForegroundDrop(reason: String?) -> Bool {
         guard reason == nil,
-              foreground,
               attempt == .manual,
               purpose == .sync,
-              protectedDataAvailable,
+              canContinueLockedCapture,
               manualReconnectRetries > 0,
               !storageFreeingInUse,
               !sawUnresolvedFragment,

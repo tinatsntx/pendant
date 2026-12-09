@@ -1352,7 +1352,7 @@ final class SyncEngineTests: XCTestCase, @unchecked Sendable {
     }
 
     @MainActor
-    func testProtectedStorageUnavailableWhileWritePendingStopsBeforeProgress() async throws {
+    func testProtectedStorageUnavailableWhileWritePendingContinuesOpenArchiveSync() async throws {
         let work = BufferedWork()
         let h = try Harness(work: work)
         defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
@@ -1361,17 +1361,21 @@ final class SyncEngineTests: XCTestCase, @unchecked Sendable {
         deliver(h, [1])
         XCTAssertEqual(h.engine.progress?.received, 0)
         h.engine.setProtectedDataAvailable(false)
+        XCTAssertEqual(h.engine.phase, .receiving)
+        XCTAssertEqual(h.radio.commands.last, .startBatch)
+        work.drain()
+        XCTAssertEqual(h.engine.progress?.received, 1)
+        XCTAssertFalse(h.engine.canSync)
+        deliver(h, [2, 3])
         XCTAssertEqual(h.radio.commands.last, .stopBatch)
         confirmStop(h)
         XCTAssertFalse(h.engine.recoveryNeeded)
-        XCTAssertNil(h.engine.lastOutcome)
-        work.drain()
-        XCTAssertEqual(h.engine.lastOutcome?.received, 1)
-        XCTAssertEqual(h.engine.lastOutcome?.result, .incomplete)
+        XCTAssertEqual(h.engine.lastOutcome?.received, 3)
+        XCTAssertEqual(h.engine.lastOutcome?.result, .complete)
         XCTAssertFalse(h.engine.canSync)
     }
 
-    func testProtectedWriteFailureOnRealQueueCannotDelayStopOrPublishSuccess() async throws {
+    func testProtectedWriteFailureOnRealQueueStopsWithoutPublishingSuccess() async throws {
         let work = SerialArchiveWork()
         let writing = expectation(description: "evidence write entered")
         let resume = DispatchSemaphore(value: 0)
@@ -1388,12 +1392,14 @@ final class SyncEngineTests: XCTestCase, @unchecked Sendable {
         h.radio.send(.payload(notification([scalar(5, 1)])))
         await fulfillment(of: [writing], timeout: 30)
         h.engine.setProtectedDataAvailable(false)
-        confirmStop(h)
-        XCTAssertFalse(h.engine.recoveryNeeded)
-        XCTAssertNil(h.engine.lastOutcome)
+        XCTAssertEqual(h.engine.phase, .receiving)
         resume.signal()
         await drain(work)
         await drain(work)
+        XCTAssertEqual(h.engine.phase, .stopping)
+        confirmStop(h)
+        await drain(work)
+        XCTAssertFalse(h.engine.recoveryNeeded)
         XCTAssertEqual(h.engine.lastOutcome?.result, .incomplete)
         XCTAssertEqual(h.engine.lastOutcome?.missingRanges, [.init(first: 1, last: 1)])
         XCTAssertTrue(h.engine.lastOutcome?.note.contains("save pages") == true)
@@ -2309,7 +2315,7 @@ final class AutoSyncTests: XCTestCase, @unchecked Sendable {
         }
     }
 
-    func testLockDuringAutomaticWriteStopsBeforeArchiveQueueDrains() async throws {
+    func testLockDuringAutomaticWriteContinuesOpenArchiveSync() async throws {
         let services = AutomationSpy()
         let work = BufferedWork()
         let h = try Harness(work: work, services: services)
@@ -2324,13 +2330,17 @@ final class AutoSyncTests: XCTestCase, @unchecked Sendable {
         work.hold = true
         deliver(h, [2])
         h.engine.setProtectedDataAvailable(false)
+        XCTAssertEqual(h.engine.phase, .receiving)
+        XCTAssertEqual(h.radio.commands.last, .startBatch)
+        work.drain()
+        XCTAssertEqual(h.engine.progress?.received, 1)
+        deliver(h, [1, 3])
         XCTAssertEqual(h.radio.commands.last, .stopBatch)
         confirmStop(h)
         XCTAssertFalse(h.engine.recoveryNeeded)
-        XCTAssertNil(services.state.lastAutomatic)
-        work.drain()
-        XCTAssertEqual(h.engine.lastOutcome?.result, .incomplete)
-        XCTAssertEqual(h.engine.lastOutcome?.received, 1)
+        XCTAssertEqual(h.engine.lastOutcome?.result, .complete)
+        XCTAssertEqual(h.engine.lastOutcome?.received, 3)
+        XCTAssertNotNil(services.state.lastAutomatic)
     }
 
     func testChargingExpirationWhileOpeningKeepsArchiveAvailableForNextWake() async throws {
@@ -10366,7 +10376,6 @@ final class DownloadsOnRecoveryTests: XCTestCase, @unchecked Sendable {
             ("radio failure", { $0.radio.send(.failed("Synthetic failure")) }),
             ("owner stop", { $0.engine.cancel() }),
             ("background expiry", { $0.engine.backgroundTimeExpiring() }),
-            ("protected data lost", { $0.engine.setProtectedDataAvailable(false) }),
             ("malformed notification", { $0.radio.send(.invalidPayload(Data([1]), "Synthetic malformed notification")) }),
             ("no first page", { $0.scheduler.fire() }),
         ]
@@ -10625,5 +10634,153 @@ final class DownloadsOnRecoveryTests: XCTestCase, @unchecked Sendable {
         deliver(h, [6, 7, 8, 9])
         XCTAssertEqual(h.engine.progress?.received, 10)
         XCTAssertEqual(h.engine.displayedProgress?.received, 10, "completion publishes immediately")
+    }
+
+    @MainActor
+    func testManualSyncContinuesAcrossScreenLockWithReplaysAndNewPagesAndUnlocksCleanly() async throws {
+        let h = try Harness()
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        h.engine.setStorageForeground(true)
+        // Archive page 1 first so the next sync has both a replay and new pages across screen lock.
+        startSync(h, oldest: 1, newest: 1)
+        deliver(h, [1])
+        confirmStop(h)
+
+        startSync(h, oldest: 1, newest: 3)
+        deliver(h, [1])
+        h.engine.setStorageForeground(false)
+        h.engine.setProtectedDataAvailable(false)
+        XCTAssertEqual(h.engine.phase, .receiving)
+        XCTAssertEqual(h.engine.diagnostics.bluetoothEvents?.last?.detail,
+                       "Screen locked; continuing sync with open archive")
+
+        deliver(h, [2, 3])
+        XCTAssertEqual(h.radio.commands.last, .stopBatch)
+        confirmStop(h)
+        XCTAssertEqual(h.engine.phase, .idle)
+        XCTAssertEqual(h.engine.lastOutcome?.result, .complete)
+        XCTAssertEqual(h.engine.lastOutcome?.replayed, 1)
+        XCTAssertEqual(h.engine.lastOutcome?.newPages, 2)
+
+        h.engine.returnToForeground(protectedDataAvailable: true)
+        XCTAssertTrue(h.engine.canSync)
+    }
+
+    @MainActor
+    func testActiveStreamingSyncContinuesPastBackgroundTaskExpirationWhilePreStreamAndRefreshStillStop() async throws {
+        // Case 1: Active confirmed BLE stream keeps running past UIKit background task expiration.
+        do {
+            let h = try Harness()
+            defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+            h.engine.setStorageForeground(true)
+            startSync(h, oldest: 1, newest: 3)
+            deliver(h, [1])
+            h.engine.setStorageForeground(false)
+            h.engine.sceneBackgroundTimeChanged(remaining: 25)
+            h.scheduler.fire()
+            XCTAssertEqual(h.engine.phase, .receiving)
+            XCTAssertEqual(h.radio.commands.last, .startBatch)
+            h.background.expiration?()
+            XCTAssertEqual(h.engine.phase, .receiving)
+            XCTAssertNil(h.background.expiration, "expired background task assertion is released")
+            deliver(h, [2, 3])
+            XCTAssertEqual(h.radio.commands.last, .stopBatch)
+            XCTAssertNotNil(h.background.expiration, "stop acquires a fresh assertion if needed")
+            confirmStop(h)
+            XCTAssertEqual(h.engine.phase, .idle)
+            XCTAssertEqual(h.engine.lastOutcome?.result, .complete)
+            XCTAssertNil(h.background.expiration)
+        }
+
+        // Case 2: No pages delivered yet still stops when background budget runs out.
+        do {
+            let h = try Harness()
+            defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+            startSync(h, oldest: 1, newest: 3)
+            h.engine.sceneBackgroundTimeChanged(remaining: 25)
+            h.scheduler.fire()
+            XCTAssertEqual(h.engine.phase, .stopping)
+            XCTAssertEqual(h.radio.commands.last, .stopBatch)
+            confirmStop(h)
+            XCTAssertEqual(h.engine.lastOutcome?.result, .incomplete)
+        }
+
+        // Case 3: BGAppRefreshTask expiration still stops even when pages are flowing.
+        do {
+            let services = AutomationSpy()
+            let h = try Harness(services: services)
+            defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+            h.engine.launch()
+            startSync(h, oldest: 1, newest: 1)
+            deliver(h, [1])
+            confirmStop(h)
+            var refreshed: [Bool] = []
+            h.engine.backgroundRefresh { refreshed.append($0) }
+            h.radio.send(.found(device, "Original"))
+            h.radio.ready()
+            h.radio.send(.payload(status(oldest: 1, newest: 3, request: UInt32(h.radio.commands.count))))
+            deliver(h, [1])
+            h.engine.expireRefresh()
+            XCTAssertEqual(h.engine.phase, .stopping)
+            XCTAssertEqual(h.radio.commands.last, .stopBatch)
+            XCTAssertEqual(refreshed, [false])
+            confirmStop(h)
+        }
+    }
+
+    @MainActor
+    func testManualSyncReconnectsAndCompletesAfterCleanDropWhileLockedInBackground() async throws {
+        let h = try Harness()
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        h.engine.setStorageForeground(true)
+        startSync(h, oldest: 10, newest: 12)
+        deliver(h, [10])
+        h.engine.setStorageForeground(false)
+        h.engine.setProtectedDataAvailable(false)
+        XCTAssertEqual(h.engine.phase, .receiving)
+
+        h.radio.drop(detail: "CBError 6: The connection has timed out unexpectedly.")
+        XCTAssertEqual(h.engine.phase, .finding)
+        XCTAssertTrue(h.engine.message.contains("retry 1 of 2"), h.engine.message)
+        h.radio.send(.found(device, "Test Pendant"))
+        h.radio.ready()
+        confirmStop(h)
+        h.radio.ready()
+        h.radio.send(.payload(status(oldest: 10, newest: 12, request: h.radio.lastRequest)))
+        XCTAssertEqual(h.engine.phase, .receiving)
+        deliver(h, [10, 11, 12])
+        confirmStop(h)
+        XCTAssertEqual(h.engine.phase, .idle)
+        XCTAssertEqual(h.engine.lastOutcome?.result, .complete)
+        XCTAssertEqual(h.engine.lastOutcome?.replayed, 1)
+        XCTAssertEqual(h.engine.lastOutcome?.newPages, 2)
+    }
+
+    @MainActor
+    func testKeepScreenAwakeCallbackTracksSyncAndExportLifecycle() async throws {
+        let work = BufferedWork()
+        let h = try Harness(work: work)
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        var transitions: [Bool] = []
+        h.engine.onKeepScreenAwakeChanged = { transitions.append($0) }
+        XCTAssertFalse(h.engine.shouldKeepScreenAwake)
+
+        startSync(h, oldest: 1, newest: 1)
+        XCTAssertTrue(h.engine.shouldKeepScreenAwake)
+        XCTAssertEqual(transitions, [true])
+        deliver(h, [1])
+        confirmStop(h)
+        XCTAssertFalse(h.engine.shouldKeepScreenAwake)
+        XCTAssertEqual(transitions.last, false)
+        // Completed sync schedules post-sync storage maintenance, which also toggles keep-awake cleanly.
+        XCTAssertEqual(transitions, [true, false, true, false])
+
+        work.hold = true
+        h.engine.exportArchive(documents: h.documents)
+        XCTAssertTrue(h.engine.shouldKeepScreenAwake)
+        XCTAssertEqual(transitions, [true, false, true, false, true])
+        work.drain()
+        XCTAssertFalse(h.engine.shouldKeepScreenAwake)
+        XCTAssertEqual(transitions, [true, false, true, false, true, false])
     }
 }

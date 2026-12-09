@@ -101,6 +101,13 @@ final class Ledger {
         try entry(scopeDirectory: scope.directoryName, index: index)
     }
 
+    func hasLookup(_ scope: PageScope, _ index: UInt32) throws -> Bool {
+        let pointer = lookup(scope.directoryName, index)
+        guard try LocalFiles.exists(pointer) else { return false }
+        let type = try FileManager.default.attributesOfItem(atPath: pointer.path)[.type] as? FileAttributeType
+        return type == .typeRegular
+    }
+
     func entry(scopeDirectory: String, index: UInt32) throws -> LedgerEntry? {
         guard let location = try location(for: scopeDirectory, index) else { return nil }
         return try readEntry(at: location, scopeDirectory: scopeDirectory, index: index)

@@ -4,50 +4,74 @@ import UIKit
 @main
 struct PendantKeeperApp: App {
     @UIApplicationDelegateAdaptor(KeeperAppDelegate.self) private var delegate
-    private var engine: SyncEngine { delegate.engine }
-    @Environment(\.scenePhase) private var scenePhase
-    private var libraryWorkActive: Bool {
-        engine.archiveOpening || delegate.automation.media?.recordingLibrary.isLoading == true
-    }
 
     var body: some Scene {
         WindowGroup {
-            TabView {
-                KeeperLibraryTab(section: .today)
-                    .tabItem { Label("Today", systemImage: "calendar") }
-                KeeperLibraryTab(section: .recordings)
-                    .tabItem { Label("Recordings", systemImage: "waveform") }
-                SyncTab()
-                    .tabItem { Label("Sync", systemImage: "arrow.triangle.2.circlepath") }
-                ArchiveTab()
-                    .tabItem { Label("Archive", systemImage: "archivebox") }
-            }
-            .environment(engine)
-            .environment(delegate.automation)
-            .onAppear {
-                engine.setStorageForeground(scenePhase == .active)
-                if scenePhase == .active { engine.automation?.setReminderForeground(true) }
-            }
-            .alert("Pendant storage", isPresented: Binding(
-                get: { scenePhase == .active && engine.storageFreeingAlert != nil },
-                set: { if !$0 { engine.storageFreeingAlert = nil } }
-            )) {
-                Button("OK") { engine.storageFreeingAlert = nil }
-            } message: { Text(engine.storageFreeingAlert ?? "") }
-            .onChange(of: engine.phase) { _, phase in UIApplication.shared.isIdleTimerDisabled = phase != .idle }
-            .onChange(of: libraryWorkActive, initial: true) { _, active in
-                delegate.setLibraryWorkActive(active)
-            }
-            .onChange(of: scenePhase) { _, next in
-                engine.setStorageForeground(next == .active)
-                engine.sceneBackgroundTimeChanged(remaining: next == .background ? UIApplication.shared.backgroundTimeRemaining : nil)
-                if next == .active {
-                    delegate.setLibraryWorkActive(libraryWorkActive)
-                    engine.automation?.setReminderForeground(true)
-                    engine.returnToForeground(protectedDataAvailable: UIApplication.shared.isProtectedDataAvailable)
-                } else if next == .background {
-                    engine.automation?.setReminderForeground(false)
-                }
+            KeeperRootView(delegate: delegate)
+                .environment(delegate.engine)
+                .environment(delegate.automation)
+        }
+    }
+}
+
+private struct KeeperRootView: View {
+    let delegate: KeeperAppDelegate
+    @Environment(SyncEngine.self) private var engine
+    @Environment(KeeperAutomation.self) private var automation
+    @Environment(\.scenePhase) private var scenePhase
+
+    private var libraryWorkActive: Bool {
+        engine.archiveOpening || automation.media?.recordingLibrary.isLoading == true
+    }
+
+    private var keepScreenAwake: Bool {
+        engine.shouldKeepScreenAwake || libraryWorkActive
+    }
+
+    var body: some View {
+        TabView {
+            KeeperLibraryTab(section: .today)
+                .tabItem { Label("Today", systemImage: "calendar") }
+            KeeperLibraryTab(section: .recordings)
+                .tabItem { Label("Recordings", systemImage: "waveform") }
+            SyncTab()
+                .tabItem { Label("Sync", systemImage: "arrow.triangle.2.circlepath") }
+            ArchiveTab()
+                .tabItem { Label("Archive", systemImage: "archivebox") }
+        }
+        .onAppear {
+            let active = scenePhase == .active
+            engine.setStorageForeground(active)
+            delegate.setScreenActive(active)
+            delegate.setLibraryWorkActive(libraryWorkActive)
+            delegate.setEngineKeepAwake(engine.shouldKeepScreenAwake, resetTimer: active)
+            if active { engine.automation?.setReminderForeground(true) }
+        }
+        .alert("Pendant storage", isPresented: Binding(
+            get: { scenePhase == .active && engine.storageFreeingAlert != nil },
+            set: { if !$0 { engine.storageFreeingAlert = nil } }
+        )) {
+            Button("OK") { engine.storageFreeingAlert = nil }
+        } message: { Text(engine.storageFreeingAlert ?? "") }
+        .onChange(of: keepScreenAwake, initial: true) { _, _ in
+            delegate.setLibraryWorkActive(libraryWorkActive)
+            delegate.setEngineKeepAwake(engine.shouldKeepScreenAwake)
+        }
+        .onChange(of: libraryWorkActive, initial: true) { _, active in
+            delegate.setLibraryWorkActive(active)
+        }
+        .onChange(of: scenePhase) { _, next in
+            let active = next == .active
+            engine.setStorageForeground(active)
+            delegate.setScreenActive(active)
+            engine.sceneBackgroundTimeChanged(remaining: next == .background ? UIApplication.shared.backgroundTimeRemaining : nil)
+            if active {
+                delegate.setLibraryWorkActive(libraryWorkActive)
+                delegate.setEngineKeepAwake(engine.shouldKeepScreenAwake, resetTimer: true)
+                engine.automation?.setReminderForeground(true)
+                engine.returnToForeground(protectedDataAvailable: UIApplication.shared.isProtectedDataAvailable)
+            } else if next == .background {
+                engine.automation?.setReminderForeground(false)
             }
         }
     }
@@ -58,6 +82,9 @@ final class KeeperAppDelegate: NSObject, UIApplicationDelegate {
     private let radio = KeeperBluetooth()
     private let services = IPhoneAutomation()
     private let libraryBackground = IPhoneBackgroundTask(name: "Open recording library")
+    private var screenActive = false
+    private var engineKeepAwake = false
+    private var libraryKeepAwake = false
     lazy var automation = KeeperAutomation(requestCharging: services.submitChargingRequest)
     lazy var engine = SyncEngine.live(protectedDataAvailable: UIApplication.shared.isProtectedDataAvailable,
                                       radio: radio, services: services)
@@ -69,6 +96,9 @@ final class KeeperAppDelegate: NSObject, UIApplicationDelegate {
         // needs them, so they can never delay sync or Bluetooth restoration.
         _ = KeeperPrivacy.shared
         engine.onArchiveNeedsScheduling = automation.schedule(in:)
+        engine.onKeepScreenAwakeChanged = { [weak self] active in
+            self?.setEngineKeepAwake(active)
+        }
         services.register(engine: engine, automation: automation)
         // A Shortcut can run while Keeper is still opening its archive after a cold launch.
         KeeperMedia.opener = { [automation, engine] in try await automation.openMedia(engine: engine) }
@@ -89,7 +119,19 @@ final class KeeperAppDelegate: NSObject, UIApplicationDelegate {
         engine.setProtectedDataAvailable(true)
     }
 
+    func setScreenActive(_ active: Bool) {
+        screenActive = active
+        applyIdleTimer(resetTimer: active)
+    }
+
+    func setEngineKeepAwake(_ active: Bool, resetTimer: Bool = false) {
+        engineKeepAwake = active
+        applyIdleTimer(resetTimer: resetTimer)
+    }
+
     func setLibraryWorkActive(_ active: Bool) {
+        libraryKeepAwake = active
+        applyIdleTimer(resetTimer: false)
         if active {
             guard UIApplication.shared.applicationState != .background else { return }
             // Expiration releases the assertion. Work resumes with the process if iOS suspends it.
@@ -97,6 +139,15 @@ final class KeeperAppDelegate: NSObject, UIApplicationDelegate {
         } else {
             libraryBackground.end()
         }
+    }
+
+    private func applyIdleTimer(resetTimer: Bool) {
+        let shouldDisable = (screenActive || UIApplication.shared.applicationState == .active)
+            && (engineKeepAwake || libraryKeepAwake)
+        if shouldDisable && resetTimer && UIApplication.shared.isIdleTimerDisabled {
+            UIApplication.shared.isIdleTimerDisabled = false
+        }
+        UIApplication.shared.isIdleTimerDisabled = shouldDisable
     }
 }
 

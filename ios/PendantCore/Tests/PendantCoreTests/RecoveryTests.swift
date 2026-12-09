@@ -44,6 +44,59 @@ final class RecoveryTests: XCTestCase {
         XCTAssertEqual(reopen.entries.map(\.index), [0, 1])
     }
 
+    func testLockedCaptureEntryReplaysRestoreAndRejectsSizeMismatchWithClassBSimulation() throws {
+        let sandbox = try sandbox()
+        let files = SimulatedClassBFiles()
+        let archive = try Archive(root: sandbox, backupRoot: nil,
+                                  local: LocalFiles(protection: .completeUnlessOpen),
+                                  files: files)
+        let (_, entry0) = try archive.captureEntry(storageBuffer: synthetic(0), scope: scope(), index: 0, day: "2026-11-17")
+        let (_, entry2) = try archive.captureEntry(storageBuffer: synthetic(2), scope: scope(), index: 2, day: "2026-11-17")
+        let unverified = Data([0xAA, 0xBB, 0xCC, 0xDD])
+        try archive.preserveUnverifiedCapture(unverified, index: 9, conflictingReplay: false)
+
+        // Simulate iPhone lock: Class B denies reopening existing closed files while allowing O_CREAT and open handles.
+        files.locked = true
+        try archive.setProtectedDataAvailable(false)
+        XCTAssertEqual(archive.state, .paused)
+
+        // New page capture returns the committed LedgerEntry without reading closed files.
+        let (_, entry1) = try archive.captureEntry(storageBuffer: synthetic(1), scope: scope(), index: 1, day: "2026-11-17")
+        XCTAssertEqual(entry1.index, 1)
+        XCTAssertEqual(entry1.sha256, SHA256.hex(synthetic(1)))
+
+        // Existing replay succeeds while locked after checking hash, lookup presence, regular file and size.
+        try archive.verifyOrRestorePrimary(synthetic(0), for: entry0)
+
+        // Re-preserving an existing content-addressed unverified file and saving a new one both succeed while locked.
+        try archive.preserveUnverifiedCapture(unverified, index: 9, conflictingReplay: false)
+        try archive.preserveUnverifiedCapture(Data([0x11, 0x22, 0x33]), index: 10, conflictingReplay: false)
+
+        // A missing primary is durably restored even while locked.
+        let missingPath = sandbox.appendingPathComponent(entry2.rawPath)
+        try FileManager.default.removeItem(at: missingPath)
+        try archive.verifyOrRestorePrimary(synthetic(2), for: entry2)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: missingPath.path))
+
+        // Unlock restores full byte-by-byte verification and sees all three entries.
+        files.locked = false
+        try archive.setProtectedDataAvailable(true)
+        XCTAssertEqual(archive.state, .ready)
+        XCTAssertEqual(archive.entries.map(\.index), [0, 2, 1])
+        try archive.verifyOrRestorePrimary(synthetic(0), for: entry0)
+        try archive.verifyOrRestorePrimary(synthetic(1), for: entry1)
+        try archive.verifyOrRestorePrimary(synthetic(2), for: entry2)
+
+        // Size mismatch while locked still faults integrity immediately.
+        files.locked = true
+        try archive.setProtectedDataAvailable(false)
+        let primary0 = sandbox.appendingPathComponent(entry0.rawPath)
+        try Data([0x01]).write(to: primary0)
+        XCTAssertThrowsError(try archive.verifyOrRestorePrimary(synthetic(0), for: entry0))
+        XCTAssertEqual(archive.state, .faulted(.integrity))
+        archive.close()
+    }
+
     func testPrimaryOnlyReceiptCannotQualifyAsBackup() throws {
         let sandbox = try sandbox()
         let current = try scope()
@@ -1043,6 +1096,27 @@ private final class NoReopenFiles: DurableFiles {
 
     func read(_ url: URL) throws -> Data { throw CocoaError(.fileReadNoPermission) }
     func writeOnce(_ bytes: Data, to url: URL) throws { try base.writeOnce(bytes, to: url) }
+    func append(_ bytes: Data, through handle: FileHandle, at url: URL) throws {
+        try base.append(bytes, through: handle, at: url)
+    }
+}
+
+private final class SimulatedClassBFiles: DurableFiles {
+    private let base = LocalFiles(protection: .completeUnlessOpen)
+    var locked = false
+
+    func read(_ url: URL) throws -> Data {
+        if locked { throw CocoaError(.fileReadNoPermission) }
+        return try base.read(url)
+    }
+
+    func writeOnce(_ bytes: Data, to url: URL) throws {
+        if locked && FileManager.default.fileExists(atPath: url.path) {
+            throw CocoaError(.fileWriteNoPermission)
+        }
+        try base.writeOnce(bytes, to: url)
+    }
+
     func append(_ bytes: Data, through handle: FileHandle, at url: URL) throws {
         try base.append(bytes, through: handle, at: url)
     }
