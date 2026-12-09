@@ -15,17 +15,24 @@ protocol SyncScheduler: AnyObject {
 final class TaskScheduler: SyncScheduler {
     var now: Date { Date() }
     private final class Handle: SyncTimer {
-        var task: Task<Void, Never>?
-        func cancel() { task?.cancel() }
+        var item: DispatchWorkItem?
+        func cancel() {
+            item?.cancel()
+            item = nil
+        }
     }
 
     func after(_ seconds: Double, _ action: @escaping @MainActor () -> Void) -> any SyncTimer {
         let handle = Handle()
-        handle.task = Task { @MainActor in
-            do { try await Task.sleep(for: .seconds(seconds)) } catch { return }
-            guard !Task.isCancelled else { return }
-            action()
+        let item = DispatchWorkItem { [weak handle] in
+            MainActor.assumeIsolated {
+                guard handle?.item != nil else { return }
+                handle?.item = nil
+                action()
+            }
         }
+        handle.item = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + max(0, seconds), execute: item)
         return handle
     }
 }
@@ -85,11 +92,18 @@ final class SyncEngine {
         /// The shortest background search worth starting. Less than this says nothing about range and would
         /// spend the recorder's return on a search that expires before it can find the link.
         var minimumSearch: Double = 5
+        /// Automatic foreground reconnect retries when a clean manual sync loses Bluetooth unexpectedly.
+        var foregroundReconnectRetries: Int = 2
+        /// Delay before retrying a foreground manual sync that dropped before a batch started.
+        var reconnectDelay: Double = 2
     }
 
     private(set) var phase = Phase.idle
     private(set) var message = ""
     private(set) var progress: Progress?
+    /// Throttled snapshot of `progress` for SwiftUI views so rapid page ingestion doesn't saturate `.main`.
+    private(set) var displayedProgress: Progress?
+    private var lastProgressPublish: Date?
     private(set) var candidates: [UUID: String] = [:]
     private(set) var pendant: RememberedPendant?
     private(set) var recoveryNeeded = false
@@ -309,6 +323,11 @@ final class SyncEngine {
     /// `afterDisconnect` is the automatic cleanup reconnect. `end` never replaces it.
     private var cleanupScheduled = false
     private var automaticCleanupUsed = false
+    /// Disconnect detail carried into automatic cleanup so the retired outcome and status message keep it.
+    private var lastInterruptionDetail: String?
+    /// Remaining automatic reconnect retries for an active foreground manual sync.
+    private var manualReconnectRetries = 0
+    private var activeManualRetryLabel: String?
     private var launched = false
     private var archiveChanged = false
     private var endingBatch: UUID?
@@ -515,6 +534,9 @@ final class SyncEngine {
         }
         attempt = .manual
         automaticCleanupUsed = false
+        lastInterruptionDetail = nil
+        activeManualRetryLabel = nil
+        manualReconnectRetries = foreground ? timing.foregroundReconnectRetries : 0
         if recoveryNeeded { begin(.cleanup(thenSync: true)) } else { begin(.sync) }
     }
 
@@ -565,6 +587,8 @@ final class SyncEngine {
 
     /// The user's Stop button. A running batch is stopped cleanly and stays resumable.
     func cancel() {
+        manualReconnectRetries = 0
+        activeManualRetryLabel = nil
         switch phase {
         case .freeing: suspendFreeing()
         case .receiving: stopBatch(reason: "Stopped. Tap Sync now to continue; pages already saved are kept.")
@@ -738,6 +762,7 @@ final class SyncEngine {
             if library == nil && journalProblem == nil { launch() }
         }
         if !available {
+            manualReconnectRetries = 0
             cancelHistoryCheck()
             maintenanceProgress?.cancel()
             freeingAvailable = false
@@ -916,6 +941,7 @@ final class SyncEngine {
     }
 
     func backgroundTimeExpiring() {
+        manualReconnectRetries = 0
         suspendFreeing()
         if phase == .receiving {
             stopBatch(reason: "Background time expired. Tap Sync now to resume.")
@@ -1089,7 +1115,11 @@ final class SyncEngine {
 
     func setStorageForeground(_ active: Bool) {
         foreground = active
-        if !active { syncAfterExport = false }
+        if !active {
+            syncAfterExport = false
+            manualReconnectRetries = 0
+            activeManualRetryLabel = nil
+        }
         if !active, trialRecorder != nil { suspendFreeing() }
     }
 
@@ -1470,7 +1500,7 @@ final class SyncEngine {
         anomalyReported = false
         sawUnresolvedFragment = false
         batchProblem = nil
-        progress = next == .sync ? nil : progress
+        if next == .sync { setProgress(nil, forceDisplay: true) }
         let wanted: UUID?
         switch next {
         case .sync: wanted = pendant?.id
@@ -1482,7 +1512,12 @@ final class SyncEngine {
         phase = .finding
         switch next {
         case .sync: message = "Looking for your Pendant…"
-        case .cleanup: message = "Reconnecting to stop the interrupted download…"
+        case .cleanup(let thenSync):
+            if thenSync, let retry = activeManualRetryLabel {
+                message = "Reconnecting to stop the interrupted download and continue (\(retry))…"
+            } else {
+                message = "Reconnecting to stop the interrupted download…"
+            }
         case .reconcile: message = "Checking the previous storage-free request…"
         case .freshStatus: message = "Opening a fresh connection to check the original recorder’s status…"
         }
@@ -1733,13 +1768,21 @@ final class SyncEngine {
                     preflightRequest = request
                     downloadsOnRecovery = .awaitingOff(request)
                 }
-            case let .disconnected(reason):
+            case let .disconnected(reason, detail):
                 radioClosed = true
-                if reason != nil { automaticCleanupUsed = true }
-                end(reason ?? "The Pendant disconnected.")
+                if reason != nil {
+                    automaticCleanupUsed = true
+                    manualReconnectRetries = 0
+                }
+                let dropText = disconnectMessage(reason: reason, detail: detail)
+                recordBluetoothDiagnostic(detail: reason ?? detail ?? "Link disconnected (no error reported)")
+                let retryForeground = canAutoRetryForegroundDrop(reason: reason)
+                end(dropText, retryAfterDisconnect: retryForeground)
             case let .failed(reason):
+                recordBluetoothDiagnostic(detail: reason)
                 fail(reason)
             case let .unreachable(reason):
+                recordBluetoothDiagnostic(detail: reason)
                 // The system gave up on the connect request before the physical link, like a connect timeout.
                 giveUp(reason)
             }
@@ -1934,7 +1977,7 @@ final class SyncEngine {
         deliveredIndices = []
         stopReason = nil
         stoppedForUnverified = false
-        progress = Progress(window: window, started: now())
+        setProgress(Progress(window: window, started: now()), forceDisplay: true)
         phase = .receiving
         message = "Downloading \(window.count.formatted()) pages…"
         arm(timing.firstPage) { [weak self] in
@@ -2247,7 +2290,7 @@ final class SyncEngine {
         if let invalidated, receivedIndices.remove(invalidated) != nil, current.window.requires(invalidated) {
             current.received -= 1
         }
-        progress = current
+        setProgress(current)
         if let failure {
             holdReleaseFailed("the archive could not save a page")
             if !protectedDataAvailable { waitForUnlock = true }
@@ -2262,13 +2305,17 @@ final class SyncEngine {
         }
         guard phase == .receiving else { return }
         if current.received == current.window.count {
+            setProgress(current, forceDisplay: true)
             stopBatch(reason: nil)
         } else if current.delivered == current.window.count {
+            setProgress(current, forceDisplay: true)
             stopBatch(reason: Self.unverifiedDelivery(current.window.count - current.received))
             stoppedForUnverified = phase == .stopping
         } else if current.received > previousCount || delivering {
             arm(timing.stall) { [weak self] in
-                self?.stopBatch(reason: "The Pendant stopped sending pages. Tap Sync now to continue; saved pages are kept.")
+                guard let self else { return }
+                self.recordBluetoothDiagnostic(detail: "No pages received for \(Int(self.timing.stall))s (stall timeout)")
+                self.stopBatch(reason: "The Pendant stopped sending pages. Tap Sync now to continue; saved pages are kept.")
             }
         }
     }
@@ -2334,7 +2381,8 @@ final class SyncEngine {
             let drain = { [weak self] in
                 guard let self else { return }
                 self.endingBatch = record.id
-                self.work.submit({}) { [weak self] _ in
+                let library = self.library
+                self.work.submit({ library?.finishSyncWitnesses(for: record.id) }) { [weak self] _ in
                     self?.finishSync(for: record.id)
                 }
             }
@@ -2368,7 +2416,10 @@ final class SyncEngine {
         }
         // An interrupted batch is now confirmed off. Retire it; its saved pages stay in the archive.
         // A held record was already locked by `settleHold` before the gate cleared.
-        try commit(outcome(for: journal.active ?? record, result: .interrupted, note: "Stopped on a later connection."))
+        let interruption = lastInterruptionDetail
+        lastInterruptionDetail = nil
+        let interruptedNote = interruption.map { "\($0) Stopped on a later connection." } ?? "Stopped on a later connection."
+        try commit(outcome(for: journal.active ?? record, result: .interrupted, note: interruptedNote))
         lastOutcome = journal.history.last
         outstanding = journal.outstanding ?? []
         if purpose == .cleanup(thenSync: true) {
@@ -2383,14 +2434,17 @@ final class SyncEngine {
                     self.end("Interrupted download stopped. Checking the pending storage request.")
                 } else {
                     self.purpose = .sync
-                    self.progress = nil
+                    self.automaticCleanupUsed = false
+                    self.setProgress(nil, forceDisplay: true)
                     self.bindNewGeneration()
                     self.connect()
                 }
             })
         } else {
+            let stopSummary = interruption.map { "\($0) The interrupted download is stopped. You can sync now." }
+                ?? "The interrupted download is stopped. You can sync now."
             disconnect(then: { [weak self] in
-                self?.end("The interrupted download is stopped. You can sync now.")
+                self?.end(stopSummary)
             })
         }
     }
@@ -2522,7 +2576,8 @@ final class SyncEngine {
         end(reason)
     }
 
-    private func end(_ text: String) {
+    private func end(_ text: String, retryAfterDisconnect: Bool = false) {
+        if let current = progress { setProgress(current, forceDisplay: true) }
         // Before anything else, even a repeated end: an open or link-dropped message is reported, never lost.
         if downloadsOnRecovery != nil || !radio.unfinishedMessages.isEmpty {
             unresolvedFragments(radio.discardPartialMessages(), "dropped when the attempt ended")
@@ -2533,6 +2588,8 @@ final class SyncEngine {
         // error, a failure while disconnecting) neither replaces nor cancels it, nor its disconnect timeout.
         if cleanupScheduled, phase == .disconnecting { return }
         cancelTimer()
+        let allowRetry = retryAfterDisconnect && !sawUnresolvedFragment && !storageFreeingInUse &&
+            foreground && attempt == .manual && protectedDataAvailable && manualReconnectRetries > 0
         if let recovery = downloadsOnRecovery {
             downloadsOnRecovery = nil
             // Best effort: no gate depends on this record, and the next attempt checks the mode again. A STOP already
@@ -2559,14 +2616,41 @@ final class SyncEngine {
         stopStatusRequest = nil
         if gate && purpose != .freshStatus && !automaticCleanupUsed {
             automaticCleanupUsed = true
-            message = text + " Reconnecting to make sure the Pendant stopped sending…"
-            disconnect(then: { [weak self] in self?.begin(.cleanup(thenSync: false)) }, cleanup: true)
+            lastInterruptionDetail = text
+            let thenSync = allowRetry && journal.active?.held != true
+            if thenSync {
+                manualReconnectRetries -= 1
+                let retryNumber = timing.foregroundReconnectRetries - manualReconnectRetries
+                activeManualRetryLabel = "retry \(retryNumber) of \(timing.foregroundReconnectRetries)"
+                message = text + " Reconnecting to stop and continue (\(activeManualRetryLabel ?? ""))…"
+            } else {
+                activeManualRetryLabel = nil
+                message = text + " Reconnecting to make sure the Pendant stopped sending…"
+            }
+            disconnect(then: { [weak self] in self?.begin(.cleanup(thenSync: thenSync)) }, cleanup: true)
+            return
+        }
+        if !gate && allowRetry && radioClosed {
+            manualReconnectRetries -= 1
+            let retryNumber = timing.foregroundReconnectRetries - manualReconnectRetries
+            activeManualRetryLabel = "retry \(retryNumber) of \(timing.foregroundReconnectRetries)"
+            connection = UUID()
+            radio.event = nil
+            phase = .finding
+            message = text + " Reconnecting (\(activeManualRetryLabel ?? ""))…"
+            arm(timing.reconnectDelay) { [weak self] in
+                guard let self, self.phase == .finding else { return }
+                self.begin(.sync)
+            }
             return
         }
         if !radioClosed {
             disconnect(then: { [weak self] in self?.end(text) })
             return
         }
+        lastInterruptionDetail = nil
+        activeManualRetryLabel = nil
+        manualReconnectRetries = 0
         message = gate
             ? text + " The Pendant may still be sending. Tap “Stop interrupted sync” with the Pendant nearby."
             : text
@@ -2613,7 +2697,60 @@ final class SyncEngine {
         refreshSummary()
     }
 
-    // MARK: Timers
+    // MARK: Progress, Diagnostics & Timers
+
+    private func setProgress(_ next: Progress?, forceDisplay: Bool = false) {
+        progress = next
+        guard let next else {
+            displayedProgress = nil
+            lastProgressPublish = nil
+            return
+        }
+        let time = now()
+        let due = lastProgressPublish.map { time.timeIntervalSince($0) >= 0.25 } ?? true
+        if forceDisplay || displayedProgress == nil || next.received <= 1 || next.received == next.window.count || due {
+            displayedProgress = next
+            lastProgressPublish = time
+        }
+    }
+
+    private func disconnectMessage(reason: String?, detail: String?) -> String {
+        if let reason { return reason }
+        var text = "The Pendant disconnected"
+        if let detail, !detail.isEmpty { text += " (\(detail))" }
+        if let progress, phase == .receiving || phase == .stopping {
+            text += " at \(progress.received.formatted()) of \(progress.window.count.formatted()) pages"
+        }
+        return text + "."
+    }
+
+    private func canAutoRetryForegroundDrop(reason: String?) -> Bool {
+        guard reason == nil,
+              foreground,
+              attempt == .manual,
+              purpose == .sync,
+              protectedDataAvailable,
+              manualReconnectRetries > 0,
+              !storageFreeingInUse,
+              !sawUnresolvedFragment,
+              downloadsOnRecovery == nil,
+              !startResponsePending,
+              holdRelease == nil,
+              radio.unfinishedMessages.isEmpty,
+              journal.active?.held != true,
+              phase == .connecting || phase == .checkingStatus || phase == .receiving else { return false }
+        return true
+    }
+
+    private func recordBluetoothDiagnostic(detail: String) {
+        diagnosticsStore.recordBluetoothEvent(
+            phase: String(describing: phase),
+            received: progress?.received,
+            total: progress?.window.count,
+            detail: detail
+        )
+        diagnostics = diagnosticsStore.diagnostics
+    }
 
     private func arm(_ seconds: Double, _ action: @escaping @MainActor () -> Void) {
         timer?.cancel()

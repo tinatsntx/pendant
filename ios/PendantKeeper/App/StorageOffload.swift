@@ -334,7 +334,7 @@ struct KeeperStorageOffload: Sendable {
                     } else {
                         // Leave exports containing recovery evidence, user additions or unknown formats intact.
                         guard ["raw-manifest.json", "ledger/ledger.jsonl", "sync-journal.json"].contains(item.path)
-                                || (item.path.hasPrefix("windows/") && item.path.hasSuffix(".json")) else { throw CoreError.unsafePath }
+                                || (item.path.hasPrefix("windows/") && (item.path.hasSuffix(".json") || item.path.hasSuffix(".jsonl"))) else { throw CoreError.unsafePath }
                     }
                 }
                 try FileManager.default.removeItem(at: url)

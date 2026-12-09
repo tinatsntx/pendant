@@ -67,7 +67,7 @@ final class KeeperBluetooth: NSObject, KeeperRadio, @preconcurrency CBCentralMan
 
     func standby(_ id: UUID?, connected: @escaping (UUID, KeeperStandbyLink) -> Void) {
         guard let id else {
-            if watching != nil || (event == nil && central != nil) { retire() }
+            if watching != nil || (event == nil && (target != nil || draining != nil || restartingPending != nil)) { retire() }
             return
         }
         onConnection = connected
@@ -82,10 +82,19 @@ final class KeeperBluetooth: NSObject, KeeperRadio, @preconcurrency CBCentralMan
     }
 
     func find(previous: UUID?, fresh: Bool) {
-        // Promote a standing connection without issuing a second connect. Start other
-        // searches with a new delegate generation so late callbacks cannot enter the session.
+        // Promote a standing connection without issuing a second connect. Only retire
+        // the central when an earlier link or drain is still live; recreating a restored
+        // CBCentralManager on every clean sync churns CoreBluetooth unnecessarily.
         let promote = previous != nil && watching == previous
-        if !promote && (target != nil || closing || !candidates.isEmpty) { retire() }
+        if !promote && (target != nil || draining != nil || restartingPending != nil) {
+            retire()
+        } else if !promote {
+            if let central, central.state == .poweredOn { central.stopScan() }
+            candidates = [:]
+            pending = []
+            resetAssembler()
+            inboundBytes = 0
+        }
         watching = nil
         onConnection = nil
         self.fresh = fresh
@@ -163,9 +172,21 @@ final class KeeperBluetooth: NSObject, KeeperRadio, @preconcurrency CBCentralMan
     }
 
     func connect(_ id: UUID) {
-        guard let p = candidates[id], let central, central.state == .poweredOn else {
+        openForRestoration()
+        guard let central else {
             event?(.failed("The selected Pendant is unavailable.")); return
         }
+        if central.state == .unknown || central.state == .resetting {
+            restartingPending = id
+            resumeID = id
+            closing = false
+            return
+        }
+        guard central.state == .poweredOn,
+              let p = candidates[id] ?? restored.removeValue(forKey: id) ?? central.retrievePeripherals(withIdentifiers: [id]).first else {
+            event?(.failed("The selected Pendant is unavailable.")); return
+        }
+        candidates[id] = p
         central.stopScan()
         closing = false
         pending = []
@@ -223,7 +244,9 @@ final class KeeperBluetooth: NSObject, KeeperRadio, @preconcurrency CBCentralMan
     func peripheral(_ p: CBPeripheral, didDiscoverServices error: Error?) {
         guard !closing, target === p else { return }
         let services = (p.services ?? []).filter { $0.uuid == Self.service }
-        guard error == nil, services.count == 1 else { event?(.failed("Pendant service discovery failed.")); return }
+        guard error == nil, services.count == 1 else {
+            event?(.failed("Pendant service discovery failed." + errorSuffix(error))); return
+        }
         p.discoverCharacteristics([Self.transmit, Self.receive], for: services[0])
     }
 
@@ -233,7 +256,7 @@ final class KeeperBluetooth: NSObject, KeeperRadio, @preconcurrency CBCentralMan
         let r = (s.characteristics ?? []).filter { $0.uuid == Self.receive }
         guard error == nil, t.count == 1, r.count == 1, t[0].properties.contains(.write),
               r[0].properties.contains(.notify) || r[0].properties.contains(.indicate) else {
-            event?(.failed("The expected Pendant command and notification characteristics are unavailable.")); return
+            event?(.failed("The expected Pendant command and notification characteristics are unavailable." + errorSuffix(error))); return
         }
         tx = t[0]
         rx = r[0]
@@ -243,7 +266,9 @@ final class KeeperBluetooth: NSObject, KeeperRadio, @preconcurrency CBCentralMan
 
     func peripheral(_ p: CBPeripheral, didUpdateNotificationStateFor c: CBCharacteristic, error: Error?) {
         guard !closing, target === p, rx === c else { return }
-        guard error == nil, c.isNotifying else { event?(.failed("Pendant notifications unavailable.")); return }
+        guard error == nil, c.isNotifying else {
+            event?(.failed("Pendant notifications unavailable." + errorSuffix(error))); return
+        }
         event?(.ready)
     }
 
@@ -304,7 +329,9 @@ final class KeeperBluetooth: NSObject, KeeperRadio, @preconcurrency CBCentralMan
 
     func peripheral(_ p: CBPeripheral, didUpdateValueFor c: CBCharacteristic, error: Error?) {
         guard !closing, target === p, c === rx else { return }
-        guard error == nil, let bytes = c.value else { event?(.failed("Pendant notification failed.")); return }
+        guard error == nil, let bytes = c.value else {
+            event?(.failed("Pendant notification failed." + errorSuffix(error))); return
+        }
         inboundBytes += bytes.count
         guard inboundBytes <= receiveLimit else { event?(.failed("Receive limit reached for this connection.")); return }
         // Counted before the reassembler sees it, so unfinished messages count too, and a consumed notification
@@ -376,17 +403,35 @@ final class KeeperBluetooth: NSObject, KeeperRadio, @preconcurrency CBCentralMan
         resetAssembler()
     }
 
+    private func errorSuffix(_ error: Error?) -> String {
+        guard let error else { return "" }
+        let ns = error as NSError
+        let domain = ns.domain == KeeperConnectFailure.coreBluetoothDomain ? "CBError" : ns.domain
+        return " (\(domain) \(ns.code): \(ns.localizedDescription))"
+    }
+
+    private func disconnectDetail(_ error: Error?, reconnecting: Bool) -> String? {
+        var parts: [String] = []
+        if let error {
+            let ns = error as NSError
+            let domain = ns.domain == KeeperConnectFailure.coreBluetoothDomain ? "CBError" : ns.domain
+            parts.append("\(domain) \(ns.code): \(ns.localizedDescription)")
+        }
+        if reconnecting { parts.append("system reconnecting") }
+        return parts.isEmpty ? nil : parts.joined(separator: "; ")
+    }
+
     func centralManager(_ central: CBCentralManager, didFailToConnect p: CBPeripheral, error: Error?) {
         lost(p, central: central, failed: true, error: error)
     }
 
     func centralManager(_ central: CBCentralManager, didDisconnectPeripheral p: CBPeripheral, error: Error?) {
-        lost(p, central: central, failed: false)
+        lost(p, central: central, failed: false, error: error)
     }
 
     func centralManager(_ central: CBCentralManager, didDisconnectPeripheral p: CBPeripheral,
                         timestamp: CFAbsoluteTime, isReconnecting: Bool, error: Error?) {
-        lost(p, central: central, failed: false, reconnecting: isReconnecting)
+        lost(p, central: central, failed: false, error: error, reconnecting: isReconnecting)
     }
 
     private func lost(_ p: CBPeripheral, central: CBCentralManager, failed: Bool, error: Error? = nil,
@@ -400,8 +445,9 @@ final class KeeperBluetooth: NSObject, KeeperRadio, @preconcurrency CBCentralMan
             return
         }
         guard target === p else { return }
+        let wasClosing = closing
         clear()
-        if watching == p.identifier && !closing && central.state == .poweredOn {
+        if watching == p.identifier && !wasClosing && central.state == .poweredOn {
             returnedAfterLoss = true
             target = p
             p.delegate = self
@@ -412,21 +458,22 @@ final class KeeperBluetooth: NSObject, KeeperRadio, @preconcurrency CBCentralMan
                 central.connect(p, options: options)
             }
         } else if reconnecting {
+            let detail = disconnectDetail(error, reconnecting: true)
             // A promoted standby may still have system reconnect enabled. Fence off
             // that pending connection before the engine starts its fresh cleanup.
             central.cancelPeripheralConnection(p)
             retire()
-            event?(.disconnected(nil))
-        } else if failed && !closing {
+            event?(.disconnected(nil, detail: detail))
+        } else if failed && !wasClosing {
             // Keep the reason: a connection timeout means the recorder never answered, which is not a fault.
             let reason = error.map { $0 as NSError }
             switch KeeperConnectFailure(domain: reason?.domain, code: reason?.code) {
             case .unreachable: event?(.unreachable("The Pendant didn’t answer the connection request."))
             case .problem:
-                event?(.failed("Could not connect to the Pendant." + (reason.map { " (\($0.localizedDescription))" } ?? "")))
+                event?(.failed("Could not connect to the Pendant." + errorSuffix(error)))
             }
         } else {
-            event?(.disconnected(nil))
+            event?(.disconnected(nil, detail: wasClosing ? nil : disconnectDetail(error, reconnecting: false)))
         }
     }
 }

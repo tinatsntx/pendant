@@ -649,10 +649,20 @@ struct StorageFreeingQuietNotice: Codable, Equatable {
     let detail: String
 }
 
+/// A Bluetooth disconnect, connection failure or sync stall recorded for troubleshooting.
+struct BluetoothDiagnosticEvent: Codable, Equatable {
+    let date: Date
+    let phase: String
+    let received: Int?
+    let total: Int?
+    let detail: String
+}
+
 struct KeeperDiagnostics: Codable, Equatable {
     var version = 1
     var statusRejections: [StatusRejectionEvent] = []
     var storageFreeing: [StorageFreeingQuietNotice] = []
+    var bluetoothEvents: [BluetoothDiagnosticEvent]?
 
     static let limit = 20
 }
@@ -731,6 +741,8 @@ final class KeeperDiagnosticsStore {
         loadProblem = nil
         saved.statusRejections += diagnostics.statusRejections
         saved.storageFreeing += diagnostics.storageFreeing
+        let mergedBluetooth = (saved.bluetoothEvents ?? []) + (diagnostics.bluetoothEvents ?? [])
+        saved.bluetoothEvents = mergedBluetooth.isEmpty ? nil : mergedBluetooth
         diagnostics = Self.bounded(saved)
     }
 
@@ -781,6 +793,14 @@ final class KeeperDiagnosticsStore {
         commit(next)
     }
 
+    func recordBluetoothEvent(phase: String, received: Int?, total: Int?, detail: String) {
+        var next = current()
+        var events = next.bluetoothEvents ?? []
+        events.append(BluetoothDiagnosticEvent(date: now(), phase: phase, received: received, total: total, detail: detail))
+        next.bluetoothEvents = events
+        commit(next)
+    }
+
     private func current() -> KeeperDiagnostics {
         if !loaded { load() }
         return diagnostics
@@ -793,6 +813,10 @@ final class KeeperDiagnosticsStore {
         }
         if trimmed.storageFreeing.count > KeeperDiagnostics.limit {
             trimmed.storageFreeing.removeFirst(trimmed.storageFreeing.count - KeeperDiagnostics.limit)
+        }
+        if var events = trimmed.bluetoothEvents, events.count > KeeperDiagnostics.limit {
+            events.removeFirst(events.count - KeeperDiagnostics.limit)
+            trimmed.bluetoothEvents = events
         }
         return trimmed
     }

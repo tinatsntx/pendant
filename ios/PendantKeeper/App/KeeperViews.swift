@@ -80,7 +80,7 @@ struct SyncTab: View {
 
                 Section("Sync") {
                     Text(engine.syncStatusMessage).font(.callout)
-                    if let progress = engine.progress, engine.phase != .idle || progress.received > 0 {
+                    if let progress = engine.displayedProgress, engine.phase != .idle || progress.received > 0 {
                         ProgressRows(progress: progress, running: engine.phase != .idle)
                     }
                     if engine.phase == .idle {

@@ -72,6 +72,15 @@ public final class KeeperArchive: @unchecked Sendable {
     private var legacyEvidence: Set<String> = []
     /// Syncs whose provenance mark is known to be on disk.
     private var markedSyncs: Set<UUID> = []
+    private struct WitnessStream {
+        let sync: UUID
+        let file: URL
+        let handle: FileHandle
+        var written: Set<Key>
+        var pendingSync = 0
+    }
+    private var witnessStream: WitnessStream?
+    private static let witnessLogName = "witnesses.jsonl"
     private var backupMigrated = false
     private(set) var indexed = false
     @MainActor private var consumers: [Weak] = []
@@ -117,6 +126,20 @@ public final class KeeperArchive: @unchecked Sendable {
         archive.setOffloadStore(ICloudRecordingStore())
         #endif
         if archive.state == .ready { try finishIndex(recovered) }
+    }
+
+    deinit {
+        if let handle = witnessStream?.handle {
+            try? handle.synchronize()
+            try? handle.close()
+        }
+    }
+
+    func finishSyncWitnesses(for sync: UUID? = nil) {
+        guard let stream = witnessStream, sync == nil || stream.sync == sync else { return }
+        witnessStream = nil
+        try? stream.handle.synchronize()
+        try? stream.handle.close()
     }
 
     var state: ArchiveState { archive.state }
@@ -255,16 +278,26 @@ public final class KeeperArchive: @unchecked Sendable {
         try checkCancellation()
         try checkReady()
         // Witnesses bind a page from an older session to the sync that delivered it, even across a kill.
+        finishSyncWitnesses(for: saved.id)
         var covered: [UInt32] = []
         let witnessRoot = witnesses(for: saved.id)
         for witness in try contents(witnessRoot) {
             try checkCancellation()
             try requireRegular(witness)
-            let key = try JSONDecoder().decode(Key.self, from: Data(contentsOf: witness))
-            guard key.device == saved.peripheral.uuidString,
-                  witness.lastPathComponent == "\(key.index)-\(key.session).json" else { throw CoreError.corruptLedger }
-            guard saved.gaps.contains(where: { ($0.first...$0.last).contains(key.index) }), let entry = known[key] else { continue }
-            if try covers(entry, checkCancellation: checkCancellation) { covered.append(key.index) }
+            let keys: [Key]
+            if witness.lastPathComponent == Self.witnessLogName {
+                keys = try decodeWitnessLog(Data(contentsOf: witness), expectedDevice: saved.peripheral.uuidString)
+            } else {
+                let key = try JSONDecoder().decode(Key.self, from: Data(contentsOf: witness))
+                guard key.device == saved.peripheral.uuidString,
+                      witness.lastPathComponent == "\(key.index)-\(key.session).json" else { throw CoreError.corruptLedger }
+                keys = [key]
+            }
+            for key in keys {
+                try checkCancellation()
+                guard saved.gaps.contains(where: { ($0.first...$0.last).contains(key.index) }), let entry = known[key] else { continue }
+                if try covers(entry, checkCancellation: checkCancellation) { covered.append(key.index) }
+            }
         }
         // A verified primary from the window's own session covers its index, as before.
         // Page indices count up across recording sessions on one recorder, so a verified primary from an earlier
@@ -450,12 +483,68 @@ public final class KeeperArchive: @unchecked Sendable {
             // Status names the current session. A notification may deliver an older session.
             // Bind its verified primary to this window so a relaunch can establish coverage.
             let key = Key(device: device.uuidString, session: session, index: index)
-            let folder = witnesses(for: record.id)
-            try SyncJournalStore.prepare(folder, policy: policy)
-            try DurableReplacement.write(JSONEncoder().encode(key), to: folder.appending(path: "\(index)-\(session).json"),
-                                         protection: policy.journalProtection)
+            try recordWindowWitness(key, for: record.id)
         }
         return result
+    }
+
+    private func recordWindowWitness(_ key: Key, for sync: UUID) throws {
+        if witnessStream?.sync != sync {
+            finishSyncWitnesses()
+            let folder = witnesses(for: sync)
+            try SyncJournalStore.prepare(folder, policy: policy)
+            let file = folder.appending(path: Self.witnessLogName)
+            var existingKeys = Set<Key>()
+            var truncateOffset: UInt64?
+            if FileManager.default.fileExists(atPath: file.path) {
+                try requireRegular(file)
+                let existing = try Data(contentsOf: file)
+                existingKeys = Set((try? decodeWitnessLog(existing, expectedDevice: nil)) ?? [])
+                if !existing.isEmpty, existing.last != 0x0a {
+                    truncateOffset = existing.lastIndex(of: 0x0a).map { UInt64($0 + 1) } ?? 0
+                }
+            } else {
+                try Data().write(to: file, options: [.withoutOverwriting, policy.journalProtection])
+                try policy.excludeFromBackup(file)
+                try DurableReplacement.syncDirectory(folder)
+            }
+            let handle = try FileHandle(forUpdating: file)
+            if let truncateOffset { try handle.truncate(atOffset: truncateOffset) }
+            try handle.seekToEnd()
+            witnessStream = WitnessStream(sync: sync, file: file, handle: handle, written: existingKeys)
+        }
+        guard var stream = witnessStream else { return }
+        guard stream.written.insert(key).inserted else { return }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        var line = try encoder.encode(key)
+        line.append(0x0a)
+        try stream.handle.write(contentsOf: line)
+        stream.pendingSync += 1
+        if stream.pendingSync >= 512 {
+            try stream.handle.synchronize()
+            stream.pendingSync = 0
+        }
+        witnessStream = stream
+    }
+
+    private func decodeWitnessLog(_ bytes: Data, expectedDevice: String?) throws -> [Key] {
+        var keys: [Key] = []
+        let decoder = JSONDecoder()
+        var start = bytes.startIndex
+        while start < bytes.endIndex {
+            guard let newline = bytes[start...].firstIndex(of: 0x0a) else {
+                // An unterminated trailing line after an abrupt power loss is ignored safely.
+                break
+            }
+            let slice = bytes[start..<newline]
+            start = bytes.index(after: newline)
+            if slice.isEmpty { continue }
+            let key = try decoder.decode(Key.self, from: Data(slice))
+            if let expectedDevice, key.device != expectedDevice { throw CoreError.corruptLedger }
+            keys.append(key)
+        }
+        return keys
     }
 
     var canCapture: Bool {
@@ -782,14 +871,24 @@ public final class KeeperArchive: @unchecked Sendable {
         for (name, bytes) in extra.sorted(by: { $0.key < $1.key }) {
             try write(bytes, name, in: work, listing: &listed)
         }
+        finishSyncWitnesses()
         for window in try contents(root.appending(path: "windows")) {
             guard UUID(uuidString: window.lastPathComponent) != nil else { throw KeeperArchiveError.damagedPage(window.path) }
             for file in try contents(window) {
                 try requireRegular(file)
                 let bytes = try Data(contentsOf: file)
-                let key = try JSONDecoder().decode(Key.self, from: bytes)
-                guard file.lastPathComponent == "\(key.index)-\(key.session).json", known[key] != nil else {
-                    throw KeeperArchiveError.damagedPage(file.path)
+                if file.lastPathComponent == Self.witnessLogName {
+                    let keys: [Key]
+                    do { keys = try decodeWitnessLog(bytes, expectedDevice: nil) }
+                    catch { throw KeeperArchiveError.damagedPage(file.path) }
+                    guard keys.allSatisfy({ known[$0] != nil }) else {
+                        throw KeeperArchiveError.damagedPage(file.path)
+                    }
+                } else {
+                    let key = try JSONDecoder().decode(Key.self, from: bytes)
+                    guard file.lastPathComponent == "\(key.index)-\(key.session).json", known[key] != nil else {
+                        throw KeeperArchiveError.damagedPage(file.path)
+                    }
                 }
                 try write(bytes, "windows/\(window.lastPathComponent)/\(file.lastPathComponent)", in: work, listing: &listed)
             }

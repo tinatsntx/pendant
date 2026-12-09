@@ -30,6 +30,20 @@ struct DiagnosticsView: View {
                     }
                 }
             }
+            Section("Bluetooth & sync events") {
+                let events = engine.diagnostics.bluetoothEvents ?? []
+                if events.isEmpty {
+                    Text("None recorded.").foregroundStyle(.secondary)
+                }
+                ForEach(Array(events.reversed().enumerated()), id: \.offset) { _, event in
+                    VStack(alignment: .leading) {
+                        Text(event.detail).font(.caption.bold())
+                        Text(event.date.formatted(date: .abbreviated, time: .standard) + " · " + event.phase
+                             + (event.received.flatMap { r in event.total.map { " · \(r.formatted())/\($0.formatted()) pages" } } ?? ""))
+                            .font(.caption2).foregroundStyle(.secondary)
+                    }
+                }
+            }
             Section {
                 if engine.diagnostics.statusRejections.isEmpty {
                     Text("None recorded.").foregroundStyle(.secondary)

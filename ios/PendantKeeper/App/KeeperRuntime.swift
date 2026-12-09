@@ -45,7 +45,7 @@ extension KeeperWriteBoundary {
 
 enum KeeperRadioEvent {
     /// `linked` is the physical connection. `ready` follows once service discovery and notifications succeed.
-    case found(UUID, String), linked, ready, payload(Data), invalidPayload(Data, String), wrote(KeeperCommand), statusWritten(UInt32), storageFreeWritten, disconnected(String?), failed(String)
+    case found(UUID, String), linked, ready, payload(Data), invalidPayload(Data, String), wrote(KeeperCommand), statusWritten(UInt32), storageFreeWritten, disconnected(String?, detail: String? = nil), failed(String)
     /// One raw GATT notification of this many bytes. Sent for every notification before the reassembler sees it, and
     /// so before any `payload` or `invalidPayload` it produces, so traffic that completes no message still counts.
     case notified(Int)

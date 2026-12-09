@@ -161,9 +161,9 @@ private final class FakeRadio: KeeperRadio {
         event?(e)
     }
     /// Simulates the link dropping without a disconnect request from the app.
-    func drop() {
+    func drop(detail: String? = nil) {
         clear()
-        event?(.disconnected(nil))
+        event?(.disconnected(nil, detail: detail))
     }
 }
 
@@ -10448,5 +10448,182 @@ final class DownloadsOnRecoveryTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(try XCTUnwrap(services.state.storageFraction), 0.5, accuracy: 1e-9)
         XCTAssertEqual(services.state.storageObserved, h.clock.date)
         XCTAssertEqual(h.engine.journal.active?.batchMayBeActive, true)
+    }
+
+    @MainActor
+    func testDisconnectDetailIsRecordedInDiagnosticsAndOutcomeNote() async throws {
+        let h = try Harness()
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        startSync(h, oldest: 0, newest: 9)
+        deliver(h, [0, 1])
+        h.radio.drop(detail: "CBError 6: The connection has timed out unexpectedly.")
+        let event = try XCTUnwrap(h.engine.diagnostics.bluetoothEvents?.last)
+        XCTAssertEqual(event.phase, "receiving")
+        XCTAssertEqual(event.received, 2)
+        XCTAssertEqual(event.total, 10)
+        XCTAssertEqual(event.detail, "CBError 6: The connection has timed out unexpectedly.")
+        XCTAssertEqual(h.engine.phase, .finding)
+        h.radio.send(.found(device, "Test Pendant"))
+        h.radio.ready()
+        confirmStop(h)
+        XCTAssertEqual(h.engine.phase, .idle)
+        XCTAssertEqual(h.engine.lastOutcome?.result, .interrupted)
+        XCTAssertTrue(h.engine.lastOutcome?.note.contains("CBError 6: The connection has timed out unexpectedly.") == true,
+                      h.engine.lastOutcome?.note ?? "")
+        XCTAssertTrue(h.engine.lastOutcome?.note.contains("2 of 10 pages") == true, h.engine.lastOutcome?.note ?? "")
+        XCTAssertTrue(h.engine.message.contains("CBError 6: The connection has timed out unexpectedly."), h.engine.message)
+    }
+
+    @MainActor
+    func testForegroundManualSyncRetriesCleanDropUpToLimitAndStopsCleanly() async throws {
+        // Case 1: One drop mid-batch automatically stops and retries cleanly to completion.
+        do {
+            let h = try Harness()
+            defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+            h.engine.setStorageForeground(true)
+            startSync(h, oldest: 10, newest: 19)
+            deliver(h, [10, 11, 12])
+            h.radio.drop(detail: "CBError 6: Timeout")
+            XCTAssertEqual(h.engine.phase, .finding)
+            XCTAssertTrue(h.engine.message.contains("retry 1 of 2"), h.engine.message)
+            h.radio.send(.found(device, "Test Pendant"))
+            h.radio.ready()
+            confirmStop(h)
+            // Cleanup finished and automatically transitioned into a fresh sync connection.
+            XCTAssertEqual(h.engine.phase, .connecting)
+            h.radio.ready()
+            h.radio.send(.payload(status(oldest: 10, newest: 19, request: h.radio.lastRequest)))
+            XCTAssertEqual(h.engine.phase, .receiving)
+            deliver(h, Array(10...19))
+            confirmStop(h)
+            XCTAssertEqual(h.engine.phase, .idle)
+            XCTAssertEqual(h.engine.lastOutcome?.result, .complete)
+            XCTAssertEqual(h.engine.lastOutcome?.replayed, 3)
+            XCTAssertEqual(h.engine.lastOutcome?.newPages, 7)
+        }
+
+        // Case 2: Dropping 3 times exhausts the 2 retries and settles idle with the disconnect reason visible.
+        do {
+            let h = try Harness()
+            defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+            h.engine.setStorageForeground(true)
+            startSync(h, oldest: 10, newest: 19)
+            deliver(h, [10])
+            for expectedRetry in 1...2 {
+                h.radio.drop(detail: "CBError 7: Peripheral disconnected")
+                XCTAssertEqual(h.engine.phase, .finding)
+                XCTAssertTrue(h.engine.message.contains("retry \(expectedRetry) of 2"), h.engine.message)
+                h.radio.send(.found(device, "Test Pendant"))
+                h.radio.ready()
+                confirmStop(h)
+                XCTAssertEqual(h.engine.phase, .connecting)
+                h.radio.ready()
+                h.radio.send(.payload(status(oldest: 10, newest: 19, request: h.radio.lastRequest)))
+                XCTAssertEqual(h.engine.phase, .receiving)
+                h.radio.respondToStart(.success)
+            }
+            // Third drop exceeds the retry budget: cleanup stops without restarting again.
+            h.radio.drop(detail: "CBError 7: Peripheral disconnected")
+            XCTAssertEqual(h.engine.phase, .finding)
+            XCTAssertFalse(h.engine.message.contains("retry"), h.engine.message)
+            h.radio.send(.found(device, "Test Pendant"))
+            h.radio.ready()
+            confirmStop(h)
+            XCTAssertEqual(h.engine.phase, .idle)
+            XCTAssertEqual(h.engine.lastOutcome?.result, .interrupted)
+            XCTAssertTrue(h.engine.message.contains("CBError 7: Peripheral disconnected"), h.engine.message)
+        }
+
+        // Case 3: Pre-batch disconnect waits briefly and retries; Stop cancels the retry wait cleanly.
+        do {
+            let h = try Harness()
+            defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+            h.engine.setStorageForeground(true)
+            startSync(h, oldest: 1, newest: 1)
+            deliver(h, [1])
+            confirmStop(h)
+            h.engine.syncNow()
+            h.radio.send(.found(device, "Test Pendant"))
+            XCTAssertEqual(h.engine.phase, .connecting)
+            h.radio.drop(detail: "CBError 10: Connection failed")
+            XCTAssertEqual(h.engine.phase, .finding)
+            XCTAssertTrue(h.engine.message.contains("retry 1 of 2"), h.engine.message)
+            XCTAssertEqual(h.scheduler.live?.seconds, h.engine.timing.reconnectDelay)
+            h.scheduler.fire()
+            XCTAssertEqual(h.engine.phase, .finding)
+            h.radio.send(.found(device, "Test Pendant"))
+            XCTAssertEqual(h.engine.phase, .connecting)
+            h.radio.drop(detail: "CBError 10: Connection failed")
+            XCTAssertEqual(h.engine.phase, .finding)
+            XCTAssertTrue(h.engine.message.contains("retry 2 of 2"), h.engine.message)
+            h.engine.cancel()
+            XCTAssertEqual(h.engine.phase, .idle)
+        }
+
+        // Case 4: Bluetooth turned off never retries automatically.
+        do {
+            let h = try Harness()
+            defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+            h.engine.setStorageForeground(true)
+            startSync(h, oldest: 10, newest: 19)
+            h.radio.send(.disconnected(KeeperRadioPower.off))
+            XCTAssertEqual(h.engine.phase, .idle)
+            XCTAssertTrue(h.engine.recoveryNeeded)
+        }
+    }
+
+    @MainActor
+    func testWitnessLogExportsReconcilesToleratesTornTailAndKeepsLegacyCompatibility() async throws {
+        var h = try Harness()
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        startSync(h, oldest: 100, newest: 103, session: 5)
+        let old100 = scalar(2, 2) + scalar(5, 100) + message(6, scalar(1, 10))
+        let old101 = scalar(2, 3) + scalar(5, 101) + message(6, scalar(1, 20))
+        h.radio.send(.payload(notification([old100, old101])))
+        let syncID = try XCTUnwrap(h.engine.journal.active?.id)
+        let witnessFolder = h.archiveRoot.appending(path: "windows/\(syncID.uuidString)")
+        let logFile = witnessFolder.appending(path: "witnesses.jsonl")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: logFile.path))
+        // Simulate a torn trailing line without newline after an abrupt power loss.
+        let handle = try FileHandle(forUpdating: logFile)
+        try handle.seekToEnd()
+        try handle.write(contentsOf: Data("{\"device\":\"truncated".utf8))
+        try handle.close()
+        // Also add a legacy per-page witness file for page 102 in a second window to verify backwards compatibility.
+        let old102 = scalar(2, 4) + scalar(5, 102) + message(6, scalar(1, 30))
+        _ = try XCTUnwrap(h.engine.library).ingest(old102, device: device)
+        let legacyJSON = Data("{\"device\":\"\(device.uuidString)\",\"index\":102,\"session\":4}".utf8)
+        try legacyJSON.write(to: witnessFolder.appending(path: "102-4.json"))
+
+        h.close()
+        h = try Harness(root: h.root)
+        h.engine.launch()
+        h.radio.send(.found(device, "Original"))
+        h.radio.ready()
+        confirmStop(h)
+        XCTAssertEqual(h.engine.lastOutcome?.missingRanges, [.init(first: 103, last: 103)])
+        h.engine.exportArchive(documents: h.documents)
+        XCTAssertTrue(h.engine.exportMessage?.hasPrefix("Exported") == true, h.engine.exportMessage ?? "")
+    }
+
+    @MainActor
+    func testDisplayedProgressThrottlesRapidUpdatesAndPublishesImmediatelyAtBoundaries() async throws {
+        let h = try Harness()
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        startSync(h, oldest: 0, newest: 9)
+        XCTAssertEqual(h.engine.displayedProgress?.received, 0)
+        deliver(h, [0])
+        XCTAssertEqual(h.engine.progress?.received, 1)
+        XCTAssertEqual(h.engine.displayedProgress?.received, 1)
+        deliver(h, [1, 2, 3, 4])
+        XCTAssertEqual(h.engine.progress?.received, 5)
+        XCTAssertEqual(h.engine.displayedProgress?.received, 1, "rapid same-tick updates stay throttled")
+        h.clock.date += 0.3
+        deliver(h, [5])
+        XCTAssertEqual(h.engine.progress?.received, 6)
+        XCTAssertEqual(h.engine.displayedProgress?.received, 6)
+        deliver(h, [6, 7, 8, 9])
+        XCTAssertEqual(h.engine.progress?.received, 10)
+        XCTAssertEqual(h.engine.displayedProgress?.received, 10, "completion publishes immediately")
     }
 }

@@ -950,7 +950,7 @@ public final class Archive {
         return try ledger.entry(scope, index)
     }
 
-    /// Use the same durable write/readback as capture at the route already committed in the ledger.
+    /// Verifies an already-committed primary copy on disk, or durably restores it if missing.
     public func verifyOrRestorePrimary(_ bytes: Data, for entry: LedgerEntry) throws {
         lock.lock()
         defer { lock.unlock() }
@@ -959,7 +959,14 @@ public final class Archive {
         do {
             guard try committedEntry(scope: entry.scope, index: entry.index) == entry else { throw CoreError.corruptLedger }
             let primary = try rawURL(entry.rawPath, in: root, scope: entry.scope, index: entry.index)
-            try files.writeOnce(bytes, to: primary)
+            if try LocalFiles.exists(primary) {
+                guard try fileType(primary) == .typeRegular else { throw CoreError.conflict }
+                let size = try FileManager.default.attributesOfItem(atPath: primary.path)[.size] as? NSNumber
+                guard size?.intValue == bytes.count else { throw CoreError.conflict }
+                guard try files.read(primary) == bytes else { throw CoreError.conflict }
+            } else {
+                try files.writeOnce(bytes, to: primary)
+            }
         } catch let fault as CoreError where fault == .conflict || fault == .corruptLedger {
             recordFault(.integrity)
             try files.writeOnce(bytes, to: quarantine.appendingPathComponent("\(entry.index)-\(entry.sha256).page"))
