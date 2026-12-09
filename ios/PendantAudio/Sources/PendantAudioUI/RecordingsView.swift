@@ -53,6 +53,7 @@ private struct RecordingLibrary: View {
     @State private var library: (index: RecordingIndex, snapshot: RecordingIndex.Snapshot)?
     @State private var loadedRefreshID: Int?
     @State private var refreshAttempt: UUID?
+    @State private var indexingProgress: Progress?
     @State private var failure: String?
 
     init(makeIndex: @escaping @Sendable () throws -> RecordingIndex, refreshID: Int,
@@ -67,8 +68,11 @@ private struct RecordingLibrary: View {
     var body: some View {
         let loading = refreshAttempt != nil
         List {
-            if loading {
-                ProgressView("Indexing recordings…")
+            if loading, let indexingProgress {
+                VStack(alignment: .leading) {
+                    Text("Indexing recordings…")
+                    ProgressView(indexingProgress)
+                }
             }
             if let failure {
                 Section {
@@ -128,13 +132,20 @@ private struct RecordingLibrary: View {
     private func refresh() async {
         let attempt = UUID()
         refreshAttempt = attempt
+        let progress = Progress(totalUnitCount: -1)
+        indexingProgress = progress
         failure = nil
-        defer { if refreshAttempt == attempt { refreshAttempt = nil } }
+        defer {
+            if refreshAttempt == attempt {
+                refreshAttempt = nil
+                indexingProgress = nil
+            }
+        }
         do {
             let makeIndex = self.makeIndex
             let updated = try await performAudioWork {
                 let index = try makeIndex()
-                return (index, try index.refresh())
+                return (index, try index.refresh(indexingProgress: progress))
             }
             guard refreshAttempt == attempt else { return }
             library = updated

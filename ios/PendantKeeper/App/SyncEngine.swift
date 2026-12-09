@@ -714,6 +714,18 @@ final class SyncEngine {
         return retry > now()
     }
 
+    func returnToForeground(protectedDataAvailable available: Bool) {
+        // A scene can become active without any change to file protection. Reapplying it in that
+        // case tells the archive's consumers to cancel and restart their recording scans.
+        let needsArchiveRetry = library != nil && !archiveOpening && !archiveReady
+        if available != protectedDataAvailable ||
+            (available && (journalProblem != nil || libraryProblem != nil || needsArchiveRetry)) {
+            setProtectedDataAvailable(available)
+        }
+        launch()
+        wakeAutomatic(.foreground)
+    }
+
     func setProtectedDataAvailable(_ available: Bool,
                                    afterUpdate: (@MainActor (Result<ArchiveState, Error>) -> Void)? = nil) {
         let unlocked = available && !protectedDataAvailable

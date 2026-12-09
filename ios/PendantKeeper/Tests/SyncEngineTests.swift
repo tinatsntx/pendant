@@ -509,6 +509,29 @@ private func confirmStop(_ h: Harness, file: StaticString = #filePath, line: UIn
 
 @MainActor
 final class SyncEngineTests: XCTestCase, @unchecked Sendable {
+    func testReturningToForegroundRestartsScansOnlyWhenProtectedAccessChanges() async throws {
+        final class Consumer: ArchiveConsumer {
+            var notifications = 0
+            func archiveDidChange(archive: KeeperArchive) { notifications += 1 }
+        }
+        let h = try Harness()
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        let library = try XCTUnwrap(h.engine.library)
+        let consumer = Consumer()
+        library.addConsumer(consumer)
+
+        h.engine.returnToForeground(protectedDataAvailable: true)
+        h.engine.returnToForeground(protectedDataAvailable: true)
+        XCTAssertEqual(consumer.notifications, 0)
+        XCTAssertTrue(h.engine.canSync)
+
+        h.engine.setProtectedDataAvailable(false)
+        XCTAssertFalse(h.engine.canSync)
+        h.engine.returnToForeground(protectedDataAvailable: true)
+        XCTAssertEqual(consumer.notifications, 1)
+        XCTAssertTrue(h.engine.canSync)
+    }
+
     func testColdArchiveKeepsSyncDisabledAndNamesEachStartupStep() async throws {
         let work = BufferedWork()
         work.hold = true

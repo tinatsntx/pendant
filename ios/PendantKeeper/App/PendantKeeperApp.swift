@@ -33,9 +33,7 @@ struct PendantKeeperApp: App {
                 engine.setStorageForeground(next == .active)
                 engine.sceneBackgroundTimeChanged(remaining: next == .background ? UIApplication.shared.backgroundTimeRemaining : nil)
                 if next == .active {
-                    engine.setProtectedDataAvailable(UIApplication.shared.isProtectedDataAvailable)
-                    engine.launch()
-                    engine.wakeAutomatic(.foreground)
+                    engine.returnToForeground(protectedDataAvailable: UIApplication.shared.isProtectedDataAvailable)
                 }
             }
         }

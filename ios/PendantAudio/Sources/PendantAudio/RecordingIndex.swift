@@ -42,9 +42,19 @@ public struct RecordingIndex: Sendable {
     /// Scan verified ledger entries. This call performs blocking file I/O.
     /// The optional callback reports the number of verified entries examined.
     public func refresh(progress: ((Int) -> Void)? = nil) throws -> Snapshot {
+        try refresh(indexingProgress: nil, progress: progress)
+    }
+
+    package func refresh(indexingProgress: Progress) throws -> Snapshot {
+        try refresh(indexingProgress: indexingProgress, progress: nil)
+    }
+
+    private func refresh(indexingProgress: Progress?, progress: ((Int) -> Void)?) throws -> Snapshot {
         let directory = try workingDirectory()
-        let cacheURL = directory.appending(path: "index.json")
-        let previous = readCache(at: cacheURL)
+        let cacheDirectory = directory.appending(path: "page-index", directoryHint: .isDirectory)
+        guard try resolvedDestination(cacheDirectory).path == cacheDirectory.path else { throw AudioError.unsafeLocation }
+        let legacyURL = directory.appending(path: "index.json")
+        let legacy = readCache(at: legacyURL)
         var entries: [LedgerEntry] = []
         try source.forEachEntry {
             try Task.checkCancellation()
@@ -55,40 +65,69 @@ public struct RecordingIndex: Sendable {
                 (rhs.scope.device, rhs.scope.session, rhs.scope.epoch, rhs.index)
         }
 
-        var cache = Cache(version: Cache.current, interpretation: FlashPage.interpretationRevision, pages: [:])
-        cache.pages.reserveCapacity(entries.count)
+        indexingProgress?.totalUnitCount = Int64(entries.count)
         var grouping = RecordingGroups(root: pages.root, maximumGap: maximumGap)
-        for (offset, entry) in entries.enumerated() {
-            try Task.checkCancellation()
-            let result: CachedPage
-            do {
-                if let remote = try source.archive.offloadedPage(entry) {
-                    grouping.add(entry, result: remote.audioOutcome, inCloud: true)
-                    progress?(offset + 1)
-                    continue
+        var start = entries.startIndex
+        while start < entries.endIndex {
+            let batch = CacheBatch(entries[start])
+            let end = entries[start...].firstIndex { !batch.contains($0) } ?? entries.endIndex
+            let cacheURL = cacheDirectory.appending(path: batch.filename)
+            let saved = readCache(at: cacheURL)?.pages ?? [:]
+            var verified: [String: CachedPage] = [:]
+            for offset in start..<end {
+                try Task.checkCancellation()
+                let entry = entries[offset]
+                do {
+                    if let remote = try source.archive.offloadedPage(entry) {
+                        grouping.add(entry, result: remote.audioOutcome, inCloud: true)
+                        report(offset + 1)
+                        continue
+                    }
+                    let result = try pages.withPage(entry) { handle, stamp in
+                        let hit = saved[entry.rawPath] ?? legacy?.pages[entry.rawPath]
+                        if let hit, hit.sha256 == entry.sha256, hit.stamp == stamp { return hit }
+                        let page = try pages.verifiedPage(entry, handle: handle, stamp: stamp)
+                        return CachedPage(sha256: entry.sha256, stamp: stamp, page: page)
+                    }
+                    verified[entry.rawPath] = result
+                    grouping.add(entry, result: result.outcome(for: entry))
+                } catch let failure as ArchivePages.ReadFailure {
+                    grouping.add(entry, result: .issue(failure.reason))
+                } catch {
+                    grouping.add(entry, result: .issue(.unreadablePage))
                 }
-                result = try pages.withPage(entry) { handle, stamp in
-                    if let hit = previous?.pages[entry.rawPath], hit.sha256 == entry.sha256, hit.stamp == stamp { return hit }
-                    let page = try pages.verifiedPage(entry, handle: handle, stamp: stamp)
-                    return CachedPage(sha256: entry.sha256, stamp: stamp, page: page)
+                if offset == 0 || (offset + 1).isMultiple(of: 64) || offset + 1 == entries.count {
+                    report(offset + 1)
                 }
-                cache.pages[entry.rawPath] = result
-                grouping.add(entry, result: result.outcome(for: entry))
-            } catch let failure as ArchivePages.ReadFailure {
-                grouping.add(entry, result: .issue(failure.reason))
-            } catch {
-                grouping.add(entry, result: .issue(.unreadablePage))
             }
-            if offset == 0 || (offset + 1).isMultiple(of: 64) || offset + 1 == entries.count {
-                progress?(offset + 1)
-            }
+            let changes = verified.filter { saved[$0.key] != $0.value }
+            try saveCheckpoint(changes, at: cacheURL)
+            start = end
         }
         try Task.checkCancellation()
-        if previous?.pages != cache.pages || previous == nil {
-            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-            try JSONEncoder().encode(cache).write(to: cacheURL, options: .atomic)
-        }
+        // Remove only the old derived cache, once all reusable pages are in checkpoint files.
+        if legacy != nil { try? FileManager.default.removeItem(at: legacyURL) }
         return grouping.finish()
+
+        func report(_ count: Int) {
+            indexingProgress?.completedUnitCount = Int64(count)
+            progress?(count)
+        }
+    }
+
+    // The list and transcription can index concurrently. A scan with an older ledger snapshot
+    // must keep checkpoints already saved by the other scan.
+    private static let checkpointLock = NSLock()
+
+    private func saveCheckpoint(_ changes: [String: CachedPage], at url: URL) throws {
+        guard !changes.isEmpty else { return }
+        try Self.checkpointLock.withLock {
+            var merged = readCache(at: url)?.pages ?? [:]
+            merged.merge(changes) { _, current in current }
+            let cache = Cache(version: Cache.current, interpretation: FlashPage.interpretationRevision, pages: merged)
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try JSONEncoder().encode(cache).write(to: url, options: .atomic)
+        }
     }
 
     private func readCache(at url: URL) -> Cache? {
@@ -155,6 +194,29 @@ public struct RecordingIndex: Sendable {
     }
 }
 
+/// The same ledger page belongs to the same cache file when a later sync adds pages.
+private struct CacheBatch {
+    private static let size: UInt32 = 128
+    private let device: String
+    private let epoch: String
+    private let number: UInt32
+
+    init(_ entry: LedgerEntry) {
+        device = entry.scope.device
+        epoch = entry.scope.epoch
+        number = entry.index / Self.size
+    }
+
+    func contains(_ entry: LedgerEntry) -> Bool {
+        entry.scope.device == device && entry.scope.epoch == epoch && entry.index / Self.size == number
+    }
+
+    var filename: String {
+        let key = "\(device):\(epoch):\(number)"
+        return hexDigest(Data(key.utf8)) + ".json"
+    }
+}
+
 // This bridge calls only Archive's locked forEachEntry and immutable root API.
 // The archive owner controls the lifetime of the open ledger.
 final class LedgerReader: @unchecked Sendable {
@@ -181,7 +243,7 @@ private extension OffloadedPage {
 /// Each cached page holds what the parser said about it, so a cache is valid only for the parser revision that built it.
 /// A cache from another revision (or from before the revision was recorded, version 1) is ignored and the next refresh
 /// re-parses every local page once, through the same hash-checked read a cache miss already takes. Offloaded pages are
-/// listed from their receipts and are not downloaded. The derived cache is replaced atomically; the archive is only read.
+/// listed from their receipts and are not downloaded. Each completed batch is saved atomically in the derived cache.
 private struct Cache: Codable {
     static let current = 2
 

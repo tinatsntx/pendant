@@ -4,6 +4,11 @@ import PendantCore
 import XCTest
 
 final class RecordingIndexTests: XCTestCase {
+    private func checkpointFiles(_ index: RecordingIndex) throws -> [URL] {
+        let directory = try index.workingDirectory().appending(path: "page-index")
+        return try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
+    }
+
     @MainActor
     func testOffloadPreservesRecordingAndTranscriptIdentityAfterIndexCacheRemoval() async throws {
         final class Drive: ArchiveCloudStore, @unchecked Sendable {
@@ -35,7 +40,7 @@ final class RecordingIndexTests: XCTestCase {
         XCTAssertEqual(try rig.archive.offload(entry, now: Date(timeIntervalSince1970: 1_800_000_000)) { true }, .offloaded)
         XCTAssertThrowsError(try index.exportLocalWAV(first))
         XCTAssertEqual(drive.requests, 0)
-        try FileManager.default.removeItem(at: try index.workingDirectory().appending(path: "index.json"))
+        try FileManager.default.removeItem(at: try XCTUnwrap(checkpointFiles(index).first))
         let remote = try XCTUnwrap(index.refresh().recordings.first)
         XCTAssertEqual(first.id, remote.id)
         XCTAssertEqual(first.duration, remote.duration)
@@ -123,7 +128,7 @@ final class RecordingIndexTests: XCTestCase {
         try rig.capture(100, bytes: raw)
         let index = try RecordingIndex(archive: rig.archive, derivedRoot: rig.derivedRoot)
         XCTAssertEqual(try index.refresh().recordings.count, 0)
-        let cacheURL = try index.workingDirectory().appending(path: "index.json")
+        let cacheURL = try XCTUnwrap(checkpointFiles(index).first)
         let built = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: cacheURL)) as? [String: Any])
 
         /// The current cache, with each page as 1e49a56 parsed these bytes: one supported frame, `.unverified`.
@@ -172,13 +177,67 @@ final class RecordingIndexTests: XCTestCase {
         XCTAssertEqual(try rig.archive.verifiedPrimary(try XCTUnwrap(rig.archive.entries.first)), raw)
     }
 
+    func testCancelledScanKeepsCompletedBatchForNextLaunch() async throws {
+        let rig = try SyntheticArchive()
+        defer { rig.close() }
+        for page in UInt32(126)...190 {
+            try rig.capture(page, offset: UInt64(page - 126) * 20)
+        }
+        let index = try RecordingIndex(archive: rig.archive, derivedRoot: rig.derivedRoot)
+        let worker = Task.detached {
+            try index.refresh { count in
+                if count == 64 { withUnsafeCurrentTask { $0?.cancel() } }
+            }
+        }
+        do {
+            _ = try await worker.value
+            XCTFail("The scan should have been cancelled")
+        } catch is CancellationError {}
+
+        let completed = try checkpointFiles(index)
+        XCTAssertEqual(completed.count, 1)
+        let checkpoint = try XCTUnwrap(completed.first)
+        let saved = try Data(contentsOf: checkpoint)
+        let json = try XCTUnwrap(JSONSerialization.jsonObject(with: saved) as? [String: Any])
+        let pages = try XCTUnwrap(json["pages"] as? [String: [String: Any]])
+        XCTAssertEqual(Set(pages.keys.map { URL(fileURLWithPath: $0).lastPathComponent }), ["126.page", "127.page"])
+
+        rig.archive.close()
+        let archive = try Archive(root: rig.archive.root, backupRoot: nil)
+        defer { archive.close() }
+        let reopened = try RecordingIndex(archive: archive, derivedRoot: rig.derivedRoot)
+        let progress = Progress(totalUnitCount: -1)
+        let recordings = try reopened.refresh(indexingProgress: progress).recordings
+        XCTAssertEqual(recordings.first?.pageCount, 65)
+        XCTAssertEqual(progress.totalUnitCount, 65)
+        XCTAssertEqual(progress.completedUnitCount, 65)
+        XCTAssertEqual(try Data(contentsOf: checkpoint), saved)
+        XCTAssertEqual(try checkpointFiles(reopened).count, 2)
+    }
+
+    func testLegacyCacheMigratesToCheckpoints() throws {
+        let rig = try SyntheticArchive()
+        defer { rig.close() }
+        try rig.capture(1)
+        let index = try RecordingIndex(archive: rig.archive, derivedRoot: rig.derivedRoot)
+        let saved = try XCTUnwrap(index.refresh().recordings.first)
+        let checkpoint = try XCTUnwrap(checkpointFiles(index).first)
+        let legacy = try index.workingDirectory().appending(path: "index.json")
+        try FileManager.default.moveItem(at: checkpoint, to: legacy)
+
+        let migrated = try XCTUnwrap(index.refresh().recordings.first)
+        XCTAssertEqual(migrated.playbackRevision, saved.playbackRevision)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: checkpoint.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: legacy.path))
+    }
+
     func testIncrementalRefreshInvalidatesChangedRawFiles() throws {
         let rig = try SyntheticArchive()
         defer { rig.close() }
         try rig.capture(1)
         let index = try RecordingIndex(archive: rig.archive, derivedRoot: rig.derivedRoot)
         let first = try XCTUnwrap(index.refresh().recordings.first)
-        let cache = try index.workingDirectory().appending(path: "index.json")
+        let cache = try XCTUnwrap(checkpointFiles(index).first)
         XCTAssertTrue(FileManager.default.fileExists(atPath: cache.path))
         try rig.capture(2, offset: 20)
         try rig.capture(3, offset: 40)
