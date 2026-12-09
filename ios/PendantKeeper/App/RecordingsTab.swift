@@ -222,12 +222,12 @@ struct KeeperLibraryTab: View {
                     Text(problem)
                 } actions: {
                     Button("Retry") {
-                        if let library = engine.library { automation.schedule(in: library) }
-                        else { engine.launch() }
+                        if engine.libraryProblem != nil { engine.retryArchivePreparation() }
+                        else if let library = engine.library { automation.schedule(in: library) }
                     }
                 }
             } else {
-                ProgressView("Opening library")
+                ProgressView(engine.archiveSetupMessage ?? "Opening library")
             }
         }
         .onChange(of: scenePhase) { _, phase in

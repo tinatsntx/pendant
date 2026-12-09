@@ -73,7 +73,7 @@ struct SyncTab: View {
                 }
 
                 Section("Sync") {
-                    Text(engine.message).font(.callout)
+                    Text(engine.syncStatusMessage).font(.callout)
                     if let progress = engine.progress, engine.phase != .idle || progress.received > 0 {
                         ProgressRows(progress: progress, running: engine.phase != .idle)
                     }
@@ -92,8 +92,11 @@ struct SyncTab: View {
                     if engine.diskFull && engine.phase == .idle {
                         Button("Retry after freeing space") { engine.retryAfterFreeingSpace() }
                     }
-                    if let problem = engine.libraryProblem {
+                    if let problem = engine.libraryProblem, problem != engine.syncStatusMessage {
                         Text(problem).foregroundStyle(.red)
+                    }
+                    if engine.libraryProblem != nil, engine.phase == .idle {
+                        Button("Retry opening archive") { engine.retryArchivePreparation() }
                     }
                 }
 
@@ -173,7 +176,8 @@ struct ArchiveTab: View {
                     LabeledContent("Pages archived", value: engine.summary.pages.formatted())
                     LabeledContent("Days covered", value: engine.summary.days.count.formatted())
                     LabeledContent("Hours (approx.)", value: String(format: "%.1f", Double(engine.summary.pages) * 1.4 / 3600))
-                    LabeledContent("Archive", value: engine.summary.state)
+                    LabeledContent("Archive", value: engine.libraryProblem == nil
+                                   ? engine.archiveSetupMessage ?? engine.summary.state : "Unavailable")
                 }
                 if let storage = engine.storage {
                     StorageOffloadSection(storage: storage, revision: engine.storageRevision) {
@@ -216,11 +220,11 @@ struct ArchiveTab: View {
                     if let problem = automation.problem ?? engine.libraryProblem {
                         Text(problem).font(.footnote)
                         Button("Retry") {
-                            if let library = engine.library { automation.schedule(in: library) }
-                            else { engine.launch() }
+                            if engine.libraryProblem != nil { engine.retryArchivePreparation() }
+                            else if let library = engine.library { automation.schedule(in: library) }
                         }
                     } else if automation.media?.transcripts == nil {
-                        ProgressView("Opening transcript library")
+                        ProgressView(engine.archiveSetupMessage ?? "Opening transcript library")
                     }
                 }
                 if #available(iOS 26, *) {

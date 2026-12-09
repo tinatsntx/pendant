@@ -22,7 +22,7 @@ struct ArchiveSummary: Equatable {
     var quarantinedFiles = 0
     var recoveredPendingFiles = 0
     var hasOnlyReceipts = false
-    var state = "ready"
+    var state = "Checking the recording archive…"
     var hasEvidence: Bool { unverifiedFiles + conflictFiles + quarantinedFiles + recoveredPendingFiles > 0 }
     var canExport: Bool { pages > 0 || hasEvidence || hasOnlyReceipts }
 }

@@ -367,6 +367,24 @@ final class SyncEngine {
             (recoveryNeeded || (archiveReady && protectedDataAvailable))
     }
 
+    var archiveSetupMessage: String? {
+        if !protectedDataAvailable { return "Unlock the iPhone to open the recording archive." }
+        if archiveOpening {
+            return library == nil ? "Opening the recording archive…" : "Preparing archive files and backup settings…"
+        }
+        if !archiveReady && summary.state == String(describing: ArchiveState.ready) {
+            return "Checking the recording archive…"
+        }
+        return nil
+    }
+
+    var syncStatusMessage: String {
+        guard phase == .idle, !canSync, journalProblem == nil else { return message }
+        if maintainingStorage { return "Finishing iPhone storage maintenance before syncing…" }
+        if activeFreeingJobs > 0 { return "Finishing the previous storage check before syncing…" }
+        return libraryProblem ?? archiveSetupMessage ?? summary.state
+    }
+
     // MARK: Journal
 
     func reloadJournal() {
@@ -435,15 +453,20 @@ final class SyncEngine {
                 self.library = library
                 self.storage = KeeperStorageOffload(library: library)
                 self.libraryProblem = nil
-                self.setProtectedDataAvailable(self.protectedDataAvailable) { state in
-                    if case .success = state { self.onArchiveNeedsScheduling?(library) }
-                    self.finishOpening(state.map { _ in library })
-                }
+                self.prepareOpeningArchive(library)
             case .failure(let error):
                 self.libraryProblem = "The archive could not be opened (\(error))."
                 self.completeRefresh(false)
                 self.finishOpening(result)
             }
+        }
+    }
+
+    private func prepareOpeningArchive(_ library: KeeperArchive) {
+        setProtectedDataAvailable(protectedDataAvailable) { [weak self] state in
+            guard let self else { return }
+            if case .success = state { self.onArchiveNeedsScheduling?(library) }
+            self.finishOpening(state.map { _ in library })
         }
     }
 
@@ -716,6 +739,7 @@ final class SyncEngine {
             return library.state
         }) { [weak self] result in
             guard let self else { return }
+            let wasUnavailable = self.libraryProblem != nil
             if case let .failure(error) = result {
                 self.libraryProblem = error.localizedDescription
                 self.freeingAvailable = false
@@ -729,10 +753,21 @@ final class SyncEngine {
                 self.freeingAvailable = self.freeing != nil
             }
             if available { library.notifyConsumers() }
-            if unlocked, case .success = result { self.onArchiveNeedsScheduling?(library) }
+            if unlocked || (wasUnavailable && !self.archiveOpening && self.protectedDataAvailable && self.libraryProblem == nil),
+               case .success = result {
+                self.onArchiveNeedsScheduling?(library)
+            }
             afterUpdate?(result)
             self.refreshSummary()
         }
+    }
+
+    func retryArchivePreparation() {
+        guard phase == .idle, protectedDataAvailable, !archiveOpening, libraryProblem != nil else { return }
+        guard let library else { launch(); return }
+        archiveOpening = true
+        libraryProblem = nil
+        prepareOpeningArchive(library)
     }
 
     func retryAfterFreeingSpace() {

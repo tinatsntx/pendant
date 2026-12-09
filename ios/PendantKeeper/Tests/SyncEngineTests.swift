@@ -281,9 +281,10 @@ private final class SwitchablePolicy: KeeperFilePolicy, @unchecked Sendable {
         if hold { pending.append(run) } else { run() }
     }
     func drain() {
-        while !pending.isEmpty { pending.removeFirst()() }
+        while !pending.isEmpty { runNext() }
         hold = false
     }
+    func runNext() { pending.removeFirst()() }
 }
 
 /// Holds the next operation submitted (an export) apart from the rest, as if the export ran beside them: a sync can
@@ -508,6 +509,69 @@ private func confirmStop(_ h: Harness, file: StaticString = #filePath, line: UIn
 
 @MainActor
 final class SyncEngineTests: XCTestCase, @unchecked Sendable {
+    func testColdArchiveKeepsSyncDisabledAndNamesEachStartupStep() async throws {
+        let work = BufferedWork()
+        work.hold = true
+        let h = try Harness(work: work, cold: true)
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+
+        h.engine.launch()
+        XCTAssertFalse(h.engine.canSync)
+        XCTAssertEqual(h.engine.syncStatusMessage, "Opening the recording archive…")
+        XCTAssertEqual(work.pendingCount, 1)
+        work.runNext()
+
+        XCTAssertNotNil(h.engine.library)
+        XCTAssertFalse(h.engine.canSync)
+        XCTAssertEqual(h.engine.syncStatusMessage, "Preparing archive files and backup settings…")
+        XCTAssertEqual(work.pendingCount, 1)
+        work.runNext()
+
+        XCTAssertFalse(h.engine.canSync)
+        XCTAssertEqual(h.engine.syncStatusMessage, "Checking the recording archive…")
+        work.drain()
+        XCTAssertTrue(h.engine.canSync)
+        XCTAssertEqual(h.engine.summary.state, "ready")
+    }
+
+    func testRetryArchivePreparationResumesLibraryStartupAfterBackupError() async throws {
+        final class Flags: BackupResourceFlags, @unchecked Sendable {
+            let lock = NSLock()
+            private var rejectMigration = true
+            func allowMigration() { lock.withLock { rejectMigration = false } }
+            func setExcluded(_ excluded: Bool, at url: URL) throws {
+                if lock.withLock({ rejectMigration }), url.lastPathComponent == ".raw-layout-v2" {
+                    throw CocoaError(.fileWriteNoPermission)
+                }
+            }
+        }
+        let root = FileManager.default.temporaryDirectory.resolvingSymlinksInPath().appending(path: UUID().uuidString)
+        let flags = Flags()
+        let work = BufferedWork()
+        let policy = KeeperArchiveBackupPolicy(support: root.appending(path: "Support"),
+                                               documents: root.appending(path: "Documents"), flags: flags)
+        let h = try Harness(root: root, policy: policy, work: work, cold: true)
+        defer { h.close(); try? FileManager.default.removeItem(at: root) }
+        var scheduled = 0
+        h.engine.onArchiveNeedsScheduling = { _ in scheduled += 1 }
+        h.engine.launch()
+        XCTAssertNotNil(h.engine.library)
+        XCTAssertNotNil(h.engine.libraryProblem)
+        XCTAssertEqual(scheduled, 0)
+
+        flags.allowMigration()
+        work.hold = true
+        h.engine.retryArchivePreparation()
+        h.engine.retryArchivePreparation()
+        XCTAssertEqual(work.pendingCount, 1)
+        XCTAssertEqual(h.engine.archiveSetupMessage, "Preparing archive files and backup settings…")
+        work.drain()
+
+        XCTAssertNil(h.engine.libraryProblem)
+        XCTAssertTrue(h.engine.canSync)
+        XCTAssertEqual(scheduled, 1)
+    }
+
     func testUsageWaitsForOffloadAndCompleteExportReportsBusySync() async throws {
         let work = BufferedWork()
         let h = try Harness(work: work)
