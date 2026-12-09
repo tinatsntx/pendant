@@ -10,6 +10,11 @@ public struct RecordingIndex: Sendable {
         public let issues: [RecordingIssue]
     }
 
+    package enum IndexProgress: Equatable, Sendable {
+        case readingLedger(entries: Int)
+        case checkingPages(checked: Int, total: Int)
+    }
+
     private let source: LedgerReader
     let pages: ArchivePages
     private let derivedRoot: URL
@@ -42,14 +47,15 @@ public struct RecordingIndex: Sendable {
     /// Scan verified ledger entries. This call performs blocking file I/O.
     /// The optional callback reports the number of verified entries examined.
     public func refresh(progress: ((Int) -> Void)? = nil) throws -> Snapshot {
-        try refresh(indexingProgress: nil, progress: progress)
+        try refresh(reporting: nil, progress: progress)
     }
 
-    package func refresh(indexingProgress: Progress) throws -> Snapshot {
-        try refresh(indexingProgress: indexingProgress, progress: nil)
+    package func refresh(reporting: @escaping (IndexProgress) -> Void) throws -> Snapshot {
+        try refresh(reporting: reporting, progress: nil)
     }
 
-    private func refresh(indexingProgress: Progress?, progress: ((Int) -> Void)?) throws -> Snapshot {
+    private func refresh(reporting: ((IndexProgress) -> Void)?, progress: ((Int) -> Void)?) throws -> Snapshot {
+        reporting?(.readingLedger(entries: 0))
         let directory = try workingDirectory()
         let cacheDirectory = directory.appending(path: "page-index", directoryHint: .isDirectory)
         guard try resolvedDestination(cacheDirectory).path == cacheDirectory.path else { throw AudioError.unsafeLocation }
@@ -58,14 +64,16 @@ public struct RecordingIndex: Sendable {
         var entries: [LedgerEntry] = []
         try source.forEachEntry {
             try Task.checkCancellation()
-            if $0.verified { entries.append($0) }
+            guard $0.verified else { return }
+            entries.append($0)
+            if entries.count.isMultiple(of: 256) { reporting?(.readingLedger(entries: entries.count)) }
         }
         entries.sort { lhs, rhs in
             (lhs.scope.device, lhs.scope.session, lhs.scope.epoch, lhs.index) <
                 (rhs.scope.device, rhs.scope.session, rhs.scope.epoch, rhs.index)
         }
 
-        indexingProgress?.totalUnitCount = Int64(entries.count)
+        reporting?(.checkingPages(checked: 0, total: entries.count))
         var grouping = RecordingGroups(root: pages.root, maximumGap: maximumGap)
         var start = entries.startIndex
         while start < entries.endIndex {
@@ -110,7 +118,7 @@ public struct RecordingIndex: Sendable {
         return grouping.finish()
 
         func report(_ count: Int) {
-            indexingProgress?.completedUnitCount = Int64(count)
+            reporting?(.checkingPages(checked: count, total: entries.count))
             progress?(count)
         }
     }

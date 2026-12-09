@@ -534,7 +534,7 @@ final class SyncEngineTests: XCTestCase, @unchecked Sendable {
         XCTAssertTrue(h.engine.canSync)
     }
 
-    func testColdArchiveKeepsSyncDisabledAndNamesEachStartupStep() async throws {
+    func testColdArchiveEnablesSyncAfterPreparationBeforeSummary() async throws {
         let work = BufferedWork()
         work.hold = true
         let h = try Harness(work: work, cold: true)
@@ -552,8 +552,8 @@ final class SyncEngineTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(work.pendingCount, 1)
         work.runNext()
 
-        XCTAssertFalse(h.engine.canSync)
-        XCTAssertEqual(h.engine.syncStatusMessage, "Checking the recording archive…")
+        XCTAssertTrue(h.engine.canSync)
+        XCTAssertEqual(work.pendingCount, 1)
         work.drain()
         XCTAssertTrue(h.engine.canSync)
         XCTAssertEqual(h.engine.summary.state, "ready")
@@ -582,6 +582,7 @@ final class SyncEngineTests: XCTestCase, @unchecked Sendable {
         h.engine.launch()
         XCTAssertNotNil(h.engine.library)
         XCTAssertNotNil(h.engine.libraryProblem)
+        XCTAssertFalse(h.engine.canSync)
         XCTAssertEqual(scheduled, 0)
 
         flags.allowMigration()

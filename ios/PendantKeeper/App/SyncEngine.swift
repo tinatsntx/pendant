@@ -748,7 +748,7 @@ final class SyncEngine {
         guard let library else { return }
         work.submit({
             try library.setProtectedDataAvailable(available)
-            return library.state
+            return (state: library.state, indexed: library.indexed)
         }) { [weak self] result in
             guard let self else { return }
             let wasUnavailable = self.libraryProblem != nil
@@ -759,17 +759,21 @@ final class SyncEngine {
                     self.storageFreeingNotice = "Storage freeing unavailable until archive preparation succeeds: \(error.localizedDescription)"
                 }
                 self.suspendFreeing()
-            } else if available, self.protectedDataAvailable, case .success(.ready) = result {
+            } else if available, self.protectedDataAvailable, case .success(let readiness) = result,
+                      readiness.state == .ready {
                 self.libraryProblem = nil
                 self.installFreeing(for: library)
                 self.freeingAvailable = self.freeing != nil
+            }
+            if case .success(let readiness) = result, available == self.protectedDataAvailable {
+                self.updateArchiveReadiness(state: readiness.state, indexed: readiness.indexed)
             }
             if available { library.notifyConsumers() }
             if unlocked || (wasUnavailable && !self.archiveOpening && self.protectedDataAvailable && self.libraryProblem == nil),
                case .success = result {
                 self.onArchiveNeedsScheduling?(library)
             }
-            afterUpdate?(result)
+            afterUpdate?(result.map { $0.state })
             self.refreshSummary()
         }
     }
@@ -803,14 +807,18 @@ final class SyncEngine {
         }
     }
 
+    private func updateArchiveReadiness(state: ArchiveState, indexed: Bool) {
+        archiveReady = state == .ready && indexed && protectedDataAvailable && libraryProblem == nil
+        lockedCaptureReady = indexed && (state == .ready || state == .paused) && libraryProblem == nil
+        diskFull = state == .faulted(.diskFull)
+    }
+
     func refreshSummary() {
         guard let library else { return }
         work.submit({ (library.summary(), library.state, library.indexed) }) { [weak self] result in
             guard let self, case let .success((summary, state, indexed)) = result else { return }
             self.summary = summary
-            self.archiveReady = state == .ready && indexed && self.protectedDataAvailable
-            self.lockedCaptureReady = indexed && (state == .ready || state == .paused)
-            self.diskFull = state == .faulted(.diskFull)
+            self.updateArchiveReadiness(state: state, indexed: indexed)
             if self.phase == .idle {
                 guard self.activeFreeingJobs == 0 else { return }
                 // One reading of the remaining time per callback. A deferral keeps the wakes for a later run.

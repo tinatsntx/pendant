@@ -53,7 +53,7 @@ private struct RecordingLibrary: View {
     @State private var library: (index: RecordingIndex, snapshot: RecordingIndex.Snapshot)?
     @State private var loadedRefreshID: Int?
     @State private var refreshAttempt: UUID?
-    @State private var indexingProgress: Progress?
+    @State private var indexingProgress: RecordingIndex.IndexProgress?
     @State private var failure: String?
 
     init(makeIndex: @escaping @Sendable () throws -> RecordingIndex, refreshID: Int,
@@ -70,8 +70,25 @@ private struct RecordingLibrary: View {
         List {
             if loading, let indexingProgress {
                 VStack(alignment: .leading) {
-                    Text("Indexing recordings…")
-                    ProgressView(indexingProgress)
+                    switch indexingProgress {
+                    case .readingLedger(let entries):
+                        ProgressView("Reading the recording ledger…")
+                        if entries > 0 {
+                            Text("\(entries.formatted()) ledger entries read")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    case .checkingPages(let checked, let total):
+                        if total > 0 {
+                            ProgressView(value: Double(checked), total: Double(total)) {
+                                Text("Indexing recordings…")
+                            } currentValueLabel: {
+                                Text("\(checked.formatted()) of \(total.formatted()) pages")
+                            }
+                        } else {
+                            ProgressView("Indexing recordings…")
+                        }
+                    }
                 }
             }
             if let failure {
@@ -132,10 +149,18 @@ private struct RecordingLibrary: View {
     private func refresh() async {
         let attempt = UUID()
         refreshAttempt = attempt
-        let progress = Progress(totalUnitCount: -1)
-        indexingProgress = progress
+        indexingProgress = .readingLedger(entries: 0)
         failure = nil
+        let (updates, reporter) = AsyncStream<RecordingIndex.IndexProgress>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        let updateProgress = Task {
+            for await update in updates {
+                guard refreshAttempt == attempt else { return }
+                indexingProgress = update
+            }
+        }
         defer {
+            reporter.finish()
+            updateProgress.cancel()
             if refreshAttempt == attempt {
                 refreshAttempt = nil
                 indexingProgress = nil
@@ -145,7 +170,8 @@ private struct RecordingLibrary: View {
             let makeIndex = self.makeIndex
             let updated = try await performAudioWork {
                 let index = try makeIndex()
-                return (index, try index.refresh(indexingProgress: progress))
+                let snapshot = try index.refresh(reporting: { update in reporter.yield(update) })
+                return (index, snapshot)
             }
             guard refreshAttempt == attempt else { return }
             library = updated

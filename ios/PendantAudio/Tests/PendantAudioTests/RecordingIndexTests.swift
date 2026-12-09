@@ -180,7 +180,7 @@ final class RecordingIndexTests: XCTestCase {
     func testCancelledScanKeepsCompletedBatchForNextLaunch() async throws {
         let rig = try SyntheticArchive()
         defer { rig.close() }
-        for page in UInt32(126)...190 {
+        for page in UInt32(126)...382 {
             try rig.capture(page, offset: UInt64(page - 126) * 20)
         }
         let index = try RecordingIndex(archive: rig.archive, derivedRoot: rig.derivedRoot)
@@ -206,13 +206,14 @@ final class RecordingIndexTests: XCTestCase {
         let archive = try Archive(root: rig.archive.root, backupRoot: nil)
         defer { archive.close() }
         let reopened = try RecordingIndex(archive: archive, derivedRoot: rig.derivedRoot)
-        let progress = Progress(totalUnitCount: -1)
-        let recordings = try reopened.refresh(indexingProgress: progress).recordings
-        XCTAssertEqual(recordings.first?.pageCount, 65)
-        XCTAssertEqual(progress.totalUnitCount, 65)
-        XCTAssertEqual(progress.completedUnitCount, 65)
+        var progress: [RecordingIndex.IndexProgress] = []
+        let recordings = try reopened.refresh(reporting: { progress.append($0) }).recordings
+        XCTAssertEqual(recordings.first?.pageCount, 257)
+        XCTAssertEqual(Array(progress.prefix(3)), [.readingLedger(entries: 0), .readingLedger(entries: 256),
+                                                  .checkingPages(checked: 0, total: 257)])
+        XCTAssertEqual(progress.last, .checkingPages(checked: 257, total: 257))
         XCTAssertEqual(try Data(contentsOf: checkpoint), saved)
-        XCTAssertEqual(try checkpointFiles(reopened).count, 2)
+        XCTAssertEqual(try checkpointFiles(reopened).count, 3)
     }
 
     func testLegacyCacheMigratesToCheckpoints() throws {

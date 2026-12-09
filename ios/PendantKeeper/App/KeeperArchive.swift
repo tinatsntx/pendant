@@ -591,16 +591,13 @@ public final class KeeperArchive: @unchecked Sendable {
         guard archive.state == .ready else { return result }
         var days: [String: Int] = [:]
         var sessions = Set<String>()
-        do {
-            try archive.forEachEntry { entry in
-                let key = Key(device: entry.scope.device, session: entry.scope.session, index: entry.index)
-                guard known[key] == entry, entry.classification != .malformed else { return }
-                result.pages += 1
-                let parts = entry.rawPath.split(separator: "/")
-                if parts.count == 4 { days[String(parts[1]), default: 0] += 1 }
-                sessions.insert("\(entry.scope.device)/\(entry.scope.session)")
-            }
-        } catch { result.state = "unreadable (\(error))" }
+        // Recovery and ingestion already maintain this index on the archive work queue.
+        for entry in known.values where entry.classification != .malformed {
+            result.pages += 1
+            let parts = entry.rawPath.split(separator: "/")
+            if parts.count == 4 { days[String(parts[1]), default: 0] += 1 }
+            sessions.insert("\(entry.scope.device)/\(entry.scope.session)")
+        }
         result.sessions = sessions.count
         result.days = days.keys.sorted().map { .init(day: $0, pages: days[$0] ?? 0) }
         if result.pages == 0 && !result.hasEvidence {
