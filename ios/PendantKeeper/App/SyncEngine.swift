@@ -1612,13 +1612,7 @@ final class SyncEngine {
                         })
                     }
                 case .sync:
-                    phase = .checkingStatus
-                    message = "Checking the Pendant’s storage and that downloads are off…"
-                    arm(timing.status) { [weak self] in
-                        guard let self else { return }
-                        self.fail("The Pendant didn’t confirm that downloads are off." + self.statusRejection)
-                    }
-                    preflightRequest = try send(.status)
+                    try requestPreflightStatus()
                 case .cleanup:
                     phase = .stoppingInterrupted
                     message = "Stopping the interrupted download…"
@@ -1680,7 +1674,21 @@ final class SyncEngine {
         try radio.write(command)
     }
 
+    private func requestPreflightStatus() throws {
+        checkedSnapshot = nil
+        statusRejection = ""
+        phase = .checkingStatus
+        message = "Checking the Pendant’s storage and that downloads are off…"
+        arm(timing.status) { [weak self] in
+            guard let self else { return }
+            self.fail("The Pendant didn’t confirm that downloads are off." + self.statusRejection)
+        }
+        preflightRequest = try send(.status)
+    }
+
     private func preflight(_ data: Data) throws {
+        // While the archive check is queued, there is no status request to answer.
+        guard checkedSnapshot == nil else { return }
         let fields = (try? TrialStorageSnapshot.fieldNumbers(in: data)) ?? []
         guard fields.contains(5) else {
             // Diagnostics only: the gate ignores a reply without a status message, exactly as before.
@@ -1708,7 +1716,9 @@ final class SyncEngine {
                                   note: "The storage status could not be read (\(error)).")
             return
         }
+        let receivedAt = now()
         preflightRequest = nil
+        cancelTimer()
         guard let target else { throw JournalError.wrongRecorder }
         if case .awaitingOff(let stopped) = downloadsOnRecovery, stopped == request {
             // The STOP for downloads left on is confirmed by the same unchanged OFF check. Record it before the
@@ -1721,10 +1731,6 @@ final class SyncEngine {
             } catch {
                 end("The Pendant confirmed downloads are off, but the sync journal could not record it (\(error)). Nothing was downloaded.")
                 return
-            }
-            arm(timing.status) { [weak self] in
-                guard let self else { return }
-                self.fail("The Pendant didn’t confirm that downloads are off." + self.statusRejection)
             }
         }
         checkedSnapshot = snapshot
@@ -1747,6 +1753,7 @@ final class SyncEngine {
             return
         }
         guard canStartArchive, let library else { end("The archive is unavailable."); return }
+        message = "Preparing the iPhone archive…"
         let generation = connection
         let allowOpenFiles = attempt == .automatic
         work.submit({
@@ -1757,6 +1764,12 @@ final class SyncEngine {
             do {
                 try result.get()
                 guard self.canStartArchive else { throw KeeperArchiveError.notIndexed }
+                // If local work outlasted the status window, recheck before starting from older storage bounds.
+                let age = self.now().timeIntervalSince(receivedAt)
+                guard age >= 0, age < self.timing.status else {
+                    try self.requestPreflightStatus()
+                    return
+                }
                 try self.startBatch(state: state, target: target)
             } catch {
                 if !self.protectedDataAvailable { self.waitForUnlock = true }

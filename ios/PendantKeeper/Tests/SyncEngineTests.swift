@@ -9643,6 +9643,45 @@ final class DownloadsOnRecoveryTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(recoveryEvents(h), [.foundDownloadsOn, .downloadsOnStopConfirmed], file: file, line: line)
     }
 
+    func testSlowArchiveReadinessRefreshesTheWindowAfterConfirmedOff() async throws {
+        for afterStop in [false, true] {
+            let work = BufferedWork()
+            let h = try Harness(work: work)
+            defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+            forbidStorageWrites(h)
+            if afterStop { enterRecovery(h, .awaitingOff) } else { preflight(h) }
+            let request = h.radio.lastRequest
+            let commandsBeforeWait = h.radio.commands
+            let statusTimer = try XCTUnwrap(h.scheduler.live)
+            work.hold = true
+            h.radio.send(.payload(status(oldest: 10, newest: 13, request: request)))
+            XCTAssertEqual(work.pendingCount, 1)
+
+            // The Pendant also reports storage changes without a request ID or download mode.
+            let rejections = h.engine.diagnostics.statusRejections.count
+            h.radio.send(.payload(status(oldest: 10, newest: 14, request: nil, mode: nil, hasAllFields: nil)))
+            h.clock.date += h.engine.timing.status + 1
+            if h.scheduler.live != nil { h.scheduler.fire() }
+            XCTAssertEqual(h.engine.phase, .checkingStatus, h.engine.message)
+            guard h.engine.phase == .checkingStatus else { continue }
+            XCTAssertTrue(statusTimer.cancelled)
+            XCTAssertEqual(h.engine.diagnostics.statusRejections.count, rejections)
+            XCTAssertEqual(h.radio.commands, commandsBeforeWait)
+            XCTAssertNil(h.engine.journal.active)
+
+            work.drain()
+            XCTAssertEqual(h.radio.commands, commandsBeforeWait + [.status])
+            let refreshed = h.radio.lastRequest
+            XCTAssertNotEqual(refreshed, request)
+            h.radio.send(.payload(status(oldest: 10, newest: 13, request: request)))
+            XCTAssertEqual(h.radio.commands, commandsBeforeWait + [.status], "an old reply cannot start the batch")
+            XCTAssertNil(h.engine.journal.active)
+            h.radio.send(.payload(status(oldest: 11, newest: 14, request: refreshed)))
+            XCTAssertEqual(h.radio.commands, commandsBeforeWait + [.status, .startBatch])
+            XCTAssertEqual(h.engine.journal.active?.window?.oldest, 11)
+        }
+    }
+
     /// Re-review finding 1: a page whose first fragment arrives while archive readiness is pending, and whose last
     /// fragment arrives after START, is never archived and never completes the batch.
     func testPartialPageDuringTheReadinessWaitNeverCompletesTheBatch() async throws {
