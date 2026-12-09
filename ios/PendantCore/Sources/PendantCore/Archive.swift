@@ -42,11 +42,21 @@ public final class Archive {
                       protectedDataAvailable: protectedDataAvailable)
     }
 
+    /// `onRecoveredEntry` visits committed entries during recovery. Use the collected entries only if the archive
+    /// finishes opening in `.ready`, since recovery can fail after visiting an entry.
+    public convenience init(root: URL, backupRoot: URL?, protection: ArchiveProtection = .completeUntilFirstUserAuthentication,
+                            protectedDataAvailable: Bool = true,
+                            onRecoveredEntry: (LedgerEntry) -> Void) throws {
+        try self.init(root: root, backupRoot: backupRoot, local: LocalFiles(protection: protection),
+                      protectedDataAvailable: protectedDataAvailable, onRecoveredEntry: onRecoveredEntry)
+    }
+
     init(root: URL, backupRoot: URL?, local: LocalFiles = LocalFiles(), files: (any DurableFiles)? = nil,
          protectedDataAvailable: Bool = true, ackNow: @escaping () -> ContinuousClock.Instant = { .now },
          receiptKeyStore: (any ReceiptKeyStore)? = nil,
          trialConfiguration: AckPlanner.TrialConfiguration = .init(),
          volumeIdentity: @escaping (URL) throws -> String = Archive.localVolumeIdentity,
+         onRecoveredEntry: (LedgerEntry) -> Void = { _ in },
          decodeVerified: @escaping (LedgerEntry, FlashPage) -> Bool = { _, _ in false }) throws {
         self.root = root.standardizedFileURL
         self.backupRoot = backupRoot?.standardizedFileURL
@@ -65,7 +75,7 @@ public final class Archive {
             guard backup.path != self.root.path, !backup.path.hasPrefix(self.root.path + "/"),
                   !self.root.path.hasPrefix(backup.path + "/") else { throw CoreError.unsafePath }
         }
-        try open()
+        try open(onRecoveredEntry: onRecoveredEntry)
     }
 
     deinit { close() }
@@ -85,7 +95,7 @@ public final class Archive {
     private static let rawLayoutVersion = Data("2".utf8)
     private static let rawLayoutFaultPrefix = "rawLayoutMarker:"
 
-    private func open() throws {
+    private func open(onRecoveredEntry: (LedgerEntry) -> Void = { _ in }) throws {
         if !dataAvailable && protection == .completeUnlessOpen {
             currentState = .paused
             return
@@ -121,7 +131,7 @@ public final class Archive {
                 return
             }
             try recoverPendingFiles()
-            let recovered = try Ledger(root: root, files: files, local: local)
+            let recovered = try Ledger(root: root, files: files, local: local, onRecoveredEntry: onRecoveredEntry)
             if marker == .missing {
                 try recoverRawRoutes(using: recovered)
                 try files.writeOnce(Self.rawLayoutVersion, to: rawLayoutMarker)

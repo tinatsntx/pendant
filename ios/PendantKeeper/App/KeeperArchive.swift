@@ -109,12 +109,14 @@ public final class KeeperArchive: @unchecked Sendable {
             .standardizedFileURL
         self.now = now
         // Capture files stay writable while locked if they were open (plan: CompleteUnlessOpen).
+        var recovered: [Key: LedgerEntry] = [:]
         archive = try Archive(root: self.root, backupRoot: nil, protection: .completeUnlessOpen,
-                              protectedDataAvailable: protectedDataAvailable)
+                              protectedDataAvailable: protectedDataAvailable,
+                              onRecoveredEntry: { Self.index($0, in: &recovered) })
         #if os(iOS)
         archive.setOffloadStore(ICloudRecordingStore())
         #endif
-        if protectedDataAvailable { try buildIndex() }
+        if archive.state == .ready { try finishIndex(recovered) }
     }
 
     var state: ArchiveState { archive.state }
@@ -167,12 +169,18 @@ public final class KeeperArchive: @unchecked Sendable {
 
     private func buildIndex() throws {
         guard archive.state == .ready else { return }
-        var map: [Key: LedgerEntry] = [:]
-        try archive.forEachEntry { entry in
-            guard [Self.epoch, Self.repairEpoch].contains(entry.scope.epoch) else { return }
-            let key = Key(device: entry.scope.device, session: entry.scope.session, index: entry.index)
-            if map[key]?.scope.epoch != Self.repairEpoch { map[key] = entry }
-        }
+        var entries: [Key: LedgerEntry] = [:]
+        try archive.forEachEntry { Self.index($0, in: &entries) }
+        try finishIndex(entries)
+    }
+
+    private static func index(_ entry: LedgerEntry, in entries: inout [Key: LedgerEntry]) {
+        guard entry.scope.epoch == epoch || entry.scope.epoch == repairEpoch else { return }
+        let key = Key(device: entry.scope.device, session: entry.scope.session, index: entry.index)
+        if entries[key]?.scope.epoch != repairEpoch { entries[key] = entry }
+    }
+
+    private func finishIndex(_ entries: [Key: LedgerEntry]) throws {
         var names: [String] = []
         for folder in ["conflicts", "unverified"] {
             for file in try contents(root.appending(path: folder)) {
@@ -182,7 +190,7 @@ public final class KeeperArchive: @unchecked Sendable {
             }
         }
         legacyEvidence = try loadLegacyEvidence(freezing: names)
-        known = map
+        known = entries
         indexed = true
     }
 

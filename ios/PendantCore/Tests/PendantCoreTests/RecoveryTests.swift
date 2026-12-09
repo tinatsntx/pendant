@@ -166,7 +166,9 @@ final class RecoveryTests: XCTestCase {
         let current = try scope()
         let archive = try Archive(root: sandbox, backupRoot: nil)
         try capture(archive, index: 0)
-        let entry = try XCTUnwrap(archive.entries.first)
+        try capture(archive, index: 1)
+        let committed = archive.entries
+        let entry = try XCTUnwrap(committed.first)
         archive.close()
         let lookup = sandbox.appendingPathComponent("ledger/index/\(current.directoryName)/0.json")
         let originalLookup = try Data(contentsOf: lookup)
@@ -174,8 +176,10 @@ final class RecoveryTests: XCTestCase {
         // The recovered index must derive from the committed segment, even when raw
         // bytes are no longer trustworthy.
         try Data("damage".utf8).write(to: sandbox.appendingPathComponent(entry.rawPath))
-        let reopened = try Archive(root: sandbox, backupRoot: nil)
-        XCTAssertEqual(reopened.entries, [entry])
+        var recovered: [LedgerEntry] = []
+        let reopened = try Archive(root: sandbox, backupRoot: nil, onRecoveredEntry: { recovered.append($0) })
+        XCTAssertEqual(recovered, committed)
+        XCTAssertEqual(reopened.entries, committed)
         XCTAssertEqual(try Data(contentsOf: lookup), originalLookup)
         XCTAssertNil(reopened.reverifyBoundary(scope: current, oldest: 0, newest: 0).token)
         XCTAssertEqual(reopened.state, .faulted(.integrity))

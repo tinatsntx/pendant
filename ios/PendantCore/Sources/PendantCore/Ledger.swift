@@ -68,7 +68,8 @@ final class Ledger {
     private let encoder = JSONEncoder()
     private let decoder = JSONDecoder()
 
-    init(root: URL, files: any DurableFiles, local: LocalFiles) throws {
+    init(root: URL, files: any DurableFiles, local: LocalFiles,
+         onRecoveredEntry: (LedgerEntry) -> Void = { _ in }) throws {
         self.root = root
         self.files = files
         directory = root.appendingPathComponent("ledger")
@@ -77,7 +78,7 @@ final class Ledger {
         encoder.outputFormatting = [.sortedKeys]
         handle = try local.create(segment)
         try LocalFiles.syncDirectory(directory)
-        try recover(excluding: segment.lastPathComponent)
+        try recover(excluding: segment.lastPathComponent, onRecoveredEntry: onRecoveredEntry)
     }
 
     func close() throws {
@@ -150,7 +151,7 @@ final class Ledger {
         try publish(entry, bytes: bytes, offset: start, name: segment.lastPathComponent)
     }
 
-    private func recover(excluding current: String) throws {
+    private func recover(excluding current: String, onRecoveredEntry: (LedgerEntry) -> Void) throws {
         try forEachSegment { url in
             guard url.lastPathComponent != current else { return }
             let sealURL = url.appendingPathExtension("sealed")
@@ -173,12 +174,14 @@ final class Ledger {
                 let scope = recovered.scope.directoryName
                 guard let location = try self.location(for: scope, recovered.index) else {
                     try self.publish(recovered, bytes: bytes, offset: offset, name: url.lastPathComponent)
+                    onRecoveredEntry(recovered)
                     return
                 }
                 if location.segment == url.lastPathComponent && location.offset == offset {
                     guard location.length == bytes.count, location.digest == SHA256.hex(bytes) else {
                         throw CoreError.corruptLedger
                     }
+                    onRecoveredEntry(recovered)
                     return
                 }
                 // Legacy M0 may have duplicate rows for an identical raw page.
