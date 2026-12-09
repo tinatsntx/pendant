@@ -12,11 +12,13 @@ protocol KeeperAutomationServices: AnyObject {
     func setRefreshEnabled(_ enabled: Bool)
     func scheduleProcessing()
     func dailySummary(minutes: Int?, day: Date)
+    func setReopenReminder(after delay: TimeInterval?)
 }
 
 @MainActor
 @Observable
 final class AutoSyncScheduler {
+    static let reopenReminderHours = 6
     enum Trigger: CaseIterable { case launch, foreground, reconnect, refresh, interval, unlock }
     enum Decision: Equatable { case start, wait, busy, recovery, diskFull }
     enum Alert: String, Codable { case storage75, storage90, recovery, diskFull, failures }
@@ -26,6 +28,7 @@ final class AutoSyncScheduler {
         var qualified = false
         var requestedPermission = false
         var dailyEnabled = false
+        var reopenReminderEnabled: Bool?
         var lastAutomatic: Date?
         var lastCheck: Date?
         var lastVerified: Date?
@@ -49,6 +52,7 @@ final class AutoSyncScheduler {
     }
     let services: any KeeperAutomationServices
     let interval: TimeInterval
+    private var reminderForeground = false
 
     init(services: any KeeperAutomationServices, interval: TimeInterval = 20 * 60) {
         self.services = services
@@ -74,6 +78,30 @@ final class AutoSyncScheduler {
         guard state.qualified else { return }
         state.enabled = value
         services.setRefreshEnabled(value)
+        updateReopenReminder()
+    }
+
+    func setReopenReminderEnabled(_ enabled: Bool) {
+        guard (state.reopenReminderEnabled == true) != enabled else { return }
+        state.reopenReminderEnabled = enabled
+        if enabled {
+            services.requestNotifications()
+            updateReopenReminder()
+        } else {
+            services.setReopenReminder(after: nil)
+        }
+    }
+
+    func setReminderForeground(_ foreground: Bool) {
+        guard foreground != reminderForeground else { return }
+        reminderForeground = foreground
+        updateReopenReminder()
+    }
+
+    private func updateReopenReminder() {
+        guard state.reopenReminderEnabled == true else { return }
+        let delay = state.enabled && !reminderForeground ? TimeInterval(Self.reopenReminderHours * 3600) : nil
+        services.setReopenReminder(after: delay)
     }
 
     func setDailyEnabled(_ value: Bool, now: Date) {
@@ -184,6 +212,7 @@ final class AutoSyncScheduler {
         if ask { next.requestedPermission = true }
         state = next
         if ask { services.requestNotifications() }
+        if !reminderForeground { updateReopenReminder() }
         checkStorageAlerts()
     }
 

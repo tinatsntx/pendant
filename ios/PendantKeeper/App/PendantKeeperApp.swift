@@ -21,7 +21,10 @@ struct PendantKeeperApp: App {
             }
             .environment(engine)
             .environment(delegate.automation)
-            .onAppear { engine.setStorageForeground(scenePhase == .active) }
+            .onAppear {
+                engine.setStorageForeground(scenePhase == .active)
+                if scenePhase == .active { engine.automation?.setReminderForeground(true) }
+            }
             .alert("Pendant storage", isPresented: Binding(
                 get: { scenePhase == .active && engine.storageFreeingAlert != nil },
                 set: { if !$0 { engine.storageFreeingAlert = nil } }
@@ -33,7 +36,10 @@ struct PendantKeeperApp: App {
                 engine.setStorageForeground(next == .active)
                 engine.sceneBackgroundTimeChanged(remaining: next == .background ? UIApplication.shared.backgroundTimeRemaining : nil)
                 if next == .active {
+                    engine.automation?.setReminderForeground(true)
                     engine.returnToForeground(protectedDataAvailable: UIApplication.shared.isProtectedDataAvailable)
+                } else if next == .background {
+                    engine.automation?.setReminderForeground(false)
                 }
             }
         }

@@ -365,6 +365,7 @@ private final class AutomationSpy: KeeperAutomationServices {
     var chargingRequests = 0
     var refreshEnabled = false
     var summaries: [Int?] = []
+    var reopenReminders: [TimeInterval?] = []
 
     func load() -> AutoSyncScheduler.State { state }
     func save(_ state: AutoSyncScheduler.State) { self.state = state }
@@ -373,6 +374,7 @@ private final class AutomationSpy: KeeperAutomationServices {
     func setRefreshEnabled(_ enabled: Bool) { refreshEnabled = enabled }
     func scheduleProcessing() { chargingRequests += 1 }
     func dailySummary(minutes: Int?, day: Date) { summaries.append(minutes) }
+    func setReopenReminder(after delay: TimeInterval?) { reopenReminders.append(delay) }
 }
 
 @MainActor
@@ -1929,6 +1931,40 @@ final class KeeperAutoTranscriptionTests: XCTestCase, @unchecked Sendable {
 
 @MainActor
 final class AutoSyncTests: XCTestCase, @unchecked Sendable {
+    func testReopenReminderIsOptionalAndTracksConfirmedBackgroundSync() async throws {
+        let services = AutomationSpy()
+        services.state.enabled = true
+        services.state.qualified = true
+        let policy = AutoSyncScheduler(services: services)
+        let delay: TimeInterval = 6 * 3600
+        let now = Date()
+
+        policy.setReminderForeground(true)
+        policy.setReminderForeground(false)
+        XCTAssertTrue(services.reopenReminders.isEmpty)
+
+        policy.setReminderForeground(true)
+        policy.setReopenReminderEnabled(true)
+        XCTAssertEqual(services.permissionRequests, 1)
+        XCTAssertEqual(services.reopenReminders, [nil])
+        policy.setReminderForeground(false)
+        policy.setReminderForeground(false)
+        policy.unreachable(now: now)
+        policy.failed(now: now)
+        XCTAssertEqual(services.reopenReminders, [nil, delay])
+
+        policy.succeeded(automatic: true, snapshot: try snapshot(free: 98), recorder: device, now: now, skipped: true)
+        XCTAssertEqual(services.reopenReminders, [nil, delay, delay])
+        policy.setReminderForeground(true)
+        XCTAssertEqual(services.reopenReminders, [nil, delay, delay, nil])
+
+        policy.setReminderForeground(false)
+        policy.setEnabled(false)
+        policy.setEnabled(true)
+        policy.setReopenReminderEnabled(false)
+        XCTAssertEqual(services.reopenReminders, [nil, delay, delay, nil, delay, nil, delay, nil])
+    }
+
     func testChargingExpirationWaitsForBothArchiveReleaseAndGraceInEitherOrder() async {
         for readFirst in [true, false] {
             var completions = 0

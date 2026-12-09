@@ -61,6 +61,12 @@ struct SyncTab: View {
                         }
                         if auto.state.enabled {
                             LabeledContent("Next expected", value: engine.automaticExpectation)
+                            Toggle("Remind me to reopen Keeper", isOn: Binding(
+                                get: { auto.state.reopenReminderEnabled == true }, set: { auto.setReopenReminderEnabled($0) }))
+                            if auto.state.reopenReminderEnabled == true {
+                                Text("Get a notification after \(AutoSyncScheduler.reopenReminderHours) hours away from Keeper without a confirmed sync.")
+                                    .font(.footnote)
+                            }
                         }
                         LabeledContent("Pendant storage used", value: AutoSyncScheduler.storageUsedLabel(
                             fraction: auto.state.storageFraction, observed: auto.state.storageObserved))

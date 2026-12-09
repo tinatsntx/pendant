@@ -103,11 +103,13 @@ final class IPhoneAutomation: KeeperAutomationServices {
     private let processingID = "com.tinatsntx.pendantkeeper.transcribe"
     private let storageID = "com.tinatsntx.pendantkeeper.storage"
     private let summaryID = "keeper.daily-summary"
+    private let reopenID = "keeper.reopen-reminder"
     private let defaultsKey = "keeper.automatic-sync.v1"
     private let notifications = UNUserNotificationCenter.current()
     private var refreshQueued = false
     private var processingQueued = false
     private var permission: Task<Bool, Never>?
+    private var reopenReminderTask: Task<Void, Never>?
 
     func load() -> AutoSyncScheduler.State {
         guard let data = UserDefaults.standard.data(forKey: defaultsKey),
@@ -243,16 +245,35 @@ final class IPhoneAutomation: KeeperAutomationServices {
                         trigger: UNCalendarNotificationTrigger(dateMatching: date, repeats: false))
     }
 
-    private func addNotification(id: String, body: String, trigger: UNNotificationTrigger?) {
-        Task {
-            if let permission, !(await permission.value) { return }
-            let content = UNMutableNotificationContent()
-            content.title = KeeperAppName.display
-            content.body = body
-            content.sound = .default
-            let request = UNNotificationRequest(identifier: id, content: content, trigger: trigger)
-            do { try await notifications.add(request) }
-            catch { NSLog("Keeper local notification unavailable: %@", error.localizedDescription) }
+    func setReopenReminder(after delay: TimeInterval?) {
+        let previous = reopenReminderTask
+        previous?.cancel()
+        reopenReminderTask = Task {
+            // Finish any pending add before removing or replacing that request.
+            await previous?.value
+            guard !Task.isCancelled else { return }
+            notifications.removePendingNotificationRequests(withIdentifiers: [reopenID])
+            notifications.removeDeliveredNotifications(withIdentifiers: [reopenID])
+            guard let delay else { return }
+            let trigger = UNTimeIntervalNotificationTrigger(timeInterval: delay, repeats: false)
+            await submitNotification(id: reopenID, body: "Keeper hasn’t confirmed a sync recently. Tap to reopen it.",
+                                     trigger: trigger)
         }
+    }
+
+    private func addNotification(id: String, body: String, trigger: UNNotificationTrigger?) {
+        Task { await submitNotification(id: id, body: body, trigger: trigger) }
+    }
+
+    private func submitNotification(id: String, body: String, trigger: UNNotificationTrigger?) async {
+        if let permission, !(await permission.value) { return }
+        guard !Task.isCancelled else { return }
+        let content = UNMutableNotificationContent()
+        content.title = KeeperAppName.display
+        content.body = body
+        content.sound = .default
+        let request = UNNotificationRequest(identifier: id, content: content, trigger: trigger)
+        do { try await notifications.add(request) }
+        catch { NSLog("Keeper local notification unavailable: %@", error.localizedDescription) }
     }
 }
