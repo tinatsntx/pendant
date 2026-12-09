@@ -13,7 +13,7 @@ public struct RecordingsView: View {
     private let libraryID: LibraryID?
     private let sharedLoad: RecordingLibraryLoad?
     private let refreshID: Int
-    private let onRefresh: (RecordingIndex.Snapshot) -> Void
+    private let onRefresh: @MainActor @Sendable (RecordingIndex.Snapshot) -> Void
     private let detail: (Recording, RecordingIndex) -> AnyView
     private let makeIndex: @Sendable () throws -> RecordingIndex
 
@@ -30,7 +30,7 @@ public struct RecordingsView: View {
     /// Shares the host's index and reloads when the host reports an archive change.
     public init<Detail: View>(
         index: RecordingIndex, refreshID: Int, load: RecordingLibraryLoad? = nil,
-        onRefresh: @escaping (RecordingIndex.Snapshot) -> Void,
+        onRefresh: @escaping @MainActor @Sendable (RecordingIndex.Snapshot) -> Void,
         @ViewBuilder detail: @escaping (Recording, RecordingIndex) -> Detail
     ) {
         libraryID = nil
@@ -52,7 +52,7 @@ private struct RecordingLibrary: View {
     let makeIndex: @Sendable () throws -> RecordingIndex
     let refreshID: Int
     let sharedLoad: RecordingLibraryLoad?
-    let onRefresh: (RecordingIndex.Snapshot) -> Void
+    let onRefresh: @MainActor @Sendable (RecordingIndex.Snapshot) -> Void
     let detail: (Recording, RecordingIndex) -> AnyView
     @Environment(\.calendar) private var calendar
     @Environment(\.timeZone) private var timeZone
@@ -60,7 +60,7 @@ private struct RecordingLibrary: View {
     private var load: RecordingLibraryLoad { sharedLoad ?? localLoad }
 
     init(makeIndex: @escaping @Sendable () throws -> RecordingIndex, refreshID: Int, sharedLoad: RecordingLibraryLoad?,
-         onRefresh: @escaping (RecordingIndex.Snapshot) -> Void,
+         onRefresh: @escaping @MainActor @Sendable (RecordingIndex.Snapshot) -> Void,
          detail: @escaping (Recording, RecordingIndex) -> AnyView) {
         self.makeIndex = makeIndex
         self.refreshID = refreshID
