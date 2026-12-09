@@ -77,6 +77,7 @@ final class SyncEngine {
         var choose: Double = 120
         var connect: Double = 25
         var status: Double = 15
+        var archiveReadiness: Double = 60
         var firstPage: Double = 30
         var stall: Double = 20
         var stop: Double = 10
@@ -198,6 +199,7 @@ final class SyncEngine {
     /// unverified-batch hold can fail closed on a cold launch. Without it, only an open archive can.
     private let revokePermit: (@MainActor () throws -> Void)?
     private let work: any ArchiveWork
+    private var historyCheck: HistoryCheck?
     private let background: (any KeeperBackgroundTask)?
     private var connection = UUID()
     private let radio: any KeeperRadio
@@ -736,6 +738,7 @@ final class SyncEngine {
             if library == nil && journalProblem == nil { launch() }
         }
         if !available {
+            cancelHistoryCheck()
             maintenanceProgress?.cancel()
             freeingAvailable = false
             suspendFreeing()
@@ -843,15 +846,30 @@ final class SyncEngine {
                 self.configureAutomation()
                 if self.attempt != .automatic { self.completeRefresh(!self.diskFull && self.automaticArchiveReady) }
             }
-            if self.archiveReady, !self.outstanding.isEmpty { self.reconcileHistory() }
+            self.reconcileHistory()
+        }
+    }
+
+    private final class HistoryCheck: @unchecked Sendable {
+        private let lock = NSLock()
+        private var cancelled = false
+
+        func cancel() { lock.withLock { cancelled = true } }
+
+        func checkCancellation() throws {
+            if lock.withLock({ cancelled }) { throw CancellationError() }
         }
     }
 
     private func reconcileHistory() {
-        guard let library else { return }
-        for saved in outstanding {
-            work.submit({ try library.remaining(in: saved) }) { [weak self] result in
-                guard let self else { return }
+        guard phase == .idle, archiveReady, !outstanding.isEmpty, historyCheck == nil, let library else { return }
+        let check = HistoryCheck()
+        historyCheck = check
+        let windows = outstanding
+        for (offset, saved) in windows.enumerated() {
+            work.submit({ try library.remaining(in: saved, checkCancellation: check.checkCancellation) }) { [weak self] result in
+                guard let self, self.historyCheck === check else { return }
+                if offset == windows.count - 1 { self.historyCheck = nil }
                 do {
                     let gaps = try result.get()
                     let pending = self.journal.history.contains { $0.id == saved.id && $0.needsCoverageReconciliation == true }
@@ -861,6 +879,11 @@ final class SyncEngine {
                 } catch { self.message = "Saved window coverage could not be verified (\(error))." }
             }
         }
+    }
+
+    private func cancelHistoryCheck() {
+        historyCheck?.cancel()
+        historyCheck = nil
     }
 
     func exportArchive(documents: URL, complete: Bool = false) {
@@ -1509,6 +1532,7 @@ final class SyncEngine {
     }
 
     private func bindNewGeneration() {
+        cancelHistoryCheck()
         let generation = UUID()
         connection = generation
         radioClosed = false
@@ -1811,6 +1835,10 @@ final class SyncEngine {
         message = "Preparing the iPhone archive…"
         let generation = connection
         let allowOpenFiles = attempt == .automatic
+        arm(timing.archiveReadiness) { [weak self] in
+            guard let self, self.phase == .checkingStatus, self.connection == generation else { return }
+            self.fail("The iPhone archive is taking too long to get ready. Saved pages are kept. Tap Sync now to try again.")
+        }
         work.submit({
             if allowOpenFiles && library.canCapture { return }
             try library.checkReady()
@@ -2343,7 +2371,6 @@ final class SyncEngine {
         try commit(outcome(for: journal.active ?? record, result: .interrupted, note: "Stopped on a later connection."))
         lastOutcome = journal.history.last
         outstanding = journal.outstanding ?? []
-        if archiveReady { reconcileHistory() }
         if purpose == .cleanup(thenSync: true) {
             disconnect(then: { [weak self] in
                 guard let self else { return }
@@ -2397,11 +2424,6 @@ final class SyncEngine {
         if verified { maintenanceDue = true }
         lastOutcome = result
         outstanding = journal.outstanding ?? []
-        // The journal clears saved windows of this status's session. Windows saved under an earlier session
-        // (a recording started since) are checked against the archive, which knows each page's own session.
-        if archiveReady, reserved == nil, outstanding.contains(where: { $0.window.session != record.window?.session }) {
-            reconcileHistory()
-        }
         var text = complete
             ? "Synced. \(current.newPages.formatted()) new pages saved; \(current.replayed.formatted()) were already archived."
             : stopReason == nil && missing == 0 ? note

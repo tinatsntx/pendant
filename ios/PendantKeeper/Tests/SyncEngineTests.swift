@@ -1690,6 +1690,38 @@ final class SyncEngineTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(h.engine.lastOutcome?.missingRanges, [.init(first: 101, last: 102)])
     }
 
+    func testManualRetryCancelsQueuedWindowChecksUntilIdle() async throws {
+        let work = BufferedWork()
+        let h = try Harness(work: work)
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        startSync(h, oldest: 100, newest: 102)
+        deliver(h, [100])
+        h.radio.drop()
+        h.radio.send(.found(device, "Original"))
+        h.radio.ready()
+        work.hold = true
+        confirmStop(h)
+        XCTAssertEqual(h.engine.phase, .idle)
+        XCTAssertEqual(h.engine.lastOutcome?.missingRanges, [.init(first: 100, last: 102)])
+
+        h.engine.refreshSummary()
+        work.runNext()
+        work.runNext()
+        XCTAssertEqual(work.pendingCount, 1, "Only one coverage check is queued for the saved window")
+        guard work.pendingCount == 1 else { return }
+        h.engine.syncNow()
+        h.radio.send(.found(device, "Original"))
+        h.radio.ready()
+        work.runNext()
+        XCTAssertEqual(h.engine.lastOutcome?.missingRanges, [.init(first: 100, last: 102)])
+        XCTAssertEqual(h.engine.phase, .checkingStatus)
+
+        h.engine.cancel()
+        work.drain()
+        XCTAssertEqual(h.engine.lastOutcome?.missingRanges, [.init(first: 101, last: 102)])
+        XCTAssertEqual(h.engine.lastOutcome?.needsCoverageReconciliation, false)
+    }
+
     func testValidCopyRepairsLegacyMalformedPrimaryWithoutOverwritingIt() async throws {
         var h = try Harness()
         defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
@@ -9786,7 +9818,7 @@ final class DownloadsOnRecoveryTests: XCTestCase, @unchecked Sendable {
             let rejections = h.engine.diagnostics.statusRejections.count
             h.radio.send(.payload(status(oldest: 10, newest: 14, request: nil, mode: nil, hasAllFields: nil)))
             h.clock.date += h.engine.timing.status + 1
-            if h.scheduler.live != nil { h.scheduler.fire() }
+            XCTAssertEqual(h.scheduler.live?.seconds, h.engine.timing.archiveReadiness)
             XCTAssertEqual(h.engine.phase, .checkingStatus, h.engine.message)
             guard h.engine.phase == .checkingStatus else { continue }
             XCTAssertTrue(statusTimer.cancelled)
@@ -9805,6 +9837,31 @@ final class DownloadsOnRecoveryTests: XCTestCase, @unchecked Sendable {
             XCTAssertEqual(h.radio.commands, commandsBeforeWait + [.status, .startBatch])
             XCTAssertEqual(h.engine.journal.active?.window?.oldest, 11)
         }
+    }
+
+    func testArchiveReadinessTimeoutAllowsRetryAndIgnoresLateCompletion() async throws {
+        let work = BufferedWork()
+        let h = try Harness(work: work)
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        preflight(h)
+        work.hold = true
+        h.radio.send(.payload(status(oldest: 10, newest: 13, request: h.radio.lastRequest)))
+        XCTAssertEqual(h.scheduler.live?.seconds, h.engine.timing.archiveReadiness)
+        h.scheduler.fire()
+        XCTAssertEqual(h.engine.phase, .idle)
+        XCTAssertTrue(h.engine.message.contains("iPhone archive is taking too long"))
+        XCTAssertNil(h.engine.journal.active)
+        XCTAssertEqual(h.radio.commands, [.status])
+
+        h.engine.syncNow()
+        h.radio.send(.found(device, "Original"))
+        h.radio.ready()
+        work.drain()
+        XCTAssertEqual(h.radio.commands, [.status, .status])
+        XCTAssertNil(h.engine.journal.active)
+        h.radio.send(.payload(status(oldest: 11, newest: 14, request: h.radio.lastRequest)))
+        XCTAssertEqual(h.radio.commands, [.status, .status, .startBatch])
+        XCTAssertEqual(h.engine.journal.active?.window?.oldest, 11)
     }
 
     /// Re-review finding 1: a page whose first fragment arrives while archive readiness is pending, and whose last

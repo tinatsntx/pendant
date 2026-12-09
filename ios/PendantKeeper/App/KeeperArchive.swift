@@ -251,18 +251,20 @@ public final class KeeperArchive: @unchecked Sendable {
         guard state == .ready, indexed else { throw KeeperArchiveError.unavailable(String(describing: state)) }
     }
 
-    func remaining(in saved: OutstandingWindow) throws -> [PageGap] {
+    func remaining(in saved: OutstandingWindow, checkCancellation: () throws -> Void = {}) throws -> [PageGap] {
+        try checkCancellation()
         try checkReady()
         // Witnesses bind a page from an older session to the sync that delivered it, even across a kill.
         var covered: [UInt32] = []
         let witnessRoot = witnesses(for: saved.id)
         for witness in try contents(witnessRoot) {
+            try checkCancellation()
             try requireRegular(witness)
             let key = try JSONDecoder().decode(Key.self, from: Data(contentsOf: witness))
             guard key.device == saved.peripheral.uuidString,
                   witness.lastPathComponent == "\(key.index)-\(key.session).json" else { throw CoreError.corruptLedger }
             guard saved.gaps.contains(where: { ($0.first...$0.last).contains(key.index) }), let entry = known[key] else { continue }
-            if try covers(entry) { covered.append(key.index) }
+            if try covers(entry, checkCancellation: checkCancellation) { covered.append(key.index) }
         }
         // A verified primary from the window's own session covers its index, as before.
         // Page indices count up across recording sessions on one recorder, so a verified primary from an earlier
@@ -287,7 +289,9 @@ public final class KeeperArchive: @unchecked Sendable {
         var sessionsAt: [UInt32: Set<UInt32>] = [:]
         var otherRecorders = Set<UInt32>()
         var candidates: [(key: Key, entry: LedgerEntry)] = []
-        for (key, entry) in known where saved.gaps.contains(where: { ($0.first...$0.last).contains(key.index) }) {
+        for (key, entry) in known {
+            try checkCancellation()
+            guard saved.gaps.contains(where: { ($0.first...$0.last).contains(key.index) }) else { continue }
             guard key.device == device else {
                 otherRecorders.insert(key.index)
                 continue
@@ -299,10 +303,11 @@ public final class KeeperArchive: @unchecked Sendable {
         var evidence: [UInt32: [KeptEvidence]] = [:]
         var provenance = (arrivals: [UInt32: Set<String>](), seen: true)
         if !crossSession.isEmpty {
-            evidence = try evidenceFiles(at: crossSession)
-            provenance = try self.provenance(of: saved)
+            evidence = try evidenceFiles(at: crossSession, checkCancellation: checkCancellation)
+            provenance = try self.provenance(of: saved, checkCancellation: checkCancellation)
         }
         for (key, entry) in candidates {
+            try checkCancellation()
             if key.session != saved.window.session {
                 let kept = evidence[key.index, default: []]
                 guard sessionsAt[key.index] == [key.session], kept.allSatisfy({ $0.session == key.session }) else { continue }
@@ -312,7 +317,7 @@ public final class KeeperArchive: @unchecked Sendable {
                 }
                 guard witnessed || legacy else { continue }
             }
-            if try covers(entry) { covered.append(key.index) }
+            if try covers(entry, checkCancellation: checkCancellation) { covered.append(key.index) }
         }
         let sorted = covered.sorted()
         return saved.window.clip(saved.gaps).flatMap { $0.removing(sorted) }
@@ -324,10 +329,12 @@ public final class KeeperArchive: @unchecked Sendable {
     /// bytes it holds now. Session and hash are nil where the file can't be read or is over the archive's size
     /// limit, which is checked before reading. Such a file binds nothing and, with no readable session, still blocks
     /// cross-session coverage.
-    private func evidenceFiles(at indices: Set<UInt32>) throws -> [UInt32: [KeptEvidence]] {
+    private func evidenceFiles(at indices: Set<UInt32>,
+                               checkCancellation: () throws -> Void) throws -> [UInt32: [KeptEvidence]] {
         var result: [UInt32: [KeptEvidence]] = [:]
         for folder in ["unverified", "conflicts"] {
             for file in try contents(root.appending(path: folder)) {
+                try checkCancellation()
                 guard let prefix = file.lastPathComponent.split(separator: "-").first, let index = UInt32(prefix),
                       indices.contains(index) else { continue }
                 try requireRegular(file)
@@ -343,11 +350,13 @@ public final class KeeperArchive: @unchecked Sendable {
     /// The provenance this build kept for the sync that saved `saved`: the hashes of the pages from its recorder that
     /// arrived unverified at each index, and whether this build saw that sync at all. Any file in its folder counts as
     /// seen. An entry that doesn't parse, names another recorder or doesn't match its name binds nothing.
-    private func provenance(of saved: OutstandingWindow) throws -> (arrivals: [UInt32: Set<String>], seen: Bool) {
+    private func provenance(of saved: OutstandingWindow, checkCancellation: () throws -> Void)
+        throws -> (arrivals: [UInt32: Set<String>], seen: Bool) {
         let files: [URL]
         do { files = try contents(provenance(for: saved.id)) } catch { return ([:], true) }
         var arrivals: [UInt32: Set<String>] = [:]
         for file in files where file.lastPathComponent != "sync.json" {
+            try checkCancellation()
             guard (try? requireRegular(file)) != nil, let bytes = (try? Self.boundedContents(of: file, limit: 4_096)) ?? nil,
                   let arrival = try? JSONDecoder().decode(Arrival.self, from: bytes), arrival.sync == saved.id,
                   arrival.device == saved.peripheral.uuidString,
@@ -405,12 +414,12 @@ public final class KeeperArchive: @unchecked Sendable {
     ///   the receipt cover, and then not where this build kept unverified evidence at that index. That evidence shows
     ///   a delivery at the index failed the current checks, and the receipt can't show it wasn't this page.
     /// Any other failure is the archive's, not the copy's, and is thrown.
-    private func covers(_ entry: LedgerEntry) throws -> Bool {
+    private func covers(_ entry: LedgerEntry, checkCancellation: () throws -> Void) throws -> Bool {
         guard try archive.offloadedPage(entry) != nil else {
             do { return Self.validPage(try archive.verifiedPrimary(entry)) != nil }
             catch let error as CocoaError where error.code == .fileReadNoSuchFile { return false }
         }
-        let kept = try evidenceFiles(at: [entry.index])[entry.index, default: []]
+        let kept = try evidenceFiles(at: [entry.index], checkCancellation: checkCancellation)[entry.index, default: []]
         for copy in kept where copy.sha256 == entry.sha256 {
             guard let bytes = (try? Self.boundedContents(of: root.appending(path: copy.folder + "/" + copy.name),
                                                          limit: Self.evidenceByteLimit)) ?? nil,
