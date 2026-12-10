@@ -46,14 +46,16 @@ public struct OnDeviceTranscriber: Transcriber {
     /// recording's own language (once per distinct language). A recording whose language has no
     /// installed engine is skipped with that reason, keeps its attempts and stays queued, so it is
     /// transcribed once the engine is installed; other recordings continue. The run reports an
-    /// unavailable engine only when no pending recording can be served.
+    /// unavailable engine only when no pending recording can be served. An installed recognizer that
+    /// reports itself unavailable for now is skipped the same way but keeps asking for charging wakes,
+    /// spaced by `AutoTranscriptionQueue.temporaryRetryDelay`.
     public static func automaticQueue(
         store: TranscriptStore, language: @escaping @Sendable (_ recordingID: String?) -> TranscriptionLocale
     ) -> AutoTranscriptionQueue {
         AutoTranscriptionQueue(store: store, transcriber: RoutedTranscriber(language: language),
-                               minimumDuration: { savedMinimumDuration() }, blockedRecordings: { ids in
+                               minimumDuration: { savedMinimumDuration() }, engineIssues: { ids in
             try await Self.blockedRecordings(ids, language: { language($0) }) { request in
-                try await Self(request, mayRequestAuthorization: false).automaticUnavailableReason()
+                try await Self(request, mayRequestAuthorization: false).automaticIssue()
             }
         })
     }
@@ -66,17 +68,17 @@ public struct OnDeviceTranscriber: Transcriber {
         return 3
     }
 
-    /// Checks each distinct language once; returns the reason for every ID whose language is unavailable.
-    static func blockedRecordings(
+    /// Checks each distinct language once; returns the issue for every ID whose language is unavailable.
+    static func blockedRecordings<Issue>(
         _ ids: [String], language: (String) -> TranscriptionLocale,
-        unavailableReason: (TranscriptionLocale) async throws -> String?
-    ) async throws -> [String: String] {
-        var checked: [TranscriptionLocale: String?] = [:]
-        var blocked: [String: String] = [:]
+        unavailableReason: (TranscriptionLocale) async throws -> Issue?
+    ) async throws -> [String: Issue] {
+        var checked: [TranscriptionLocale: Issue?] = [:]
+        var blocked: [String: Issue] = [:]
         for id in ids {
             try Task.checkCancellation()
             let request = language(id)
-            let reason: String?
+            let reason: Issue?
             if let known = checked[request] {
                 reason = known
             } else {
@@ -89,10 +91,11 @@ public struct OnDeviceTranscriber: Transcriber {
         return blocked
     }
 
-    private func automaticUnavailableReason() async throws -> String? {
+    private func automaticIssue() async throws -> RecordingEngineIssue? {
         if #available(iOS 26, macOS 26, *), case .installed = await assetInstaller().status() { return nil }
-        guard fallbackAvailable else { return unavailableReason }
-        return try await authorizationIssue()
+        return try await SpeechRecognitionRoute.automaticIssue(
+            legacy: legacyCheck(), requested: locale, missingReason: unavailableReason,
+            authorizationIssue: { try await authorizationIssue() })
     }
 
     package var fallbackAvailable: Bool {

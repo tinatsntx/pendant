@@ -70,6 +70,23 @@ enum SpeechRecognitionRoute {
         return .notOnDevice
     }
 
+    /// The automatic queue's issue when no installed analyzer serves a request, or nil when the legacy
+    /// recognizer can. Only an installed recognizer that reports itself unavailable for now is worth
+    /// retrying unattended. A missing recognizer, an unsupported language or missing permission needs
+    /// the owner, so it asks for no charging wake.
+    static func automaticIssue(legacy: LegacyCheck, requested: Locale, missingReason: String,
+                               authorizationIssue: () async throws -> String?) async rethrows -> RecordingEngineIssue? {
+        switch legacy {
+        case .ready:
+            return try await authorizationIssue().map { RecordingEngineIssue(reason: $0, retryLater: false) }
+        case .temporarilyUnavailable:
+            if let issue = try await authorizationIssue() { return RecordingEngineIssue(reason: issue, retryLater: false) }
+            return RecordingEngineIssue(reason: reason(for: legacy, requested: requested) ?? missingReason, retryLater: true)
+        case .notOnDevice, .languageUnsupported:
+            return RecordingEngineIssue(reason: missingReason, retryLater: false)
+        }
+    }
+
     /// The reason shown when the legacy recognizer cannot be used, or nil when it can.
     static func reason(for check: LegacyCheck, requested: Locale) -> String? {
         let name = languageName(requested)

@@ -148,11 +148,11 @@ final class TranscriptionLanguageTests: XCTestCase {
         XCTAssertTrue(engine.contains("try await OnDeviceTranscriber(language(recordingID), mayRequestAuthorization: false)"))
         // Every pending recording's own language is checked before any export.
         XCTAssertTrue(engine.contains("try await Self.blockedRecordings(ids, language: { language($0) }) { request in"))
-        XCTAssertTrue(engine.contains("try await Self(request, mayRequestAuthorization: false).automaticUnavailableReason()"))
+        XCTAssertTrue(engine.contains("try await Self(request, mayRequestAuthorization: false).automaticIssue()"))
         // Main's short-clip filter stays on Keeper's per-language queue.
-        XCTAssertTrue(engine.contains("minimumDuration: { savedMinimumDuration() }, blockedRecordings: { ids in"))
+        XCTAssertTrue(engine.contains("minimumDuration: { savedMinimumDuration() }, engineIssues: { ids in"))
         let queue = try source("PendantTranscripts/Sources/PendantTranscripts/AutoTranscriptionQueue.swift")
-        XCTAssertTrue(queue.contains("let blocked = try await blockedRecordings(work.map(\\.id))"))
+        XCTAssertTrue(queue.contains("let issues = try await engineIssues(work.map(\\.id))"))
     }
 
     func testTheRecordingScreenTranscribesWithItsOverride() throws {
@@ -188,7 +188,22 @@ final class TranscriptionLanguageTests: XCTestCase {
         XCTAssertTrue(section.contains("model.setOverride($0, for: recordingID)\n            automation.transcriptionEnginesChanged()"))
         XCTAssertTrue(section.contains(".onChange(of: downloading) { _, busy in if !busy { automation.transcriptionEnginesChanged() } }"))
         let queue = try source("PendantTranscripts/Sources/PendantTranscripts/AutoTranscriptionQueue.swift")
-        XCTAssertTrue(queue.contains("queuedCount > 0, servableCount.map({ $0 > 0 }) ?? true { return true }"))
+        XCTAssertTrue(queue.contains("queuedCount > 0, servableCount.map({ $0 > 0 }) ?? true {"))
+    }
+
+    /// Codex review on 266f65b: while the only work waits on a temporarily unavailable recognizer, the
+    /// queue's later start reaches the charging request, so the unattended retry is spaced (#36).
+    func testABusyRecognizerRetrySpacesTheChargingRequest() throws {
+        let adapter = try source("PendantKeeper/App/KeeperAutoTranscription.swift")
+        XCTAssertTrue(adapter.contains("chargingStart = try await queue.nextChargingRun()"))
+        XCTAssertTrue(adapter.contains("try requestCharging(chargingStart.flatMap { $0 > Date() ? $0 : nil })"))
+        XCTAssertEqual(adapter.components(separatedBy: "needsCharging: { try await needsCharging() }, request: { try requestChargingRun() }").count, 3)
+        XCTAssertFalse(adapter.contains("queue.needsCharging()"))
+        let automation = try source("PendantKeeper/App/KeeperAutomation.swift")
+        XCTAssertTrue(automation.contains("func submitChargingRequest(earliest: Date?) throws {"))
+        XCTAssertTrue(automation.contains("request.requiresNetworkConnectivity = false\n        request.earliestBeginDate = earliest"))
+        XCTAssertTrue(try source("PendantKeeper/App/PendantKeeperApp.swift")
+            .contains("KeeperAutomation(requestCharging: services.submitChargingRequest(earliest:))"))
     }
 
     /// Review round 3, bug 3: the foreground re-check lives on the app root, not on a lazily built List row

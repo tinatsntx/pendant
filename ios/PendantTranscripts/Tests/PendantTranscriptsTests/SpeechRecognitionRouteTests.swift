@@ -107,3 +107,26 @@ import Testing
         }
     }
 }
+
+/// Codex review on 266f65b: only an installed recognizer that reports itself unavailable for now is
+/// retried unattended. Anything that needs the owner (a missing recognizer, an unsupported language,
+/// missing permission) is not.
+@Test func onlyAnInstalledButBusyRecognizerIsRetriedUnattended() async throws {
+    let spanish = Locale(identifier: "es_US")
+    let missing = "No on-device Spanish speech engine is installed (es_US)."
+    let permission = "Speech recognition permission is off. Enable it in Settings to transcribe."
+    func issue(_ check: SpeechRecognitionRoute.LegacyCheck, permission denied: String? = nil) async throws -> RecordingEngineIssue? {
+        try await SpeechRecognitionRoute.automaticIssue(legacy: check, requested: spanish, missingReason: missing,
+                                                        authorizationIssue: { denied })
+    }
+    #expect(try await issue(.ready(spanish)) == nil)
+    #expect(try await issue(.ready(spanish), permission: permission) == RecordingEngineIssue(reason: permission, retryLater: false))
+    let busy = try #require(try await issue(.temporarilyUnavailable(spanish)))
+    #expect(busy.retryLater)
+    #expect(busy.reason == SpeechRecognitionRoute.reason(for: .temporarilyUnavailable(spanish), requested: spanish))
+    // A busy recognizer without permission would never succeed unattended, so it isn't retried.
+    #expect(try await issue(.temporarilyUnavailable(spanish), permission: permission)
+        == RecordingEngineIssue(reason: permission, retryLater: false))
+    #expect(try await issue(.notOnDevice) == RecordingEngineIssue(reason: missing, retryLater: false))
+    #expect(try await issue(.languageUnsupported) == RecordingEngineIssue(reason: missing, retryLater: false))
+}

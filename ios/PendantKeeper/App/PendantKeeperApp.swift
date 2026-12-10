@@ -88,7 +88,7 @@ final class KeeperAppDelegate: NSObject, UIApplicationDelegate {
     private var engineKeepAwake = false
     private var libraryKeepAwake = false
     private var keepAwakeTimer: Timer?
-    lazy var automation = KeeperAutomation(requestCharging: services.submitChargingRequest)
+    lazy var automation = KeeperAutomation(requestCharging: services.submitChargingRequest(earliest:))
     lazy var engine = SyncEngine.live(protectedDataAvailable: UIApplication.shared.isProtectedDataAvailable,
                                       radio: radio, services: services)
 

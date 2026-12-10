@@ -620,3 +620,40 @@ private let missingSpanish = RecordingEngineIssue(
     #expect(try await !queue.needsCharging())
     #expect(await engines.exports.isEmpty)
 }
+
+/// No #36 wake loop: while the only servable work waits on a busy recognizer, the next charging run
+/// starts no sooner than `temporaryRetryDelay`. Work an engine can serve now, or a daily note, asks for
+/// a run as soon as the system allows; work that needs the owner asks for none.
+@Test func aBacklogWaitingOnlyOnABusyRecognizerSpacesItsChargingWakes() async throws {
+    let root = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let store = try TranscriptStore(directory: root)
+    let engines = EngineIssues(["spanish": busySpanish, "missing": missingSpanish])
+    let queue = AutoTranscriptionQueue(store: store, transcriber: QueueSpeech(), engineIssues: { await engines.issues(for: $0) })
+    let spanish = recording("spanish", 1)
+    let missing = recording("missing", 2)
+    #expect(try await queue.nextChargingRun() == nil)
+    #expect(try await queue.refresh([missing]) == 1)
+    #expect(try await queue.nextChargingRun() == nil)
+
+    let before = Date()
+    try await queue.run([spanish, missing], deadline: .now + 30) { await engines.exported($0) }
+    let retry = try #require(try await queue.nextChargingRun())
+    #expect(retry >= before.addingTimeInterval(AutoTranscriptionQueue.temporaryRetryDelay))
+    #expect(retry <= Date().addingTimeInterval(AutoTranscriptionQueue.temporaryRetryDelay))
+    #expect(try await store.autoTranscriptionStatus().attempts == nil)
+    #expect(await engines.exports.isEmpty)
+    // A run in that window still ends at once without an attempt, and keeps the spacing.
+    try await queue.run([spanish, missing], deadline: .now + 30) { await engines.exported($0) }
+    #expect(try await queue.nextChargingRun()! > Date().addingTimeInterval(AutoTranscriptionQueue.temporaryRetryDelay - 60))
+    #expect(try await store.autoTranscriptionStatus().attempts == nil)
+
+    // A recording an engine can serve now asks for a run without waiting.
+    #expect(try await queue.refresh([spanish, missing, recording("english", 3)]) == 3)
+    #expect(try await queue.nextChargingRun() == .distantPast)
+    try await queue.run([spanish, missing, recording("english", 3)], deadline: .now + 30) { await engines.exported($0) }
+    #expect(await engines.exports == ["english"])
+    // English left a day needing its note, which needs no recognizer.
+    #expect(try await !store.daysNeedingSummary().isEmpty)
+    #expect(try await queue.nextChargingRun() == .distantPast)
+}

@@ -78,10 +78,12 @@ final class KeeperAutoTranscription {
     private let media: KeeperMedia
     private let store: TranscriptStore
     private let queue: AutoTranscriptionQueue
-    private let requestCharging: @MainActor () throws -> Void
+    private let requestCharging: @MainActor (_ earliest: Date?) throws -> Void
     private var running = false
+    /// From the latest `needsCharging` check: the earliest start for the charging request it led to.
+    private var chargingStart: Date?
 
-    init(media: KeeperMedia, requestCharging: @escaping @MainActor () throws -> Void) throws {
+    init(media: KeeperMedia, requestCharging: @escaping @MainActor (_ earliest: Date?) throws -> Void) throws {
         let store = try media.openTranscriptStore()
         self.media = media
         self.store = store
@@ -94,7 +96,18 @@ final class KeeperAutoTranscription {
         let queue = queue
         try await KeeperTranscriptionScan.schedule(scan: { try await refresh() },
                                                    refreshQueue: { try await queue.refresh($0.recordings.map(Self.input)) },
-                                                   needsCharging: { try await queue.needsCharging() }, request: requestCharging)
+                                                   needsCharging: { try await needsCharging() }, request: { try requestChargingRun() })
+    }
+
+    /// While the only work waits on a temporarily unavailable recognizer, the queue names a later start,
+    /// so the retry is spaced instead of looping (#36). Otherwise the system picks the time.
+    private func needsCharging() async throws -> Bool {
+        chargingStart = try await queue.nextChargingRun()
+        return chargingStart != nil
+    }
+
+    private func requestChargingRun() throws {
+        try requestCharging(chargingStart.flatMap { $0 > Date() ? $0 : nil })
     }
 
     /// Cancel the enclosing task from the BGProcessingTask expiration handler.
@@ -107,7 +120,7 @@ final class KeeperAutoTranscription {
             try await withTranscriptionDeadline(deadline) {
                 try await self.process(deadline: deadline, expiration: expiration)
             }
-        }, needsCharging: { try await queue.needsCharging() }, request: requestCharging)
+        }, needsCharging: { try await needsCharging() }, request: { try requestChargingRun() })
     }
 
     private func process(deadline: Date, expiration: ChargingExpiration) async throws {
