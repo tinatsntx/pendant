@@ -20,64 +20,82 @@ struct StorageOffloadSection: View {
     @State private var total = 0
     @State private var problem: String?
     private var busy: Bool { engine.exporting || engine.isBusy || engine.maintainingStorage }
+    private var refreshKey: String { "\(revision)-\(engine.archiveReady)-\(engine.summary.pages)" }
 
     var body: some View {
+        let available = usage?.available ?? storage.isCloudAvailable
+        let folderName = usage?.cloudFolderName ?? storage.cloudFolderName
+        let isUserPicked = usage?.isUserPickedFolder ?? storage.isUserPickedFolder
+        let cloudBytes = usage?.cloudBytes ?? 0
         Section("Recording storage") {
-            if let usage {
-                LabeledContent("Original audio on this iPhone", value: (usage.phoneBytesIncomplete ? "At least " : "") + bytes(usage.phoneBytes))
-                LabeledContent("Original audio in cloud", value: bytes(usage.cloudBytes))
-                if let folderName = usage.cloudFolderName {
-                    LabeledContent("Cloud folder", value: folderName)
+            LabeledContent("Original audio on this iPhone") {
+                if let usage {
+                    Text((usage.phoneBytesIncomplete ? "At least " : "") + bytes(usage.phoneBytes))
+                } else {
+                    HStack(spacing: 6) {
+                        ProgressView()
+                        Text("Calculating…").foregroundStyle(.secondary)
+                    }
                 }
-                if usage.available {
-                    Stepper("Keep on iPhone: last \(days) \(days == 1 ? "day" : "days")", value: $days, in: 1...365)
-                        .disabled(busy)
-                    if engine.maintainingStorage {
-                        VStack(alignment: .leading, spacing: 6) {
-                            if let outcome = engine.maintenanceOutcome, outcome.total > 0 {
-                                ProgressView(value: Double(min(outcome.checked, outcome.total)), total: Double(outcome.total))
-                                Text("Checking \(outcome.checked.formatted()) of \(outcome.total.formatted()) pages · \(outcome.offloaded.formatted()) offloaded"
-                                     + (outcome.awaitingUpload > 0 ? " · \(outcome.awaitingUpload.formatted()) uploading" : ""))
-                                    .font(.caption.monospacedDigit())
+            }
+            LabeledContent("Original audio in cloud") {
+                if let usage {
+                    Text(bytes(usage.cloudBytes))
+                } else {
+                    Text("—").foregroundStyle(.secondary)
+                }
+            }
+            if let folderName {
+                LabeledContent("Cloud folder", value: folderName)
+            }
+            if available {
+                Stepper("Keep on iPhone: last \(days) \(days == 1 ? "day" : "days")", value: $days, in: 1...365)
+                    .disabled(busy)
+                if engine.maintainingStorage {
+                    VStack(alignment: .leading, spacing: 6) {
+                        if let outcome = engine.maintenanceOutcome, outcome.total > 0 {
+                            ProgressView(value: Double(min(outcome.checked, outcome.total)), total: Double(outcome.total))
+                            Text("Checking \(outcome.checked.formatted()) of \(outcome.total.formatted()) pages · \(outcome.offloaded.formatted()) offloaded"
+                                 + (outcome.awaitingUpload > 0 ? " · \(outcome.awaitingUpload.formatted()) uploading" : ""))
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        } else {
+                            HStack {
+                                ProgressView()
+                                Text("Offloading older recordings…")
+                                    .font(.caption)
                                     .foregroundStyle(.secondary)
-                            } else {
-                                HStack {
-                                    ProgressView()
-                                    Text("Offloading older recordings…")
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                }
                             }
-                            Button("Stop offloading", role: .destructive) { engine.cancelStorageMaintenance() }
                         }
-                    } else {
-                        Button("Offload older recordings now") { engine.runStorageMaintenanceNow() }
-                            .buttonStyle(.borderedProminent)
-                            .disabled(!engine.canRunStorageMaintenanceNow)
-                    }
-                    if usage.isUserPickedFolder {
-                        Button("Change cloud folder…") { pickingCloudFolder = true }
-                            .disabled(busy)
-                        Button("Stop using cloud folder", role: .destructive) { confirmingClearFolder = true }
-                            .disabled(busy)
-                    }
-                    if usage.cloudBytes > 0 && !downloading {
-                        Button("Complete export with cloud audio") { downloading = true }
-                            .disabled(busy)
+                        Button("Stop offloading", role: .destructive) { engine.cancelStorageMaintenance() }
                     }
                 } else {
-                    Button("Choose iCloud Drive folder…") { pickingCloudFolder = true }
+                    Button("Offload older recordings now") { engine.runStorageMaintenanceNow() }
                         .buttonStyle(.borderedProminent)
+                        .disabled(!engine.canRunStorageMaintenanceNow)
+                }
+                if isUserPicked {
+                    Button("Change cloud folder…") { pickingCloudFolder = true }
                         .disabled(busy)
-                    Text("Pick a folder in iCloud Drive (or Files) to automatically offload older original audio off this iPhone and download it on demand when played.")
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
+                    Button("Stop using cloud folder", role: .destructive) { confirmingClearFolder = true }
+                        .disabled(busy)
                 }
-                if usage.available || usage.cloudBytes > 0 {
-                    Text("After upload and SHA-256 verification, your cloud folder holds the original audio and Keeper downloads it on demand when you play it. Transcripts, summaries and search stay on this iPhone.")
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
+                if cloudBytes > 0 && !downloading {
+                    Button("Complete export with cloud audio") { downloading = true }
+                        .disabled(busy)
                 }
+            } else {
+                Button("Choose iCloud Drive folder…") { pickingCloudFolder = true }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(busy)
+                Text("Pick a folder in iCloud Drive (or Files) to offload older original audio off this iPhone and download it on demand when played.")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            }
+            if available || cloudBytes > 0 {
+                Text("After upload and SHA-256 verification, your cloud folder holds the original audio and Keeper downloads it on demand when you play it. Transcripts, summaries and search stay on this iPhone.")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
             }
             if downloading {
                 ProgressView("Downloading from cloud", value: Double(progress), total: Double(max(1, total)))
@@ -100,6 +118,7 @@ struct StorageOffloadSection: View {
             case .success(let url):
                 do {
                     _ = try engine.chooseCloudFolder(url)
+                    usage = nil
                     problem = nil
                 } catch {
                     problem = "Could not use that folder: \(error.localizedDescription)"
@@ -109,12 +128,15 @@ struct StorageOffloadSection: View {
             }
         }
         .confirmationDialog("Stop using this cloud folder?", isPresented: $confirmingClearFolder) {
-            Button("Stop using folder", role: .destructive) { engine.clearCloudFolder() }
+            Button("Stop using folder", role: .destructive) {
+                engine.clearCloudFolder()
+                usage = nil
+            }
             Button("Cancel", role: .cancel) {}
         } message: {
             Text("Files already uploaded stay in your cloud folder. Keeper won’t offload new recordings until you choose a folder again.")
         }
-        .task(id: revision) { await refresh() }
+        .task(id: refreshKey) { await refresh() }
         .task(id: downloading) {
             guard downloading else { return }
             do {
@@ -153,6 +175,7 @@ struct StorageOffloadSection: View {
     }
 
     private func refresh() async {
+        guard engine.archiveReady else { return }
         let storage = storage
         do {
             let current = try await engine.storageUsage()
@@ -160,6 +183,7 @@ struct StorageOffloadSection: View {
             try Task.checkCancellation()
             usage = current
             exports = folders
+            problem = nil
         } catch { if !Task.isCancelled { problem = error.localizedDescription } }
     }
 

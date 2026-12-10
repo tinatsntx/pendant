@@ -438,3 +438,58 @@ private actor HeldAvailability {
     }
     await #expect(throws: CancellationError.self) { try await check.value }
 }
+
+/// Fails every store status write after the first `allowed` ones with ENOSPC, like a disk that fills mid-run.
+private final class FullAfterWrites: @unchecked Sendable {
+    private let lock = NSLock()
+    private var remaining: Int
+    init(allowed: Int) { remaining = allowed }
+    func check(_ step: String) throws {
+        guard step == "status.write" else { return }
+        let full = lock.withLock {
+            remaining -= 1
+            return remaining < 0
+        }
+        if full { throw POSIXError(.ENOSPC) }
+    }
+}
+
+/// Merge with #43: the servable count is tracked before each status write, so a write that hits a full
+/// disk leaves it accurate. Wakes stop while the store waits for space, and once space returns they follow
+/// the work an engine can actually serve.
+@Test func aFullDiskStatusWriteStillLeavesAnAccurateServableCount() async throws {
+    let root = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let store = try TranscriptStore(directory: root)
+    let space = await stubbedSpace(store, 64 << 20)
+    let gate = LanguageGate(["spanish": "No Spanish engine."])
+    let queue = AutoTranscriptionQueue(store: store, transcriber: QueueSpeech(),
+                                       blockedRecordings: { await gate.reasons(for: $0) })
+    let spanish = recording("spanish", 1)
+    #expect(try await queue.refresh([spanish]) == 1)
+    #expect(await queue.servableCount == 0)
+
+    // English arrives while locked. The run's first status write fits; the next, for the skipped
+    // Spanish recording, hits a full disk before English is exported.
+    let disk = FullAfterWrites(allowed: 1)
+    await store.setCheckpoint { try disk.check($0) }
+    await #expect(throws: POSIXError.self) {
+        try await queue.run([spanish, recording("english", 2)], deadline: .now + 30, exportWAV: wave)
+    }
+    #expect(await queue.servableCount == 1)
+    #expect(await store.isWaitingForSpace())
+    #expect(try await !queue.needsCharging())
+    space.value += TranscriptStore.retryGrowth
+    #expect(await !store.isWaitingForSpace())
+    #expect(try await store.autoTranscriptionStatus().queuedCount == 2)
+    #expect(try await queue.needsCharging())
+
+    // A refresh whose queued-count write hits a full disk still publishes the servable count it found:
+    // English was deleted, so only blocked Spanish is left and no wake is needed once space returns.
+    await #expect(throws: POSIXError.self) { try await queue.refresh([spanish]) }
+    #expect(await queue.servableCount == 0)
+    await store.setCheckpoint { _ in }
+    space.value += TranscriptStore.retryGrowth
+    #expect(await !store.isWaitingForSpace())
+    #expect(try await !queue.needsCharging())
+}

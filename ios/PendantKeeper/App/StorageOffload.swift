@@ -264,18 +264,34 @@ struct KeeperStorageOffload: Sendable {
         return outcome
     }
 
-    func usage() throws -> KeeperStorageUsage {
-        var usage = KeeperStorageUsage(available: store?.available == true)
+    var isCloudAvailable: Bool {
+        store?.available == true
+    }
+
+    var cloudFolderName: String? {
         #if os(iOS)
-        if let drive = store as? ICloudRecordingStore {
-            usage.cloudFolderName = drive.displayFolderName
-            usage.isUserPickedFolder = drive.isUserPickedFolder
-        }
+        return (store as? ICloudRecordingStore)?.displayFolderName
+        #else
+        return nil
         #endif
+    }
+
+    var isUserPickedFolder: Bool {
+        #if os(iOS)
+        return (store as? ICloudRecordingStore)?.isUserPickedFolder == true
+        #else
+        return false
+        #endif
+    }
+
+    func usage() throws -> KeeperStorageUsage {
+        var usage = KeeperStorageUsage(available: isCloudAvailable,
+                                       cloudFolderName: cloudFolderName,
+                                       isUserPickedFolder: isUserPickedFolder)
         var entries: [LedgerEntry] = []
         try library.archive.forEachEntry { entries.append($0) }
-        let rootPath = library.root.path
-        let hasOffloadDir = FileManager.default.fileExists(atPath: rootPath + "/offload-index/raw")
+        let hasOffloadDir = FileManager.default.fileExists(atPath: library.root.path + "/offload-index/raw")
+        let rawSizes = try library.localRawFileSizes()
         for entry in entries {
             if hasOffloadDir, let receipt = try library.archive.uploadedCopy(entry) {
                 usage.cloudBytes += receipt.byteCount
@@ -286,7 +302,7 @@ struct KeeperStorageOffload: Sendable {
                 }
                 #endif
             }
-            if let size = KeeperArchive.regularFileByteSize(atPath: rootPath + "/" + entry.rawPath) {
+            if let size = rawSizes[entry.rawPath] {
                 usage.phoneBytes += size
             } else if try !hasOffloadDir || library.archive.offloadedPage(entry) == nil {
                 throw CoreError.storageFailure
