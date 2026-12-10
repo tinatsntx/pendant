@@ -650,7 +650,10 @@ final class FormatAndSafetyTests: XCTestCase {
                                                    "SwiftUI", "UIKit", "PendantCore", "PendantAudio", "PendantAudioUI",
                                                    "PendantTranscripts", "PendantTranscriptsUI", "PendantModels",
                                                    // Hand-offs and Shortcuts (keeper-ai-design.md 2b); no network code, by its own boundary test.
-                                                   "PendantAssistant"], probe: false, keeper: true)
+                                                   "PendantAssistant",
+                                                   // POSIX file I/O for the fast archive export (KeeperArchive.swift), as PendantCore
+                                                   // already allows; network linkage is still checked on the built app.
+                                                   "Dispatch", "Darwin", "Glibc"], probe: false, keeper: true)
         let manifest = try String(contentsOf: packageRoot.appendingPathComponent("Package.swift"), encoding: .utf8)
         XCTAssertFalse(manifest.contains(".package("))
         let command = try String(contentsOf: sources.appendingPathComponent("PendantCore/CommandPolicy.swift"), encoding: .utf8)
