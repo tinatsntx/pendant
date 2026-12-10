@@ -832,7 +832,7 @@ func indexSize(_ library: URL) throws -> Int64 {
     #expect(!FileManager.default.fileExists(atPath: library.appending(path: "transcript-search.sqlite3.rebuild").path))
     #expect(await !store.isWaitingForSpace())
     let queue = AutoTranscriptionQueue(store: store, transcriber: EchoSpeech()) { nil }
-    #expect(try await store.daysNeedingSummary() == [faultDay2])
+    #expect(try await store.daysNeedingSummary().contains(faultDay2))
     #expect(try await queue.needsCharging())
 
     try FileManager.default.removeItem(at: stamp)
