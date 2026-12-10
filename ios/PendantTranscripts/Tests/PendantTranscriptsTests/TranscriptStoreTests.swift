@@ -282,7 +282,7 @@ func temporaryDirectory() throws -> URL {
     #expect(try await store.daysNeedingSummary().isEmpty)
     #expect(try Data(contentsOf: summaryFile) == committed)
     let stamp = try Data(contentsOf: directory.appending(path: ".transcript-projections"))
-    #expect(String(decoding: stamp, as: UTF8.self) == "3 America/Chicago")
+    #expect(String(decoding: stamp, as: UTF8.self) == "4 America/Chicago")
     // Keeper's next launch after the iPhone moved: the store opens in the new zone, as on `main`.
     let reopened = try TranscriptStore(directory: directory, timeZone: losAngeles)
     #expect(await reopened.timeZone.identifier == "America/Los_Angeles")

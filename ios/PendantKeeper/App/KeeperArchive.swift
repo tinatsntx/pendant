@@ -909,11 +909,75 @@ public final class KeeperArchive: @unchecked Sendable {
         return false
     }
 
-    /// Fast POSIX regular-file size check without following symlinks (keeps Darwin/Glibc confined to this file).
-    static func regularFileByteSize(atPath path: String) -> Int? {
-        var st = stat()
-        guard lstat(path, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else { return nil }
-        return Int(st.st_size)
+    /// Fast POSIX scan of `raw/<day>/<scope>/<index>.page` returning each regular file's byte size keyed by
+    /// `raw/<day>/<scope>/<file>`. Opens each directory once and uses `fstatat(..., AT_SYMLINK_NOFOLLOW)`
+    /// (keeps Darwin/Glibc confined to this file).
+    func localRawFileSizes() throws -> [String: Int] {
+        let rawURL = root.appending(path: "raw")
+        let rawFD = open(rawURL.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        if rawFD < 0 {
+            let err = errno
+            if err == ENOENT { return [:] }
+            if err == ENOTDIR || err == ELOOP { throw KeeperArchiveError.damagedPage(rawURL.path) }
+            throw Self.posixError(err)
+        }
+        guard let rawDir = fdopendir(rawFD) else {
+            let err = errno
+            _ = close(rawFD)
+            throw Self.posixError(err)
+        }
+        defer { closedir(rawDir) }
+
+        var sizes: [String: Int] = [:]
+        sizes.reserveCapacity(known.count)
+        let rawBase = rawURL.path
+        while true {
+            errno = 0
+            guard let dayEntry = readdir(rawDir) else {
+                if errno != 0 { throw Self.posixError() }
+                break
+            }
+            let dayPtr = Self.direntNamePointer(dayEntry)
+            if dayPtr[0] == 0x2e { continue }
+            let dayName = String(cString: dayPtr)
+            let dayPath = rawBase + "/" + dayName
+            let dayDir = try Self.openDirStream(at: dayPath)
+            defer { closedir(dayDir) }
+
+            while true {
+                errno = 0
+                guard let scopeEntry = readdir(dayDir) else {
+                    if errno != 0 { throw Self.posixError() }
+                    break
+                }
+                let scopePtr = Self.direntNamePointer(scopeEntry)
+                if scopePtr[0] == 0x2e { continue }
+                let scopeName = String(cString: scopePtr)
+                let scopePath = dayPath + "/" + scopeName
+                let scopeDir = try Self.openDirStream(at: scopePath)
+                defer { closedir(scopeDir) }
+                let scopeFD = dirfd(scopeDir)
+                let prefix = "raw/\(dayName)/\(scopeName)/"
+
+                while true {
+                    errno = 0
+                    guard let fileEntry = readdir(scopeDir) else {
+                        if errno != 0 { throw Self.posixError() }
+                        break
+                    }
+                    let filePtr = Self.direntNamePointer(fileEntry)
+                    if Self.isDotOrDotDot(filePtr) { continue }
+                    var st = stat()
+                    guard fstatat(scopeFD, filePtr, &st, AT_SYMLINK_NOFOLLOW) == 0 else {
+                        throw Self.posixError()
+                    }
+                    if (st.st_mode & S_IFMT) == S_IFREG {
+                        sizes[prefix + String(cString: filePtr)] = Int(st.st_size)
+                    }
+                }
+            }
+        }
+        return sizes
     }
 
     private static func posixError(_ code: Int32 = errno) -> NSError {
