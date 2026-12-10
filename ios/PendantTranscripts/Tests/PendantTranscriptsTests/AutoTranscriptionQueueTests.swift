@@ -557,3 +557,66 @@ private actor HeldSpeech: Transcriber {
     #expect(await speech.calls == ["english", "spanish"])
     #expect(try await queue.pending(in: work).isEmpty)
 }
+
+/// Engine issues per recording, like the per-language checks Keeper makes before any export.
+private actor EngineIssues {
+    var issues: [String: RecordingEngineIssue]
+    var exports: [String] = []
+    init(_ issues: [String: RecordingEngineIssue]) { self.issues = issues }
+    func issues(for ids: [String]) -> [String: RecordingEngineIssue] { issues.filter { ids.contains($0.key) } }
+    func clear() { issues = [:] }
+    func exported(_ id: String) -> URL {
+        exports.append(id)
+        return URL(fileURLWithPath: "/synthetic.wav")
+    }
+}
+
+private let busySpanish = RecordingEngineIssue(
+    reason: "On-device Spanish speech recognition (es_US) is temporarily unavailable. Try again later.", retryLater: true)
+private let missingSpanish = RecordingEngineIssue(
+    reason: "No on-device Spanish speech engine is installed (es_US).", retryLater: false)
+
+/// Codex review on 266f65b: an installed recognizer that briefly reports itself unavailable is not a
+/// missing model. Its recordings keep asking for charging wakes so an unattended queue retries, and a
+/// run that can only meet that recognizer ends without exporting or using an attempt.
+@Test func aTemporarilyUnavailableRecognizerStillAsksForAChargingWake() async throws {
+    let root = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let store = try TranscriptStore(directory: root)
+    let engines = EngineIssues(["spanish": busySpanish])
+    let speech = QueueSpeech()
+    let queue = AutoTranscriptionQueue(store: store, transcriber: speech, engineIssues: { await engines.issues(for: $0) })
+    let spanish = [recording("spanish", 1)]
+    #expect(try await queue.refresh(spanish) == 1)
+    #expect(try await queue.needsCharging())
+
+    try await queue.run(spanish, deadline: .now + 30) { await engines.exported($0) }
+    let status = try await store.autoTranscriptionStatus()
+    #expect(status.attempts == nil)
+    #expect(status.queuedCount == 1)
+    #expect(status.engineUnavailableReason == busySpanish.reason)
+    #expect(await engines.exports.isEmpty)
+    #expect(await speech.calls.isEmpty)
+    #expect(try await queue.needsCharging())
+
+    // Once the recognizer is ready again, the next run transcribes it.
+    await engines.clear()
+    try await queue.run(spanish, deadline: .now + 30) { await engines.exported($0) }
+    #expect(await engines.exports == ["spanish"])
+    #expect(try await queue.pending(in: spanish).isEmpty)
+}
+
+/// The control for the case above: a missing model needs the owner, so it still asks for no wake.
+@Test func aMissingModelStillAsksForNoChargingWake() async throws {
+    let root = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let engines = EngineIssues(["spanish": missingSpanish])
+    let queue = AutoTranscriptionQueue(store: try TranscriptStore(directory: root), transcriber: QueueSpeech(),
+                                       engineIssues: { await engines.issues(for: $0) })
+    let spanish = [recording("spanish", 1)]
+    #expect(try await queue.refresh(spanish) == 1)
+    #expect(try await !queue.needsCharging())
+    try await queue.run(spanish, deadline: .now + 30) { await engines.exported($0) }
+    #expect(try await !queue.needsCharging())
+    #expect(await engines.exports.isEmpty)
+}

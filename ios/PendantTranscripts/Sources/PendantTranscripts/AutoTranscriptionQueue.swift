@@ -47,6 +47,20 @@ public struct AutoTranscriptionStatus: Codable, Equatable, Sendable {
 
 public enum TranscriptionWorkError: Error { case deadlineReached, alreadyRunning }
 
+/// Why no installed engine can transcribe a recording right now.
+public struct RecordingEngineIssue: Sendable, Equatable {
+    public let reason: String
+    /// True when an installed engine reports itself unavailable for now, so a later charging run may
+    /// succeed without the owner doing anything. False when the owner must act (install a model, add a
+    /// dictation language, or allow speech recognition).
+    public let retryLater: Bool
+
+    public init(reason: String, retryLater: Bool) {
+        self.reason = reason
+        self.retryLater = retryLater
+    }
+}
+
 /// Cancel active export, recognition or summary work when the budget expires. The task
 /// group joins its children, including any synchronous atomic commit already in progress.
 public func withTranscriptionDeadline<T: Sendable>(
@@ -94,6 +108,14 @@ public actor AutoTranscriptionQueue {
         self.init(store: store, transcriber: transcriber, minimumDuration: minimumDuration, blockedRecordings: { ids in
             guard let reason = try await unavailableReason() else { return [:] }
             return Dictionary(ids.map { ($0, reason) }, uniquingKeysWith: { first, _ in first })
+        })
+    }
+
+    public init(store: TranscriptStore, transcriber: any Transcriber,
+                minimumDuration: @escaping @Sendable () -> TimeInterval = { 0 },
+                engineIssues: @escaping @Sendable ([String]) async throws -> [String: RecordingEngineIssue]) {
+        self.init(store: store, transcriber: transcriber, minimumDuration: minimumDuration, blockedRecordings: { ids in
+            try await engineIssues(ids).mapValues(\.reason)
         })
     }
 
