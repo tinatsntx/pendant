@@ -11507,4 +11507,46 @@ final class DownloadsOnRecoveryTests: XCTestCase, @unchecked Sendable {
         }
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: h.documents.appending(path: "Exports").path).count, beforeExports)
     }
+
+    @MainActor
+    func testReviewEvidenceInspectionDiagnosticBreakdownAndClearing() async throws {
+        let h = try Harness()
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        let library = try XCTUnwrap(h.engine.library)
+
+        // Deliver 1 valid page + 2 unverified pages (missing field 6 flash page bytes).
+        startSync(h, oldest: 10, newest: 12)
+        h.radio.send(.payload(notification([page(10)])))
+        let bad1 = scalar(2, 1) + scalar(5, 11)
+        let bad2 = scalar(2, 1) + scalar(5, 12)
+        h.radio.send(.payload(notification([bad1, bad2])))
+        confirmStop(h)
+
+        XCTAssertEqual(h.engine.summary.pages, 1)
+        XCTAssertEqual(h.engine.summary.unverifiedFiles, 2)
+        XCTAssertTrue(h.engine.canClearReviewEvidence)
+
+        let review = await h.engine.inspectReviewEvidence()
+        XCTAssertEqual(review.unverifiedCount, 2)
+        XCTAssertEqual(review.sampledUnverified, 2)
+        XCTAssertEqual(review.groups.count, 1)
+        XCTAssertTrue(review.groups[0].reason.hasPrefix("missingFlashPageField"), review.groups[0].reason)
+        XCTAssertEqual(Set(review.groups[0].sampleIndices), [11, 12])
+
+        let report = KeeperDiagnosticReport.build(engine: h.engine)
+        XCTAssertTrue(report.contains("--- Unverified Page Breakdown"), report)
+        XCTAssertTrue(report.contains("2x missingFlashPageField"), report)
+
+        // Clearing review files removes unverified/ evidence while preserving archived page 10.
+        h.engine.clearReviewEvidence()
+        XCTAssertEqual(h.engine.summary.unverifiedFiles, 0)
+        XCTAssertEqual(h.engine.summary.pages, 1)
+        XCTAssertFalse(h.engine.canClearReviewEvidence)
+        XCTAssertTrue(h.engine.reviewEvidenceMessage?.contains("Cleared 2 review file(s)") == true,
+                      h.engine.reviewEvidenceMessage ?? "")
+        let afterReview = await h.engine.inspectReviewEvidence()
+        XCTAssertEqual(afterReview.unverifiedCount, 0)
+        XCTAssertTrue(afterReview.groups.isEmpty)
+        XCTAssertEqual(library.summary().pages, 1)
+    }
 }

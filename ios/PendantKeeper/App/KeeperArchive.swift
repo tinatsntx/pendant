@@ -133,7 +133,7 @@ public final class KeeperArchive: @unchecked Sendable {
                               protectedDataAvailable: protectedDataAvailable,
                               onRecoveredEntry: { Self.index($0, in: &recovered) })
         #if os(iOS)
-        archive.setOffloadStore(ICloudRecordingStore())
+        archive.setOffloadStore(ICloudRecordingStore(support: self.root.deletingLastPathComponent()))
         #endif
         if archive.state == .ready { try finishIndex(recovered) }
     }
@@ -748,6 +748,96 @@ public final class KeeperArchive: @unchecked Sendable {
         return result
     }
 
+    struct ReviewEvidenceGroup: Equatable, Sendable, Identifiable {
+        let reason: String
+        let count: Int
+        let sampleIndices: [UInt32]
+        var id: String { reason }
+    }
+
+    struct ReviewEvidenceSummary: Equatable, Sendable {
+        let unverifiedCount: Int
+        let conflictCount: Int
+        let quarantineCount: Int
+        let pendingCount: Int
+        let sampledUnverified: Int
+        let groups: [ReviewEvidenceGroup]
+        var totalClearable: Int { unverifiedCount + conflictCount + quarantineCount }
+    }
+
+    /// Privacy-safe structural inspection of `unverified/` pages (and counts of other review folders).
+    /// Reports only failure category, protobuf field numbers/wire types, and sample page indices.
+    func reviewEvidenceSummary(limit: Int = 250) -> ReviewEvidenceSummary {
+        let unverifiedURL = root.appending(path: "unverified")
+        let unverifiedFiles = ((try? FileManager.default.contentsOfDirectory(atPath: unverifiedURL.path)) ?? [])
+            .filter { $0.hasSuffix(".page") }
+            .sorted()
+        let conflictCount = Self.pageCount(in: root.appending(path: "conflicts"))
+        let quarantineCount = Self.pageCount(in: root.appending(path: "quarantine"))
+        let pendingCount = (try? contents(root.appending(path: "recovery/pending")).count) ?? 0
+
+        var counts: [String: Int] = [:]
+        var samples: [String: [UInt32]] = [:]
+        let inspected = unverifiedFiles.prefix(max(1, limit))
+        for name in inspected {
+            let fileURL = unverifiedURL.appending(path: name)
+            let reason: String
+            if let bytes = try? Self.boundedContents(of: fileURL, limit: Self.evidenceByteLimit) {
+                reason = FlashPage.diagnoseFailure(storageBuffer: bytes)
+            } else {
+                reason = "unreadableOrOversized"
+            }
+            counts[reason, default: 0] += 1
+            if let prefix = name.split(separator: "-").first, let index = UInt32(prefix) {
+                var list = samples[reason, default: []]
+                if list.count < 5, !list.contains(index) {
+                    list.append(index)
+                    samples[reason] = list
+                }
+            }
+        }
+        let groups = counts.map { reason, count in
+            ReviewEvidenceGroup(reason: reason, count: count, sampleIndices: samples[reason] ?? [])
+        }.sorted { lhs, rhs in
+            if lhs.count != rhs.count { return lhs.count > rhs.count }
+            return lhs.reason < rhs.reason
+        }
+        return ReviewEvidenceSummary(
+            unverifiedCount: unverifiedFiles.count,
+            conflictCount: conflictCount,
+            quarantineCount: quarantineCount,
+            pendingCount: pendingCount,
+            sampledUnverified: inspected.count,
+            groups: groups
+        )
+    }
+
+    /// Removes owner-reviewed evidence files from `unverified/`, `conflicts/`, `quarantine/`, and their
+    /// `evidence-inventory/` receipts so storage freeing and cloud offload are no longer blocked.
+    /// Verified archived pages under `raw/` and `ledger/` are never touched.
+    @discardableResult
+    func clearReviewEvidence() throws -> Int {
+        guard archive.state == .ready else { throw KeeperArchiveError.unavailable(String(describing: archive.state)) }
+        let files = FileManager.default
+        var removed = 0
+        for folder in ["unverified", "conflicts", "quarantine"] {
+            let dir = root.appending(path: folder)
+            for item in try contents(dir) {
+                try files.removeItem(at: item)
+                removed += 1
+            }
+            if files.fileExists(atPath: dir.path) { try? DurableReplacement.syncDirectory(dir) }
+            let inv = root.appending(path: "evidence-inventory/" + folder)
+            for receipt in try contents(inv) {
+                try files.removeItem(at: receipt)
+            }
+            if files.fileExists(atPath: inv.path) { try? DurableReplacement.syncDirectory(inv) }
+        }
+        legacyEvidence.removeAll()
+        Self.archiveChanged()
+        return removed
+    }
+
     private static func dayFolder(in rawPath: String) -> String? {
         guard rawPath.hasPrefix("raw/") else { return nil }
         let rest = rawPath.dropFirst(4)
@@ -817,6 +907,13 @@ public final class KeeperArchive: @unchecked Sendable {
             if name[1] == 0x2e && name[2] == 0 { return true }
         }
         return false
+    }
+
+    /// Fast POSIX regular-file size check without following symlinks (keeps Darwin/Glibc confined to this file).
+    static func regularFileByteSize(atPath path: String) -> Int? {
+        var st = stat()
+        guard lstat(path, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else { return nil }
+        return Int(st.st_size)
     }
 
     private static func posixError(_ code: Int32 = errno) -> NSError {

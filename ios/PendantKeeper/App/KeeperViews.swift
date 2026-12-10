@@ -238,6 +238,7 @@ private struct ProgressRows: View {
 struct ArchiveTab: View {
     @Environment(SyncEngine.self) private var engine
     @Environment(KeeperAutomation.self) private var automation
+    @AppStorage("keeper.transcription.minimumDurationSeconds") private var minTranscriptionSeconds: Double = 3
 
     var body: some View {
         NavigationStack {
@@ -299,6 +300,9 @@ struct ArchiveTab: View {
                         if engine.summary.recoveredPendingFiles > 0 {
                             LabeledContent("Interrupted writes", value: engine.summary.recoveredPendingFiles.formatted())
                         }
+                        NavigationLink("Inspect & manage review files") {
+                            EvidenceReviewView()
+                        }
                         Text("Exports include interrupted writes under recovery/pending/ and review pages under evidence/.")
                             .font(.footnote).foregroundStyle(.secondary)
                     }
@@ -313,6 +317,15 @@ struct ArchiveTab: View {
                 Section("Automatic transcription") {
                     if let store = automation.media?.transcripts {
                         AutoTranscriptionStatusView(store: store)
+                    }
+                    Picker("Skip short clips", selection: $minTranscriptionSeconds) {
+                        Text("Off").tag(0.0)
+                        Text("Under 3s").tag(3.0)
+                        Text("Under 5s").tag(5.0)
+                        Text("Under 10s").tag(10.0)
+                    }
+                    .onChange(of: minTranscriptionSeconds) { _, _ in
+                        if let library = engine.library { automation.schedule(in: library) }
                     }
                     if let problem = automation.problem ?? engine.libraryProblem {
                         Text(problem).font(.footnote)
@@ -393,4 +406,81 @@ extension SyncOutcome.Result {
 /// activity log; those are read the first time an AI feature is used, never just by showing a tab.
 private struct AISettingsDestination: View {
     var body: some View { AISettingsView() }
+}
+
+private struct EvidenceReviewView: View {
+    @Environment(SyncEngine.self) private var engine
+    @State private var review: KeeperArchive.ReviewEvidenceSummary?
+    @State private var confirmingClear = false
+
+    var body: some View {
+        List {
+            Section("Summary") {
+                LabeledContent("Unverified pages", value: (review?.unverifiedCount ?? engine.summary.unverifiedFiles).formatted())
+                LabeledContent("Differing replays", value: (review?.conflictCount ?? engine.summary.conflictFiles).formatted())
+                LabeledContent("Quarantined", value: (review?.quarantineCount ?? engine.summary.quarantinedFiles).formatted())
+                LabeledContent("Interrupted writes", value: (review?.pendingCount ?? engine.summary.recoveredPendingFiles).formatted())
+            }
+
+            if let review, !review.groups.isEmpty {
+                Section {
+                    ForEach(review.groups) { group in
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("\(group.count.formatted()) × \(group.reason)")
+                                .font(.caption.monospaced())
+                            if !group.sampleIndices.isEmpty {
+                                Text("Sample pages: \(group.sampleIndices.map(String.init).joined(separator: ", "))")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                } header: {
+                    Text("Why unverified pages failed (\(review.sampledUnverified) of \(review.unverifiedCount) sampled)")
+                } footer: {
+                    Text("Structure only (protobuf field numbers and wire types). No audio bytes or transcripts.")
+                }
+            } else if review == nil {
+                Section {
+                    HStack {
+                        ProgressView()
+                        Text("Inspecting review files…")
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+
+            Section {
+                if engine.clearingReviewEvidence {
+                    HStack {
+                        ProgressView()
+                        Text("Clearing review files…")
+                            .foregroundStyle(.secondary)
+                    }
+                } else {
+                    Button("Clear review files", role: .destructive) { confirmingClear = true }
+                        .disabled(!engine.canClearReviewEvidence)
+                        .confirmationDialog("Clear review files from this iPhone?", isPresented: $confirmingClear) {
+                            Button("Clear review files", role: .destructive) {
+                                engine.clearReviewEvidence()
+                            }
+                        } message: {
+                            Text("Removes files from unverified, conflicts, and quarantine on this iPhone. Your verified archived recordings are untouched, and cloud offload will no longer be blocked by these review files.")
+                        }
+                }
+                if let message = engine.reviewEvidenceMessage {
+                    Text(message)
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+                Text("Archive exports already include these files under evidence/. Copy a diagnostic report from Archive › Diagnostics if you want to share the structural breakdown above.")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .navigationTitle("Needs review")
+        .task(id: engine.storageRevision) {
+            review = await engine.inspectReviewEvidence()
+        }
+    }
 }
