@@ -67,9 +67,11 @@ public func withTranscriptionDeadline<T: Sendable>(
 }
 
 public actor AutoTranscriptionQueue {
+    public static let minimumDurationKey = "keeper.transcription.minimumDurationSeconds"
     private static let attemptLimit = 3
     private let store: TranscriptStore
     private let transcriber: any Transcriber
+    private let minimumDuration: @Sendable () -> TimeInterval
     private let blockedRecordings: @Sendable ([String]) async throws -> [String: String]
     private var running = false
     /// Pending recordings an installed engine can serve, from this process's latest refresh or run.
@@ -80,8 +82,9 @@ public actor AutoTranscriptionQueue {
     private var servableCount: Int?
 
     public init(store: TranscriptStore, transcriber: any Transcriber,
+                minimumDuration: @escaping @Sendable () -> TimeInterval = { 0 },
                 unavailableReason: @escaping @Sendable () async throws -> String?) {
-        self.init(store: store, transcriber: transcriber, blockedRecordings: { ids in
+        self.init(store: store, transcriber: transcriber, minimumDuration: minimumDuration, blockedRecordings: { ids in
             guard let reason = try await unavailableReason() else { return [:] }
             return Dictionary(ids.map { ($0, reason) }, uniquingKeysWith: { first, _ in first })
         })
@@ -92,9 +95,11 @@ public actor AutoTranscriptionQueue {
     /// blocked recording is skipped without using an attempt and stays queued; the run ends early with
     /// `engineUnavailableReason` only when every pending recording is blocked.
     public init(store: TranscriptStore, transcriber: any Transcriber,
+                minimumDuration: @escaping @Sendable () -> TimeInterval = { 0 },
                 blockedRecordings: @escaping @Sendable ([String]) async throws -> [String: String]) {
         self.store = store
         self.transcriber = transcriber
+        self.minimumDuration = minimumDuration
         self.blockedRecordings = blockedRecordings
     }
 
@@ -102,8 +107,10 @@ public actor AutoTranscriptionQueue {
     public func pending(in recordings: [TranscriptionRecording]) async throws -> [TranscriptionRecording] {
         let saved = try await store.indexedRevisions()
         let status = try await store.autoTranscriptionStatus()
+        let floor = max(0, minimumDuration())
         let eligible = recordings.filter { recording in
-            guard !recording.inICloudDrive, saved[recording.id] != recording.source else { return false }
+            guard !recording.inICloudDrive, recording.source.duration >= floor,
+                  saved[recording.id] != recording.source else { return false }
             let prior = status.attempts?[recording.id]
             return prior?.revision != recording.source || (prior?.count ?? 0) < Self.attemptLimit
         }.sorted { ($0.source.start, $0.id) < ($1.source.start, $1.id) }

@@ -1,5 +1,6 @@
 #if os(iOS)
 import SwiftUI
+import UniformTypeIdentifiers
 import PendantCore
 
 struct StorageOffloadSection: View {
@@ -7,12 +8,14 @@ struct StorageOffloadSection: View {
     let storage: KeeperStorageOffload
     let revision: Int
     let startCompleteExport: () -> Void
-    @AppStorage(KeeperStorageOffload.retentionKey) private var days = 30
+    @AppStorage(KeeperStorageOffload.retentionKey) private var days = KeeperStorageOffload.defaultRetentionDays
     @State private var usage: KeeperStorageUsage?
     @State private var exports: [URL] = []
     @State private var selected: URL?
     @State private var confirming = false
     @State private var downloading = false
+    @State private var pickingCloudFolder = false
+    @State private var confirmingClearFolder = false
     @State private var progress = 0
     @State private var total = 0
     @State private var problem: String?
@@ -22,23 +25,62 @@ struct StorageOffloadSection: View {
         Section("Recording storage") {
             if let usage {
                 LabeledContent("Original audio on this iPhone", value: (usage.phoneBytesIncomplete ? "At least " : "") + bytes(usage.phoneBytes))
-                LabeledContent("Original audio in iCloud Drive", value: bytes(usage.cloudBytes))
+                LabeledContent("Original audio in cloud", value: bytes(usage.cloudBytes))
+                if let folderName = usage.cloudFolderName {
+                    LabeledContent("Cloud folder", value: folderName)
+                }
                 if usage.available {
-                    Stepper("Offload recordings older than \(days) days", value: $days, in: 7...365)
+                    Stepper("Keep on iPhone: last \(days) \(days == 1 ? "day" : "days")", value: $days, in: 1...365)
                         .disabled(busy)
+                    if engine.maintainingStorage {
+                        VStack(alignment: .leading, spacing: 6) {
+                            if let outcome = engine.maintenanceOutcome, outcome.total > 0 {
+                                ProgressView(value: Double(min(outcome.checked, outcome.total)), total: Double(outcome.total))
+                                Text("Checking \(outcome.checked.formatted()) of \(outcome.total.formatted()) pages · \(outcome.offloaded.formatted()) offloaded"
+                                     + (outcome.awaitingUpload > 0 ? " · \(outcome.awaitingUpload.formatted()) uploading" : ""))
+                                    .font(.caption.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                            } else {
+                                HStack {
+                                    ProgressView()
+                                    Text("Offloading older recordings…")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                            Button("Stop offloading", role: .destructive) { engine.cancelStorageMaintenance() }
+                        }
+                    } else {
+                        Button("Offload older recordings now") { engine.runStorageMaintenanceNow() }
+                            .buttonStyle(.borderedProminent)
+                            .disabled(!engine.canRunStorageMaintenanceNow)
+                    }
+                    if usage.isUserPickedFolder {
+                        Button("Change cloud folder…") { pickingCloudFolder = true }
+                            .disabled(busy)
+                        Button("Stop using cloud folder", role: .destructive) { confirmingClearFolder = true }
+                            .disabled(busy)
+                    }
                     if usage.cloudBytes > 0 && !downloading {
-                        Button("Complete export with iCloud audio") { downloading = true }
+                        Button("Complete export with cloud audio") { downloading = true }
                             .disabled(busy)
                     }
                 } else {
-                    Text("iCloud offload needs the Apple Developer Program build — recordings stay on this iPhone")
+                    Button("Choose iCloud Drive folder…") { pickingCloudFolder = true }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(busy)
+                    Text("Pick a folder in iCloud Drive (or Files) to automatically offload older original audio off this iPhone and download it on demand when played.")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
                 }
                 if usage.available || usage.cloudBytes > 0 {
-                    Text("After upload and verification, iCloud Drive holds the original. That audio is no longer included in iPhone backups. Transcripts, summaries and search stay on this iPhone.")
+                    Text("After upload and SHA-256 verification, your cloud folder holds the original audio and Keeper downloads it on demand when you play it. Transcripts, summaries and search stay on this iPhone.")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
                 }
             }
             if downloading {
-                ProgressView("Downloading from iCloud", value: Double(progress), total: Double(max(1, total)))
+                ProgressView("Downloading from cloud", value: Double(progress), total: Double(max(1, total)))
                 Button("Cancel download preparation") { downloading = false }
             }
             if !exports.isEmpty {
@@ -49,8 +91,28 @@ struct StorageOffloadSection: View {
                 }
                 .disabled(busy)
             }
-            if let problem = engine.maintenanceProblem { Text(problem).foregroundStyle(.secondary) }
-            if let problem { Text(problem).foregroundStyle(.secondary) }
+            if let message = engine.maintenanceMessage { Text(message).font(.footnote).foregroundStyle(.secondary) }
+            if let problem = engine.maintenanceProblem { Text(problem).font(.footnote).foregroundStyle(.red) }
+            if let problem { Text(problem).font(.footnote).foregroundStyle(.red) }
+        }
+        .fileImporter(isPresented: $pickingCloudFolder, allowedContentTypes: [.folder]) { result in
+            switch result {
+            case .success(let url):
+                do {
+                    _ = try engine.chooseCloudFolder(url)
+                    problem = nil
+                } catch {
+                    problem = "Could not use that folder: \(error.localizedDescription)"
+                }
+            case .failure(let error):
+                problem = error.localizedDescription
+            }
+        }
+        .confirmationDialog("Stop using this cloud folder?", isPresented: $confirmingClearFolder) {
+            Button("Stop using folder", role: .destructive) { engine.clearCloudFolder() }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Files already uploaded stay in your cloud folder. Keeper won’t offload new recordings until you choose a folder again.")
         }
         .task(id: revision) { await refresh() }
         .task(id: downloading) {

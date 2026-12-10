@@ -149,6 +149,8 @@ final class TranscriptionLanguageTests: XCTestCase {
         // Every pending recording's own language is checked before any export.
         XCTAssertTrue(engine.contains("try await Self.blockedRecordings(ids, language: { language($0) }) { request in"))
         XCTAssertTrue(engine.contains("try await Self(request, mayRequestAuthorization: false).automaticUnavailableReason()"))
+        // Main's short-clip filter stays on Keeper's per-language queue.
+        XCTAssertTrue(engine.contains("minimumDuration: { savedMinimumDuration() }, blockedRecordings: { ids in"))
         let queue = try source("PendantTranscripts/Sources/PendantTranscripts/AutoTranscriptionQueue.swift")
         XCTAssertTrue(queue.contains("let blocked = try await blockedRecordings(work.map(\\.id))"))
     }

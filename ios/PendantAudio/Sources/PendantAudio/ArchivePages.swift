@@ -24,9 +24,8 @@ struct ArchivePages: Sendable {
         private let pages: ArchivePages
         private var archiveFD: Int32 = -1
         private var rawFD: Int32 = -1
-        private var currentDay: String?
-        private var dayFD: Int32 = -1
-        private var currentScope: String?
+        private var dayFDs: [String: Int32] = [:]
+        private var currentScopeKey: String?
         private var scopeFD: Int32 = -1
 
         init(pages: ArchivePages) {
@@ -35,7 +34,7 @@ struct ArchivePages: Sendable {
 
         deinit {
             if scopeFD >= 0 { _ = close(scopeFD) }
-            if dayFD >= 0 { _ = close(dayFD) }
+            for fd in dayFDs.values where fd >= 0 { _ = close(fd) }
             if rawFD >= 0 { _ = close(rawFD) }
             if archiveFD >= 0 { _ = close(archiveFD) }
         }
@@ -48,6 +47,18 @@ struct ArchivePages: Sendable {
             return (String(parts[1]), String(parts[2]), String(parts[3]))
         }
 
+        private func dayDirectoryFD(day: String) throws -> Int32 {
+            if let existing = dayFDs[day] { return existing }
+            if dayFDs.count >= 64 {
+                for fd in dayFDs.values where fd >= 0 { _ = close(fd) }
+                dayFDs.removeAll(keepingCapacity: true)
+            }
+            let fd = openat(rawFD, day, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+            guard fd >= 0 else { throw ReadFailure.unreadablePage }
+            dayFDs[day] = fd
+            return fd
+        }
+
         private func scopeDirectoryFD(day: String, scope: String) throws -> Int32 {
             if archiveFD < 0 {
                 archiveFD = open(pages.root.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
@@ -57,20 +68,14 @@ struct ArchivePages: Sendable {
                 rawFD = openat(archiveFD, "raw", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
                 guard rawFD >= 0 else { throw ReadFailure.unreadablePage }
             }
-            if currentDay != day || dayFD < 0 {
-                if scopeFD >= 0 { _ = close(scopeFD); scopeFD = -1; currentScope = nil }
-                if dayFD >= 0 { _ = close(dayFD); dayFD = -1; currentDay = nil }
-                let fd = openat(rawFD, day, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
-                guard fd >= 0 else { throw ReadFailure.unreadablePage }
-                dayFD = fd
-                currentDay = day
-            }
-            if currentScope != scope || scopeFD < 0 {
-                if scopeFD >= 0 { _ = close(scopeFD); scopeFD = -1; currentScope = nil }
+            let scopeKey = day + "/" + scope
+            if currentScopeKey != scopeKey || scopeFD < 0 {
+                if scopeFD >= 0 { _ = close(scopeFD); scopeFD = -1; currentScopeKey = nil }
+                let dayFD = try dayDirectoryFD(day: day)
                 let fd = openat(dayFD, scope, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
                 guard fd >= 0 else { throw ReadFailure.unreadablePage }
                 scopeFD = fd
-                currentScope = scope
+                currentScopeKey = scopeKey
             }
             return scopeFD
         }

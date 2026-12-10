@@ -50,11 +50,20 @@ public struct OnDeviceTranscriber: Transcriber {
     public static func automaticQueue(
         store: TranscriptStore, language: @escaping @Sendable (_ recordingID: String?) -> TranscriptionLocale
     ) -> AutoTranscriptionQueue {
-        AutoTranscriptionQueue(store: store, transcriber: RoutedTranscriber(language: language), blockedRecordings: { ids in
+        AutoTranscriptionQueue(store: store, transcriber: RoutedTranscriber(language: language),
+                               minimumDuration: { savedMinimumDuration() }, blockedRecordings: { ids in
             try await Self.blockedRecordings(ids, language: { language($0) }) { request in
                 try await Self(request, mayRequestAuthorization: false).automaticUnavailableReason()
             }
         })
+    }
+
+    /// Keeper's short-clip filter: recordings shorter than this many seconds (default 3) are not queued.
+    static func savedMinimumDuration() -> TimeInterval {
+        let raw = UserDefaults.standard.object(forKey: AutoTranscriptionQueue.minimumDurationKey)
+        if let value = raw as? Double { return max(0, value) }
+        if let value = raw as? Int { return max(0, Double(value)) }
+        return 3
     }
 
     /// Checks each distinct language once; returns the reason for every ID whose language is unavailable.

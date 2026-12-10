@@ -300,3 +300,33 @@ private actor LanguageGate {
     #expect(blocked == ["one": "No Spanish engine.", "three": "No Spanish engine."])
     #expect(checks == [spanish, english])
 }
+
+@Test func minimumDurationSkipsShortClipsWithoutBlockingLongerRecordings() async throws {
+    let root = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let store = try TranscriptStore(directory: root)
+    let speech = QueueSpeech()
+    let queue = AutoTranscriptionQueue(store: store, transcriber: speech, minimumDuration: { 3.0 }) { nil }
+    let clips = [
+        recording("zero", 1, 0.0),
+        recording("tiny", 2, 1.4),
+        recording("exact", 3, 3.0),
+        recording("long", 4, 12.5),
+    ]
+    #expect(try await queue.pending(in: clips).map(\.id) == ["exact", "long"])
+    #expect(try await queue.refresh(clips) == 2)
+    try await queue.run(clips, deadline: Date().addingTimeInterval(30), exportWAV: wave)
+    #expect(await speech.calls == ["exact", "long"])
+}
+
+@Test func minimumDurationAlsoAppliesWithPerRecordingLanguageChecks() async throws {
+    let root = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let gate = LanguageGate(["spanish": "No Spanish engine."])
+    let queue = AutoTranscriptionQueue(store: try TranscriptStore(directory: root), transcriber: QueueSpeech(),
+                                       minimumDuration: { 3.0 }, blockedRecordings: { await gate.reasons(for: $0) })
+    let clips = [recording("tiny", 1, 1.4), recording("spanish", 2, 5), recording("english", 3, 5)]
+    #expect(try await queue.pending(in: clips).map(\.id) == ["spanish", "english"])
+    try await queue.run(clips, deadline: .now + 30) { await gate.exported($0) }
+    #expect(await gate.exports == ["english"])
+}

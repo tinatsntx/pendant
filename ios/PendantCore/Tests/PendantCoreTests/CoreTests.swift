@@ -731,7 +731,7 @@ final class FormatAndSafetyTests: XCTestCase {
             var permitted = imports
             if keeperFile == "KeeperAutomation.swift" { permitted += ["BackgroundTasks", "UserNotifications"] }
             if keeperFile == "StorageFreeingDecoder.swift" { permitted += ["AudioToolbox", "AVFoundation"] }
-            // The fast archive export uses POSIX file I/O (open/read/write/readdir) in this one file only.
+            // The fast archive export and usage check use POSIX file I/O (open/read/write/readdir/lstat) in this one file only.
             // Darwin and Glibc also expose BSD sockets and resolver calls, so none may appear here.
             if keeperFile == "KeeperArchive.swift" {
                 permitted += ["Dispatch", "Darwin", "Glibc"]
@@ -741,6 +741,8 @@ final class FormatAndSafetyTests: XCTestCase {
                     XCTAssertFalse(source.contains(call), "\(file.path): \(call)")
                 }
             }
+            // The iCloud Drive / Files folder picker needs UTType.folder only.
+            if keeperFile == "StorageOffloadViews.swift" { permitted.append("UniformTypeIdentifiers") }
             // The AI networking module (rule 4, keeper-ai-design.md §4.1) is reached from one file only.
             if keeperFile == "AIServices.swift" { permitted.append("PendantModelsTransport") }
             // The Shortcuts actions (keeper-ai-design.md §2.2) are the only App Intents.
