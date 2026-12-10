@@ -274,6 +274,8 @@ func aRealFullDiskNeverLosesWordsMainKeeps(_ operation: StoreOperation) async th
         let store = try TranscriptStore(directory: library, timeZone: .gmt)
         var succeeded = true
         do { try await performOperation(operation, on: store) } catch { succeeded = false }
+        // With no space at all the write really fails, so this test exercises a real full disk.
+        if slack == 0 { #expect(!succeeded, "\(label): the operation succeeded on a full volume") }
         // While the disk is still full, search finds every committed word.
         try await phase("search while full") { try await expectCommittedWords(operation, in: store, succeeded: false, label) }
         try FileManager.default.removeItem(at: filler)
