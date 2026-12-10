@@ -86,15 +86,17 @@ final class SyncEngine {
         var status: Double = 15
         var archiveReadiness: Double = 60
         var firstPage: Double = 30
-        var stall: Double = 20
+        var stall: Double = 45
+        /// Longer stall tolerance while the iPhone screen is locked and CoreBluetooth background delivery can pause.
+        var backgroundStall: Double = 120
         var stop: Double = 10
         var disconnect: Double = 8
         /// The shortest background search worth starting. Less than this says nothing about range and would
         /// spend the recorder's return on a search that expires before it can find the link.
         var minimumSearch: Double = 5
-        /// Automatic foreground reconnect retries when a clean manual sync loses Bluetooth unexpectedly.
-        var foregroundReconnectRetries: Int = 2
-        /// Delay before retrying a foreground manual sync that dropped before a batch started.
+        /// Automatic reconnect/stall retries when a clean manual sync is interrupted unexpectedly.
+        var foregroundReconnectRetries: Int = 3
+        /// Delay before retrying a manual sync that dropped or stalled cleanly.
         var reconnectDelay: Double = 2
     }
 
@@ -330,9 +332,10 @@ final class SyncEngine {
     private var automaticCleanupUsed = false
     /// Disconnect detail carried into automatic cleanup so the retired outcome and status message keep it.
     private var lastInterruptionDetail: String?
-    /// Remaining automatic reconnect retries for an active foreground manual sync.
+    /// Remaining automatic reconnect/stall retries for an active manual sync.
     private var manualReconnectRetries = 0
     private var activeManualRetryLabel: String?
+    private var retryAfterStall = false
     private var launched = false
     private var archiveChanged = false
     private var endingBatch: UUID?
@@ -594,6 +597,7 @@ final class SyncEngine {
     func cancel() {
         manualReconnectRetries = 0
         activeManualRetryLabel = nil
+        retryAfterStall = false
         switch phase {
         case .freeing: suspendFreeing()
         case .receiving: stopBatch(reason: "Stopped. Tap Sync now to continue; pages already saved are kept.")
@@ -783,6 +787,7 @@ final class SyncEngine {
             if library == nil && journalProblem == nil { launch() }
         }
         if !available {
+            library?.archive.markProtectedDataUnavailable()
             cancelHistoryCheck()
             maintenanceProgress?.cancel()
             freeingAvailable = false
@@ -791,8 +796,10 @@ final class SyncEngine {
             if phase == .receiving {
                 if lockedCaptureReady && !waitForUnlock && library != nil && reserved == nil {
                     recordBluetoothDiagnostic(detail: "Screen locked; continuing sync with open archive")
+                    if !deliveredIndices.isEmpty { armStallTimer() }
                 } else {
                     manualReconnectRetries = 0
+                    retryAfterStall = false
                     stopBatch(reason: "Protected storage became unavailable. Unlock the iPhone to resume.")
                 }
             }
@@ -829,6 +836,13 @@ final class SyncEngine {
             afterUpdate?(result.map { $0.state })
             self.refreshSummary()
         }
+    }
+
+    func noteLockState(idleTimerDisabled: Bool, lowPowerMode: Bool, appState: String? = nil) {
+        guard phase != .idle else { return }
+        var detail = "Lock state: idleTimerDisabled=\(idleTimerDisabled), lowPowerMode=\(lowPowerMode)"
+        if let appState { detail += ", appState=\(appState)" }
+        recordBluetoothDiagnostic(detail: detail)
     }
 
     func retryArchivePreparation() {
@@ -978,6 +992,7 @@ final class SyncEngine {
 
     func backgroundTimeExpiring() {
         manualReconnectRetries = 0
+        retryAfterStall = false
         suspendFreeing()
         if phase == .receiving {
             stopBatch(reason: "Background time expired. Tap Sync now to resume.")
@@ -1528,6 +1543,7 @@ final class SyncEngine {
         // No discovery, sync or reconciliation while a stopped record cannot be retired.
         guard retireStoppedRecord() else { abandonAttemptBeforeDiscovery(); return }
         holdRelease = nil
+        retryAfterStall = false
         purpose = next
         suppressStorageWork = false
         anomalyReported = false
@@ -1808,10 +1824,11 @@ final class SyncEngine {
                 if reason != nil {
                     automaticCleanupUsed = true
                     manualReconnectRetries = 0
+                    retryAfterStall = false
                 }
                 let dropText = disconnectMessage(reason: reason, detail: detail)
                 recordBluetoothDiagnostic(detail: reason ?? detail ?? "Link disconnected (no error reported)")
-                let retryForeground = canAutoRetryForegroundDrop(reason: reason)
+                let retryForeground = canAutoRetryForegroundDrop(reason: reason) || (reason == nil && retryAfterStall)
                 end(dropText, retryAfterDisconnect: retryForeground)
             case let .failed(reason):
                 recordBluetoothDiagnostic(detail: reason)
@@ -2347,11 +2364,7 @@ final class SyncEngine {
             stopBatch(reason: Self.unverifiedDelivery(current.window.count - current.received))
             stoppedForUnverified = phase == .stopping
         } else if current.received > previousCount || delivering {
-            arm(timing.stall) { [weak self] in
-                guard let self else { return }
-                self.recordBluetoothDiagnostic(detail: "No pages received for \(Int(self.timing.stall))s (stall timeout)")
-                self.stopBatch(reason: "The Pendant stopped sending pages. Tap Sync now to continue; saved pages are kept.")
-            }
+            armStallTimer()
         }
     }
 
@@ -2552,7 +2565,7 @@ final class SyncEngine {
                     self.storageFreeingNotice = "No eligible pages yet. Keep at least 64 pages and allow 24 hours after verification."
                 }
             }
-        } else { end(text) }
+        } else { end(text, retryAfterDisconnect: retryAfterStall && missing > 0) }
     }
 
     private func commit(_ outcome: SyncOutcome, covered: [UInt32] = []) throws {
@@ -2611,10 +2624,11 @@ final class SyncEngine {
             stopBatch(reason: reason)
             return
         }
-        end(reason)
+        end(reason, retryAfterDisconnect: retryAfterStall)
     }
 
     private func end(_ text: String, retryAfterDisconnect: Bool = false) {
+        retryAfterStall = false
         if let current = progress { setProgress(current, forceDisplay: true) }
         // Before anything else, even a repeated end: an open or link-dropped message is reported, never lost.
         if downloadsOnRecovery != nil || !radio.unfinishedMessages.isEmpty {
@@ -2683,7 +2697,7 @@ final class SyncEngine {
             return
         }
         if !radioClosed {
-            disconnect(then: { [weak self] in self?.end(text) })
+            disconnect(then: { [weak self] in self?.end(text, retryAfterDisconnect: allowRetry) })
             return
         }
         lastInterruptionDetail = nil
@@ -2760,6 +2774,20 @@ final class SyncEngine {
             text += " at \(progress.received.formatted()) of \(progress.window.count.formatted()) pages"
         }
         return text + "."
+    }
+
+    private var stallTimeout: Double {
+        protectedDataAvailable ? timing.stall : timing.backgroundStall
+    }
+
+    private func armStallTimer() {
+        let timeout = stallTimeout
+        arm(timeout) { [weak self] in
+            guard let self else { return }
+            self.recordBluetoothDiagnostic(detail: "No pages received for \(Int(timeout))s (stall timeout)")
+            self.retryAfterStall = self.canAutoRetryForegroundDrop(reason: nil)
+            self.stopBatch(reason: "The Pendant stopped sending pages. Tap Sync now to continue; saved pages are kept.")
+        }
     }
 
     private func notifyKeepScreenAwakeIfNeeded() {

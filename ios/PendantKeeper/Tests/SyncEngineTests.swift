@@ -10494,7 +10494,7 @@ final class DownloadsOnRecoveryTests: XCTestCase, @unchecked Sendable {
             deliver(h, [10, 11, 12])
             h.radio.drop(detail: "CBError 6: Timeout")
             XCTAssertEqual(h.engine.phase, .finding)
-            XCTAssertTrue(h.engine.message.contains("retry 1 of 2"), h.engine.message)
+            XCTAssertTrue(h.engine.message.contains("retry 1 of 3"), h.engine.message)
             h.radio.send(.found(device, "Test Pendant"))
             h.radio.ready()
             confirmStop(h)
@@ -10511,17 +10511,17 @@ final class DownloadsOnRecoveryTests: XCTestCase, @unchecked Sendable {
             XCTAssertEqual(h.engine.lastOutcome?.newPages, 7)
         }
 
-        // Case 2: Dropping 3 times exhausts the 2 retries and settles idle with the disconnect reason visible.
+        // Case 2: Dropping 4 times exhausts the 3 retries and settles idle with the disconnect reason visible.
         do {
             let h = try Harness()
             defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
             h.engine.setStorageForeground(true)
             startSync(h, oldest: 10, newest: 19)
             deliver(h, [10])
-            for expectedRetry in 1...2 {
+            for expectedRetry in 1...3 {
                 h.radio.drop(detail: "CBError 7: Peripheral disconnected")
                 XCTAssertEqual(h.engine.phase, .finding)
-                XCTAssertTrue(h.engine.message.contains("retry \(expectedRetry) of 2"), h.engine.message)
+                XCTAssertTrue(h.engine.message.contains("retry \(expectedRetry) of 3"), h.engine.message)
                 h.radio.send(.found(device, "Test Pendant"))
                 h.radio.ready()
                 confirmStop(h)
@@ -10531,7 +10531,7 @@ final class DownloadsOnRecoveryTests: XCTestCase, @unchecked Sendable {
                 XCTAssertEqual(h.engine.phase, .receiving)
                 h.radio.respondToStart(.success)
             }
-            // Third drop exceeds the retry budget: cleanup stops without restarting again.
+            // Fourth drop exceeds the retry budget: cleanup stops without restarting again.
             h.radio.drop(detail: "CBError 7: Peripheral disconnected")
             XCTAssertEqual(h.engine.phase, .finding)
             XCTAssertFalse(h.engine.message.contains("retry"), h.engine.message)
@@ -10556,7 +10556,7 @@ final class DownloadsOnRecoveryTests: XCTestCase, @unchecked Sendable {
             XCTAssertEqual(h.engine.phase, .connecting)
             h.radio.drop(detail: "CBError 10: Connection failed")
             XCTAssertEqual(h.engine.phase, .finding)
-            XCTAssertTrue(h.engine.message.contains("retry 1 of 2"), h.engine.message)
+            XCTAssertTrue(h.engine.message.contains("retry 1 of 3"), h.engine.message)
             XCTAssertEqual(h.scheduler.live?.seconds, h.engine.timing.reconnectDelay)
             h.scheduler.fire()
             XCTAssertEqual(h.engine.phase, .finding)
@@ -10564,7 +10564,7 @@ final class DownloadsOnRecoveryTests: XCTestCase, @unchecked Sendable {
             XCTAssertEqual(h.engine.phase, .connecting)
             h.radio.drop(detail: "CBError 10: Connection failed")
             XCTAssertEqual(h.engine.phase, .finding)
-            XCTAssertTrue(h.engine.message.contains("retry 2 of 2"), h.engine.message)
+            XCTAssertTrue(h.engine.message.contains("retry 2 of 3"), h.engine.message)
             h.engine.cancel()
             XCTAssertEqual(h.engine.phase, .idle)
         }
@@ -10741,7 +10741,7 @@ final class DownloadsOnRecoveryTests: XCTestCase, @unchecked Sendable {
 
         h.radio.drop(detail: "CBError 6: The connection has timed out unexpectedly.")
         XCTAssertEqual(h.engine.phase, .finding)
-        XCTAssertTrue(h.engine.message.contains("retry 1 of 2"), h.engine.message)
+        XCTAssertTrue(h.engine.message.contains("retry 1 of 3"), h.engine.message)
         h.radio.send(.found(device, "Test Pendant"))
         h.radio.ready()
         confirmStop(h)
@@ -10782,5 +10782,82 @@ final class DownloadsOnRecoveryTests: XCTestCase, @unchecked Sendable {
         work.drain()
         XCTAssertFalse(h.engine.shouldKeepScreenAwake)
         XCTAssertEqual(transitions, [true, false, true, false, true, false])
+    }
+
+    @MainActor
+    func testLockedSyncUsesLongerStallTimeoutAndRetriesCleanStallToCompletion() async throws {
+        let h = try Harness()
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        h.engine.setStorageForeground(true)
+        h.engine.noteLockState(idleTimerDisabled: false, lowPowerMode: false, appState: "active")
+        XCTAssertNil(h.engine.diagnostics.bluetoothEvents, "lock state while idle does not add diagnostic noise")
+
+        startSync(h, oldest: 10, newest: 12)
+        deliver(h, [10])
+        XCTAssertEqual(h.scheduler.live?.seconds, h.engine.timing.stall)
+        XCTAssertEqual(h.engine.timing.stall, 45)
+        XCTAssertEqual(h.engine.timing.backgroundStall, 120)
+
+        h.engine.setStorageForeground(false)
+        h.engine.setProtectedDataAvailable(false)
+        h.engine.noteLockState(idleTimerDisabled: true, lowPowerMode: false, appState: "inactive")
+        XCTAssertEqual(h.scheduler.live?.seconds, h.engine.timing.backgroundStall)
+        XCTAssertEqual(h.engine.diagnostics.bluetoothEvents?.last?.detail,
+                       "Lock state: idleTimerDisabled=true, lowPowerMode=false, appState=inactive")
+
+        // Firing the 120s stall timer issues STOP; a clean STOP automatically schedules a reconnect retry.
+        h.scheduler.fire()
+        XCTAssertEqual(h.engine.phase, .stopping)
+        XCTAssertEqual(h.engine.diagnostics.bluetoothEvents?.last?.detail,
+                       "No pages received for 120s (stall timeout)")
+        confirmStop(h)
+        XCTAssertEqual(h.engine.phase, .finding)
+        XCTAssertTrue(h.engine.message.contains("retry 1 of 3"), h.engine.message)
+        XCTAssertEqual(h.scheduler.live?.seconds, h.engine.timing.reconnectDelay)
+
+        h.scheduler.fire()
+        h.radio.send(.found(device, "Test Pendant"))
+        h.radio.ready()
+        h.radio.send(.payload(status(oldest: 10, newest: 12, request: h.radio.lastRequest)))
+        XCTAssertEqual(h.engine.phase, .receiving)
+        deliver(h, [10, 11, 12])
+        confirmStop(h)
+        XCTAssertEqual(h.engine.phase, .idle)
+        XCTAssertEqual(h.engine.lastOutcome?.result, .complete)
+        XCTAssertEqual(h.engine.lastOutcome?.replayed, 1)
+        XCTAssertEqual(h.engine.lastOutcome?.newPages, 2)
+    }
+
+    @MainActor
+    func testStallWithTimedOutStopCleansUpAndAutomaticallyContinuesSync() async throws {
+        let h = try Harness()
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        h.engine.setStorageForeground(true)
+        startSync(h, oldest: 20, newest: 22)
+        deliver(h, [20])
+        h.engine.setStorageForeground(false)
+        h.engine.setProtectedDataAvailable(false)
+
+        // Stall fires, then STOP times out (matching a Pendant that only answers cleanupStop on a fresh link).
+        h.scheduler.fire()
+        XCTAssertEqual(h.engine.phase, .stopping)
+        h.scheduler.fire()
+        XCTAssertEqual(h.engine.phase, .finding)
+        XCTAssertTrue(h.engine.message.contains("retry 1 of 3"), h.engine.message)
+        XCTAssertTrue(h.engine.message.contains("stop the interrupted download and continue"), h.engine.message)
+
+        h.radio.send(.found(device, "Test Pendant"))
+        h.radio.ready()
+        confirmStop(h)
+        XCTAssertEqual(h.engine.phase, .connecting)
+        h.radio.ready()
+        h.radio.send(.payload(status(oldest: 20, newest: 22, request: h.radio.lastRequest)))
+        XCTAssertEqual(h.engine.phase, .receiving)
+        deliver(h, [20, 21, 22])
+        confirmStop(h)
+        XCTAssertEqual(h.engine.phase, .idle)
+        XCTAssertEqual(h.engine.lastOutcome?.result, .complete)
+        XCTAssertEqual(h.engine.lastOutcome?.replayed, 1)
+        XCTAssertEqual(h.engine.lastOutcome?.newPages, 2)
     }
 }

@@ -97,6 +97,47 @@ final class RecoveryTests: XCTestCase {
         archive.close()
     }
 
+    func testMarkProtectedDataUnavailablePreventsLockRaceAndSkipsClosedFileReads() throws {
+        let sandbox = try sandbox()
+        let files = SimulatedClassBFiles()
+        let archive = try Archive(root: sandbox, backupRoot: nil,
+                                  local: LocalFiles(protection: .completeUnlessOpen),
+                                  files: files)
+        let (_, entry0) = try archive.captureEntry(storageBuffer: synthetic(0), scope: scope(), index: 0, day: "2026-11-17")
+        let unverified = Data([0xAA, 0xBB, 0xCC, 0xDD])
+        try archive.preserveUnverifiedCapture(unverified, index: 9, conflictingReplay: false)
+
+        // Screen locks on main before the async work queue has run setProtectedDataAvailable(false).
+        files.locked = true
+        archive.markProtectedDataUnavailable()
+        files.readCalls = 0
+
+        try archive.verifyOrRestorePrimary(synthetic(0), for: entry0)
+        XCTAssertEqual(files.readCalls, 0, "locked replay uses lookup + metadata fast path without opening closed files")
+        try archive.preserveUnverifiedCapture(unverified, index: 9, conflictingReplay: false)
+        XCTAssertEqual(archive.state, .ready)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: sandbox.appendingPathComponent(".fault").path))
+
+        // Full async lock + unlock restores full byte-by-byte verification.
+        try archive.setProtectedDataAvailable(false)
+        XCTAssertEqual(archive.state, .paused)
+        files.locked = false
+        try archive.setProtectedDataAvailable(true)
+        XCTAssertEqual(archive.state, .ready)
+        files.readCalls = 0
+        try archive.verifyOrRestorePrimary(synthetic(0), for: entry0)
+        XCTAssertGreaterThan(files.readCalls, 0, "unlocked replay reads and verifies the full primary bytes")
+
+        // Size mismatch under markProtectedDataUnavailable() still faults integrity immediately.
+        files.locked = true
+        archive.markProtectedDataUnavailable()
+        let primary0 = sandbox.appendingPathComponent(entry0.rawPath)
+        try Data([0x01]).write(to: primary0)
+        XCTAssertThrowsError(try archive.verifyOrRestorePrimary(synthetic(0), for: entry0))
+        XCTAssertEqual(archive.state, .faulted(.integrity))
+        archive.close()
+    }
+
     func testPrimaryOnlyReceiptCannotQualifyAsBackup() throws {
         let sandbox = try sandbox()
         let current = try scope()
@@ -1104,8 +1145,10 @@ private final class NoReopenFiles: DurableFiles {
 private final class SimulatedClassBFiles: DurableFiles {
     private let base = LocalFiles(protection: .completeUnlessOpen)
     var locked = false
+    var readCalls = 0
 
     func read(_ url: URL) throws -> Data {
+        readCalls += 1
         if locked { throw CocoaError(.fileReadNoPermission) }
         return try base.read(url)
     }

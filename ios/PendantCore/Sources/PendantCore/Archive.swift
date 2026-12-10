@@ -29,7 +29,12 @@ public final class Archive {
     private var writer: ArchiveWriterLock?
     private var ledger: Ledger?
     private var closed = false
+    private let protectionStateLock = NSLock()
+    private var protectedDataFlag: Bool
     private var dataAvailable: Bool
+    private var isProtectedDataAvailable: Bool {
+        protectionStateLock.withLock { protectedDataFlag }
+    }
     private var currentState: ArchiveState = .recovering
     private var checkpoint: (scope: PageScope, oldest: UInt32, index: UInt32)?
     private var ackAuthorization: AckAuthorization?
@@ -69,6 +74,7 @@ public final class Archive {
         self.trialConfiguration = trialConfiguration
         self.volumeIdentity = volumeIdentity
         dataAvailable = protectedDataAvailable
+        protectedDataFlag = protectedDataAvailable
         try LocalFiles.checkPath(self.root)
         if let backup = self.backupRoot {
             try LocalFiles.checkPath(backup)
@@ -146,11 +152,19 @@ public final class Archive {
         }
     }
 
+    /// Marks protected data unavailable immediately without blocking on the archive writer lock,
+    /// so in-flight or queued operations on a background queue never mistake a lock-time EPERM for an I/O fault.
+    public func markProtectedDataUnavailable() {
+        protectionStateLock.withLock { protectedDataFlag = false }
+    }
+
     public func setProtectedDataAvailable(_ available: Bool) throws {
+        if !available { markProtectedDataUnavailable() }
         lock.lock()
         defer { lock.unlock() }
         guard !closed else { throw CoreError.storageFailure }
         dataAvailable = available
+        protectionStateLock.withLock { protectedDataFlag = available }
         if !available {
             ackAuthorization = nil
             ackReceiptChallenge = nil
@@ -234,7 +248,7 @@ public final class Archive {
         if error is ArchiveOffloadError { return }
         let failure = error as NSError
         let cause = failure.userInfo[NSUnderlyingErrorKey] as? NSError ?? failure
-        if !dataAvailable && Self.isAccessError(failure) {
+        if (!dataAvailable || !isProtectedDataAvailable) && Self.isAccessError(failure) {
             checkpoint = nil
             currentState = .paused
         } else if (failure.domain == NSCocoaErrorDomain && failure.code == NSFileWriteOutOfSpaceError) ||
@@ -626,7 +640,7 @@ public final class Archive {
         let target = folder.appendingPathComponent(path)
         do {
             try files.writeOnce(bytes, to: target)
-        } catch where !dataAvailable && protection == .completeUnlessOpen && Self.isAccessError(error as NSError) {
+        } catch where (!dataAvailable || !isProtectedDataAvailable) && protection == .completeUnlessOpen && Self.isAccessError(error as NSError) {
             guard try LocalFiles.exists(target),
                   try fileType(target) == .typeRegular,
                   (try FileManager.default.attributesOfItem(atPath: target.path)[.size] as? NSNumber)?.intValue == bytes.count else {
@@ -975,24 +989,20 @@ public final class Archive {
         guard !closed, writer != nil, let ledger,
               currentState == .ready || (currentState == .paused && protection == .completeUnlessOpen),
               bytes.count <= 4 * 1024 * 1024, SHA256.hex(bytes) == entry.sha256 else { throw CoreError.storageFailure }
-        let lockedUnlessOpen = !dataAvailable && protection == .completeUnlessOpen
+        let lockedUnlessOpen = (!dataAvailable || !isProtectedDataAvailable) && protection == .completeUnlessOpen
         do {
-            do {
-                guard try ledger.entry(entry.scope, entry.index) == entry else { throw CoreError.corruptLedger }
-            } catch where lockedUnlessOpen && Self.isAccessError(error as NSError) {
+            if lockedUnlessOpen {
                 guard try ledger.hasLookup(entry.scope, entry.index) else { throw CoreError.corruptLedger }
+            } else {
+                guard try ledger.entry(entry.scope, entry.index) == entry else { throw CoreError.corruptLedger }
             }
             let primary = try rawURL(entry.rawPath, in: root, scope: entry.scope, index: entry.index)
             if try LocalFiles.exists(primary) {
-                guard try fileType(primary) == .typeRegular else { throw CoreError.conflict }
-                let size = try FileManager.default.attributesOfItem(atPath: primary.path)[.size] as? NSNumber
-                guard size?.intValue == bytes.count else { throw CoreError.conflict }
-                do {
+                let attributes = try FileManager.default.attributesOfItem(atPath: primary.path)
+                guard attributes[.type] as? FileAttributeType == .typeRegular,
+                      (attributes[.size] as? NSNumber)?.intValue == bytes.count else { throw CoreError.conflict }
+                if !lockedUnlessOpen {
                     guard try files.read(primary) == bytes else { throw CoreError.conflict }
-                } catch where lockedUnlessOpen && Self.isAccessError(error as NSError) {
-                    // Under Class B (CompleteUnlessOpen), closed existing files cannot be opened for reading
-                    // while locked. Hash, lookup presence, regular-file type and exact byte size are verified;
-                    // storage freeing remains disabled while locked and always re-reads bytes when unlocked.
                 }
             } else {
                 try files.writeOnce(bytes, to: primary)

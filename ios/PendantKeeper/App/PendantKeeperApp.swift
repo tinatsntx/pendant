@@ -42,7 +42,6 @@ private struct KeeperRootView: View {
         .onAppear {
             let active = scenePhase == .active
             engine.setStorageForeground(active)
-            delegate.setScreenActive(active)
             delegate.setLibraryWorkActive(libraryWorkActive)
             delegate.setEngineKeepAwake(engine.shouldKeepScreenAwake, resetTimer: active)
             if active { engine.automation?.setReminderForeground(true) }
@@ -63,7 +62,6 @@ private struct KeeperRootView: View {
         .onChange(of: scenePhase) { _, next in
             let active = next == .active
             engine.setStorageForeground(active)
-            delegate.setScreenActive(active)
             engine.sceneBackgroundTimeChanged(remaining: next == .background ? UIApplication.shared.backgroundTimeRemaining : nil)
             if active {
                 delegate.setLibraryWorkActive(libraryWorkActive)
@@ -82,12 +80,16 @@ final class KeeperAppDelegate: NSObject, UIApplicationDelegate {
     private let radio = KeeperBluetooth()
     private let services = IPhoneAutomation()
     private let libraryBackground = IPhoneBackgroundTask(name: "Open recording library")
-    private var screenActive = false
     private var engineKeepAwake = false
     private var libraryKeepAwake = false
+    private var keepAwakeTimer: Timer?
     lazy var automation = KeeperAutomation(requestCharging: services.submitChargingRequest)
     lazy var engine = SyncEngine.live(protectedDataAvailable: UIApplication.shared.isProtectedDataAvailable,
                                       radio: radio, services: services)
+
+    private var shouldKeepAwake: Bool {
+        engineKeepAwake || libraryKeepAwake
+    }
 
     func application(_ application: UIApplication,
                      didFinishLaunchingWithOptions options: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
@@ -104,6 +106,8 @@ final class KeeperAppDelegate: NSObject, UIApplicationDelegate {
         KeeperMedia.opener = { [automation, engine] in try await automation.openMedia(engine: engine) }
         if options?[.bluetoothCentrals] != nil { radio.openForRestoration() }
         engine.launch()
+        NotificationCenter.default.addObserver(self, selector: #selector(handleDidBecomeActive),
+                                               name: UIApplication.didBecomeActiveNotification, object: nil)
         return true
     }
 
@@ -112,6 +116,9 @@ final class KeeperAppDelegate: NSObject, UIApplicationDelegate {
         // lock is refused at its last check, and a scan spanning it is rejected.
         KeeperMedia.protectedDataChanged()
         engine.setProtectedDataAvailable(false)
+        engine.noteLockState(idleTimerDisabled: application.isIdleTimerDisabled,
+                             lowPowerMode: ProcessInfo.processInfo.isLowPowerModeEnabled,
+                             appState: Self.applicationStateName(application.applicationState))
     }
 
     func applicationProtectedDataDidBecomeAvailable(_ application: UIApplication) {
@@ -119,19 +126,16 @@ final class KeeperAppDelegate: NSObject, UIApplicationDelegate {
         engine.setProtectedDataAvailable(true)
     }
 
-    func setScreenActive(_ active: Bool) {
-        screenActive = active
-        applyIdleTimer(resetTimer: active)
-    }
-
     func setEngineKeepAwake(_ active: Bool, resetTimer: Bool = false) {
+        let started = active && !engineKeepAwake
         engineKeepAwake = active
-        applyIdleTimer(resetTimer: resetTimer)
+        applyIdleTimer(resetTimer: resetTimer || started)
     }
 
     func setLibraryWorkActive(_ active: Bool) {
+        let started = active && !libraryKeepAwake
         libraryKeepAwake = active
-        applyIdleTimer(resetTimer: false)
+        applyIdleTimer(resetTimer: started)
         if active {
             guard UIApplication.shared.applicationState != .background else { return }
             // Expiration releases the assertion. Work resumes with the process if iOS suspends it.
@@ -141,13 +145,48 @@ final class KeeperAppDelegate: NSObject, UIApplicationDelegate {
         }
     }
 
+    @objc private func handleDidBecomeActive() {
+        applyIdleTimer(resetTimer: true)
+    }
+
+    private func reassertIdleTimerIfActive() {
+        guard shouldKeepAwake, UIApplication.shared.applicationState == .active else { return }
+        applyIdleTimer(resetTimer: true)
+    }
+
     private func applyIdleTimer(resetTimer: Bool) {
-        let shouldDisable = (screenActive || UIApplication.shared.applicationState == .active)
-            && (engineKeepAwake || libraryKeepAwake)
-        if shouldDisable && resetTimer && UIApplication.shared.isIdleTimerDisabled {
+        let keepAwake = shouldKeepAwake
+        if keepAwake && resetTimer && UIApplication.shared.isIdleTimerDisabled {
             UIApplication.shared.isIdleTimerDisabled = false
         }
-        UIApplication.shared.isIdleTimerDisabled = shouldDisable
+        UIApplication.shared.isIdleTimerDisabled = keepAwake
+        updateKeepAwakeTimer()
+    }
+
+    private func updateKeepAwakeTimer() {
+        if shouldKeepAwake {
+            guard keepAwakeTimer == nil else { return }
+            let timer = Timer(timeInterval: 30, repeats: true) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.reassertIdleTimerIfActive()
+                }
+            }
+            timer.tolerance = 5
+            RunLoop.main.add(timer, forMode: .common)
+            keepAwakeTimer = timer
+        } else {
+            keepAwakeTimer?.invalidate()
+            keepAwakeTimer = nil
+        }
+    }
+
+    private static func applicationStateName(_ state: UIApplication.State) -> String {
+        switch state {
+        case .active: "active"
+        case .inactive: "inactive"
+        case .background: "background"
+        @unknown default: "unknown"
+        }
     }
 }
 
