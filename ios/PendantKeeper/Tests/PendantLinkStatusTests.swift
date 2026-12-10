@@ -373,6 +373,29 @@ final class PendantLinkStatusTests: XCTestCase {
         XCTAssertEqual(tracker.status(idle: true, choosing: false, canSync: true, engineStatus: "x"), "Bluetooth is off.")
     }
 
+    /// Codex P2: with Bluetooth off or not allowed, `syncNow` fails synchronously and the engine is idle again before
+    /// any phase change. The failure is kept as the pull's outcome, though `canSync` (which ignores Bluetooth) is true.
+    func testASyncThatFailsInsideSyncNowKeepsItsMessage() {
+        var tracker = TodayPullTracker()
+        tracker.afterSyncNow(idle: true, journalProblem: nil, exporting: false, storageCheckPending: false,
+                             message: "Bluetooth is off. Turn it on to sync.")
+        XCTAssertFalse(tracker.awaitingOutcome)
+        XCTAssertEqual(tracker.note, .outcome("Bluetooth is off. Turn it on to sync."))
+        XCTAssertEqual(tracker.status(idle: true, choosing: false, canSync: true, engineStatus: "x"),
+                       "Bluetooth is off. Turn it on to sync.")
+        // An idle-to-idle "transition" changes nothing; the next sync's start clears it.
+        tracker.phaseChanged(wasIdle: true, isIdle: true, message: "")
+        XCTAssertEqual(tracker.status(idle: true, choosing: false, canSync: true, engineStatus: "x"),
+                       "Bluetooth is off. Turn it on to sync.")
+        tracker.phaseChanged(wasIdle: true, isIdle: false, message: "")
+        XCTAssertNil(tracker.note)
+        // Pulled again, it fails the same way and says so again.
+        tracker.afterSyncNow(idle: true, journalProblem: nil, exporting: false, storageCheckPending: false,
+                             message: "Keeper isn’t allowed to use Bluetooth.")
+        XCTAssertEqual(tracker.status(idle: true, choosing: false, canSync: true, engineStatus: "x"),
+                       "Keeper isn’t allowed to use Bluetooth.")
+    }
+
     /// Review round 2: notes don't go stale.
     func testPullNotesFollowTheSyncTheyBelongTo() {
         // A pull during a running sync joins it: no note now, its outcome when it ends.

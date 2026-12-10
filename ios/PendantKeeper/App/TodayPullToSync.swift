@@ -61,7 +61,7 @@ struct TodayPullTracker: Equatable {
         note = .unavailable(reason)
     }
 
-    /// Right after `syncNow`: started (no longer idle), queued, or refused.
+    /// Right after `syncNow`: started (no longer idle), queued, refused (journal), or already failed.
     mutating func afterSyncNow(idle: Bool, journalProblem: String?, exporting: Bool, storageCheckPending: Bool,
                                message: String) {
         if !idle {
@@ -76,7 +76,11 @@ struct TodayPullTracker: Equatable {
             awaitingOutcome = true
             note = .outcome(TodayPullToSync.storageCheckNote)
         } else {
-            couldNotStart(TodayPullToSync.outcome(message))
+            // The attempt began and ended inside `syncNow` (Bluetooth off or not allowed: `begin` fails at once), so
+            // no phase change will report it. Its message is the outcome, kept like any other; `canSync` doesn't
+            // look at Bluetooth, so this must not be a note that hides once `canSync` is true.
+            awaitingOutcome = false
+            note = .outcome(TodayPullToSync.outcome(message))
         }
     }
 
