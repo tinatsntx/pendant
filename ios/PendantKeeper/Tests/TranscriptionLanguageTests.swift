@@ -159,16 +159,12 @@ final class TranscriptionLanguageTests: XCTestCase {
         // The picker is disabled while transcription or a model download runs (review round 1).
         XCTAssertTrue(detail.contains(".onPreferenceChange(SpeechWorkInProgressKey.self) { busy in MainActor.assumeIsolated { speechBusy = busy } }"))
         // Review round 2: a picker never stays disabled after the busy view unmounts mid-work.
-        XCTAssertTrue(detail.contains(".onPreferenceChange(SpeechWorkInProgressKey.self) { busy in MainActor.assumeIsolated { speechBusy = busy } }
-"
-                                      + "        // The button cancels its work when it leaves; it may unmount before reporting false.
-"
+        XCTAssertTrue(detail.contains(".onPreferenceChange(SpeechWorkInProgressKey.self) { busy in MainActor.assumeIsolated { speechBusy = busy } }\n"
+                                      + "        // The button cancels its work when it leaves; it may unmount before reporting false.\n"
                                       + "        .onDisappear { speechBusy = false }"))
         let section = try source("PendantKeeper/App/TranscriptionLanguage.swift")
-        XCTAssertTrue(section.contains(".onPreferenceChange(SpeechWorkInProgressKey.self) { busy in MainActor.assumeIsolated { downloading = busy } }
-"
-                                       + "            // The status view cancels its download when it leaves; it may unmount before reporting false.
-"
+        XCTAssertTrue(section.contains(".onPreferenceChange(SpeechWorkInProgressKey.self) { busy in MainActor.assumeIsolated { downloading = busy } }\n"
+                                       + "            // The status view cancels its download when it leaves; it may unmount before reporting false.\n"
                                        + "            .onDisappear { downloading = false }"))
         XCTAssertTrue(detail.contains("let language = KeeperTranscriptionLanguage.shared.choice(for: recording.id)"))
         XCTAssertTrue(detail.contains("transcriber: OnDeviceTranscriber(language.transcriptionLocale), store: store,"))
@@ -186,10 +182,8 @@ final class TranscriptionLanguageTests: XCTestCase {
     func testLanguageAndEngineChangesRefreshTheQueue() throws {
         let section = try source("PendantKeeper/App/TranscriptionLanguage.swift")
         XCTAssertTrue(section.contains("func transcriptionEnginesChanged() { manualTranscriptSaved() }"))
-        XCTAssertTrue(section.contains("model.setDefaultLanguage($0)
-                automation.transcriptionEnginesChanged()"))
-        XCTAssertTrue(section.contains("model.setOverride($0, for: recordingID)
-            automation.transcriptionEnginesChanged()"))
+        XCTAssertTrue(section.contains("model.setDefaultLanguage($0)\n                automation.transcriptionEnginesChanged()"))
+        XCTAssertTrue(section.contains("model.setOverride($0, for: recordingID)\n            automation.transcriptionEnginesChanged()"))
         XCTAssertTrue(section.contains(".onChange(of: downloading) { _, busy in if !busy { automation.transcriptionEnginesChanged() } }"))
         XCTAssertTrue(section.contains(".onChange(of: scenePhase) { _, phase in if phase == .active { automation.transcriptionEnginesChanged() } }"))
         let queue = try source("PendantTranscripts/Sources/PendantTranscripts/AutoTranscriptionQueue.swift")
