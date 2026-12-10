@@ -74,6 +74,8 @@ enum StoreOperation: String, CaseIterable, Sendable {
     case recoverAfterKill
     /// The first read when the index is not a database and SQLite files are left beside it.
     case recoverUnreadableIndex
+    /// A queue run that replaces alpha's damaged JSON, moving it aside first.
+    case restoreDamaged
 
     /// Words that exist only in the index survive: false only when that index can't be read at all.
     var keepsIndexOnlyWords: Bool { self != .recoverUnreadableIndex }
@@ -81,14 +83,25 @@ enum StoreOperation: String, CaseIterable, Sendable {
     /// The step after which the operation's own words are in JSON, so a relaunch must find them.
     var commitStep: String? {
         switch self {
-        case .saveNew, .saveReplacement, .queueRun: "save.record.write"
+        case .saveNew, .saveReplacement, .queueRun, .restoreDamaged: "save.record.write"
         case .saveSummary: "summary.write"
         default: nil
         }
     }
 
-    var seedsDayOneSummary: Bool { self != .saveReplacement && self != .upgrade }
+    var seedsDayOneSummary: Bool { ![StoreOperation.saveReplacement, .upgrade, .restoreDamaged].contains(self) }
+
+    /// What a rebuild after the operation carries over.
+    func carriedOver(succeeded: Bool) -> [String] {
+        switch self {
+        case .recoverUnreadableIndex: []
+        case .restoreDamaged: succeeded ? ["ghost"] : ["alpha", "ghost"]
+        default: ["ghost"]
+        }
+    }
 }
+
+let damagedBytes = Data("{\"recordingID\":".utf8)
 
 let faultDay1 = "2026-12-01", faultDay2 = "2026-12-02", faultDay4 = "2026-12-04"
 
@@ -212,11 +225,21 @@ func seedUnreadableIndex(_ library: URL) async throws {
     try FileManager.default.removeItem(at: library.appending(path: ".transcript-projections"))
 }
 
+/// `seedLibrary`, then alpha's JSON damaged at rest and a rebuild, so alpha's words are carried over.
+func seedDamagedRecord(_ library: URL) async throws {
+    try await seedLibrary(library)
+    try damagedBytes.write(to: recordFile(library, "alpha"))
+    let store = try TranscriptStore(directory: library, timeZone: .gmt)
+    try await store.rebuild()
+    try #require(try await store.carriedOverRecordings() == ["alpha", "ghost"])
+}
+
 func seed(_ operation: StoreOperation, _ library: URL) async throws {
     switch operation {
     case .upgrade: try await seedMainLibrary(library)
     case .recoverAfterKill: try await seedAfterKill(library)
     case .recoverUnreadableIndex: try await seedUnreadableIndex(library)
+    case .restoreDamaged: try await seedDamagedRecord(library)
     default: try await seedLibrary(library)
     }
 }
@@ -252,6 +275,13 @@ func performOperation(_ operation: StoreOperation, on store: TranscriptStore) as
         guard try await store.transcript(for: "echo") != nil else { throw CocoaError(.fileWriteUnknown) }
     case .upgrade, .recoverAfterKill, .recoverUnreadableIndex:
         _ = try await store.search("cobalt harbor")
+    case .restoreDamaged:
+        let queue = AutoTranscriptionQueue(store: store, transcriber: EchoSpeech()) { nil }
+        let alpha = TranscriptionRecording(id: "alpha", start: faultDate("2026-12-01T12:00:00Z"), duration: 5, revision: "a1")
+        try await queue.run([alpha], deadline: .now + 60) { _ in URL(fileURLWithPath: "/synthetic.wav") }
+        guard try await store.transcript(for: "alpha")?.segments.map(\.text) == ["Echo valley synthetic words."] else {
+            throw CocoaError(.fileWriteUnknown)
+        }
     }
 }
 
@@ -266,7 +296,12 @@ func expectCommittedWords(_ operation: StoreOperation, in store: TranscriptStore
     #expect(try await isFound("cobalt harbor", in: store), label)
     if withIndexOnly && operation.keepsIndexOnlyWords { #expect(try await isFound("ghostly orchard", in: store), label) }
     let amber = try await isFound("amber lantern", in: store)
-    if operation == .saveReplacement {
+    if operation == .restoreDamaged {
+        // Alpha's old words exist only in the index; the restored transcript replaces them.
+        let echo = try await isFound("echo valley", in: store)
+        if withIndexOnly { #expect(amber != echo, label) }
+        if succeeded { #expect(echo, label) }
+    } else if operation == .saveReplacement {
         let bright = try await isFound("bright copper", in: store)
         #expect(amber != bright, label)
         if succeeded { #expect(bright, label) }
@@ -282,10 +317,11 @@ func expectCommittedWords(_ operation: StoreOperation, in store: TranscriptStore
     }
 }
 
-/// Only files the store writes: `main`'s files and the rebuild's staging index.
+/// Only files the store writes: `main`'s files, the rebuild's staging index and damaged records moved
+/// aside.
 func expectOnlyStoreFiles(in library: URL, _ label: Comment) throws {
     let allowed: [Regex<Substring>] = [
-        /recordings\/[0-9a-f]{64}\.json/, /transcripts\/[0-9]{4}-[0-9]{2}-[0-9]{2}\.md/,
+        /recordings\/[0-9a-f]{64}\.json/, /recordings-damaged\/[0-9a-f]{64}\.[0-9a-f]{64}\.json/, /transcripts\/[0-9]{4}-[0-9]{2}-[0-9]{2}\.md/,
         /summaries\/[0-9]{4}-[0-9]{2}-[0-9]{2}\.json/, /transcript-search\.sqlite3(?:-journal|-wal|-shm)?/,
         /transcript-search\.sqlite3\.rebuild(?:-journal)?/, /\.transcript-projections/, /auto-transcription\.json/,
     ]
@@ -316,7 +352,15 @@ func expectRecovered(_ operation: StoreOperation, at library: URL, succeeded: Bo
     // Search rebuilds from the JSON and keeps every committed word, including those only in the index.
     try await store.rebuild()
     try await expectCommittedWords(operation, in: store, succeeded: succeeded, label)
-    #expect(try await store.carriedOverRecordings() == (operation.keepsIndexOnlyWords ? ["ghost"] : []), label)
+    #expect(try await store.carriedOverRecordings() == operation.carriedOver(succeeded: succeeded), label)
+    if operation == .restoreDamaged {
+        // The damaged bytes are kept unchanged wherever the record went.
+        let moved = (try? FileManager.default.contentsOfDirectory(at: library.appending(path: "recordings-damaged"),
+                                                                    includingPropertiesForKeys: nil)) ?? []
+        let inPlace = try? Data(contentsOf: recordFile(library, "alpha"))
+        #expect(moved.count <= 1, label)
+        #expect(inPlace == damagedBytes || moved.contains { (try? Data(contentsOf: $0)) == damagedBytes }, label)
+    }
     let days = Set(try await store.daysNeedingSummary() + store.daysWithSummaries())
     #expect(days.isSubset(of: [faultDay1, faultDay2, faultDay4]), label)
     try await DailySummarizer(model: nil).regenerateChangedDays(in: store)
@@ -388,7 +432,8 @@ func everyWriteStepSurvivesAFullDiskAndAKill(_ operation: StoreOperation) async 
 /// The checkpoints cover every write each operation makes, in `main`'s order where `main` has the step.
 @Test func theHarnessSeesEveryWriteStep() async throws {
     var steps: [StoreOperation: [String]] = [:]
-    for operation in [StoreOperation.saveNew, .saveSummary, .rebuild, .statusWrite, .recoverAfterKill, .recoverUnreadableIndex] {
+    for operation in [StoreOperation.saveNew, .saveSummary, .rebuild, .statusWrite, .recoverAfterKill, .recoverUnreadableIndex,
+                      .restoreDamaged] {
         steps[operation] = try await runFaultCase(operation, target: nil, fault: .fullDisk).steps
     }
     #expect(steps[.saveNew] == ["save.stamp.remove", "save.record.write", "save.index.commit", "export.write", "save.stamp.write"])
@@ -403,6 +448,11 @@ func everyWriteStepSurvivesAFullDiskAndAKill(_ operation: StoreOperation) async 
     let unreadable = steps[.recoverUnreadableIndex] ?? []
     #expect(unreadable.filter { $0 == "rebuild.staging.remove" }.count == 1)
     #expect(unreadable.filter { $0 == "rebuild.journal.remove" }.count == 2)
+    // The damaged record is moved aside after the stamp is removed and before the new JSON is written.
+    let restore = steps[.restoreDamaged] ?? []
+    let moved = try #require(restore.firstIndex(of: "save.quarantine"))
+    #expect(Array(restore[max(0, moved - 1)...min(restore.count - 1, moved + 1)])
+            == ["save.stamp.remove", "save.quarantine", "save.record.write"])
 }
 
 // MARK: Focused cases for the requirements in #37
@@ -506,7 +556,8 @@ func anInvalidRecordIsSkippedAndItsWordsKept(_ damage: String) async throws {
 }
 
 /// A truncated index can't be read back, so a rebuild recovers every word from the JSON instead of
-/// failing forever.
+/// failing forever. SQLite reports this truncation as `SQLITE_CORRUPT` (the header names more pages
+/// than the file holds).
 @Test func aTruncatedIndexIsRebuiltFromTheJSON() async throws {
     let library = try temporaryDirectory()
     defer { try? FileManager.default.removeItem(at: library) }
@@ -516,15 +567,39 @@ func anInvalidRecordIsSkippedAndItsWordsKept(_ damage: String) async throws {
     let handle = try FileHandle(forWritingTo: database)
     try handle.truncate(atOffset: UInt64(size / 2 + 100))
     try handle.close()
+    var failure: SQLiteFailure?
+    do {
+        let db = try SQLiteDatabase(url: database, create: false)
+        for sql in ["SELECT 1 FROM recordings", "SELECT body FROM transcript_fts", "SELECT day FROM transcript_days",
+                    "SELECT body FROM summary_fts"] where failure == nil {
+            do { try db.execute(sql) } catch let error as SQLiteFailure { failure = error }
+        }
+    }
+    let read = try #require(failure, "the truncated index still read in full")
+    #expect(read.code & 0xff == 11, "expected SQLITE_CORRUPT, got \(read.code)")
+    #expect(read.meansUnreadableIndex)
     let store = try TranscriptStore(directory: library, timeZone: .gmt)
     try await store.rebuild()
     #expect(try await isFound("amber lantern", in: store))
     #expect(try await isFound("cobalt harbor", in: store))
     #expect(try await store.transcriptDay(faultDay1).summary?.text == "Synthetic amber summary.")
-    // SQLITE_IOERR_SHORT_READ (522) means a truncated file; other I/O errors may pass.
+}
+
+/// The failure codes, checked directly: no test here makes SQLite report a short read or an open that
+/// fails for space.
+@Test func failureCodesAreClassified() {
+    // SQLITE_IOERR_SHORT_READ (522) means a truncated file; other I/O errors (10, and 266: IOERR_READ) may pass.
     #expect(SQLiteFailure(detail: "", code: 522).meansUnreadableIndex)
     #expect(!SQLiteFailure(detail: "", code: 10).meansUnreadableIndex)
     #expect(!SQLiteFailure(detail: "", code: 266).meansUnreadableIndex)
+    // A full disk: SQLITE_FULL (13), or CANTOPEN (14), IOERR_WRITE (778) or IOERR_FSYNC (1034) over ENOSPC.
+    #expect(SQLiteFailure(detail: "", code: 13).meansFull)
+    for code: Int32 in [14, 778, 1034] {
+        #expect(SQLiteFailure(detail: "", code: code, systemErrno: ENOSPC).meansFull)
+        #expect(!SQLiteFailure(detail: "", code: code, systemErrno: EACCES).meansFull)
+        #expect(TranscriptStore.isOutOfSpace(SQLiteFailure(detail: "", code: code, systemErrno: ENOSPC)))
+    }
+    #expect(!SQLiteFailure(detail: "", code: 5, systemErrno: ENOSPC).meansFull)
 }
 
 /// Overwrite the next-page pointer of every overflow page holding `marker`, so reading that row fails
@@ -599,20 +674,25 @@ func damageOverflowPages(of database: URL, containing marker: String) throws -> 
     #expect(try await store.carriedOverRecordings() == ["ghost"])
 }
 
-/// Codex review round 1: automatic transcription restores a recording whose JSON is damaged or names
-/// another recording; the public read still throws for it, as on `main`.
-@Test(arguments: ["not json", "names another recording"])
+/// Codex review round 1: automatic transcription restores a recording whose JSON is damaged, is not
+/// UTF-8, or names another recording; the public read still throws for it, as on `main`. Review round 2:
+/// the damaged file is first moved aside unchanged, and nothing reads it there.
+@Test(arguments: ["not json", "not utf-8", "names another recording"])
 func automaticTranscriptionRestoresADamagedRecord(_ damage: String) async throws {
     let library = try temporaryDirectory()
     defer { try? FileManager.default.removeItem(at: library) }
     try await seedLibrary(library)
     let alpha = recordFile(library, "alpha")
-    if damage == "not json" {
+    switch damage {
+    case "not json":
         try Data("{\"recordingID\":".utf8).write(to: alpha)
-    } else {
+    case "not utf-8":
+        try Data([0x7B, 0x22, 0xFF, 0x22, 0x3A, 0x31, 0x7D]).write(to: alpha)
+    default:
         let text = try String(contentsOf: alpha, encoding: .utf8)
         try Data(text.replacingOccurrences(of: #""alpha""#, with: #""bravo""#).utf8).write(to: alpha)
     }
+    let damagedFile = try Data(contentsOf: alpha)
     let store = try TranscriptStore(directory: library, timeZone: .gmt)
     try await store.rebuild()
     #expect(try await store.carriedOverRecordings() == ["alpha", "ghost"])
@@ -628,6 +708,61 @@ func automaticTranscriptionRestoresADamagedRecord(_ damage: String) async throws
     #expect(try await store.search("echo valley").map(\.recordingID) == ["alpha"])
     #expect(try await store.autoTranscriptionStatus().lastFailure == nil)
     #expect(try await queue.pending(in: [recording]).isEmpty)
+    let moved = try FileManager.default.contentsOfDirectory(at: library.appending(path: "recordings-damaged"),
+                                                            includingPropertiesForKeys: nil)
+    #expect(moved.map(\.lastPathComponent) == [alpha.deletingPathExtension().lastPathComponent + "."
+                                                + TranscriptStore.version(of: damagedFile) + ".json"])
+    #expect(try moved.map { try Data(contentsOf: $0) } == [damagedFile])
+    try await store.rebuild()
+    #expect(try await store.carriedOverRecordings() == ["ghost"])
+    #expect(try await store.search("echo valley").map(\.recordingID) == ["alpha"])
+    try expectOnlyStoreFiles(in: library, "restored \(damage)")
+}
+
+/// Review round 2: JSON that parses but this build can't decode (here, an engine a newer build added)
+/// is not damaged. The queue leaves it as it is, with its words, and reports the failure.
+@Test func aRecordFromANewerBuildIsNeverReplaced() async throws {
+    let library = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: library) }
+    try await seedLibrary(library)
+    let alpha = recordFile(library, "alpha")
+    let text = try String(contentsOf: alpha, encoding: .utf8)
+    try #require(text.contains(#""speechAnalyzer""#))
+    let newer = Data(text.replacingOccurrences(of: #""speechAnalyzer""#, with: #""futureEngine""#).utf8)
+    try newer.write(to: alpha)
+    let store = try TranscriptStore(directory: library, timeZone: .gmt)
+    await #expect(throws: (any Error).self) { try await store.automaticRead(for: "alpha") }
+    let recording = TranscriptionRecording(id: "alpha", start: faultDate("2026-12-01T12:00:00Z"), duration: 5, revision: "a1")
+    let queue = AutoTranscriptionQueue(store: store, transcriber: EchoSpeech()) { nil }
+    try await queue.run([recording], deadline: .now + 60) { _ in URL(fileURLWithPath: "/synthetic.wav") }
+    #expect(try Data(contentsOf: alpha) == newer)
+    #expect(try await store.autoTranscriptionStatus().lastFailure?.hasPrefix("alpha:") == true)
+    #expect(try await isFound("amber lantern", in: store))
+    #expect(try await store.search("echo valley").isEmpty)
+    #expect(!FileManager.default.fileExists(atPath: library.appending(path: "recordings-damaged").path))
+}
+
+/// Review round 2: if the damaged file can't be moved aside, nothing is saved and it stays in place.
+@Test func aDamagedRecordThatCannotBeMovedAsideIsNotReplaced() async throws {
+    let library = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: library) }
+    try await seedLibrary(library)
+    let alpha = recordFile(library, "alpha")
+    try damagedBytes.write(to: alpha)
+    // A file where the folder should be makes the move fail.
+    try Data("synthetic".utf8).write(to: library.appending(path: "recordings-damaged"))
+    let store = try TranscriptStore(directory: library, timeZone: .gmt)
+    let read = try await store.automaticRead(for: "alpha")
+    #expect(read.damaged)
+    let start = faultDate("2026-12-01T12:00:00Z")
+    let recording = TranscriptionRecording(id: "alpha", start: start, duration: 5, revision: "a1")
+    await #expect(throws: (any Error).self) {
+        try await store.saveAutomatically(faultWords("alpha", "Echo valley synthetic words.", at: start),
+                                          recording: recording, replacing: read)
+    }
+    #expect(try Data(contentsOf: alpha) == damagedBytes)
+    #expect(try await store.search("echo valley").isEmpty)
+    #expect(try await isFound("amber lantern", in: store))
 }
 
 /// A manual transcript saved while the queue worked wins over the queue's, even when the queue read a
@@ -663,58 +798,171 @@ final class SpaceBox: @unchecked Sendable {
     }
 }
 
-/// Codex review round 1: with room for less than a second copy of the index, the rebuild is refused
-/// before it writes anything. Search keeps working on the index in place, the rebuild is not retried
-/// on every call, charging asks for no wake, and the rebuild runs once space is freed.
-@Test func aRebuildThatDoesNotFitWaitsForSpace() async throws {
+/// The free space a test store reports.
+func stubbedSpace(_ store: TranscriptStore, _ bytes: Int64) async -> SpaceBox {
+    let space = SpaceBox(bytes)
+    await store.setFreeSpace { space.value }
+    return space
+}
+
+func indexSize(_ library: URL) throws -> Int64 {
+    let database = library.appending(path: "transcript-search.sqlite3")
+    return try #require(try FileManager.default.attributesOfItem(atPath: database.path)[.size] as? Int64)
+}
+
+/// Review round 2: with less room than the index plus the reserve, an explicit rebuild is refused before
+/// it changes anything; the stamp stays. Reads with the stamp missing don't retry the rebuild on every
+/// call, and saves still work. Too little room for a rebuild doesn't stop charging for queued work. The
+/// rebuild runs once space grows.
+@Test func aRebuildThatDoesNotFitChangesNothing() async throws {
     let library = try temporaryDirectory()
     defer { try? FileManager.default.removeItem(at: library) }
     try await seedLibrary(library)
-    let database = library.appending(path: "transcript-search.sqlite3")
     let stamp = library.appending(path: ".transcript-projections")
-    try FileManager.default.removeItem(at: stamp)
-    let size = try #require(try FileManager.default.attributesOfItem(atPath: database.path)[.size] as? Int)
-    let space = SpaceBox(Int64(size + size / 2))
+    let size = try indexSize(library)
     let store = try TranscriptStore(directory: library, timeZone: .gmt)
-    await store.setFreeSpace { space.value }
-    #expect(try await isFound("amber lantern", in: store))
-    #expect(try await isFound("ghostly orchard", in: store))
-    #expect(await store.rebuildAttempts == 1)
+    let space = await stubbedSpace(store, size + TranscriptStore.rebuildReserve / 2)
+    do {
+        try await store.rebuild()
+        Issue.record("the rebuild ran without room")
+    } catch let error as CocoaError {
+        #expect(error.code == .fileWriteOutOfSpace)
+    }
+    #expect(FileManager.default.fileExists(atPath: stamp.path))
+    #expect(!FileManager.default.fileExists(atPath: library.appending(path: "transcript-search.sqlite3.rebuild").path))
+    #expect(await !store.isWaitingForSpace())
+    let queue = AutoTranscriptionQueue(store: store, transcriber: EchoSpeech()) { nil }
+    #expect(try await store.daysNeedingSummary() == [faultDay2])
+    #expect(try await queue.needsCharging())
+
+    try FileManager.default.removeItem(at: stamp)
     for _ in 0..<5 {
-        _ = try await store.search("cobalt harbor")
+        #expect(try await isFound("ghostly orchard", in: store))
         _ = try await store.daysNeedingSummary()
         _ = try await store.transcriptDay(faultDay2)
     }
     #expect(await store.rebuildAttempts == 1)
-    #expect(!FileManager.default.fileExists(atPath: library.appending(path: "transcript-search.sqlite3.rebuild").path))
-    #expect(!FileManager.default.fileExists(atPath: stamp.path))
-    #expect(await store.isWaitingForSpace())
-    let queue = AutoTranscriptionQueue(store: store, transcriber: EchoSpeech()) { nil }
-    #expect(try await !queue.needsCharging())
-    // Saves still work on the index in place and leave the stamp missing.
     try await store.save(faultWords("delta", "Dusky meadow synthetic words.", at: faultDate("2026-12-04T12:00:00Z")))
     #expect(try await isFound("dusky meadow", in: store))
     #expect(!FileManager.default.fileExists(atPath: stamp.path))
-    #expect(await store.rebuildAttempts == 1)
+    #expect(try await queue.needsCharging())
 
     space.value = 1 << 40
     #expect(try await isFound("ghostly orchard", in: store))
     #expect(await store.rebuildAttempts == 2)
     #expect(FileManager.default.fileExists(atPath: stamp.path))
-    #expect(await !store.isWaitingForSpace())
     #expect(try await store.carriedOverRecordings() == ["ghost"])
-    #expect(try await queue.needsCharging())
 }
 
-/// A rebuild that fails partway removes its partial index, so the space it took is free again.
+/// Review round 2: room for one more copy of the index plus the reserve is enough.
+@Test func aRebuildFitsWithRoomForOneCopyOfTheIndex() async throws {
+    let library = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: library) }
+    try await seedLibrary(library)
+    let size = try indexSize(library)
+    let store = try TranscriptStore(directory: library, timeZone: .gmt)
+    _ = await stubbedSpace(store, size + size / 2 + TranscriptStore.rebuildReserve)
+    try await store.rebuild()
+    #expect(try await store.carriedOverRecordings() == ["ghost"])
+}
+
+/// Review round 2: an unreadable index has nothing to carry over, so its size doesn't count. A large
+/// damaged file with room for less than another copy of it is still rebuilt from the JSON.
+@Test func aLargeUnreadableIndexIsRebuiltWhateverItsSize() async throws {
+    let library = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: library) }
+    try await seedLibrary(library)
+    let damaged: Int64 = 16 << 20
+    try Data(repeating: 0x5A, count: Int(damaged)).write(to: library.appending(path: "transcript-search.sqlite3"))
+    try FileManager.default.removeItem(at: library.appending(path: ".transcript-projections"))
+    let store = try TranscriptStore(directory: library, timeZone: .gmt)
+    _ = await stubbedSpace(store, damaged + damaged / 2)
+    #expect(try await isFound("amber lantern", in: store))
+    #expect(try await isFound("cobalt harbor", in: store))
+    #expect(try indexSize(library) < damaged)
+}
+
+/// Review round 2: a write that really hits a full disk stops charging wakes until free space grows by
+/// 1 MiB, not until a timer runs out; a save that succeeds also ends the wait.
+@Test func aWriteThatHitsAFullDiskWaitsForSpace() async throws {
+    let library = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: library) }
+    try await seedLibrary(library)
+    let store = try TranscriptStore(directory: library, timeZone: .gmt)
+    let space = await stubbedSpace(store, 64 << 20)
+    let queue = AutoTranscriptionQueue(store: store, transcriber: EchoSpeech()) { nil }
+    #expect(try await queue.needsCharging())
+    await store.setCheckpoint { step in if step == "save.record.write" { throw POSIXError(.ENOSPC) } }
+    let delta = faultWords("delta", "Dusky meadow synthetic words.", at: faultDate("2026-12-04T12:00:00Z"))
+    await #expect(throws: POSIXError.self) { try await store.save(delta) }
+    #expect(await store.isWaitingForSpace())
+    #expect(try await !queue.needsCharging())
+    // Smaller growth doesn't end it. (A rebuild that succeeds would: there was room after all.)
+    space.value += 512 << 10
+    #expect(await store.isWaitingForSpace())
+    space.value += 512 << 10
+    #expect(await !store.isWaitingForSpace())
+    #expect(try await queue.needsCharging())
+
+    // The queue's status write fails the same way; a save that succeeds ends the wait.
+    await store.setCheckpoint { step in if step == "status.write" { throw POSIXError(.ENOSPC) } }
+    await #expect(throws: POSIXError.self) { try await store.saveStatus(AutoTranscriptionStatus()) }
+    #expect(await store.isWaitingForSpace())
+    await store.setCheckpoint { _ in }
+    try await store.save(delta)
+    #expect(await !store.isWaitingForSpace())
+}
+
+/// A rebuild that fails partway removes its partial index, so the space it took is free again, and a
+/// real full disk there stops charging wakes until space grows.
 @Test func aFailedRebuildRemovesItsPartialIndex() async throws {
     let library = try temporaryDirectory()
     defer { try? FileManager.default.removeItem(at: library) }
     try await seedLibrary(library)
     let store = try TranscriptStore(directory: library, timeZone: .gmt)
+    _ = await stubbedSpace(store, 1 << 40)
     await store.setCheckpoint { step in if step == "rebuild.staging.commit" { throw POSIXError(.ENOSPC) } }
     await #expect(throws: POSIXError.self) { try await store.rebuild() }
     #expect(!FileManager.default.fileExists(atPath: library.appending(path: "transcript-search.sqlite3.rebuild").path))
     #expect(await store.isWaitingForSpace())
     #expect(try await isFound("amber lantern", in: store))
+}
+
+/// Overwrite one page of a database with bytes that are no page at all.
+func damagePage(_ page: Int, of database: URL) throws {
+    var bytes = [UInt8](try Data(contentsOf: database))
+    let raw = Int(bytes[16]) << 8 | Int(bytes[17])
+    let pageSize = raw == 1 ? 65_536 : raw
+    for offset in (page - 1) * pageSize..<page * pageSize { bytes[offset] = 0xFF }
+    try Data(bytes).write(to: database)
+}
+
+/// Review round 2: damage confined to the recordings table's UNIQUE index (which an ordinary save's
+/// lookup can hit, leaving the stamp missing) hides no recording: the rebuild lists them by scanning the
+/// table and reads their words by row, so the words that exist only in the index are kept.
+@Test func damageToTheRecordingsIndexKeepsEveryWord() async throws {
+    let library = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: library) }
+    try await seedLibrary(library)
+    let database = library.appending(path: "transcript-search.sqlite3")
+    var root = 0
+    do {
+        let db = try SQLiteDatabase(url: database, create: false)
+        try db.query("SELECT rootpage FROM sqlite_master WHERE name = 'sqlite_autoindex_recordings_1'") {
+            root = Int(SQLiteDatabase.int64($0, 0))
+        }
+    }
+    try #require(root > 1)
+    try damagePage(root, of: database)
+    do {
+        let db = try SQLiteDatabase(url: database, create: false)
+        #expect(throws: SQLiteFailure.self) { try db.execute("SELECT 1 FROM recordings WHERE id = 'ghost'") }
+    }
+    try FileManager.default.removeItem(at: library.appending(path: ".transcript-projections"))
+    let store = try TranscriptStore(directory: library, timeZone: .gmt)
+    try await store.rebuild()
+    #expect(try await store.carriedOverRecordings() == ["ghost"])
+    #expect(try await store.search("ghostly orchard").map(\.recordingID) == ["ghost"])
+    #expect(try await store.search("amber lantern").map(\.recordingID) == ["alpha"])
+    #expect(try await store.search("cobalt harbor").map(\.recordingID) == ["bravo"])
 }

@@ -5,6 +5,8 @@ struct SQLiteFailure: LocalizedError {
     let detail: String
     /// SQLite's extended result code for the failure. Its low byte is the primary code.
     var code: Int32 = SQLITE_ERROR
+    /// The operating system's error number behind an I/O or open failure (`sqlite3_system_errno`), or 0.
+    var systemErrno: Int32 = 0
     var errorDescription: String? { "Transcript index: \(detail)" }
 
     /// A short read at the end of the file (`SQLITE_IOERR_SHORT_READ`): the file is truncated.
@@ -18,8 +20,12 @@ struct SQLiteFailure: LocalizedError {
             || [SQLITE_NOTADB, SQLITE_CORRUPT, SQLITE_ERROR, SQLITE_EMPTY, SQLITE_FORMAT].contains(code & 0xff)
     }
 
-    /// The disk or the database is full.
-    var meansFull: Bool { code & 0xff == SQLITE_FULL }
+    /// The disk or the database is full. A full disk can also surface as a failure to open or create a
+    /// file (`SQLITE_CANTOPEN`) or as an I/O error on a write or sync, with ENOSPC underneath.
+    var meansFull: Bool {
+        let primary = code & 0xff
+        return primary == SQLITE_FULL || ((primary == SQLITE_CANTOPEN || primary == SQLITE_IOERR) && systemErrno == ENOSPC)
+    }
 }
 
 final class SQLiteDatabase {
@@ -33,8 +39,9 @@ final class SQLiteDatabase {
         let code = sqlite3_open_v2(url.path, &db, flags, nil)
         guard code == SQLITE_OK, let db else {
             let message = db.map { String(cString: sqlite3_errmsg($0)) } ?? "Could not open the database."
+            let systemErrno = db.map { sqlite3_system_errno($0) } ?? 0
             sqlite3_close(db)
-            throw SQLiteFailure(detail: message, code: code)
+            throw SQLiteFailure(detail: message, code: code, systemErrno: systemErrno)
         }
         connection = db
         // Extended codes tell a truncated file (a short read) from an I/O error that may pass.
@@ -64,9 +71,7 @@ final class SQLiteDatabase {
         while true {
             let result = sqlite3_step(statement)
             if result == SQLITE_DONE { return }
-            guard result == SQLITE_ROW else {
-                throw SQLiteFailure(detail: String(cString: sqlite3_errmsg(connection)), code: result)
-            }
+            guard result == SQLITE_ROW else { throw failure(result) }
             try row(statement)
         }
     }
@@ -81,9 +86,16 @@ final class SQLiteDatabase {
         return String(decoding: UnsafeBufferPointer(start: start, count: count), as: UTF8.self)
     }
 
+    static func int64(_ statement: OpaquePointer, _ column: Int32) -> Int64 {
+        sqlite3_column_int64(statement, column)
+    }
+
     private func check(_ code: Int32) throws {
-        guard code == SQLITE_OK else {
-            throw SQLiteFailure(detail: String(cString: sqlite3_errmsg(connection)), code: code)
-        }
+        guard code == SQLITE_OK else { throw failure(code) }
+    }
+
+    private func failure(_ code: Int32) -> SQLiteFailure {
+        SQLiteFailure(detail: String(cString: sqlite3_errmsg(connection)), code: code,
+                      systemErrno: sqlite3_system_errno(connection))
     }
 }

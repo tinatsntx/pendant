@@ -118,19 +118,19 @@ struct TranscriptIndex {
         )
     }
 
-    /// Every recording the index holds words for, as stored. Read-only.
-    func recordingIDs() throws -> [String] {
-        var result: [String] = []
-        try db.query("SELECT id FROM recordings ORDER BY id") { result.append(SQLiteDatabase.text($0, 0)) }
-        return result
+    /// Every recording the index holds, with its row, passed to `each` as it is read. Read-only. It scans
+    /// the table itself, not its UNIQUE index, so damage confined to that index hides no recording. A
+    /// failure partway throws after the rows before it were passed.
+    func recordingRows(_ each: (Int64, String) -> Void) throws {
+        try db.query("SELECT rowid, id FROM recordings NOT INDEXED") {
+            each(SQLiteDatabase.int64($0, 0), SQLiteDatabase.text($0, 1))
+        }
     }
 
-    /// The words stored for one recording. Read-only.
-    func words(of recordingID: String) throws -> IndexedWords? {
+    /// The words stored at a recording's row, read by row from the words table alone. Read-only.
+    func words(atRow row: Int64, of recordingID: String) throws -> IndexedWords? {
         var result: IndexedWords?
-        try db.query("""
-            SELECT f.body, f.anchors FROM recordings r JOIN transcript_fts f ON f.rowid = r.rowid WHERE r.id = ?
-            """, [recordingID]) {
+        try db.query("SELECT body, anchors FROM transcript_fts WHERE rowid = CAST(? AS INTEGER)", [String(row)]) {
             result = IndexedWords(id: recordingID, body: SQLiteDatabase.text($0, 0), anchors: SQLiteDatabase.text($0, 1))
         }
         return result

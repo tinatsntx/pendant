@@ -256,7 +256,7 @@ func aRealFullDiskNeverLosesWordsMainKeeps(_ operation: StoreOperation) async th
             do {
                 return try await body()
             } catch {
-                let free = (try? volume.resourceValues(forKeys: [.volumeAvailableCapacityKey]).volumeAvailableCapacity) ?? nil
+                let free = TranscriptStore.availableSpace(at: volume)
                 Issue.record("\(label), \(name) threw with \(free.map { String($0) } ?? "?") bytes free: \(error)")
                 throw error
             }
@@ -297,6 +297,34 @@ func aRealFullDiskNeverLosesWordsMainKeeps(_ operation: StoreOperation) async th
         }
         #expect(mainFound.isSubset(of: redoFound), "\(label): main found \(mainFound), the redo found \(redoFound)")
         try await phase("recovery") { try await expectRecovered(operation, at: library, succeeded: succeeded, label) }
+
+        // The room check refuses a rebuild on a nearly full volume before it writes anything. With it off,
+        // the disk really fills partway through the rebuild: it removes its partial index, waits for space,
+        // and keeps every committed word.
+        guard operation == .rebuild else { continue }
+        let unchecked = volume.appending(path: "unchecked-\(slack)", directoryHint: .isDirectory)
+        defer { try? FileManager.default.removeItem(at: unchecked) }
+        try await phase("unchecked seed") { try await seedLibrary(unchecked) }
+        filler = try await phase("unchecked fill") { try fillVolume(volume, leaving: slack) }
+        let full = try TranscriptStore(directory: unchecked, timeZone: .gmt)
+        await full.setChecksRoomBeforeRebuild(false)
+        var failure: (any Error)?
+        do { try await full.rebuild() } catch { failure = error }
+        if slack == 0 { #expect(failure != nil, "\(label): the unchecked rebuild succeeded on a full volume") }
+        if let failure {
+            #expect(TranscriptStore.isOutOfSpace(failure), "\(label): the unchecked rebuild failed with \(failure)")
+            #expect(await full.isWaitingForSpace(), "\(label): no wait after \(failure)")
+            #expect(!FileManager.default.fileExists(atPath: unchecked.appending(path: "transcript-search.sqlite3.rebuild").path),
+                    "\(label): the partial index was left")
+        }
+        try await phase("unchecked search while full") {
+            try await expectCommittedWords(operation, in: full, succeeded: false, label)
+        }
+        try FileManager.default.removeItem(at: filler)
+        try expectOnlyStoreFiles(in: unchecked, label)
+        try await phase("unchecked recovery") {
+            try await expectRecovered(operation, at: unchecked, succeeded: failure == nil, label)
+        }
     }
     // `main` drops the words that exist only in its index whenever it rebuilds.
     if operation == .rebuild { #expect(mainLostWords) }
