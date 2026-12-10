@@ -255,10 +255,13 @@ enum KeeperDiagnosticReport {
         lines.append("Archive summary state: \(engine.summary.state)")
         lines.append("Archive live state: \(engine.library.map { String(describing: $0.state) } ?? "nil")")
         lines.append("Archive indexed: \(engine.library.map { String($0.indexed) } ?? "nil")")
-        lines.append("archiveOpening: \(engine.archiveOpening), recoveringArchive: \(engine.recoveringArchive)")
+        lines.append("archiveOpening: \(engine.archiveOpening), recoveringArchive: \(engine.recoveringArchive), exporting: \(engine.exporting)")
+        if let exp = engine.exportProgress {
+            lines.append("exportProgress: \(exp.stage) (\(exp.completed)/\(exp.total))")
+        }
         lines.append("ioFaulted: \(engine.ioFaulted), archivePausedUnlocked: \(engine.archivePausedUnlocked), diskFull: \(engine.diskFull), recoveryNeeded: \(engine.recoveryNeeded)")
         lines.append("canSync: \(engine.canSync), canFreeArchivedBacklog: \(engine.canFreeArchivedBacklog)")
-        lines.append("storageTrialPassed: \(engine.storageTrialPassed), storagePending: \(engine.storagePending), ownerWantsStorageFreeing: \(engine.ownerWantsStorageFreeing)")
+        lines.append("autoFreeAfterSync: \(engine.autoFreeAfterSync), storageTrialPassed: \(engine.storageTrialPassed), storagePending: \(engine.storagePending), ownerWantsStorageFreeing: \(engine.ownerWantsStorageFreeing)")
         lines.append("Pages archived: \(engine.summary.pages), Days covered: \(engine.summary.days.count), Sessions: \(engine.summary.sessions)")
         lines.append("Evidence counts: unverified=\(engine.summary.unverifiedFiles), conflicts=\(engine.summary.conflictFiles), quarantine=\(engine.summary.quarantinedFiles), pending=\(engine.summary.recoveredPendingFiles)")
         if let v = engine.libraryProblem { lines.append("libraryProblem: \(v)") }
