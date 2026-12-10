@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import PendantCore
 
@@ -19,6 +20,7 @@ public struct RecordingIndex: Sendable {
     let pages: ArchivePages
     private let derivedRoot: URL
     private let maximumGap: TimeInterval
+    private let cacheMemo = CacheMemo()
 
     /// Uses the caller's open archive. The derived directory is created on demand.
     /// The maximum gap is measured between consecutive page timestamps in seconds.
@@ -69,48 +71,102 @@ public struct RecordingIndex: Sendable {
             if entries.count.isMultiple(of: 256) { reporting?(.readingLedger(entries: entries.count)) }
         }
         entries.sort { lhs, rhs in
-            (lhs.scope.device, lhs.scope.session, lhs.scope.epoch, lhs.index) <
-                (rhs.scope.device, rhs.scope.session, rhs.scope.epoch, rhs.index)
+            if lhs.scope.device != rhs.scope.device { return lhs.scope.device < rhs.scope.device }
+            if lhs.scope.session != rhs.scope.session { return lhs.scope.session < rhs.scope.session }
+            if lhs.scope.epoch != rhs.scope.epoch { return lhs.scope.epoch < rhs.scope.epoch }
+            return lhs.index < rhs.index
         }
 
         reporting?(.checkingPages(checked: 0, total: entries.count))
+        let offloadRawPath = pages.root.appending(path: "offload-index/raw").path
+        let legacyPages = legacy?.pages
+        var batchRanges: [(start: Int, end: Int, batch: CacheBatch)] = []
+        var cursorStart = entries.startIndex
+        while cursorStart < entries.endIndex {
+            let batch = CacheBatch(entries[cursorStart])
+            let cursorEnd = entries[cursorStart...].firstIndex { !batch.contains($0) } ?? entries.endIndex
+            batchRanges.append((cursorStart, cursorEnd, batch))
+            cursorStart = cursorEnd
+        }
+
         var grouping = RecordingGroups(root: pages.root, maximumGap: maximumGap)
-        var start = entries.startIndex
-        while start < entries.endIndex {
-            let batch = CacheBatch(entries[start])
-            let end = entries[start...].firstIndex { !batch.contains($0) } ?? entries.endIndex
-            let cacheURL = cacheDirectory.appending(path: batch.filename)
-            let saved = readCache(at: cacheURL)?.pages ?? [:]
-            var verified: [String: CachedPage] = [:]
-            for offset in start..<end {
-                try Task.checkCancellation()
-                let entry = entries[offset]
-                do {
-                    if let remote = try source.archive.offloadedPage(entry) {
-                        grouping.add(entry, result: remote.audioOutcome, inCloud: true)
+        if entries.count < 512 || batchRanges.count <= 1 {
+            let dirCursor = pages.makeCursor()
+            for range in batchRanges {
+                let cacheURL = cacheDirectory.appending(path: range.batch.filename)
+                let saved = readCache(at: cacheURL)?.pages ?? [:]
+                var verified: [String: CachedPage] = [:]
+                for offset in range.start..<range.end {
+                    try Task.checkCancellation()
+                    let entry = entries[offset]
+                    let (outcome, inCloud, cached) = evaluatePage(entry, saved: saved, legacyPages: legacyPages,
+                                                                  cursor: dirCursor, offloadRawPath: offloadRawPath)
+                    if let cached { verified[entry.rawPath] = cached }
+                    grouping.add(entry, result: outcome, inCloud: inCloud)
+                    if offset == 0 || (offset + 1).isMultiple(of: 64) || offset + 1 == entries.count {
                         report(offset + 1)
-                        continue
                     }
-                    let result = try pages.withPage(entry) { handle, stamp in
-                        let hit = saved[entry.rawPath] ?? legacy?.pages[entry.rawPath]
-                        if let hit, hit.sha256 == entry.sha256, hit.stamp == stamp { return hit }
-                        let page = try pages.verifiedPage(entry, handle: handle, stamp: stamp)
-                        return CachedPage(sha256: entry.sha256, stamp: stamp, page: page)
-                    }
-                    verified[entry.rawPath] = result
-                    grouping.add(entry, result: result.outcome(for: entry))
-                } catch let failure as ArchivePages.ReadFailure {
-                    grouping.add(entry, result: .issue(failure.reason))
-                } catch {
-                    grouping.add(entry, result: .issue(.unreadablePage))
                 }
-                if offset == 0 || (offset + 1).isMultiple(of: 64) || offset + 1 == entries.count {
-                    report(offset + 1)
-                }
+                let changes = verified.filter { saved[$0.key] != $0.value }
+                try saveCheckpoint(changes, at: cacheURL)
             }
-            let changes = verified.filter { saved[$0.key] != $0.value }
-            try saveCheckpoint(changes, at: cacheURL)
-            start = end
+        } else {
+            // Process multi-batch waves across available cores for large archives while keeping checkpoints
+            // deterministic and cancellation responsive between waves.
+            let workerCount = max(2, min(4, ProcessInfo.processInfo.activeProcessorCount))
+            var waveStart = 0
+            var completed = 0
+            let allEntries = entries
+            while waveStart < batchRanges.count {
+                try Task.checkCancellation()
+                let waveEnd = min(waveStart + workerCount, batchRanges.count)
+                let waveSlice = Array(batchRanges[waveStart..<waveEnd])
+                let results = WaveResults(count: waveSlice.count)
+                let cancelFlag = AtomicFlag()
+                DispatchQueue.concurrentPerform(iterations: waveSlice.count) { slot in
+                    if slot == 0 && Task.isCancelled { cancelFlag.set() }
+                    if cancelFlag.isSet { return }
+                    let range = waveSlice[slot]
+                    let dirCursor = self.pages.makeCursor()
+                    let cacheURL = cacheDirectory.appending(path: range.batch.filename)
+                    let saved = self.readCache(at: cacheURL)?.pages ?? [:]
+                    var verified: [String: CachedPage] = [:]
+                    var outcomes: [(PageOutcome, Bool)] = []
+                    outcomes.reserveCapacity(range.end - range.start)
+                    for offset in range.start..<range.end {
+                        if slot == 0 && Task.isCancelled { cancelFlag.set() }
+                        if cancelFlag.isSet { return }
+                        let entry = allEntries[offset]
+                        let (outcome, inCloud, cached) = self.evaluatePage(
+                            entry, saved: saved, legacyPages: legacyPages,
+                            cursor: dirCursor, offloadRawPath: offloadRawPath
+                        )
+                        if let cached { verified[entry.rawPath] = cached }
+                        outcomes.append((outcome, inCloud))
+                    }
+                    if cancelFlag.isSet { return }
+                    let changes = verified.filter { saved[$0.key] != $0.value }
+                    do {
+                        try self.saveCheckpoint(changes, at: cacheURL)
+                        results.store(slot, outcomes: outcomes)
+                    } catch {
+                        results.storeError(slot, error: error)
+                    }
+                }
+                try Task.checkCancellation()
+                for slot in 0..<waveSlice.count {
+                    if let error = results.error(at: slot) { throw error }
+                    guard let outcomes = results.outcomes(at: slot) else { throw CancellationError() }
+                    let range = waveSlice[slot]
+                    for (i, offset) in (range.start..<range.end).enumerated() {
+                        let (outcome, inCloud) = outcomes[i]
+                        grouping.add(allEntries[offset], result: outcome, inCloud: inCloud)
+                    }
+                    completed += range.end - range.start
+                }
+                report(completed)
+                waveStart = waveEnd
+            }
         }
         try Task.checkCancellation()
         // Remove only the old derived cache, once all reusable pages are in checkpoint files.
@@ -120,6 +176,42 @@ public struct RecordingIndex: Sendable {
         func report(_ count: Int) {
             reporting?(.checkingPages(checked: count, total: entries.count))
             progress?(count)
+        }
+    }
+
+    private func evaluatePage(_ entry: LedgerEntry, saved: [String: CachedPage], legacyPages: [String: CachedPage]?,
+                              cursor: ArchivePages.DirectoryCursor,
+                              offloadRawPath: String) -> (PageOutcome, Bool, CachedPage?) {
+        let candidate = saved[entry.rawPath] ?? legacyPages?[entry.rawPath]
+        if let candidate, candidate.sha256 == entry.sha256 {
+            do {
+                if try cursor.matchesCacheStamp(entry, expectedStamp: candidate.stamp) {
+                    return (candidate.outcome(for: entry), false, candidate)
+                }
+            } catch ArchivePages.ReadFailure.unreadablePage {
+                if FileManager.default.fileExists(atPath: offloadRawPath),
+                   let remote = try? source.archive.offloadedPage(entry) {
+                    return (remote.audioOutcome, true, nil)
+                }
+                return (.issue(.unreadablePage), false, nil)
+            } catch {
+                return (.issue(.unreadablePage), false, nil)
+            }
+        }
+        do {
+            let (stamp, page) = try cursor.readVerifiedPage(entry)
+            let result = CachedPage(sha256: entry.sha256, stamp: stamp, page: page)
+            return (result.outcome(for: entry), false, result)
+        } catch ArchivePages.ReadFailure.unreadablePage {
+            if FileManager.default.fileExists(atPath: offloadRawPath),
+               let remote = try? source.archive.offloadedPage(entry) {
+                return (remote.audioOutcome, true, nil)
+            }
+            return (.issue(.unreadablePage), false, nil)
+        } catch let failure as ArchivePages.ReadFailure {
+            return (.issue(failure.reason), false, nil)
+        } catch {
+            return (.issue(.unreadablePage), false, nil)
         }
     }
 
@@ -135,17 +227,27 @@ public struct RecordingIndex: Sendable {
             let cache = Cache(version: Cache.current, interpretation: FlashPage.interpretationRevision, pages: merged)
             try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
             try JSONEncoder().encode(cache).write(to: url, options: .atomic)
+            cacheMemo.invalidate(url.path)
         }
     }
 
     private func readCache(at url: URL) -> Cache? {
-        guard let attributes = try? url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey]),
-              attributes.isRegularFile == true, attributes.isSymbolicLink == false,
-              let data = try? Data(contentsOf: url),
-              let cache = try? JSONDecoder().decode(Cache.self, from: data), cache.version == Cache.current,
-              cache.interpretation == FlashPage.interpretationRevision else {
+        var info = stat()
+        guard lstat(url.path, &info) == 0,
+              let stamp = try? ArchivePages.FileStamp(stat: info, maximumSize: 128 * 1024 * 1024) else {
+            cacheMemo.invalidate(url.path)
             return nil
         }
+        if let cached = cacheMemo.lookup(url.path, stamp: stamp) {
+            return cached
+        }
+        guard let data = try? Data(contentsOf: url),
+              let cache = try? JSONDecoder().decode(Cache.self, from: data), cache.version == Cache.current,
+              cache.interpretation == FlashPage.interpretationRevision else {
+            cacheMemo.invalidate(url.path)
+            return nil
+        }
+        cacheMemo.store(url.path, stamp: stamp, cache: cache)
         return cache
     }
 
@@ -203,7 +305,7 @@ public struct RecordingIndex: Sendable {
 }
 
 /// The same ledger page belongs to the same cache file when a later sync adds pages.
-private struct CacheBatch {
+private struct CacheBatch: Sendable {
     private static let size: UInt32 = 128
     private let device: String
     private let epoch: String
@@ -252,7 +354,7 @@ private extension OffloadedPage {
 /// A cache from another revision (or from before the revision was recorded, version 1) is ignored and the next refresh
 /// re-parses every local page once, through the same hash-checked read a cache miss already takes. Offloaded pages are
 /// listed from their receipts and are not downloaded. Each completed batch is saved atomically in the derived cache.
-private struct Cache: Codable {
+private struct Cache: Codable, Sendable {
     static let current = 2
 
     let version: Int
@@ -261,7 +363,7 @@ private struct Cache: Codable {
     var pages: [String: CachedPage]
 }
 
-private struct CachedPage: Codable, Equatable {
+private struct CachedPage: Codable, Equatable, Sendable {
     let sha256: String
     let stamp: ArchivePages.FileStamp
     let classification: PageClassification
@@ -292,5 +394,60 @@ private struct CachedPage: Codable, Equatable {
             return .issue(.malformedPage)
         }
         return .audio(timestamp: timestampMilliseconds, packets: packetCount)
+    }
+}
+
+/// Thread-safe in-memory memo of decoded checkpoint JSON files, validated by on-disk `FileStamp`.
+private final class CacheMemo: @unchecked Sendable {
+    private let lock = NSLock()
+    private var entries: [String: (stamp: ArchivePages.FileStamp, cache: Cache)] = [:]
+
+    func lookup(_ path: String, stamp: ArchivePages.FileStamp) -> Cache? {
+        lock.withLock {
+            guard let hit = entries[path], hit.stamp == stamp else { return nil }
+            return hit.cache
+        }
+    }
+
+    func store(_ path: String, stamp: ArchivePages.FileStamp, cache: Cache) {
+        lock.withLock { entries[path] = (stamp, cache) }
+    }
+
+    func invalidate(_ path: String) {
+        lock.withLock { _ = entries.removeValue(forKey: path) }
+    }
+}
+
+private final class AtomicFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value = false
+    var isSet: Bool { lock.withLock { value } }
+    func set() { lock.withLock { value = true } }
+}
+
+private final class WaveResults: @unchecked Sendable {
+    private let lock = NSLock()
+    private var outcomeSlots: [[(PageOutcome, Bool)]?]
+    private var errorSlots: [Error?]
+
+    init(count: Int) {
+        outcomeSlots = Array(repeating: nil, count: count)
+        errorSlots = Array(repeating: nil, count: count)
+    }
+
+    func store(_ index: Int, outcomes: [(PageOutcome, Bool)]) {
+        lock.withLock { outcomeSlots[index] = outcomes }
+    }
+
+    func storeError(_ index: Int, error: Error) {
+        lock.withLock { errorSlots[index] = error }
+    }
+
+    func outcomes(at index: Int) -> [(PageOutcome, Bool)]? {
+        lock.withLock { outcomeSlots[index] }
+    }
+
+    func error(at index: Int) -> Error? {
+        lock.withLock { errorSlots[index] }
     }
 }

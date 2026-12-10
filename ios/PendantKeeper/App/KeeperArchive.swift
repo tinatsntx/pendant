@@ -83,6 +83,9 @@ public final class KeeperArchive: @unchecked Sendable {
     private static let witnessLogName = "witnesses.jsonl"
     private var backupMigrated = false
     private(set) var indexed = false
+    private var cachedSummaryStats: (pages: Int, days: [ArchiveSummary.Day], sessions: Int)?
+    private struct SessionKey: Hashable { let device: String; let session: UInt32 }
+    private var backupMigrationMarker: URL { root.deletingLastPathComponent().appending(path: ".archive-backup-migrated-v1") }
     @MainActor private var consumers: [Weak] = []
     private let now: @Sendable () -> Date
     let policy: any KeeperFilePolicy
@@ -184,10 +187,18 @@ public final class KeeperArchive: @unchecked Sendable {
         defer { Self.archiveChanged() }
         try archive.setProtectedDataAvailable(available)
         if available && !indexed { try buildIndex() }
-        if available, indexed, !backupMigrated, let backup = policy as? KeeperArchiveBackupPolicy {
+        if available { try ensureBackupPolicyMigrated() }
+    }
+
+    private func ensureBackupPolicyMigrated() throws {
+        guard indexed, !backupMigrated, let backup = policy as? KeeperArchiveBackupPolicy else { return }
+        if FileManager.default.fileExists(atPath: backupMigrationMarker.path) {
+            try backup.apply()
+        } else {
             try backup.migrateExistingArchive()
-            backupMigrated = true
+            try? Data("1".utf8).write(to: backupMigrationMarker, options: [.atomic])
         }
+        backupMigrated = true
     }
 
     private func buildIndex() throws {
@@ -214,6 +225,7 @@ public final class KeeperArchive: @unchecked Sendable {
         }
         legacyEvidence = try loadLegacyEvidence(freezing: names)
         known = entries
+        cachedSummaryStats = nil
         indexed = true
     }
 
@@ -266,6 +278,7 @@ public final class KeeperArchive: @unchecked Sendable {
         Self.archiveChanged()
         defer { Self.archiveChanged() }
         indexed = false
+        cachedSummaryStats = nil
         try archive.retryAfterFreeingSpace()
         try buildIndex()
     }
@@ -274,12 +287,10 @@ public final class KeeperArchive: @unchecked Sendable {
         Self.archiveChanged()
         defer { Self.archiveChanged() }
         indexed = false
+        cachedSummaryStats = nil
         try archive.retryAfterIOFault()
         try buildIndex()
-        if indexed, !backupMigrated, let backup = policy as? KeeperArchiveBackupPolicy {
-            try backup.migrateExistingArchive()
-            backupMigrated = true
-        }
+        try ensureBackupPolicyMigrated()
     }
 
     func checkReady() throws {
@@ -632,6 +643,7 @@ public final class KeeperArchive: @unchecked Sendable {
         // At the commit itself, before anything else can fail or suspend.
         Self.archiveChanged()
         known[key] = entry
+        cachedSummaryStats = nil
         // Omi fab07e226686d94f8ae506f5f83c64de947f53b6
         // app/ios/Runner/Batch/LimitlessBatchAudioWriter.swift:28,91-95 (50 packets/second).
         let playable = (page.classification == .audio || page.classification == .unverified)
@@ -699,23 +711,45 @@ public final class KeeperArchive: @unchecked Sendable {
         result.quarantinedFiles = Self.pageCount(in: root.appending(path: "quarantine"))
         result.recoveredPendingFiles = (try? contents(root.appending(path: "recovery/pending")).count) ?? 0
         guard archive.state == .ready else { return result }
-        var days: [String: Int] = [:]
-        var sessions = Set<String>()
-        // Recovery and ingestion already maintain this index on the archive work queue.
-        for entry in known.values where entry.classification != .malformed {
-            result.pages += 1
-            let parts = entry.rawPath.split(separator: "/")
-            if parts.count == 4 { days[String(parts[1]), default: 0] += 1 }
-            sessions.insert("\(entry.scope.device)/\(entry.scope.session)")
+        if let cached = cachedSummaryStats {
+            result.pages = cached.pages
+            result.days = cached.days
+            result.sessions = cached.sessions
+        } else {
+            var days: [String: Int] = [:]
+            var sessions = Set<SessionKey>()
+            var pages = 0
+            // Recovery and ingestion already maintain this index on the archive work queue.
+            for entry in known.values where entry.classification != .malformed {
+                pages += 1
+                if let day = Self.dayFolder(in: entry.rawPath) {
+                    days[day, default: 0] += 1
+                }
+                sessions.insert(SessionKey(device: entry.scope.device, session: entry.scope.session))
+            }
+            let sortedDays = days.keys.sorted().map { ArchiveSummary.Day(day: $0, pages: days[$0] ?? 0) }
+            cachedSummaryStats = (pages: pages, days: sortedDays, sessions: sessions.count)
+            result.pages = pages
+            result.days = sortedDays
+            result.sessions = sessions.count
         }
-        result.sessions = sessions.count
-        result.days = days.keys.sorted().map { .init(day: $0, pages: days[$0] ?? 0) }
         if result.pages == 0 && !result.hasEvidence {
             result.hasOnlyReceipts = ["unverified", "conflicts"].contains { folder in
                 (try? contents(root.appending(path: "evidence-inventory/" + folder)).isEmpty) == false
             }
         }
         return result
+    }
+
+    private static func dayFolder(in rawPath: String) -> String? {
+        guard rawPath.hasPrefix("raw/") else { return nil }
+        let rest = rawPath.dropFirst(4)
+        guard let slash1 = rest.firstIndex(of: "/") else { return nil }
+        let afterDay = rest[rest.index(after: slash1)...]
+        guard let slash2 = afterDay.firstIndex(of: "/") else { return nil }
+        let afterScope = afterDay[afterDay.index(after: slash2)...]
+        guard !afterScope.isEmpty, afterScope.firstIndex(of: "/") == nil else { return nil }
+        return String(rest[..<slash1])
     }
 
     private static func pageCount(in folder: URL) -> Int {

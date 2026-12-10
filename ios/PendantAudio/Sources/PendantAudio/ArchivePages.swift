@@ -3,7 +3,7 @@ import Darwin
 import Foundation
 import PendantCore
 
-struct ArchivePages {
+struct ArchivePages: Sendable {
     let root: URL
     let source: LedgerReader
 
@@ -16,7 +16,93 @@ struct ArchivePages {
     }
 
     // PendantCore caps captured StorageBuffers at 4 MiB in Archive.capture.
-    private static let maximumPageSize = 4 * 1024 * 1024
+    fileprivate static let maximumPageSize = 4 * 1024 * 1024
+
+    /// Reuses open directory descriptors across sorted ledger entries and uses `fstatat` (no file open / key unwrap)
+    /// to validate cache hits before opening any page file. Use one cursor per worker thread.
+    final class DirectoryCursor {
+        private let pages: ArchivePages
+        private var archiveFD: Int32 = -1
+        private var rawFD: Int32 = -1
+        private var currentDay: String?
+        private var dayFD: Int32 = -1
+        private var currentScope: String?
+        private var scopeFD: Int32 = -1
+
+        init(pages: ArchivePages) {
+            self.pages = pages
+        }
+
+        deinit {
+            if scopeFD >= 0 { _ = close(scopeFD) }
+            if dayFD >= 0 { _ = close(dayFD) }
+            if rawFD >= 0 { _ = close(rawFD) }
+            if archiveFD >= 0 { _ = close(archiveFD) }
+        }
+
+        private func parseComponents(_ entry: LedgerEntry) throws -> (day: String, scope: String, file: String) {
+            let parts = entry.rawPath.split(separator: "/", omittingEmptySubsequences: false)
+            guard parts.count == 4, parts[0] == "raw",
+                  parts.allSatisfy({ !$0.isEmpty && $0 != "." && $0 != ".." && !$0.utf8.contains(0) }),
+                  parts[3] == "\(entry.index).page" else { throw ReadFailure.unreadablePage }
+            return (String(parts[1]), String(parts[2]), String(parts[3]))
+        }
+
+        private func scopeDirectoryFD(day: String, scope: String) throws -> Int32 {
+            if archiveFD < 0 {
+                archiveFD = open(pages.root.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+                guard archiveFD >= 0 else { throw ReadFailure.unreadablePage }
+            }
+            if rawFD < 0 {
+                rawFD = openat(archiveFD, "raw", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+                guard rawFD >= 0 else { throw ReadFailure.unreadablePage }
+            }
+            if currentDay != day || dayFD < 0 {
+                if scopeFD >= 0 { _ = close(scopeFD); scopeFD = -1; currentScope = nil }
+                if dayFD >= 0 { _ = close(dayFD); dayFD = -1; currentDay = nil }
+                let fd = openat(rawFD, day, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+                guard fd >= 0 else { throw ReadFailure.unreadablePage }
+                dayFD = fd
+                currentDay = day
+            }
+            if currentScope != scope || scopeFD < 0 {
+                if scopeFD >= 0 { _ = close(scopeFD); scopeFD = -1; currentScope = nil }
+                let fd = openat(dayFD, scope, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+                guard fd >= 0 else { throw ReadFailure.unreadablePage }
+                scopeFD = fd
+                currentScope = scope
+            }
+            return scopeFD
+        }
+
+        /// Checks file metadata via `fstatat` without opening the page file.
+        /// Returns `true` when the on-disk regular file matches `expectedStamp`.
+        func matchesCacheStamp(_ entry: LedgerEntry, expectedStamp: FileStamp) throws -> Bool {
+            let (day, scope, file) = try parseComponents(entry)
+            let dirFD = try scopeDirectoryFD(day: day, scope: scope)
+            var info = stat()
+            guard fstatat(dirFD, file, &info, AT_SYMLINK_NOFOLLOW) == 0 else {
+                throw ReadFailure.unreadablePage
+            }
+            let stamp = try FileStamp(stat: info)
+            return stamp == expectedStamp
+        }
+
+        /// Opens, hashes, and parses the local raw page file using the cached scope directory descriptor.
+        func readVerifiedPage(_ entry: LedgerEntry) throws -> (stamp: FileStamp, page: FlashPage) {
+            let (day, scope, file) = try parseComponents(entry)
+            let dirFD = try scopeDirectoryFD(day: day, scope: scope)
+            let fd = openat(dirFD, file, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+            guard fd >= 0 else { throw ReadFailure.unreadablePage }
+            let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+            defer { try? handle.close() }
+            let stamp = try FileStamp(handle)
+            let page = try pages.verifiedPage(entry, handle: handle, stamp: stamp)
+            return (stamp, page)
+        }
+    }
+
+    func makeCursor() -> DirectoryCursor { DirectoryCursor(pages: self) }
 
     /// Walk the archived route with no symlink following, including intermediate directories.
     func withPage<T>(_ entry: LedgerEntry, _ read: (FileHandle, FileStamp) throws -> T) throws -> T {
@@ -54,7 +140,7 @@ struct ArchivePages {
         return entry.index == 0 && page.index == nil ? FlashPage.trialPage(storageBuffer: bytes) : page
     }
 
-    struct FileStamp: Codable, Equatable {
+    struct FileStamp: Codable, Equatable, Sendable {
         let device: Int32
         let inode: UInt64
         let size: Int
@@ -63,10 +149,9 @@ struct ArchivePages {
         let changedSeconds: Int
         let changedNanoseconds: Int
 
-        init(_ handle: FileHandle) throws {
-            var info = stat()
-            guard fstat(handle.fileDescriptor, &info) == 0,
-                  (info.st_mode & S_IFMT) == S_IFREG, (0...Int64(ArchivePages.maximumPageSize)).contains(info.st_size) else {
+        init(stat info: stat, maximumSize: Int = ArchivePages.maximumPageSize) throws {
+            guard (info.st_mode & S_IFMT) == S_IFREG,
+                  (0...Int64(maximumSize)).contains(info.st_size) else {
                 throw ReadFailure.unreadablePage
             }
             device = info.st_dev
@@ -76,6 +161,14 @@ struct ArchivePages {
             modifiedNanoseconds = info.st_mtimespec.tv_nsec
             changedSeconds = info.st_ctimespec.tv_sec
             changedNanoseconds = info.st_ctimespec.tv_nsec
+        }
+
+        init(_ handle: FileHandle) throws {
+            var info = stat()
+            guard fstat(handle.fileDescriptor, &info) == 0 else {
+                throw ReadFailure.unreadablePage
+            }
+            try self.init(stat: info)
         }
     }
 
@@ -91,10 +184,18 @@ struct ArchivePages {
     }
 }
 
+private let hexLookupTable: [UInt8] = Array("0123456789abcdef".utf8)
+
 func hexDigest(_ data: Data) -> String {
     hexDigest(SHA256.hash(data: data))
 }
 
 func hexDigest(_ digest: SHA256.Digest) -> String {
-    digest.map { String(format: "%02x", $0) }.joined()
+    var out = [UInt8]()
+    out.reserveCapacity(64)
+    for byte in digest {
+        out.append(hexLookupTable[Int(byte >> 4)])
+        out.append(hexLookupTable[Int(byte & 0x0f)])
+    }
+    return String(decoding: out, as: UTF8.self)
 }

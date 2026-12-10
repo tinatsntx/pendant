@@ -183,6 +183,41 @@ final class RecoveryTests: XCTestCase {
         XCTAssertEqual(paused.state, .ready)
     }
 
+    func testFastSealedRecoveryRebuildsMissingLookupAndMatchesSHA256Vectors() throws {
+        XCTAssertEqual(archiveSHA256(Data()), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+        XCTAssertEqual(archiveSHA256(Data("abc".utf8)), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+
+        let root = try sandbox()
+        let current = try scope()
+        let initial = try Archive(root: root, backupRoot: nil)
+        for index in UInt32(0)..<50 {
+            try capture(initial, index: index)
+        }
+        initial.close()
+
+        // Remove one lookup file and add a stray pending file; fast recovery must rebuild the lookup and preserve pending.
+        let missingLookup = root.appendingPathComponent("ledger/index/\(current.directoryName)/25.json")
+        let originalLookup = try Data(contentsOf: missingLookup)
+        try FileManager.default.removeItem(at: missingLookup)
+        let strayPending = root.appendingPathComponent("raw/.pending-\(UUID().uuidString)")
+        try Data("stray".utf8).write(to: strayPending)
+
+        var recoveredCount = 0
+        let reopened = try Archive(root: root, backupRoot: nil, onRecoveredEntry: { _ in recoveredCount += 1 })
+        defer { reopened.close() }
+        XCTAssertEqual(reopened.state, .ready)
+        XCTAssertEqual(recoveredCount, 50)
+        XCTAssertEqual(reopened.entries.count, 50)
+        XCTAssertEqual(try Data(contentsOf: missingLookup), originalLookup)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: strayPending.path))
+        let pendingDir = try FileManager.default.contentsOfDirectory(atPath: root.appendingPathComponent("recovery/pending").path)
+        XCTAssertEqual(pendingDir.count, 1)
+
+        // New append immediately appears in cached forEachEntry.
+        try capture(reopened, index: 50)
+        XCTAssertEqual(reopened.entries.count, 51)
+    }
+
     func testPrimaryOnlyReceiptCannotQualifyAsBackup() throws {
         let sandbox = try sandbox()
         let current = try scope()

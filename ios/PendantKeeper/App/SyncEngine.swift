@@ -417,6 +417,7 @@ final class SyncEngine {
 
     var archiveSetupMessage: String? {
         if !protectedDataAvailable { return "Unlock the iPhone to open the recording archive." }
+        if recoveringArchive { return "Recovering recording archive…" }
         if archiveOpening {
             return library == nil ? "Opening the recording archive…" : "Preparing archive files and backup settings…"
         }

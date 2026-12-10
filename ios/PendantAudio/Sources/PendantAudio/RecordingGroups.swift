@@ -1,7 +1,7 @@
 import Foundation
 import PendantCore
 
-enum PageOutcome {
+enum PageOutcome: Sendable {
     case audio(timestamp: UInt64, packets: Int)
     case skipped
     case issue(RecordingIssue.Reason)

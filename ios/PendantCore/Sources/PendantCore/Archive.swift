@@ -1,4 +1,9 @@
 import Foundation
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#endif
 
 public enum ArchiveFault: String, Codable, Sendable {
     case diskFull, conflictingReplay, integrity, io, legacyWriter
@@ -376,7 +381,7 @@ public final class Archive {
         try LocalFiles.syncDirectory(rawLayoutMarker.deletingLastPathComponent())
 
         try recoverPendingFiles()
-        let recovered = try Ledger(root: root, files: files, local: local)
+        let recovered = try Ledger(root: root, files: files, local: local, verifyAllLookups: true)
         try recoverRawRoutes(using: recovered, verifySecondCopies: true)
         try prepareReserve()
         try files.writeOnce(Self.rawLayoutVersion, to: rawLayoutMarker)
@@ -388,45 +393,41 @@ public final class Archive {
     private func recoverPendingFiles() throws {
         let recovery = root.appendingPathComponent("recovery/pending")
         var interruptedAges: [URL: [URL]] = [:]
-        try traverse(root) { item, enumerator in
-            if enumerator.level == 1 && item.lastPathComponent == "recovery" {
-                enumerator.skipDescendants()
-            } else if item.lastPathComponent.hasPrefix(".pending-") {
-                let parts = item.pathComponents.suffix(enumerator.level)
-                let isTemporary = UUID(uuidString: String(item.lastPathComponent.dropFirst(".pending-".count))) != nil
-                if isTemporary, try fileType(item) == .typeRegular {
-                    let parent = item.deletingLastPathComponent()
-                    if parts.starts(with: ["offload-index", "raw"]), parts.count == 5 {
-                        // An interrupted metadata receipt never authorized removal. Preserve it away from live routes.
-                        try preserveRecoveryFile(item, in: root.appendingPathComponent("offload-index/interrupted"))
-                        return
-                    }
-                    if parts.starts(with: ["storage-freeing", "ages"]), parts.count == 4,
-                       PageScope.isDirectoryName(parent.lastPathComponent) {
-                        interruptedAges[parent, default: []].append(item)
-                        return
-                    }
-                    if parts.first == "storage-freeing", parts.count == 2 {
-                        try StorageFreeingCoordinator.recoverInterruptedWrite(item)
-                        return
-                    }
-                    // A missing PC receipt requires a fresh import. A missing mixed-session
-                    // window witness requires replay before Keeper can count that page.
-                    if (parts.first == "receipts" && parts.count == 2) ||
-                        (parts.first == "windows" && parts.count == 3 && UUID(uuidString: parent.lastPathComponent) != nil) {
-                        try LocalFiles.checkPath(item)
-                        try FileManager.default.removeItem(at: item)
-                        try LocalFiles.syncDirectory(parent)
-                        return
-                    }
+        try LocalFiles.checkPath(root)
+        try traversePending(root, relativeParts: []) { item, parts in
+            let isTemporary = UUID(uuidString: String(item.lastPathComponent.dropFirst(".pending-".count))) != nil
+            if isTemporary, try fileType(item) == .typeRegular {
+                let parent = item.deletingLastPathComponent()
+                if parts.starts(with: ["offload-index", "raw"]), parts.count == 5 {
+                    // An interrupted metadata receipt never authorized removal. Preserve it away from live routes.
+                    try preserveRecoveryFile(item, in: root.appendingPathComponent("offload-index/interrupted"))
+                    return
                 }
-                if parts.starts(with: ["ledger", "locations"]) {
-                    // Only a route write's temporary file belongs in pending recovery.
-                    guard parts.count == 4, PageScope.isDirectoryName(item.deletingLastPathComponent().lastPathComponent),
-                          isTemporary, try fileType(item) == .typeRegular else { throw CoreError.corruptLedger }
+                if parts.starts(with: ["storage-freeing", "ages"]), parts.count == 4,
+                   PageScope.isDirectoryName(parent.lastPathComponent) {
+                    interruptedAges[parent, default: []].append(item)
+                    return
                 }
-                try preserveRecoveryFile(item, in: recovery)
+                if parts.first == "storage-freeing", parts.count == 2 {
+                    try StorageFreeingCoordinator.recoverInterruptedWrite(item)
+                    return
+                }
+                // A missing PC receipt requires a fresh import. A missing mixed-session
+                // window witness requires replay before Keeper can count that page.
+                if (parts.first == "receipts" && parts.count == 2) ||
+                    (parts.first == "windows" && parts.count == 3 && UUID(uuidString: parent.lastPathComponent) != nil) {
+                    try LocalFiles.checkPath(item)
+                    try FileManager.default.removeItem(at: item)
+                    try LocalFiles.syncDirectory(parent)
+                    return
+                }
             }
+            if parts.starts(with: ["ledger", "locations"]) {
+                // Only a route write's temporary file belongs in pending recovery.
+                guard parts.count == 4, PageScope.isDirectoryName(item.deletingLastPathComponent().lastPathComponent),
+                      isTemporary, try fileType(item) == .typeRegular else { throw CoreError.corruptLedger }
+            }
+            try preserveRecoveryFile(item, in: recovery)
         }
         for (scope, pending) in interruptedAges {
             // The temporary name has no page index. Re-verify this scope's pages from
@@ -442,6 +443,57 @@ public final class Archive {
             try LocalFiles.syncDirectory(scope)
             for item in pending { try FileManager.default.removeItem(at: item) }
             try LocalFiles.syncDirectory(scope)
+        }
+    }
+
+    /// Fast POSIX directory scan for `.pending-*` temporaries that skips ObjC `URL` allocation for ordinary files.
+    private func traversePending(_ directory: URL, relativeParts: [String],
+                                 visitPending: (URL, [String]) throws -> Void) throws {
+        var pendingNames: [String] = []
+        var subdirs: [String] = []
+        do {
+            let stream = try LocalFiles.openDirectoryStream(directory)
+            defer { closedir(stream) }
+            while true {
+                errno = 0
+                guard let entry = readdir(stream) else {
+                    if errno != 0 { throw LocalFiles.posixError() }
+                    break
+                }
+                let cStr = LocalFiles.direntNamePointer(entry)
+                if cStr[0] == 46 {
+                    if cStr[1] == 0 || (cStr[1] == 46 && cStr[2] == 0) { continue }
+                    if strncmp(cStr, ".pending-", 9) == 0 {
+                        pendingNames.append(String(cString: cStr))
+                        continue
+                    }
+                }
+                let dType = entry.pointee.d_type
+                let isDir: Bool
+                if dType == UInt8(DT_DIR) {
+                    isDir = true
+                } else if dType == UInt8(DT_UNKNOWN) {
+                    var st = stat()
+                    if fstatat(dirfd(stream), cStr, &st, AT_SYMLINK_NOFOLLOW) == 0 {
+                        isDir = (st.st_mode & S_IFMT) == S_IFDIR
+                    } else {
+                        isDir = false
+                    }
+                } else {
+                    isDir = false
+                }
+                if isDir {
+                    let name = String(cString: cStr)
+                    if relativeParts.isEmpty && name == "recovery" { continue }
+                    subdirs.append(name)
+                }
+            }
+        }
+        for name in pendingNames {
+            try visitPending(directory.appendingPathComponent(name), relativeParts + [name])
+        }
+        for name in subdirs {
+            try traversePending(directory.appendingPathComponent(name), relativeParts: relativeParts + [name], visitPending: visitPending)
         }
     }
 

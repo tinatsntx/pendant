@@ -172,6 +172,32 @@ final class LocalFiles: DurableFiles {
         if errno == ENOENT { return false }
         throw posixError()
     }
+
+    #if canImport(Darwin)
+    typealias DirectoryStream = UnsafeMutablePointer<DIR>
+    #else
+    typealias DirectoryStream = OpaquePointer
+    #endif
+
+    /// Opens a directory stream without following symlinks on the final component.
+    static func openDirectoryStream(_ url: URL) throws -> DirectoryStream {
+        let fd = open(url.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard fd >= 0 else { throw posixError() }
+        guard let stream = fdopendir(fd) else {
+            let error = posixError()
+            _ = close(fd)
+            throw error
+        }
+        return stream
+    }
+
+    /// Returns a pointer directly to `dirent.d_name` without copying the full fixed-size C array
+    /// (safe for Darwin's variable-length `d_reclen` directory entries).
+    static func direntNamePointer(_ entry: UnsafeMutablePointer<dirent>) -> UnsafePointer<CChar> {
+        UnsafeRawPointer(entry)
+            .advanced(by: MemoryLayout<dirent>.offset(of: \.d_name)!)
+            .assumingMemoryBound(to: CChar.self)
+    }
 }
 
 final class ArchiveWriterLock {

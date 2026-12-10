@@ -67,8 +67,13 @@ final class Ledger {
     private var offset: UInt64 = 0
     private let encoder = JSONEncoder()
     private let decoder = JSONDecoder()
+    /// Verified committed entries kept in memory while this exclusive writer holds the archive lock.
+    private var committedEntries: [LedgerEntry] = []
+    private var lastValidatedScope: PageScope?
+    private var lastValidatedScopeDirectory: String = ""
 
     init(root: URL, files: any DurableFiles, local: LocalFiles,
+         verifyAllLookups: Bool = false,
          onRecoveredEntry: (LedgerEntry) -> Void = { _ in }) throws {
         self.root = root
         self.files = files
@@ -78,7 +83,9 @@ final class Ledger {
         encoder.outputFormatting = [.sortedKeys]
         handle = try local.create(segment)
         try LocalFiles.syncDirectory(directory)
-        try recover(excluding: segment.lastPathComponent, onRecoveredEntry: onRecoveredEntry)
+        try recover(excluding: segment.lastPathComponent,
+                    verifyAllLookups: verifyAllLookups,
+                    onRecoveredEntry: onRecoveredEntry)
     }
 
     func close() throws {
@@ -138,16 +145,25 @@ final class Ledger {
     private func decode(_ bytes: Data) throws -> LedgerEntry {
         guard bytes.last == 10 else { throw CoreError.corruptLedger }
         let entry = try decoder.decode(LedgerEntry.self, from: bytes)
-        _ = try PageScope(device: entry.scope.device, session: entry.scope.session, epoch: entry.scope.epoch)
+        if entry.scope != lastValidatedScope {
+            _ = try PageScope(device: entry.scope.device, session: entry.scope.session, epoch: entry.scope.epoch)
+            lastValidatedScope = entry.scope
+            lastValidatedScopeDirectory = entry.scope.directoryName
+        }
         guard entry.verified, entry.sha256.utf8.count == 64, entry.sha256.utf8.allSatisfy({
             (48...57).contains($0) || (97...102).contains($0)
         }) else { throw CoreError.corruptLedger }
         return entry
     }
 
+    private func scopeDirectoryName(for scope: PageScope) -> String {
+        if scope == lastValidatedScope { return lastValidatedScopeDirectory }
+        return scope.directoryName
+    }
+
     private func publish(_ entry: LedgerEntry, bytes: Data, offset: UInt64, name: String) throws {
         let location = Location(segment: name, offset: offset, length: bytes.count, digest: SHA256.hex(bytes))
-        try files.writeOnce(encoder.encode(location), to: lookup(entry.scope.directoryName, entry.index))
+        try files.writeOnce(encoder.encode(location), to: lookup(scopeDirectoryName(for: entry.scope), entry.index))
     }
 
     func append(_ entry: LedgerEntry) throws {
@@ -156,11 +172,62 @@ final class Ledger {
         let start = offset
         offset += UInt64(bytes.count)
         try publish(entry, bytes: bytes, offset: start, name: segment.lastPathComponent)
+        committedEntries.append(entry)
     }
 
-    private func recover(excluding current: String, onRecoveredEntry: (LedgerEntry) -> Void) throws {
+    private func existingLookupIndices(for scopeDirectory: String) throws -> Set<UInt32> {
+        let scopeDir = directory.appendingPathComponent("index/\(scopeDirectory)")
+        try LocalFiles.checkPath(scopeDir)
+        let stream: LocalFiles.DirectoryStream
+        do {
+            stream = try LocalFiles.openDirectoryStream(scopeDir)
+        } catch let error as NSError where error.domain == NSPOSIXErrorDomain && error.code == Int(ENOENT) {
+            return []
+        }
+        defer { closedir(stream) }
+        var indices = Set<UInt32>()
+        while true {
+            errno = 0
+            guard let ent = readdir(stream) else {
+                if errno != 0 { throw LocalFiles.posixError() }
+                break
+            }
+            let bytes = UnsafeRawPointer(LocalFiles.direntNamePointer(ent)).assumingMemoryBound(to: UInt8.self)
+            var value: UInt64 = 0
+            var i = 0
+            while i < 10 && bytes[i] >= 48 && bytes[i] <= 57 {
+                value = value * 10 + UInt64(bytes[i] - 48)
+                if value > UInt64(UInt32.max) { break }
+                i += 1
+            }
+            if i > 0, (i == 1 || bytes[0] != 48), value <= UInt64(UInt32.max),
+               bytes[i] == 46,      // '.'
+               bytes[i + 1] == 106, // 'j'
+               bytes[i + 2] == 115, // 's'
+               bytes[i + 3] == 111, // 'o'
+               bytes[i + 4] == 110, // 'n'
+               bytes[i + 5] == 0 {
+                indices.insert(UInt32(value))
+            }
+        }
+        return indices
+    }
+
+    private func recover(excluding current: String, verifyAllLookups: Bool,
+                         onRecoveredEntry: (LedgerEntry) -> Void) throws {
+        var existingLookups: [String: Set<UInt32>] = [:]
+        var seenEntries: [String: [UInt32: (entry: LedgerEntry, slot: Int)]] = [:]
+
+        func lookupSet(for scope: String) throws -> Set<UInt32> {
+            if let cached = existingLookups[scope] { return cached }
+            let loaded = try existingLookupIndices(for: scope)
+            existingLookups[scope] = loaded
+            return loaded
+        }
+
         try forEachSegment { url in
-            guard url.lastPathComponent != current else { return }
+            let segmentName = url.lastPathComponent
+            guard segmentName != current else { return }
             let sealURL = url.appendingPathExtension("sealed")
             let sealed = try LocalFiles.exists(sealURL)
             if sealed {
@@ -168,26 +235,77 @@ final class Ledger {
                 guard let length, try files.read(sealURL) == Data(String(length.uint64Value).utf8) else {
                     throw CoreError.corruptLedger
                 }
+                if length.uint64Value == 0 { return }
             } else {
                 try LocalFiles.checkPath(url)
                 let recoveringHandle = try FileHandle(forUpdating: url)
                 defer { try? recoveringHandle.close() }
                 try LocalFiles.sync(recoveringHandle)
             }
-            // A seal proves the expected length. The segment remains authoritative
-            // if a derived lookup file disappeared while the archive was closed.
+            // A seal proves the expected length. For already-sealed segments on ordinary opens, verify every JSON
+            // record sequentially and check lookup presence via directory listing instead of opening 100k+ individual
+            // Class B lookup files. Unsealed segments and explicit integrity repairs still verify every lookup digest.
+            let fastSealed = sealed && !verifyAllLookups
             let torn = try Self.readRecords(url) { bytes, offset in
                 let recovered = try self.decode(bytes)
-                let scope = recovered.scope.directoryName
-                guard let location = try self.location(for: scope, recovered.index) else {
-                    try self.publish(recovered, bytes: bytes, offset: offset, name: url.lastPathComponent)
+                let scope = self.scopeDirectoryName(for: recovered.scope)
+                if fastSealed {
+                    if let prior = seenEntries[scope]?[recovered.index] {
+                        if prior.entry == recovered { return }
+                        guard prior.entry.rawPath == recovered.rawPath, prior.entry.sha256 == recovered.sha256 else {
+                            throw CoreError.conflict
+                        }
+                        // Legacy duplicate differed in metadata; reconcile against the authoritative lookup file.
+                        if let authoritative = try self.entry(scopeDirectory: scope, index: recovered.index) {
+                            self.committedEntries[prior.slot] = authoritative
+                            seenEntries[scope]?[recovered.index] = (authoritative, prior.slot)
+                        }
+                        return
+                    }
+                    let present = try lookupSet(for: scope)
+                    if !present.contains(recovered.index) {
+                        try self.publish(recovered, bytes: bytes, offset: offset, name: segmentName)
+                        existingLookups[scope, default: []].insert(recovered.index)
+                    }
+                    let slot = self.committedEntries.count
+                    seenEntries[scope, default: [:]][recovered.index] = (recovered, slot)
+                    self.committedEntries.append(recovered)
                     onRecoveredEntry(recovered)
                     return
                 }
-                if location.segment == url.lastPathComponent && location.offset == offset {
+                let present = try lookupSet(for: scope)
+                guard present.contains(recovered.index), let location = try self.location(for: scope, recovered.index) else {
+                    try self.publish(recovered, bytes: bytes, offset: offset, name: segmentName)
+                    existingLookups[scope, default: []].insert(recovered.index)
+                    if let prior = seenEntries[scope]?[recovered.index] {
+                        guard prior.entry.rawPath == recovered.rawPath, prior.entry.sha256 == recovered.sha256 else {
+                            throw CoreError.conflict
+                        }
+                        self.committedEntries[prior.slot] = recovered
+                        seenEntries[scope]?[recovered.index] = (recovered, prior.slot)
+                        return
+                    }
+                    let slot = self.committedEntries.count
+                    seenEntries[scope, default: [:]][recovered.index] = (recovered, slot)
+                    self.committedEntries.append(recovered)
+                    onRecoveredEntry(recovered)
+                    return
+                }
+                if location.segment == segmentName && location.offset == offset {
                     guard location.length == bytes.count, location.digest == SHA256.hex(bytes) else {
                         throw CoreError.corruptLedger
                     }
+                    if let prior = seenEntries[scope]?[recovered.index] {
+                        guard prior.entry.rawPath == recovered.rawPath, prior.entry.sha256 == recovered.sha256 else {
+                            throw CoreError.conflict
+                        }
+                        self.committedEntries[prior.slot] = recovered
+                        seenEntries[scope]?[recovered.index] = (recovered, prior.slot)
+                        return
+                    }
+                    let slot = self.committedEntries.count
+                    seenEntries[scope, default: [:]][recovered.index] = (recovered, slot)
+                    self.committedEntries.append(recovered)
                     onRecoveredEntry(recovered)
                     return
                 }
@@ -199,7 +317,7 @@ final class Ledger {
             }
             if !torn.isEmpty {
                 // Keep the original segment so existing pointers remain valid.
-                let evidence = root.appendingPathComponent("recovery/ledger/\(url.lastPathComponent).torn")
+                let evidence = root.appendingPathComponent("recovery/ledger/\(segmentName).torn")
                 if sealed {
                     guard try LocalFiles.exists(evidence), try files.read(evidence) == torn else {
                         throw CoreError.corruptLedger
@@ -213,17 +331,8 @@ final class Ledger {
     }
 
     func forEachEntry(_ body: (LedgerEntry) throws -> Void) throws {
-        try forEachSegment { url in
-            _ = try Self.readRecords(url) { bytes, offset in
-                let entry = try self.decode(bytes)
-                // Legacy M0 segments may contain several rows for an identical page.
-                let path = self.lookup(entry.scope.directoryName, entry.index)
-                let location = try self.decoder.decode(Location.self, from: self.files.read(path))
-                if location.segment == url.lastPathComponent && location.offset == offset {
-                    guard SHA256.hex(bytes) == location.digest else { throw CoreError.corruptLedger }
-                    try body(entry)
-                }
-            }
+        for entry in committedEntries {
+            try body(entry)
         }
     }
 
@@ -252,8 +361,9 @@ final class Ledger {
         let stream = try FileHandle(forReadingFrom: url)
         defer { try? stream.close() }
         var pending = Data()
+        pending.reserveCapacity(512)
         var offset: UInt64 = 0
-        while let chunk = try stream.read(upToCount: 64 * 1024), !chunk.isEmpty {
+        while let chunk = try stream.read(upToCount: 256 * 1024), !chunk.isEmpty {
             try chunk.withUnsafeBytes { (buffer: UnsafeRawBufferPointer) in
                 guard let base = buffer.baseAddress else { return }
                 var start = 0

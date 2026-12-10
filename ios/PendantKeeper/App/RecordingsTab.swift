@@ -218,6 +218,33 @@ struct KeeperLibraryTab: View {
                             }
                         }
                     }
+            } else if engine.ioFaulted && !engine.recoveringArchive {
+                ContentUnavailableView {
+                    Label("Archive Needs Recovery", systemImage: "exclamationmark.triangle")
+                } description: {
+                    Text("The archive stopped after an earlier storage error. Tap Recover archive to verify and reopen your recordings.")
+                } actions: {
+                    Button("Recover archive") { engine.retryAfterIOFault() }
+                        .buttonStyle(.borderedProminent)
+                }
+            } else if engine.diskFull {
+                ContentUnavailableView {
+                    Label("iPhone Storage Full", systemImage: "externaldrive.badge.exclamationmark")
+                } description: {
+                    Text("Free space on this iPhone, then retry opening your recording archive.")
+                } actions: {
+                    Button("Retry after freeing space") { engine.retryAfterFreeingSpace() }
+                        .buttonStyle(.borderedProminent)
+                }
+            } else if engine.archivePausedUnlocked {
+                ContentUnavailableView {
+                    Label("Archive Paused", systemImage: "pause.circle")
+                } description: {
+                    Text("Protected storage paused while opening the archive. Tap below to retry.")
+                } actions: {
+                    Button("Retry opening archive") { engine.retryArchivePreparation() }
+                        .buttonStyle(.borderedProminent)
+                }
             } else if let problem = automation.problem ?? engine.libraryProblem {
                 ContentUnavailableView {
                     Label("Library Unavailable", systemImage: "exclamationmark.circle")

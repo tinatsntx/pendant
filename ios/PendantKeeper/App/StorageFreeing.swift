@@ -141,7 +141,11 @@ struct KeeperArchiveBackupPolicy: KeeperFilePolicy {
             let directory = support.appending(path: "Archive").appending(path: name)
             guard FileManager.default.fileExists(atPath: directory.path) else { continue }
             var failure: Error?
+            #if canImport(Darwin)
+            let keys: [URLResourceKey] = [.isRegularFileKey, .isDirectoryKey, .isSymbolicLinkKey, .isExcludedFromBackupKey]
+            #else
             let keys: [URLResourceKey] = [.isRegularFileKey, .isDirectoryKey, .isSymbolicLinkKey]
+            #endif
             guard let walk = FileManager.default.enumerator(at: directory, includingPropertiesForKeys: keys,
                 errorHandler: { _, error in failure = error; return false }) else { throw CoreError.storageFailure }
             for case let child as URL in walk {
@@ -149,6 +153,11 @@ struct KeeperArchiveBackupPolicy: KeeperFilePolicy {
                 guard metadata.isSymbolicLink != true, metadata.isRegularFile == true || metadata.isDirectory == true else {
                     throw CoreError.unsafePath
                 }
+                #if canImport(Darwin)
+                if flags is DeviceBackupFlags, metadata.isExcludedFromBackup == false {
+                    continue
+                }
+                #endif
                 try flags.setExcluded(false, at: child)
             }
             if let failure { throw failure }

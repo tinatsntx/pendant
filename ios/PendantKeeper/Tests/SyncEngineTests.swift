@@ -11122,4 +11122,56 @@ final class DownloadsOnRecoveryTests: XCTestCase, @unchecked Sendable {
         XCTAssertTrue(h.engine.canSync)
         XCTAssertEqual(scheduled, 1)
     }
+
+    func testBackupMigrationMarkerSkipsFullArchiveWalkOnSubsequentOpensAndSummaryCacheTracksIngest() async throws {
+        final class CountingFlags: BackupResourceFlags, @unchecked Sendable {
+            private let lock = NSLock()
+            private var touched: [String] = []
+            var count: Int { lock.withLock { touched.count } }
+            func reset() { lock.withLock { touched.removeAll() } }
+            func setExcluded(_ excluded: Bool, at url: URL) throws {
+                lock.withLock { touched.append(url.path) }
+            }
+        }
+        let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let support = root.appending(path: "Support")
+        let documents = root.appending(path: "Documents")
+        let archiveRoot = support.appending(path: "Archive")
+        let flags = CountingFlags()
+        let policy = KeeperArchiveBackupPolicy(support: support, documents: documents, flags: flags)
+
+        let first = try KeeperArchive(root: archiveRoot, protectedDataAvailable: true, policy: policy)
+        for i in UInt32(0)..<10 {
+            let frame = Data([0xb8]) + Data(repeating: UInt8(i), count: 39)
+            let chunk = scalar(1, 0) + message(2, message(4, frame) + scalar(11, 1))
+            let body = scalar(1, 1_700_000_000_000 + UInt64(i) * 1_000) + message(3, chunk)
+            let buf = scalar(2, 1) + scalar(4, UInt64(i)) + scalar(5, UInt64(i)) + message(6, body)
+            _ = try first.ingest(buf, device: device)
+        }
+        XCTAssertEqual(first.summary().pages, 10)
+        // Cached summary call returns identical count and invalidates on new ingest.
+        XCTAssertEqual(first.summary().pages, 10)
+        let extraFrame = Data([0xb8]) + Data(repeating: 99, count: 39)
+        let extraChunk = scalar(1, 0) + message(2, message(4, extraFrame) + scalar(11, 1))
+        let extraBody = scalar(1, 1_700_000_011_000) + message(3, extraChunk)
+        let extraBuf = scalar(2, 1) + scalar(4, 10) + scalar(5, 10) + message(6, extraBody)
+        _ = try first.ingest(extraBuf, device: device)
+        XCTAssertEqual(first.summary().pages, 11)
+
+        flags.reset()
+        try first.setProtectedDataAvailable(true)
+        let firstMigrationCalls = flags.count
+        XCTAssertGreaterThan(firstMigrationCalls, 20, "first open migrates all archive children")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: support.appending(path: ".archive-backup-migrated-v1").path))
+        first.archive.close()
+
+        flags.reset()
+        let second = try KeeperArchive(root: archiveRoot, protectedDataAvailable: true, policy: policy)
+        defer { second.archive.close() }
+        try second.setProtectedDataAvailable(true)
+        let secondOpenCalls = flags.count
+        XCTAssertLessThan(secondOpenCalls, firstMigrationCalls, "subsequent open runs apply() without re-walking raw/ledger children")
+        XCTAssertEqual(second.summary().pages, 11)
+    }
 }
