@@ -11550,3 +11550,154 @@ final class DownloadsOnRecoveryTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(library.summary().pages, 1)
     }
 }
+
+/// Today's pull (review round 3 on #42): what the pull reports must follow what `syncNow` did, not engine state
+/// read afterwards. Each test drives the real engine and feeds `TodayPullTracker` exactly as `RecordingsTab` does.
+@MainActor
+final class TodayPullEngineTests: XCTestCase, @unchecked Sendable {
+    private let off = "Bluetooth is off or unavailable."
+
+    private func pendingTrial(_ f: StorageSyncFixture) async throws {
+        let h = f.h
+        let request = try await f.reachPrewrite(oldest: 1, trial: true)
+        h.radio.send(.statusWritten(request))
+        f.reply(oldest: 1)
+        try await f.until("pending request") { h.engine.storagePending }
+        h.radio.drop()
+        try await f.until("storage job relinquished the connection") { h.engine.canSync || h.engine.phase == .finding }
+        if h.engine.phase == .finding { h.engine.cancel() }
+        XCTAssertEqual(h.engine.phase, .idle)
+        XCTAssertTrue(h.engine.storagePending)
+    }
+
+    /// `RecordingsTab.pullToSync`'s `.start` branch.
+    private func pull(_ engine: SyncEngine, _ tracker: inout TodayPullTracker) {
+        tracker.afterSyncNow(engine.syncNow())
+    }
+
+    /// `RecordingsTab`'s observer of `syncWaitsForExport`, as SwiftUI calls it once the value turns false.
+    private func exportWaitObserved(_ engine: SyncEngine, _ tracker: inout TodayPullTracker) {
+        guard !engine.syncWaitsForExport else { return }
+        tracker.exportWaitEnded(idle: engine.phase == .idle, journalProblem: engine.journalProblem, message: engine.message)
+    }
+
+    /// `RecordingsTab.todaySyncStatus`.
+    private func shown(_ tracker: TodayPullTracker, _ engine: SyncEngine) -> String? {
+        tracker.status(idle: engine.phase == .idle, choosing: engine.phase == .choosing, canSync: engine.canSync,
+                       exportWaiting: engine.syncWaitsForExport, engineStatus: engine.syncStatusMessage)
+    }
+
+    /// Bug 2a: Bluetooth off during an export (no stopped record, so nothing is kept for the export): the attempt
+    /// fails inside `syncNow`. Today must say so, not that the sync waits for the export.
+    func testAPullThatFailsDuringAnExportShowsTheFailure() async throws {
+        let work = BufferedWork()
+        let f = try StorageSyncFixture(work: work)
+        let h = f.h
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        try await f.initialSync()
+        h.engine.setAutomaticEnabled(false)
+        work.hold = true
+        h.engine.exportArchive(documents: h.documents)
+        XCTAssertTrue(h.engine.exporting)
+        h.radio.unavailable = off
+        var tracker = TodayPullTracker()
+        pull(h.engine, &tracker)
+        XCTAssertEqual(h.engine.phase, .idle)
+        XCTAssertEqual(h.engine.message, off)
+        XCTAssertEqual(shown(tracker, h.engine), off)
+        XCTAssertFalse(tracker.awaitingOutcome, "nothing is queued, so nothing will report later")
+        work.drain()
+    }
+
+    /// Bug 2b: Bluetooth off while a storage check is pending: the owner's check starts and fails inside `syncNow`
+    /// (its request is spent). Today must say so, not that the check is still to come.
+    func testAPullThatFailsWhileAStorageCheckIsPendingShowsTheFailure() async throws {
+        let f = try StorageSyncFixture()
+        let h = f.h
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        try await f.initialSync()
+        try await pendingTrial(f)
+        h.engine.setAutomaticEnabled(false)
+        h.radio.unavailable = off
+        var tracker = TodayPullTracker()
+        pull(h.engine, &tracker)
+        XCTAssertEqual(h.engine.phase, .idle)
+        XCTAssertEqual(h.engine.message, off)
+        XCTAssertTrue(h.engine.storagePending)
+        XCTAssertEqual(shown(tracker, h.engine), off)
+        XCTAssertFalse(tracker.awaitingOutcome)
+    }
+
+    /// Bug 3: the tap kept for an export is dropped when the owner leaves Keeper, with no phase change. Today must
+    /// stop saying the sync will start when the export finishes.
+    func testTheExportNoteEndsWhenTheKeptTapIsDropped() async throws {
+        let work = BufferedWork()
+        let f = try StorageSyncFixture(work: work)
+        let h = f.h
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        try await f.initialSync()
+        var stopped = h.engine.journal
+        let window = SyncWindow(oldest: 100, newest: 105, session: 5, freePages: 94, totalPages: 100)
+        stopped.active = SyncRecord(id: UUID(), peripheral: device, window: window, started: .distantPast, batchMayBeActive: false)
+        try JSONEncoder.keeper.encode(stopped).write(to: h.engine.journalURL)
+        try await f.until("other work finished") { !h.engine.maintainingStorage && h.engine.phase == .idle }
+        work.hold = true
+        h.engine.exportArchive(documents: h.documents)
+        var tracker = TodayPullTracker()
+        pull(h.engine, &tracker)
+        XCTAssertEqual(shown(tracker, h.engine), TodayPullToSync.exportNote, "kept for the export")
+        XCTAssertTrue(h.engine.syncWaitsForExport)
+        h.engine.setStorageForeground(false)
+        XCTAssertNil(shown(tracker, h.engine), "dropped: the note goes at once, even before the observer runs")
+        exportWaitObserved(h.engine, &tracker)
+        work.drain()
+        for _ in 0..<20 { await Task.yield() }
+        h.engine.setStorageForeground(true)
+        XCTAssertEqual(h.engine.phase, .idle)
+        XCTAssertNil(shown(tracker, h.engine), "the kept tap was dropped: nothing will start")
+        XCTAssertFalse(tracker.awaitingOutcome)
+    }
+
+    /// The tap kept for an export runs when the export ends, and ends at once (Bluetooth off): Today shows that.
+    func testAKeptTapThatFailsWhenTheExportEndsShowsTheFailure() async throws {
+        let work = BufferedWork()
+        let f = try StorageSyncFixture(work: work)
+        let h = f.h
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        try await f.initialSync()
+        var stopped = h.engine.journal
+        let window = SyncWindow(oldest: 100, newest: 105, session: 5, freePages: 94, totalPages: 100)
+        stopped.active = SyncRecord(id: UUID(), peripheral: device, window: window, started: .distantPast, batchMayBeActive: false)
+        try JSONEncoder.keeper.encode(stopped).write(to: h.engine.journalURL)
+        try await f.until("other work finished") { !h.engine.maintainingStorage && h.engine.phase == .idle }
+        work.hold = true
+        h.engine.exportArchive(documents: h.documents)
+        var tracker = TodayPullTracker()
+        pull(h.engine, &tracker)
+        XCTAssertEqual(shown(tracker, h.engine), TodayPullToSync.exportNote)
+        h.radio.unavailable = off
+        work.drain()
+        exportWaitObserved(h.engine, &tracker)
+        XCTAssertEqual(h.engine.phase, .idle)
+        XCTAssertEqual(h.engine.message, off, "the kept tap's one attempt")
+        XCTAssertEqual(shown(tracker, h.engine), off)
+        XCTAssertFalse(tracker.awaitingOutcome)
+    }
+
+    /// The ordinary results: a pull that starts a sync reports it running; one kept for an export says so.
+    func testSyncNowReportsWhatItDid() async throws {
+        let work = BufferedWork()
+        let f = try StorageSyncFixture(work: work)
+        let h = f.h
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        try await f.initialSync()
+        h.engine.setAutomaticEnabled(false)
+        XCTAssertEqual(h.engine.syncNow(), .running)
+        XCTAssertEqual(h.engine.syncNow(), .running, "already running")
+        h.engine.cancel()
+        XCTAssertEqual(h.engine.phase, .idle)
+        h.radio.unavailable = off
+        XCTAssertEqual(h.engine.syncNow(), .notStarted(off))
+        XCTAssertFalse(h.engine.syncWaitsForExport)
+    }
+}
