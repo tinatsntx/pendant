@@ -190,3 +190,21 @@ private let wave: @Sendable (String) async throws -> URL = { _ in URL(fileURLWit
     #expect(try await store.transcript(for: old.id) == previous)
     #expect(try await second.pending(in: [grown]).count == 1)
 }
+
+@Test func minimumDurationSkipsShortClipsWithoutBlockingLongerRecordings() async throws {
+    let root = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let store = try TranscriptStore(directory: root)
+    let speech = QueueSpeech()
+    let queue = AutoTranscriptionQueue(store: store, transcriber: speech, minimumDuration: { 3.0 }) { nil }
+    let clips = [
+        recording("zero", 1, 0.0),
+        recording("tiny", 2, 1.4),
+        recording("exact", 3, 3.0),
+        recording("long", 4, 12.5),
+    ]
+    #expect(try await queue.pending(in: clips).map(\.id) == ["exact", "long"])
+    #expect(try await queue.refresh(clips) == 2)
+    try await queue.run(clips, deadline: Date().addingTimeInterval(30), exportWAV: wave)
+    #expect(await speech.calls == ["exact", "long"])
+}

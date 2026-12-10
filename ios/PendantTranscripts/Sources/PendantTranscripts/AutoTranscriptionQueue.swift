@@ -67,16 +67,20 @@ public func withTranscriptionDeadline<T: Sendable>(
 }
 
 public actor AutoTranscriptionQueue {
+    public static let minimumDurationKey = "keeper.transcription.minimumDurationSeconds"
     private static let attemptLimit = 3
     private let store: TranscriptStore
     private let transcriber: any Transcriber
+    private let minimumDuration: @Sendable () -> TimeInterval
     private let unavailableReason: @Sendable () async throws -> String?
     private var running = false
 
     public init(store: TranscriptStore, transcriber: any Transcriber,
+                minimumDuration: @escaping @Sendable () -> TimeInterval = { 0 },
                 unavailableReason: @escaping @Sendable () async throws -> String?) {
         self.store = store
         self.transcriber = transcriber
+        self.minimumDuration = minimumDuration
         self.unavailableReason = unavailableReason
     }
 
@@ -84,8 +88,10 @@ public actor AutoTranscriptionQueue {
     public func pending(in recordings: [TranscriptionRecording]) async throws -> [TranscriptionRecording] {
         let saved = try await store.indexedRevisions()
         let status = try await store.autoTranscriptionStatus()
+        let floor = max(0, minimumDuration())
         let eligible = recordings.filter { recording in
-            guard !recording.inICloudDrive, saved[recording.id] != recording.source else { return false }
+            guard !recording.inICloudDrive, recording.source.duration >= floor,
+                  saved[recording.id] != recording.source else { return false }
             let prior = status.attempts?[recording.id]
             return prior?.revision != recording.source || (prior?.count ?? 0) < Self.attemptLimit
         }.sorted { ($0.source.start, $0.id) < ($1.source.start, $1.id) }

@@ -56,6 +56,7 @@ private struct RecordingLibrary: View {
     let detail: (Recording, RecordingIndex) -> AnyView
     @Environment(\.calendar) private var calendar
     @Environment(\.timeZone) private var timeZone
+    @AppStorage("keeper.recordings.minDurationSeconds") private var minDurationSeconds = 3
     @State private var localLoad = RecordingLibraryLoad()
     private var load: RecordingLibraryLoad { sharedLoad ?? localLoad }
 
@@ -102,7 +103,12 @@ private struct RecordingLibrary: View {
                 }
             }
             if let (index, snapshot) = load.library {
-                let grouped = recordingsByDay(snapshot.recordings)
+                let threshold = Double(max(0, minDurationSeconds))
+                let visible = threshold > 0
+                    ? snapshot.recordings.filter { $0.duration >= threshold }
+                    : snapshot.recordings
+                let hiddenCount = snapshot.recordings.count - visible.count
+                let grouped = recordingsByDay(visible)
                 if !snapshot.issues.isEmpty {
                     Section {
                         NavigationLink {
@@ -113,8 +119,23 @@ private struct RecordingLibrary: View {
                         }
                     }
                 }
+                if hiddenCount > 0 {
+                    Section {
+                        HStack {
+                            Text("Hiding \(hiddenCount.formatted()) clips under \(minDurationSeconds)s")
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            Button("Show all") { minDurationSeconds = 0 }
+                                .font(.footnote)
+                        }
+                    }
+                }
                 if grouped.isEmpty && !loading && load.failure == nil {
-                    ContentUnavailableView("No Recordings", systemImage: "waveform")
+                    ContentUnavailableView(
+                        hiddenCount > 0 ? "No Recordings Over \(minDurationSeconds)s" : "No Recordings",
+                        systemImage: "waveform"
+                    )
                 }
                 ForEach(grouped.keys.sorted(by: >), id: \.self) { day in
                     Section {
@@ -139,6 +160,22 @@ private struct RecordingLibrary: View {
             }
         }
         .navigationTitle("Recordings")
+        .toolbar {
+            ToolbarItem(placement: .automatic) {
+                Menu {
+                    Picker("Minimum length", selection: $minDurationSeconds) {
+                        Text("All recordings").tag(0)
+                        Text("3+ seconds").tag(3)
+                        Text("5+ seconds").tag(5)
+                        Text("15+ seconds").tag(15)
+                    }
+                } label: {
+                    Label("Filter", systemImage: minDurationSeconds > 0
+                          ? "line.3.horizontal.decrease.circle.fill"
+                          : "line.3.horizontal.decrease.circle")
+                }
+            }
+        }
         .task(id: refreshID) { await refresh() }
         .refreshable { await refresh(force: true) }
     }

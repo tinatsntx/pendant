@@ -17,7 +17,7 @@ public enum ArchiveOffloadError: LocalizedError, Equatable {
     case phoneCopyRequired(UInt32)
     public var errorDescription: String? {
         switch self {
-        case .unavailable: "iCloud offload needs the Apple Developer Program build — recordings stay on this iPhone"
+        case .unavailable: "Choose an iCloud Drive folder in Archive › Recording storage to offload or download cloud recordings."
         case .phoneCopyRequired(let index): "Page \(index) is in iCloud Drive. A verified copy on this iPhone is required for Pendant storage freeing."
         case .downloading: "Downloading from iCloud"
         case .changedCopy: "The iCloud Drive copy failed verification."
@@ -88,12 +88,14 @@ extension Archive {
 
     /// On Keeper's serial archive queue, journalAllowsRemoval must consult the current
     /// deletion journal. An unreadable or unresolved decision must return false or throw.
-    public func offload(_ entry: LedgerEntry, olderThan days: Int = 30, now: Date = Date(),
-                        journalAllowsRemoval: () throws -> Bool) throws -> OffloadDisposition {
-        try offload(entry, days: days, now: now, journalAllowsRemoval: journalAllowsRemoval, checkpoint: { _ in })
+    public func offload(_ entry: LedgerEntry, olderThan days: Int = 30, minimumRetentionDays: Int = 7,
+                        now: Date = Date(), journalAllowsRemoval: () throws -> Bool) throws -> OffloadDisposition {
+        try offload(entry, days: days, minimumRetentionDays: minimumRetentionDays, now: now,
+                    journalAllowsRemoval: journalAllowsRemoval, checkpoint: { _ in })
     }
 
-    func offload(_ entry: LedgerEntry, days: Int, now: Date, journalAllowsRemoval: () throws -> Bool,
+    func offload(_ entry: LedgerEntry, days: Int, minimumRetentionDays: Int = 7, now: Date,
+                 journalAllowsRemoval: () throws -> Bool,
                  checkpoint: (OffloadStep) throws -> Void) throws -> OffloadDisposition {
         try lock.withLock {
             guard state == .ready, let store = offloadStore, store.available, entry.verified,
@@ -114,7 +116,8 @@ extension Archive {
             formatter.calendar = calendar
             formatter.timeZone = calendar.timeZone
             formatter.dateFormat = "yyyy-MM-dd"
-            guard let cutoff = calendar.date(byAdding: .day, value: -min(365, max(7, days)), to: calendar.startOfDay(for: now)),
+            let minDays = max(1, minimumRetentionDays)
+            guard let cutoff = calendar.date(byAdding: .day, value: -min(365, max(minDays, days)), to: calendar.startOfDay(for: now)),
                   day < formatter.string(from: cutoff), try journalAllowsRemoval(), try !hasOffloadHold(entry) else { return .kept }
             let bytes = try verifiedPrimary(entry)
             let page = FlashPage.trialPage(storageBuffer: bytes)
@@ -201,6 +204,14 @@ extension Archive {
                 let values = try file.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
                 if values.isSymbolicLink == true { return true }
                 if values.isDirectory == true { continue }
+                // Archived `.fault` markers under `recovery/faults/` record past faults that have already
+                // been recovered (`retryAfterFreeingSpace` / `retryAfterIOFault`); they are diagnostic history,
+                // not unresolved recovery evidence.
+                if name == "recovery",
+                   file.deletingLastPathComponent().lastPathComponent == "faults",
+                   file.pathExtension == "fault" {
+                    continue
+                }
                 let leaf = file.deletingPathExtension().lastPathComponent.split(separator: "-")
                 if ["recovery", "quarantine", "evidence"].contains(name) || leaf.count != 2 ||
                     UInt32(leaf[0]) == nil || UInt32(leaf[0]) == entry.index || leaf[1] == Substring(entry.sha256) { return true }

@@ -166,4 +166,38 @@ final class ArchiveOffloadTests: XCTestCase {
         XCTAssertThrowsError(try f.archive.verifiedPrimary(f.entry)) { XCTAssertEqual($0 as? ArchiveOffloadError, .changedCopy) }
         XCTAssertEqual(f.archive.state, .ready)
     }
+
+    func testRecoveredFaultMarkersDoNotHoldOffloadAndMinimumRetentionOneDayWorks() throws {
+        let calendar = Calendar.current
+        let now = Date()
+        let fmt = DateFormatter()
+        fmt.locale = Locale(identifier: "en_US_POSIX")
+        fmt.dateFormat = "yyyy-MM-dd"
+        let twoDaysAgo = fmt.string(from: try XCTUnwrap(calendar.date(byAdding: .day, value: -2, to: now)))
+        let f = try Fixture(self, day: twoDaysAgo)
+        f.drive.uploaded = true
+        // Historical recovered fault marker under recovery/faults/*.fault must NOT block cloud offload.
+        let faultsDir = f.root.appendingPathComponent("recovery/faults")
+        try FileManager.default.createDirectory(at: faultsDir, withIntermediateDirectories: true)
+        try Data("io".utf8).write(to: faultsDir.appendingPathComponent(UUID().uuidString + ".fault"))
+        // Default 7-day clamp still protects 2-day-old recordings.
+        XCTAssertEqual(try f.archive.offload(f.entry, olderThan: 1, now: now) { true }, .kept)
+        // Explicit minimumRetentionDays: 1 allows offloading 2-day-old recordings cleanly.
+        XCTAssertEqual(try f.archive.offload(f.entry, olderThan: 1, minimumRetentionDays: 1, now: now) { true }, .offloaded)
+    }
+
+    func testFlashPageDiagnoseFailureReportsPrivacySafeStructuralReasons() throws {
+        XCTAssertEqual(FlashPage.diagnoseFailure(storageBuffer: Data()), "emptyPayload")
+        // Valid session (field 2 = 3) and index (field 5 = 10) with NO field 6 flash page bytes.
+        let missingField6 = Data([0x10, 0x03, 0x28, 0x0a])
+        let diagMissing = FlashPage.diagnoseFailure(storageBuffer: missingField6)
+        XCTAssertTrue(diagMissing.hasPrefix("missingFlashPageField"), diagMissing)
+        // Audio record with num_frames = 0 and no packet bytes (field 11 = 0 inside chunk.audio).
+        let audioNoPkt = Data([0x58, 0x00])
+        let chunk = Data([0x12, UInt8(audioNoPkt.count)]) + audioNoPkt
+        let page = Data([0x08, 0x01, 0x1a, UInt8(chunk.count)]) + chunk
+        let buf = Data([0x10, 0x03, 0x28, 0x0a, 0x32, UInt8(page.count)]) + page
+        let diagEmpty = FlashPage.diagnoseFailure(storageBuffer: buf)
+        XCTAssertTrue(diagEmpty.hasPrefix("emptyAudioRecordNoPacket"), diagEmpty)
+    }
 }

@@ -157,6 +157,10 @@ final class SyncEngine {
     private(set) var storage: KeeperStorageOffload?
     private(set) var storageRevision = 0
     private(set) var maintenanceProblem: String?
+    private(set) var maintenanceOutcome: KeeperMaintenanceOutcome?
+    private(set) var maintenanceMessage: String?
+    private(set) var clearingReviewEvidence = false
+    private(set) var reviewEvidenceMessage: String?
     private var maintenanceDue = false
     private var maintenanceProgress: Foundation.Progress? { didSet { notifyKeepScreenAwakeIfNeeded() } }
     private var maintenanceWaiters: [CheckedContinuation<Bool, Never>] = []
@@ -1273,21 +1277,139 @@ final class SyncEngine {
         } onCancel: { progress.cancel() }
     }
 
-    private func startMaintenance(until deadline: Date, progress: Foundation.Progress) {
+    var canClearReviewEvidence: Bool {
+        phase == .idle && archiveReady && protectedDataAvailable && !exporting &&
+            !maintainingStorage && !clearingReviewEvidence &&
+            (summary.unverifiedFiles + summary.conflictFiles + summary.quarantinedFiles > 0)
+    }
+
+    func inspectReviewEvidence() async -> KeeperArchive.ReviewEvidenceSummary {
+        guard let library else {
+            return KeeperArchive.ReviewEvidenceSummary(
+                unverifiedCount: 0, conflictCount: 0, quarantineCount: 0,
+                pendingCount: 0, sampledUnverified: 0, groups: []
+            )
+        }
+        return await withCheckedContinuation { waiter in
+            work.submit({ library.reviewEvidenceSummary(limit: 250) }) { result in
+                switch result {
+                case .success(let summary): waiter.resume(returning: summary)
+                case .failure:
+                    waiter.resume(returning: KeeperArchive.ReviewEvidenceSummary(
+                        unverifiedCount: 0, conflictCount: 0, quarantineCount: 0,
+                        pendingCount: 0, sampledUnverified: 0, groups: []
+                    ))
+                }
+            }
+        }
+    }
+
+    func clearReviewEvidence() {
+        guard canClearReviewEvidence, let library else { return }
+        clearingReviewEvidence = true
+        reviewEvidenceMessage = nil
+        work.submit({ try library.clearReviewEvidence() }) { [weak self] result in
+            guard let self else { return }
+            self.clearingReviewEvidence = false
+            switch result {
+            case .success(let removed):
+                self.reviewEvidenceMessage = removed > 0
+                    ? "Cleared \(removed.formatted()) review file(s). Verified recordings are untouched."
+                    : "No review files to clear."
+                self.storageRevision += 1
+                library.notifyConsumers()
+                self.refreshSummary()
+            case .failure(let error):
+                self.reviewEvidenceMessage = "Could not clear review files: \(error.localizedDescription)"
+            }
+        }
+    }
+
+    var canRunStorageMaintenanceNow: Bool {
+        canMaintainStorage && archiveReady && !maintainingStorage && storage != nil
+    }
+
+    func runStorageMaintenanceNow() {
+        guard canRunStorageMaintenanceNow else { return }
+        maintenanceProblem = nil
+        maintenanceMessage = nil
+        startMaintenance(until: Date(timeIntervalSinceNow: 600), progress: Foundation.Progress(totalUnitCount: 1), userInitiated: true)
+    }
+
+    func cancelStorageMaintenance() {
+        maintenanceProgress?.cancel()
+    }
+
+    #if os(iOS)
+    @discardableResult
+    func chooseCloudFolder(_ url: URL) throws -> String {
+        let support = library?.root.deletingLastPathComponent() ?? store.directory
+        let name = try ICloudRecordingStore.saveFolderBookmark(for: url, in: support)
+        maintenanceProblem = nil
+        maintenanceMessage = "Cloud folder set to “\(name)”. Tap Offload older recordings now to start moving older audio."
+        storageRevision += 1
+        library?.notifyConsumers()
+        return name
+    }
+
+    func clearCloudFolder() {
+        let support = library?.root.deletingLastPathComponent() ?? store.directory
+        ICloudRecordingStore.clearFolderBookmark(in: support)
+        maintenanceProblem = nil
+        maintenanceMessage = "Stopped using the custom cloud folder. New recordings stay on this iPhone."
+        storageRevision += 1
+        library?.notifyConsumers()
+    }
+    #endif
+
+    private func startMaintenance(until deadline: Date, progress: Foundation.Progress, userInitiated: Bool = false) {
         guard let storage, let library else { return }
         maintenanceDue = false
         maintenanceProgress = progress
+        if userInitiated {
+            maintenanceOutcome = KeeperMaintenanceOutcome(checked: 0, total: summary.pages, offloaded: 0, awaitingUpload: 0)
+        }
         // Publish the committed sync and its maintenance in a single consumer update.
         archiveChanged = false
+        let throttle = ExportCancellation()
         work.submit({
-            try storage.runMaintenance(deadline: deadline, shouldContinue: { !progress.isCancelled })
+            try storage.runMaintenance(
+                deadline: deadline,
+                shouldContinue: { !progress.isCancelled },
+                onProgress: { [weak self] outcome in
+                    guard userInitiated,
+                          throttle.shouldPublish(stage: "offload", completed: outcome.checked, total: outcome.total) else { return }
+                    DispatchQueue.main.async {
+                        guard let self, self.maintainingStorage else { return }
+                        self.maintenanceOutcome = outcome
+                    }
+                }
+            )
         }) { result in
             self.maintenanceProgress = nil
+            self.maintenanceOutcome = nil
             let success: Bool
             switch result {
-            case .success:
+            case .success(let outcome):
                 success = !progress.isCancelled
                 self.maintenanceProblem = nil
+                if userInitiated {
+                    if progress.isCancelled {
+                        self.maintenanceMessage = outcome.offloaded > 0
+                            ? "Stopped after offloading \(outcome.offloaded.formatted()) pages to cloud."
+                            : "Offload stopped."
+                    } else if outcome.offloaded > 0 && outcome.awaitingUpload > 0 {
+                        self.maintenanceMessage = "Offloaded \(outcome.offloaded.formatted()) pages and staged \(outcome.awaitingUpload.formatted()) more for iCloud upload. Tap again once iCloud finishes uploading to free their iPhone space."
+                    } else if outcome.offloaded > 0 {
+                        self.maintenanceMessage = "Offloaded \(outcome.offloaded.formatted()) pages to cloud."
+                    } else if outcome.awaitingUpload > 0 {
+                        self.maintenanceMessage = "Staged \(outcome.awaitingUpload.formatted()) pages for iCloud Drive upload. Once iCloud finishes uploading, tap Offload older recordings now again to free their iPhone space."
+                    } else if self.summary.hasEvidence {
+                        self.maintenanceMessage = "Offload paused while files wait in Archive › Needs review. Clear reviewed files first, then retry."
+                    } else {
+                        self.maintenanceMessage = "No recordings older than your retention window needed offloading."
+                    }
+                }
             case .failure(let error):
                 success = false
                 self.maintenanceProblem = error.localizedDescription

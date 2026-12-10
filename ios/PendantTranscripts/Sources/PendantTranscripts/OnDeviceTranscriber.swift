@@ -14,7 +14,16 @@ public struct OnDeviceTranscriber: Transcriber {
     /// The background queue checks installed assets and existing permission before exporting audio.
     public static func automaticQueue(store: TranscriptStore, locale: Locale = .current) -> AutoTranscriptionQueue {
         let engine = Self(locale: locale, mayRequestAuthorization: false)
-        return AutoTranscriptionQueue(store: store, transcriber: engine) {
+        return AutoTranscriptionQueue(
+            store: store,
+            transcriber: engine,
+            minimumDuration: {
+                let raw = UserDefaults.standard.object(forKey: AutoTranscriptionQueue.minimumDurationKey)
+                if let value = raw as? Double { return max(0, value) }
+                if let value = raw as? Int { return max(0, Double(value)) }
+                return 3
+            }
+        ) {
             if #available(iOS 26, macOS 26, *),
                case .installed = await SpeechAssetInstaller(locale: locale).status() { return nil }
             guard engine.fallbackAvailable else {
