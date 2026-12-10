@@ -650,10 +650,7 @@ final class FormatAndSafetyTests: XCTestCase {
                                                    "SwiftUI", "UIKit", "PendantCore", "PendantAudio", "PendantAudioUI",
                                                    "PendantTranscripts", "PendantTranscriptsUI", "PendantModels",
                                                    // Hand-offs and Shortcuts (keeper-ai-design.md 2b); no network code, by its own boundary test.
-                                                   "PendantAssistant",
-                                                   // POSIX file I/O for the fast archive export (KeeperArchive.swift), as PendantCore
-                                                   // already allows; network linkage is still checked on the built app.
-                                                   "Dispatch", "Darwin", "Glibc"], probe: false, keeper: true)
+                                                   "PendantAssistant"], probe: false, keeper: true)
         let manifest = try String(contentsOf: packageRoot.appendingPathComponent("Package.swift"), encoding: .utf8)
         XCTAssertFalse(manifest.contains(".package("))
         let command = try String(contentsOf: sources.appendingPathComponent("PendantCore/CommandPolicy.swift"), encoding: .utf8)
@@ -734,6 +731,16 @@ final class FormatAndSafetyTests: XCTestCase {
             var permitted = imports
             if keeperFile == "KeeperAutomation.swift" { permitted += ["BackgroundTasks", "UserNotifications"] }
             if keeperFile == "StorageFreeingDecoder.swift" { permitted += ["AudioToolbox", "AVFoundation"] }
+            // The fast archive export uses POSIX file I/O (open/read/write/readdir) in this one file only.
+            // Darwin and Glibc also expose BSD sockets and resolver calls, so none may appear here.
+            if keeperFile == "KeeperArchive.swift" {
+                permitted += ["Dispatch", "Darwin", "Glibc"]
+                for call in ["socket(", "connect(", "connectx(", "bind(", "listen(", "accept(", "send(", "sendto(",
+                             "sendmsg(", "recv(", "recvfrom(", "recvmsg(", "gethostby", "getaddrinfo",
+                             "getnameinfo", "res_", "dns_"] {
+                    XCTAssertFalse(source.contains(call), "\(file.path): \(call)")
+                }
+            }
             // The AI networking module (rule 4, keeper-ai-design.md §4.1) is reached from one file only.
             if keeperFile == "AIServices.swift" { permitted.append("PendantModelsTransport") }
             // The Shortcuts actions (keeper-ai-design.md §2.2) are the only App Intents.
