@@ -242,11 +242,21 @@ func aRealFullDiskNeverLosesWordsMainKeeps(_ operation: StoreOperation) async th
     var mainLostWords = false
     for slack in [0, 2_048, 4_096, 8_192, 16_384, 32_768, 65_536, 131_072, 262_144] {
         let label: Comment = "\(operation.rawValue) with \(slack) bytes free"
+        /// Names the phase that throws, with the volume's free space.
+        func phase<T>(_ name: String, _ body: () async throws -> T) async throws -> T {
+            do {
+                return try await body()
+            } catch {
+                let free = (try? volume.resourceValues(forKeys: [.volumeAvailableCapacityKey]).volumeAvailableCapacity) ?? nil
+                Issue.record("\(label), \(name) threw with \(free.map { String($0) } ?? "?") bytes free: \(error)")
+                throw error
+            }
+        }
 
         let mainLibrary = volume.appending(path: "main-\(operation.rawValue)-\(slack)", directoryHint: .isDirectory)
         defer { try? FileManager.default.removeItem(at: mainLibrary) }
-        try seedMainReference(mainLibrary)
-        var filler = try fillVolume(volume, leaving: slack)
+        try await phase("main seed") { try seedMainReference(mainLibrary) }
+        var filler = try await phase("main fill") { try fillVolume(volume, leaving: slack) }
         try? performOnMain(operation, on: MainReferenceStore(directory: mainLibrary, timeZone: .gmt))
         try FileManager.default.removeItem(at: filler)
         let mainAfter = try MainReferenceStore(directory: mainLibrary, timeZone: .gmt)
@@ -258,22 +268,24 @@ func aRealFullDiskNeverLosesWordsMainKeeps(_ operation: StoreOperation) async th
 
         let library = volume.appending(path: "redo-\(operation.rawValue)-\(slack)", directoryHint: .isDirectory)
         defer { try? FileManager.default.removeItem(at: library) }
-        try await seedLibrary(library)
-        filler = try fillVolume(volume, leaving: slack)
+        try await phase("seed") { try await seedLibrary(library) }
+        filler = try await phase("fill") { try fillVolume(volume, leaving: slack) }
         let store = try TranscriptStore(directory: library, timeZone: .gmt)
         var succeeded = true
         do { try await performOperation(operation, on: store) } catch { succeeded = false }
         // While the disk is still full, search finds every committed word.
-        try await expectCommittedWords(operation, in: store, succeeded: false, label)
+        try await phase("search while full") { try await expectCommittedWords(operation, in: store, succeeded: false, label) }
         try FileManager.default.removeItem(at: filler)
         try expectOnlyStoreFiles(in: library, label)
         let relaunched = try TranscriptStore(directory: library, timeZone: .gmt)
         var redoFound: Set<String> = []
-        for phrase in baselinePhrases {
-            if try await isFound(phrase, in: relaunched) { redoFound.insert(phrase) }
+        try await phase("search after relaunch") {
+            for phrase in baselinePhrases {
+                if try await isFound(phrase, in: relaunched) { redoFound.insert(phrase) }
+            }
         }
         #expect(mainFound.isSubset(of: redoFound), "\(label): main found \(mainFound), the redo found \(redoFound)")
-        try await expectRecovered(operation, at: library, succeeded: succeeded, label)
+        try await phase("recovery") { try await expectRecovered(operation, at: library, succeeded: succeeded, label) }
     }
     // `main` drops the words that exist only in its index whenever it rebuilds.
     if operation == .rebuild { #expect(mainLostWords) }
