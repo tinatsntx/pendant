@@ -1,5 +1,11 @@
 import Foundation
+import Dispatch
 import PendantCore
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#endif
 
 /// A consumer is told after a sync changes the archive or when it becomes readable again.
 /// Consumers use the existing open archive for reads. Only the sync engine writes.
@@ -44,7 +50,7 @@ enum IngestResult: Equatable {
 }
 
 enum KeeperArchiveError: LocalizedError, Equatable {
-    case unavailable(String), notIndexed, emptyArchive, damagedPage(String)
+    case unavailable(String), notIndexed, emptyArchive, damagedPage(String), exportCancelled
     case unreadablePrimary(UInt32, String)
 
     var errorDescription: String? {
@@ -53,6 +59,7 @@ enum KeeperArchiveError: LocalizedError, Equatable {
         case .notIndexed: "Unlock the iPhone so \(KeeperAppName.display) can open its archive."
         case .emptyArchive: "The archive has no pages to export yet."
         case .damagedPage(let path): "An archived page failed its hash check: \(path). Nothing was exported."
+        case .exportCancelled: "Export cancelled."
         case let .unreadablePrimary(index, reason): "The primary copy of page \(index) could not be verified (\(reason))."
         }
     }
@@ -792,30 +799,267 @@ public final class KeeperArchive: @unchecked Sendable {
         try DurableReplacement.write(bytes, to: receipt, protection: policy.journalProtection)
     }
 
-    private func rawFiles() throws -> Set<String> {
+    #if canImport(Darwin)
+    private typealias DirStream = UnsafeMutablePointer<DIR>
+    #else
+    private typealias DirStream = OpaquePointer
+    #endif
+
+    private static func direntNamePointer(_ entry: UnsafeMutablePointer<dirent>) -> UnsafePointer<CChar> {
+        UnsafeRawPointer(entry)
+            .advanced(by: MemoryLayout<dirent>.offset(of: \.d_name)!)
+            .assumingMemoryBound(to: CChar.self)
+    }
+
+    private static func isDotOrDotDot(_ name: UnsafePointer<CChar>) -> Bool {
+        if name[0] == 0x2e {
+            if name[1] == 0 { return true }
+            if name[1] == 0x2e && name[2] == 0 { return true }
+        }
+        return false
+    }
+
+    private static func posixError(_ code: Int32 = errno) -> NSError {
+        NSError(domain: NSPOSIXErrorDomain, code: Int(code))
+    }
+
+    private static func openDirStream(at fullPath: String) throws -> DirStream {
+        let childFD = open(fullPath, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard childFD >= 0 else {
+            let err = errno
+            if err == ENOTDIR || err == ELOOP { throw KeeperArchiveError.damagedPage(fullPath) }
+            throw posixError(err)
+        }
+        guard let stream = fdopendir(childFD) else {
+            let err = errno
+            _ = close(childFD)
+            throw posixError(err)
+        }
+        return stream
+    }
+
+    private func rawFiles(isCancelled: (@Sendable () -> Bool)? = nil) throws -> Set<String> {
+        let rawURL = root.appending(path: "raw")
+        let rawFD = open(rawURL.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        if rawFD < 0 {
+            let err = errno
+            if err == ENOENT { return [] }
+            if err == ENOTDIR || err == ELOOP { throw KeeperArchiveError.damagedPage(rawURL.path) }
+            throw Self.posixError(err)
+        }
+        guard let rawDir = fdopendir(rawFD) else {
+            let err = errno
+            _ = close(rawFD)
+            throw Self.posixError(err)
+        }
+        defer { closedir(rawDir) }
+
         var paths = Set<String>()
-        for day in try contents(root.appending(path: "raw")) {
-            for scope in try contents(day) {
-                for file in try contents(scope) {
-                    try requireRegular(file)
-                    paths.insert("raw/\(day.lastPathComponent)/\(scope.lastPathComponent)/\(file.lastPathComponent)")
+        paths.reserveCapacity(known.count)
+        let rawBase = rawURL.path
+        while true {
+            if isCancelled?() == true { throw KeeperArchiveError.exportCancelled }
+            errno = 0
+            guard let dayEntry = readdir(rawDir) else {
+                if errno != 0 { throw Self.posixError() }
+                break
+            }
+            let dayPtr = Self.direntNamePointer(dayEntry)
+            if Self.isDotOrDotDot(dayPtr) { continue }
+            let dayName = String(cString: dayPtr)
+            let dayPath = rawBase + "/" + dayName
+            let dayDir = try Self.openDirStream(at: dayPath)
+            defer { closedir(dayDir) }
+
+            while true {
+                if isCancelled?() == true { throw KeeperArchiveError.exportCancelled }
+                errno = 0
+                guard let scopeEntry = readdir(dayDir) else {
+                    if errno != 0 { throw Self.posixError() }
+                    break
+                }
+                let scopePtr = Self.direntNamePointer(scopeEntry)
+                if Self.isDotOrDotDot(scopePtr) { continue }
+                let scopeName = String(cString: scopePtr)
+                let scopePath = dayPath + "/" + scopeName
+                let scopeDir = try Self.openDirStream(at: scopePath)
+                defer { closedir(scopeDir) }
+                let scopeFD = dirfd(scopeDir)
+                let prefix = "raw/\(dayName)/\(scopeName)/"
+
+                while true {
+                    errno = 0
+                    guard let fileEntry = readdir(scopeDir) else {
+                        if errno != 0 { throw Self.posixError() }
+                        break
+                    }
+                    let filePtr = Self.direntNamePointer(fileEntry)
+                    if Self.isDotOrDotDot(filePtr) { continue }
+                    var st = stat()
+                    guard fstatat(scopeFD, filePtr, &st, AT_SYMLINK_NOFOLLOW) == 0 else {
+                        throw Self.posixError()
+                    }
+                    let fileName = String(cString: filePtr)
+                    guard (st.st_mode & S_IFMT) == S_IFREG else {
+                        throw KeeperArchiveError.damagedPage(scopePath + "/" + fileName)
+                    }
+                    paths.insert(prefix + fileName)
                 }
             }
         }
         return paths
     }
 
-    private func checkForUnrecoveredWrites() throws {
-        var failure: Error?
-        guard let walk = FileManager.default.enumerator(at: root, includingPropertiesForKeys: nil, errorHandler: { _, error in
-            failure = error
-            return false
-        }) else { throw CoreError.storageFailure }
-        for case let file as URL in walk {
-            if walk.level == 1 && file.lastPathComponent == "recovery" { walk.skipDescendants() }
-            else if file.lastPathComponent.hasPrefix(".pending-") { throw KeeperArchiveError.damagedPage(file.path) }
+    private func checkForUnrecoveredWrites(isCancelled: (@Sendable () -> Bool)? = nil) throws {
+        let rootFD = open(root.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard rootFD >= 0 else { throw Self.posixError() }
+        guard let rootDir = fdopendir(rootFD) else {
+            let err = errno
+            _ = close(rootFD)
+            throw Self.posixError(err)
         }
-        if let failure { throw failure }
+        defer { closedir(rootDir) }
+
+        func scan(_ stream: DirStream, path: String, depth: Int) throws {
+            if isCancelled?() == true { throw KeeperArchiveError.exportCancelled }
+            let fd = dirfd(stream)
+            while true {
+                errno = 0
+                guard let entry = readdir(stream) else {
+                    if errno != 0 { throw Self.posixError() }
+                    break
+                }
+                let namePtr = Self.direntNamePointer(entry)
+                if Self.isDotOrDotDot(namePtr) { continue }
+                if depth == 0 && strcmp(namePtr, "recovery") == 0 { continue }
+                if strncmp(namePtr, ".pending-", 9) == 0 {
+                    throw KeeperArchiveError.damagedPage(path + "/" + String(cString: namePtr))
+                }
+                let dtype = Int32(entry.pointee.d_type)
+                let isDir: Bool
+                if dtype == Int32(DT_DIR) {
+                    isDir = true
+                } else if dtype == Int32(DT_UNKNOWN) {
+                    var st = stat()
+                    guard fstatat(fd, namePtr, &st, AT_SYMLINK_NOFOLLOW) == 0 else {
+                        throw Self.posixError()
+                    }
+                    isDir = (st.st_mode & S_IFMT) == S_IFDIR
+                } else {
+                    isDir = false
+                }
+                if isDir {
+                    let childPath = path + "/" + String(cString: namePtr)
+                    let childFD = open(childPath, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+                    guard childFD >= 0 else {
+                        let err = errno
+                        if err == ELOOP || err == ENOTDIR { continue }
+                        throw Self.posixError(err)
+                    }
+                    guard let childStream = fdopendir(childFD) else {
+                        let err = errno
+                        _ = close(childFD)
+                        throw Self.posixError(err)
+                    }
+                    defer { closedir(childStream) }
+                    try scan(childStream, path: childPath, depth: depth + 1)
+                }
+            }
+        }
+        try scan(rootDir, path: root.path, depth: 0)
+    }
+
+    private static func posixWrite(_ fd: Int32, _ buf: UnsafeRawPointer, _ count: Int) -> Int {
+        #if canImport(Darwin)
+        Darwin.write(fd, buf, count)
+        #else
+        Glibc.write(fd, buf, count)
+        #endif
+    }
+
+    private static func copyVerifiedLocalPage(from sourcePath: String, to targetPath: String, expectedSHA256: String,
+                                              rawPath: String) throws {
+        let srcFD = open(sourcePath, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+        guard srcFD >= 0 else {
+            let err = errno
+            if err == ELOOP { throw KeeperArchiveError.damagedPage(rawPath) }
+            throw posixError(err)
+        }
+        defer { _ = close(srcFD) }
+        var st = stat()
+        guard fstat(srcFD, &st) == 0 else { throw posixError() }
+        guard (st.st_mode & S_IFMT) == S_IFREG, st.st_size >= 0 else {
+            throw KeeperArchiveError.damagedPage(rawPath)
+        }
+        let size = Int(st.st_size)
+        var bytes = Data(count: size)
+        var readTotal = 0
+        try bytes.withUnsafeMutableBytes { rawBuf in
+            guard let base = rawBuf.baseAddress else { return }
+            while readTotal < size {
+                let n = read(srcFD, base.advanced(by: readTotal), size - readTotal)
+                if n > 0 { readTotal += n }
+                else if n == 0 { break }
+                else if errno == EINTR { continue }
+                else { throw posixError() }
+            }
+        }
+        if readTotal != size { bytes.count = readTotal }
+        // Confirm no extra bytes were appended past st_size.
+        var trailing: UInt8 = 0
+        while true {
+            let extra = read(srcFD, &trailing, 1)
+            if extra == 0 { break }
+            if extra > 0 { bytes.append(trailing); continue }
+            if errno == EINTR { continue }
+            throw posixError()
+        }
+        guard Self.hash(bytes) == expectedSHA256 else {
+            throw KeeperArchiveError.damagedPage(rawPath)
+        }
+        let dstFD = open(targetPath, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, mode_t(0o644))
+        guard dstFD >= 0 else { throw posixError() }
+        var writeFailure: Error?
+        bytes.withUnsafeBytes { rawBuf in
+            guard let base = rawBuf.baseAddress else { return }
+            var written = 0
+            while written < bytes.count {
+                let n = Self.posixWrite(dstFD, base.advanced(by: written), bytes.count - written)
+                if n > 0 { written += n }
+                else if n < 0 && errno == EINTR { continue }
+                else { writeFailure = posixError(); return }
+            }
+        }
+        let closeResult = close(dstFD)
+        if let writeFailure { throw writeFailure }
+        if closeResult != 0 { throw posixError() }
+    }
+
+    private final class ExportProgressState: @unchecked Sendable {
+        private let lock = NSLock()
+        private var completed = 0
+        private var firstError: Error?
+
+        func shouldStop(isCancelled: (@Sendable () -> Bool)?) -> Bool {
+            if isCancelled?() == true {
+                record(KeeperArchiveError.exportCancelled)
+                return true
+            }
+            return lock.withLock { firstError != nil }
+        }
+
+        func record(_ error: Error) {
+            lock.withLock { if firstError == nil { firstError = error } }
+        }
+
+        func error() -> Error? { lock.withLock { firstError } }
+
+        func increment() -> Int {
+            lock.withLock {
+                completed += 1
+                return completed
+            }
+        }
     }
 
     // MARK: Export
@@ -834,12 +1078,15 @@ public final class KeeperArchive: @unchecked Sendable {
     /// Documents/Exports/<timestamp>/. The folder appears only after every page re-verifies.
     /// On a PC: `archive_verify.py scan <export> --out <report>` and
     /// `archive_verify.py check-copy <export>/export-manifest.json <export>`.
-    func export(documents: URL, staging: URL, extra: [String: Data] = [:], complete: Bool = false) throws -> URL {
+    func export(documents: URL, staging: URL, extra: [String: Data] = [:], complete: Bool = false,
+                isCancelled: (@Sendable () -> Bool)? = nil,
+                onProgress: (@Sendable (_ completed: Int, _ total: Int, _ stage: String) -> Void)? = nil) throws -> URL {
         guard archive.state == .ready else { throw KeeperArchiveError.unavailable(String(describing: archive.state)) }
         let files = FileManager.default
         let work = staging.appending(path: UUID().uuidString, directoryHint: .isDirectory)
         try files.createDirectory(at: work, withIntermediateDirectories: true)
         defer { try? files.removeItem(at: work) }
+        onProgress?(0, 0, "Checking archive…")
         var listed: [ManifestFile] = []
         var raw: [ManifestFile] = []
         var inCloud: [ManifestFile] = []
@@ -848,24 +1095,106 @@ public final class KeeperArchive: @unchecked Sendable {
         lineEncoder.outputFormatting = [.sortedKeys]
         var entries: [LedgerEntry] = []
         try archive.forEachEntry { entries.append($0) }
-        try checkForUnrecoveredWrites()
-        let localPaths = try rawFiles()
+        if isCancelled?() == true { throw KeeperArchiveError.exportCancelled }
+        try checkForUnrecoveredWrites(isCancelled: isCancelled)
+        let localPaths = try rawFiles(isCancelled: isCancelled)
         guard localPaths.isSubset(of: Set(entries.map(\.rawPath))) else {
             throw KeeperArchiveError.damagedPage("unaccounted raw files")
         }
         entries.sort { ($0.rawPath, $0.index) < ($1.rawPath, $1.index) }
+
+        var localToCopy: [LedgerEntry] = []
+        localToCopy.reserveCapacity(entries.count)
+        var offloaded: [LedgerEntry] = []
+        listed.reserveCapacity(entries.count + 32)
+        raw.reserveCapacity(entries.count)
+        ledgerLines.reserveCapacity(entries.count * 220)
+
+        var createdDirs = Set<String>()
         for entry in entries {
             guard entry.rawPath.hasPrefix("raw/"), !entry.rawPath.contains("..") else {
                 throw KeeperArchiveError.damagedPage(entry.rawPath)
             }
             ledgerLines.append(try lineEncoder.encode(entry))
             ledgerLines.append(0x0a)
-            if !localPaths.contains(entry.rawPath) {
-                guard try archive.offloadedPage(entry) != nil else { throw KeeperArchiveError.damagedPage(entry.rawPath) }
-                if !complete {
-                    inCloud.append(.init(path: entry.rawPath, sha256: entry.sha256))
-                    continue
+            if localPaths.contains(entry.rawPath) {
+                localToCopy.append(entry)
+                if let slash = entry.rawPath.lastIndex(of: "/") {
+                    let dirRel = String(entry.rawPath[..<slash])
+                    if createdDirs.insert(dirRel).inserted {
+                        try files.createDirectory(atPath: work.path + "/" + dirRel, withIntermediateDirectories: true)
+                    }
                 }
+            } else {
+                offloaded.append(entry)
+            }
+        }
+
+        let totalPages = localToCopy.count + offloaded.count
+        onProgress?(0, totalPages, "Copying verified pages…")
+
+        if !localToCopy.isEmpty {
+            let rootPath = root.path
+            let workPath = work.path
+            let progressState = ExportProgressState()
+            let entriesSnapshot = localToCopy
+            if entriesSnapshot.count >= 256 {
+                let workerCount = min(4, max(1, ProcessInfo.processInfo.activeProcessorCount))
+                let batchSize = (entriesSnapshot.count + workerCount - 1) / workerCount
+                DispatchQueue.concurrentPerform(iterations: workerCount) { worker in
+                    let start = worker * batchSize
+                    let end = min(entriesSnapshot.count, start + batchSize)
+                    guard start < end else { return }
+                    for i in start..<end {
+                        if (i - start) & 31 == 0, progressState.shouldStop(isCancelled: isCancelled) { return }
+                        let entry = entriesSnapshot[i]
+                        do {
+                            try Self.copyVerifiedLocalPage(
+                                from: rootPath + "/" + entry.rawPath,
+                                to: workPath + "/" + entry.rawPath,
+                                expectedSHA256: entry.sha256,
+                                rawPath: entry.rawPath
+                            )
+                            let done = progressState.increment()
+                            if done & 255 == 0 || done == totalPages {
+                                onProgress?(done, totalPages, "Copying verified pages…")
+                            }
+                        } catch {
+                            progressState.record(error)
+                            return
+                        }
+                    }
+                }
+                if let failure = progressState.error() { throw failure }
+            } else {
+                for (i, entry) in entriesSnapshot.enumerated() {
+                    if i & 31 == 0, isCancelled?() == true { throw KeeperArchiveError.exportCancelled }
+                    try Self.copyVerifiedLocalPage(
+                        from: rootPath + "/" + entry.rawPath,
+                        to: workPath + "/" + entry.rawPath,
+                        expectedSHA256: entry.sha256,
+                        rawPath: entry.rawPath
+                    )
+                    let done = i + 1
+                    if done & 63 == 0 || done == totalPages {
+                        onProgress?(done, totalPages, "Copying verified pages…")
+                    }
+                }
+            }
+            for entry in entriesSnapshot {
+                listed.append(.init(path: entry.rawPath, sha256: entry.sha256))
+                raw.append(.init(path: String(entry.rawPath.dropFirst(4)), sha256: entry.sha256))
+            }
+        }
+
+        var completedCount = localToCopy.count
+        for entry in offloaded {
+            if isCancelled?() == true { throw KeeperArchiveError.exportCancelled }
+            guard try archive.offloadedPage(entry) != nil else { throw KeeperArchiveError.damagedPage(entry.rawPath) }
+            if !complete {
+                inCloud.append(.init(path: entry.rawPath, sha256: entry.sha256))
+                completedCount += 1
+                continue
             }
             let bytes = try archive.verifiedPrimary(entry)
             guard Self.hash(bytes) == entry.sha256 else { throw KeeperArchiveError.damagedPage(entry.rawPath) }
@@ -874,7 +1203,13 @@ public final class KeeperArchive: @unchecked Sendable {
             try bytes.write(to: target, options: .withoutOverwriting)
             listed.append(.init(path: entry.rawPath, sha256: entry.sha256))
             raw.append(.init(path: String(entry.rawPath.dropFirst(4)), sha256: entry.sha256))
+            completedCount += 1
+            if completedCount & 63 == 0 || completedCount == totalPages {
+                onProgress?(completedCount, totalPages, "Copying verified pages…")
+            }
         }
+        if isCancelled?() == true { throw KeeperArchiveError.exportCancelled }
+        onProgress?(totalPages, totalPages, "Checking sync windows & evidence…")
         try write(ledgerLines, "ledger/ledger.jsonl", in: work, listing: &listed)
         for folder in ["recovery/pending", "offload-index/interrupted"] {
             for file in try contents(root.appending(path: folder)) {
@@ -919,8 +1254,10 @@ public final class KeeperArchive: @unchecked Sendable {
         }
         finishSyncWitnesses()
         for window in try contents(root.appending(path: "windows")) {
+            if isCancelled?() == true { throw KeeperArchiveError.exportCancelled }
             guard UUID(uuidString: window.lastPathComponent) != nil else { throw KeeperArchiveError.damagedPage(window.path) }
-            for file in try contents(window) {
+            for (fileIndex, file) in (try contents(window)).enumerated() {
+                if fileIndex & 63 == 0, isCancelled?() == true { throw KeeperArchiveError.exportCancelled }
                 try requireRegular(file)
                 let bytes = try Data(contentsOf: file)
                 if file.lastPathComponent == Self.witnessLogName {
@@ -939,6 +1276,8 @@ public final class KeeperArchive: @unchecked Sendable {
                 try write(bytes, "windows/\(window.lastPathComponent)/\(file.lastPathComponent)", in: work, listing: &listed)
             }
         }
+        if isCancelled?() == true { throw KeeperArchiveError.exportCancelled }
+        onProgress?(totalPages, totalPages, "Writing manifests…")
         let encoder = JSONEncoder.keeper
         let remoteRaw = inCloud.map { ManifestFile(path: String($0.path.dropFirst(4)), sha256: $0.sha256) }
         try write(encoder.encode(Manifest(files: raw.sorted { $0.path < $1.path }, inICloudDrive: remoteRaw.isEmpty ? nil : remoteRaw)), "raw-manifest.json",

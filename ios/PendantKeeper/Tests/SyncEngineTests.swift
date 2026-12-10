@@ -11283,4 +11283,228 @@ final class DownloadsOnRecoveryTests: XCTestCase, @unchecked Sendable {
         XCTAssertTrue(h.engine.storageFreeingNotice?.contains("64 pages remain") == true,
                       h.engine.storageFreeingNotice ?? "")
     }
+
+    @MainActor
+    func testAutoFreeAfterSyncPersistsAndAutomaticallyFreesMultiSessionOpenNewestPages() async throws {
+        var h = try Harness()
+        let root = h.root
+        defer { h.close(); try? FileManager.default.removeItem(at: root) }
+        h.engine.setStorageForeground(true)
+        try h.store.remember(.init(id: device, name: "Real Pendant"))
+        h.engine.reloadJournal()
+        h.engine.refreshSummary()
+
+        XCTAssertFalse(h.engine.autoFreeAfterSync)
+        XCTAssertTrue(h.engine.canToggleAutoFreeAfterSync)
+        h.engine.setAutoFreeAfterSync(true)
+        XCTAssertTrue(h.engine.autoFreeAfterSync)
+
+        // Verify persistence across relaunch.
+        h.close()
+        h = try Harness(root: root)
+        h.engine.setStorageForeground(true)
+        XCTAssertTrue(h.engine.autoFreeAfterSync)
+
+        func makePage(_ index: UInt32, session: UInt32) -> Data {
+            let frame = Data([0xb8]) + Data(repeating: UInt8(index % 200), count: 39)
+            let audioChunk = scalar(1, 0) + message(2, message(4, frame) + scalar(11, 1))
+            let body = scalar(1, 1_700_000_000_000 + UInt64(index) * 1_000) + message(3, audioChunk)
+            return scalar(2, UInt64(session)) + scalar(4, UInt64(index)) + scalar(5, UInt64(index)) + message(6, body)
+        }
+
+        // Real Pendant open-newest window: 1000...1099 stored, 1100 open, status session=52,
+        // pages come from older sessions 50 and 51, plus 1 newly recorded page 1100 during sync.
+        var simOldest: UInt32 = 1000
+        let simNewest: UInt32 = 1100
+        let simTotal: UInt64 = 1000
+        var acks: [UInt32] = []
+        h.radio.storageWriter = { token in
+            try CommandPolicy.ack(token, scope: token.scope, connection: try XCTUnwrap(h.radio.generation), index: UInt32(acks.count + 1)) { _ in
+                acks.append(token.upTo)
+                simOldest = token.upTo + 1
+            }
+        }
+        func openNewestStatus(requestID: UInt32, newest: UInt32 = simNewest) -> Data {
+            let free = simTotal - UInt64(newest - simOldest)
+            return status(oldest: simOldest, newest: newest, request: requestID, free: free, total: simTotal, session: 52)
+        }
+
+        h.engine.syncNow()
+        h.radio.send(.found(device, "Real Pendant"))
+        h.radio.ready()
+        h.radio.send(.payload(openNewestStatus(requestID: h.radio.lastRequest)))
+        XCTAssertEqual(h.engine.phase, .receiving)
+        h.radio.send(.wrote(.startBatch))
+
+        for i in UInt32(1000)...1099 {
+            let s: UInt32 = i < 1050 ? 50 : 51
+            h.radio.send(.payload(notification([makePage(i, session: s)])))
+        }
+        // Sync finishes receiving 100 required pages and requests STOP.
+        XCTAssertEqual(h.engine.phase, .stopping)
+        h.radio.send(.wrote(.stopBatch))
+        let stopReq = h.radio.lastRequest
+        let commandsBeforeAutoFree = h.radio.commands.count
+        h.radio.send(.payload(openNewestStatus(requestID: stopReq)))
+
+        // Auto-free stays on the same open connection in .freeing (does NOT disconnect).
+        func waitGET(after priorCount: Int) async throws -> UInt32 {
+            for _ in 0..<200 {
+                if h.radio.commands.count > priorCount && h.radio.commands.last == .status { return h.radio.lastRequest }
+                await Task.yield()
+            }
+            XCTFail("Expected GET status during post-sync auto-free")
+            return 0
+        }
+        let get1 = try await waitGET(after: commandsBeforeAutoFree)
+        h.radio.send(.statusWritten(get1))
+        h.radio.send(.payload(openNewestStatus(requestID: get1)))
+
+        // 100 pages stored (1000...1099) keeping 64 -> frees 36 pages (1000...1035): 32 probe + 4 remainder.
+        for _ in 0..<200 where acks.count < 1 { await Task.yield() }
+        XCTAssertEqual(acks, [1031])
+        let commandsBeforeGet2 = h.radio.commands.count
+        h.radio.send(.storageFreeWritten)
+        let get2 = try await waitGET(after: commandsBeforeGet2)
+        h.radio.send(.statusWritten(get2))
+        h.radio.send(.payload(openNewestStatus(requestID: get2)))
+
+        for _ in 0..<200 where acks.count < 2 { await Task.yield() }
+        XCTAssertEqual(acks, [1031, 1035])
+        let commandsBeforeGet3 = h.radio.commands.count
+        h.radio.send(.storageFreeWritten)
+        let get3 = try await waitGET(after: commandsBeforeGet3)
+        h.radio.send(.statusWritten(get3))
+        h.radio.send(.payload(openNewestStatus(requestID: get3)))
+
+        for _ in 0..<200 where h.engine.phase != .idle { await Task.yield() }
+        XCTAssertEqual(h.engine.phase, .idle)
+        XCTAssertEqual(simOldest, 1036)
+        XCTAssertTrue(h.engine.storageFreeingNotice?.contains("Auto-freed 36 archived pages") == true,
+                      h.engine.storageFreeingNotice ?? "")
+        XCTAssertTrue(h.engine.storageFreeingNotice?.contains("64 pages remain") == true,
+                      h.engine.storageFreeingNotice ?? "")
+        // Ensure no legacy single-session lock noise was created.
+        XCTAssertFalse(h.engine.storageFreeingNotice?.contains("Run the first storage-free trial again") == true)
+    }
+
+    @MainActor
+    func testAutoFreeAfterSyncSkipsFreeingWhenSyncHasConflict() async throws {
+        let h = try Harness()
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        h.engine.setStorageForeground(true)
+        try h.store.remember(.init(id: device, name: "Real Pendant"))
+        h.engine.reloadJournal()
+        h.engine.refreshSummary()
+        h.engine.setAutoFreeAfterSync(true)
+
+        func makePage(_ index: UInt32, stamp: UInt64 = 1_700_000_000_000) -> Data {
+            let frame = Data([0xb8]) + Data(repeating: UInt8(index % 200), count: 39)
+            let audioChunk = scalar(1, 0) + message(2, message(4, frame) + scalar(11, 1))
+            let body = scalar(1, stamp + UInt64(index) * 1_000) + message(3, audioChunk)
+            return scalar(2, 50) + scalar(4, UInt64(index)) + scalar(5, UInt64(index)) + message(6, body)
+        }
+        // Pre-archive page 1000 with original bytes so delivering differing bytes triggers a conflict.
+        _ = try XCTUnwrap(h.engine.library).ingest(makePage(1000, stamp: 1_700_000_000_000), device: device)
+
+        var acks: [UInt32] = []
+        h.radio.storageWriter = { token in
+            acks.append(token.upTo)
+        }
+        func openNewestStatus(requestID: UInt32) -> Data {
+            status(oldest: 1000, newest: 1080, request: requestID, free: 920, total: 1000, session: 52)
+        }
+
+        h.engine.syncNow()
+        h.radio.send(.found(device, "Real Pendant"))
+        h.radio.ready()
+        h.radio.send(.payload(openNewestStatus(requestID: h.radio.lastRequest)))
+        h.radio.send(.wrote(.startBatch))
+        for i in UInt32(1000)...1079 {
+            let bytes = (i == 1000) ? makePage(1000, stamp: 1_700_000_999_000) : makePage(i)
+            h.radio.send(.payload(notification([bytes])))
+        }
+        XCTAssertEqual(h.engine.phase, .stopping)
+        h.radio.send(.wrote(.stopBatch))
+        h.radio.send(.payload(openNewestStatus(requestID: h.radio.lastRequest)))
+        for _ in 0..<200 where h.engine.phase != .idle { await Task.yield() }
+        XCTAssertEqual(h.engine.phase, .idle)
+        XCTAssertTrue(acks.isEmpty, "auto-free must never ACK pages when a conflict occurred")
+    }
+
+    @MainActor
+    func testFastParallelExportReportsProgressVerifiesHashesAndSupportsCancellation() async throws {
+        let work = BufferedWork()
+        let h = try Harness(work: work)
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        let library = try XCTUnwrap(h.engine.library)
+
+        // Ingest 300 pages to exercise the >= 256 multi-threaded export wave.
+        for i in UInt32(0)..<300 {
+            let frame = Data([0xb8]) + Data(repeating: UInt8(i % 251), count: 39)
+            let audioChunk = scalar(1, 0) + message(2, message(4, frame) + scalar(11, 1))
+            let body = scalar(1, 1_700_000_000_000 + UInt64(i) * 1_000) + message(3, audioChunk)
+            let buf = scalar(2, UInt64(i / 50 + 1)) + scalar(4, UInt64(i)) + scalar(5, UInt64(i)) + message(6, body)
+            _ = try library.ingest(buf, device: device)
+        }
+        h.engine.refreshSummary()
+        work.drain()
+        XCTAssertEqual(h.engine.summary.pages, 300)
+
+        final class ProgressBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var items: [(Int, Int, String)] = []
+            func append(_ item: (Int, Int, String)) { lock.withLock { items.append(item) } }
+            func snapshot() -> [(Int, Int, String)] { lock.withLock { items } }
+        }
+        let staging = h.root.appending(path: "ExportStaging")
+        let progressBox = ProgressBox()
+        let folder = try library.export(
+            documents: h.documents,
+            staging: staging,
+            onProgress: { completed, total, stage in
+                progressBox.append((completed, total, stage))
+            }
+        )
+        let progressEvents = progressBox.snapshot()
+        XCTAssertTrue(progressEvents.contains { $0.0 == 300 && $0.1 == 300 }, "progress must reach 300/300")
+        let manifest = try JSONDecoder().decode(KeeperArchive.Manifest.self,
+                                                from: Data(contentsOf: folder.appending(path: "export-manifest.json")))
+        XCTAssertEqual(manifest.files.filter { $0.path.hasPrefix("raw/") }.count, 300)
+        for file in manifest.files.prefix(20) {
+            XCTAssertEqual(KeeperArchive.hash(try Data(contentsOf: folder.appending(path: file.path))), file.sha256)
+        }
+
+        // Cancellation leaves no export folder or leftover staging directory.
+        let beforeExports = try FileManager.default.contentsOfDirectory(atPath: h.documents.appending(path: "Exports").path).count
+        XCTAssertThrowsError(try library.export(documents: h.documents, staging: staging, isCancelled: { true })) { error in
+            XCTAssertEqual(error as? KeeperArchiveError, .exportCancelled)
+        }
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: h.documents.appending(path: "Exports").path).count, beforeExports)
+        XCTAssertTrue(((try? FileManager.default.contentsOfDirectory(atPath: staging.path)) ?? []).isEmpty)
+
+        // Engine cancelExport() while export is queued cancels cleanly with expected message.
+        work.hold = true
+        h.engine.exportArchive(documents: h.documents)
+        XCTAssertTrue(h.engine.exporting)
+        XCTAssertNotNil(h.engine.exportProgress)
+        h.engine.cancelExport()
+        work.drain()
+        XCTAssertFalse(h.engine.exporting)
+        XCTAssertNil(h.engine.exportProgress)
+        XCTAssertEqual(h.engine.exportMessage, "Export cancelled.")
+
+        // Corrupting a local raw page fails export with .damagedPage and writes no partial export.
+        let firstRaw = try XCTUnwrap(manifest.files.first { $0.path.hasPrefix("raw/") }).path
+        let rawOnDisk = h.archiveRoot.appending(path: firstRaw)
+        try Data("corrupted-bytes".utf8).write(to: rawOnDisk)
+        XCTAssertThrowsError(try library.export(documents: h.documents, staging: staging)) { error in
+            if case .damagedPage(let path) = error as? KeeperArchiveError {
+                XCTAssertEqual(path, firstRaw)
+            } else {
+                XCTFail("Expected damagedPage(\(firstRaw)), got \(error)")
+            }
+        }
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: h.documents.appending(path: "Exports").path).count, beforeExports)
+    }
 }

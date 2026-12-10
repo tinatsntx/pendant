@@ -136,7 +136,11 @@ final class AutoSyncScheduler {
     /// Every status reply correlated with Keeper's request reports storage, including one whose downloads-off
     /// check refused it. Presentation and cadence only: no gate reads this.
     func observe(_ snapshot: TrialStorageSnapshot, at date: Date) {
-        guard let used = Self.used(free: snapshot.freePages, total: snapshot.totalPages) else { return }
+        observeStorage(freePages: snapshot.freePages, totalPages: snapshot.totalPages, at: date)
+    }
+
+    func observeStorage(freePages: UInt64, totalPages: UInt64, at date: Date) {
+        guard let used = Self.used(free: freePages, total: totalPages) else { return }
         var next = state
         next.storageFraction = used
         next.storageObserved = date
