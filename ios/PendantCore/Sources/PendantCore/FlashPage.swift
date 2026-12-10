@@ -361,6 +361,84 @@ public struct FlashPage {
         // UNVERIFIED conservative classifier; never used as evidence that data is plaintext.
         return entropy > 6.5
     }
+
+    /// Privacy-safe structural reason why `FlashPage.trialPage(storageBuffer:)` rejected a page.
+    /// Reports only failure category, protobuf field numbers, wire types, lengths, and Opus TOC bytes
+    /// (first byte only) — never audio payload bytes or decoded text.
+    public static func diagnoseFailure(storageBuffer raw: Data) -> String {
+        func sig(_ fields: [Wire.Field]) -> String {
+            fields.prefix(12).map { "\($0.number):t\($0.type)" }.joined(separator: ",")
+        }
+        guard !raw.isEmpty else { return "emptyPayload" }
+        let fields: [Wire.Field]
+        do { fields = try Wire.fields(raw) }
+        catch {
+            let p = Wire.prefix(raw)
+            return "truncatedEnvelope(bytes=\(raw.count),fields=[\(sig(p.fields))])"
+        }
+        let outerSig = sig(fields)
+        if (try? Self.trialIndex(in: fields, allowImplicitZero: true)) == nil {
+            return "missingOrInvalidIndex(outer=[\(outerSig)])"
+        }
+        if (try? Self.trialIdentifier(2, in: fields)) == nil {
+            return "missingOrInvalidSession(outer=[\(outerSig)])"
+        }
+        guard let pageField = try? Wire.unique(fields, 6), pageField.type == 2 else {
+            return "missingFlashPageField(outer=[\(outerSig)])"
+        }
+        guard let page = pageField.bytes, !page.isEmpty else {
+            return "emptyFlashPageField(outer=[\(outerSig)])"
+        }
+        let result = Wire.prefix(page)
+        if !result.complete {
+            return "truncatedFlashPage(len=\(page.count),fields=[\(sig(result.fields))])"
+        }
+        for field in result.fields where field.number == 3 && field.type == 2 {
+            guard let bytes = field.bytes else { continue }
+            let chunk = Wire.prefix(bytes)
+            if !chunk.complete {
+                return "truncatedChunk(len=\(bytes.count),fields=[\(sig(chunk.fields))])"
+            }
+            for member in chunk.fields where member.number == 2 && member.type == 2 {
+                guard let audio = member.bytes else { continue }
+                let audioFields = Wire.prefix(audio)
+                if !audioFields.complete {
+                    return "truncatedAudioRecord(len=\(audio.count),fields=[\(sig(audioFields.fields))])"
+                }
+                if !audioFields.fields.allSatisfy(Self.hasDeclaredWireType) {
+                    return "invalidAudioWireType(fields=[\(sig(audioFields.fields))])"
+                }
+                let flags = audioFields.fields.filter { $0.number == 8 || $0.number == 9 }
+                if !flags.isEmpty && !Self.areRecordingBoundaryFlags(flags) {
+                    return "invalidBoundaryFlag(fields=[\(sig(audioFields.fields))])"
+                }
+                if !flags.isEmpty && flags.count == audioFields.fields.count { continue }
+                let content = audioFields.fields.filter { $0.number != 8 && $0.number != 9 }
+                let encryptedFields = content.filter { $0.number == 13 }
+                let encryptedRecord = !encryptedFields.isEmpty
+                if encryptedRecord {
+                    if encryptedFields.count != 1 || encryptedFields[0].bytes.map(Self.isEncryptedBytes) != true {
+                        return "invalidEncryptedBytes(fields=[\(sig(content))])"
+                    }
+                }
+                let candidates = content.filter { $0.number == 4 || $0.number == 5 }
+                let salvaged = Self.salvage(Self.salvageSources(content, boundary: !flags.isEmpty), depth: 0)
+                if salvaged.frames.isEmpty && !encryptedRecord
+                    && !Self.carriesNoPacketByDesign(content, boundary: !flags.isEmpty) {
+                    let sizes = candidates.compactMap { $0.bytes?.count }.prefix(4).map(String.init).joined(separator: ",")
+                    let tocs = candidates.compactMap { $0.bytes?.first }.prefix(4).map { String(format: "0x%02x", $0) }.joined(separator: ",")
+                    return "emptyAudioRecordNoPacket(boundary=\(!flags.isEmpty),fields=[\(sig(content))],pktLen=[\(sizes)],toc=[\(tocs)])"
+                }
+                if !candidates.isEmpty && !encryptedRecord && Self.salvage(candidates, depth: 0).frames.isEmpty {
+                    let sizes = candidates.compactMap { $0.bytes?.count }.prefix(4).map(String.init).joined(separator: ",")
+                    let tocs = candidates.compactMap { $0.bytes?.first }.prefix(4).map { String(format: "0x%02x", $0) }.joined(separator: ",")
+                    return "packetFieldFailedSalvage(fields=[\(sig(content))],pktLen=[\(sizes)],toc=[\(tocs)])"
+                }
+            }
+        }
+        let parsed = Self.trialPage(storageBuffer: raw)
+        return "parsed(\(parsed.classification.rawValue),outer=[\(outerSig)])"
+    }
 }
 
 public struct StorageState: Equatable, Sendable {

@@ -100,6 +100,15 @@ struct KeeperStorageUsage: Sendable {
     var cloudBytes = 0
     var available = false
     var phoneBytesIncomplete = false
+    var cloudFolderName: String? = nil
+    var isUserPickedFolder = false
+}
+
+struct KeeperMaintenanceOutcome: Sendable, Equatable {
+    var checked = 0
+    var total = 0
+    var offloaded = 0
+    var awaitingUpload = 0
 }
 
 // Read-only projection of StorageFreeingCoordinator's digest-wrapped journal. The deletion
@@ -166,6 +175,7 @@ private struct DeletionJournalHolds {
 /// check uses the deletion lane's current state; an indeterminate state must throw.
 struct KeeperStorageOffload: Sendable {
     static let retentionKey = "keeper.storage.retentionDays"
+    static let defaultRetentionDays = 7
     private let library: KeeperArchive
     private let store: (any ArchiveCloudStore)?
     private let journalAllowsRemoval: @Sendable (LedgerEntry) throws -> Bool
@@ -179,7 +189,7 @@ struct KeeperStorageOffload: Sendable {
 
     init(library: KeeperArchive) {
         #if os(iOS)
-        let drive: (any ArchiveCloudStore)? = ICloudRecordingStore()
+        let drive: (any ArchiveCloudStore)? = ICloudRecordingStore(support: library.root.deletingLastPathComponent())
         #else
         let drive: (any ArchiveCloudStore)? = nil
         #endif
@@ -191,39 +201,58 @@ struct KeeperStorageOffload: Sendable {
         }
     }
 
-    func runMaintenance(deadline: Date, shouldContinue: () -> Bool = { !Task.isCancelled }) throws {
+    @discardableResult
+    func runMaintenance(deadline: Date, shouldContinue: () -> Bool = { !Task.isCancelled },
+                        onProgress: (@Sendable (KeeperMaintenanceOutcome) -> Void)? = nil) throws -> KeeperMaintenanceOutcome {
         try library.checkReady()
         let support = library.root.deletingLastPathComponent()
         let disk = try FileManager.default.attributesOfFileSystem(forPath: support.path)
         guard let free = disk[.systemFreeSize] as? NSNumber else { throw CoreError.storageFailure }
         try KeeperCacheCleanup(support: support).trim(freeBytes: free.intValue, deadline: deadline, shouldContinue: shouldContinue)
-        guard Date() < deadline, shouldContinue(), store?.available == true else { return }
+        var outcome = KeeperMaintenanceOutcome()
+        guard Date() < deadline, shouldContinue(), store?.available == true else { return outcome }
         let deletion = try DeletionJournalHolds(root: library.root)
-        guard try deletion.permitsRemoval() else { return }
+        guard try deletion.permitsRemoval() else { return outcome }
         // Check the manual M4 journal before starting any cloud transaction.
         switch try library.archive.ackTrialDisposition() {
         case .none, .confirmed: break
-        case .pending, .abandoned: return
+        case .pending, .abandoned: return outcome
         }
         let defaults = UserDefaults.standard
-        let days = defaults.object(forKey: Self.retentionKey) as? Int ?? 30
+        let days = defaults.object(forKey: Self.retentionKey) as? Int ?? Self.defaultRetentionDays
         let entries = library.storageEntries
+        outcome.total = entries.count
+        onProgress?(outcome)
         let cursorKey = "keeper.offload.cursor." + library.root.path
         let cursor = defaults.string(forKey: cursorKey) ?? ""
         let split = entries.firstIndex { $0.rawPath > cursor } ?? entries.endIndex
         // Resume after the last attempted page. A slow upload never starves a later ready document.
         for slice in [entries[split...], entries[..<split]] {
             for entry in slice {
-                guard Date() < deadline, shouldContinue() else { return }
+                guard Date() < deadline, shouldContinue() else { return outcome }
                 try Task.checkCancellation()
                 defer { defaults.set(entry.rawPath, forKey: cursorKey) }
                 // A page whose local copy moved, or may have, changes what an archive scan reads.
                 do {
-                    let outcome = try library.archive.offload(entry, olderThan: days) {
+                    let result = try library.archive.offload(entry, olderThan: days, minimumRetentionDays: 1) {
                         try Date() < deadline && shouldContinue() && journalAllowsRemoval(entry) && deletion.permitsRemoval()
                     }
-                    if outcome != .kept { KeeperArchive.archiveChanged() }
+                    outcome.checked += 1
+                    switch result {
+                    case .offloaded:
+                        outcome.offloaded += 1
+                        KeeperArchive.archiveChanged()
+                    case .awaitingUpload:
+                        outcome.awaitingUpload += 1
+                        KeeperArchive.archiveChanged()
+                    case .kept:
+                        break
+                    }
+                    if outcome.checked & 63 == 0 || result != .kept {
+                        onProgress?(outcome)
+                    }
                 } catch ArchiveOffloadError.downloading {
+                    outcome.checked += 1
                     continue
                 } catch {
                     KeeperArchive.archiveChanged()
@@ -231,14 +260,24 @@ struct KeeperStorageOffload: Sendable {
                 }
             }
         }
+        onProgress?(outcome)
+        return outcome
     }
 
     func usage() throws -> KeeperStorageUsage {
         var usage = KeeperStorageUsage(available: store?.available == true)
+        #if os(iOS)
+        if let drive = store as? ICloudRecordingStore {
+            usage.cloudFolderName = drive.displayFolderName
+            usage.isUserPickedFolder = drive.isUserPickedFolder
+        }
+        #endif
         var entries: [LedgerEntry] = []
         try library.archive.forEachEntry { entries.append($0) }
+        let rootPath = library.root.path
+        let hasOffloadDir = FileManager.default.fileExists(atPath: rootPath + "/offload-index/raw")
         for entry in entries {
-            if let receipt = try library.archive.uploadedCopy(entry) {
+            if hasOffloadDir, let receipt = try library.archive.uploadedCopy(entry) {
                 usage.cloudBytes += receipt.byteCount
                 #if os(iOS)
                 if let drive = store as? ICloudRecordingStore {
@@ -247,10 +286,10 @@ struct KeeperStorageOffload: Sendable {
                 }
                 #endif
             }
-            if try library.archive.offloadedPage(entry) == nil {
-                let size = try library.root.appending(path: entry.rawPath).resourceValues(forKeys: [.fileSizeKey])
-                guard let count = size.fileSize else { throw CoreError.storageFailure }
-                usage.phoneBytes += count
+            if let size = KeeperArchive.regularFileByteSize(atPath: rootPath + "/" + entry.rawPath) {
+                usage.phoneBytes += size
+            } else if try !hasOffloadDir || library.archive.offloadedPage(entry) == nil {
+                throw CoreError.storageFailure
             }
         }
         return usage

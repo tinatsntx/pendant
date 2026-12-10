@@ -78,7 +78,7 @@ public struct RecordingIndex: Sendable {
         }
 
         reporting?(.checkingPages(checked: 0, total: entries.count))
-        let offloadRawPath = pages.root.appending(path: "offload-index/raw").path
+        let hasOffloadDir = FileManager.default.fileExists(atPath: pages.root.appending(path: "offload-index/raw").path)
         let legacyPages = legacy?.pages
         var batchRanges: [(start: Int, end: Int, batch: CacheBatch)] = []
         var cursorStart = entries.startIndex
@@ -100,7 +100,7 @@ public struct RecordingIndex: Sendable {
                     try Task.checkCancellation()
                     let entry = entries[offset]
                     let (outcome, inCloud, cached) = evaluatePage(entry, saved: saved, legacyPages: legacyPages,
-                                                                  cursor: dirCursor, offloadRawPath: offloadRawPath)
+                                                                  cursor: dirCursor, hasOffloadDir: hasOffloadDir)
                     if let cached { verified[entry.rawPath] = cached }
                     grouping.add(entry, result: outcome, inCloud: inCloud)
                     if offset == 0 || (offset + 1).isMultiple(of: 64) || offset + 1 == entries.count {
@@ -111,46 +111,57 @@ public struct RecordingIndex: Sendable {
                 try saveCheckpoint(changes, at: cacheURL)
             }
         } else {
-            // Process multi-batch waves across available cores for large archives while keeping checkpoints
-            // deterministic and cancellation responsive between waves.
+            // Process multi-batch waves across available cores with coarse work chunks so each worker
+            // reuses one DirectoryCursor across many batches (fewer barrier syncs and directory opens)
+            // while keeping checkpoints deterministic and cancellation responsive between waves.
             let workerCount = max(2, min(4, ProcessInfo.processInfo.activeProcessorCount))
+            let batchesPerWave = workerCount * 32
             var waveStart = 0
             var completed = 0
             let allEntries = entries
             while waveStart < batchRanges.count {
                 try Task.checkCancellation()
-                let waveEnd = min(waveStart + workerCount, batchRanges.count)
+                let waveEnd = min(waveStart + batchesPerWave, batchRanges.count)
                 let waveSlice = Array(batchRanges[waveStart..<waveEnd])
                 let results = WaveResults(count: waveSlice.count)
                 let cancelFlag = AtomicFlag()
-                DispatchQueue.concurrentPerform(iterations: waveSlice.count) { slot in
-                    if slot == 0 && Task.isCancelled { cancelFlag.set() }
-                    if cancelFlag.isSet { return }
-                    let range = waveSlice[slot]
+                let activeWorkers = min(workerCount, waveSlice.count)
+                let stride = (waveSlice.count + activeWorkers - 1) / activeWorkers
+                DispatchQueue.concurrentPerform(iterations: activeWorkers) { worker in
                     let dirCursor = self.pages.makeCursor()
-                    let cacheURL = cacheDirectory.appending(path: range.batch.filename)
-                    let saved = self.readCache(at: cacheURL)?.pages ?? [:]
-                    var verified: [String: CachedPage] = [:]
-                    var outcomes: [(PageOutcome, Bool)] = []
-                    outcomes.reserveCapacity(range.end - range.start)
-                    for offset in range.start..<range.end {
-                        if slot == 0 && Task.isCancelled { cancelFlag.set() }
+                    let slotStart = worker * stride
+                    let slotEnd = min(waveSlice.count, slotStart + stride)
+                    guard slotStart < slotEnd else { return }
+                    for slot in slotStart..<slotEnd {
+                        if worker == 0 && Task.isCancelled { cancelFlag.set() }
                         if cancelFlag.isSet { return }
-                        let entry = allEntries[offset]
-                        let (outcome, inCloud, cached) = self.evaluatePage(
-                            entry, saved: saved, legacyPages: legacyPages,
-                            cursor: dirCursor, offloadRawPath: offloadRawPath
-                        )
-                        if let cached { verified[entry.rawPath] = cached }
-                        outcomes.append((outcome, inCloud))
-                    }
-                    if cancelFlag.isSet { return }
-                    let changes = verified.filter { saved[$0.key] != $0.value }
-                    do {
-                        try self.saveCheckpoint(changes, at: cacheURL)
-                        results.store(slot, outcomes: outcomes)
-                    } catch {
-                        results.storeError(slot, error: error)
+                        let range = waveSlice[slot]
+                        let cacheURL = cacheDirectory.appending(path: range.batch.filename)
+                        let saved = self.readCache(at: cacheURL)?.pages ?? [:]
+                        var verified: [String: CachedPage] = [:]
+                        var outcomes: [(PageOutcome, Bool)] = []
+                        outcomes.reserveCapacity(range.end - range.start)
+                        for offset in range.start..<range.end {
+                            if worker == 0 && (offset - range.start) & 31 == 0 && Task.isCancelled { cancelFlag.set() }
+                            if cancelFlag.isSet { return }
+                            let entry = allEntries[offset]
+                            let (outcome, inCloud, cached) = self.evaluatePage(
+                                entry, saved: saved, legacyPages: legacyPages,
+                                cursor: dirCursor, hasOffloadDir: hasOffloadDir
+                            )
+                            if let cached { verified[entry.rawPath] = cached }
+                            outcomes.append((outcome, inCloud))
+                        }
+                        if cancelFlag.isSet { return }
+                        let changes = verified.filter { saved[$0.key] != $0.value }
+                        do {
+                            try self.saveCheckpoint(changes, at: cacheURL)
+                            results.store(slot, outcomes: outcomes)
+                        } catch {
+                            results.storeError(slot, error: error)
+                            cancelFlag.set()
+                            return
+                        }
                     }
                 }
                 try Task.checkCancellation()
@@ -181,7 +192,7 @@ public struct RecordingIndex: Sendable {
 
     private func evaluatePage(_ entry: LedgerEntry, saved: [String: CachedPage], legacyPages: [String: CachedPage]?,
                               cursor: ArchivePages.DirectoryCursor,
-                              offloadRawPath: String) -> (PageOutcome, Bool, CachedPage?) {
+                              hasOffloadDir: Bool) -> (PageOutcome, Bool, CachedPage?) {
         let candidate = saved[entry.rawPath] ?? legacyPages?[entry.rawPath]
         if let candidate, candidate.sha256 == entry.sha256 {
             do {
@@ -189,8 +200,7 @@ public struct RecordingIndex: Sendable {
                     return (candidate.outcome(for: entry), false, candidate)
                 }
             } catch ArchivePages.ReadFailure.unreadablePage {
-                if FileManager.default.fileExists(atPath: offloadRawPath),
-                   let remote = try? source.archive.offloadedPage(entry) {
+                if hasOffloadDir, let remote = try? source.archive.offloadedPage(entry) {
                     return (remote.audioOutcome, true, nil)
                 }
                 return (.issue(.unreadablePage), false, nil)
@@ -203,8 +213,7 @@ public struct RecordingIndex: Sendable {
             let result = CachedPage(sha256: entry.sha256, stamp: stamp, page: page)
             return (result.outcome(for: entry), false, result)
         } catch ArchivePages.ReadFailure.unreadablePage {
-            if FileManager.default.fileExists(atPath: offloadRawPath),
-               let remote = try? source.archive.offloadedPage(entry) {
+            if hasOffloadDir, let remote = try? source.archive.offloadedPage(entry) {
                 return (remote.audioOutcome, true, nil)
             }
             return (.issue(.unreadablePage), false, nil)

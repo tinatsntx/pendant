@@ -296,6 +296,17 @@ enum KeeperDiagnosticReport {
                     lines.append("\(folder): absent")
                 }
             }
+            if let library = engine.library, engine.summary.unverifiedFiles > 0 {
+                let review = library.reviewEvidenceSummary(limit: 120)
+                if !review.groups.isEmpty {
+                    lines.append("")
+                    lines.append("--- Unverified Page Breakdown (sampled \(review.sampledUnverified) of \(review.unverifiedCount), structure only) ---")
+                    for group in review.groups.prefix(15) {
+                        let sampleText = group.sampleIndices.isEmpty ? "" : " [pages: \(group.sampleIndices.map(String.init).joined(separator: ", "))]"
+                        lines.append("  \(group.count)x \(group.reason)\(sampleText)")
+                    }
+                }
+            }
         }
         if !engine.summary.days.isEmpty {
             lines.append("")
