@@ -109,6 +109,26 @@
       isa = PBXBuildFile;
       fileRef = 000000000000000000000C2A;
     };
+    000000000000000000000C40 = {
+      isa = PBXFileReference;
+      lastKnownFileType = sourcecode.swift;
+      path = "PendantLinkStatus.swift";
+      sourceTree = "<group>";
+    };
+    000000000000000000000C41 = {
+      isa = PBXBuildFile;
+      fileRef = 000000000000000000000C40;
+    };
+    000000000000000000000C42 = {
+      isa = PBXFileReference;
+      lastKnownFileType = sourcecode.swift;
+      path = "TodayPullToSync.swift";
+      sourceTree = "<group>";
+    };
+    000000000000000000000C43 = {
+      isa = PBXBuildFile;
+      fileRef = 000000000000000000000C42;
+    };
     000000000000000000000048 = {
       isa = PBXFileReference;
       lastKnownFileType = sourcecode.swift;
@@ -515,6 +535,8 @@
         000000000000000000000C24,
         000000000000000000000C22,
         000000000000000000000C20,
+        000000000000000000000C40,
+        000000000000000000000C42,
         000000000000000000000060,
         00000000000000000000006B,
         00000000000000000000006D,
@@ -620,6 +642,8 @@
         000000000000000000000C25,
         000000000000000000000C23,
         000000000000000000000C21,
+        000000000000000000000C41,
+        000000000000000000000C43,
         000000000000000000000061,
         00000000000000000000006C,
         00000000000000000000006E,
