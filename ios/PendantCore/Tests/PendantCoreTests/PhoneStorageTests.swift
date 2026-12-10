@@ -1018,6 +1018,81 @@ final class PhoneStorageTests: XCTestCase, @unchecked Sendable {
         }
     }
 
+    func testBacklogFreeingAcceptsOpenNewestMultiSessionStatusAndHonors64PageMargin() async throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let archive = try Archive(root: directory.appending(path: "archive"), backupRoot: nil)
+        defer { archive.close() }
+        let s1 = try PageScope(device: "real-pendant", session: 1, epoch: "keeper")
+        let s2 = try PageScope(device: "real-pendant", session: 2, epoch: "keeper")
+        let s3 = try PageScope(device: "real-pendant", session: 3, epoch: "keeper")
+        let conn = UUID()
+
+        // Capture 100 real-style pages across two historical sessions (1000...1049 in session 1, 1050...1099 in session 2),
+        // carrying a telemetry chunk so FlashPage classifies them `.unverified` just like real Pendant pages.
+        func realPage(_ index: UInt32, session: UInt32) -> Data {
+            let frame = Data([0xb8]) + Data(repeating: UInt8(index % 200), count: 39)
+            let audioChunk = Wire.integer(1, 0) + Wire.bytes(2, Wire.bytes(4, frame) + Wire.integer(11, 1))
+            let telemetryChunk = Wire.integer(1, 20) + Wire.bytes(5, Wire.integer(1, 90))
+            let page = Wire.integer(1, 1_700_000_000_000 + UInt64(index) * 1_000)
+                + Wire.bytes(3, audioChunk) + Wire.bytes(3, telemetryChunk)
+            return Wire.integer(2, UInt64(session)) + Wire.integer(4, UInt64(index)) + Wire.integer(5, UInt64(index)) + Wire.bytes(6, page)
+        }
+        for index in UInt32(1000)...1049 {
+            try archive.capture(storageBuffer: realPage(index, session: 1), scope: s1, index: index, day: "2026-12-09")
+        }
+        for index in UInt32(1050)...1099 {
+            try archive.capture(storageBuffer: realPage(index, session: 2), scope: s2, index: index, day: "2026-12-09")
+        }
+
+        // Open-newest status: total 200, free 100 -> 100 occupied slots = newest (1100) - oldest (1000).
+        let storage = Wire.integer(1, 1000) + Wire.integer(2, 1100) + Wire.integer(3, 3)
+            + Wire.integer(4, 100) + Wire.integer(5, 200)
+        let payload = Wire.bytes(5, Wire.bytes(5, storage) + Wire.integer(6, 0)) + Wire.bytes(6, Wire.integer(1, 42))
+        XCTAssertThrowsError(try StorageFreeingStatus(payload: payload, scope: s3, connection: conn, requestID: 42),
+                             "strict status still refuses open-newest")
+        let status = try StorageFreeingStatus(backlogPayload: payload, scope: s3, connection: conn, requestID: 42)
+        XCTAssertEqual(status.storedRange, 1000...1099)
+
+        let plan = try archive.prepareBacklogFreeing(device: "real-pendant", epoch: "keeper",
+                                                     sessionLimit: 3, range: 1000...1035)
+        XCTAssertEqual(plan.eligibleUpTo, 1035)
+        XCTAssertEqual(plan.eligibleCount, 36)
+
+        // Probe 32-page ACK succeeds and encodes exact msg 7 through CommandPolicy.ack; token is revoked afterwards.
+        var encoded: Data?
+        var leaked: AckBoundary.Token?
+        try archive.authorizeBacklogAck(status: status, plan: plan, through: 1031, keepMargin: 64) { token in
+            leaked = token
+            try CommandPolicy.ack(token, scope: s3, connection: conn, index: 1) { bytes in
+                encoded = bytes
+            }
+        }
+        XCTAssertNotNil(encoded)
+        XCTAssertThrowsError(try CommandPolicy.ack(try XCTUnwrap(leaked), scope: s3, connection: conn, index: 2) { _ in })
+
+        // Violating the 64-page safety margin (1099 - 1036 = 63 < 64) is refused even when eligibleUpTo covers 1099.
+        let widePlan = try archive.prepareBacklogFreeing(device: "real-pendant", epoch: "keeper",
+                                                         sessionLimit: 3, range: 1000...1099)
+        XCTAssertEqual(widePlan.eligibleUpTo, 1099)
+        XCTAssertThrowsError(try archive.authorizeBacklogAck(status: status, plan: widePlan, through: 1036, keepMargin: 64) { _ in
+            XCTFail("must not authorize past 64-page margin")
+        })
+
+        // A gap stops eligibleUpTo right before the missing index.
+        let gapped = try archive.prepareBacklogFreeing(device: "real-pendant", epoch: "keeper",
+                                                       sessionLimit: 3, range: 1000...1120)
+        XCTAssertEqual(gapped.eligibleUpTo, 1099)
+
+        // A conflict file blocks backlog freeing fail-closed.
+        try archive.preserveUnverifiedCapture(Data([0xDE, 0xAD]), index: 1000, conflictingReplay: true)
+        XCTAssertThrowsError(try archive.prepareBacklogFreeing(device: "real-pendant", epoch: "keeper",
+                                                               sessionLimit: 3, range: 1000...1035))
+        XCTAssertThrowsError(try archive.authorizeBacklogAck(status: status, plan: widePlan, through: 1031, keepMargin: 64) { _ in
+            XCTFail("must not authorize when conflicts exist")
+        })
+    }
+
     #if os(Linux)
     func testSIGKILLBeforeWriteAfterWriteAndAfterConfirmation() async throws {
         for stage in ["before-write", "after-write", "during-observation", "after-confirm"] {

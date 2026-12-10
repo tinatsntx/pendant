@@ -90,7 +90,8 @@ struct SyncTab: View {
                             Label("Sync now", systemImage: "arrow.down.circle.fill").font(.headline)
                         }
                         .disabled(!engine.canSync)
-                    } else if [.choosing, .finding, .connecting, .checkingStatus, .receiving].contains(engine.phase) {
+                    } else if [.choosing, .finding, .connecting, .checkingStatus, .receiving].contains(engine.phase)
+                                || engine.isFreeingBacklog {
                         Button("Stop", role: .destructive) { engine.cancel() }
                     } else {
                         HStack { ProgressView(); Text("Finishing safely…").foregroundStyle(.secondary) }
@@ -217,8 +218,16 @@ struct ArchiveTab: View {
                 }
                 StorageFreeingSettings(hasPassedTrial: engine.storageTrialPassed, pending: engine.storagePending,
                                        ownerWantsAutomatic: engine.ownerWantsStorageFreeing,
-                                       canStartTrial: engine.canStartStorageTrial, notice: engine.storageFreeingNotice,
-                                       setAutomatic: engine.setAutomaticStorageFreeing, startTrial: engine.startStorageTrial)
+                                       canStartTrial: engine.canStartStorageTrial,
+                                       canFreeBacklog: engine.canFreeArchivedBacklog,
+                                       isFreeingBacklog: engine.isFreeingBacklog,
+                                       backlogFreed: engine.backlogFreeingProgress?.freed,
+                                       backlogTarget: engine.backlogFreeingProgress?.target,
+                                       notice: engine.storageFreeingNotice,
+                                       setAutomatic: engine.setAutomaticStorageFreeing,
+                                       startTrial: engine.startStorageTrial,
+                                       startBacklogFree: engine.freeArchivedPendantStorage,
+                                       stopBacklogFree: engine.cancel)
                 Section("Automatic transcription") {
                     if let store = automation.media?.transcripts {
                         AutoTranscriptionStatusView(store: store)

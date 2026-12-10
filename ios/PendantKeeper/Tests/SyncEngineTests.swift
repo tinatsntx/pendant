@@ -10860,4 +10860,204 @@ final class DownloadsOnRecoveryTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(h.engine.lastOutcome?.replayed, 1)
         XCTAssertEqual(h.engine.lastOutcome?.newPages, 2)
     }
+
+    @MainActor
+    func testLockedColdLaunchDoesNotScheduleTranscriptionUntilUnlockedReady() async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        // Seed an archive on disk first, then reopen cold while locked.
+        let seeded = try Harness(root: root)
+        seeded.close()
+
+        let h = try Harness(root: root, cold: true)
+        defer { h.close() }
+        var scheduled = 0
+        h.engine.onArchiveNeedsScheduling = { _ in scheduled += 1 }
+        h.engine.setProtectedDataAvailable(false)
+        h.engine.launch()
+        XCTAssertEqual(h.engine.summary.state, "paused")
+        XCTAssertEqual(scheduled, 0, "cold locked open must not trigger transcription scheduling while paused")
+
+        h.engine.returnToForeground(protectedDataAvailable: true)
+        XCTAssertEqual(h.engine.summary.state, "ready")
+        XCTAssertEqual(scheduled, 1, "returning to foreground unlocked opens the archive and schedules once")
+    }
+
+    @MainActor
+    func testFreeArchivedBacklogProgressiveChunksWithOpenNewestAndMultiSession() async throws {
+        let h = try Harness()
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        h.engine.setStorageForeground(true)
+
+        // Seed 400 archived pages across two historical sessions (1000...1199 in session 1, 1200...1399 in session 2),
+        // then record the chosen Pendant via a tiny sync of page 1399.
+        let library = try XCTUnwrap(h.engine.library)
+        func realPage(_ index: UInt32, session: UInt32) -> Data {
+            let frame = Data([0xb8]) + Data(repeating: UInt8(index % 200), count: 39)
+            let audioChunk = scalar(1, 0) + message(2, message(4, frame) + scalar(11, 1))
+            let telemetryChunk = scalar(1, 20) + message(5, scalar(1, 90))
+            let body = scalar(1, 1_700_000_000_000 + UInt64(index) * 1_000)
+                + message(3, audioChunk) + message(3, telemetryChunk)
+            return scalar(2, UInt64(session)) + scalar(4, UInt64(index)) + scalar(5, UInt64(index)) + message(6, body)
+        }
+        for i in UInt32(1000)...1199 { _ = try library.ingest(realPage(i, session: 1), device: device) }
+        for i in UInt32(1200)...1399 { _ = try library.ingest(realPage(i, session: 2), device: device) }
+        try h.store.remember(.init(id: device, name: "Real Pendant"))
+        h.engine.reloadJournal()
+        h.engine.refreshSummary()
+        XCTAssertEqual(h.engine.summary.pages, 400)
+        XCTAssertTrue(h.engine.canFreeArchivedBacklog)
+
+        // Simulated Pendant: session 3, open-newest 1400, oldest 1000, total 500, free 100 (400 stored: 1000...1399).
+        var simOldest: UInt32 = 1000
+        let simNewest: UInt32 = 1400
+        let simTotal: UInt64 = 500
+        var acks: [UInt32] = []
+        var delayOnceOnProbe = true
+        var pendingOldestAfterDelay: UInt32?
+
+        h.radio.storageWriter = { token in
+            try CommandPolicy.ack(token, scope: token.scope, connection: try XCTUnwrap(h.radio.generation), index: UInt32(acks.count + 1)) { _ in
+                acks.append(token.upTo)
+                if delayOnceOnProbe {
+                    delayOnceOnProbe = false
+                    pendingOldestAfterDelay = token.upTo + 1
+                } else {
+                    simOldest = token.upTo + 1
+                }
+            }
+        }
+
+        func sendOpenNewestStatus(for requestID: UInt32) {
+            let free = simTotal - UInt64(simNewest - simOldest)
+            h.radio.send(.statusWritten(requestID))
+            h.radio.send(.payload(status(oldest: simOldest, newest: simNewest, request: requestID,
+                                         free: free, total: simTotal, session: 3)))
+        }
+
+        func waitGET(after priorCount: Int) async throws -> UInt32 {
+            for _ in 0..<200 {
+                if h.radio.commands.count > priorCount && h.radio.commands.last == .status {
+                    return h.radio.lastRequest
+                }
+                await Task.yield()
+            }
+            XCTFail("Expected GET status")
+            return 0
+        }
+
+        h.engine.freeArchivedPendantStorage()
+        XCTAssertEqual(h.engine.phase, .finding)
+        h.radio.send(.found(device, "Real Pendant"))
+        h.radio.ready()
+        XCTAssertEqual(h.engine.phase, .freeing)
+
+        // Initial GET status (oldest 1000, open-newest 1400).
+        let req0 = try await waitGET(after: 0)
+        // Benign non-storage telemetry notification during freeing must be ignored cleanly.
+        h.radio.send(.payload(message(7, scalar(1, 99))))
+        sendOpenNewestStatus(for: req0)
+
+        // Chunk 1: 32-page probe (1000...1031).
+        for _ in 0..<200 where acks.count < 1 { await Task.yield() }
+        XCTAssertEqual(acks, [1031])
+        h.radio.send(.storageFreeWritten)
+        // First poll returns unchanged oldest (simulating flash erase delay), second poll advances to 1032.
+        let req1a = try await waitGET(after: Int(req0))
+        sendOpenNewestStatus(for: req1a)
+        for _ in 0..<200 where h.scheduler.live?.seconds != 0.5 { await Task.yield() }
+        XCTAssertEqual(h.scheduler.live?.seconds, 0.5)
+        simOldest = try XCTUnwrap(pendingOldestAfterDelay)
+        h.scheduler.fire()
+        let req1b = try await waitGET(after: Int(req1a))
+        sendOpenNewestStatus(for: req1b)
+
+        // Chunk 2: 256-page chunk (1032...1287).
+        for _ in 0..<200 where acks.count < 2 { await Task.yield() }
+        XCTAssertEqual(acks, [1031, 1287])
+        h.radio.send(.storageFreeWritten)
+        let req2 = try await waitGET(after: Int(req1b))
+        sendOpenNewestStatus(for: req2)
+
+        // Chunk 3: remaining 48 pages (1288...1335), stopping cleanly at 64-page margin (1336...1399 retained).
+        for _ in 0..<200 where acks.count < 3 { await Task.yield() }
+        XCTAssertEqual(acks, [1031, 1287, 1335])
+        h.radio.send(.storageFreeWritten)
+        let req3 = try await waitGET(after: Int(req2))
+        sendOpenNewestStatus(for: req3)
+
+        for _ in 0..<200 where h.engine.phase != .idle { await Task.yield() }
+        XCTAssertEqual(h.engine.phase, .idle)
+        XCTAssertNil(h.engine.backlogFreeingProgress)
+        XCTAssertEqual(acks, [1031, 1287, 1335])
+        XCTAssertTrue(h.engine.storageFreeingNotice?.contains("Freed 336 archived pages") == true,
+                      h.engine.storageFreeingNotice ?? "")
+        XCTAssertTrue(h.engine.diagnostics.bluetoothEvents?.contains { $0.detail.contains("Backlog probe confirmed") } == true)
+    }
+
+    @MainActor
+    func testFreeArchivedBacklogHaltsImmediatelyWhenPendantDoesNotAdvance() async throws {
+        let h = try Harness()
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        h.engine.setStorageForeground(true)
+
+        let library = try XCTUnwrap(h.engine.library)
+        func testPage(_ index: UInt32) -> Data {
+            let frame = Data([0xb8]) + Data(repeating: UInt8(index % 200), count: 39)
+            let audioChunk = scalar(1, 0) + message(2, message(4, frame) + scalar(11, 1))
+            let body = scalar(1, 1_700_000_000_000 + UInt64(index) * 1_000) + message(3, audioChunk)
+            return scalar(2, 1) + scalar(4, UInt64(index)) + scalar(5, UInt64(index)) + message(6, body)
+        }
+        for i in UInt32(1000)...1099 {
+            _ = try library.ingest(testPage(i), device: device)
+        }
+        try h.store.remember(.init(id: device, name: "Real Pendant"))
+        h.engine.reloadJournal()
+        h.engine.refreshSummary()
+
+        var acks: [UInt32] = []
+        h.radio.storageWriter = { token in
+            try CommandPolicy.ack(token, scope: token.scope, connection: try XCTUnwrap(h.radio.generation), index: UInt32(acks.count + 1)) { _ in
+                acks.append(token.upTo)
+            }
+        }
+        func sendStuckStatus(for requestID: UInt32) {
+            h.radio.send(.statusWritten(requestID))
+            h.radio.send(.payload(status(oldest: 1000, newest: 1100, request: requestID, free: 400, total: 500, session: 3)))
+        }
+        func waitGET(after priorCount: Int) async throws -> UInt32 {
+            for _ in 0..<200 {
+                if h.radio.commands.count > priorCount && h.radio.commands.last == .status { return h.radio.lastRequest }
+                await Task.yield()
+            }
+            XCTFail("Expected GET status")
+            return 0
+        }
+
+        h.engine.freeArchivedPendantStorage()
+        h.radio.send(.found(device, "Real Pendant"))
+        h.radio.ready()
+        var lastReq = try await waitGET(after: 0)
+        sendStuckStatus(for: lastReq)
+
+        for _ in 0..<200 where acks.count < 1 { await Task.yield() }
+        XCTAssertEqual(acks, [1031])
+        h.radio.send(.storageFreeWritten)
+
+        // 4 polls all return stuck oldest 1000 -> halts immediately with zero additional ACKs.
+        lastReq = try await waitGET(after: Int(lastReq))
+        sendStuckStatus(for: lastReq)
+        for _ in 0..<3 {
+            for _ in 0..<200 where h.scheduler.live?.seconds != 0.5 { await Task.yield() }
+            XCTAssertEqual(h.scheduler.live?.seconds, 0.5)
+            h.scheduler.fire()
+            lastReq = try await waitGET(after: Int(lastReq))
+            sendStuckStatus(for: lastReq)
+        }
+        for _ in 0..<200 where h.engine.phase != .idle { await Task.yield() }
+        XCTAssertEqual(h.engine.phase, .idle)
+        XCTAssertEqual(acks, [1031], "must not send any follow-up ACK when probe did not advance")
+        XCTAssertTrue(h.engine.storageFreeingNotice?.contains("kept oldest at 1000") == true,
+                      h.engine.storageFreeingNotice ?? "")
+    }
 }

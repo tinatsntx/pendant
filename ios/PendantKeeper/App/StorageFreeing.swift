@@ -61,6 +61,27 @@ final class KeeperFreeing {
                    observe: @MainActor (StorageFreeingStatus) async throws -> StorageFreeingBatch) async throws {
         try await core.reconcile(readStatus: link.readStatus, observeBatch: observe, confirm: { _ in try confirm() })
     }
+
+    nonisolated static func prepareBacklogPlan(archive: Archive, device: String, epoch: String,
+                                               sessionLimit: UInt32, range: ClosedRange<UInt32>) throws -> KeeperBacklogPlan {
+        KeeperBacklogPlan(core: try archive.prepareBacklogFreeing(device: device, epoch: epoch,
+                                                                  sessionLimit: sessionLimit, range: range))
+    }
+
+    static func authorizeBacklogAck(archive: Archive, status: StorageFreeingStatus,
+                                    plan: KeeperBacklogPlan, through: UInt32,
+                                    keepMargin: UInt32 = 64, on link: KeeperFreeingConnection) throws {
+        try archive.authorizeBacklogAck(status: status, plan: plan.core, through: through, keepMargin: keepMargin) { token in
+            try link.write(token)
+        }
+    }
+}
+
+/// Non-SPI handle over `Archive.BacklogFreeingPlan` so `@_spi(KeeperStorageFreeing)` stays confined to `StorageFreeing.swift`.
+struct KeeperBacklogPlan: Sendable {
+    fileprivate let core: Archive.BacklogFreeingPlan
+    var eligibleUpTo: UInt32? { core.eligibleUpTo }
+    var eligibleCount: Int { core.eligibleCount }
 }
 
 /// The general packet allowlist stays closed to operation 7. This overload accepts
@@ -244,6 +265,7 @@ final class KeeperFreeingConnection {
     private let radio: any KeeperRadio
     private let scheduler: any SyncScheduler
     private let timeout: TimeInterval
+    private let allowBacklogStatus: Bool
     private(set) var failure: Error?
     private var timer: (any SyncTimer)?
     private var awaitingWrite = false
@@ -255,12 +277,14 @@ final class KeeperFreeingConnection {
     private var batchWaiter: CheckedContinuation<StorageFreeingBatch, Error>?
     var observing: Bool { batchWaiter != nil }
 
-    init(scope: PageScope, generation: UUID, radio: any KeeperRadio, scheduler: any SyncScheduler, timeout: TimeInterval) {
+    init(scope: PageScope, generation: UUID, radio: any KeeperRadio, scheduler: any SyncScheduler,
+         timeout: TimeInterval, allowBacklogStatus: Bool = false) {
         self.scope = scope
         self.generation = generation
         self.radio = radio
         self.scheduler = scheduler
         self.timeout = timeout
+        self.allowBacklogStatus = allowBacklogStatus
     }
 
     private func armTimeout() {
@@ -323,7 +347,13 @@ final class KeeperFreeingConnection {
         do {
             guard try StorageFreeingStatus.matchesResponse(payload, requestID: request) else { return }
             guard reply == nil else { throw StorageFreeingError.unexpectedStatus }
-            reply = try StorageFreeingStatus(payload: payload, scope: scope, connection: generation, requestID: request)
+            if allowBacklogStatus {
+                let state = try StorageState(payload: payload)
+                let liveScope = try PageScope(device: scope.device, session: state.session, epoch: scope.epoch)
+                reply = try StorageFreeingStatus(backlogPayload: payload, scope: liveScope, connection: generation, requestID: request)
+            } else {
+                reply = try StorageFreeingStatus(payload: payload, scope: scope, connection: generation, requestID: request)
+            }
             completeStatus()
         } catch {
             invalidate(StorageFreeingError.unexpectedStatus)

@@ -56,6 +56,52 @@ public struct StorageFreeingStatus: Sendable {
         self.requestID = requestID
     }
 
+    /// Correlated OFF status for real-Pendant archived-backlog freeing. Accepts both open-newest
+    /// (`total - free == newest - oldest`) and closed-newest (`total - free == newest - oldest + 1`)
+    /// slot counts, matching `SyncWindow.newestIsOpen`.
+    public init(backlogPayload payload: Data, scope: PageScope, connection: UUID, requestID: UInt32) throws {
+        received = .now
+        guard (try? TrialStorageSnapshot.confirmsBatchStopped(payload, requestID: requestID)) == true,
+              let parsed = try? StorageState(payload: payload) else {
+            throw StorageFreeingError.unexpectedStatus
+        }
+        state = parsed
+        guard scope.session == state.session,
+              state.oldest <= state.newest, state.newest <= UInt32(Int32.max),
+              state.totalPages <= UInt64(UInt32.max), state.freePages <= state.totalPages else {
+            throw StorageFreeingError.unexpectedStatus
+        }
+        let occupied = state.totalPages - state.freePages
+        let span = UInt64(state.newest - state.oldest)
+        guard occupied == span || occupied == span + 1 else {
+            throw StorageFreeingError.unexpectedStatus
+        }
+        self.scope = scope
+        self.connection = connection
+        self.requestID = requestID
+    }
+
+    /// Closed index range of complete stored pages (excluding an open `newest` page being written).
+    public var storedRange: ClosedRange<UInt32>? {
+        guard state.oldest <= state.newest, state.freePages <= state.totalPages else { return nil }
+        let occupied = state.totalPages - state.freePages
+        guard occupied > 0 else { return nil }
+        let span = UInt64(state.newest - state.oldest)
+        if occupied == span {
+            guard state.newest > state.oldest else { return nil }
+            return state.oldest...(state.newest - 1)
+        }
+        if occupied == span + 1 {
+            return state.oldest...state.newest
+        }
+        return nil
+    }
+
+    /// True if more than `duration` has elapsed since this status arrived from the radio.
+    public func isOlderThan(_ duration: Duration) -> Bool {
+        received.duration(to: .now) >= duration
+    }
+
     /// Identify the response separately from validating its complete OFF status.
     /// pendant-cli@5e0eace94042096a74944861cc4d60060cd3aa8f proto/server.proto:117-130,148-151.
     public static func matchesResponse(_ payload: Data, requestID: UInt32) throws -> Bool {

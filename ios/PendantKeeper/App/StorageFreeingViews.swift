@@ -8,13 +8,44 @@ struct StorageFreeingSettings: View {
     /// Bind the saved owner preference even while an operation is pending.
     let ownerWantsAutomatic: Bool
     let canStartTrial: Bool
+    let canFreeBacklog: Bool
+    let isFreeingBacklog: Bool
+    let backlogFreed: Int?
+    let backlogTarget: Int?
     let notice: String?
     let setAutomatic: (Bool) -> Void
     let startTrial: () -> Void
+    let startBacklogFree: () -> Void
+    let stopBacklogFree: () -> Void
     @State private var confirming = false
+    @State private var confirmingBacklog = false
 
     var body: some View {
         Section("Pendant storage") {
+            if let freed = backlogFreed, let target = backlogTarget {
+                VStack(alignment: .leading, spacing: 6) {
+                    ProgressView(value: Double(min(freed, max(1, target))), total: Double(max(1, target)))
+                    Text("Freeing archived pages: \(freed.formatted()) of \(target.formatted())")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+                Button("Stop freeing", role: .destructive, action: stopBacklogFree)
+            } else if isFreeingBacklog {
+                HStack {
+                    ProgressView()
+                    Text("Preparing to free archived pages…")
+                        .foregroundStyle(.secondary)
+                }
+                Button("Stop freeing", role: .destructive, action: stopBacklogFree)
+            } else {
+                Button("Free archived pages on Pendant") { confirmingBacklog = true }
+                    .disabled(!canFreeBacklog)
+                    .confirmationDialog("Free archived pages on Pendant?", isPresented: $confirmingBacklog) {
+                        Button("Free archived pages", role: .destructive, action: startBacklogFree)
+                    } message: {
+                        Text("Deletes pages on your Pendant that are already saved in this iPhone’s archive, keeping the newest 64 pages on the Pendant. Starts with a 32-page check before clearing the rest.")
+                    }
+            }
             Toggle("Automatic storage freeing", isOn: Binding(get: { hasPassedTrial && ownerWantsAutomatic }, set: setAutomatic))
                 .disabled(!hasPassedTrial || (pending && !ownerWantsAutomatic))
             if pending && !hasPassedTrial && ownerWantsAutomatic {

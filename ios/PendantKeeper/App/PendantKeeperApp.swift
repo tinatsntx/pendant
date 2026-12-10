@@ -44,7 +44,10 @@ private struct KeeperRootView: View {
             engine.setStorageForeground(active)
             delegate.setLibraryWorkActive(libraryWorkActive)
             delegate.setEngineKeepAwake(engine.shouldKeepScreenAwake, resetTimer: active)
-            if active { engine.automation?.setReminderForeground(true) }
+            if active {
+                engine.automation?.setReminderForeground(true)
+                engine.returnToForeground(protectedDataAvailable: UIApplication.shared.isProtectedDataAvailable)
+            }
         }
         .alert("Pendant storage", isPresented: Binding(
             get: { scenePhase == .active && engine.storageFreeingAlert != nil },

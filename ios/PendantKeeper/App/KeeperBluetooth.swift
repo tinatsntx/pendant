@@ -347,7 +347,8 @@ final class KeeperBluetooth: NSObject, KeeperRadio, @preconcurrency CBCentralMan
                 liveScope = nil
                 if let storage = try? StorageState(payload: message),
                    let scope = try? PageScope(device: p.identifier.uuidString, session: storage.session, epoch: KeeperArchive.epoch),
-                   (try? StorageFreeingStatus(payload: message, scope: scope, connection: generation, requestID: id)) != nil {
+                   ((try? StorageFreeingStatus(payload: message, scope: scope, connection: generation, requestID: id)) != nil
+                    || (try? StorageFreeingStatus(backlogPayload: message, scope: scope, connection: generation, requestID: id)) != nil) {
                     liveScope = scope
                 }
             }

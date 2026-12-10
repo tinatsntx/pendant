@@ -1473,4 +1473,112 @@ extension Archive {
         defer { token.revoke() }
         try write(token)
     }
+
+    /// Contiguous archived prefix computed once from the local ledger for real-Pendant backlog freeing.
+    @_spi(KeeperStorageFreeing)
+    public struct BacklogFreeingPlan: Sendable {
+        public let device: String
+        public let epoch: String
+        public let sessionLimit: UInt32
+        public let firstIndex: UInt32
+        public let eligibleUpTo: UInt32?
+        fileprivate let entries: [UInt32: LedgerEntry]
+
+        public var eligibleCount: Int {
+            guard let eligibleUpTo, eligibleUpTo >= firstIndex else { return 0 }
+            return Int(UInt64(eligibleUpTo) - UInt64(firstIndex) + 1)
+        }
+    }
+
+    private func requireBacklogArchiveHealthy() throws {
+        guard !closed, dataAvailable, currentState == .ready, writer != nil, ledger != nil,
+              try !LocalFiles.exists(faultURL), try ackTrialDisposition() != .pending else {
+            throw StorageFreeingError.unavailable
+        }
+        for folder in [conflicts, quarantine] {
+            if try LocalFiles.exists(folder),
+               try !FileManager.default.contentsOfDirectory(atPath: folder.path).isEmpty {
+                throw StorageFreeingError.evidence
+            }
+        }
+    }
+
+    /// Scans the local ledger once to find the contiguous verified prefix starting at `range.lowerBound`
+    /// that is already archived on this iPhone for `(device, epoch)` at sessions `<= sessionLimit`.
+    @_spi(KeeperStorageFreeing)
+    public func prepareBacklogFreeing(device: String, epoch: String, sessionLimit: UInt32,
+                                      range: ClosedRange<UInt32>) throws -> BacklogFreeingPlan {
+        lock.lock()
+        defer { lock.unlock() }
+        try requireBacklogArchiveHealthy()
+        guard let ledger else { throw StorageFreeingError.unavailable }
+        var candidates: [UInt32: LedgerEntry] = [:]
+        try ledger.forEachEntry { entry in
+            guard entry.scope.device == device, entry.scope.epoch == epoch,
+                  entry.scope.session <= sessionLimit, range.contains(entry.index),
+                  entry.verified, entry.classification != .malformed else { return }
+            if let existing = candidates[entry.index] {
+                if entry.scope.session >= existing.scope.session { candidates[entry.index] = entry }
+            } else {
+                candidates[entry.index] = entry
+            }
+        }
+        var eligible: [UInt32: LedgerEntry] = [:]
+        var cursor = range.lowerBound
+        var highest: UInt32?
+        while true {
+            guard let entry = candidates[cursor] else { break }
+            eligible[cursor] = entry
+            highest = cursor
+            if cursor == range.upperBound { break }
+            cursor += 1
+        }
+        return BacklogFreeingPlan(device: device, epoch: epoch, sessionLimit: sessionLimit,
+                                  firstIndex: range.lowerBound, eligibleUpTo: highest, entries: eligible)
+    }
+
+    /// Verifies that every page in `stored.lowerBound...through` has a verified ledger lookup and
+    /// archived copy on this iPhone (or offload receipt) while keeping `keepMargin` newest stored pages,
+    /// then mints a single-use scoped `AckBoundary.Token` and synchronously submits it under the writer lock.
+    @_spi(KeeperStorageFreeing)
+    public func authorizeBacklogAck(status: StorageFreeingStatus, plan: BacklogFreeingPlan,
+                                    through: UInt32, keepMargin: UInt32 = 64,
+                                    write: (AckBoundary.Token) throws -> Void) throws {
+        lock.lock()
+        defer { lock.unlock() }
+        try requireBacklogArchiveHealthy()
+        guard let ledger else { throw StorageFreeingError.unavailable }
+        try status.requireFresh(since: status.received)
+        guard let stored = status.storedRange,
+              status.scope.device == plan.device, status.scope.epoch == plan.epoch,
+              through >= stored.lowerBound, through <= stored.upperBound,
+              stored.upperBound - through >= keepMargin,
+              let eligibleUpTo = plan.eligibleUpTo, through <= eligibleUpTo else {
+            throw StorageFreeingError.changedWindow
+        }
+        let grant = AckBoundary.Grant(connection: status.connection,
+                                      expires: status.received.advanced(by: AckPlanner.statusLifetime))
+        let boundary = try AckBoundary.evaluate(scope: status.scope, oldest: stored.lowerBound, newest: through,
+                                                checkpoint: nil, issueToken: true, grant: grant) { index in
+            guard let entry = plan.entries[index],
+                  entry.scope.device == status.scope.device,
+                  entry.scope.epoch == status.scope.epoch,
+                  entry.scope.session <= status.scope.session,
+                  entry.verified, entry.classification != .malformed else {
+                throw StorageFreeingError.missingPage(index)
+            }
+            guard try ledger.hasLookup(entry.scope, entry.index) else {
+                throw StorageFreeingError.missingPage(index)
+            }
+            let primary = try rawURL(entry.rawPath, in: root, scope: entry.scope, index: entry.index)
+            if try !LocalFiles.exists(primary), try uploadedReceipt(entry) == nil {
+                throw StorageFreeingError.missingPage(index)
+            }
+            return nil
+        }
+        try status.requireFresh(since: status.received)
+        guard let token = boundary.token, token.upTo == through else { throw StorageFreeingError.noLongerEligible }
+        defer { token.revoke() }
+        try write(token)
+    }
 }

@@ -48,7 +48,12 @@ final class SyncEngine {
         case stoppingInterrupted, disconnecting, freeing
     }
 
-    enum Purpose: Equatable { case sync, cleanup(thenSync: Bool), freshStatus, reconcile }
+    enum Purpose: Equatable { case sync, cleanup(thenSync: Bool), freshStatus, reconcile, freeBacklog }
+
+    struct BacklogFreeingProgress: Equatable {
+        let freed: Int
+        let target: Int
+    }
 
     struct Progress: Equatable {
         let window: SyncWindow
@@ -173,6 +178,7 @@ final class SyncEngine {
     private(set) var storagePending = false
     private(set) var ownerWantsStorageFreeing = false
     private(set) var storageFreeingNotice: String?
+    private(set) var backlogFreeingProgress: BacklogFreeingProgress?
     var storageFreeingAlert: String?
     /// Storage freeing is in use once a supervised trial passed or was started in this session, a storage-free
     /// request awaits its status check, or any recorder confirmed an earlier one (app-wide, not only the selected
@@ -195,6 +201,15 @@ final class SyncEngine {
         foreground && freeingAvailable && !storageLockOutstanding && freeing?.faulted != true && !storageTrialPassed && pendant != nil &&
             !isBusy && !recoveryNeeded &&
             !storagePending && !exporting && protectedDataAvailable && canSync
+    }
+    var canFreeArchivedBacklog: Bool {
+        foreground && archiveReady && protectedDataAvailable && pendant != nil &&
+            !isBusy && !recoveryNeeded && !storagePending && !exporting &&
+            !maintainingStorage && journalProblem == nil && libraryProblem == nil &&
+            summary.pages > 64
+    }
+    var isFreeingBacklog: Bool {
+        purpose == .freeBacklog && phase != .idle
     }
     var onArchiveNeedsScheduling: (@MainActor (KeeperArchive) -> Void)?
     let automation: AutoSyncScheduler?
@@ -494,7 +509,9 @@ final class SyncEngine {
     private func prepareOpeningArchive(_ library: KeeperArchive) {
         setProtectedDataAvailable(protectedDataAvailable) { [weak self] state in
             guard let self else { return }
-            if case .success = state { self.onArchiveNeedsScheduling?(library) }
+            if case .success(.ready) = state, self.protectedDataAvailable {
+                self.onArchiveNeedsScheduling?(library)
+            }
             self.finishOpening(state.map { _ in library })
         }
     }
@@ -830,7 +847,7 @@ final class SyncEngine {
             }
             if available { library.notifyConsumers() }
             if unlocked || (wasUnavailable && !self.archiveOpening && self.protectedDataAvailable && self.libraryProblem == nil),
-               case .success = result {
+               case .success(let readiness) = result, readiness.state == .ready, self.protectedDataAvailable {
                 self.onArchiveNeedsScheduling?(library)
             }
             afterUpdate?(result.map { $0.state })
@@ -1164,6 +1181,19 @@ final class SyncEngine {
         if phase == .idle { trialRecorder = nil } else { storageTrialStarted = true }
     }
 
+    func freeArchivedPendantStorage() {
+        reloadJournal()
+        guard canFreeArchivedBacklog else { return }
+        attempt = .manual
+        automaticCleanupUsed = false
+        lastInterruptionDetail = nil
+        activeManualRetryLabel = nil
+        manualReconnectRetries = 0
+        storageFreeingNotice = nil
+        backlogFreeingProgress = nil
+        begin(.freeBacklog)
+    }
+
     func setStorageForeground(_ active: Bool) {
         foreground = active
         if active, let current = progress { setProgress(current, forceDisplay: true) }
@@ -1235,11 +1265,12 @@ final class SyncEngine {
         return .started
     }
 
-    private func reserve(_ scope: PageScope) -> KeeperFreeingConnection {
+    private func reserve(_ scope: PageScope, allowBacklogStatus: Bool = false) -> KeeperFreeingConnection {
         cancelTimer()
         phase = .freeing
         let link = KeeperFreeingConnection(scope: scope, generation: connection, radio: radio,
-                                           scheduler: scheduler, timeout: timing.status)
+                                           scheduler: scheduler, timeout: timing.status,
+                                           allowBacklogStatus: allowBacklogStatus)
         reserved = link
         return link
     }
@@ -1301,6 +1332,212 @@ final class SyncEngine {
         let s = after.state
         return try await link.observe {
             try startBatch(state: s, target: target)
+        }
+    }
+
+    private func checkBacklogReservation(_ link: KeeperFreeingConnection) throws {
+        try Task.checkCancellation()
+        guard !maintainingStorage, reserved === link, link.generation == connection,
+              target?.uuidString == link.scope.device, !radioClosed,
+              archiveReady, protectedDataAvailable, !suppressStorageWork else {
+            throw CancellationError()
+        }
+        if let error = link.failure { throw error }
+    }
+
+    private func pauseScheduler(seconds: Double) async throws {
+        try Task.checkCancellation()
+        final class WaitState: @unchecked Sendable {
+            var cancelled = false
+            var timer: (any SyncTimer)?
+            var continuation: CheckedContinuation<Void, Error>?
+        }
+        let state = WaitState()
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                if state.cancelled {
+                    continuation.resume(throwing: CancellationError())
+                    return
+                }
+                state.continuation = continuation
+                state.timer = scheduler.after(seconds) {
+                    let waiter = state.continuation
+                    state.continuation = nil
+                    state.timer = nil
+                    waiter?.resume()
+                }
+            }
+        } onCancel: {
+            Task { @MainActor in
+                state.cancelled = true
+                state.timer?.cancel()
+                state.timer = nil
+                let waiter = state.continuation
+                state.continuation = nil
+                waiter?.resume(throwing: CancellationError())
+            }
+        }
+    }
+
+    private func runBacklogFreeing(_ link: KeeperFreeingConnection, target: UUID, library: KeeperArchive) {
+        let keepMargin: UInt32 = 64
+        let chunkSchedule: [UInt32] = [32, 256, 1024, 2048]
+        message = "Reading Pendant storage status…"
+        activeFreeingJobs += 1
+        freeingJob = Task { [weak self] in
+            guard let self else { return }
+            var freedTotal = 0
+            defer {
+                self.backlogFreeingProgress = nil
+                self.activeFreeingJobs -= 1
+                if self.activeFreeingJobs == 0 {
+                    self.refreshFreeingState()
+                    self.configureAutomation()
+                    self.startDueMaintenance()
+                    self.refreshSummary()
+                }
+            }
+            var finalMessage = "Finished checking Pendant storage."
+            do {
+                try self.checkBacklogReservation(link)
+                var currentStatus = try await link.readStatus()
+                try self.checkBacklogReservation(link)
+
+                guard let initialStored = currentStatus.storedRange else {
+                    finalMessage = "Your Pendant has no stored pages to free."
+                    self.storageFreeingNotice = finalMessage
+                    if self.reserved === link { self.end(finalMessage) }
+                    return
+                }
+                guard UInt64(initialStored.upperBound) - UInt64(initialStored.lowerBound) >= UInt64(keepMargin) else {
+                    finalMessage = "Your Pendant only has \(initialStored.count.formatted()) stored pages (keeping the newest \(keepMargin))."
+                    self.storageFreeingNotice = finalMessage
+                    if self.reserved === link { self.end(finalMessage) }
+                    return
+                }
+
+                let maxUpTo = initialStored.upperBound - keepMargin
+                self.message = "Checking archived pages on this iPhone…"
+                let device = target.uuidString
+                let sessionLimit = currentStatus.state.session
+                let scanRange = initialStored.lowerBound...maxUpTo
+                let plan: KeeperBacklogPlan = try await withCheckedThrowingContinuation { waiter in
+                    self.work.submit({
+                        try KeeperFreeing.prepareBacklogPlan(archive: library.archive, device: device,
+                                                             epoch: KeeperArchive.epoch,
+                                                             sessionLimit: sessionLimit, range: scanRange)
+                    }) { waiter.resume(with: $0) }
+                }
+                try self.checkBacklogReservation(link)
+
+                guard let eligibleUpTo = plan.eligibleUpTo, plan.eligibleCount > 0 else {
+                    finalMessage = "Page \(initialStored.lowerBound.formatted()) on your Pendant isn’t archived on this iPhone yet. Run Sync now first."
+                    self.storageFreeingNotice = finalMessage
+                    if self.reserved === link { self.end(finalMessage) }
+                    return
+                }
+
+                let totalToFree = plan.eligibleCount
+                self.recordBluetoothDiagnostic(detail: "Backlog free start: oldest=\(initialStored.lowerBound), newest=\(currentStatus.state.newest), free=\(currentStatus.state.freePages)/\(currentStatus.state.totalPages), targetUpTo=\(eligibleUpTo) (\(totalToFree) pages)")
+                self.backlogFreeingProgress = BacklogFreeingProgress(freed: 0, target: totalToFree)
+                self.message = "Freeing archived pages on Pendant (0 of \(totalToFree.formatted()))…"
+
+                var stepIndex = 0
+                var haltNotice: String?
+                while currentStatus.storedRange.map({ $0.lowerBound <= eligibleUpTo }) == true {
+                    try self.checkBacklogReservation(link)
+                    if currentStatus.isOlderThan(.seconds(2)) {
+                        currentStatus = try await link.readStatus()
+                        try self.checkBacklogReservation(link)
+                        guard currentStatus.storedRange.map({ $0.lowerBound <= eligibleUpTo }) == true else { break }
+                    }
+                    guard let liveStored = currentStatus.storedRange,
+                          UInt64(liveStored.upperBound) - UInt64(liveStored.lowerBound) >= UInt64(keepMargin) else { break }
+                    let maxAllowed = min(eligibleUpTo, liveStored.upperBound - keepMargin)
+                    guard liveStored.lowerBound <= maxAllowed else { break }
+                    let maxChunk = chunkSchedule[min(stepIndex, chunkSchedule.count - 1)]
+                    let remaining = maxAllowed - liveStored.lowerBound
+                    let chunkEnd = liveStored.lowerBound + min(remaining, maxChunk - 1)
+                    let beforeOldest = liveStored.lowerBound
+                    let beforeFree = currentStatus.state.freePages
+
+                    try KeeperFreeing.authorizeBacklogAck(archive: library.archive, status: currentStatus,
+                                                          plan: plan, through: chunkEnd,
+                                                          keepMargin: keepMargin, on: link)
+
+                    var after = try await link.readStatus()
+                    var polls = 0
+                    while after.state.oldest == beforeOldest && polls < 3 {
+                        try self.checkBacklogReservation(link)
+                        try await self.pauseScheduler(seconds: 0.5)
+                        try self.checkBacklogReservation(link)
+                        after = try await link.readStatus()
+                        polls += 1
+                    }
+                    try self.checkBacklogReservation(link)
+
+                    let expectedNext = chunkEnd + 1
+                    if after.state.oldest == expectedNext {
+                        freedTotal += Int(after.state.oldest - beforeOldest)
+                        self.backlogFreeingProgress = BacklogFreeingProgress(freed: freedTotal, target: totalToFree)
+                        self.message = "Freeing archived pages on Pendant (\(freedTotal.formatted()) of \(totalToFree.formatted()))…"
+                        if stepIndex == 0 {
+                            self.recordBluetoothDiagnostic(detail: "Backlog probe confirmed: oldest \(beforeOldest) -> \(after.state.oldest), free \(beforeFree) -> \(after.state.freePages)")
+                        }
+                        stepIndex += 1
+                        currentStatus = after
+                    } else if after.state.oldest > beforeOldest && after.state.oldest < expectedNext {
+                        freedTotal += Int(after.state.oldest - beforeOldest)
+                        self.backlogFreeingProgress = BacklogFreeingProgress(freed: freedTotal, target: totalToFree)
+                        self.message = "Freeing archived pages on Pendant (\(freedTotal.formatted()) of \(totalToFree.formatted()))…"
+                        self.recordBluetoothDiagnostic(detail: "Backlog chunk partial advance: asked \(chunkEnd), oldest \(beforeOldest) -> \(after.state.oldest), free \(beforeFree) -> \(after.state.freePages)")
+                        currentStatus = after
+                        if after.state.oldest == chunkEnd && chunkEnd == maxAllowed { break }
+                    } else if after.state.oldest > expectedNext {
+                        let detail = "Stopped early: Pendant advanced oldest to \(after.state.oldest) (past requested \(chunkEnd))."
+                        self.recordBluetoothDiagnostic(detail: detail)
+                        haltNotice = detail
+                        currentStatus = after
+                        break
+                    } else {
+                        let detail = "Stopped: Pendant kept oldest at \(after.state.oldest) after acknowledging up to \(chunkEnd) (free \(after.state.freePages)/\(after.state.totalPages))."
+                        self.recordBluetoothDiagnostic(detail: detail)
+                        haltNotice = detail
+                        currentStatus = after
+                        break
+                    }
+                }
+
+                let remainingStored = currentStatus.storedRange?.count ?? 0
+                let totalSlots = max(1, currentStatus.state.totalPages)
+                let percentFree = Int((Double(currentStatus.state.freePages) / Double(totalSlots) * 100.0).rounded())
+                self.recordBluetoothDiagnostic(detail: "Backlog free finished: freed=\(freedTotal), oldest=\(currentStatus.state.oldest), free=\(currentStatus.state.freePages)/\(currentStatus.state.totalPages)")
+                if let haltNotice {
+                    finalMessage = freedTotal > 0
+                        ? "Freed \(freedTotal.formatted()) pages. \(haltNotice)"
+                        : haltNotice
+                } else {
+                    finalMessage = "Freed \(freedTotal.formatted()) archived pages on Pendant. \(remainingStored.formatted()) pages remain (\(percentFree)% free)."
+                }
+                self.storageFreeingNotice = finalMessage
+            } catch is CancellationError {
+                finalMessage = freedTotal > 0
+                    ? "Stopped after freeing \(freedTotal.formatted()) pages on Pendant."
+                    : "Stopped."
+                self.storageFreeingNotice = finalMessage
+            } catch StorageFreeingError.unexpectedStatus where freedTotal == 0 {
+                finalMessage = "Could not confirm downloads are off on the Pendant. Tap Sync now once, then try again."
+                self.recordBluetoothDiagnostic(detail: "Backlog free refused initial status (unexpectedStatus)")
+                self.storageFreeingNotice = finalMessage
+            } catch {
+                self.recordBluetoothDiagnostic(detail: "Backlog free error after \(freedTotal) pages: \(error)")
+                finalMessage = freedTotal > 0
+                    ? "Freed \(freedTotal.formatted()) pages before stopping: \(error.localizedDescription). Tap Free archived pages on Pendant again to finish."
+                    : "Could not free Pendant storage: \(error.localizedDescription)"
+                self.storageFreeingNotice = finalMessage
+            }
+            guard self.reserved === link else { return }
+            self.end(finalMessage)
         }
     }
 
@@ -1517,6 +1754,7 @@ final class SyncEngine {
     private func quiescentDelivery(_ data: Data, on link: KeeperFreeingConnection) -> Bool {
         guard !StorageFreeingStatus.isControlEnvelope(data) else { return false }
         let first = FlashPage.storageBufferPrefix(in: data).buffers.first
+        if purpose == .freeBacklog && first == nil { return false }
         let index = first.flatMap { try? FlashPage.trialIndex(of: $0) }
         let session = first.flatMap { try? FlashPage.trialSession(of: $0) }
         let detail = "Unexpected delivery after STOP on \(link.scope.device): page \(index.map(String.init) ?? "?"), "
@@ -1552,7 +1790,7 @@ final class SyncEngine {
         if next == .sync { setProgress(nil, forceDisplay: true) }
         let wanted: UUID?
         switch next {
-        case .sync: wanted = pendant?.id
+        case .sync, .freeBacklog: wanted = pendant?.id
         case .cleanup, .freshStatus: wanted = journal.active?.peripheral
         case .reconcile: wanted = freeing?.pendingScope.flatMap { UUID(uuidString: $0.device) }
         }
@@ -1561,6 +1799,7 @@ final class SyncEngine {
         phase = .finding
         switch next {
         case .sync: message = "Looking for your Pendant…"
+        case .freeBacklog: message = "Connecting to Pendant to free archived pages…"
         case .cleanup(let thenSync):
             if thenSync, let retry = activeManualRetryLabel {
                 message = "Reconnecting to stop the interrupted download and continue (\(retry))…"
@@ -1778,6 +2017,11 @@ final class SyncEngine {
                     }
                 case .sync:
                     try requestPreflightStatus()
+                case .freeBacklog:
+                    guard let target, let library else { throw StorageFreeingError.unavailable }
+                    let initialScope = try PageScope(device: target.uuidString, session: 0, epoch: KeeperArchive.epoch)
+                    let link = reserve(initialScope, allowBacklogStatus: true)
+                    runBacklogFreeing(link, target: target, library: library)
                 case .cleanup:
                     phase = .stoppingInterrupted
                     message = "Stopping the interrupted download…"
@@ -2655,6 +2899,7 @@ final class SyncEngine {
         reserved = nil
         freeingJob?.cancel()
         freeingJob = nil
+        backlogFreeingProgress = nil
         batch = nil
         confirmedBatch = nil
         discardEarlyTraffic()
