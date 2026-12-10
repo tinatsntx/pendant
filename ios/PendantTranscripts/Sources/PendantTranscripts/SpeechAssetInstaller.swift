@@ -16,6 +16,14 @@ public enum SpeechModelStatus: Equatable, Sendable {
         return nil
     }
 
+    /// The model's own locale, or nil when no model is available.
+    public var locale: Locale? {
+        switch self {
+        case .unsupported: nil
+        case .supported(let locale), .downloading(let locale), .installed(let locale): locale
+        }
+    }
+
     package enum Engine: Equatable {
         case analyzer(Locale)
         case recognizer
@@ -44,25 +52,39 @@ struct SpeechAssetDownload: Sendable {
 public struct SpeechAssetInstaller: Sendable {
     private let inventory: any SpeechAssetInventory
     private let locale: Locale
+    private let allowsEnglishFallback: Bool
 
-    init(locale: Locale, inventory: any SpeechAssetInventory) {
+    init(locale: Locale, allowsEnglishFallback: Bool = true, inventory: any SpeechAssetInventory) {
         self.locale = locale
+        self.allowsEnglishFallback = allowsEnglishFallback
         self.inventory = inventory
     }
 
     #if canImport(Speech)
+    /// A language the owner chose sets `allowsEnglishFallback` to false: an unsupported
+    /// Spanish model then reads as unsupported instead of showing the US English model.
     @available(iOS 26, macOS 26, *)
-    public init(locale: Locale = .current) {
-        self.init(locale: locale, inventory: AppleSpeechAssetInventory())
+    public init(locale: Locale = .current, allowsEnglishFallback: Bool = true) {
+        self.init(locale: locale, allowsEnglishFallback: allowsEnglishFallback, inventory: AppleSpeechAssetInventory())
     }
     #endif
 
     public func status() async -> SpeechModelStatus {
         let status = await inventory.status(for: locale)
+        guard allowsEnglishFallback else { return Self.sameLanguage(status, as: locale) }
         let english = Locale(identifier: "en_US")
         if status == .unsupported, locale != english {
             return await inventory.status(for: english)
         }
+        return status
+    }
+
+    /// The system maps a request to an equivalent supported locale (es_US may become es_MX).
+    /// A chosen language accepts any region of that language, never a different language.
+    static func sameLanguage(_ status: SpeechModelStatus, as requested: Locale) -> SpeechModelStatus {
+        guard let model = status.locale else { return status }
+        guard let wanted = requested.language.languageCode,
+              model.language.languageCode == wanted else { return .unsupported }
         return status
     }
 

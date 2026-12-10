@@ -5,6 +5,7 @@ import Testing
 @Suite struct SpeechAssetInstallerTests {
     private let english = Locale(identifier: "en_US")
     private let french = Locale(identifier: "fr_FR")
+    private let spanish = Locale(identifier: "es_US")
 
     @Test func checksDoNotRequestAnInstallation() async {
         let inventory = FakeSpeechInventory([french: .supported(french), english: .installed(english)])
@@ -27,6 +28,38 @@ import Testing
         #expect(status.downloadLocale == nil)
         #expect(status.preferredEngine(legacyAvailable: false) == .analyzer(english))
         #expect(await inventory.requests.isEmpty)
+    }
+
+    @Test func chosenLanguageNeverFallsBackToEnglish() async {
+        let inventory = FakeSpeechInventory([english: .installed(english)])
+        let installer = SpeechAssetInstaller(locale: spanish, allowsEnglishFallback: false, inventory: inventory)
+        let status = await installer.status()
+        #expect(status == .unsupported)
+        #expect(status.downloadLocale == nil)
+        #expect(status.preferredEngine(legacyAvailable: false) == nil)
+        #expect(await inventory.requests.isEmpty)
+    }
+
+    @Test func chosenSpanishShowsTheSpanishModelWhileEnglishIsInstalled() async {
+        let inventory = FakeSpeechInventory([spanish: .supported(spanish), english: .installed(english)])
+        let status = await SpeechAssetInstaller(locale: spanish, allowsEnglishFallback: false, inventory: inventory).status()
+        #expect(status == .supported(spanish))
+        #expect(status.locale == spanish)
+        #if PENDANT_ALLOW_SPEECH_ASSET_INSTALL
+        #expect(status.downloadLocale == spanish)
+        #endif
+        #expect(status.preferredEngine(legacyAvailable: false) == nil)
+        #expect(await inventory.requests.isEmpty)
+    }
+
+    @Test func chosenLanguageAcceptsAnotherRegionButNotAnotherLanguage() async {
+        let mexico = Locale(identifier: "es_MX")
+        let regional = FakeSpeechInventory([spanish: .installed(mexico)])
+        let installed = await SpeechAssetInstaller(locale: spanish, allowsEnglishFallback: false, inventory: regional).status()
+        #expect(installed.preferredEngine(legacyAvailable: false) == .analyzer(mexico))
+
+        let wrong = FakeSpeechInventory([spanish: .installed(english)])
+        #expect(await SpeechAssetInstaller(locale: spanish, allowsEnglishFallback: false, inventory: wrong).status() == .unsupported)
     }
 
     @Test func existingSystemDownloadCanBeObservedWithoutRequestingIt() async {
@@ -104,6 +137,21 @@ import Testing
         #expect(status.downloadLocale == english)
         #expect(status.preferredEngine(legacyAvailable: true) == .recognizer)
         #expect(await inventory.requests == [english])
+    }
+
+    @Test func chosenSpanishDownloadRequestsOnlyTheSpanishModel() async throws {
+        let inventory = FakeSpeechInventory([spanish: .supported(spanish), english: .supported(english)])
+        let installer = SpeechAssetInstaller(locale: spanish, allowsEnglishFallback: false, inventory: inventory)
+        try await installer.install { _ in }
+        #expect(await inventory.requests == [spanish])
+        #expect(await installer.status() == .installed(spanish))
+    }
+
+    @Test func chosenLanguageWithoutAModelDoesNotInstallEnglish() async {
+        let inventory = FakeSpeechInventory([english: .supported(english)])
+        let installer = SpeechAssetInstaller(locale: spanish, allowsEnglishFallback: false, inventory: inventory)
+        await #expect(throws: SpeechModelInstallError.self) { try await installer.install { _ in } }
+        #expect(await inventory.requests.isEmpty)
     }
 
     @Test func unavailableOfferDoesNotInstallADifferentLanguage() async {

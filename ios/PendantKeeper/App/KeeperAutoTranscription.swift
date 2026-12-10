@@ -85,7 +85,7 @@ final class KeeperAutoTranscription {
         let store = try media.openTranscriptStore()
         self.media = media
         self.store = store
-        self.queue = OnDeviceTranscriber.automaticQueue(store: store)
+        self.queue = OnDeviceTranscriber.automaticQueue(store: store) { TranscriptionLanguageSettings.shared.transcriptionLocale(for: $0) }
         self.requestCharging = requestCharging
     }
 

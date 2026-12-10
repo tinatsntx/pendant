@@ -96,7 +96,7 @@ public struct TranscribeButton: View {
     @ViewBuilder private var transcriptionAction: some View {
         #if PENDANT_ALLOW_SPEECH_ASSET_INSTALL
         if #available(iOS 26, macOS 26, *), let local = transcriber as? OnDeviceTranscriber {
-            SpeechModelStatusView(locale: local.locale, transcribe: start)
+            SpeechModelStatusView(locale: local.locale, allowsEnglishFallback: local.allowsEnglishFallback, transcribe: start)
         } else {
             Button("Transcribe", systemImage: "waveform", action: start)
         }

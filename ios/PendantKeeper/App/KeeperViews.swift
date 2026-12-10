@@ -290,9 +290,7 @@ struct ArchiveTab: View {
                         ProgressView(engine.archiveSetupMessage ?? "Opening transcript library")
                     }
                 }
-                if #available(iOS 26, *) {
-                    Section("Speech model") { SpeechModelStatusView() }
-                }
+                KeeperSpeechLanguageSection()
                 Section("Export") {
                     Button(exportLabel) {
                         engine.exportArchive(documents: .documentsDirectory)

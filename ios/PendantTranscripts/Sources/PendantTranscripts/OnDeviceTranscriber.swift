@@ -2,35 +2,108 @@ import AVFoundation
 import Foundation
 import Speech
 
+/// The language one transcription asks for.
+public struct TranscriptionLocale: Hashable, Sendable {
+    public let locale: Locale
+    /// True keeps the long-standing US English fallback for a locale without an engine. A language
+    /// the owner chose sets false, so a Spanish recording never quietly becomes an English transcript.
+    public let allowsEnglishFallback: Bool
+
+    public init(locale: Locale, allowsEnglishFallback: Bool) {
+        self.locale = locale
+        self.allowsEnglishFallback = allowsEnglishFallback
+    }
+}
+
+/// Whether the iOS 18–25 recognizer (`SFSpeechRecognizer`) can transcribe a language on this device.
+public enum OnDeviceRecognizerStatus: Equatable, Sendable {
+    case available(Locale)
+    case unavailable(reason: String)
+}
+
 public struct OnDeviceTranscriber: Transcriber {
     package let locale: Locale
+    package let allowsEnglishFallback: Bool
     private let mayRequestAuthorization: Bool
 
-    public init(locale: Locale = .current, mayRequestAuthorization: Bool = true) {
+    public init(locale: Locale = .current, allowsEnglishFallback: Bool = true, mayRequestAuthorization: Bool = true) {
         self.locale = locale
+        self.allowsEnglishFallback = allowsEnglishFallback
         self.mayRequestAuthorization = mayRequestAuthorization
+    }
+
+    public init(_ language: TranscriptionLocale, mayRequestAuthorization: Bool = true) {
+        self.init(locale: language.locale, allowsEnglishFallback: language.allowsEnglishFallback,
+                  mayRequestAuthorization: mayRequestAuthorization)
     }
 
     /// The background queue checks installed assets and existing permission before exporting audio.
     public static func automaticQueue(store: TranscriptStore, locale: Locale = .current) -> AutoTranscriptionQueue {
-        let engine = Self(locale: locale, mayRequestAuthorization: false)
-        return AutoTranscriptionQueue(store: store, transcriber: engine) {
-            if #available(iOS 26, macOS 26, *),
-               case .installed = await SpeechAssetInstaller(locale: locale).status() { return nil }
-            guard engine.fallbackAvailable else {
-                return "No installed on-device speech engine is available for \(locale.identifier)."
-            }
-            return try await engine.authorizationIssue()
+        automaticQueue(store: store) { _ in TranscriptionLocale(locale: locale, allowsEnglishFallback: true) }
+    }
+
+    /// `language` resolves each recording's language when that recording is transcribed; nil asks for
+    /// the default, which the queue checks before exporting any audio. A recording whose own language
+    /// has no installed engine ends that run with the reason, as an unavailable engine does, without
+    /// using up an attempt, so it is transcribed once the engine is installed.
+    public static func automaticQueue(
+        store: TranscriptStore, language: @escaping @Sendable (_ recordingID: String?) -> TranscriptionLocale
+    ) -> AutoTranscriptionQueue {
+        AutoTranscriptionQueue(store: store, transcriber: RoutedTranscriber(language: language)) {
+            try await Self(language(nil), mayRequestAuthorization: false).automaticUnavailableReason()
         }
+    }
+
+    private func automaticUnavailableReason() async throws -> String? {
+        if #available(iOS 26, macOS 26, *), case .installed = await assetInstaller().status() { return nil }
+        guard fallbackAvailable else { return unavailableReason }
+        return try await authorizationIssue()
     }
 
     package var fallbackAvailable: Bool {
         legacyRecognizer()?.isAvailable == true
     }
 
+    /// Reads only installed state and existing permission. It never prompts or downloads.
+    public var onDeviceRecognizerStatus: OnDeviceRecognizerStatus {
+        let check = legacyCheck()
+        guard case .ready(let selected) = check else {
+            return .unavailable(reason: SpeechRecognitionRoute.reason(for: check, requested: locale) ?? unavailableReason)
+        }
+        switch SFSpeechRecognizer.authorizationStatus() {
+        case .denied: return .unavailable(reason: "Speech recognition permission is off. Enable it in Settings to transcribe.")
+        case .restricted: return .unavailable(reason: "Speech recognition is restricted on this device.")
+        default: return .available(selected)
+        }
+    }
+
+    @available(iOS 26, macOS 26, *)
+    private func assetInstaller() -> SpeechAssetInstaller {
+        SpeechAssetInstaller(locale: locale, allowsEnglishFallback: allowsEnglishFallback)
+    }
+
+    private var unavailableReason: String {
+        let name = SpeechRecognitionRoute.languageName(locale)
+        if #available(iOS 26, macOS 26, *) {
+            return "No on-device \(name) speech engine is installed (\(locale.identifier)). Download Apple's \(name) speech model to transcribe."
+        }
+        return SpeechRecognitionRoute.reason(for: legacyCheck(), requested: locale)
+            ?? "No installed on-device speech engine is available for \(locale.identifier)."
+    }
+
+    private func legacyCandidates() -> [Locale] {
+        SpeechRecognitionRoute.legacyLocales(for: locale, supported: SFSpeechRecognizer.supportedLocales(),
+                                             allowsEnglishFallback: allowsEnglishFallback)
+    }
+
+    private func legacyCheck() -> SpeechRecognitionRoute.LegacyCheck {
+        SpeechRecognitionRoute.legacyCheck(candidates: legacyCandidates()) { candidate in
+            SFSpeechRecognizer(locale: candidate).map { (onDevice: $0.supportsOnDeviceRecognition, available: $0.isAvailable) }
+        }
+    }
+
     private func legacyRecognizer() -> SFSpeechRecognizer? {
-        let candidates = SpeechRecognitionRoute.legacyLocales(for: locale, supported: SFSpeechRecognizer.supportedLocales())
-        for candidate in candidates {
+        for candidate in legacyCandidates() {
             if let recognizer = SFSpeechRecognizer(locale: candidate), recognizer.supportsOnDeviceRecognition {
                 return recognizer
             }
@@ -56,14 +129,14 @@ public struct OnDeviceTranscriber: Transcriber {
         let result = try await SpeechRecognitionRoute.transcribe(
             analyze: {
                 guard #available(iOS 26, macOS 26, *) else { return nil }
-                let model = await SpeechAssetInstaller(locale: locale).status()
+                let model = await assetInstaller().status()
                 guard case .analyzer(let selected) = model.preferredEngine(legacyAvailable: false),
                       let segments = try await AnalyzerSpeech.transcribe(open(audioURL), locale: selected, progress: progress)
                 else { return nil }
                 return transcript(segments, engine: .speechAnalyzer, locale: selected)
             },
             legacyRecognizer: legacyRecognizer,
-            unavailableReason: "No installed on-device speech engine is available for \(locale.identifier).",
+            unavailableReason: unavailableReason,
             authorizationIssue: authorizationIssue
         ) { recognizer in
             guard recognizer.isAvailable else {
@@ -110,5 +183,20 @@ public struct OnDeviceTranscriber: Transcriber {
         case .notDetermined: return "Speech recognition permission has not been granted."
         @unknown default: return "Speech recognition permission is unavailable."
         }
+    }
+}
+
+/// The automatic queue's engine: each recording's language is read when that recording is transcribed.
+private struct RoutedTranscriber: Transcriber {
+    let language: @Sendable (String?) -> TranscriptionLocale
+
+    func transcribe(
+        audioURL: URL,
+        recordingID: String,
+        recordingStart: Date,
+        progress: @escaping @Sendable (Double) -> Void
+    ) async throws -> TranscriptionResult {
+        try await OnDeviceTranscriber(language(recordingID), mayRequestAuthorization: false)
+            .transcribe(audioURL: audioURL, recordingID: recordingID, recordingStart: recordingStart, progress: progress)
     }
 }

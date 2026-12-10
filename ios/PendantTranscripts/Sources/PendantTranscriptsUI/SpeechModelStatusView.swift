@@ -2,30 +2,33 @@ import PendantTranscripts
 import SwiftUI
 
 /// Use in Archive or Settings to inspect the model and optionally install it.
+/// A language the owner chose passes `allowsEnglishFallback: false`, so the view shows and
+/// downloads that language's model, or says it is unavailable, instead of the US English one.
 @available(iOS 26, macOS 26, *)
 public struct SpeechModelStatusView: View {
-    private let locale: Locale
+    private let request: TranscriptionLocale
     private let transcribe: (() -> Void)?
 
-    public init(locale: Locale = .current) {
-        self.init(locale: locale, transcribe: nil)
+    public init(locale: Locale = .current, allowsEnglishFallback: Bool = true) {
+        self.init(locale: locale, allowsEnglishFallback: allowsEnglishFallback, transcribe: nil)
     }
 
-    init(locale: Locale, transcribe: (() -> Void)?) {
-        self.locale = locale
+    init(locale: Locale, allowsEnglishFallback: Bool, transcribe: (() -> Void)?) {
+        self.request = TranscriptionLocale(locale: locale, allowsEnglishFallback: allowsEnglishFallback)
         self.transcribe = transcribe
     }
 
     public var body: some View {
-        ModelControls(locale: locale, transcribe: transcribe)
-            .id(locale)
+        ModelControls(request: request, transcribe: transcribe)
+            .id(request)
     }
 }
 
 @available(iOS 26, macOS 26, *)
 private struct ModelControls: View {
-    let locale: Locale
+    let request: TranscriptionLocale
     let transcribe: (() -> Void)?
+    private var locale: Locale { request.locale }
 
     @Environment(\.scenePhase) private var scenePhase
     @State private var status: SpeechModelStatus?
@@ -35,8 +38,8 @@ private struct ModelControls: View {
     @State private var cancelling = false
     @State private var message: String?
 
-    init(locale: Locale, transcribe: (() -> Void)?) {
-        self.locale = locale
+    init(request: TranscriptionLocale, transcribe: (() -> Void)?) {
+        self.request = request
         self.transcribe = transcribe
     }
 
@@ -70,11 +73,11 @@ private struct ModelControls: View {
         .buttonStyle(.borderless)
         .task(id: shouldCheckStatus) {
             guard shouldCheckStatus else { return }
-            let installer = SpeechAssetInstaller(locale: locale)
+            let installer = SpeechAssetInstaller(locale: locale, allowsEnglishFallback: request.allowsEnglishFallback)
             repeat {
                 let current = await installer.status()
                 guard !Task.isCancelled, shouldCheckStatus else { return }
-                fallbackAvailable = OnDeviceTranscriber(locale: locale).fallbackAvailable
+                fallbackAvailable = OnDeviceTranscriber(request).fallbackAvailable
                 status = current
                 if case .installed = current { message = nil }
                 // Another view or app may already have requested this model.
@@ -107,7 +110,9 @@ private struct ModelControls: View {
         case .downloading(let assetLocale):
             ProgressView("Waiting for the \(language(for: assetLocale)) speech model…")
         case .unsupported:
-            Text("The speech model is unavailable on this device for the selected language.")
+            Text(request.allowsEnglishFallback
+                 ? "The speech model is unavailable on this device for the selected language."
+                 : "Apple's \(language(for: locale)) speech model is unavailable on this device.")
                 .font(.footnote)
         }
     }
@@ -138,7 +143,8 @@ private struct ModelControls: View {
                 cancelling = false
             }
             do {
-                try await SpeechAssetInstaller(locale: locale).install(for: assetLocale) { progress = $0 }
+                try await SpeechAssetInstaller(locale: locale, allowsEnglishFallback: request.allowsEnglishFallback)
+                    .install(for: assetLocale) { progress = $0 }
                 status = .installed(assetLocale)
             } catch is CancellationError {
                 message = "Speech model download cancelled."
