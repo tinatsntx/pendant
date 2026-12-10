@@ -49,6 +49,12 @@ final class TranscriptionLanguageTests: XCTestCase {
             (.english, "en_US@rg=gbzzzz", "en_US"),
             (.english, "es_MX", "en_US"),
             (.english, "", "en_US"),
+            // BCP-47 extensions after a singleton are not regions (review round 2).
+            (.spanish, "es-ES-u-ca-gregory", "es_ES"),
+            (.spanish, "es-u-rg-mxzzzz", "es_US"),
+            (.spanish, "es-MX-x-private", "es_MX"),
+            (.spanish, "es-Latn-MX", "es_MX"),
+            (.english, "en-u-ca-gregory-nu-latn", "en_US"),
         ]
         for (language, system, expected) in cases {
             XCTAssertEqual(TranscriptionLanguageResolver.localeIdentifier(for: language, systemLocaleIdentifier: system), expected,
@@ -78,7 +84,7 @@ final class TranscriptionLanguageTests: XCTestCase {
         XCTAssertNil(relaunched.override(for: other))
         XCTAssertEqual(relaunched.choice(for: recording, systemLocaleIdentifier: "en_US").localeIdentifier, "en_US")
         XCTAssertEqual(relaunched.choice(for: other, systemLocaleIdentifier: "en_US").localeIdentifier, "es_US")
-        // The automatic queue's pre-export check asks for the default.
+        // Archive's speech section shows the default language's engine.
         XCTAssertEqual(relaunched.choice(for: nil, systemLocaleIdentifier: "en_US").localeIdentifier, "es_US")
     }
 
@@ -152,6 +158,18 @@ final class TranscriptionLanguageTests: XCTestCase {
         XCTAssertTrue(detail.contains("KeeperRecordingLanguagePicker(recordingID: recording.id, busy: speechBusy)"))
         // The picker is disabled while transcription or a model download runs (review round 1).
         XCTAssertTrue(detail.contains(".onPreferenceChange(SpeechWorkInProgressKey.self) { busy in MainActor.assumeIsolated { speechBusy = busy } }"))
+        // Review round 2: a picker never stays disabled after the busy view unmounts mid-work.
+        XCTAssertTrue(detail.contains(".onPreferenceChange(SpeechWorkInProgressKey.self) { busy in MainActor.assumeIsolated { speechBusy = busy } }
+"
+                                      + "        // The button cancels its work when it leaves; it may unmount before reporting false.
+"
+                                      + "        .onDisappear { speechBusy = false }"))
+        let section = try source("PendantKeeper/App/TranscriptionLanguage.swift")
+        XCTAssertTrue(section.contains(".onPreferenceChange(SpeechWorkInProgressKey.self) { busy in MainActor.assumeIsolated { downloading = busy } }
+"
+                                       + "            // The status view cancels its download when it leaves; it may unmount before reporting false.
+"
+                                       + "            .onDisappear { downloading = false }"))
         XCTAssertTrue(detail.contains("let language = KeeperTranscriptionLanguage.shared.choice(for: recording.id)"))
         XCTAssertTrue(detail.contains("transcriber: OnDeviceTranscriber(language.transcriptionLocale), store: store,"))
     }
@@ -161,6 +179,21 @@ final class TranscriptionLanguageTests: XCTestCase {
         let section = try source("PendantKeeper/App/TranscriptionLanguage.swift")
         XCTAssertTrue(section.contains("SpeechModelStatusView(locale: request.locale, allowsEnglishFallback: request.allowsEnglishFallback)"))
         XCTAssertTrue(section.contains("OnDeviceRecognizerStatusView(locale: request.locale, allowsEnglishFallback: request.allowsEnglishFallback)"))
+    }
+
+    /// Review round 2: changing a language, finishing a download or returning to Archive refreshes the
+    /// queue, because a queue held only by blocked recordings asks for no charging wake on its own.
+    func testLanguageAndEngineChangesRefreshTheQueue() throws {
+        let section = try source("PendantKeeper/App/TranscriptionLanguage.swift")
+        XCTAssertTrue(section.contains("func transcriptionEnginesChanged() { manualTranscriptSaved() }"))
+        XCTAssertTrue(section.contains("model.setDefaultLanguage($0)
+                automation.transcriptionEnginesChanged()"))
+        XCTAssertTrue(section.contains("model.setOverride($0, for: recordingID)
+            automation.transcriptionEnginesChanged()"))
+        XCTAssertTrue(section.contains(".onChange(of: downloading) { _, busy in if !busy { automation.transcriptionEnginesChanged() } }"))
+        XCTAssertTrue(section.contains(".onChange(of: scenePhase) { _, phase in if phase == .active { automation.transcriptionEnginesChanged() } }"))
+        let queue = try source("PendantTranscripts/Sources/PendantTranscripts/AutoTranscriptionQueue.swift")
+        XCTAssertTrue(queue.contains("queuedCount > 0, servableCount.map({ $0 > 0 }) ?? true { return true }"))
     }
 
     func testAChosenLanguageNeverFallsBackToEnglishInTheEngines() throws {

@@ -231,7 +231,6 @@ private actor LanguageGate {
     #expect(await gate.exports == ["english"])
     #expect(await speech.calls == ["english"])
     #expect(try await queue.pending(in: work).map(\.id) == ["spanish"])
-    #expect(try await queue.needsCharging())
 
     await gate.unblock()
     try await queue.run(work, deadline: .now + 30) { await gate.exported($0) }
@@ -257,12 +256,43 @@ private actor LanguageGate {
     #expect(status.attempts == nil)
 }
 
+@Test func aQueueHeldOnlyByBlockedRecordingsAsksForNoChargingWake() async throws {
+    let root = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let gate = LanguageGate(["spanish": "No Spanish engine."])
+    let queue = AutoTranscriptionQueue(store: try TranscriptStore(directory: root), transcriber: QueueSpeech(),
+                                       blockedRecordings: { await gate.reasons(for: $0) })
+    let spanish = [recording("spanish", 1)]
+    #expect(try await queue.refresh(spanish) == 1)
+    #expect(try await !queue.needsCharging())
+    try await queue.run(spanish, deadline: .now + 30) { await gate.exported($0) }
+    #expect(try await !queue.needsCharging())
+    #expect(await gate.exports.isEmpty)
+
+    // A relaunched process has not checked engines yet, so it asks for one wake to find out.
+    let relaunched = AutoTranscriptionQueue(store: try TranscriptStore(directory: root), transcriber: QueueSpeech(),
+                                            blockedRecordings: { await gate.reasons(for: $0) })
+    #expect(try await relaunched.needsCharging())
+    #expect(try await relaunched.refresh(spanish) == 1)
+    #expect(try await !relaunched.needsCharging())
+
+    // New servable work, or the blocked language becoming available, asks again on the next refresh.
+    #expect(try await queue.refresh(spanish + [recording("english", 2)]) == 2)
+    #expect(try await queue.needsCharging())
+    #expect(try await queue.refresh(spanish) == 1)
+    #expect(try await !queue.needsCharging())
+    await gate.unblock()
+    #expect(try await queue.refresh(spanish) == 1)
+    #expect(try await queue.needsCharging())
+}
+
 @Test func automaticLanguageChecksRunOncePerDistinctLanguage() async throws {
     let spanish = TranscriptionLocale(locale: Locale(identifier: "es_US"), allowsEnglishFallback: false)
     let english = TranscriptionLocale(locale: Locale(identifier: "en_US"), allowsEnglishFallback: false)
     var checks: [TranscriptionLocale] = []
+    // English is available (a nil reason); repeating it locks in that nil results are remembered too.
     let blocked = try await OnDeviceTranscriber.blockedRecordings(
-        ["one", "two", "three"], language: { $0 == "two" ? english : spanish }
+        ["one", "two", "three", "four"], language: { $0 == "two" || $0 == "four" ? english : spanish }
     ) { request in
         checks.append(request)
         return request == spanish ? "No Spanish engine." : nil

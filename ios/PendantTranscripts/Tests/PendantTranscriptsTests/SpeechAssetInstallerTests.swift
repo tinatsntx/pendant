@@ -147,6 +147,22 @@ import Testing
         #expect(await installer.status() == .installed(spanish))
     }
 
+    @Test func chosenLanguageOfferNeverInstallsAnotherLanguage() async {
+        // The system maps the Spanish offer to English, or a caller offers English to a Spanish installer.
+        for (models, offer) in [([spanish: SpeechModelStatus.supported(english)], spanish),
+                                ([english: SpeechModelStatus.supported(english)], english)] {
+            let inventory = FakeSpeechInventory(models)
+            let installer = SpeechAssetInstaller(locale: spanish, allowsEnglishFallback: false, inventory: inventory)
+            do {
+                try await installer.install(for: offer) { _ in Issue.record("Unexpected progress") }
+                Issue.record("Expected an unsupported model")
+            } catch {
+                #expect(error.localizedDescription == "This device does not support the requested speech model.")
+            }
+            #expect(await inventory.requests.isEmpty)
+        }
+    }
+
     @Test func chosenLanguageWithoutAModelDoesNotInstallEnglish() async {
         let inventory = FakeSpeechInventory([english: .supported(english)])
         let installer = SpeechAssetInstaller(locale: spanish, allowsEnglishFallback: false, inventory: inventory)

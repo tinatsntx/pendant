@@ -72,6 +72,12 @@ public actor AutoTranscriptionQueue {
     private let transcriber: any Transcriber
     private let blockedRecordings: @Sendable ([String]) async throws -> [String: String]
     private var running = false
+    /// Pending recordings an installed engine can serve, from this process's latest refresh or run.
+    /// Until known, `needsCharging` counts the whole queue. A queue held only by recordings whose
+    /// engine is missing (such as an uninstalled language) asks for no charging wake; the host
+    /// refreshes again when a sync commits, the archive unlocks, or the owner changes the language
+    /// or installs a model.
+    private var servableCount: Int?
 
     public init(store: TranscriptStore, transcriber: any Transcriber,
                 unavailableReason: @escaping @Sendable () async throws -> String?) {
@@ -110,14 +116,21 @@ public actor AutoTranscriptionQueue {
     /// Refresh the displayed backlog after a sync, without starting recognition.
     @discardableResult
     public func refresh(_ recordings: [TranscriptionRecording]) async throws -> Int {
-        let count = try await pending(in: recordings).count
-        if !running { try await store.updateQueuedCount(count) }
-        return count
+        let work = try await pending(in: recordings)
+        if !running { try await store.updateQueuedCount(work.count) }
+        servableCount = try await servable(work)
+        return work.count
     }
 
     public func needsCharging() async throws -> Bool {
-        if try await store.autoTranscriptionStatus().queuedCount > 0 { return true }
+        if try await store.autoTranscriptionStatus().queuedCount > 0, servableCount.map({ $0 > 0 }) ?? true { return true }
         return try await !store.daysNeedingSummary().isEmpty
+    }
+
+    private func servable(_ work: [TranscriptionRecording]) async throws -> Int {
+        guard !work.isEmpty else { return 0 }
+        let blocked = try await blockedRecordings(work.map(\.id))
+        return work.filter { blocked[$0.id] == nil }.count
     }
 
     public func run(_ recordings: [TranscriptionRecording], deadline: Date,
@@ -127,7 +140,12 @@ public actor AutoTranscriptionQueue {
         defer { running = false }
         try await withTranscriptionDeadline(deadline) {
             try await self.process(recordings, exportWAV: exportWAV)
+            try await self.updateServable(recordings)
         }
+    }
+
+    private func updateServable(_ recordings: [TranscriptionRecording]) async throws {
+        servableCount = try await servable(pending(in: recordings))
     }
 
     private func process(_ recordings: [TranscriptionRecording],

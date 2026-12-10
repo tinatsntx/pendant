@@ -81,7 +81,10 @@ enum TranscriptionLanguageResolver {
             (part.count == 2 && part.allSatisfy { $0.isASCII && $0.isLetter })
                 || (part.count == 3 && part.allSatisfy { $0.isASCII && $0.isNumber })
         }
-        guard let region = parts.dropFirst().last(where: isRegion) else { return language.fallbackLocaleIdentifier }
+        // Stop at the first singleton (`-u-`, `-x-`): extension keys such as `ca` are not regions.
+        guard let region = parts.dropFirst().prefix(while: { $0.count > 1 }).first(where: isRegion) else {
+            return language.fallbackLocaleIdentifier
+        }
         return "\(code)_\(region.uppercased())"
     }
 }
@@ -127,7 +130,7 @@ final class TranscriptionLanguageSettings: @unchecked Sendable {
         try update { $0.overrideValues[recordingID] = language }
     }
 
-    /// nil asks for the default, as the automatic queue does before exporting any audio.
+    /// nil asks for the default (Archive's speech section shows that language's engine).
     func choice(for recordingID: String?, systemLocaleIdentifier: String = Locale.current.identifier) -> TranscriptionLanguageChoice {
         let (defaultLanguage, override) = lock.withLock { (defaultValue, recordingID.flatMap { overrideValues[$0] }) }
         return TranscriptionLanguageResolver.choice(defaultLanguage: defaultLanguage, override: override,
@@ -165,7 +168,8 @@ extension TranscriptionLanguageSettings {
     static let shared = TranscriptionLanguageSettings(
         file: URL.applicationSupportDirectory.appending(path: "Keeper settings/transcription-language.json"))
 
-    /// The automatic queue reads this when each recording is transcribed (nil: the default).
+    /// The automatic queue reads this for each pending recording, to check its engine before export
+    /// and again when it is transcribed.
     func transcriptionLocale(for recordingID: String?) -> TranscriptionLocale {
         choice(for: recordingID).transcriptionLocale
     }
@@ -175,6 +179,12 @@ extension TranscriptionLanguageChoice {
     var transcriptionLocale: TranscriptionLocale {
         TranscriptionLocale(locale: Locale(identifier: localeIdentifier), allowsEnglishFallback: allowsEnglishFallback)
     }
+}
+
+extension KeeperAutomation {
+    /// A language choice changed or a speech engine may have become available: refresh the queue so a
+    /// recording blocked by a missing engine gets a charging wake once it can be served.
+    func transcriptionEnginesChanged() { manualTranscriptSaved() }
 }
 
 /// Views observe this; it writes through to `TranscriptionLanguageSettings.shared`.
@@ -229,13 +239,17 @@ final class KeeperTranscriptionLanguage {
 /// Archive's speech section: the default language and the chosen language's on-device engine.
 struct KeeperSpeechLanguageSection: View {
     private var model: KeeperTranscriptionLanguage { .shared }
+    @Environment(KeeperAutomation.self) private var automation
+    @Environment(\.scenePhase) private var scenePhase
     /// A running model download is cancelled if its view is rebuilt for another language.
     @State private var downloading = false
 
     var body: some View {
         Section {
-            Picker("Transcription language", selection: Binding(get: { model.defaultLanguage },
-                                                                set: { model.setDefaultLanguage($0) })) {
+            Picker("Transcription language", selection: Binding(get: { model.defaultLanguage }, set: {
+                model.setDefaultLanguage($0)
+                automation.transcriptionEnginesChanged()
+            })) {
                 ForEach(TranscriptionLanguageDefault.allCases) { Text($0.title).tag($0) }
             }
             .disabled(downloading)
@@ -248,6 +262,11 @@ struct KeeperSpeechLanguageSection: View {
                 }
             }
             .onPreferenceChange(SpeechWorkInProgressKey.self) { busy in MainActor.assumeIsolated { downloading = busy } }
+            // The status view cancels its download when it leaves; it may unmount before reporting false.
+            .onDisappear { downloading = false }
+            // A finished (or cancelled) download, or a return from Settings, may make blocked recordings servable.
+            .onChange(of: downloading) { _, busy in if !busy { automation.transcriptionEnginesChanged() } }
+            .onChange(of: scenePhase) { _, phase in if phase == .active { automation.transcriptionEnginesChanged() } }
             if downloading {
                 Text("The language can be changed once the download finishes or is cancelled.").font(.footnote)
             }
@@ -268,10 +287,13 @@ struct KeeperRecordingLanguagePicker: View {
     /// A transcription or model download is running; changing the language would cancel it.
     var busy = false
     private var model: KeeperTranscriptionLanguage { .shared }
+    @Environment(KeeperAutomation.self) private var automation
 
     var body: some View {
-        Picker("Language", selection: Binding(get: { model.override(for: recordingID) },
-                                              set: { model.setOverride($0, for: recordingID) })) {
+        Picker("Language", selection: Binding(get: { model.override(for: recordingID) }, set: {
+            model.setOverride($0, for: recordingID)
+            automation.transcriptionEnginesChanged()
+        })) {
             Text("Default (\(model.defaultLanguage.title))").tag(TranscriptionLanguage?.none)
             ForEach(TranscriptionLanguage.allCases) { Text($0.title).tag(TranscriptionLanguage?.some($0)) }
         }

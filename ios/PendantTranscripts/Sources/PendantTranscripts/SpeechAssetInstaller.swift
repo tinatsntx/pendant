@@ -99,7 +99,14 @@ public struct SpeechAssetInstaller: Sendable {
     ) async throws {
         try Task.checkCancellation()
         // Pin a button's offer to the language the user saw, even if device capabilities changed.
-        let current = if let offeredLocale { await inventory.status(for: offeredLocale) } else { await status() }
+        // A chosen language never installs another language's model, even for a mismatched offer.
+        let current: SpeechModelStatus
+        if let offeredLocale {
+            let offered = await inventory.status(for: offeredLocale)
+            current = allowsEnglishFallback ? offered : Self.sameLanguage(offered, as: locale)
+        } else {
+            current = await status()
+        }
         try Task.checkCancellation()
         switch current {
         case .installed:

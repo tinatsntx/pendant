@@ -384,6 +384,9 @@ private struct KeeperTranscript: View {
         // The picker is disabled while this button works, so a rebuild for a new language never cancels it.
         .id(language)
         .onPreferenceChange(SpeechWorkInProgressKey.self) { busy in MainActor.assumeIsolated { speechBusy = busy } }
+        // The button cancels its work when it leaves; it may unmount before reporting false.
+        .onDisappear { speechBusy = false }
+        .onChange(of: speechBusy) { _, busy in if !busy { automation.transcriptionEnginesChanged() } }
         .task(id: recording.id) {
             for await _ in await store.updates() {
                 do {
