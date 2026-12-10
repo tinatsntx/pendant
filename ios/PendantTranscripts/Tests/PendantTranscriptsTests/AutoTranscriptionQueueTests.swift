@@ -493,3 +493,67 @@ private final class FullAfterWrites: @unchecked Sendable {
     #expect(await !store.isWaitingForSpace())
     #expect(try await !queue.needsCharging())
 }
+
+/// A transcriber whose first call is held until released, like a long English recording still
+/// transcribing while the owner changes something in Settings. Later calls return at once.
+private actor HeldSpeech: Transcriber {
+    private var holdNext = true
+    private var held: CheckedContinuation<Void, Never>?
+    private var startedSignal: CheckedContinuation<Void, Never>?
+    private(set) var calls: [String] = []
+    func transcribe(audioURL: URL, recordingID: String, recordingStart: Date,
+                    progress: @escaping @Sendable (Double) -> Void) async throws -> TranscriptionResult {
+        calls.append(recordingID)
+        if holdNext {
+            holdNext = false
+            startedSignal?.resume()
+            startedSignal = nil
+            await withCheckedContinuation { held = $0 }
+        }
+        return .transcribed(Transcript(recordingID: recordingID, recordingStart: recordingStart,
+                                       segments: [.init(startOffset: 0, endOffset: 1, text: "Synthetic held words.")],
+                                       engine: .speechRecognizer, localeIdentifier: "en_US"))
+    }
+    func waitUntilStarted() async {
+        if held != nil { return }
+        await withCheckedContinuation { startedSignal = $0 }
+    }
+    func release() {
+        held?.resume()
+        held = nil
+    }
+}
+
+/// Codex review on ea5f0d7: a language that becomes available while a run is transcribing (Spanish
+/// installed in Settings while English transcribes) must leave its recordings asking for a charging
+/// wake when the run ends, not stalled until some later refresh.
+@Test func aLanguageInstalledDuringARunStillAsksForAChargingWake() async throws {
+    let root = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let store = try TranscriptStore(directory: root)
+    let gate = LanguageGate(["spanish": "No Spanish engine."])
+    let speech = HeldSpeech()
+    let queue = AutoTranscriptionQueue(store: store, transcriber: speech,
+                                       blockedRecordings: { await gate.reasons(for: $0) })
+    let work = [recording("spanish", 1), recording("english", 2)]
+    let running = Task { try await queue.run(work, deadline: .now + 30, exportWAV: wave) }
+    await speech.waitUntilStarted()
+    // The owner installs Spanish mid-run, and the host refreshes.
+    await gate.unblock()
+    #expect(try await queue.refresh(work) == 2)
+    await speech.release()
+    try await running.value
+    #expect(await speech.calls == ["english"])
+    #expect(try await store.autoTranscriptionStatus().queuedCount == 1)
+    // Summarize the English day so only the transcription queue can ask for a wake.
+    for day in try await store.daysNeedingSummary() {
+        try #require(try await store.saveSummary(DailySummary(engine: .extractive, text: "Synthetic summary."),
+                                                 for: store.transcriptDay(day)))
+    }
+    #expect(try await store.daysNeedingSummary().isEmpty)
+    #expect(try await queue.needsCharging())
+    // The wake's run serves Spanish.
+    try await queue.run(work, deadline: .now + 30, exportWAV: wave)
+    #expect(await speech.calls == ["english", "spanish"])
+    #expect(try await queue.pending(in: work).isEmpty)
+}
