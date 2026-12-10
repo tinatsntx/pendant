@@ -56,6 +56,39 @@ final class SyncEngine {
         let percentFree: Int?
     }
 
+    struct ExportProgress: Equatable {
+        let completed: Int
+        let total: Int
+        let stage: String
+    }
+
+    private final class ExportCancellation: @unchecked Sendable {
+        private let lock = NSLock()
+        private var cancelled = false
+        private var lastStage = ""
+        private var lastPublish = ContinuousClock.now - .seconds(1)
+
+        func cancel() { lock.withLock { cancelled = true } }
+        func isCancelled() -> Bool { lock.withLock { cancelled } }
+
+        func shouldPublish(stage: String, completed: Int, total: Int) -> Bool {
+            lock.withLock {
+                if cancelled { return false }
+                let now = ContinuousClock.now
+                let changedStage = stage != lastStage
+                let finished = total > 0 && completed >= total
+                if changedStage || finished || lastPublish.duration(to: now) >= .milliseconds(120) {
+                    lastStage = stage
+                    lastPublish = now
+                    return true
+                }
+                return false
+            }
+        }
+    }
+
+    private struct AutoFreeSetting: Codable { var enabled: Bool }
+
     struct Progress: Equatable {
         let window: SyncWindow
         let started: Date
@@ -137,6 +170,10 @@ final class SyncEngine {
     private(set) var recoveringArchive = false { didSet { notifyKeepScreenAwakeIfNeeded() } }
     private(set) var outstanding: [OutstandingWindow] = []
     private(set) var exporting = false { didSet { notifyKeepScreenAwakeIfNeeded() } }
+    private(set) var exportProgress: ExportProgress?
+    private var exportCancel: ExportCancellation?
+    private var lastReconciledGeneration: UInt64?
+    private var lastReconciledOutstanding: [OutstandingWindow] = []
     /// A stopped record found during an export: retired when the export ends, and no batch starts before then.
     private var retirementWaitsForExport: Bool { exporting && journal.active?.batchMayBeActive == false }
     /// The owner's Sync now, kept while a stopped record waits for the export to end. Spent only when its attempt
@@ -182,6 +219,7 @@ final class SyncEngine {
     }
     private(set) var storagePending = false
     private(set) var ownerWantsStorageFreeing = false
+    private(set) var autoFreeAfterSync = false
     private(set) var storageFreeingNotice: String?
     private(set) var backlogFreeingProgress: BacklogFreeingProgress?
     private var backlogSessionFreed = 0
@@ -192,6 +230,9 @@ final class SyncEngine {
     private var backlogTotalRetries = 0
     private var backlogUserCancelled = false
     private var backlogProgressThisConnection = false
+    private var backlogAutomatic = false
+    private var pendingAutoBacklogFree = false
+    private var autoBacklogFreePrefix: String?
     var storageFreeingAlert: String?
     /// Storage freeing is in use once a supervised trial passed or was started in this session, a storage-free
     /// request awaits its status check, or any recorder confirmed an earlier one (app-wide, not only the selected
@@ -220,6 +261,14 @@ final class SyncEngine {
             !isBusy && !recoveryNeeded && !storagePending && !exporting &&
             !maintainingStorage && journalProblem == nil && libraryProblem == nil &&
             summary.pages > 64
+    }
+    var canToggleAutoFreeAfterSync: Bool {
+        guard !isBusy, !maintainingStorage, !exporting, journalProblem == nil else { return false }
+        if autoFreeAfterSync { return true }
+        return pendant != nil && archiveReady && protectedDataAvailable && libraryProblem == nil && !recoveryNeeded && !storagePending
+    }
+    private var usesBacklogAutoFree: Bool {
+        autoFreeAfterSync && trialRecorder == nil && !storageTrialPassed
     }
     var isFreeingBacklog: Bool {
         purpose == .freeBacklog && phase != .idle
@@ -411,6 +460,7 @@ final class SyncEngine {
         diagnosticsStore.load()
         diagnostics = diagnosticsStore.diagnostics
         diagnosticsProblem = diagnosticsStore.problem
+        loadAutoFreeSetting()
         reloadJournal()
         refreshSummary()
         diagnosticsStore.onProblemChange = { [weak self] problem in self?.diagnosticsProblem = problem }
@@ -450,6 +500,7 @@ final class SyncEngine {
 
     func reloadJournal() {
         guard phase == .idle else { return }
+        lastReconciledGeneration = nil
         do {
             let loaded = try store.load()
             // The unverified-batch hold, found by a new process: the deferred lock is written before anything else
@@ -824,6 +875,7 @@ final class SyncEngine {
         protectedDataAvailable = available
         if unlocked {
             waitForUnlock = false
+            lastReconciledGeneration = nil
             pendingWakes.insert(.unlock)
             if library == nil && journalProblem == nil { launch() }
         }
@@ -1019,21 +1071,33 @@ final class SyncEngine {
     }
 
     private func reconcileHistory() {
-        guard phase == .idle, archiveReady, !outstanding.isEmpty, historyCheck == nil, let library else { return }
+        guard phase == .idle, archiveReady, !exporting, !outstanding.isEmpty, historyCheck == nil, let library else { return }
+        let generation = KeeperArchive.privacyGeneration
+        if lastReconciledGeneration == generation && lastReconciledOutstanding == outstanding { return }
         let check = HistoryCheck()
         historyCheck = check
         let windows = outstanding
+        var hadError = false
         for (offset, saved) in windows.enumerated() {
             work.submit({ try library.remaining(in: saved, checkCancellation: check.checkCancellation) }) { [weak self] result in
                 guard let self, self.historyCheck === check else { return }
-                if offset == windows.count - 1 { self.historyCheck = nil }
                 do {
                     let gaps = try result.get()
                     let pending = self.journal.history.contains { $0.id == saved.id && $0.needsCoverageReconciliation == true }
                     if pending || gaps != saved.gaps { try self.store.reconcile(saved, remaining: gaps) }
                     self.outstanding = self.journal.outstanding ?? []
                     self.lastOutcome = self.journal.history.last
-                } catch { self.message = "Saved window coverage could not be verified (\(error))." }
+                } catch {
+                    hadError = true
+                    self.message = "Saved window coverage could not be verified (\(error))."
+                }
+                if offset == windows.count - 1 {
+                    self.historyCheck = nil
+                    if !hadError {
+                        self.lastReconciledGeneration = generation
+                        self.lastReconciledOutstanding = self.outstanding
+                    }
+                }
             }
         }
     }
@@ -1043,17 +1107,47 @@ final class SyncEngine {
         historyCheck = nil
     }
 
+    func cancelExport() {
+        guard exporting, let cancel = exportCancel else { return }
+        cancel.cancel()
+        if let current = exportProgress {
+            exportProgress = ExportProgress(completed: current.completed, total: current.total, stage: "Cancelling export…")
+        }
+    }
+
     func exportArchive(documents: URL, complete: Bool = false) {
         guard phase == .idle, activeFreeingJobs == 0, !maintainingStorage, !exporting, let library else {
             exportMessage = "Export could not start. Wait for the archive to be ready and other work to finish, then retry."
             return
         }
+        cancelHistoryCheck()
         let staging = store.directory.appending(path: "ExportStaging", directoryHint: .isDirectory)
         do {
             let extra = ["sync-journal.json": try JSONEncoder.keeper.encode(store.journal)]
+            let cancel = ExportCancellation()
+            exportCancel = cancel
+            exportMessage = nil
+            exportProgress = ExportProgress(completed: 0, total: summary.pages, stage: "Checking archive…")
             exporting = true
-            work.submit({ try library.export(documents: documents, staging: staging, extra: extra, complete: complete) }) { [weak self] result in
+            work.submit({
+                try library.export(
+                    documents: documents,
+                    staging: staging,
+                    extra: extra,
+                    complete: complete,
+                    isCancelled: { cancel.isCancelled() },
+                    onProgress: { [weak self] completed, total, stage in
+                        guard cancel.shouldPublish(stage: stage, completed: completed, total: total) else { return }
+                        DispatchQueue.main.async {
+                            guard let self, self.exportCancel === cancel, self.exporting else { return }
+                            self.exportProgress = ExportProgress(completed: completed, total: total, stage: stage)
+                        }
+                    }
+                )
+            }) { [weak self] result in
                 guard let self else { return }
+                self.exportCancel = nil
+                self.exportProgress = nil
                 self.exporting = false
                 // A stopped record found during the export is retired now.
                 if self.phase == .idle { _ = self.retireStoppedRecord() }
@@ -1066,10 +1160,17 @@ final class SyncEngine {
                 else if self.reconciliationRequested { _ = self.beginReconciliationIfReady() }
                 do {
                     let folder = try result.get()
+                    self.storageRevision += 1
                     self.exportMessage = "Exported to Files › On My iPhone › \(KeeperAppName.display) › Exports › \(folder.lastPathComponent)."
+                } catch KeeperArchiveError.exportCancelled {
+                    self.exportMessage = "Export cancelled."
                 } catch { self.exportMessage = "Export failed: \(error.localizedDescription)" }
             }
-        } catch { exportMessage = "Export failed: \(error.localizedDescription)" }
+        } catch {
+            exportCancel = nil
+            exportProgress = nil
+            exportMessage = "Export failed: \(error.localizedDescription)"
+        }
     }
 
     private func backgroundTaskExpired() {
@@ -1220,7 +1321,9 @@ final class SyncEngine {
             refreshFreeingState()
             // A failure notice from either step stays shown; the coordinator's own notice does not replace it.
             if applied && retired {
-                storageFreeingNotice = coordinator.notice
+                if !autoFreeAfterSync || storageTrialPassed || storagePending {
+                    storageFreeingNotice = coordinator.notice
+                }
                 if let notice = coordinator.notice, notice.contains("locked") { alertStorageFreeing(notice) }
             }
             reconciliationRequested = coordinator.needsReconciliation
@@ -1257,15 +1360,35 @@ final class SyncEngine {
         if phase == .idle { trialRecorder = nil } else { storageTrialStarted = true }
     }
 
-    func freeArchivedPendantStorage() {
-        reloadJournal()
-        guard canFreeArchivedBacklog else { return }
-        attempt = .manual
-        automaticCleanupUsed = false
-        lastInterruptionDetail = nil
-        activeManualRetryLabel = nil
-        manualReconnectRetries = 0
-        storageFreeingNotice = nil
+    private var autoFreeSettingURL: URL { store.directory.appending(path: "auto-free-setting.json") }
+
+    private func loadAutoFreeSetting() {
+        guard let bytes = try? Data(contentsOf: autoFreeSettingURL),
+              let saved = try? JSONDecoder.keeper.decode(AutoFreeSetting.self, from: bytes) else {
+            autoFreeAfterSync = false
+            return
+        }
+        autoFreeAfterSync = saved.enabled
+    }
+
+    func setAutoFreeAfterSync(_ enabled: Bool) {
+        if enabled && !canToggleAutoFreeAfterSync {
+            storageFreeingNotice = "Wait for the archive to be ready and current work to finish, then turn on automatic freeing."
+            return
+        }
+        do {
+            try SyncJournalStore.prepare(store.directory, policy: store.policy)
+            try store.policy.writeSyncMetadata(JSONEncoder.keeper.encode(AutoFreeSetting(enabled: enabled)), to: autoFreeSettingURL)
+            autoFreeAfterSync = enabled
+            storageFreeingNotice = enabled
+                ? "Automatic storage freeing is on. Keeper will free archived pages on your Pendant after each complete sync, keeping the newest 64 pages."
+                : "Automatic storage freeing is off."
+        } catch {
+            storageFreeingNotice = "Automatic storage freeing setting could not be saved: \(error.localizedDescription)"
+        }
+    }
+
+    private func resetBacklogSessionState(automatic: Bool, prefix: String? = nil) {
         backlogFreeingProgress = nil
         backlogSessionFreed = 0
         backlogSessionTarget = nil
@@ -1275,6 +1398,20 @@ final class SyncEngine {
         backlogTotalRetries = 0
         backlogUserCancelled = false
         backlogProgressThisConnection = false
+        backlogAutomatic = automatic
+        autoBacklogFreePrefix = prefix
+    }
+
+    func freeArchivedPendantStorage() {
+        reloadJournal()
+        guard canFreeArchivedBacklog else { return }
+        attempt = .manual
+        automaticCleanupUsed = false
+        lastInterruptionDetail = nil
+        activeManualRetryLabel = nil
+        manualReconnectRetries = 0
+        storageFreeingNotice = nil
+        resetBacklogSessionState(automatic: false)
         begin(.freeBacklog)
     }
 
@@ -1464,9 +1601,15 @@ final class SyncEngine {
     }
 
     private var canAutoRetryBacklog: Bool {
-        purpose == .freeBacklog && !backlogUserCancelled && protectedDataAvailable && archiveReady &&
+        let maxRetries = foreground ? 60 : 3
+        return purpose == .freeBacklog && !backlogUserCancelled && protectedDataAvailable && archiveReady &&
             !suppressStorageWork && !maintainingStorage && !exporting &&
-            backlogZeroProgressRetries < 5 && backlogTotalRetries < 60
+            backlogZeroProgressRetries < 5 && backlogTotalRetries < maxRetries
+    }
+
+    private func formatBacklogFinalMessage(_ notice: String) -> String {
+        if let prefix = autoBacklogFreePrefix, !prefix.isEmpty { return "\(prefix) \(notice)" }
+        return notice
     }
 
     private func runBacklogFreeing(_ link: KeeperFreeingConnection, target: UUID, library: KeeperArchive) {
@@ -1497,22 +1640,27 @@ final class SyncEngine {
                 try self.checkBacklogReservation(link)
                 var currentStatus = try await link.readStatus()
                 try self.checkBacklogReservation(link)
+                self.automation?.observeStorage(freePages: currentStatus.state.freePages, totalPages: currentStatus.state.totalPages, at: self.now())
 
                 guard let initialStored = currentStatus.storedRange else {
-                    finalMessage = self.backlogSessionFreed > 0
-                        ? "Freed \(self.backlogSessionFreed.formatted()) archived pages on Pendant (100% free)."
+                    let verb = self.backlogAutomatic ? "Auto-freed" : "Freed"
+                    let notice = self.backlogSessionFreed > 0
+                        ? "\(verb) \(self.backlogSessionFreed.formatted()) archived pages on Pendant (100% free)."
                         : "Your Pendant has no stored pages to free."
-                    self.storageFreeingNotice = finalMessage
+                    self.storageFreeingNotice = notice
+                    finalMessage = self.formatBacklogFinalMessage(notice)
                     if self.reserved === link { self.end(finalMessage) }
                     return
                 }
                 guard UInt64(initialStored.upperBound) - UInt64(initialStored.lowerBound) >= UInt64(keepMargin) else {
+                    let verb = self.backlogAutomatic ? "Auto-freed" : "Freed"
                     let totalSlots = max(1, currentStatus.state.totalPages)
                     let percentFree = Int((Double(currentStatus.state.freePages) / Double(totalSlots) * 100.0).rounded())
-                    finalMessage = self.backlogSessionFreed > 0
-                        ? "Freed \(self.backlogSessionFreed.formatted()) archived pages on Pendant. \(initialStored.count.formatted()) pages remain (\(percentFree)% free)."
+                    let notice = self.backlogSessionFreed > 0
+                        ? "\(verb) \(self.backlogSessionFreed.formatted()) archived pages on Pendant. \(initialStored.count.formatted()) pages remain (\(percentFree)% free)."
                         : "Your Pendant only has \(initialStored.count.formatted()) stored pages (keeping the newest \(keepMargin))."
-                    self.storageFreeingNotice = finalMessage
+                    self.storageFreeingNotice = notice
+                    finalMessage = self.formatBacklogFinalMessage(notice)
                     if self.reserved === link { self.end(finalMessage) }
                     return
                 }
@@ -1606,6 +1754,7 @@ final class SyncEngine {
                         self.backlogSessionFreed += delta
                         self.backlogProgressThisConnection = true
                         self.backlogZeroProgressRetries = 0
+                        self.automation?.observeStorage(freePages: after.state.freePages, totalPages: after.state.totalPages, at: self.now())
                         let percentFree = Int((Double(after.state.freePages) / Double(max(1, after.state.totalPages)) * 100.0).rounded())
                         let displayTarget = max(sessionTarget, self.backlogSessionFreed)
                         self.backlogFreeingProgress = BacklogFreeingProgress(freed: self.backlogSessionFreed, target: displayTarget, percentFree: percentFree)
@@ -1624,6 +1773,7 @@ final class SyncEngine {
                         self.backlogSessionFreed += delta
                         self.backlogProgressThisConnection = true
                         self.backlogZeroProgressRetries = 0
+                        self.automation?.observeStorage(freePages: after.state.freePages, totalPages: after.state.totalPages, at: self.now())
                         let percentFree = Int((Double(after.state.freePages) / Double(max(1, after.state.totalPages)) * 100.0).rounded())
                         let displayTarget = max(sessionTarget, self.backlogSessionFreed)
                         self.backlogFreeingProgress = BacklogFreeingProgress(freed: self.backlogSessionFreed, target: displayTarget, percentFree: percentFree)
@@ -1649,18 +1799,26 @@ final class SyncEngine {
                     }
                 }
 
+                self.automation?.observeStorage(freePages: currentStatus.state.freePages, totalPages: currentStatus.state.totalPages, at: self.now())
                 let remainingStored = currentStatus.storedRange?.count ?? 0
                 let totalSlots = max(1, currentStatus.state.totalPages)
                 let percentFree = Int((Double(currentStatus.state.freePages) / Double(totalSlots) * 100.0).rounded())
-                self.recordBluetoothDiagnostic(detail: "Backlog free finished: freed=\(self.backlogSessionFreed), oldest=\(currentStatus.state.oldest), free=\(currentStatus.state.freePages)/\(currentStatus.state.totalPages)")
+                let verb = self.backlogAutomatic ? "Auto-freed" : "Freed"
+                self.recordBluetoothDiagnostic(detail: "Backlog free finished (\(self.backlogAutomatic ? "auto" : "manual")): freed=\(self.backlogSessionFreed), oldest=\(currentStatus.state.oldest), free=\(currentStatus.state.freePages)/\(currentStatus.state.totalPages)")
+                let noticeText: String
                 if let haltNotice {
-                    finalMessage = self.backlogSessionFreed > 0
-                        ? "Freed \(self.backlogSessionFreed.formatted()) pages. \(haltNotice)"
+                    noticeText = self.backlogSessionFreed > 0
+                        ? "\(verb) \(self.backlogSessionFreed.formatted()) pages. \(haltNotice)"
                         : haltNotice
                 } else {
-                    finalMessage = "Freed \(self.backlogSessionFreed.formatted()) archived pages on Pendant. \(remainingStored.formatted()) pages remain (\(percentFree)% free)."
+                    noticeText = "\(verb) \(self.backlogSessionFreed.formatted()) archived pages on Pendant. \(remainingStored.formatted()) pages remain (\(percentFree)% free)."
                 }
-                self.storageFreeingNotice = finalMessage
+                self.storageFreeingNotice = noticeText
+                if let prefix = self.autoBacklogFreePrefix, !prefix.isEmpty {
+                    finalMessage = "\(prefix) \(noticeText)"
+                } else {
+                    finalMessage = noticeText
+                }
             } catch is CancellationError {
                 finalMessage = self.backlogSessionFreed > 0
                     ? "Stopped after freeing \(self.backlogSessionFreed.formatted()) pages on Pendant."
@@ -2101,7 +2259,7 @@ final class SyncEngine {
             return
         }
         if case let .payload(data) = event {
-            if batch != nil, mayPersistBatchTraffic {
+            if batch != nil, mayPersistBatchTraffic, !usesBacklogAutoFree {
                 let rejected = batch?.rejection
                 batch?.receive(data)
                 if rejected == nil, let reason = batch?.rejection {
@@ -2312,6 +2470,19 @@ final class SyncEngine {
         }
         checkedSnapshot = snapshot
         if attempt == .automatic, automation?.recentlyVerified(snapshot, recorder: target, now: now()) == true {
+            if usesBacklogAutoFree, archiveReady, protectedDataAvailable, !maintainingStorage, !exporting, !storagePending,
+               !snapshot.isEmpty, let state = try? StorageState(snapshot: snapshot),
+               let liveScope = try? PageScope(device: target.uuidString, session: state.session, epoch: KeeperArchive.epoch),
+               let status = try? StorageFreeingStatus(backlogPayload: data, scope: liveScope, connection: connection, requestID: request),
+               let stored = status.storedRange, UInt64(stored.upperBound) - UInt64(stored.lowerBound) >= 64,
+               let library {
+                skippedRecent = true
+                purpose = .freeBacklog
+                resetBacklogSessionState(automatic: true, prefix: "Already archived.")
+                let link = reserve(liveScope, allowBacklogStatus: true, timeout: max(timing.status, 25))
+                runBacklogFreeing(link, target: target, library: library)
+                return
+            }
             skippedRecent = true
             end("Checked the Pendant. Its recently synced page range is unchanged.")
             return
@@ -2550,12 +2721,14 @@ final class SyncEngine {
     /// the journal hold keeps the batch unverified.
     private func examineEarly(_ data: Data, heldAt heldIndex: Int) {
         let recorder = target?.uuidString ?? "?"
-        if earlyProbe == nil { earlyProbe = batch }
-        if earlyProbe != nil {
-            let rejected = earlyProbe?.rejection
-            earlyProbe?.receive(data)
-            if rejected == nil, let reason = earlyProbe?.rejection {
-                reportHeldAnomaly(reason, evidenceIndex: 0, heldAt: heldIndex)
+        if !usesBacklogAutoFree {
+            if earlyProbe == nil { earlyProbe = batch }
+            if earlyProbe != nil {
+                let rejected = earlyProbe?.rejection
+                earlyProbe?.receive(data)
+                if rejected == nil, let reason = earlyProbe?.rejection {
+                    reportHeldAnomaly(reason, evidenceIndex: 0, heldAt: heldIndex)
+                }
             }
         }
         let buffers = FlashPage.storageBufferPrefix(in: data).buffers
@@ -2844,8 +3017,8 @@ final class SyncEngine {
             let confirmed = mayPersistBatchTraffic
             // Before any other condition, so an earlier disqualification never skips it.
             let resolved = fragmentsResolved(at: "the stop status")
-            if let witness = batch, confirmed, resolved, freeingAvailable, !reconciliationBlocked, protectedDataAvailable,
-               !suppressStorageWork {
+            if !usesBacklogAutoFree, let witness = batch, confirmed, resolved, freeingAvailable, !reconciliationBlocked,
+               protectedDataAvailable, !suppressStorageWork {
                 do {
                     let stop = try StorageFreeingStatus(payload: data, scope: witness.scope, connection: connection, requestID: request)
                     try batch?.finish(stop)
@@ -2857,11 +3030,20 @@ final class SyncEngine {
                 } catch {
                     if witness.rejection == nil { storageAnomaly("Invalid batch observation on \(target): \(error)") }
                 }
+            } else if reserved == nil, usesBacklogAutoFree, confirmed, resolved, !suppressStorageWork,
+                      archiveReady, protectedDataAvailable, !maintainingStorage, !exporting, !storagePending,
+                      let stopState = try? StorageState(payload: data),
+                      let stopScope = try? PageScope(device: target.uuidString, session: stopState.session, epoch: KeeperArchive.epoch),
+                      let stopStatus = try? StorageFreeingStatus(backlogPayload: data, scope: stopScope, connection: connection, requestID: request),
+                      let stored = stopStatus.storedRange,
+                      UInt64(stored.upperBound) - UInt64(stored.lowerBound) >= 64 {
+                _ = reserve(stopScope, allowBacklogStatus: true, timeout: max(timing.status, 25))
+                pendingAutoBacklogFree = true
             }
             batch = nil
             // `.freeing` needs every one of these; anything else is the plain cleanup path.
-            if confirmed, resolved, let reserved, reserved.failure == nil, !suppressStorageWork, !reconciliationBlocked,
-               stoppedWitness != nil {
+            if confirmed, resolved, let reserved, reserved.failure == nil, !suppressStorageWork,
+               ((!reconciliationBlocked && stoppedWitness != nil) || pendingAutoBacklogFree) {
                 phase = .freeing
                 cancelTimer()
                 drain()
@@ -2938,6 +3120,21 @@ final class SyncEngine {
             : (note.isEmpty ? "The sync ended early." : note) + " \(missing.formatted()) of \(current.window.count.formatted()) pages still to download."
         if current.conflicts > 0 {
             text += " \(current.conflicts) page(s) differed from the archived copy and were kept separately for review."
+        }
+        if pendingAutoBacklogFree {
+            pendingAutoBacklogFree = false
+            endingBatch = nil
+            stoppedWitness = nil
+            if result.hasVerifiedCoverage, let link = reserved, link.failure == nil,
+               let target, let library, archiveReady, protectedDataAvailable, !maintainingStorage, !exporting {
+                if current.conflicts == 0 && current.unverified == 0 { verified = true }
+                purpose = .freeBacklog
+                resetBacklogSessionState(automatic: true, prefix: complete ? "Synced \(current.newPages.formatted()) new pages." : nil)
+                runBacklogFreeing(link, target: target, library: library)
+                return
+            }
+            end(text, retryAfterDisconnect: retryAfterStall && missing > 0)
+            return
         }
         if let link = reserved {
             endingBatch = nil
@@ -3061,7 +3258,10 @@ final class SyncEngine {
         freeingJob = nil
         if !allowBacklogRetry {
             backlogFreeingProgress = nil
+            backlogAutomatic = false
+            autoBacklogFreePrefix = nil
         }
+        pendingAutoBacklogFree = false
         batch = nil
         confirmedBatch = nil
         discardEarlyTraffic()

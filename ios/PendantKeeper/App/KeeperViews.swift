@@ -4,6 +4,7 @@ import SwiftUI
 struct SyncTab: View {
     @Environment(SyncEngine.self) private var engine
     @State private var confirmingBacklogFree = false
+    @State private var confirmingAutoFree = false
 
     var body: some View {
         NavigationStack {
@@ -72,6 +73,18 @@ struct SyncTab: View {
                         }
                         LabeledContent("Pendant storage used", value: AutoSyncScheduler.storageUsedLabel(
                             fraction: auto.state.storageFraction, observed: auto.state.storageObserved))
+                        Toggle("Automatic storage freeing", isOn: Binding(
+                            get: { engine.autoFreeAfterSync },
+                            set: { next in
+                                if next { confirmingAutoFree = true } else { engine.setAutoFreeAfterSync(false) }
+                            }
+                        ))
+                        .disabled(!engine.canToggleAutoFreeAfterSync)
+                        .confirmationDialog("Turn on automatic storage freeing?", isPresented: $confirmingAutoFree) {
+                            Button("Turn on automatic freeing", role: .destructive) { engine.setAutoFreeAfterSync(true) }
+                        } message: {
+                            Text("After each complete sync saves recordings to this iPhone, Keeper will automatically free older archived pages on your Pendant, always keeping the newest 64 pages.")
+                        }
                         Toggle("Daily audio summary", isOn: Binding(get: { auto.state.dailyEnabled },
                             set: { auto.setDailyEnabled($0, now: Date()) }))
                             .disabled(!auto.state.qualified)
@@ -92,6 +105,25 @@ struct SyncTab: View {
                                  + (freeing.percentFree.map { " (\($0)% free on Pendant)" } ?? ""))
                                 .font(.caption.monospacedDigit())
                                 .foregroundStyle(.secondary)
+                        }
+                    }
+                    if engine.exporting {
+                        VStack(alignment: .leading, spacing: 6) {
+                            if let exp = engine.exportProgress, exp.total > 0 {
+                                ProgressView(value: Double(min(exp.completed, exp.total)), total: Double(exp.total))
+                                Text("\(exp.stage) \(exp.completed.formatted()) of \(exp.total.formatted()) pages")
+                                    .font(.caption.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                            } else {
+                                HStack {
+                                    ProgressView()
+                                    Text(engine.exportProgress?.stage ?? "Exporting archive…")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                            Button("Cancel export", role: .destructive) { engine.cancelExport() }
+                                .font(.caption)
                         }
                     }
                     if engine.phase == .idle {
@@ -266,7 +298,9 @@ struct ArchiveTab: View {
                         engine.exportArchive(documents: .documentsDirectory, complete: true)
                     }
                 }
-                StorageFreeingSettings(hasPassedTrial: engine.storageTrialPassed, pending: engine.storagePending,
+                StorageFreeingSettings(autoFreeAfterSync: engine.autoFreeAfterSync,
+                                       canToggleAutoFree: engine.canToggleAutoFreeAfterSync,
+                                       hasPassedTrial: engine.storageTrialPassed, pending: engine.storagePending,
                                        ownerWantsAutomatic: engine.ownerWantsStorageFreeing,
                                        canStartTrial: engine.canStartStorageTrial,
                                        canFreeBacklog: engine.canFreeArchivedBacklog,
@@ -275,6 +309,7 @@ struct ArchiveTab: View {
                                        backlogTarget: engine.backlogFreeingProgress?.target,
                                        backlogPercentFree: engine.backlogFreeingProgress?.percentFree,
                                        notice: engine.storageFreeingNotice,
+                                       setAutoFree: engine.setAutoFreeAfterSync,
                                        setAutomatic: engine.setAutomaticStorageFreeing,
                                        startTrial: engine.startStorageTrial,
                                        startBacklogFree: engine.freeArchivedPendantStorage,
@@ -323,12 +358,33 @@ struct ArchiveTab: View {
                     Section("Speech model") { SpeechModelStatusView() }
                 }
                 Section("Export") {
-                    Button(exportLabel) {
-                        engine.exportArchive(documents: .documentsDirectory)
+                    if engine.exporting {
+                        VStack(alignment: .leading, spacing: 6) {
+                            if let exp = engine.exportProgress, exp.total > 0 {
+                                ProgressView(value: Double(min(exp.completed, exp.total)), total: Double(exp.total))
+                                Text("\(exp.stage) \(exp.completed.formatted()) of \(exp.total.formatted()) pages")
+                                    .font(.caption.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                            } else {
+                                HStack {
+                                    ProgressView()
+                                    Text(engine.exportProgress?.stage ?? "Exporting archive…")
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                        }
+                        Button("Cancel export", role: .destructive) { engine.cancelExport() }
+                    } else {
+                        Button(exportLabel) {
+                            engine.exportArchive(documents: .documentsDirectory)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(engine.phase != .idle || engine.maintainingStorage || !engine.summary.canExport)
                     }
-                        .disabled(engine.exporting || engine.phase != .idle || engine.maintainingStorage || !engine.summary.canExport)
                     if let message = engine.exportMessage {
-                        Text(message).font(.footnote)
+                        Text(message)
+                            .font(.footnote)
+                            .foregroundStyle(message.hasPrefix("Export failed") ? Color.red : Color.secondary)
                     }
                     Text("Copies local pages, the ledger and manifests to Files › On My iPhone › \(KeeperAppName.display) › Exports. The manifest lists originals held in iCloud Drive.")
                         .font(.footnote).foregroundStyle(.secondary)
