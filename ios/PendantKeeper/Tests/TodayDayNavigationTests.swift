@@ -11,6 +11,71 @@ final class TodayDayNavigationTests: XCTestCase {
                           encoding: .utf8).replacingOccurrences(of: "\r\n", with: "\n")
     }
 
+    private func section(_ text: String, from start: String, to end: String) -> String {
+        guard let lower = text.range(of: start),
+              let upper = text.range(of: end, range: lower.upperBound..<text.endIndex) else { return "" }
+        return String(text[lower.lowerBound..<upper.lowerBound])
+    }
+
+    // MARK: Review round 3 repros
+
+    /// Bug 1: inside the pager, a day's summary must not set a navigation title of its own; prefetched neighbour
+    /// pages would otherwise set the bar's title to another day.
+    func testPagerDaysSetNoTitleOfTheirOwn() throws {
+        let today = try todayView()
+        let content = section(today, from: "@ViewBuilder private func dayContent(_ day: String, _ status: TodayDayStatus) -> some View {",
+                              to: "\n    }\n")
+        let full = section(content, from: "case .listed(.full):", to: "case .listed(.notesOnly):")
+        XCTAssertTrue(full.contains(".withoutNavigationTitle()"), "the pager's page hides the summary's own title")
+        let summary = section(today, from: "public struct DailySummaryView<Accessory: View>: View {", to: "\n}\n")
+        XCTAssertFalse(summary.isEmpty)
+        XCTAssertFalse(summary.contains("        .navigationTitle(day)\n"), "no unconditional title")
+        XCTAssertTrue(summary.contains("var showsNavigationTitle = true"), "standalone callers keep the title")
+        // The pager sets the one title, from its selected day.
+        let pager = section(today, from: "private struct TodayDayPager<Content: View>: View {", to: "\n}\n")
+        XCTAssertTrue(pager.contains(".navigationTitle(day)"))
+    }
+
+    /// Bug 5: the pager keeps its page list in state, built outside `body`; `body` builds no list, sorts nothing
+    /// and finds the selected page without a search.
+    func testThePagerKeepsItsPagesOutOfBody() throws {
+        let today = try todayView()
+        let pager = section(today, from: "private struct TodayDayPager<Content: View>: View {", to: "\n}\n")
+        XCTAssertFalse(pager.isEmpty)
+        XCTAssertFalse(pager.contains("private var pages: [String] {"), "no page list computed on every read")
+        XCTAssertTrue(pager.contains("@State private var pages: TodayDayPages?"))
+        let body = section(pager, from: "    var body: some View {", to: "\n    }\n")
+        XCTAssertFalse(body.isEmpty)
+        for built in ["TodayDayNavigation.pages(", "TodayDayPages(", "listedDays", "firstIndex(of:"] {
+            XCTAssertFalse(body.contains(built), "body evaluates " + built)
+        }
+        XCTAssertFalse(pager.contains("listedDays"), "no sort of every listed day")
+    }
+
+    /// Bug 6: the window is rebuilt around the selected day (not the opened one) when it goes stale, including
+    /// at midnight.
+    func testThePagerWindowIsAnchoredOnTheSelectedDay() throws {
+        let today = try todayView()
+        let pager = section(today, from: "private struct TodayDayPager<Content: View>: View {", to: "\n}\n")
+        XCTAssertTrue(pager.contains("TodayDayPages(around: day, earliest: calendar.earliestDay, today: todayName)"))
+        XCTAssertTrue(pager.contains("pages.isStale(selected: day, earliest: calendar.earliestDay, today: todayName)"))
+        XCTAssertFalse(pager.contains("TodayDayNavigation.pages(opened: opened,"), "anchored on the opened day")
+    }
+
+    /// Bug 6 (the hazard, pure): with more days than the window holds, a window anchored on the opened day can lose
+    /// the selected day when midnight passes; one anchored on the selected day keeps it.
+    func testAWindowAnchoredOnTheOpenedDayCanLoseTheSelectedDayAtMidnight() {
+        let opened = "2026-12-10"
+        let window = TodayDayNavigation.pages(opened: opened, earliest: "2020-01-01", today: opened, limit: 30)
+        let selected = window[0]  // swiped back to the window's first day
+        XCTAssertEqual(selected, "2026-11-11")
+        let afterMidnight = "2026-12-11"
+        XCTAssertFalse(TodayDayNavigation.pages(opened: opened, earliest: "2020-01-01", today: afterMidnight, limit: 30)
+            .contains(selected))
+        XCTAssertTrue(TodayDayNavigation.pages(opened: selected, earliest: "2020-01-01", today: afterMidnight, limit: 30)
+            .contains(selected))
+    }
+
     private func keeperSource(_ name: String) throws -> String {
         let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
         return try String(contentsOf: root.appendingPathComponent("App/" + name), encoding: .utf8)

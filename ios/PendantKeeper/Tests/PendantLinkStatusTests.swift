@@ -258,6 +258,22 @@ final class PendantLinkStatusTests: XCTestCase {
         XCTAssertEqual(D.route(awaitingPendant: true, awaitingBattery: false, foundPendant: false, failed: true), .pendantFailed)
     }
 
+    /// Review round 3, bug 4: a battery discovery is issued only while no Pendant discovery is outstanding (the
+    /// radio's fence), so when both are outstanding the first callback answers the battery's, even if the Pendant
+    /// service is already cached in `p.services` (a restored peripheral). It must not move Pendant setup forward.
+    func testWhenBothDiscoveriesAreOutstandingTheFirstCallbackIsTheBatterys() {
+        for foundPendant in [false, true] {
+            for failed in [false, true] {
+                XCTAssertEqual(PendantServiceDiscovery.route(awaitingPendant: true, awaitingBattery: true,
+                                                             foundPendant: foundPendant, failed: failed), .battery,
+                               "foundPendant \(foundPendant), failed \(failed)")
+            }
+        }
+        // The Pendant's own callback then follows the old rule exactly, error included.
+        XCTAssertEqual(PendantServiceDiscovery.route(awaitingPendant: true, awaitingBattery: false, foundPendant: true, failed: true),
+                       .pendantFailed)
+    }
+
     /// A battery discovery never lets the Pendant path proceed without its service and never fails it: every
     /// combination either proceeds with the service, or is charged to the battery and leaves the Pendant
     /// discovery to the next callback.
