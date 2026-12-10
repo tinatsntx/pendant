@@ -183,7 +183,7 @@ final class SyncEngine {
     /// The owner's Sync now, kept while a stopped record waits for the export to end. Spent only when its attempt
     /// starts; dropped when the owner leaves Keeper, since nothing they asked for in the foreground starts later.
     private var syncAfterExport = false
-    private var archiveReady = false
+    private(set) var archiveReady = false
     private var protectedDataAvailable: Bool
     private var lockedCaptureReady = false
     private var waitForUnlock = false
