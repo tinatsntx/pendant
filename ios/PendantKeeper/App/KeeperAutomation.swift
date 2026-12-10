@@ -1,6 +1,8 @@
 @preconcurrency import BackgroundTasks
 import Foundation
 import Observation
+import PendantConversations
+import PendantModels
 import PendantTranscripts
 import UIKit
 @preconcurrency import UserNotifications
@@ -80,7 +82,34 @@ final class KeeperAutomation {
             catch { NSLog("Keeper could not reschedule transcription: %@", error.localizedDescription) }
             throw error
         }
-        try await coordinator.runCharging(deadline: deadline, expiration: expiration)
+        var transcription: (any Error)?
+        do { try await coordinator.runCharging(deadline: deadline, expiration: expiration) } catch { transcription = error }
+        if !(transcription is CancellationError) && !Task.isCancelled {
+            await writeConversationCards(engine: engine, deadline: deadline)
+        }
+        if let transcription { throw transcription }
+    }
+
+    /// Phase 2a: Today's conversation cards, written to `Assistant Cache` after transcription and daily notes,
+    /// by Apple's on-device model or the extractive fallback, never during a sync batch, within the same
+    /// deadline (docs/keeper-ai-design.md §5.1, §5.4). A run left unfinished asks for another charging run.
+    private func writeConversationCards(engine: SyncEngine, deadline: Date) async {
+        guard let media, let privacy = KeeperPrivacy.shared, let support = try? SyncJournalStore.defaultDirectory() else { return }
+        do {
+            let store = try media.openTranscriptStore()
+            // On device only: ConversationWriter never uses a provider that is not on the phone.
+            let apple = (try? privacy.library.loadCatalog())?.provider("apple").map { AppleOnDeviceProvider(spec: $0) }
+            let generator = ConversationGenerator(store: store, cache: ConversationCache(support: support), marks: privacy.marks,
+                                                  writer: ConversationWriter(provider: apple),
+                                                  isSyncBatchRunning: { await MainActor.run { engine.isBusy } })
+            let outcome = try await withTranscriptionDeadline(deadline) { try await generator.run(until: deadline) }
+            if outcome.needsAnotherRun { try requestCharging() }
+        } catch is CancellationError {
+        } catch {
+            NSLog("Keeper could not write conversation cards: %@", error.localizedDescription)
+            do { try requestCharging() }
+            catch { NSLog("Keeper could not reschedule conversation cards: %@", error.localizedDescription) }
+        }
     }
 }
 

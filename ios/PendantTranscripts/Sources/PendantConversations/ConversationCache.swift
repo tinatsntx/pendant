@@ -1,0 +1,468 @@
+import Foundation
+import PendantTranscripts
+
+/// A topic row: a few words, and the passage where the topic first comes up, so a tap plays from there.
+public struct ConversationTopic: Codable, Equatable, Sendable {
+    public let title: String
+    public let anchor: PassageAnchor
+
+    public init(title: String, anchor: PassageAnchor) {
+        self.title = title
+        self.anchor = anchor
+    }
+}
+
+/// What a card says about its conversation.
+public struct ConversationNotes: Codable, Equatable, Sendable {
+    public let title: String
+    public let summary: String
+    public let topics: [ConversationTopic]
+
+    public init(title: String, summary: String, topics: [ConversationTopic]) {
+        self.title = title
+        self.summary = summary
+        self.topics = topics
+    }
+}
+
+/// Who wrote a card's notes.
+public enum ConversationEngine: String, Codable, Sendable {
+    /// Apple's on-device model.
+    case onDeviceModel = "on-device-model"
+    /// Keeper's own extractive fallback, when no model is available or the model's answer was unusable.
+    case extractive
+}
+
+/// One cached conversation, as `conversations.sqlite3` holds it.
+public struct StoredConversation: Equatable, Sendable {
+    public let id: String
+    public let day: String
+    public let start: Date
+    public let end: Date
+    /// The recordings and offsets it draws on.
+    public let sources: [ConversationSource]
+    public let firstPassage: PassageAnchor
+    /// `ConversationSpan.fingerprint` of the passages the notes were written from (design §5.4).
+    public let sourceFingerprint: String
+    public let isPrivate: Bool
+    /// Nil for a Private conversation: nothing is written from its passages.
+    public let notes: ConversationNotes?
+    /// Nil for a Private conversation.
+    public let engine: ConversationEngine?
+    /// The writer that made it (`PreparedWriter.key`): the model and prompt version tried, or the
+    /// extractive version. A card is rewritten when the writer available changes.
+    public let writer: String
+    /// `provider/model`, for notes the model wrote; nil otherwise.
+    public let modelID: String?
+    public let promptVersion: String
+    public let generatedAt: Date
+
+    public init(id: String, day: String, start: Date, end: Date, sources: [ConversationSource], firstPassage: PassageAnchor,
+                sourceFingerprint: String, isPrivate: Bool, notes: ConversationNotes?, engine: ConversationEngine?,
+                writer: String, modelID: String?, promptVersion: String, generatedAt: Date) {
+        self.id = id
+        self.day = day
+        self.start = start
+        self.end = end
+        self.sources = sources
+        self.firstPassage = firstPassage
+        self.sourceFingerprint = sourceFingerprint
+        self.isPrivate = isPrivate
+        self.notes = isPrivate ? nil : notes
+        self.engine = isPrivate ? nil : engine
+        self.writer = writer
+        self.modelID = isPrivate ? nil : modelID
+        self.promptVersion = promptVersion
+        self.generatedAt = generatedAt
+    }
+}
+
+/// One cached day: every conversation, in order, written together.
+public struct StoredDay: Equatable, Sendable {
+    public let day: String
+    public let timeZone: String
+    /// `ConversationFingerprint.day` of the day the conversations were written for.
+    public let fingerprint: String
+    public let generatedAt: Date
+    public let conversations: [StoredConversation]
+
+    public init(day: String, timeZone: String, fingerprint: String, generatedAt: Date, conversations: [StoredConversation]) {
+        self.day = day
+        self.timeZone = timeZone
+        self.fingerprint = fingerprint
+        self.generatedAt = generatedAt
+        self.conversations = conversations
+    }
+}
+
+public enum ConversationCacheError: Error, Equatable, Sendable {
+    /// The file cannot be opened or written now (locked iPhone, full disk, an I/O error). It is kept and
+    /// tried again on a later run.
+    case unavailable(String)
+}
+
+/// `Assistant Cache/conversations.sqlite3`: the conversation cards, rebuildable from the transcripts at
+/// any time (docs/keeper-ai-design.md §5.1). The folder is excluded from the iCloud device backup and,
+/// on iOS, uses `completeUnlessOpen` protection like `Transcript Library`.
+///
+/// Every write survives a full disk or a kill at any step, the same faults the transcript store survives
+/// (issue #37, `ConversationCacheFaultTests`):
+/// - A day's cards are replaced in one SQLite transaction, so a day holds its old cards or its new ones,
+///   never a mix. A kill leaves a hot journal that SQLite rolls back on the next open.
+/// - The schema and `PRAGMA user_version` are created in one transaction.
+/// - A file of another version, or one that is not a readable database (damaged, truncated, not SQLite),
+///   is removed and rebuilt: it is a cache. A file that cannot be opened for now is kept.
+/// - Cards are shown only when their source fingerprint matches the transcripts read now
+///   (`ConversationCardReader`), so a cache left behind by any fault can never show wrong cards.
+public actor ConversationCache {
+    public static let folderName = "Assistant Cache"
+    public static let fileName = "conversations.sqlite3"
+    /// `PRAGMA user_version`. Any other value drops the file and rebuilds it.
+    public static let schemaVersion = 1
+
+    public nonisolated let directory: URL
+    public nonisolated let url: URL
+    private var database: SQLiteDatabase?
+    /// Called before each step that changes a file, with the step's name. Tests inject a full disk or a
+    /// kill here (`ConversationCacheFaultTests`). It does nothing in the app.
+    private var checkpoint: @Sendable (String) throws -> Void = { _ in }
+    /// Tests only: write the open transaction's pages into the file before the commit step, so a kill
+    /// there leaves a genuinely hot journal.
+    private var spillsBeforeCommit = false
+
+    /// `support` is the app's support folder, the parent of `Transcript Library` and `Assistant Library`.
+    public init(support: URL) {
+        directory = support.appending(path: Self.folderName, directoryHint: .isDirectory)
+        url = directory.appending(path: Self.fileName)
+    }
+
+    func setCheckpoint(_ checkpoint: @escaping @Sendable (String) throws -> Void) { self.checkpoint = checkpoint }
+    func setSpillsBeforeCommit(_ spills: Bool) { spillsBeforeCommit = spills }
+
+    /// Opens the file for a charge run, creating the folder and the file, or rebuilding a file of another
+    /// version or one that cannot be read as this cache.
+    public func prepare() throws {
+        try prepareDirectory()
+        _ = try open(create: true)
+    }
+
+    /// The cached day, or nil when it has none or the file is missing or unreadable. Reading never creates,
+    /// repairs or removes anything.
+    public func day(_ day: String) throws -> StoredDay? {
+        guard let db = try open(create: false) else { return nil }
+        do {
+            return try read(day, from: db)
+        } catch let failure as SQLiteFailure {
+            if failure.meansUnreadableIndex { database = nil }
+            return nil
+        }
+    }
+
+    /// Every day with cached cards.
+    public func days() throws -> Set<String> {
+        guard let db = try open(create: false) else { return [] }
+        var days: Set<String> = []
+        do {
+            try db.query("SELECT day FROM days") { days.insert(SQLiteDatabase.text($0, 0)) }
+        } catch let failure as SQLiteFailure {
+            if failure.meansUnreadableIndex { database = nil }
+            return []
+        }
+        return days
+    }
+
+    /// Replaces a day's cards in one transaction.
+    public func replaceDay(_ stored: StoredDay) throws {
+        let db = try requireOpen()
+        try transaction(db, step: "cache.day.commit") {
+            try deleteDay(stored.day, in: db)
+            try db.execute("INSERT INTO days (day, time_zone, fingerprint, generated_at) VALUES (?, ?, ?, ?)",
+                           [stored.day, stored.timeZone, stored.fingerprint, Self.text(stored.generatedAt)])
+            for (position, conversation) in stored.conversations.enumerated() {
+                try insert(conversation, position: position, in: db)
+            }
+        }
+    }
+
+    /// Removes the cards of every day not in `days`, in one transaction. Does nothing when none is stale.
+    public func removeDays(notIn keep: Set<String>) throws {
+        let db = try requireOpen()
+        var stale: [String] = []
+        try db.query("SELECT day FROM days ORDER BY day") { row in
+            let day = SQLiteDatabase.text(row, 0)
+            if !keep.contains(day) { stale.append(day) }
+        }
+        guard !stale.isEmpty else { return }
+        try transaction(db, step: "cache.prune.commit") {
+            for day in stale { try deleteDay(day, in: db) }
+        }
+    }
+
+    // MARK: Opening
+
+    private func prepareDirectory() throws {
+        let manager = FileManager.default
+        var isDirectory: ObjCBool = false
+        if !manager.fileExists(atPath: directory.path, isDirectory: &isDirectory) {
+            try checkpoint("cache.directory.create")
+            #if os(iOS)
+            try manager.createDirectory(at: directory, withIntermediateDirectories: true,
+                                        attributes: [.protectionKey: FileProtectionType.completeUnlessOpen])
+            #else
+            try manager.createDirectory(at: directory, withIntermediateDirectories: true)
+            #endif
+        } else if !isDirectory.boolValue {
+            throw CocoaError(.fileWriteFileExists)
+        }
+        // Rebuildable, so never in the iCloud device backup (design §5.1, owner decision 2).
+        var folder = directory
+        folder.removeAllCachedResourceValues()
+        if (try? folder.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup) != true {
+            try checkpoint("cache.directory.exclude")
+            var values = URLResourceValues()
+            values.isExcludedFromBackup = true
+            try folder.setResourceValues(values)
+        }
+    }
+
+    private func requireOpen() throws -> SQLiteDatabase {
+        guard let db = try open(create: true) else { throw ConversationCacheError.unavailable("The cache could not be opened.") }
+        return db
+    }
+
+    /// The open, checked database. With `create` false, nil when the file is missing, of another version or
+    /// unreadable, and nothing is written. With `create` true, such a file is rebuilt.
+    private func open(create: Bool) throws -> SQLiteDatabase? {
+        if let database { return database }
+        let exists = FileManager.default.fileExists(atPath: url.path)
+        guard create || exists else { return nil }
+        if create && !exists { try checkpoint("cache.create") }
+        var opened: SQLiteDatabase?
+        do {
+            opened = try SQLiteDatabase(url: url, create: create)
+        } catch let failure as SQLiteFailure where failure.meansUnreadableIndex {
+            guard create else { return nil }
+            return try rebuild()
+        } catch let failure as SQLiteFailure {
+            throw ConversationCacheError.unavailable(failure.detail)
+        }
+        guard let state = try opened.map({ try check($0) }) else { return nil }
+        switch state {
+        case .current:
+            database = opened
+            return opened
+        case .empty:
+            guard create, let db = opened else { return nil }
+            try createSchema(db)
+            database = db
+            return db
+        case .unusable:
+            guard create else { return nil }
+            // Close this connection before the file is removed and made again.
+            opened = nil
+            return try rebuild()
+        }
+    }
+
+    private enum FileState { case current, empty, unusable }
+
+    /// Whether the file is this cache at this version, a new empty database, or anything else.
+    private func check(_ db: SQLiteDatabase) throws -> FileState {
+        do {
+            var version: Int64 = -1
+            try db.query("PRAGMA user_version") { version = SQLiteDatabase.int64($0, 0) }
+            var tables: Set<String> = []
+            try db.query("SELECT name FROM sqlite_master WHERE type = 'table'") { tables.insert(SQLiteDatabase.text($0, 0)) }
+            if version == 0 && tables.isEmpty { return .empty }
+            guard version == Int64(Self.schemaVersion), tables.isSuperset(of: ["days", "conversations", "topics"]) else {
+                return .unusable
+            }
+            var result = ""
+            try db.query("PRAGMA quick_check") { if result.isEmpty { result = SQLiteDatabase.text($0, 0) } }
+            return result == "ok" ? .current : .unusable
+        } catch let failure as SQLiteFailure where failure.meansUnreadableIndex {
+            return .unusable
+        } catch let failure as SQLiteFailure {
+            throw ConversationCacheError.unavailable(failure.detail)
+        }
+    }
+
+    /// Removes the file and its journal, then creates it again. The journal goes first: a journal left
+    /// beside a new database would be played into it.
+    private func rebuild() throws -> SQLiteDatabase {
+        database = nil
+        let folder = url.deletingLastPathComponent()
+        for suffix in ["-journal", "-wal", "-shm", ""] {
+            let file = folder.appending(path: Self.fileName + suffix)
+            guard FileManager.default.fileExists(atPath: file.path) else { continue }
+            try checkpoint(suffix.isEmpty ? "cache.reset.remove" : "cache.reset.journal.remove")
+            try FileManager.default.removeItem(at: file)
+        }
+        try checkpoint("cache.create")
+        let db: SQLiteDatabase
+        do {
+            db = try SQLiteDatabase(url: url, create: true)
+        } catch let failure as SQLiteFailure {
+            throw ConversationCacheError.unavailable(failure.detail)
+        }
+        try createSchema(db)
+        database = db
+        return db
+    }
+
+    private func createSchema(_ db: SQLiteDatabase) throws {
+        try transaction(db, step: "cache.schema.commit") {
+            try db.execute("""
+                CREATE TABLE days (
+                    day TEXT PRIMARY KEY NOT NULL,
+                    time_zone TEXT NOT NULL,
+                    fingerprint TEXT NOT NULL,
+                    generated_at TEXT NOT NULL
+                )
+                """)
+            try db.execute("""
+                CREATE TABLE conversations (
+                    id TEXT PRIMARY KEY NOT NULL,
+                    day TEXT NOT NULL,
+                    position INTEGER NOT NULL,
+                    start_time TEXT NOT NULL,
+                    end_time TEXT NOT NULL,
+                    sources TEXT NOT NULL,
+                    first_recording TEXT NOT NULL,
+                    first_offset TEXT NOT NULL,
+                    source_fingerprint TEXT NOT NULL,
+                    is_private INTEGER NOT NULL,
+                    title TEXT,
+                    summary TEXT,
+                    engine TEXT,
+                    writer TEXT NOT NULL,
+                    model_id TEXT,
+                    prompt_version TEXT NOT NULL,
+                    generated_at TEXT NOT NULL
+                )
+                """)
+            try db.execute("CREATE INDEX conversations_by_day ON conversations (day, position)")
+            try db.execute("""
+                CREATE TABLE topics (
+                    conversation_id TEXT NOT NULL,
+                    position INTEGER NOT NULL,
+                    title TEXT NOT NULL,
+                    recording_id TEXT NOT NULL,
+                    start_offset TEXT NOT NULL,
+                    PRIMARY KEY (conversation_id, position)
+                )
+                """)
+            try db.execute("PRAGMA user_version = \(Self.schemaVersion)")
+        }
+    }
+
+    // MARK: Writing
+
+    /// Runs `body` in one transaction, then the commit step. Any failure rolls the transaction back, so the
+    /// file keeps exactly what it held before.
+    private func transaction(_ db: SQLiteDatabase, step: String, _ body: () throws -> Void) throws {
+        do {
+            try db.execute("BEGIN IMMEDIATE")
+        } catch let failure as SQLiteFailure {
+            if failure.meansUnreadableIndex { database = nil }
+            throw ConversationCacheError.unavailable(failure.detail)
+        }
+        do {
+            try body()
+            if spillsBeforeCommit { try db.flushCache() }
+            try checkpoint(step)
+            try db.execute("COMMIT")
+        } catch {
+            try? db.execute("ROLLBACK")
+            if let failure = error as? SQLiteFailure {
+                if failure.meansUnreadableIndex { database = nil }
+                throw ConversationCacheError.unavailable(failure.detail)
+            }
+            throw error
+        }
+    }
+
+    private func deleteDay(_ day: String, in db: SQLiteDatabase) throws {
+        try db.execute("DELETE FROM topics WHERE conversation_id IN (SELECT id FROM conversations WHERE day = ?)", [day])
+        try db.execute("DELETE FROM conversations WHERE day = ?", [day])
+        try db.execute("DELETE FROM days WHERE day = ?", [day])
+    }
+
+    private func insert(_ conversation: StoredConversation, position: Int, in db: SQLiteDatabase) throws {
+        let sources = String(decoding: try JSONEncoder().encode(conversation.sources), as: UTF8.self)
+        try db.execute("""
+            INSERT INTO conversations (id, day, position, start_time, end_time, sources, first_recording, first_offset,
+                source_fingerprint, is_private, title, summary, engine, writer, model_id, prompt_version, generated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """, [conversation.id, conversation.day, String(position), Self.text(conversation.start), Self.text(conversation.end),
+                  sources, conversation.firstPassage.recordingID, String(conversation.firstPassage.offset),
+                  conversation.sourceFingerprint, conversation.isPrivate ? "1" : "0",
+                  conversation.notes?.title ?? "", conversation.notes?.summary ?? "", conversation.engine?.rawValue ?? "",
+                  conversation.writer, conversation.modelID ?? "", conversation.promptVersion, Self.text(conversation.generatedAt)])
+        for (index, topic) in (conversation.notes?.topics ?? []).enumerated() {
+            try db.execute("""
+                INSERT INTO topics (conversation_id, position, title, recording_id, start_offset) VALUES (?, ?, ?, ?, ?)
+                """, [conversation.id, String(index), topic.title, topic.anchor.recordingID, String(topic.anchor.offset)])
+        }
+    }
+
+    // MARK: Reading
+
+    private struct Malformed: Error {}
+
+    private func read(_ day: String, from db: SQLiteDatabase) throws -> StoredDay? {
+        var header: (zone: String, fingerprint: String, generated: String)?
+        try db.query("SELECT time_zone, fingerprint, generated_at FROM days WHERE day = ?", [day]) { row in
+            header = (SQLiteDatabase.text(row, 0), SQLiteDatabase.text(row, 1), SQLiteDatabase.text(row, 2))
+        }
+        guard let header else { return nil }
+        var topics: [String: [ConversationTopic]] = [:]
+        var malformed = false
+        try db.query("""
+            SELECT t.conversation_id, t.title, t.recording_id, t.start_offset FROM topics t
+            JOIN conversations c ON c.id = t.conversation_id WHERE c.day = ? ORDER BY t.conversation_id, t.position
+            """, [day]) { row in
+            guard let offset = Double(SQLiteDatabase.text(row, 3)) else { malformed = true; return }
+            topics[SQLiteDatabase.text(row, 0), default: []].append(
+                ConversationTopic(title: SQLiteDatabase.text(row, 1),
+                                  anchor: PassageAnchor(recordingID: SQLiteDatabase.text(row, 2), offset: offset)))
+        }
+        var conversations: [StoredConversation] = []
+        try db.query("""
+            SELECT id, start_time, end_time, sources, first_recording, first_offset, source_fingerprint, is_private,
+                title, summary, engine, writer, model_id, prompt_version, generated_at
+            FROM conversations WHERE day = ? ORDER BY position
+            """, [day]) { row in
+            let text = { (column: Int32) in SQLiteDatabase.text(row, column) }
+            guard let start = Self.date(text(1)), let end = Self.date(text(2)), let offset = Double(text(5)),
+                  let sources = try? JSONDecoder().decode([ConversationSource].self, from: Data(text(3).utf8)),
+                  let generated = Self.date(text(14)) else { malformed = true; return }
+            let id = text(0)
+            let isPrivate = text(7) == "1"
+            var engine: ConversationEngine?
+            if !isPrivate {
+                guard let parsed = ConversationEngine(rawValue: text(10)) else { malformed = true; return }
+                engine = parsed
+            }
+            let model = text(12)
+            conversations.append(StoredConversation(
+                id: id, day: day, start: start, end: end, sources: sources,
+                firstPassage: PassageAnchor(recordingID: text(4), offset: offset), sourceFingerprint: text(6),
+                isPrivate: isPrivate,
+                notes: isPrivate ? nil : ConversationNotes(title: text(8), summary: text(9), topics: topics[id] ?? []),
+                engine: engine, writer: text(11), modelID: model.isEmpty ? nil : model, promptVersion: text(13),
+                generatedAt: generated))
+        }
+        // A row that does not read back counts as no cache for the day, so the day is written again.
+        guard !malformed, let generated = Self.date(header.generated) else { return nil }
+        return StoredDay(day: day, timeZone: header.zone, fingerprint: header.fingerprint, generatedAt: generated,
+                         conversations: conversations)
+    }
+
+    /// Seconds since the reference date, written so they read back exactly.
+    private static func text(_ date: Date) -> String { String(date.timeIntervalSinceReferenceDate) }
+
+    private static func date(_ text: String) -> Date? {
+        Double(text).map { Date(timeIntervalSinceReferenceDate: $0) }
+    }
+}
