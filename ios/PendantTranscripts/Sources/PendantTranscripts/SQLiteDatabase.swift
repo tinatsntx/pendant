@@ -71,6 +71,10 @@ final class SQLiteDatabase {
         }
     }
 
+    /// Write the open transaction's changed pages into the database file now (tests use it to leave a
+    /// genuinely hot journal).
+    func flushCache() throws { try check(sqlite3_db_cacheflush(connection)) }
+
     static func text(_ statement: OpaquePointer, _ column: Int32) -> String {
         guard let start = sqlite3_column_text(statement, column) else { return "" }
         let count = Int(sqlite3_column_bytes(statement, column))

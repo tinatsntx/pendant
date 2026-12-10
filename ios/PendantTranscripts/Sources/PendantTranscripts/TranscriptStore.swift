@@ -114,8 +114,10 @@ public actor TranscriptStore {
         self.freeSpace = freeSpace
     }
 
+    /// Read through a new URL each time: a URL caches resource values, so reusing one would keep
+    /// reporting the free space from its first read.
     static func availableSpace(at url: URL) -> Int64? {
-        let values = try? url.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey,
+        let values = try? URL(fileURLWithPath: url.path, isDirectory: true).resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey,
                                                        .volumeAvailableCapacityKey])
         if let important = values?.volumeAvailableCapacityForImportantUsage, important > 0 { return important }
         return values?.volumeAvailableCapacity.map(Int64.init)

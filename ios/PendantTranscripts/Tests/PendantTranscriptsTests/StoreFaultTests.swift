@@ -171,6 +171,7 @@ func hotJournalCopy(of source: URL, to destination: URL) throws -> Bool {
     try db.execute("CREATE TABLE junk (x TEXT)")
     let filler = String(repeating: "synthetic filler ", count: 256)
     for _ in 0..<300 { try db.execute("INSERT INTO junk (x) VALUES (?)", [filler]) }
+    try db.flushCache()
     try FileManager.default.copyItem(at: source, to: destination)
     try db.execute("ROLLBACK")
     return (try? Data(contentsOf: destination.appending(path: "transcript-search.sqlite3"))) != before
