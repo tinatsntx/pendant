@@ -35,15 +35,19 @@ enum TodayPullToSync: Equatable {
 
 /// What Today says about its last pull. Pure, so the transitions are tested on Linux.
 ///
-/// A pull that starts, joins or queues a sync waits for it, and its outcome (the engine's own message when the
-/// attempt ends, not the idle hint that follows it) replaces any note. A pull that can't start says why only while
-/// that is still true. Another sync's start clears an outcome nobody is waiting for.
+/// It follows what `syncNow` reports it did (`SyncEngine.SyncNowResult`), never engine state read afterwards. A pull
+/// that starts, joins or queues a sync waits for it, and its outcome (the engine's own message when the attempt ends,
+/// not the idle hint that follows it) replaces any note. A pull whose attempt ended at once keeps that message. A
+/// pull that can't start says why only while that is still true. Another sync's start clears an outcome nobody is
+/// waiting for.
 struct TodayPullTracker: Equatable {
     enum Note: Equatable {
         /// How the pull's sync ended, or why it is queued.
         case outcome(String)
         /// Why it couldn't start; shown only while the engine still can't sync.
         case unavailable(String)
+        /// Kept until the export finishes; shown only while the engine still keeps it.
+        case waitingForExport
     }
 
     private(set) var note: Note?
@@ -61,24 +65,21 @@ struct TodayPullTracker: Equatable {
         note = .unavailable(reason)
     }
 
-    /// Right after `syncNow`: started (no longer idle), queued, refused (journal), or already failed.
-    mutating func afterSyncNow(idle: Bool, journalProblem: String?, exporting: Bool, storageCheckPending: Bool,
-                               message: String) {
-        if !idle {
+    /// Right after `syncNow`, with what it reports it did.
+    mutating func afterSyncNow(_ result: SyncEngine.SyncNowResult) {
+        switch result {
+        case .running:
             joinedRunningSync()
-        } else if let journalProblem {
-            couldNotStart(journalProblem)
-        } else if exporting {
+        case .keptForExport:
             awaitingOutcome = true
-            note = .outcome(TodayPullToSync.exportNote)
-        } else if storageCheckPending {
+            note = .waitingForExport
+        case .storageCheckQueued:
             // A storage check the owner asked for, which can't start yet; it runs (and reports) when it can.
             awaitingOutcome = true
             note = .outcome(TodayPullToSync.storageCheckNote)
-        } else {
-            // The attempt began and ended inside `syncNow` (Bluetooth off or not allowed: `begin` fails at once), so
-            // no phase change will report it. Its message is the outcome, kept like any other; `canSync` doesn't
-            // look at Bluetooth, so this must not be a note that hides once `canSync` is true.
+        case .notStarted(let message):
+            // Refused, or begun and ended inside `syncNow` (Bluetooth off or not allowed), so no phase change will
+            // report it. Kept like any outcome: `canSync` doesn't look at Bluetooth, so it must not hide with it.
             awaitingOutcome = false
             note = .outcome(TodayPullToSync.outcome(message))
         }
@@ -96,14 +97,30 @@ struct TodayPullTracker: Equatable {
         }
     }
 
+    /// The engine stopped keeping the pull for the export (`SyncEngine.syncWaitsForExport` turned false). A sync it
+    /// started reports through `phaseChanged`. Otherwise, with the engine idle, it was dropped (the owner left
+    /// Keeper, so nothing will start), held by a journal problem (kept for Retry), or begun and ended at once.
+    mutating func exportWaitEnded(idle: Bool, journalProblem: String?, message: String) {
+        guard note == .waitingForExport, idle else { return }
+        awaitingOutcome = false
+        if let journalProblem {
+            note = .outcome(journalProblem)
+        } else if message == SyncEngine.keptForExportMessage {
+            note = nil
+        } else {
+            note = .outcome(TodayPullToSync.outcome(message))
+        }
+    }
+
     /// What Today shows under its list: the running sync's status, else the pull's note. Never the Sync tab's
-    /// chooser text.
-    func status(idle: Bool, choosing: Bool, canSync: Bool, engineStatus: String) -> String? {
+    /// chooser text, and never the export note once the engine no longer keeps the pull.
+    func status(idle: Bool, choosing: Bool, canSync: Bool, exportWaiting: Bool, engineStatus: String) -> String? {
         if choosing { return TodayPullToSync.choosePendantNote }
         if !idle { return TodayPullToSync.outcome(engineStatus) }
         switch note {
         case .outcome(let text): return text
         case .unavailable(let text): return canSync ? nil : text
+        case .waitingForExport: return exportWaiting ? TodayPullToSync.exportNote : nil
         case nil: return nil
         }
     }

@@ -104,9 +104,18 @@ enum PendantLinkFence {
 /// is outstanding and what the peripheral now lists.
 ///
 /// The Pendant-service path keeps its old behaviour whenever no battery discovery is outstanding: proceed with
-/// exactly one Pendant service and no error, fail otherwise. A battery discovery never makes that path proceed
-/// without the Pendant service, and never fails it: an ambiguous callback (an error, or no Pendant service yet)
-/// while both are outstanding is charged to the battery, and the next callback decides the Pendant service.
+/// exactly one Pendant service and no error, fail otherwise.
+///
+/// A battery discovery is issued only through the radio's fence, which requires no Pendant discovery outstanding
+/// (`PendantLinkFence`). So when both are outstanding, the battery's was asked first, and the first callback is
+/// the battery's, whatever `p.services` lists (a restored peripheral may already list the Pendant service). It
+/// never moves Pendant setup forward or fails it; the Pendant's own callback follows under the old rule, with its
+/// own error.
+// UNVERIFIED: that CoreBluetooth answers one peripheral's `discoverServices` calls in the order they were made
+// (ATT allows one outstanding request per bearer, but Apple does not document the callback order). Fail-safe if
+// not: a Pendant callback taken for the battery's moves nothing forward (the battery path is fenced while a
+// Pendant discovery is outstanding), and the battery's callback, taken for the Pendant's, proceeds only if the
+// peripheral lists exactly one Pendant service and reports no error, as on main; otherwise it fails the attempt.
 enum PendantServiceDiscovery {
     enum Route: Equatable {
         /// Continue Pendant GATT setup (discover its characteristics), as before.
@@ -122,7 +131,7 @@ enum PendantServiceDiscovery {
     static func route(awaitingPendant: Bool, awaitingBattery: Bool, foundPendant: Bool, failed: Bool) -> Route {
         switch (awaitingPendant, awaitingBattery) {
         case (true, false): return !failed && foundPendant ? .pendant : .pendantFailed
-        case (true, true): return !failed && foundPendant ? .pendant : .battery
+        case (true, true): return .battery
         case (false, true): return .battery
         case (false, false): return .ignore
         }

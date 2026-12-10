@@ -31,6 +31,46 @@ public struct TodayCalendar: Sendable, Hashable {
 
     /// The days Today lists, oldest first.
     public var listedDays: [String] { TodayListing.days(qualifying: Array(qualifying), noteDays: Array(noteDays)).reversed() }
+
+    /// `listedDays.first` without sorting every listed day: one pass over each set.
+    public var earliestDay: String? {
+        [qualifying.min(), noteDays.min()].compactMap { $0 }.min()
+    }
+}
+
+/// The day pager's pages: one per calendar day, consecutive, so a day's position is arithmetic, not a search.
+/// Built only when stale (`isStale`), never per view update.
+public struct TodayDayPages: Sendable, Equatable {
+    public let days: [String]
+    public let limit: Int
+    private let firstSerial: Int?
+
+    /// At most `limit` days from `earliest` (or `anchor`, if earlier) to `today` (or `anchor`, if later), always
+    /// including `anchor` (`TodayDayNavigation.pages`).
+    public init(around anchor: String, earliest: String?, today: String, limit: Int = 1_100) {
+        days = TodayDayNavigation.pages(opened: anchor, earliest: earliest, today: today, limit: limit)
+        self.limit = limit
+        firstSerial = days.first.flatMap(TodayDayNavigation.parse).map(TodayDayNavigation.serial)
+    }
+
+    public func index(of day: String) -> Int? {
+        guard let firstSerial, let parsed = TodayDayNavigation.parse(day) else { return nil }
+        let index = TodayDayNavigation.serial(parsed) - firstSerial
+        return days.indices.contains(index) ? index : nil
+    }
+
+    /// Rebuild around `selected` when it is no longer a page, or when more days exist past an edge it can reach:
+    /// a midnight that adds a day after the last page, or an older listed day before the first. A window that holds
+    /// fewer than `limit` days grows; a full one moves only once `selected` reaches its edge.
+    public func isStale(selected: String, earliest: String?, today: String) -> Bool {
+        guard let index = index(of: selected),
+              let first = days.first.flatMap(TodayDayNavigation.parse),
+              let last = days.last.flatMap(TodayDayNavigation.parse) else { return true }
+        let full = days.count >= limit
+        if let end = TodayDayNavigation.parse(today), end > last, !full || index == days.count - 1 { return true }
+        if let start = earliest.flatMap(TodayDayNavigation.parse), start < first, !full || index == 0 { return true }
+        return false
+    }
 }
 
 /// Calendar arithmetic on Today's `yyyy-MM-dd` day names. Pure proleptic Gregorian dates, no time zone: a day name
@@ -117,7 +157,7 @@ public enum TodayDayNavigation {
     }
 
     // Days since 1970-01-01 and back (Howard Hinnant's civil-date algorithms).
-    private static func serial(_ date: Day) -> Int {
+    static func serial(_ date: Day) -> Int {
         let y = date.month <= 2 ? date.year - 1 : date.year
         let era = (y >= 0 ? y : y - 399) / 400
         let yoe = y - era * 400

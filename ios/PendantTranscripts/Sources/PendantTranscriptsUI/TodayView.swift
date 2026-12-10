@@ -169,7 +169,9 @@ public struct TodayView<DayAccessory: View, NotesOnlyDay: View>: View {
     @ViewBuilder private func dayContent(_ day: String, _ status: TodayDayStatus) -> some View {
         switch status {
         case .listed(.full):
+            // The pager sets the one title; a prefetched neighbour page must not set its own.
             DailySummaryView(day: day, store: store, onSelectPassage: onSelectPassage, listedAccessory: dayAccessory)
+                .withoutNavigationTitle()
                 .id(day)
         case .listed(.notesOnly):
             // Listed only for the host's notes: no transcript or summary is read for this day.
@@ -212,6 +214,10 @@ private struct PullToSync: ViewModifier {
 /// Day pages, one calendar day apart and never past today, from the earliest listed day (or the opened day, if
 /// earlier). The swipe between pages is the system's own page view, which arbitrates with the back gesture and row
 /// swipes; the Previous/Next Day buttons move the same way.
+///
+/// The page list (`TodayDayPages`) is state, built outside `body`: on appear, and only when it goes stale for the
+/// selected day (checked when the selection changes, when Keeper returns to the foreground, and once a minute, which
+/// catches midnight). It is anchored on the selected day, so the selected day is always a page.
 private struct TodayDayPager<Content: View>: View {
     let opened: String
     /// The listed row's own decision for `opened`; nil when opened from the date picker.
@@ -220,43 +226,56 @@ private struct TodayDayPager<Content: View>: View {
     let zone: TimeZone
     @ViewBuilder let content: (String, TodayDayStatus) -> Content
     @State private var selected: String?
+    @State private var pages: TodayDayPages?
+    @Environment(\.scenePhase) private var scenePhase
 
     private var day: String { selected ?? opened }
 
-    private var pages: [String] {
-        TodayDayNavigation.pages(opened: opened, earliest: calendar.listedDays.first,
-                                 today: TodayDatePicker.dayName(Date(), zone: zone) ?? opened)
-    }
+    private var todayName: String { TodayDatePicker.dayName(Date(), zone: zone) ?? day }
 
     private func status(_ page: String) -> TodayDayStatus {
         if page == opened, let listed { return .listed(listed) }
         return calendar.status(for: page)
     }
 
+    private func refreshPages() {
+        if let pages, !pages.isStale(selected: day, earliest: calendar.earliestDay, today: todayName) { return }
+        pages = TodayDayPages(around: day, earliest: calendar.earliestDay, today: todayName)
+    }
+
     var body: some View {
-        let all = pages
-        let index = all.firstIndex(of: day)
-        paged(all)
+        let days = pages?.days ?? [day]
+        let index = pages?.index(of: day) ?? 0
+        paged(days)
             .navigationTitle(day)
             .toolbar {
                 ToolbarItemGroup(placement: Self.dayButtons) {
-                    Button { move(to: index.map { $0 - 1 }, in: all) } label: {
+                    Button { move(to: index - 1, in: days) } label: {
                         Label("Previous Day", systemImage: "chevron.left")
                     }
-                    .disabled((index ?? 0) <= 0)
+                    .disabled(index <= 0)
                     Spacer()
-                    Button { move(to: index.map { $0 + 1 }, in: all) } label: {
+                    Button { move(to: index + 1, in: days) } label: {
                         Label("Next Day", systemImage: "chevron.right")
                     }
-                    .disabled((index ?? all.count) >= all.count - 1)
+                    .disabled(index >= days.count - 1)
+                }
+            }
+            .onAppear(perform: refreshPages)
+            .onChange(of: selected) { refreshPages() }
+            .onChange(of: scenePhase) { if scenePhase == .active { refreshPages() } }
+            .task {
+                while !Task.isCancelled {
+                    try? await Task.sleep(for: .seconds(60))
+                    refreshPages()
                 }
             }
     }
 
-    @ViewBuilder private func paged(_ pages: [String]) -> some View {
+    @ViewBuilder private func paged(_ days: [String]) -> some View {
         #if os(iOS)
         TabView(selection: Binding(get: { day }, set: { selected = $0 })) {
-            ForEach(pages, id: \.self) { page in
+            ForEach(days, id: \.self) { page in
                 content(page, status(page)).tag(page)
             }
         }
@@ -272,9 +291,9 @@ private struct TodayDayPager<Content: View>: View {
     private static var dayButtons: ToolbarItemPlacement { .automatic }
     #endif
 
-    private func move(to index: Int?, in pages: [String]) {
-        guard let index, pages.indices.contains(index) else { return }
-        withAnimation { selected = pages[index] }
+    private func move(to index: Int, in days: [String]) {
+        guard days.indices.contains(index) else { return }
+        withAnimation { selected = days[index] }
     }
 }
 
@@ -351,6 +370,8 @@ public struct DailySummaryView<Accessory: View>: View {
     private let store: TranscriptStore
     private let onSelectPassage: (String, TimeInterval) -> Void
     private let accessory: (TranscriptDay) -> Accessory
+    /// False inside Today's day pager, which sets the one title itself (`withoutNavigationTitle`).
+    var showsNavigationTitle = true
     @State private var detail: TranscriptDay?
     @State private var problem: String?
 
@@ -403,7 +424,7 @@ public struct DailySummaryView<Accessory: View>: View {
                 ProgressView("Loading passages")
             }
         }
-        .navigationTitle(day)
+        .modifier(NavigationTitleIfShown(title: showsNavigationTitle ? day : nil))
         .task(id: day) {
             for await _ in await store.updates() {
                 do {
@@ -425,6 +446,24 @@ extension TodayView where DayAccessory == EmptyView, NotesOnlyDay == EmptyView {
     public init(store: TranscriptStore, onSelectPassage: @escaping (String, TimeInterval) -> Void) {
         self.init(store: store, onSelectPassage: onSelectPassage, extraDays: { _ in [] },
                   dayAccessory: { _ in EmptyView() }, notesOnlyDay: { _ in EmptyView() })
+    }
+}
+
+extension DailySummaryView {
+    /// For Today's day pager, which sets the one title from its selected day.
+    func withoutNavigationTitle() -> Self {
+        var copy = self
+        copy.showsNavigationTitle = false
+        return copy
+    }
+}
+
+/// Sets the title only when there is one, so a page hosted in a pager leaves the bar's title to the pager.
+private struct NavigationTitleIfShown: ViewModifier {
+    let title: String?
+
+    @ViewBuilder func body(content: Content) -> some View {
+        if let title { content.navigationTitle(title) } else { content }
     }
 }
 

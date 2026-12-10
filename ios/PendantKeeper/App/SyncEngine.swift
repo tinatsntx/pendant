@@ -613,21 +613,40 @@ final class SyncEngine {
         throw CancellationError()
     }
 
-    func syncNow() {
-        guard phase == .idle else { return }
+    /// What `syncNow` did, for a caller that reports it (Today's pull). Only a report: nothing in the engine reads it.
+    enum SyncNowResult: Equatable {
+        /// A sync, check or storage job runs now, started by this call or already running.
+        case running
+        /// Kept until the export finishes (`syncWaitsForExport`), which then starts it.
+        case keptForExport
+        /// The owner's storage check is queued and starts as soon as it can.
+        case storageCheckQueued
+        /// Nothing runs or is queued. The text says why: a journal problem, sync unavailable, or an attempt that
+        /// ended at once (Bluetooth off or not allowed).
+        case notStarted(String)
+    }
+
+    nonisolated static let keptForExportMessage = "Sync now will start when the export finishes."
+
+    /// The owner's Sync now is kept until the running export finishes. Read-only.
+    var syncWaitsForExport: Bool { syncAfterExport && exporting }
+
+    @discardableResult
+    func syncNow() -> SyncNowResult {
+        guard phase == .idle else { return .running }
         reloadJournal()
-        if requestReconciliation() { return }
-        guard journalProblem == nil else { return }
+        if requestReconciliation() { return syncNowResult(storageCheckQueued: reconciliationRequested) }
+        if let journalProblem { return .notStarted(journalProblem) }
         // A stopped record waits for the export to end before it is retired, and nothing syncs before then. The tap
         // is kept: the export's end retires the record and starts one ordinary attempt for it.
         if retirementWaitsForExport {
             syncAfterExport = true
-            message = "Sync now will start when the export finishes."
-            return
+            message = Self.keptForExportMessage
+            return .keptForExport
         }
         guard canSync else {
             message = libraryProblem ?? KeeperArchiveError.notIndexed.errorDescription ?? ""
-            return
+            return .notStarted(message)
         }
         attempt = .manual
         automaticCleanupUsed = false
@@ -635,6 +654,14 @@ final class SyncEngine {
         activeManualRetryLabel = nil
         manualReconnectRetries = foreground ? timing.foregroundReconnectRetries : 0
         if recoveryNeeded { begin(.cleanup(thenSync: true)) } else { begin(.sync) }
+        return syncNowResult(storageCheckQueued: false)
+    }
+
+    /// After `syncNow` asked for an attempt: it runs, the owner's storage check is still queued, or it ended at once
+    /// (`begin` fails synchronously when Bluetooth is off or not allowed) and `message` says why.
+    private func syncNowResult(storageCheckQueued: Bool) -> SyncNowResult {
+        if phase != .idle { return .running }
+        return storageCheckQueued ? .storageCheckQueued : .notStarted(message)
     }
 
     func stopInterruptedSync() {

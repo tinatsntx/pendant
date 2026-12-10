@@ -68,9 +68,6 @@ final class KeeperBluetooth: NSObject, KeeperRadio, @preconcurrency CBCentralMan
     private var batteryServiceFound: CBService?
     /// The battery service or level is missing or failed on this link: not asked again until the link closes.
     private var batteryUnavailable = false
-    /// A discovery error charged to the battery while a Pendant discovery was also outstanding, kept for the
-    /// Pendant's failure message if the next callback fails it.
-    private var chargedDiscoveryError: Error?
 
     override init() {
         super.init()
@@ -274,15 +271,11 @@ final class KeeperBluetooth: NSObject, KeeperRadio, @preconcurrency CBCentralMan
                                              foundPendant: services.count == 1, failed: error != nil) {
         case .pendant:
             pendantDiscoveries -= 1
-            chargedDiscoveryError = nil
             p.discoverCharacteristics([Self.transmit, Self.receive], for: services[0])
         case .pendantFailed:
             pendantDiscoveries -= 1
-            let reported = error ?? chargedDiscoveryError
-            chargedDiscoveryError = nil
-            event?(.failed("Pendant service discovery failed." + errorSuffix(reported)))
+            event?(.failed("Pendant service discovery failed." + errorSuffix(error)))
         case .battery:
-            if pendantDiscoveries > 0, let error { chargedDiscoveryError = error }
             batteryDiscovery = false
             discoveredBattery(p, failed: error != nil)
         case .ignore:
@@ -534,7 +527,6 @@ final class KeeperBluetooth: NSObject, KeeperRadio, @preconcurrency CBCentralMan
         batteryCharacteristic = nil
         batteryServiceFound = nil
         batteryUnavailable = false
-        chargedDiscoveryError = nil
         link.closed()
     }
 

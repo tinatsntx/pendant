@@ -11572,16 +11572,19 @@ final class TodayPullEngineTests: XCTestCase, @unchecked Sendable {
 
     /// `RecordingsTab.pullToSync`'s `.start` branch.
     private func pull(_ engine: SyncEngine, _ tracker: inout TodayPullTracker) {
-        engine.syncNow()
-        tracker.afterSyncNow(idle: engine.phase == .idle, journalProblem: engine.journalProblem,
-                             exporting: engine.exporting,
-                             storageCheckPending: engine.storagePending && !engine.recoveryNeeded,
-                             message: engine.message)
+        tracker.afterSyncNow(engine.syncNow())
     }
 
+    /// `RecordingsTab`'s observer of `syncWaitsForExport`, as SwiftUI calls it once the value turns false.
+    private func exportWaitObserved(_ engine: SyncEngine, _ tracker: inout TodayPullTracker) {
+        guard !engine.syncWaitsForExport else { return }
+        tracker.exportWaitEnded(idle: engine.phase == .idle, journalProblem: engine.journalProblem, message: engine.message)
+    }
+
+    /// `RecordingsTab.todaySyncStatus`.
     private func shown(_ tracker: TodayPullTracker, _ engine: SyncEngine) -> String? {
         tracker.status(idle: engine.phase == .idle, choosing: engine.phase == .choosing, canSync: engine.canSync,
-                       engineStatus: engine.syncStatusMessage)
+                       exportWaiting: engine.syncWaitsForExport, engineStatus: engine.syncStatusMessage)
     }
 
     /// Bug 2a: Bluetooth off during an export (no stopped record, so nothing is kept for the export): the attempt
@@ -11643,12 +11646,58 @@ final class TodayPullEngineTests: XCTestCase, @unchecked Sendable {
         var tracker = TodayPullTracker()
         pull(h.engine, &tracker)
         XCTAssertEqual(shown(tracker, h.engine), TodayPullToSync.exportNote, "kept for the export")
+        XCTAssertTrue(h.engine.syncWaitsForExport)
         h.engine.setStorageForeground(false)
+        XCTAssertNil(shown(tracker, h.engine), "dropped: the note goes at once, even before the observer runs")
+        exportWaitObserved(h.engine, &tracker)
         work.drain()
         for _ in 0..<20 { await Task.yield() }
         h.engine.setStorageForeground(true)
         XCTAssertEqual(h.engine.phase, .idle)
         XCTAssertNil(shown(tracker, h.engine), "the kept tap was dropped: nothing will start")
         XCTAssertFalse(tracker.awaitingOutcome)
+    }
+
+    /// The tap kept for an export runs when the export ends, and ends at once (Bluetooth off): Today shows that.
+    func testAKeptTapThatFailsWhenTheExportEndsShowsTheFailure() async throws {
+        let work = BufferedWork()
+        let f = try StorageSyncFixture(work: work)
+        let h = f.h
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        try await f.initialSync()
+        var stopped = h.engine.journal
+        let window = SyncWindow(oldest: 100, newest: 105, session: 5, freePages: 94, totalPages: 100)
+        stopped.active = SyncRecord(id: UUID(), peripheral: device, window: window, started: .distantPast, batchMayBeActive: false)
+        try JSONEncoder.keeper.encode(stopped).write(to: h.engine.journalURL)
+        try await f.until("other work finished") { !h.engine.maintainingStorage && h.engine.phase == .idle }
+        work.hold = true
+        h.engine.exportArchive(documents: h.documents)
+        var tracker = TodayPullTracker()
+        pull(h.engine, &tracker)
+        XCTAssertEqual(shown(tracker, h.engine), TodayPullToSync.exportNote)
+        h.radio.unavailable = off
+        work.drain()
+        exportWaitObserved(h.engine, &tracker)
+        XCTAssertEqual(h.engine.phase, .idle)
+        XCTAssertEqual(h.engine.message, off, "the kept tap's one attempt")
+        XCTAssertEqual(shown(tracker, h.engine), off)
+        XCTAssertFalse(tracker.awaitingOutcome)
+    }
+
+    /// The ordinary results: a pull that starts a sync reports it running; one kept for an export says so.
+    func testSyncNowReportsWhatItDid() async throws {
+        let work = BufferedWork()
+        let f = try StorageSyncFixture(work: work)
+        let h = f.h
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        try await f.initialSync()
+        h.engine.setAutomaticEnabled(false)
+        XCTAssertEqual(h.engine.syncNow(), .running)
+        XCTAssertEqual(h.engine.syncNow(), .running, "already running")
+        h.engine.cancel()
+        XCTAssertEqual(h.engine.phase, .idle)
+        h.radio.unavailable = off
+        XCTAssertEqual(h.engine.syncNow(), .notStarted(off))
+        XCTAssertFalse(h.engine.syncWaitsForExport)
     }
 }

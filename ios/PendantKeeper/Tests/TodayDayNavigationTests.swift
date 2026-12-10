@@ -76,6 +76,108 @@ final class TodayDayNavigationTests: XCTestCase {
             .contains(selected))
     }
 
+    /// The pager's stored window: consecutive pages, arithmetic positions, and rebuilt only when stale.
+    func testDayPagesFindDaysByArithmeticAndGoStaleOnlyWhenNeeded() {
+        let window = TodayDayPages(around: "2026-12-05", earliest: "2026-12-01", today: "2026-12-10")
+        XCTAssertEqual(window.days.count, 10)
+        for (offset, day) in window.days.enumerated() { XCTAssertEqual(window.index(of: day), offset) }
+        XCTAssertNil(window.index(of: "2026-11-30"))
+        XCTAssertNil(window.index(of: "2026-12-11"))
+        XCTAssertNil(window.index(of: "garbage"))
+        // Fresh for any page while nothing changes.
+        for day in window.days { XCTAssertFalse(window.isStale(selected: day, earliest: "2026-12-01", today: "2026-12-10")) }
+        // Midnight adds a day; an older listed day appears; a day outside the window is selected.
+        XCTAssertTrue(window.isStale(selected: "2026-12-05", earliest: "2026-12-01", today: "2026-12-11"))
+        XCTAssertTrue(window.isStale(selected: "2026-12-05", earliest: "2026-11-20", today: "2026-12-10"))
+        XCTAssertTrue(window.isStale(selected: "2026-11-30", earliest: "2026-12-01", today: "2026-12-10"))
+        // A full window moves only once the selected day reaches the edge that has more days past it.
+        let full = TodayDayPages(around: "2026-12-10", earliest: "2020-01-01", today: "2026-12-10", limit: 30)
+        XCTAssertEqual(full.days.count, 30)
+        XCTAssertFalse(full.isStale(selected: "2026-12-01", earliest: "2020-01-01", today: "2026-12-11"))
+        XCTAssertTrue(full.isStale(selected: "2026-12-10", earliest: "2020-01-01", today: "2026-12-11"))
+        XCTAssertTrue(full.isStale(selected: full.days[0], earliest: "2020-01-01", today: "2026-12-10"))
+        XCTAssertFalse(full.isStale(selected: full.days[1], earliest: "2020-01-01", today: "2026-12-10"))
+        // Bug 6: rebuilt around the selected day, the selected day stays a page across midnight.
+        let selected = full.days[0]
+        let rebuilt = TodayDayPages(around: selected, earliest: "2020-01-01", today: "2026-12-11", limit: 30)
+        XCTAssertNotNil(rebuilt.index(of: selected))
+        XCTAssertFalse(rebuilt.isStale(selected: rebuilt.days[1], earliest: "2020-01-01", today: "2026-12-11"))
+        // The earliest listed day, without sorting.
+        let calendar = TodayCalendar(qualifying: ["2026-12-08", "2026-12-03"], noteDays: ["2026-12-05", "2026-11-29"])
+        XCTAssertEqual(calendar.earliestDay, calendar.listedDays.first)
+        XCTAssertEqual(calendar.earliestDay, "2026-11-29")
+        XCTAssertNil(TodayCalendar().earliestDay)
+    }
+
+    /// Bug 5 benchmark (CI-runner or container numbers, debug build as `swift test` builds it; not a device). The
+    /// pure work the pager does per `body` evaluation, on a synthetic 1,100-day calendar: 826a01b built the whole
+    /// page list (sorting every listed day for the earliest) and searched it; now `body` reads the stored window and
+    /// finds the page by arithmetic. A rebuild (on appear, at a window edge, or at midnight) is timed separately.
+    /// SwiftUI's own rendering and diffing of the `TabView` pages is not measured here.
+    func testBenchmarkPagerPageListPerBodyEvaluation() {
+        var days: [String] = []
+        var cursor = "2026-12-10"
+        for _ in 0..<1_100 {
+            days.append(cursor)
+            cursor = TodayDayNavigation.shifted(cursor, by: -1) ?? cursor
+        }
+        days.reverse()
+        let calendar = TodayCalendar(qualifying: Set(days.enumerated().filter { $0.offset % 3 != 0 }.map(\.element)),
+                                     noteDays: Set(days.enumerated().filter { $0.offset % 3 == 0 }.map(\.element)))
+        let today = days[days.count - 1], opened = days[550], selected = days[600]
+        let window = TodayDayPages(around: selected, earliest: calendar.earliestDay, today: today)
+        XCTAssertEqual(window.days, days, "the same 1,100 pages either way")
+        let iterations = 100
+
+        // 826a01b's `TodayDayPager.body`: `pages` (a computed list) and `firstIndex(of:)` on every evaluation.
+        func before() -> Int {
+            var sink = 0
+            for _ in 0..<iterations {
+                let all = TodayDayNavigation.pages(opened: opened, earliest: calendar.listedDays.first, today: today)
+                sink &+= (all.firstIndex(of: selected) ?? -1) &+ all.count
+            }
+            return sink
+        }
+        // This commit's `body`: the stored window's days and the selected page's index.
+        func after() -> Int {
+            var sink = 0
+            for _ in 0..<iterations { sink &+= (window.index(of: selected) ?? -1) &+ window.days.count }
+            return sink
+        }
+        // This commit's rebuild, run only when the window is stale.
+        func rebuild() -> Int {
+            var sink = 0
+            for _ in 0..<iterations {
+                let pages = TodayDayPages(around: selected, earliest: calendar.earliestDay, today: today)
+                sink &+= (pages.index(of: selected) ?? -1) &+ pages.days.count
+            }
+            return sink
+        }
+        func microseconds(_ work: () -> Int, expect: Int) -> Double {
+            let start = ProcessInfo.processInfo.systemUptime
+            let sink = work()
+            let elapsed = ProcessInfo.processInfo.systemUptime - start
+            XCTAssertEqual(sink, expect, "the timed work ran")
+            return elapsed * 1_000_000 / Double(iterations)
+        }
+        let expected = iterations * (600 + 1_100)
+        var runs: (before: [Double], after: [Double], rebuild: [Double]) = ([], [], [])
+        for _ in 0..<7 {  // interleaved A/B/C
+            runs.before.append(microseconds(before, expect: expected))
+            runs.after.append(microseconds(after, expect: expected))
+            runs.rebuild.append(microseconds(rebuild, expect: expected))
+        }
+        func summary(_ values: [Double]) -> String {
+            let sorted = values.sorted()
+            let fixed = { (v: Double) in String(format: "%.2f", v) }
+            return "median \(fixed(sorted[sorted.count / 2])) µs, range \(fixed(sorted[0]))–\(fixed(sorted[sorted.count - 1])) µs, runs "
+                + values.map(fixed).joined(separator: " ")
+        }
+        print("BENCH pager per body, 826a01b: " + summary(runs.before))
+        print("BENCH pager per body, now: " + summary(runs.after))
+        print("BENCH pager rebuild when stale, now: " + summary(runs.rebuild))
+    }
+
     private func keeperSource(_ name: String) throws -> String {
         let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
         return try String(contentsOf: root.appendingPathComponent("App/" + name), encoding: .utf8)

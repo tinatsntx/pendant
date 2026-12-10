@@ -273,6 +273,10 @@ struct KeeperLibraryTab: View {
             // `message` is the attempt's own outcome; the idle hint that follows it may already be maintenance's.
             pull.phaseChanged(wasIdle: old == .idle, isIdle: new == .idle, message: engine.message)
         }
+        .onChange(of: engine.syncWaitsForExport) { _, waiting in
+            guard section == .today, !waiting else { return }
+            pull.exportWaitEnded(idle: engine.phase == .idle, journalProblem: engine.journalProblem, message: engine.message)
+        }
         // Transcript export is off in this release: no hand-off can be presented, and the sheet would
         // only say so (`KeeperFeatures.transcriptExport`).
         .environment(\.presentHandoff, presentHandoff)
@@ -331,11 +335,8 @@ struct KeeperLibraryTab: View {
     private func pullToSync() async {
         switch TodayPullToSync.decide(idle: engine.phase == .idle, canSync: engine.canSync) {
         case .start:
-            engine.syncNow()
-            pull.afterSyncNow(idle: engine.phase == .idle, journalProblem: engine.journalProblem,
-                              exporting: engine.exporting,
-                              storageCheckPending: engine.storagePending && !engine.recoveryNeeded,
-                              message: engine.message)
+            // What `syncNow` reports it did, not engine state read afterwards.
+            pull.afterSyncNow(engine.syncNow())
         case .busy:
             pull.joinedRunningSync()
         case .unavailable:
@@ -346,7 +347,7 @@ struct KeeperLibraryTab: View {
     /// The running sync's status while one runs, else the last pull's note (`TodayPullTracker.status`).
     private var todaySyncStatus: String? {
         pull.status(idle: engine.phase == .idle, choosing: engine.phase == .choosing, canSync: engine.canSync,
-                    engineStatus: engine.syncStatusMessage)
+                    exportWaiting: engine.syncWaitsForExport, engineStatus: engine.syncStatusMessage)
     }
 
     private func openPassage(_ id: String, _ offset: TimeInterval) {
