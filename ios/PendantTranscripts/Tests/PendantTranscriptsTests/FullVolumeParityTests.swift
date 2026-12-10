@@ -235,8 +235,9 @@ func fillVolume(_ volume: URL, leaving slack: Int) throws -> URL {
 
 /// For each amount of free space, run the operation on `main`'s store and on today's, each on its own
 /// copy of the same library. Today's store keeps search working while the disk is full; after space is
-/// freed and the store relaunched it finds every committed word, and every word `main` still finds.
-@Test(.enabled(if: smallVolume != nil), arguments: [StoreOperation.saveNew, .saveReplacement, .saveSummary, .rebuild])
+/// freed and the store relaunched it finds every committed word, and every word `main` still finds. The
+/// cases share one volume, so they run one at a time.
+@Test(.serialized, .enabled(if: smallVolume != nil), arguments: [StoreOperation.saveNew, .saveReplacement, .saveSummary, .rebuild])
 func aRealFullDiskNeverLosesWordsMainKeeps(_ operation: StoreOperation) async throws {
     let volume = URL(fileURLWithPath: try #require(smallVolume), isDirectory: true)
     var mainLostWords = false
