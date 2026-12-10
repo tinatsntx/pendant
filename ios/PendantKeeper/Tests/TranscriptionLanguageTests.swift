@@ -149,7 +149,9 @@ final class TranscriptionLanguageTests: XCTestCase {
 
     func testTheRecordingScreenTranscribesWithItsOverride() throws {
         let detail = try source("PendantKeeper/App/RecordingsTab.swift")
-        XCTAssertTrue(detail.contains("KeeperRecordingLanguagePicker(recordingID: recording.id)"))
+        XCTAssertTrue(detail.contains("KeeperRecordingLanguagePicker(recordingID: recording.id, busy: speechBusy)"))
+        // The picker is disabled while transcription or a model download runs (review round 1).
+        XCTAssertTrue(detail.contains(".onPreferenceChange(SpeechWorkInProgressKey.self) { busy in MainActor.assumeIsolated { speechBusy = busy } }"))
         XCTAssertTrue(detail.contains("let language = KeeperTranscriptionLanguage.shared.choice(for: recording.id)"))
         XCTAssertTrue(detail.contains("transcriber: OnDeviceTranscriber(language.transcriptionLocale), store: store,"))
     }
