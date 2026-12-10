@@ -71,6 +71,7 @@ private struct ModelControls: View {
             }
         }
         .buttonStyle(.borderless)
+        .transformPreference(SpeechWorkInProgressKey.self) { [busy = installation != nil] value in value = value || busy }
         .task(id: shouldCheckStatus) {
             guard shouldCheckStatus else { return }
             let installer = SpeechAssetInstaller(locale: locale, allowsEnglishFallback: request.allowsEnglishFallback)

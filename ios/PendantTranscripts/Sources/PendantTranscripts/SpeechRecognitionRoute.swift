@@ -22,11 +22,18 @@ enum SpeechRecognitionRoute {
     /// Compare language identifiers without user preferences such as calendar or numbering
     /// system. Stable ordering matters because the Speech framework returns an unordered set.
     /// A language the owner chose sets `allowsEnglishFallback` to false, so a Spanish request
-    /// never quietly runs the US English recognizer.
+    /// never quietly runs the US English recognizer. For such a request, equally ranked regions on
+    /// the requested region's continent come first (es_US prefers es_MX to es_ES); the system
+    /// default keeps its identifier order.
     static func legacyLocales(for requested: Locale, supported: Set<Locale>,
                               allowsEnglishFallback: Bool = true) -> [Locale] {
         let wanted = requested.language
         let english = Locale(identifier: "en_US").language.maximalIdentifier
+        let continent = allowsEnglishFallback ? nil : requested.region?.continent
+        func distance(_ locale: Locale) -> Int {
+            guard let continent else { return 0 }
+            return locale.region?.continent == continent ? 0 : 1
+        }
         func rank(_ locale: Locale) -> Int? {
             let language = locale.language
             if language.maximalIdentifier == wanted.maximalIdentifier { return 0 }
@@ -35,8 +42,8 @@ enum SpeechRecognitionRoute {
             }
             return allowsEnglishFallback && language.maximalIdentifier == english ? 3 : nil
         }
-        return supported.compactMap { locale in rank(locale).map { (rank: $0, locale: locale) } }
-            .sorted { ($0.rank, $0.locale.identifier) < ($1.rank, $1.locale.identifier) }
+        return supported.compactMap { locale in rank(locale).map { (rank: $0, distance: distance(locale), locale: locale) } }
+            .sorted { ($0.rank, $0.distance, $0.locale.identifier) < ($1.rank, $1.distance, $1.locale.identifier) }
             .map(\.locale)
     }
 

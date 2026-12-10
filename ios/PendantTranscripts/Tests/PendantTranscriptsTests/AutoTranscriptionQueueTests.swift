@@ -190,3 +190,83 @@ private let wave: @Sendable (String) async throws -> URL = { _ in URL(fileURLWit
     #expect(try await store.transcript(for: old.id) == previous)
     #expect(try await second.pending(in: [grown]).count == 1)
 }
+
+private actor LanguageGate {
+    var blocked: [String: String]
+    var exports: [String] = []
+    init(_ blocked: [String: String]) { self.blocked = blocked }
+    func reasons(for ids: [String]) -> [String: String] { blocked.filter { ids.contains($0.key) } }
+    func unblock() { blocked = [:] }
+    func exported(_ id: String) -> URL {
+        exports.append(id)
+        return URL(fileURLWithPath: "/synthetic.wav")
+    }
+}
+
+@Test func aRecordingWhoseLanguageHasNoEngineIsSkippedBeforeExportWithoutUsingAnAttempt() async throws {
+    let root = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let store = try TranscriptStore(directory: root)
+    let speech = QueueSpeech()
+    let gate = LanguageGate(["spanish": "No on-device Spanish speech engine is installed (es_US)."])
+    let queue = AutoTranscriptionQueue(store: store, transcriber: speech,
+                                       blockedRecordings: { await gate.reasons(for: $0) })
+    let reason = "No on-device Spanish speech engine is installed (es_US)."
+    let work = [recording("spanish", 1), recording("english", 2)]
+    // The English recording after the blocked Spanish one is still transcribed in the same run.
+    try await queue.run(work, deadline: .now + 30) { await gate.exported($0) }
+    var status = try await store.autoTranscriptionStatus()
+    #expect(status.engineUnavailableReason == nil)
+    #expect(status.lastFailure == "spanish: " + reason)
+    #expect(status.queuedCount == 1)
+    // Only the blocked recording is left, so later runs end early; more runs than the attempt limit,
+    // and the recording is never charged or exported.
+    for _ in 1...3 {
+        try await queue.run(work, deadline: .now + 30) { await gate.exported($0) }
+        status = try await store.autoTranscriptionStatus()
+        #expect(status.engineUnavailableReason == reason)
+        #expect(status.queuedCount == 1)
+        #expect(status.attempts?["spanish"] == nil)
+    }
+    #expect(await gate.exports == ["english"])
+    #expect(await speech.calls == ["english"])
+    #expect(try await queue.pending(in: work).map(\.id) == ["spanish"])
+    #expect(try await queue.needsCharging())
+
+    await gate.unblock()
+    try await queue.run(work, deadline: .now + 30) { await gate.exported($0) }
+    #expect(await gate.exports == ["english", "spanish"])
+    #expect(try await queue.pending(in: work).isEmpty)
+    #expect(try await store.autoTranscriptionStatus().lastFailure == nil)
+}
+
+@Test func whenNoPendingRecordingCanBeServedTheRunEndsWithEveryDistinctReason() async throws {
+    let root = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let store = try TranscriptStore(directory: root)
+    let gate = LanguageGate(["a": "No Spanish engine.", "b": "No English engine.", "c": "No Spanish engine."])
+    let queue = AutoTranscriptionQueue(store: store, transcriber: QueueSpeech(),
+                                       blockedRecordings: { await gate.reasons(for: $0) })
+    try await queue.run([recording("a", 1), recording("b", 2), recording("c", 3)], deadline: .now + 30) { id in
+        Issue.record("Blocked recording \(id) was exported")
+        return await gate.exported(id)
+    }
+    let status = try await store.autoTranscriptionStatus()
+    #expect(status.engineUnavailableReason == "No Spanish engine. No English engine.")
+    #expect(status.queuedCount == 3)
+    #expect(status.attempts == nil)
+}
+
+@Test func automaticLanguageChecksRunOncePerDistinctLanguage() async throws {
+    let spanish = TranscriptionLocale(locale: Locale(identifier: "es_US"), allowsEnglishFallback: false)
+    let english = TranscriptionLocale(locale: Locale(identifier: "en_US"), allowsEnglishFallback: false)
+    var checks: [TranscriptionLocale] = []
+    let blocked = try await OnDeviceTranscriber.blockedRecordings(
+        ["one", "two", "three"], language: { $0 == "two" ? english : spanish }
+    ) { request in
+        checks.append(request)
+        return request == spanish ? "No Spanish engine." : nil
+    }
+    #expect(blocked == ["one": "No Spanish engine.", "three": "No Spanish engine."])
+    #expect(checks == [spanish, english])
+}

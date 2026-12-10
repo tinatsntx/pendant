@@ -357,9 +357,10 @@ private struct KeeperTranscript: View {
     @Environment(KeeperAutomation.self) private var automation
     @State private var transcript: Transcript?
     @State private var loadError: String?
+    @State private var speechBusy = false
 
     var body: some View {
-        KeeperRecordingLanguagePicker(recordingID: recording.id)
+        KeeperRecordingLanguagePicker(recordingID: recording.id, busy: speechBusy)
         // Resolved now, so the next (re)transcription of this recording uses its override or the default.
         let language = KeeperTranscriptionLanguage.shared.choice(for: recording.id)
         TranscribeButton(recordingID: recording.id, recordingStart: recording.start,
@@ -380,7 +381,9 @@ private struct KeeperTranscript: View {
             transcript = saved
             loadError = nil
         }
+        // The picker is disabled while this button works, so a rebuild for a new language never cancels it.
         .id(language)
+        .onPreferenceChange(SpeechWorkInProgressKey.self) { busy in MainActor.assumeIsolated { speechBusy = busy } }
         .task(id: recording.id) {
             for await _ in await store.updates() {
                 do {

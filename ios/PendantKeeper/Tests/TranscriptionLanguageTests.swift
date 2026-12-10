@@ -140,7 +140,11 @@ final class TranscriptionLanguageTests: XCTestCase {
         XCTAssertTrue(adapter.contains("OnDeviceTranscriber.automaticQueue(store: store) { TranscriptionLanguageSettings.shared.transcriptionLocale(for: $0) }"))
         let engine = try source("PendantTranscripts/Sources/PendantTranscripts/OnDeviceTranscriber.swift")
         XCTAssertTrue(engine.contains("try await OnDeviceTranscriber(language(recordingID), mayRequestAuthorization: false)"))
-        XCTAssertTrue(engine.contains("try await Self(language(nil), mayRequestAuthorization: false).automaticUnavailableReason()"))
+        // Every pending recording's own language is checked before any export.
+        XCTAssertTrue(engine.contains("try await Self.blockedRecordings(ids, language: { language($0) }) { request in"))
+        XCTAssertTrue(engine.contains("try await Self(request, mayRequestAuthorization: false).automaticUnavailableReason()"))
+        let queue = try source("PendantTranscripts/Sources/PendantTranscripts/AutoTranscriptionQueue.swift")
+        XCTAssertTrue(queue.contains("let blocked = try await blockedRecordings(work.map(\\.id))"))
     }
 
     func testTheRecordingScreenTranscribesWithItsOverride() throws {

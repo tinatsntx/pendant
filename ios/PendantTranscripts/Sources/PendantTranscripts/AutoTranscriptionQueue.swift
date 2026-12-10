@@ -70,14 +70,26 @@ public actor AutoTranscriptionQueue {
     private static let attemptLimit = 3
     private let store: TranscriptStore
     private let transcriber: any Transcriber
-    private let unavailableReason: @Sendable () async throws -> String?
+    private let blockedRecordings: @Sendable ([String]) async throws -> [String: String]
     private var running = false
 
     public init(store: TranscriptStore, transcriber: any Transcriber,
                 unavailableReason: @escaping @Sendable () async throws -> String?) {
+        self.init(store: store, transcriber: transcriber, blockedRecordings: { ids in
+            guard let reason = try await unavailableReason() else { return [:] }
+            return Dictionary(ids.map { ($0, reason) }, uniquingKeysWith: { first, _ in first })
+        })
+    }
+
+    /// `blockedRecordings` receives the pending IDs before any export and returns the reason for each
+    /// one no installed engine can transcribe (for example, its own language's model is missing). A
+    /// blocked recording is skipped without using an attempt and stays queued; the run ends early with
+    /// `engineUnavailableReason` only when every pending recording is blocked.
+    public init(store: TranscriptStore, transcriber: any Transcriber,
+                blockedRecordings: @escaping @Sendable ([String]) async throws -> [String: String]) {
         self.store = store
         self.transcriber = transcriber
-        self.unavailableReason = unavailableReason
+        self.blockedRecordings = blockedRecordings
     }
 
     /// Each entry describes one distinct recording in the same immutable index snapshot.
@@ -128,14 +140,23 @@ public actor AutoTranscriptionQueue {
         if !work.isEmpty { status.lastFailure = nil }
         try await store.saveStatus(status)
         guard !work.isEmpty else { return }
-        if let reason = try await unavailableReason() {
-            status.engineUnavailableReason = reason
+        let blocked = try await blockedRecordings(work.map(\.id))
+        if work.allSatisfy({ blocked[$0.id] != nil }) {
+            var reasons: [String] = []
+            for reason in work.compactMap({ blocked[$0.id] }) where !reasons.contains(reason) { reasons.append(reason) }
+            status.engineUnavailableReason = reasons.joined(separator: " ")
             try await store.saveStatus(status)
             return
         }
 
         for recording in work {
             try Task.checkCancellation()
+            if let reason = blocked[recording.id] {
+                // Not exported and not charged: it stays queued until an engine can serve it.
+                status.lastFailure = "\(recording.id): \(reason)"
+                try await store.saveStatus(status)
+                continue
+            }
             let prior = status.attempts?[recording.id]
             let count = (prior?.revision == recording.source ? prior?.count ?? 0 : 0) + 1
             status.cursor = .init(start: recording.source.start, id: recording.id)

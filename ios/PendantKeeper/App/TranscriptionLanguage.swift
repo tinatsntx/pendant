@@ -229,6 +229,8 @@ final class KeeperTranscriptionLanguage {
 /// Archive's speech section: the default language and the chosen language's on-device engine.
 struct KeeperSpeechLanguageSection: View {
     private var model: KeeperTranscriptionLanguage { .shared }
+    /// A running model download is cancelled if its view is rebuilt for another language.
+    @State private var downloading = false
 
     var body: some View {
         Section {
@@ -236,11 +238,18 @@ struct KeeperSpeechLanguageSection: View {
                                                                 set: { model.setDefaultLanguage($0) })) {
                 ForEach(TranscriptionLanguageDefault.allCases) { Text($0.title).tag($0) }
             }
+            .disabled(downloading)
             let request = model.choice(for: nil).transcriptionLocale
-            if #available(iOS 26, *) {
-                SpeechModelStatusView(locale: request.locale, allowsEnglishFallback: request.allowsEnglishFallback)
-            } else {
-                OnDeviceRecognizerStatusView(locale: request.locale, allowsEnglishFallback: request.allowsEnglishFallback)
+            Group {
+                if #available(iOS 26, *) {
+                    SpeechModelStatusView(locale: request.locale, allowsEnglishFallback: request.allowsEnglishFallback)
+                } else {
+                    OnDeviceRecognizerStatusView(locale: request.locale, allowsEnglishFallback: request.allowsEnglishFallback)
+                }
+            }
+            .onPreferenceChange(SpeechWorkInProgressKey.self) { busy in MainActor.assumeIsolated { downloading = busy } }
+            if downloading {
+                Text("The language can be changed once the download finishes or is cancelled.").font(.footnote)
             }
             if let problem = model.problem {
                 Text(problem).font(.footnote)
@@ -256,6 +265,8 @@ struct KeeperSpeechLanguageSection: View {
 /// A recording's language override, shown above its Transcribe button.
 struct KeeperRecordingLanguagePicker: View {
     let recordingID: String
+    /// A transcription or model download is running; changing the language would cancel it.
+    var busy = false
     private var model: KeeperTranscriptionLanguage { .shared }
 
     var body: some View {
@@ -263,6 +274,10 @@ struct KeeperRecordingLanguagePicker: View {
                                               set: { model.setOverride($0, for: recordingID) })) {
             Text("Default (\(model.defaultLanguage.title))").tag(TranscriptionLanguage?.none)
             ForEach(TranscriptionLanguage.allCases) { Text($0.title).tag(TranscriptionLanguage?.some($0)) }
+        }
+        .disabled(busy)
+        if busy {
+            Text("The language can be changed once this transcription or download finishes or is cancelled.").font(.footnote)
         }
         if let problem = model.problem {
             Text(problem).font(.footnote)

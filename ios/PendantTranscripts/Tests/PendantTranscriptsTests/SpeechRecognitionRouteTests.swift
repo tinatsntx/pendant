@@ -34,15 +34,30 @@ import Testing
     #expect(SpeechRecognitionRoute.legacyLocales(for: english, supported: locales, allowsEnglishFallback: false) == [english])
 }
 
+@Test func chosenLanguagePrefersRegionsOnTheSameContinent() {
+    let spain = Locale(identifier: "es_ES")
+    let mexico = Locale(identifier: "es_MX")
+    let unitedStates = Locale(identifier: "es_US")
+    // Identifier order alone would put es_ES first.
+    #expect(SpeechRecognitionRoute.legacyLocales(for: mexico, supported: [spain, unitedStates], allowsEnglishFallback: false)
+            == [unitedStates, spain])
+    #expect(SpeechRecognitionRoute.legacyLocales(for: spain, supported: [mexico, unitedStates, spain], allowsEnglishFallback: false)
+            == [spain, mexico, unitedStates])
+    // The system default keeps identifier order for equal ranks.
+    #expect(SpeechRecognitionRoute.legacyLocales(for: mexico, supported: [spain, unitedStates]) == [spain, unitedStates])
+}
+
 @Test func legacyCheckExplainsWhyTheRecognizerIsNotUsed() {
     let spanish = Locale(identifier: "es_US")
     let mexico = Locale(identifier: "es_MX")
-    #expect(SpeechRecognitionRoute.legacyCheck(candidates: []) { _ in (true, true) } == .languageUnsupported)
-    #expect(SpeechRecognitionRoute.legacyCheck(candidates: [spanish, mexico]) { _ in (false, true) } == .notOnDevice)
+    #expect(SpeechRecognitionRoute.legacyCheck(candidates: []) { _ in (onDevice: true, available: true) } == .languageUnsupported)
+    #expect(SpeechRecognitionRoute.legacyCheck(candidates: [spanish, mexico]) { _ in (onDevice: false, available: true) } == .notOnDevice)
     #expect(SpeechRecognitionRoute.legacyCheck(candidates: [spanish, mexico]) { _ in nil } == .notOnDevice)
-    #expect(SpeechRecognitionRoute.legacyCheck(candidates: [spanish, mexico]) { $0 == mexico ? (true, true) : (false, true) }
-            == .ready(mexico))
-    #expect(SpeechRecognitionRoute.legacyCheck(candidates: [spanish]) { _ in (true, false) } == .temporarilyUnavailable(spanish))
+    #expect(SpeechRecognitionRoute.legacyCheck(candidates: [spanish, mexico]) { candidate in
+        (onDevice: candidate == mexico, available: true)
+    } == .ready(mexico))
+    #expect(SpeechRecognitionRoute.legacyCheck(candidates: [spanish]) { _ in (onDevice: true, available: false) }
+            == .temporarilyUnavailable(spanish))
 
     #expect(SpeechRecognitionRoute.reason(for: .ready(spanish), requested: spanish) == nil)
     for check in [SpeechRecognitionRoute.LegacyCheck.languageUnsupported, .notOnDevice, .temporarilyUnavailable(spanish)] {

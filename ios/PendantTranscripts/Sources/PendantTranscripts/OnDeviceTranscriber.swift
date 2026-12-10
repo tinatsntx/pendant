@@ -42,16 +42,41 @@ public struct OnDeviceTranscriber: Transcriber {
         automaticQueue(store: store) { _ in TranscriptionLocale(locale: locale, allowsEnglishFallback: true) }
     }
 
-    /// `language` resolves each recording's language when that recording is transcribed; nil asks for
-    /// the default, which the queue checks before exporting any audio. A recording whose own language
-    /// has no installed engine ends that run with the reason, as an unavailable engine does, without
-    /// using up an attempt, so it is transcribed once the engine is installed.
+    /// `language` resolves each recording's language. Before any export, the queue checks every pending
+    /// recording's own language (once per distinct language). A recording whose language has no
+    /// installed engine is skipped with that reason, keeps its attempts and stays queued, so it is
+    /// transcribed once the engine is installed; other recordings continue. The run reports an
+    /// unavailable engine only when no pending recording can be served.
     public static func automaticQueue(
         store: TranscriptStore, language: @escaping @Sendable (_ recordingID: String?) -> TranscriptionLocale
     ) -> AutoTranscriptionQueue {
-        AutoTranscriptionQueue(store: store, transcriber: RoutedTranscriber(language: language)) {
-            try await Self(language(nil), mayRequestAuthorization: false).automaticUnavailableReason()
+        AutoTranscriptionQueue(store: store, transcriber: RoutedTranscriber(language: language), blockedRecordings: { ids in
+            try await Self.blockedRecordings(ids, language: { language($0) }) { request in
+                try await Self(request, mayRequestAuthorization: false).automaticUnavailableReason()
+            }
+        })
+    }
+
+    /// Checks each distinct language once; returns the reason for every ID whose language is unavailable.
+    static func blockedRecordings(
+        _ ids: [String], language: (String) -> TranscriptionLocale,
+        unavailableReason: (TranscriptionLocale) async throws -> String?
+    ) async throws -> [String: String] {
+        var checked: [TranscriptionLocale: String?] = [:]
+        var blocked: [String: String] = [:]
+        for id in ids {
+            try Task.checkCancellation()
+            let request = language(id)
+            let reason: String?
+            if let known = checked[request] {
+                reason = known
+            } else {
+                reason = try await unavailableReason(request)
+                checked[request] = .some(reason)
+            }
+            if let reason { blocked[id] = reason }
         }
+        return blocked
     }
 
     private func automaticUnavailableReason() async throws -> String? {
