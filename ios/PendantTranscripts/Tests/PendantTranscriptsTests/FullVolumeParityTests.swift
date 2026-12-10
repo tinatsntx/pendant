@@ -312,7 +312,7 @@ func aRealFullDiskNeverLosesWordsMainKeeps(_ operation: StoreOperation) async th
         do { try await full.rebuild() } catch { failure = error }
         if slack == 0 { #expect(failure != nil, "\(label): the unchecked rebuild succeeded on a full volume") }
         if let failure {
-            #expect(TranscriptStore.isOutOfSpace(failure), "\(label): the unchecked rebuild failed with \(failure)")
+            #expect(await full.meansOutOfSpace(failure), "\(label): the unchecked rebuild failed with \(failure)")
             #expect(await full.isWaitingForSpace(), "\(label): no wait after \(failure)")
             #expect(!FileManager.default.fileExists(atPath: unchecked.appending(path: "transcript-search.sqlite3.rebuild").path),
                     "\(label): the partial index was left")

@@ -867,7 +867,7 @@ func indexSize(_ library: URL) throws -> Int64 {
 }
 
 /// Review round 2: an unreadable index has nothing to carry over, so its size doesn't count. A large
-/// damaged file with room for less than another copy of it is still rebuilt from the JSON.
+/// damaged file, with far less room than its size plus the reserve, is still rebuilt from the JSON.
 @Test func aLargeUnreadableIndexIsRebuiltWhateverItsSize() async throws {
     let library = try temporaryDirectory()
     defer { try? FileManager.default.removeItem(at: library) }
@@ -876,10 +876,71 @@ func indexSize(_ library: URL) throws -> Int64 {
     try Data(repeating: 0x5A, count: Int(damaged)).write(to: library.appending(path: "transcript-search.sqlite3"))
     try FileManager.default.removeItem(at: library.appending(path: ".transcript-projections"))
     let store = try TranscriptStore(directory: library, timeZone: .gmt)
-    _ = await stubbedSpace(store, damaged + damaged / 2)
+    _ = await stubbedSpace(store, damaged / 2)
+    #expect(damaged / 2 < damaged + TranscriptStore.rebuildReserve)
     #expect(try await isFound("amber lantern", in: store))
     #expect(try await isFound("cobalt harbor", in: store))
     #expect(try indexSize(library) < damaged)
+}
+
+/// Review round 3, the control for the case above: a readable index of the same size, with the same
+/// room, is refused.
+@Test func aLargeReadableIndexWithTheSameRoomIsRefused() async throws {
+    let library = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: library) }
+    try await seedLibrary(library)
+    let large: Int64 = 16 << 20
+    do {
+        let db = try SQLiteDatabase(url: library.appending(path: "transcript-search.sqlite3"), create: false)
+        try db.execute("CREATE TABLE synthetic_padding (x BLOB)")
+        try db.execute("INSERT INTO synthetic_padding VALUES (zeroblob(\(large)))")
+    }
+    #expect(try indexSize(library) >= large)
+    let store = try TranscriptStore(directory: library, timeZone: .gmt)
+    _ = await stubbedSpace(store, large / 2)
+    do {
+        try await store.rebuild()
+        Issue.record("the rebuild ran without room")
+    } catch let error as CocoaError {
+        #expect(error.code == .fileWriteOutOfSpace)
+    }
+    #expect(try await isFound("ghostly orchard", in: store))
+}
+
+/// Review round 3: the space wait is measured in bytes actually free. Space the system can purge doesn't
+/// hide a full disk, and the wait ends once a purge really frees space.
+@Test func theSpaceWaitCountsOnlyRealFreeSpace() async throws {
+    let library = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: library) }
+    try await seedLibrary(library)
+    let store = try TranscriptStore(directory: library, timeZone: .gmt)
+    _ = await stubbedSpace(store, 64 << 20)
+    let real = SpaceBox(0)
+    await store.setRealFreeSpace { real.value }
+    await store.setCheckpoint { step in if step == "save.record.write" { throw POSIXError(.ENOSPC) } }
+    let delta = faultWords("delta", "Dusky meadow synthetic words.", at: faultDate("2026-12-04T12:00:00Z"))
+    await #expect(throws: POSIXError.self) { try await store.save(delta) }
+    #expect(await store.isWaitingForSpace())
+    real.value = 1 << 20
+    #expect(await !store.isWaitingForSpace())
+}
+
+/// Review round 3: on a full disk SQLite's failure to create a file usually reports ENOENT, so a
+/// `SQLITE_CANTOPEN` counts as a full disk when less than 1 MiB is actually free, and not otherwise.
+@Test(arguments: [Int64(512 << 10), 64 << 20])
+func aFileThatCannotBeCreatedOnAFullDiskWaitsForSpace(_ free: Int64) async throws {
+    let library = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: library) }
+    try await seedLibrary(library)
+    let store = try TranscriptStore(directory: library, timeZone: .gmt)
+    _ = await stubbedSpace(store, free)
+    await store.setChecksRoomBeforeRebuild(false)
+    await store.setCheckpoint { step in
+        if step == "rebuild.staging.write" { throw SQLiteFailure(detail: "unable to open database file", code: 14, systemErrno: ENOENT) }
+    }
+    await #expect(throws: SQLiteFailure.self) { try await store.rebuild() }
+    #expect(await store.isWaitingForSpace() == (free < TranscriptStore.retryGrowth))
+    #expect(try await isFound("amber lantern", in: store))
 }
 
 /// Review round 2: a write that really hits a full disk stops charging wakes until free space grows by

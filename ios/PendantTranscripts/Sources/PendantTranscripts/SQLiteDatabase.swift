@@ -20,12 +20,16 @@ struct SQLiteFailure: LocalizedError {
             || [SQLITE_NOTADB, SQLITE_CORRUPT, SQLITE_ERROR, SQLITE_EMPTY, SQLITE_FORMAT].contains(code & 0xff)
     }
 
-    /// The disk or the database is full. A full disk can also surface as a failure to open or create a
-    /// file (`SQLITE_CANTOPEN`) or as an I/O error on a write or sync, with ENOSPC underneath.
+    /// The disk or the database is full, or an I/O error on a write or sync has ENOSPC underneath. A
+    /// failure to create a file on a full disk (`SQLITE_CANTOPEN`) rarely reports ENOSPC, because SQLite
+    /// retries the open read-only; the store judges that one by the free space (`meansCannotOpen`).
     var meansFull: Bool {
         let primary = code & 0xff
         return primary == SQLITE_FULL || ((primary == SQLITE_CANTOPEN || primary == SQLITE_IOERR) && systemErrno == ENOSPC)
     }
+
+    /// SQLite could not open or create a file.
+    var meansCannotOpen: Bool { code & 0xff == SQLITE_CANTOPEN }
 }
 
 final class SQLiteDatabase {
