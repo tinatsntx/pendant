@@ -71,7 +71,10 @@ func referenceDays(_ support: URL) async throws -> [String: StoredDay] {
     let cache = ConversationCache(support: copy)
     #expect(try await cacheGenerator(copy, cache: cache).run(until: .distantFuture) == .finished)
     var days: [String: StoredDay] = [:]
-    for day in [cardsDay1, cardsDay2] { days[day] = try #require(try await cache.day(day)) }
+    for day in [cardsDay1, cardsDay2] {
+        let stored: StoredDay = try #require(try await cache.day(day), "the reference run wrote no \(day)")
+        days[day] = stored
+    }
     return days
 }
 
