@@ -83,6 +83,10 @@ public actor AutoTranscriptionQueue {
     /// Bumped by every refresh and run. A refresh writes its counts only if no newer refresh or run
     /// started while it waited on engine checks, and never while a run owns the counts.
     private var countEpoch = 0
+    /// The newest recordings a refresh was asked about while a run owned the counts. The run's engine
+    /// snapshot predates that request (an engine may have been installed since), so the run refreshes
+    /// again with them when it ends.
+    private var refreshAfterRun: [TranscriptionRecording]?
 
     public init(store: TranscriptStore, transcriber: any Transcriber,
                 minimumDuration: @escaping @Sendable () -> TimeInterval = { 0 },
@@ -128,6 +132,7 @@ public actor AutoTranscriptionQueue {
     public func refresh(_ recordings: [TranscriptionRecording]) async throws -> Int {
         countEpoch += 1
         let epoch = countEpoch
+        if running { refreshAfterRun = recordings }
         let work = try await pending(in: recordings)
         let servable = try await servable(work)
         try Task.checkCancellation()
@@ -158,15 +163,32 @@ public actor AutoTranscriptionQueue {
                     exportWAV: @escaping @Sendable (String) async throws -> URL) async throws {
         guard !running else { throw TranscriptionWorkError.alreadyRunning }
         running = true
-        defer { running = false }
-        try await withTranscriptionDeadline(deadline) {
-            try await self.process(recordings, exportWAV: exportWAV)
+        // Refreshes that started before this run are older than its engine checks and never publish.
+        countEpoch += 1
+        refreshAfterRun = nil
+        do {
+            try await withTranscriptionDeadline(deadline) {
+                try await self.process(recordings, exportWAV: exportWAV)
+            }
+        } catch {
+            running = false
+            if let latest = refreshAfterRun {
+                refreshAfterRun = nil
+                // Unknown, so wakes count the whole queue, unless the refresh below can still run.
+                servableCount = nil
+                _ = try? await refresh(latest)
+            }
+            throw error
+        }
+        running = false
+        if let latest = refreshAfterRun {
+            refreshAfterRun = nil
+            try await refresh(latest)
         }
     }
 
     private func process(_ recordings: [TranscriptionRecording],
                          exportWAV: @Sendable (String) async throws -> URL) async throws {
-        countEpoch += 1
         let work = try await pending(in: recordings)
         var status = try await store.autoTranscriptionStatus()
         status.queuedCount = work.count
