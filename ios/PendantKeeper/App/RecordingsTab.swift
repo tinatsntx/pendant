@@ -187,8 +187,10 @@ struct KeeperLibraryTab: View {
     @State private var path = NavigationPath()
     @State private var aiState = KeeperAIState.shared
     @State private var handoff: HandoffRequest?
-    /// Why the last pull on Today didn't start a sync; cleared when the engine's phase changes.
+    /// The outcome of the last pull on Today: why it didn't start, or how the sync it started ended.
     @State private var pullNote: String?
+    /// A sync started by a pull on Today is running; its outcome is kept when it ends.
+    @State private var pullRunning = false
 
     init(section: Section) { self.section = section }
 
@@ -268,7 +270,14 @@ struct KeeperLibraryTab: View {
             // share one state, so only Today's tab reloads it, once per resume.
             if phase == .active, section == .today { aiState.reload() }
         }
-        .onChange(of: engine.phase) { _, _ in pullNote = nil }
+        .onChange(of: engine.phase) { old, new in
+            if new == .idle, old != .idle, pullRunning {
+                pullRunning = false
+                pullNote = TodayPullToSync.outcome(engine.syncStatusMessage)
+            } else if old == .idle, new != .idle, !pullRunning {
+                pullNote = nil  // Another sync (automatic, or from the Sync tab) shows its own status.
+            }
+        }
         // Transcript export is off in this release: no hand-off can be presented, and the sheet would
         // only say so (`KeeperFeatures.transcriptExport`).
         .environment(\.presentHandoff, presentHandoff)
@@ -329,6 +338,12 @@ struct KeeperLibraryTab: View {
         case .start:
             pullNote = nil
             engine.syncNow()
+            // Deferred (an export must finish first) or refused: still idle, so say why now.
+            if engine.phase == .idle {
+                pullNote = TodayPullToSync.outcome(engine.journalProblem ?? engine.syncStatusMessage)
+            } else {
+                pullRunning = true
+            }
         case .busy:
             pullNote = TodayPullToSync.busyNote
         case .unavailable:
@@ -336,9 +351,10 @@ struct KeeperLibraryTab: View {
         }
     }
 
-    /// The running sync's status while one runs, else why the last pull didn't start one.
+    /// The running sync's status while one runs, else the last pull's outcome (`TodayPullToSync.status`).
     private var todaySyncStatus: String? {
-        engine.phase == .idle ? pullNote : engine.syncStatusMessage
+        TodayPullToSync.status(idle: engine.phase == .idle, choosing: engine.phase == .choosing,
+                               engineStatus: engine.syncStatusMessage, note: pullNote)
     }
 
     private func openPassage(_ id: String, _ offset: TimeInterval) {

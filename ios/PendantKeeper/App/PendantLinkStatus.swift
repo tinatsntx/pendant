@@ -61,7 +61,9 @@ enum PendantSignal {
 }
 
 /// When the visible card asks the radio for fresh readings: signal every few seconds, battery once per
-/// connection and then about once a minute. Nothing is read while the card is hidden or nothing is connected.
+/// connection and then about once a minute. Nothing is read while the card is hidden, nothing is connected, or the
+/// sync engine is doing anything with the Pendant (a batch, a stop or cleanup, a storage check or storage-free
+/// write): the card keeps its last values meanwhile.
 struct PendantLinkSchedule: Equatable {
     static let tick: TimeInterval = 5
     static let signalInterval: TimeInterval = 5
@@ -73,8 +75,8 @@ struct PendantLinkSchedule: Equatable {
         static let nothing = Due(signal: false, battery: false)
     }
 
-    static func due(now: Date, connected: Bool, lastSignal: Date?, lastBattery: Date?) -> Due {
-        guard connected else { return .nothing }
+    static func due(now: Date, connected: Bool, engineIdle: Bool, lastSignal: Date?, lastBattery: Date?) -> Due {
+        guard connected, engineIdle else { return .nothing }
         // A small allowance so a tick that fires a moment early still reads.
         let slack: TimeInterval = 0.5
         func elapsed(_ last: Date?, _ interval: TimeInterval) -> Bool {
@@ -132,10 +134,10 @@ final class PendantLinkStatus {
     var batteryLabel: String { connected ? PendantBattery.label(batteryPercent) : PendantLinkText.unread }
     var signalLabel: String { connected ? PendantSignal.label(rssi) : PendantLinkText.unread }
 
-    /// Called by the visible card on each `PendantLinkSchedule.tick`.
-    func tick(now: Date = Date()) {
-        let due = PendantLinkSchedule.due(now: now, connected: connected, lastSignal: lastSignalRequest,
-                                          lastBattery: lastBatteryRequest)
+    /// Called by the visible card on each `PendantLinkSchedule.tick`, with `SyncEngine.linkReadsAllowed`.
+    func tick(now: Date = Date(), engineIdle: Bool) {
+        let due = PendantLinkSchedule.due(now: now, connected: connected, engineIdle: engineIdle,
+                                          lastSignal: lastSignalRequest, lastBattery: lastBatteryRequest)
         guard due != .nothing else { return }
         if due.signal { lastSignalRequest = now }
         if due.battery { lastBatteryRequest = now }

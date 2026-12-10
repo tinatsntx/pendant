@@ -419,6 +419,9 @@ final class SyncEngine {
     var journal: SyncJournal { store.journal }
     var journalURL: URL { store.file }
     var isBusy: Bool { phase != .idle }
+    /// The Pendant card may read battery and signal: no batch, stop, cleanup, storage check or storage-free write is
+    /// running or in flight. Read-only; nothing in sync consults it.
+    var linkReadsAllowed: Bool { phase == .idle && activeFreeingJobs == 0 && !maintainingStorage }
     var canSync: Bool {
         phase == .idle && activeFreeingJobs == 0 && !maintainingStorage && journalProblem == nil &&
             (recoveryNeeded || (archiveReady && protectedDataAvailable))

@@ -66,6 +66,9 @@ final class KeeperBluetooth: NSObject, KeeperRadio, @preconcurrency CBCentralMan
     private var batteryCharacteristic: CBCharacteristic?
     /// The battery service or level is missing or failed on this link: not asked again until the link closes.
     private var batteryUnavailable = false
+    /// A discovery error charged to the battery while a Pendant discovery was also outstanding, kept for the
+    /// Pendant's failure message if the next callback fails it.
+    private var chargedDiscoveryError: Error?
 
     override init() {
         super.init()
@@ -269,11 +272,15 @@ final class KeeperBluetooth: NSObject, KeeperRadio, @preconcurrency CBCentralMan
                                              foundPendant: services.count == 1, failed: error != nil) {
         case .pendant:
             pendantDiscoveries -= 1
+            chargedDiscoveryError = nil
             p.discoverCharacteristics([Self.transmit, Self.receive], for: services[0])
         case .pendantFailed:
             pendantDiscoveries -= 1
-            event?(.failed("Pendant service discovery failed." + errorSuffix(error)))
+            let reported = error ?? chargedDiscoveryError
+            chargedDiscoveryError = nil
+            event?(.failed("Pendant service discovery failed." + errorSuffix(reported)))
         case .battery:
+            if pendantDiscoveries > 0, let error { chargedDiscoveryError = error }
             batteryDiscovery = false
             discoveredBattery(p, failed: error != nil)
         case .ignore:
@@ -404,9 +411,11 @@ final class KeeperBluetooth: NSObject, KeeperRadio, @preconcurrency CBCentralMan
     }
 
     /// The visible Pendant card's reads on the open link: `readRSSI`, and the standard battery level. Never a write.
-    /// The battery service is looked up only while no Pendant-service discovery is outstanding, once per link.
+    /// Asked only while the engine is idle (`SyncEngine.linkReadsAllowed`); as a second fence, never while a write
+    /// is unanswered. The battery service is looked up only while no Pendant-service discovery is outstanding, once
+    /// per link.
     private func readLinkStatus(_ due: PendantLinkSchedule.Due) {
-        guard !closing, draining == nil, let p = target, p.state == .connected else { return }
+        guard !closing, draining == nil, pending.isEmpty, let p = target, p.state == .connected else { return }
         if due.signal { p.readRSSI() }
         guard due.battery, !batteryUnavailable else { return }
         if let level = batteryCharacteristic {
@@ -487,6 +496,7 @@ final class KeeperBluetooth: NSObject, KeeperRadio, @preconcurrency CBCentralMan
         batteryDiscovery = false
         batteryCharacteristic = nil
         batteryUnavailable = false
+        chargedDiscoveryError = nil
         link.closed()
     }
 

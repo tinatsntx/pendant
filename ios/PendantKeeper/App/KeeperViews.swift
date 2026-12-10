@@ -176,16 +176,21 @@ struct SyncTab: View {
 }
 
 /// The Pendant card: battery from the standard Battery Service and signal from `readRSSI`, read on the open link
-/// only while this is on screen. "—" when nothing is connected or a read fails. Read-only; sync is untouched.
+/// only while this is on screen with Keeper in the foreground, and only while the sync engine is idle (the last
+/// values stay meanwhile). "—" when nothing is connected or a read fails. Read-only; sync is untouched.
 private struct PendantStatusRows: View {
     @Environment(PendantLinkStatus.self) private var link
+    @Environment(SyncEngine.self) private var engine
+    @Environment(\.scenePhase) private var scenePhase
 
     var body: some View {
         LabeledContent("Battery", value: link.batteryLabel)
             .accessibilityValue(link.batteryLabel == PendantLinkText.unread ? "Not available" : link.batteryLabel)
-            .task {
-                while !Task.isCancelled {
-                    link.tick()
+            // Restarted on every scene change; SwiftUI doesn't cancel a task when Keeper goes to the background.
+            .task(id: scenePhase) {
+                guard scenePhase == .active else { return }
+                while !Task.isCancelled, scenePhase == .active {
+                    link.tick(engineIdle: engine.linkReadsAllowed)
                     try? await Task.sleep(for: .seconds(PendantLinkSchedule.tick))
                 }
             }
