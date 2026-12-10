@@ -80,6 +80,9 @@ public actor AutoTranscriptionQueue {
     /// refreshes again when a sync commits, the archive unlocks, or the owner changes the language
     /// or installs a model.
     private(set) var servableCount: Int?
+    /// Bumped by every refresh and run. A refresh writes its counts only if no newer refresh or run
+    /// started while it waited on engine checks, and never while a run owns the counts.
+    private var countEpoch = 0
 
     public init(store: TranscriptStore, transcriber: any Transcriber,
                 minimumDuration: @escaping @Sendable () -> TimeInterval = { 0 },
@@ -123,9 +126,15 @@ public actor AutoTranscriptionQueue {
     /// Refresh the displayed backlog after a sync, without starting recognition.
     @discardableResult
     public func refresh(_ recordings: [TranscriptionRecording]) async throws -> Int {
+        countEpoch += 1
+        let epoch = countEpoch
         let work = try await pending(in: recordings)
-        if !running { try await store.updateQueuedCount(work.count) }
-        servableCount = try await servable(work)
+        let servable = try await servable(work)
+        try Task.checkCancellation()
+        // A newer refresh or run has fresher counts; this one's snapshot is stale.
+        guard epoch == countEpoch, !running else { return work.count }
+        servableCount = servable
+        try await store.updateQueuedCount(work.count)
         return work.count
     }
 
@@ -147,25 +156,29 @@ public actor AutoTranscriptionQueue {
         defer { running = false }
         try await withTranscriptionDeadline(deadline) {
             try await self.process(recordings, exportWAV: exportWAV)
-            try await self.updateServable(recordings)
         }
-    }
-
-    private func updateServable(_ recordings: [TranscriptionRecording]) async throws {
-        servableCount = try await servable(pending(in: recordings))
     }
 
     private func process(_ recordings: [TranscriptionRecording],
                          exportWAV: @Sendable (String) async throws -> URL) async throws {
+        countEpoch += 1
         let work = try await pending(in: recordings)
         var status = try await store.autoTranscriptionStatus()
         status.queuedCount = work.count
         status.lastRun = Date()
         status.engineUnavailableReason = nil
         if !work.isEmpty { status.lastFailure = nil }
+        // Conservative until the engine checks finish: every pending recording may be servable.
+        servableCount = work.count
         try await store.saveStatus(status)
         guard !work.isEmpty else { return }
         let blocked = try await blockedRecordings(work.map(\.id))
+        // Blocked recordings never change queuedCount, so the servable rest is always the difference.
+        // Tracking it at each status save leaves an accurate count if a deadline or cancellation
+        // interrupts the run.
+        let blockedCount = work.filter { blocked[$0.id] != nil }.count
+        func track() { servableCount = max(0, status.queuedCount - blockedCount) }
+        track()
         if work.allSatisfy({ blocked[$0.id] != nil }) {
             var reasons: [String] = []
             for reason in work.compactMap({ blocked[$0.id] }) where !reasons.contains(reason) { reasons.append(reason) }
@@ -189,6 +202,7 @@ public actor AutoTranscriptionQueue {
             status.attempts?[recording.id] = .init(revision: recording.source, count: count)
             let lastAttempt = count >= Self.attemptLimit
             if lastAttempt { status.queuedCount -= 1 }
+            track()
             // Persist rotation and charge the attempt before any slow call. Expiration
             // or process death can otherwise restart the same recording indefinitely.
             try await store.saveStatus(status)
@@ -197,6 +211,7 @@ public actor AutoTranscriptionQueue {
                 if previous?.sourceRevision == recording.source {
                     status.attempts?[recording.id] = nil
                     if !lastAttempt { status.queuedCount -= 1 }
+                    track()
                     try await store.saveStatus(status)
                     continue
                 }
@@ -225,6 +240,7 @@ public actor AutoTranscriptionQueue {
                 try Task.checkCancellation()
                 status.lastFailure = "\(recording.id): \(error.localizedDescription)"
             }
+            track()
             try await store.saveStatus(status)
             if status.engineUnavailableReason != nil { return }
         }

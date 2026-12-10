@@ -240,7 +240,6 @@ final class KeeperTranscriptionLanguage {
 struct KeeperSpeechLanguageSection: View {
     private var model: KeeperTranscriptionLanguage { .shared }
     @Environment(KeeperAutomation.self) private var automation
-    @Environment(\.scenePhase) private var scenePhase
     /// A running model download is cancelled if its view is rebuilt for another language.
     @State private var downloading = false
 
@@ -264,9 +263,9 @@ struct KeeperSpeechLanguageSection: View {
             .onPreferenceChange(SpeechWorkInProgressKey.self) { busy in MainActor.assumeIsolated { downloading = busy } }
             // The status view cancels its download when it leaves; it may unmount before reporting false.
             .onDisappear { downloading = false }
-            // A finished (or cancelled) download, or a return from Settings, may make blocked recordings servable.
+            // A finished (or cancelled) download may make blocked recordings servable. A return from
+            // Settings is handled at the app root (`PendantKeeperApp`), which is always on screen.
             .onChange(of: downloading) { _, busy in if !busy { automation.transcriptionEnginesChanged() } }
-            .onChange(of: scenePhase) { _, phase in if phase == .active { automation.transcriptionEnginesChanged() } }
             if downloading {
                 Text("The language can be changed once the download finishes or is cancelled.").font(.footnote)
             }

@@ -71,6 +71,8 @@ private struct KeeperRootView: View {
                 delegate.setEngineKeepAwake(engine.shouldKeepScreenAwake, resetTimer: true)
                 engine.automation?.setReminderForeground(true)
                 engine.returnToForeground(protectedDataAvailable: UIApplication.shared.isProtectedDataAvailable)
+                // A dictation language or speech model added in Settings may unblock queued recordings.
+                automation.transcriptionEnginesChanged()
             } else if next == .background {
                 engine.automation?.setReminderForeground(false)
             }

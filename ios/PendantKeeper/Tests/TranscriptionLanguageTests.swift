@@ -187,7 +187,6 @@ final class TranscriptionLanguageTests: XCTestCase {
         XCTAssertTrue(section.contains("model.setDefaultLanguage($0)\n                automation.transcriptionEnginesChanged()"))
         XCTAssertTrue(section.contains("model.setOverride($0, for: recordingID)\n            automation.transcriptionEnginesChanged()"))
         XCTAssertTrue(section.contains(".onChange(of: downloading) { _, busy in if !busy { automation.transcriptionEnginesChanged() } }"))
-        XCTAssertTrue(section.contains(".onChange(of: scenePhase) { _, phase in if phase == .active { automation.transcriptionEnginesChanged() } }"))
         let queue = try source("PendantTranscripts/Sources/PendantTranscripts/AutoTranscriptionQueue.swift")
         XCTAssertTrue(queue.contains("queuedCount > 0, servableCount.map({ $0 > 0 }) ?? true { return true }"))
     }

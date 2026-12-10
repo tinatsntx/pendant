@@ -81,6 +81,7 @@ public struct OnDeviceTranscriber: Transcriber {
                 reason = known
             } else {
                 reason = try await unavailableReason(request)
+                try Task.checkCancellation()
                 checked[request] = .some(reason)
             }
             if let reason { blocked[id] = reason }
