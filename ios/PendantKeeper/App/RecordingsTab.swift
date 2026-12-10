@@ -187,10 +187,8 @@ struct KeeperLibraryTab: View {
     @State private var path = NavigationPath()
     @State private var aiState = KeeperAIState.shared
     @State private var handoff: HandoffRequest?
-    /// The outcome of the last pull on Today: why it didn't start, or how the sync it started ended.
-    @State private var pullNote: String?
-    /// A sync started by a pull on Today is running; its outcome is kept when it ends.
-    @State private var pullRunning = false
+    /// What Today says about its last pull (`TodayPullTracker`).
+    @State private var pull = TodayPullTracker()
 
     init(section: Section) { self.section = section }
 
@@ -271,12 +269,9 @@ struct KeeperLibraryTab: View {
             if phase == .active, section == .today { aiState.reload() }
         }
         .onChange(of: engine.phase) { old, new in
-            if new == .idle, old != .idle, pullRunning {
-                pullRunning = false
-                pullNote = TodayPullToSync.outcome(engine.syncStatusMessage)
-            } else if old == .idle, new != .idle, !pullRunning {
-                pullNote = nil  // Another sync (automatic, or from the Sync tab) shows its own status.
-            }
+            guard section == .today else { return }
+            // `message` is the attempt's own outcome; the idle hint that follows it may already be maintenance's.
+            pull.phaseChanged(wasIdle: old == .idle, isIdle: new == .idle, message: engine.message)
         }
         // Transcript export is off in this release: no hand-off can be presented, and the sheet would
         // only say so (`KeeperFeatures.transcriptExport`).
@@ -302,7 +297,7 @@ struct KeeperLibraryTab: View {
             if let store = media.transcripts {
                 TodayView(store: store, onSelectPassage: openPassage, extraDays: { await KeeperAIState.noteDays($0) },
                           extrasRevision: aiState.revision, pullToSync: pullToSync, syncStatus: todaySyncStatus,
-                          listedDayAccessory: { listed in
+                          openDay: { path.append($0) }, listedDayAccessory: { listed in
                     KeeperDayAccessory(listed: listed)
                 }, notesOnlyDay: { day in
                     // A day listed only for its AI notes shows just them (`TodayListing.content`).
@@ -336,25 +331,22 @@ struct KeeperLibraryTab: View {
     private func pullToSync() async {
         switch TodayPullToSync.decide(idle: engine.phase == .idle, canSync: engine.canSync) {
         case .start:
-            pullNote = nil
             engine.syncNow()
-            // Deferred (an export must finish first) or refused: still idle, so say why now.
-            if engine.phase == .idle {
-                pullNote = TodayPullToSync.outcome(engine.journalProblem ?? engine.syncStatusMessage)
-            } else {
-                pullRunning = true
-            }
+            pull.afterSyncNow(idle: engine.phase == .idle, journalProblem: engine.journalProblem,
+                              exporting: engine.exporting,
+                              storageCheckPending: engine.storagePending && !engine.recoveryNeeded,
+                              message: engine.message)
         case .busy:
-            pullNote = TodayPullToSync.busyNote
+            pull.joinedRunningSync()
         case .unavailable:
-            pullNote = engine.libraryProblem ?? TodayPullToSync.unavailableNote
+            pull.couldNotStart(engine.libraryProblem ?? TodayPullToSync.unavailableNote)
         }
     }
 
-    /// The running sync's status while one runs, else the last pull's outcome (`TodayPullToSync.status`).
+    /// The running sync's status while one runs, else the last pull's note (`TodayPullTracker.status`).
     private var todaySyncStatus: String? {
-        TodayPullToSync.status(idle: engine.phase == .idle, choosing: engine.phase == .choosing,
-                               engineStatus: engine.syncStatusMessage, note: pullNote)
+        pull.status(idle: engine.phase == .idle, choosing: engine.phase == .choosing, canSync: engine.canSync,
+                    engineStatus: engine.syncStatusMessage)
     }
 
     private func openPassage(_ id: String, _ offset: TimeInterval) {

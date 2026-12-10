@@ -87,6 +87,18 @@ struct PendantLinkSchedule: Equatable {
     }
 }
 
+/// The radio's own fence for every battery and signal GATT operation, including the follow-up steps that run from
+/// callbacks (characteristic discovery, the level read): only an idle standby link. That is a link kept for automatic
+/// sync and not promoted to an attempt (`standby`), with no engine attempt bound (`engineAttempt`), no write
+/// unanswered, no Pendant-service discovery outstanding, not closing or draining, and connected. It stands alongside
+/// `SyncEngine.linkReadsAllowed`, which the card checks before asking.
+enum PendantLinkFence {
+    static func open(closing: Bool, draining: Bool, standby: Bool, engineAttempt: Bool, unansweredWrites: Int,
+                     pendantDiscoveries: Int, connected: Bool) -> Bool {
+        !closing && !draining && standby && !engineAttempt && unansweredWrites == 0 && pendantDiscoveries == 0 && connected
+    }
+}
+
 /// How `KeeperBluetooth` routes a `didDiscoverServices` callback once a battery discovery can be outstanding.
 /// CoreBluetooth does not say which `discoverServices` call a callback answers, so the route is decided from what
 /// is outstanding and what the peripheral now lists.
@@ -129,7 +141,8 @@ final class PendantLinkStatus {
     @ObservationIgnored private var lastSignalRequest: Date?
     @ObservationIgnored private var lastBatteryRequest: Date?
     /// Set by the radio: read signal and/or battery now, if the link is still open.
-    @ObservationIgnored var request: (@MainActor (PendantLinkSchedule.Due) -> Void)?
+    /// Returns what it actually started; a read the radio's fence refused is retried on the next tick.
+    @ObservationIgnored var request: (@MainActor (PendantLinkSchedule.Due) -> PendantLinkSchedule.Due)?
 
     var batteryLabel: String { connected ? PendantBattery.label(batteryPercent) : PendantLinkText.unread }
     var signalLabel: String { connected ? PendantSignal.label(rssi) : PendantLinkText.unread }
@@ -138,10 +151,11 @@ final class PendantLinkStatus {
     func tick(now: Date = Date(), engineIdle: Bool) {
         let due = PendantLinkSchedule.due(now: now, connected: connected, engineIdle: engineIdle,
                                           lastSignal: lastSignalRequest, lastBattery: lastBatteryRequest)
-        guard due != .nothing else { return }
-        if due.signal { lastSignalRequest = now }
-        if due.battery { lastBatteryRequest = now }
-        request?(due)
+        guard due != .nothing, let request else { return }
+        // Only a read the radio started waits out its interval.
+        let started = request(due)
+        if due.signal, started.signal { lastSignalRequest = now }
+        if due.battery, started.battery { lastBatteryRequest = now }
     }
 
     func linked() {

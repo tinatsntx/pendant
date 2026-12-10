@@ -81,19 +81,24 @@ public enum TodayDayNavigation {
         return Self.name(moved)
     }
 
-    /// Whether a swipe from `name` may go one day later: never past `today`.
-    public static func canMoveLater(from name: String, today: String) -> Bool {
-        guard let nextName = shifted(name, by: 1), let next = parse(nextName), let last = parse(today) else { return false }
-        return next <= last
-    }
-
-    public static func canMoveEarlier(from name: String) -> Bool { shifted(name, by: -1) != nil }
-
-    /// A finished horizontal drag as a day move: right to left is one day later, left to right one day earlier.
-    /// Mostly-vertical or short drags (scrolling) are not a move.
-    public static func swipeOffset(width: Double, height: Double, threshold: Double = 60) -> Int? {
-        guard abs(width) >= threshold, abs(width) > abs(height) * 1.5 else { return nil }
-        return width < 0 ? 1 : -1
+    /// The days a day's pages cover, oldest first, one calendar day apart: from the earliest listed day (or
+    /// `opened`, if earlier) through `today` (or `opened`, if later). At most `limit` days, always including
+    /// `opened`; a longer span keeps the days nearest `opened`. Empty only for an invalid `opened`.
+    public static func pages(opened: String, earliest: String?, today: String, limit: Int = 1_100) -> [String] {
+        guard let open = parse(opened), limit > 0 else { return [] }
+        var first = open
+        if let earliest, let day = parse(earliest), day < first { first = day }
+        var last = open
+        if let end = parse(today), end > last { last = end }
+        let start = serial(first), end = serial(last), at = serial(open)
+        var lower = start, upper = end
+        if upper - lower + 1 > limit {
+            // Keep `opened` inside: as much of the span after it as fits, the rest before it.
+            upper = min(end, at + (limit - 1) / 2)
+            lower = max(start, upper - (limit - 1))
+            upper = min(end, lower + (limit - 1))
+        }
+        return (lower...upper).compactMap { number in civil(number).map { day in name(day) } }
     }
 
     private static func pad(_ value: Int, _ width: Int) -> String {

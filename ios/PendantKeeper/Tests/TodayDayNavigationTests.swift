@@ -11,6 +11,12 @@ final class TodayDayNavigationTests: XCTestCase {
                           encoding: .utf8).replacingOccurrences(of: "\r\n", with: "\n")
     }
 
+    private func keeperSource(_ name: String) throws -> String {
+        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+        return try String(contentsOf: root.appendingPathComponent("App/" + name), encoding: .utf8)
+            .replacingOccurrences(of: "\r\n", with: "\n")
+    }
+
     func testDayNamesParseAndFormatStrictly() {
         XCTAssertEqual(TodayDayNavigation.parse("2026-12-10").map { [$0.year, $0.month, $0.day] }, [2026, 12, 10])
         XCTAssertEqual(TodayDayNavigation.name(year: 2026, month: 3, day: 7), "2026-03-07")
@@ -51,19 +57,38 @@ final class TodayDayNavigationTests: XCTestCase {
         XCTAssertEqual(day, "2023-12-31")
     }
 
-    func testSwipesMoveOneDayButNeverPastToday() {
-        XCTAssertTrue(TodayDayNavigation.canMoveLater(from: "2026-12-09", today: "2026-12-10"))
-        XCTAssertFalse(TodayDayNavigation.canMoveLater(from: "2026-12-10", today: "2026-12-10"))
-        XCTAssertFalse(TodayDayNavigation.canMoveLater(from: "2026-12-11", today: "2026-12-10"))
-        XCTAssertFalse(TodayDayNavigation.canMoveLater(from: "garbage", today: "2026-12-10"))
-        XCTAssertTrue(TodayDayNavigation.canMoveEarlier(from: "2026-12-10"))
-        XCTAssertFalse(TodayDayNavigation.canMoveEarlier(from: "0001-01-01"))
-        // Right to left is later, left to right earlier; short or mostly vertical drags are scrolling.
-        XCTAssertEqual(TodayDayNavigation.swipeOffset(width: -120, height: 10), 1)
-        XCTAssertEqual(TodayDayNavigation.swipeOffset(width: 120, height: -10), -1)
-        XCTAssertNil(TodayDayNavigation.swipeOffset(width: -40, height: 0))
-        XCTAssertNil(TodayDayNavigation.swipeOffset(width: -100, height: 90))
-        XCTAssertNil(TodayDayNavigation.swipeOffset(width: 0, height: 300))
+    /// The pager's pages: one per calendar day from the earliest listed day to today, never past today, always
+    /// including the opened day.
+    func testPagesRunOneDayApartFromTheEarliestDayToToday() {
+        XCTAssertEqual(TodayDayNavigation.pages(opened: "2026-12-09", earliest: "2026-12-07", today: "2026-12-10"),
+                       ["2026-12-07", "2026-12-08", "2026-12-09", "2026-12-10"])
+        // Across a month and a leap day.
+        XCTAssertEqual(TodayDayNavigation.pages(opened: "2024-03-01", earliest: "2024-02-28", today: "2024-03-01"),
+                       ["2024-02-28", "2024-02-29", "2024-03-01"])
+        // No listed days yet: the opened day up to today.
+        XCTAssertEqual(TodayDayNavigation.pages(opened: "2026-12-09", earliest: nil, today: "2026-12-10"),
+                       ["2026-12-09", "2026-12-10"])
+        // A day opened before the earliest listed day, or after "today" (a clock change), is still a page.
+        XCTAssertEqual(TodayDayNavigation.pages(opened: "2026-12-05", earliest: "2026-12-07", today: "2026-12-07"),
+                       ["2026-12-05", "2026-12-06", "2026-12-07"])
+        XCTAssertEqual(TodayDayNavigation.pages(opened: "2026-12-11", earliest: "2026-12-10", today: "2026-12-10"),
+                       ["2026-12-10", "2026-12-11"])
+        XCTAssertEqual(TodayDayNavigation.pages(opened: "2026-12-10", earliest: "garbage", today: "garbage"), ["2026-12-10"])
+        XCTAssertEqual(TodayDayNavigation.pages(opened: "garbage", earliest: "2026-12-01", today: "2026-12-10"), [])
+        // A long span keeps the days nearest the opened one, and the opened day.
+        for opened in ["2020-01-01", "2023-06-15", "2026-12-10"] {
+            let pages = TodayDayNavigation.pages(opened: opened, earliest: "2020-01-01", today: "2026-12-10", limit: 30)
+            XCTAssertEqual(pages.count, 30)
+            XCTAssertTrue(pages.contains(opened))
+            XCTAssertEqual(pages, pages.sorted())
+            for (earlier, later) in zip(pages, pages.dropFirst()) {
+                XCTAssertEqual(TodayDayNavigation.shifted(earlier, by: 1), later)
+            }
+        }
+        XCTAssertEqual(TodayDayNavigation.pages(opened: "2020-01-01", earliest: "2020-01-01", today: "2026-12-10", limit: 30).first,
+                       "2020-01-01")
+        XCTAssertEqual(TodayDayNavigation.pages(opened: "2026-12-10", earliest: "2020-01-01", today: "2026-12-10", limit: 30).last,
+                       "2026-12-10")
     }
 
     /// A day reached by the picker or a swipe: a listed day keeps `TodayListing`'s decision, and every other day
@@ -86,10 +111,18 @@ final class TodayDayNavigationTests: XCTestCase {
     /// The picker opens a day directly (a pushed page, not a scroll), and every page moves by swipe or button.
     func testPickerJumpsDirectlyAndPagesSwipe() throws {
         let today = try todayView()
-        XCTAssertTrue(today.contains(".navigationDestination(item: $pickedDay) { day in"))
-        XCTAssertTrue(today.contains("TodayDayPager(opened: day, listed: nil, calendar: calendar, zone: zone)"))
+        XCTAssertTrue(today.contains(".navigationDestination(item: $pickedDay) { selection in"))
+        XCTAssertTrue(today.contains("TodayDayPager(opened: selection.day, listed: nil, calendar: calendar, zone: zone)"))
+        // With a host path, the picked day goes onto it (review round 2, item 7).
+        XCTAssertTrue(today.contains("if let openDay { openDay(selection) } else { pickedDay = selection }"))
+        XCTAssertTrue(try keeperSource("RecordingsTab.swift").contains("openDay: { path.append($0) }"))
         XCTAssertFalse(today.contains("ScrollViewReader"), "the picker opens the day; it doesn't scroll to it")
-        XCTAssertTrue(today.contains("TodayDayNavigation.swipeOffset(width: drag.translation.width, height: drag.translation.height)"))
+        // The swipe is the system's page view (arbitrated with the back gesture and row actions), not a custom drag.
+        XCTAssertTrue(today.contains(".tabViewStyle(.page(indexDisplayMode: .never))"))
+        XCTAssertFalse(today.contains("DragGesture"))
+        // The picker's days use the store's zone and the Gregorian calendar, like the day names.
+        XCTAssertTrue(today.contains(".environment(\\.calendar, Self.gregorian(zone))"))
+        XCTAssertTrue(today.contains("_date = State(initialValue: min(newest, now))"))
         XCTAssertTrue(today.contains("Label(\"Previous Day\", systemImage: \"chevron.left\")"))
         XCTAssertTrue(today.contains("Label(\"Next Day\", systemImage: \"chevron.right\")"))
         XCTAssertTrue(today.contains("DatePicker(\"Day\", selection: $date, in: ...Date(), displayedComponents: .date)"))

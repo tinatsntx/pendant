@@ -9,12 +9,12 @@ import SwiftUI
 /// interval its passages were grouped by. A day listed only through `extraDays` shows just the host's
 /// `notesOnlyDay` content: nothing reads a transcript or a summary for it (`TodayListing.content`).
 ///
-/// A day's page moves one calendar day with a horizontal swipe or the Previous/Next Day buttons, and the
+/// A day's page moves one calendar day with a system page swipe or the Previous/Next Day buttons, and the
 /// Go to Date button opens any day directly. A day reached that way that Today doesn't list says plainly
 /// that it has no recordings, or that its note isn't ready yet. With `pullToSync`, pulling the list down
-/// runs it (the host's sync); `syncStatus`, when set, shows under the list.
+/// runs it (the host's sync); `syncStatus`, when set, shows under the list. With `openDay`, a day chosen in
+/// Go to Date is pushed onto the host's own navigation path, as a listed row is.
 public struct TodayView<DayAccessory: View, NotesOnlyDay: View>: View {
-    private struct DaySelection: Hashable { let day: String; let content: TodayDayContent }
     private struct Reload: Hashable { let query: String; let revision: Int }
     private let store: TranscriptStore
     private let onSelectPassage: (String, TimeInterval) -> Void
@@ -22,6 +22,7 @@ public struct TodayView<DayAccessory: View, NotesOnlyDay: View>: View {
     private let extrasRevision: Int
     private let pullToSync: (@MainActor () async -> Void)?
     private let syncStatus: String?
+    private let openDay: ((TodayDaySelection) -> Void)?
     private let dayAccessory: (TranscriptDay) -> DayAccessory
     private let notesOnlyDay: (String) -> NotesOnlyDay
     @State private var query = ""
@@ -35,22 +36,25 @@ public struct TodayView<DayAccessory: View, NotesOnlyDay: View>: View {
     @State private var problem: String?
     @State private var choosingDate = false
     @State private var chosenDay: String?
-    @State private var pickedDay: String?
+    /// Only without `openDay`: the picked day, shown through this view's own destination.
+    @State private var pickedDay: TodayDaySelection?
 
     /// Embed in the host's navigation stack. The callback opens the recording at its audio offset.
     public init(store: TranscriptStore, onSelectPassage: @escaping (String, TimeInterval) -> Void,
                 extraDays: @escaping @Sendable (String) async -> [String], extrasRevision: Int = 0,
                 pullToSync: (@MainActor () async -> Void)? = nil, syncStatus: String? = nil,
+                openDay: ((TodayDaySelection) -> Void)? = nil,
                 @ViewBuilder dayAccessory: @escaping (String) -> DayAccessory,
                 @ViewBuilder notesOnlyDay: @escaping (String) -> NotesOnlyDay) {
         self.init(store: store, onSelectPassage: onSelectPassage, extraDays: extraDays, extrasRevision: extrasRevision,
-                  pullToSync: pullToSync, syncStatus: syncStatus,
+                  pullToSync: pullToSync, syncStatus: syncStatus, openDay: openDay,
                   listedDayAccessory: { dayAccessory($0.day) }, notesOnlyDay: notesOnlyDay)
     }
 
     public init(store: TranscriptStore, onSelectPassage: @escaping (String, TimeInterval) -> Void,
                 extraDays: @escaping @Sendable (String) async -> [String], extrasRevision: Int = 0,
                 pullToSync: (@MainActor () async -> Void)? = nil, syncStatus: String? = nil,
+                openDay: ((TodayDaySelection) -> Void)? = nil,
                 @ViewBuilder listedDayAccessory: @escaping (TranscriptDay) -> DayAccessory,
                 @ViewBuilder notesOnlyDay: @escaping (String) -> NotesOnlyDay) {
         self.store = store
@@ -59,6 +63,7 @@ public struct TodayView<DayAccessory: View, NotesOnlyDay: View>: View {
         self.extrasRevision = extrasRevision
         self.pullToSync = pullToSync
         self.syncStatus = syncStatus
+        self.openDay = openDay
         self.dayAccessory = listedDayAccessory
         self.notesOnlyDay = notesOnlyDay
     }
@@ -70,7 +75,7 @@ public struct TodayView<DayAccessory: View, NotesOnlyDay: View>: View {
                                        description: Text(problem))
             } else if let days, !days.isEmpty {
                 List(days, id: \.self) { day in
-                    NavigationLink(day, value: DaySelection(
+                    NavigationLink(day, value: TodayDaySelection(
                         day: day, content: TodayListing.content(for: day, qualifying: qualifying, noteDays: noteDays)))
                 }
             } else if days == nil {
@@ -105,7 +110,10 @@ public struct TodayView<DayAccessory: View, NotesOnlyDay: View>: View {
         }
         .sheet(isPresented: $choosingDate, onDismiss: {
             // Pushed only once the sheet is gone, so the jump isn't lost in the dismissal.
-            if let chosenDay { pickedDay = chosenDay }
+            if let chosenDay {
+                let selection = TodayDaySelection(day: chosenDay, content: nil)
+                if let openDay { openDay(selection) } else { pickedDay = selection }
+            }
             chosenDay = nil
         }) {
             TodayDatePicker(calendar: calendar, zone: zone) { day in
@@ -113,13 +121,13 @@ public struct TodayView<DayAccessory: View, NotesOnlyDay: View>: View {
                 choosingDate = false
             }
         }
-        .navigationDestination(for: DaySelection.self) { selection in
+        .navigationDestination(for: TodayDaySelection.self) { selection in
             TodayDayPager(opened: selection.day, listed: selection.content, calendar: calendar, zone: zone) { day, status in
                 dayContent(day, status)
             }
         }
-        .navigationDestination(item: $pickedDay) { day in
-            TodayDayPager(opened: day, listed: nil, calendar: calendar, zone: zone) { day, status in
+        .navigationDestination(item: $pickedDay) { selection in
+            TodayDayPager(opened: selection.day, listed: nil, calendar: calendar, zone: zone) { day, status in
                 dayContent(day, status)
             }
         }
@@ -176,6 +184,18 @@ public struct TodayView<DayAccessory: View, NotesOnlyDay: View>: View {
     }
 }
 
+/// A day page to push: a listed row's own decision (`content`), or nil for a day chosen in Go to Date, which
+/// `TodayCalendar.status` decides. Hashable, so a host can put it on its own `NavigationPath`.
+public struct TodayDaySelection: Hashable, Sendable {
+    public let day: String
+    public let content: TodayDayContent?
+
+    public init(day: String, content: TodayDayContent?) {
+        self.day = day
+        self.content = content
+    }
+}
+
 /// Pull-to-refresh runs the host's sync; without one, the list doesn't offer a pull at all.
 private struct PullToSync: ViewModifier {
     let action: (@MainActor () async -> Void)?
@@ -189,7 +209,9 @@ private struct PullToSync: ViewModifier {
     }
 }
 
-/// A day's page that moves one calendar day at a time, never past today.
+/// Day pages, one calendar day apart and never past today, from the earliest listed day (or the opened day, if
+/// earlier). The swipe between pages is the system's own page view, which arbitrates with the back gesture and row
+/// swipes; the Previous/Next Day buttons move the same way.
 private struct TodayDayPager<Content: View>: View {
     let opened: String
     /// The listed row's own decision for `opened`; nil when opened from the date picker.
@@ -197,34 +219,51 @@ private struct TodayDayPager<Content: View>: View {
     let calendar: TodayCalendar
     let zone: TimeZone
     @ViewBuilder let content: (String, TodayDayStatus) -> Content
-    @State private var moved: String?
+    @State private var selected: String?
 
-    private var day: String { moved ?? opened }
+    private var day: String { selected ?? opened }
 
-    private var status: TodayDayStatus {
-        if day == opened, let listed { return .listed(listed) }
-        return calendar.status(for: day)
+    private var pages: [String] {
+        TodayDayNavigation.pages(opened: opened, earliest: calendar.listedDays.first,
+                                 today: TodayDatePicker.dayName(Date(), zone: zone) ?? opened)
     }
 
-    private var today: String { TodayDatePicker.dayName(Date(), zone: zone) ?? day }
+    private func status(_ page: String) -> TodayDayStatus {
+        if page == opened, let listed { return .listed(listed) }
+        return calendar.status(for: page)
+    }
 
     var body: some View {
-        content(day, status)
+        let all = pages
+        let index = all.firstIndex(of: day)
+        paged(all)
             .navigationTitle(day)
-            .simultaneousGesture(DragGesture(minimumDistance: 30).onEnded { drag in
-                if let offset = TodayDayNavigation.swipeOffset(width: drag.translation.width, height: drag.translation.height) {
-                    move(offset)
-                }
-            })
             .toolbar {
                 ToolbarItemGroup(placement: Self.dayButtons) {
-                    Button { move(-1) } label: { Label("Previous Day", systemImage: "chevron.left") }
-                        .disabled(!TodayDayNavigation.canMoveEarlier(from: day))
+                    Button { move(to: index.map { $0 - 1 }, in: all) } label: {
+                        Label("Previous Day", systemImage: "chevron.left")
+                    }
+                    .disabled((index ?? 0) <= 0)
                     Spacer()
-                    Button { move(1) } label: { Label("Next Day", systemImage: "chevron.right") }
-                        .disabled(!TodayDayNavigation.canMoveLater(from: day, today: today))
+                    Button { move(to: index.map { $0 + 1 }, in: all) } label: {
+                        Label("Next Day", systemImage: "chevron.right")
+                    }
+                    .disabled((index ?? all.count) >= all.count - 1)
                 }
             }
+    }
+
+    @ViewBuilder private func paged(_ pages: [String]) -> some View {
+        #if os(iOS)
+        TabView(selection: Binding(get: { day }, set: { selected = $0 })) {
+            ForEach(pages, id: \.self) { page in
+                content(page, status(page)).tag(page)
+            }
+        }
+        .tabViewStyle(.page(indexDisplayMode: .never))
+        #else
+        content(day, status(day))
+        #endif
     }
 
     #if os(iOS)
@@ -233,11 +272,9 @@ private struct TodayDayPager<Content: View>: View {
     private static var dayButtons: ToolbarItemPlacement { .automatic }
     #endif
 
-    private func move(_ offset: Int) {
-        let allowed = offset > 0 ? TodayDayNavigation.canMoveLater(from: day, today: today)
-                                 : TodayDayNavigation.canMoveEarlier(from: day)
-        guard allowed, let next = TodayDayNavigation.shifted(day, by: offset) else { return }
-        moved = next
+    private func move(to index: Int?, in pages: [String]) {
+        guard let index, pages.indices.contains(index) else { return }
+        withAnimation { selected = pages[index] }
     }
 }
 
@@ -253,8 +290,10 @@ private struct TodayDatePicker: View {
         self.calendar = calendar
         self.zone = zone
         self.choose = choose
-        // Starts on the newest listed day, so the latest notes are one tap away.
-        _date = State(initialValue: calendar.listedDays.last.flatMap { Self.date(of: $0, zone: zone) } ?? Date())
+        // Starts on the newest listed day, so the latest notes are one tap away; never past now, the picker's bound.
+        let now = Date()
+        let newest = calendar.listedDays.last.flatMap { Self.date(of: $0, zone: zone) } ?? now
+        _date = State(initialValue: min(newest, now))
     }
 
     private var day: String? { Self.dayName(date, zone: zone) }
@@ -265,6 +304,7 @@ private struct TodayDatePicker: View {
                 DatePicker("Day", selection: $date, in: ...Date(), displayedComponents: .date)
                     .datePickerStyle(.graphical)
                     .environment(\.timeZone, zone)
+                    .environment(\.calendar, Self.gregorian(zone))
                 Section {
                     switch day.map(calendar.status(for:)) {
                     case .listed?: Label("Has a daily note", systemImage: "checkmark.circle")

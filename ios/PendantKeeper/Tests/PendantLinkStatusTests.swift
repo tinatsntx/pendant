@@ -102,7 +102,10 @@ final class PendantLinkStatusTests: XCTestCase {
     func testLinkStatusShowsReadingsOnlyWhileConnected() async throws {
         let link = PendantLinkStatus()
         var requests: [PendantLinkSchedule.Due] = []
-        link.request = { requests.append($0) }
+        link.request = { due in
+            requests.append(due)
+            return due
+        }
         let start = Date(timeIntervalSince1970: 2_000_000)
 
         // Nothing connected: dashes, and no read is asked for.
@@ -160,8 +163,55 @@ final class PendantLinkStatusTests: XCTestCase {
         XCTAssertEqual(requests.last, .init(signal: true, battery: true))
     }
 
-    /// Reads are asked for only while the engine is idle, only in the foreground, and the radio refuses one while a
-    /// write is unanswered.
+    /// Codex P2: a read the radio refused (its fence closed) doesn't wait out the interval; the next tick asks again.
+    @MainActor
+    func testARefusedReadIsRetriedOnTheNextTick() async throws {
+        let link = PendantLinkStatus()
+        var requests: [PendantLinkSchedule.Due] = []
+        var accept = PendantLinkSchedule.Due.nothing
+        link.request = { due in
+            requests.append(due)
+            return PendantLinkSchedule.Due(signal: due.signal && accept.signal, battery: due.battery && accept.battery)
+        }
+        let start = Date(timeIntervalSince1970: 3_000_000)
+        link.linked()
+        link.tick(now: start, engineIdle: true)
+        link.tick(now: start.addingTimeInterval(5), engineIdle: true)
+        XCTAssertEqual(requests, [.init(signal: true, battery: true), .init(signal: true, battery: true)])
+        // Signal accepted, battery refused (a Pendant discovery outstanding): only the battery is asked again.
+        accept = .init(signal: true, battery: false)
+        link.tick(now: start.addingTimeInterval(10), engineIdle: true)
+        link.tick(now: start.addingTimeInterval(11), engineIdle: true)
+        XCTAssertEqual(requests.last, .init(signal: false, battery: true))
+        accept = .init(signal: true, battery: true)
+        link.tick(now: start.addingTimeInterval(12), engineIdle: true)
+        XCTAssertEqual(requests.last, .init(signal: false, battery: true))
+        let count = requests.count
+        link.tick(now: start.addingTimeInterval(13), engineIdle: true)
+        XCTAssertEqual(requests.count, count, "both accepted: nothing due again yet")
+    }
+
+    /// The radio's fence: only an idle standby link. Any attempt, unanswered write, Pendant discovery, closing,
+    /// draining or missing link closes it.
+    func testTheRadioFenceOpensOnlyOnAnIdleStandbyLink() {
+        func fence(closing: Bool = false, draining: Bool = false, standby: Bool = true, engineAttempt: Bool = false,
+                   writes: Int = 0, discoveries: Int = 0, connected: Bool = true) -> Bool {
+            PendantLinkFence.open(closing: closing, draining: draining, standby: standby, engineAttempt: engineAttempt,
+                                  unansweredWrites: writes, pendantDiscoveries: discoveries, connected: connected)
+        }
+        XCTAssertTrue(fence())
+        XCTAssertFalse(fence(closing: true))
+        XCTAssertFalse(fence(draining: true))
+        XCTAssertFalse(fence(standby: false), "a link promoted to an attempt")
+        XCTAssertFalse(fence(engineAttempt: true))
+        XCTAssertFalse(fence(writes: 1), "a status, STOP or storage-free write unanswered")
+        XCTAssertFalse(fence(discoveries: 1), "Pendant GATT setup under way")
+        XCTAssertFalse(fence(connected: false))
+    }
+
+    /// Reads are asked for only while the engine is idle, only in the foreground; every battery and signal GATT
+    /// operation in the radio, the follow-ups from callbacks included, passes the one fence, and a follow-up that
+    /// finds it closed starts nothing.
     func testReadsAreBlockedWhileTheEngineIsNotIdleOrKeeperIsInTheBackground() throws {
         let engine = try keeperSource("SyncEngine.swift")
         XCTAssertTrue(engine.contains("var linkReadsAllowed: Bool { phase == .idle && activeFreeingJobs == 0 && !maintainingStorage }"))
@@ -169,10 +219,31 @@ final class PendantLinkStatusTests: XCTestCase {
         let views = try keeperSource("KeeperViews.swift")
         let card = section(views, from: "private struct PendantStatusRows: View {", to: "\n}\n")
         XCTAssertTrue(card.contains(".task(id: scenePhase) {\n                guard scenePhase == .active else { return }"))
-        XCTAssertTrue(card.contains("link.tick(engineIdle: engine.linkReadsAllowed)"))
-        XCTAssertEqual(card.components(separatedBy: "link.tick(").count - 1, 1)
+        XCTAssertEqual(card.components(separatedBy: "link.tick(engineIdle: engine.linkReadsAllowed)").count - 1, 2)
+        XCTAssertEqual(card.components(separatedBy: "link.tick(").count - 1, 2)
+        XCTAssertTrue(card.contains("private func readNowIfActive() {\n        guard scenePhase == .active else { return }"))
+
         let radio = try keeperSource("KeeperBluetooth.swift")
-        XCTAssertTrue(radio.contains("guard !closing, draining == nil, pending.isEmpty, let p = target, p.state == .connected else { return }"))
+        let fence = section(radio, from: "    private func linkStatusPeripheral() -> CBPeripheral? {", to: "\n    }\n")
+        XCTAssertTrue(fence.contains("PendantLinkFence.open(closing: closing, draining: draining != nil, standby: watching == p.identifier,"))
+        XCTAssertTrue(fence.contains("engineAttempt: event != nil, unansweredWrites: pending.count,"))
+        XCTAssertTrue(fence.contains("pendantDiscoveries: pendantDiscoveries, connected: p.state == .connected)"))
+        let read = section(radio, from: "    private func readLinkStatus(", to: "\n    }\n")
+        XCTAssertTrue(read.contains("guard let p = linkStatusPeripheral() else { return .nothing }"))
+        for (name, end) in [("    private func discoveredBattery(", "\n    }\n"), ("    private func discoveredBatteryLevel(", "\n    }\n")] {
+            let body = section(radio, from: name, to: end)
+            let closed = section(body, from: "guard linkStatusPeripheral() === p else {", to: "            return\n")
+            XCTAssertFalse(closed.isEmpty, name)
+            for op in ["discoverCharacteristics", "discoverServices", "readValue", "readRSSI", "batteryUnavailable", "link.battery"] {
+                XCTAssertFalse(closed.contains(op), name + " issues " + op + " with the fence closed")
+            }
+        }
+        // Every battery and signal GATT operation sits in those three fenced functions.
+        let fenced = read + section(radio, from: "    private func discoveredBattery(", to: "    func disconnect() {")
+        for op in ["p.readRSSI()", "p.readValue(for: level)", "p.discoverCharacteristics([Self.batteryLevel], for: service)",
+                   "p.discoverServices([Self.batteryService])"] {
+            XCTAssertEqual(radio.components(separatedBy: op).count - 1, fenced.components(separatedBy: op).count - 1, op)
+        }
     }
 
     // MARK: Service discovery routing (BLE layer)
@@ -227,7 +298,7 @@ final class PendantLinkStatusTests: XCTestCase {
         }
         XCTAssertTrue(reads.contains("p.readRSSI()"))
         XCTAssertTrue(reads.contains("p.readValue(for: level)"))
-        XCTAssertTrue(reads.contains("} else if !batteryDiscovery, pendantDiscoveries == 0 {"))
+        XCTAssertTrue(reads.contains("} else if !batteryDiscovery {"))
         XCTAssertTrue(reads.contains("p.discoverServices([Self.batteryService])"))
         // The battery value's branch never sees the Pendant's notifications.
         XCTAssertTrue(value.contains("guard !closing, target === p, c === batteryCharacteristic else { return }"))
@@ -241,7 +312,7 @@ final class PendantLinkStatusTests: XCTestCase {
         // A closed link forgets every reading and outstanding battery request.
         let clear = section(radio, from: "    private func clear() {", to: "\n    }\n")
         for line in ["pendantDiscoveries = 0", "batteryDiscovery = false", "batteryCharacteristic = nil",
-                     "batteryUnavailable = false", "link.closed()"] {
+                     "batteryServiceFound = nil", "batteryUnavailable = false", "link.closed()"] {
             XCTAssertTrue(clear.contains(line), line)
         }
         // The pure status file holds no CoreBluetooth or command code at all.
@@ -264,11 +335,12 @@ final class PendantLinkStatusTests: XCTestCase {
     /// A pull that didn't sync keeps saying why on Today, and Today never shows the Sync tab's chooser text.
     func testTodayKeepsThePullOutcomeAndNeverShowsTheChooser() throws {
         let chooser = "Choose your Pendant. It appears here when this iPhone is already paired with it. Keeper syncs it right away."
-        XCTAssertEqual(TodayPullToSync.status(idle: false, choosing: true, engineStatus: chooser, note: nil), TodayPullToSync.choosePendantNote)
-        XCTAssertEqual(TodayPullToSync.status(idle: false, choosing: false, engineStatus: "Downloading 12 pages…", note: nil),
+        let tracker = TodayPullTracker()
+        XCTAssertEqual(tracker.status(idle: false, choosing: true, canSync: false, engineStatus: chooser), TodayPullToSync.choosePendantNote)
+        XCTAssertEqual(tracker.status(idle: false, choosing: false, canSync: false, engineStatus: "Downloading 12 pages…"),
                        "Downloading 12 pages…")
-        XCTAssertEqual(TodayPullToSync.status(idle: true, choosing: false, engineStatus: "x", note: "Bluetooth is off."), "Bluetooth is off.")
-        XCTAssertNil(TodayPullToSync.status(idle: true, choosing: false, engineStatus: "x", note: nil))
+        XCTAssertEqual(tracker.status(idle: false, choosing: false, canSync: false, engineStatus: chooser), TodayPullToSync.choosePendantNote)
+        XCTAssertNil(tracker.status(idle: true, choosing: false, canSync: true, engineStatus: "x"))
         XCTAssertEqual(TodayPullToSync.outcome(chooser), TodayPullToSync.choosePendantNote)
         XCTAssertEqual(TodayPullToSync.outcome("Identify the original recorder used for the interrupted download."),
                        TodayPullToSync.choosePendantNote)
@@ -278,11 +350,75 @@ final class PendantLinkStatusTests: XCTestCase {
         XCTAssertEqual(TodayPullToSync.outcome("  "), TodayPullToSync.finishedNote)
         let engine = try keeperSource("SyncEngine.swift")
         XCTAssertTrue(engine.contains("\"Choose your Pendant. It appears here"), "the chooser text this guards against")
-        // The host keeps the outcome when a pulled sync ends, and when a pull is deferred or refused while idle.
+        // The host feeds the tracker the attempt's own message (not the idle hint), only on Today.
         let tab = try keeperSource("RecordingsTab.swift")
-        XCTAssertTrue(tab.contains("if new == .idle, old != .idle, pullRunning {\n                pullRunning = false\n                pullNote = TodayPullToSync.outcome(engine.syncStatusMessage)"))
-        XCTAssertTrue(tab.contains("if engine.phase == .idle {\n                pullNote = TodayPullToSync.outcome(engine.journalProblem ?? engine.syncStatusMessage)"))
-        XCTAssertTrue(tab.contains("TodayPullToSync.status(idle: engine.phase == .idle, choosing: engine.phase == .choosing,"))
+        XCTAssertTrue(tab.contains("guard section == .today else { return }"))
+        XCTAssertTrue(tab.contains("pull.phaseChanged(wasIdle: old == .idle, isIdle: new == .idle, message: engine.message)"))
+        XCTAssertTrue(tab.contains("pull.status(idle: engine.phase == .idle, choosing: engine.phase == .choosing, canSync: engine.canSync,"))
+    }
+
+    /// Review round 2: a clean sync's outcome is its own message, even when maintenance starts in the same turn and
+    /// the idle hint already says so.
+    func testAPulledSyncReportsItsOwnOutcomeNotTheMaintenanceHint() {
+        var tracker = TodayPullTracker()
+        tracker.afterSyncNow(idle: false, journalProblem: nil, exporting: false, storageCheckPending: false, message: "Looking…")
+        XCTAssertTrue(tracker.awaitingOutcome)
+        tracker.phaseChanged(wasIdle: false, isIdle: true, message: "Sync complete.")
+        let maintenance = "Finishing iPhone storage maintenance before syncing…"
+        XCTAssertEqual(tracker.status(idle: true, choosing: false, canSync: false, engineStatus: maintenance), "Sync complete.")
+        XCTAssertFalse(tracker.awaitingOutcome)
+        // A failed attempt says why.
+        tracker.afterSyncNow(idle: false, journalProblem: nil, exporting: false, storageCheckPending: false, message: "")
+        tracker.phaseChanged(wasIdle: false, isIdle: true, message: "Bluetooth is off.")
+        XCTAssertEqual(tracker.status(idle: true, choosing: false, canSync: true, engineStatus: "x"), "Bluetooth is off.")
+    }
+
+    /// Review round 2: notes don't go stale.
+    func testPullNotesFollowTheSyncTheyBelongTo() {
+        // A pull during a running sync joins it: no note now, its outcome when it ends.
+        var tracker = TodayPullTracker()
+        tracker.joinedRunningSync()
+        XCTAssertNil(tracker.note)
+        XCTAssertEqual(tracker.status(idle: false, choosing: false, canSync: false, engineStatus: "Downloading…"), "Downloading…")
+        tracker.phaseChanged(wasIdle: false, isIdle: true, message: "Sync complete.")
+        XCTAssertEqual(tracker.note, .outcome("Sync complete."))
+
+        // "Can't sync" shows only while that is still true.
+        tracker.couldNotStart("Unlock the iPhone to open the recording archive.")
+        XCTAssertEqual(tracker.status(idle: true, choosing: false, canSync: false, engineStatus: "x"),
+                       "Unlock the iPhone to open the recording archive.")
+        XCTAssertNil(tracker.status(idle: true, choosing: false, canSync: true, engineStatus: "x"))
+
+        // A pull queued behind an export keeps waiting through the export, and reports the queued sync's outcome.
+        tracker.afterSyncNow(idle: true, journalProblem: nil, exporting: true, storageCheckPending: false,
+                             message: "Sync now will start when the export finishes.")
+        XCTAssertEqual(tracker.status(idle: true, choosing: false, canSync: false, engineStatus: "x"), TodayPullToSync.exportNote)
+        tracker.phaseChanged(wasIdle: true, isIdle: false, message: "Looking for your Pendant…")
+        XCTAssertTrue(tracker.awaitingOutcome)
+        tracker.phaseChanged(wasIdle: false, isIdle: true, message: "Sync complete.")
+        XCTAssertEqual(tracker.note, .outcome("Sync complete."))
+
+        // A storage check that can't start yet says so, and its outcome is kept when it runs.
+        tracker.afterSyncNow(idle: true, journalProblem: nil, exporting: false, storageCheckPending: true, message: "")
+        XCTAssertEqual(tracker.note, .outcome(TodayPullToSync.storageCheckNote))
+        XCTAssertTrue(tracker.awaitingOutcome)
+        tracker.phaseChanged(wasIdle: true, isIdle: false, message: "")
+        tracker.phaseChanged(wasIdle: false, isIdle: true, message: "Storage check finished.")
+        XCTAssertEqual(tracker.note, .outcome("Storage check finished."))
+
+        // A journal problem is shown while sync is unavailable.
+        tracker.afterSyncNow(idle: true, journalProblem: "The sync journal can't be read.", exporting: false,
+                             storageCheckPending: false, message: "")
+        XCTAssertEqual(tracker.status(idle: true, choosing: false, canSync: false, engineStatus: "x"), "The sync journal can't be read.")
+
+        // Another sync (automatic) clears an outcome nobody waits for, and its end adds no note.
+        tracker = TodayPullTracker()
+        tracker.joinedRunningSync()
+        tracker.phaseChanged(wasIdle: false, isIdle: true, message: "Sync complete.")
+        tracker.phaseChanged(wasIdle: true, isIdle: false, message: "")
+        XCTAssertNil(tracker.note)
+        tracker.phaseChanged(wasIdle: false, isIdle: true, message: "Automatic sync complete.")
+        XCTAssertNil(tracker.note)
     }
 
     /// Today's pull calls the same entry point as the Sync tab's button, and nothing else on the engine.
@@ -290,9 +426,11 @@ final class PendantLinkStatusTests: XCTestCase {
         let tab = try keeperSource("RecordingsTab.swift")
         let pull = section(tab, from: "    private func pullToSync() async {", to: "\n    }\n")
         XCTAssertTrue(pull.contains("switch TodayPullToSync.decide(idle: engine.phase == .idle, canSync: engine.canSync) {"))
-        XCTAssertTrue(pull.contains("case .start:\n            pullNote = nil\n            engine.syncNow()"))
+        XCTAssertTrue(pull.contains("case .start:\n            engine.syncNow()\n            pull.afterSyncNow("))
+        XCTAssertEqual(pull.components(separatedBy: "engine.syncNow()").count - 1, 1)
         let used = Set(pull.matches(of: /engine\.(\w+)/).map { String($0.output.1) })
-        XCTAssertEqual(used, ["phase", "canSync", "syncNow", "journalProblem", "syncStatusMessage", "libraryProblem"])
+        XCTAssertEqual(used, ["phase", "canSync", "syncNow", "journalProblem", "exporting", "storagePending", "recoveryNeeded",
+                              "message", "libraryProblem"])
         XCTAssertTrue(tab.contains("pullToSync: pullToSync, syncStatus: todaySyncStatus,"))
         let views = try keeperSource("KeeperViews.swift")
         XCTAssertTrue(views.contains("engine.syncNow()"))

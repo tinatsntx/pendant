@@ -226,12 +226,20 @@ private struct PendantStatusRows: View {
                     try? await Task.sleep(for: .seconds(PendantLinkSchedule.tick))
                 }
             }
+            // A new link, or a sync just ended: read now rather than at the next tick (the schedule rate-limits).
+            .onChange(of: link.connected) { readNowIfActive() }
+            .onChange(of: engine.linkReadsAllowed) { readNowIfActive() }
         LabeledContent("Signal", value: link.signalLabel)
             .accessibilityValue(link.signalLabel == PendantLinkText.unread ? "Not available" : link.signalLabel)
         if !link.connected {
             Text("Battery and signal show while the Pendant is connected.")
                 .font(.footnote).foregroundStyle(.secondary)
         }
+    }
+
+    private func readNowIfActive() {
+        guard scenePhase == .active else { return }
+        link.tick(engineIdle: engine.linkReadsAllowed)
     }
 }
 

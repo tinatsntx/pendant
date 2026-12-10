@@ -15,20 +15,14 @@ enum TodayPullToSync: Equatable {
         return canSync ? .start : .unavailable
     }
 
-    static let busyNote = "A sync is already running."
     static let unavailableNote = "Sync isn’t available right now. Open the Sync tab for details."
     static let choosePendantNote = "Choose your Pendant on the Sync tab."
     static let finishedNote = "Sync finished."
+    static let exportNote = "Sync will start when the export finishes."
+    static let storageCheckNote = "Keeper will check the Pendant’s storage first, as soon as it can."
 
-    /// What Today shows under its list: the running sync's status, or the last pull's outcome while idle. Never the
-    /// Sync tab's chooser text: choosing or identifying a Pendant happens on the Sync tab.
-    static func status(idle: Bool, choosing: Bool, engineStatus: String, note: String?) -> String? {
-        if choosing { return choosePendantNote }
-        return idle ? note : outcome(engineStatus)
-    }
-
-    /// A short line for Today from the engine's message: a pull that ended (failed, deferred, finished) keeps saying
-    /// why, and a chooser prompt points to the Sync tab instead.
+    /// A short line for Today from the engine's own message: a pull that ended (failed, deferred, finished) keeps
+    /// saying why, and a chooser prompt points to the Sync tab instead.
     static func outcome(_ message: String) -> String {
         let text = message.trimmingCharacters(in: .whitespacesAndNewlines)
         if text.isEmpty { return finishedNote }
@@ -36,5 +30,77 @@ enum TodayPullToSync: Equatable {
             return choosePendantNote
         }
         return text
+    }
+}
+
+/// What Today says about its last pull. Pure, so the transitions are tested on Linux.
+///
+/// A pull that starts, joins or queues a sync waits for it, and its outcome (the engine's own message when the
+/// attempt ends, not the idle hint that follows it) replaces any note. A pull that can't start says why only while
+/// that is still true. Another sync's start clears an outcome nobody is waiting for.
+struct TodayPullTracker: Equatable {
+    enum Note: Equatable {
+        /// How the pull's sync ended, or why it is queued.
+        case outcome(String)
+        /// Why it couldn't start; shown only while the engine still can't sync.
+        case unavailable(String)
+    }
+
+    private(set) var note: Note?
+    /// The pull's sync is running, or queued behind an export or a storage check.
+    private(set) var awaitingOutcome = false
+
+    /// A pull while a sync runs joins it: its outcome is reported when it ends.
+    mutating func joinedRunningSync() {
+        awaitingOutcome = true
+        note = nil
+    }
+
+    mutating func couldNotStart(_ reason: String) {
+        awaitingOutcome = false
+        note = .unavailable(reason)
+    }
+
+    /// Right after `syncNow`: started (no longer idle), queued, or refused.
+    mutating func afterSyncNow(idle: Bool, journalProblem: String?, exporting: Bool, storageCheckPending: Bool,
+                               message: String) {
+        if !idle {
+            joinedRunningSync()
+        } else if let journalProblem {
+            couldNotStart(journalProblem)
+        } else if exporting {
+            awaitingOutcome = true
+            note = .outcome(TodayPullToSync.exportNote)
+        } else if storageCheckPending {
+            // A storage check the owner asked for, which can't start yet; it runs (and reports) when it can.
+            awaitingOutcome = true
+            note = .outcome(TodayPullToSync.storageCheckNote)
+        } else {
+            couldNotStart(TodayPullToSync.outcome(message))
+        }
+    }
+
+    /// The engine's phase changed. `message` is the engine's own message (`SyncEngine.message`), captured when
+    /// the attempt ends.
+    mutating func phaseChanged(wasIdle: Bool, isIdle: Bool, message: String) {
+        if wasIdle, !isIdle {
+            // A sync began. One this pull waits for shows its live status; any other clears a stale note.
+            note = nil
+        } else if !wasIdle, isIdle, awaitingOutcome {
+            awaitingOutcome = false
+            note = .outcome(TodayPullToSync.outcome(message))
+        }
+    }
+
+    /// What Today shows under its list: the running sync's status, else the pull's note. Never the Sync tab's
+    /// chooser text.
+    func status(idle: Bool, choosing: Bool, canSync: Bool, engineStatus: String) -> String? {
+        if choosing { return TodayPullToSync.choosePendantNote }
+        if !idle { return TodayPullToSync.outcome(engineStatus) }
+        switch note {
+        case .outcome(let text): return text
+        case .unavailable(let text): return canSync ? nil : text
+        case nil: return nil
+        }
     }
 }

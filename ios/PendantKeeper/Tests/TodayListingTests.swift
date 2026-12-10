@@ -35,9 +35,9 @@ final class TodayListingTests: XCTestCase {
         let today = try todayView()
         // A listed row's page keeps the row's decision; a day reached by a swipe or the date picker gets
         // `TodayCalendar.status`, which keeps `TodayListing.content` for every listed day.
-        let rows = section(today, from: ".navigationDestination(for: DaySelection.self) { selection in", to: ".navigationDestination(item:")
+        let rows = section(today, from: ".navigationDestination(for: TodayDaySelection.self) { selection in", to: ".navigationDestination(item:")
         XCTAssertTrue(rows.contains("TodayDayPager(opened: selection.day, listed: selection.content, calendar: calendar, zone: zone)"))
-        XCTAssertTrue(today.contains("if day == opened, let listed { return .listed(listed) }\n        return calendar.status(for: day)"))
+        XCTAssertTrue(today.contains("if page == opened, let listed { return .listed(listed) }\n        return calendar.status(for: page)"))
         let content = section(today, from: "@ViewBuilder private func dayContent(_ day: String, _ status: TodayDayStatus) -> some View {",
                               to: "\n    }\n")
         let notesOnly = section(content, from: "case .listed(.notesOnly):", to: "case .awaitingNote:")
