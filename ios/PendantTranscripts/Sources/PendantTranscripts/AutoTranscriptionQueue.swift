@@ -104,6 +104,9 @@ public actor AutoTranscriptionQueue {
     }
 
     public func needsCharging() async throws -> Bool {
+        // While the store waits for free space to rebuild its index, a charging run can't make progress,
+        // so it asks for no wake until space grows (#36).
+        if await store.isWaitingForSpace() { return false }
         if try await store.autoTranscriptionStatus().queuedCount > 0 { return true }
         return try await !store.daysNeedingSummary().isEmpty
     }
@@ -147,8 +150,10 @@ public actor AutoTranscriptionQueue {
             // or process death can otherwise restart the same recording indefinitely.
             try await store.saveStatus(status)
             do {
-                let previous = try await store.transcript(for: recording.id)
-                if previous?.sourceRevision == recording.source {
+                // A saved file that is damaged or names another recording reads as no transcript, so the
+                // new transcript restores it; a file that can't be read now throws and is retried.
+                let previous = try await store.automaticRead(for: recording.id)
+                if previous.transcript?.sourceRevision == recording.source {
                     status.attempts?[recording.id] = nil
                     if !lastAttempt { status.queuedCount -= 1 }
                     try await store.saveStatus(status)

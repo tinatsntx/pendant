@@ -3,16 +3,23 @@ import SQLite3
 
 struct SQLiteFailure: LocalizedError {
     let detail: String
-    /// SQLite's result code for the failure.
+    /// SQLite's extended result code for the failure. Its low byte is the primary code.
     var code: Int32 = SQLITE_ERROR
     var errorDescription: String? { "Transcript index: \(detail)" }
 
-    /// The file can never be read back as an index: it is not a database, it is damaged, or it lacks
-    /// the tables. Any other failure (locked, protected, an I/O error, a full disk) may pass, so the
-    /// file is kept and read again later.
+    /// A short read at the end of the file (`SQLITE_IOERR_SHORT_READ`): the file is truncated.
+    static let shortRead: Int32 = SQLITE_IOERR | (2 << 8)
+
+    /// The file can never be read back as an index: it is not a database, it is damaged or truncated,
+    /// or it lacks the tables. Any other failure (locked, protected, other I/O errors, a full disk) may
+    /// pass, so the file is kept and read again later.
     var meansUnreadableIndex: Bool {
-        [SQLITE_NOTADB, SQLITE_CORRUPT, SQLITE_ERROR, SQLITE_EMPTY].contains(code & 0xff)
+        code == Self.shortRead
+            || [SQLITE_NOTADB, SQLITE_CORRUPT, SQLITE_ERROR, SQLITE_EMPTY, SQLITE_FORMAT].contains(code & 0xff)
     }
+
+    /// The disk or the database is full.
+    var meansFull: Bool { code & 0xff == SQLITE_FULL }
 }
 
 final class SQLiteDatabase {
@@ -30,6 +37,8 @@ final class SQLiteDatabase {
             throw SQLiteFailure(detail: message, code: code)
         }
         connection = db
+        // Extended codes tell a truncated file (a short read) from an I/O error that may pass.
+        sqlite3_extended_result_codes(db, 1)
         sqlite3_busy_timeout(db, 5_000)
     }
 

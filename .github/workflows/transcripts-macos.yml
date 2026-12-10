@@ -47,4 +47,4 @@ jobs:
 
       - name: Detach the small volume
         if: always()
-        run: hdiutil detach "$RUNNER_TEMP/pendant-small-volume" || true
+        run: hdiutil detach "$RUNNER_TEMP/pendant-small-volume" || hdiutil detach -force "$RUNNER_TEMP/pendant-small-volume" || true

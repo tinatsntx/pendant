@@ -215,6 +215,12 @@ let baselinePhrases = ["amber lantern", "bright copper", "cobalt harbor", "ghost
 
 let smallVolume = ProcessInfo.processInfo.environment["PENDANT_TRANSCRIPTS_SMALL_VOLUME"]
 
+/// Remove the filler files, so a failed case never leaves the next one without space.
+func emptyVolume(_ volume: URL) {
+    try? FileManager.default.removeItem(at: volume.appending(path: "filler.bin"))
+    try? FileManager.default.removeItem(at: volume.appending(path: "reserve.bin"))
+}
+
 /// Fill the volume, leaving about `slack` bytes free. Returns the filler to remove.
 func fillVolume(_ volume: URL, leaving slack: Int) throws -> URL {
     let reserve = volume.appending(path: "reserve.bin")
@@ -241,8 +247,10 @@ func fillVolume(_ volume: URL, leaving slack: Int) throws -> URL {
 func aRealFullDiskNeverLosesWordsMainKeeps(_ operation: StoreOperation) async throws {
     let volume = URL(fileURLWithPath: try #require(smallVolume), isDirectory: true)
     var mainLostWords = false
+    emptyVolume(volume)
     for slack in [0, 2_048, 4_096, 8_192, 16_384, 32_768, 65_536, 131_072, 262_144] {
         let label: Comment = "\(operation.rawValue) with \(slack) bytes free"
+        defer { emptyVolume(volume) }
         /// Names the phase that throws, with the volume's free space.
         func phase<T>(_ name: String, _ body: () async throws -> T) async throws -> T {
             do {

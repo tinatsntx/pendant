@@ -62,6 +62,25 @@ public actor TranscriptStore {
     /// Called before each step that changes a file, with the step's name. Tests inject a full disk or a
     /// kill here (`StoreFaultTests`). It does nothing in the app.
     private var checkpoint: @Sendable (String) throws -> Void = { _ in }
+    /// Free bytes for important writes on the store's volume, or nil when unknown. Tests replace it.
+    private var freeSpace: @Sendable () -> Int64?
+    /// Set when a rebuild fails, cleared when one succeeds. While it is set and nothing has changed,
+    /// reads use the index in place instead of retrying a full rebuild on every call.
+    private var deferredRebuild: DeferredRebuild?
+    /// How many rebuilds this store has started, for tests.
+    private(set) var rebuildAttempts = 0
+
+    private struct DeferredRebuild {
+        let at: ContinuousClock.Instant
+        let freeSpace: Int64?
+        let forSpace: Bool
+    }
+
+    /// A deferred rebuild is tried again after this long, or once free space grows by `retryGrowth`.
+    static let retryInterval: Duration = .seconds(120)
+    static let retryGrowth: Int64 = 1 << 20
+    /// A rebuild needs room for the new index beside the old one: twice the old index plus this reserve.
+    static let rebuildReserve: Int64 = 8 << 20
 
     public init(directory: URL, timeZone: TimeZone = .current,
                 privacyChanged: @escaping @Sendable () -> Void = {}) throws {
@@ -80,6 +99,8 @@ public actor TranscriptStore {
         timeFormat = Self.formatter("HH:mm:ss", timeZone: timeZone)
         self.timeZone = timeZone
         self.privacyChanged = privacyChanged
+        let volume = directory
+        freeSpace = { Self.availableSpace(at: volume) }
         try FileManager.default.createDirectory(at: records, withIntermediateDirectories: true)
         try FileManager.default.createDirectory(at: markdown, withIntermediateDirectories: true)
         try FileManager.default.createDirectory(at: summaries, withIntermediateDirectories: true)
@@ -87,6 +108,17 @@ public actor TranscriptStore {
 
     func setCheckpoint(_ checkpoint: @escaping @Sendable (String) throws -> Void) {
         self.checkpoint = checkpoint
+    }
+
+    func setFreeSpace(_ freeSpace: @escaping @Sendable () -> Int64?) {
+        self.freeSpace = freeSpace
+    }
+
+    static func availableSpace(at url: URL) -> Int64? {
+        let values = try? url.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey,
+                                                       .volumeAvailableCapacityKey])
+        if let important = values?.volumeAvailableCapacityForImportantUsage, important > 0 { return important }
+        return values?.volumeAvailableCapacity.map(Int64.init)
     }
 
     /// Replace the transcript for this recording ID and refresh the affected days and index.
@@ -190,12 +222,34 @@ public actor TranscriptStore {
         return try TranscriptIndex(url: database).revisions()
     }
 
+    /// What automatic transcription read for a recording: the transcript when the file decodes under its
+    /// own recording, and the version of the bytes (nil when there is no file). A file that reads in full
+    /// but does not decode, or names another recording, reads as no transcript, so a new transcript can
+    /// replace it. A file that cannot be read now throws, as `transcript(for:)` does.
+    struct AutomaticRead: Sendable {
+        let transcript: Transcript?
+        let version: String?
+    }
+
+    func automaticRead(for recordingID: String) throws -> AutomaticRead {
+        let data: Data
+        do {
+            data = try Data(contentsOf: file(for: recordingID))
+        } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
+            return AutomaticRead(transcript: nil, version: nil)
+        }
+        let transcript = try? Self.decode(Transcript.self, from: data)
+        return AutomaticRead(transcript: transcript?.recordingID == recordingID ? transcript : nil,
+                             version: Self.version(of: data))
+    }
+
     /// A manual transcription can complete while the queue is exporting or recognizing.
-    /// Compare and save in one actor turn so the older operation cannot overwrite it.
+    /// Compare and save in one actor turn so the older operation cannot overwrite it: the file must be
+    /// byte for byte what the queue read.
     func saveAutomatically(_ input: Transcript, recording: TranscriptionRecording,
-                           replacing previous: Transcript?) throws -> Bool {
-        let current = try transcript(for: recording.id)
-        guard current == previous else { return current?.sourceRevision == recording.source }
+                           replacing previous: AutomaticRead) throws -> Bool {
+        let current = try automaticRead(for: recording.id)
+        guard current.version == previous.version else { return current.transcript?.sourceRevision == recording.source }
         try save(input, sourceRevision: recording.source, wallClockAt: recording.wallClockAt)
         return true
     }
@@ -323,12 +377,37 @@ public actor TranscriptStore {
     /// Recreate the SQLite database and the daily Markdown projections from the saved JSON, keeping
     /// the words of any recording whose JSON is missing or no longer decodes. The index in place is
     /// untouched until the new one is complete; if the rebuild fails, it is still there.
+    ///
+    /// When the volume lacks room for the new index beside the old one (twice the old index plus
+    /// `rebuildReserve`), it throws `fileWriteOutOfSpace` before writing anything.
     public func rebuild() throws {
+        rebuildAttempts += 1
+        do {
+            try rebuildProjections()
+            deferredRebuild = nil
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            deferredRebuild = DeferredRebuild(at: .now, freeSpace: freeSpace(), forSpace: Self.isOutOfSpace(error))
+            throw error
+        }
+    }
+
+    private func rebuildProjections() throws {
         try Task.checkCancellation()
         try invalidateProjections("rebuild.stamp.remove")
         for url in sqliteFiles(of: staging) where exists(url) {
             try checkpoint("rebuild.staging.remove")
             try removeIfExists(url)
+        }
+        if exists(database), let free = freeSpace() {
+            let size = (try? FileManager.default.attributesOfItem(atPath: database.path))?[.size] as? Int64
+            if free < 2 * (size ?? 0) + Self.rebuildReserve { throw CocoaError(.fileWriteOutOfSpace) }
+        }
+        // A rebuild that fails removes its partial index, so the space it took is free for other writes.
+        var swapped = false
+        defer {
+            if !swapped { for url in sqliteFiles(of: staging) { try? removeIfExists(url) } }
         }
         let projected = try buildStaging()
         // A journal left by the index in place was rolled back when its words were read, or that index
@@ -341,6 +420,7 @@ public actor TranscriptStore {
         guard rename(staging.path, database.path) == 0 else {
             throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
         }
+        swapped = true
         var allDays: Set<String> = []
         for day in projected {
             try Task.checkCancellation()
@@ -400,20 +480,28 @@ public actor TranscriptStore {
     }
 
     /// The index in place's words for each recording it holds that is not in `indexed`. Read-only,
-    /// apart from SQLite rolling back a transaction a kill left behind. An index that can never be read
-    /// back (not a database, damaged, missing its tables) has nothing to keep; any other failure throws.
+    /// apart from SQLite rolling back a transaction a kill left behind. A recording whose row can never
+    /// be read back (damaged or truncated) is skipped and the rest are kept; an index whose recordings
+    /// cannot be listed at all has nothing to keep. Any other failure throws, so the rebuild is retried.
     private func wordsOnlyInIndexInPlace(excluding indexed: Set<String>) throws -> [IndexedWords] {
         guard exists(database) else { return [] }
+        let index: TranscriptIndex
+        let ids: [String]
         do {
-            let index = try TranscriptIndex(url: database, create: false)
-            var result: [IndexedWords] = []
-            for id in try index.recordingIDs() where !indexed.contains(id) {
-                if let words = try index.words(of: id) { result.append(words) }
-            }
-            return result
+            index = try TranscriptIndex(url: database, create: false)
+            ids = try index.recordingIDs()
         } catch let failure as SQLiteFailure where failure.meansUnreadableIndex {
             return []
         }
+        var result: [IndexedWords] = []
+        for id in ids where !indexed.contains(id) {
+            do {
+                if let words = try index.words(of: id) { result.append(words) }
+            } catch let failure as SQLiteFailure where failure.meansUnreadableIndex {
+                continue
+            }
+        }
+        return result
     }
 
     /// Recordings whose words a rebuild carried over from the previous index (`carried_over`).
@@ -425,20 +513,47 @@ public actor TranscriptStore {
     /// Whether the projections are current. When they are not, rebuild; when the rebuild fails, keep
     /// using the index in place if it can be read, so search and days keep working, and report false
     /// so no write marks the projections current.
+    ///
+    /// After a failed rebuild, it does not retry on every call: it waits until `retryInterval` passes or
+    /// free space grows by `retryGrowth` (an explicit `rebuild()` always tries). With no readable index in
+    /// place, it always tries.
     @discardableResult
     private func ensureProjections() throws -> Bool {
         if (try? Data(contentsOf: projectionStamp)) == stampContents && exists(database) { return true }
+        if let deferredRebuild, !shouldRetry(deferredRebuild), indexInPlaceIsReadable() { return false }
         do {
             try rebuild()
             return true
         } catch is CancellationError {
             throw CancellationError()
         } catch {
-            guard exists(database), (try? TranscriptIndex(url: database, create: false).checkReadable()) != nil else {
-                throw error
-            }
+            guard indexInPlaceIsReadable() else { throw error }
             return false
         }
+    }
+
+    private func indexInPlaceIsReadable() -> Bool {
+        exists(database) && (try? TranscriptIndex(url: database, create: false).checkReadable()) != nil
+    }
+
+    private func shouldRetry(_ deferred: DeferredRebuild) -> Bool {
+        if ContinuousClock.now - deferred.at >= Self.retryInterval { return true }
+        guard let before = deferred.freeSpace, let now = freeSpace() else { return false }
+        return now >= before + Self.retryGrowth
+    }
+
+    /// True while a rebuild is deferred because the disk is full and free space has not grown since, so
+    /// a charging run could not make progress (#36). Writes nothing.
+    func isWaitingForSpace() -> Bool {
+        guard let deferredRebuild, deferredRebuild.forSpace else { return false }
+        return !shouldRetry(deferredRebuild)
+    }
+
+    static func isOutOfSpace(_ error: any Error) -> Bool {
+        if let failure = error as? SQLiteFailure { return failure.meansFull }
+        if let cocoa = error as? CocoaError, cocoa.code == .fileWriteOutOfSpace { return true }
+        let ns = error as NSError
+        return ns.domain == NSPOSIXErrorDomain && ns.code == Int(ENOSPC)
     }
 
     private func invalidateProjections(_ step: String) throws {

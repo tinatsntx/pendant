@@ -137,7 +137,8 @@ struct TranscriptIndex {
     }
 
     /// Keep a recording's words without days or a revision, so search finds them and automatic
-    /// transcription treats the recording as not transcribed. Undecodable anchors point at the start.
+    /// transcription treats the recording as not transcribed. Anchors that do not decode, or are empty
+    /// while there are words, become one anchor at the start, so every match is still found.
     func carryOver(_ words: IndexedWords) throws {
         let key = [words.id]
         try db.execute("INSERT OR IGNORE INTO recordings (id) VALUES (?)", key)
@@ -145,8 +146,9 @@ struct TranscriptIndex {
         try db.execute("INSERT OR IGNORE INTO carried_over (id) VALUES (?)", key)
         try db.execute("DELETE FROM transcript_days WHERE recording_id = ?", key)
         try db.execute("DELETE FROM transcript_fts WHERE rowid = (SELECT rowid FROM recordings WHERE id = ?)", key)
-        let decodes = (try? JSONDecoder().decode([Anchor].self, from: Data(words.anchors.utf8))) != nil
-        let anchors = decodes ? words.anchors : #"[{"byteOffset":0,"seconds":0}]"#
+        let decoded = (try? JSONDecoder().decode([Anchor].self, from: Data(words.anchors.utf8))) ?? []
+        let usable = !decoded.isEmpty || words.body.isEmpty
+        let anchors = usable ? words.anchors : #"[{"byteOffset":0,"seconds":0}]"#
         try db.execute(
             "INSERT INTO transcript_fts (rowid, body, anchors) SELECT rowid, ?, ? FROM recordings WHERE id = ?",
             [words.body, anchors, words.id]
