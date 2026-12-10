@@ -200,8 +200,8 @@ func expectCommittedWords(_ operation: StoreOperation, in store: TranscriptStore
 func expectOnlyStoreFiles(in library: URL, _ label: Comment) throws {
     let allowed: [Regex<Substring>] = [
         /recordings\/[0-9a-f]{64}\.json/, /transcripts\/[0-9]{4}-[0-9]{2}-[0-9]{2}\.md/,
-        /summaries\/[0-9]{4}-[0-9]{2}-[0-9]{2}\.json/, /transcript-search\.sqlite3(-journal)?/,
-        /transcript-search\.sqlite3\.rebuild(-journal)?/, /\.transcript-projections/, /auto-transcription\.json/,
+        /summaries\/[0-9]{4}-[0-9]{2}-[0-9]{2}\.json/, /transcript-search\.sqlite3(?:-journal)?/,
+        /transcript-search\.sqlite3\.rebuild(?:-journal)?/, /\.transcript-projections/, /auto-transcription\.json/,
     ]
     for path in FileManager.default.subpaths(atPath: library.path) ?? [] {
         var isDirectory: ObjCBool = false
