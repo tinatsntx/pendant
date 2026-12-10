@@ -208,3 +208,188 @@ final class ChargingExpiration {
         finish()
     }
 }
+
+/// Generates a plain-text, privacy-safe diagnostic bundle (no audio, transcripts, AI notes, or raw page bytes)
+/// that the owner can save or share from **Archive → Diagnostics**.
+enum KeeperDiagnosticReport {
+    struct DeviceSnapshot: Sendable {
+        let iosVersion: String
+        let deviceModel: String
+        let lowPowerMode: Bool
+        let protectedDataAvailable: Bool
+        let idleTimerDisabled: Bool
+        let freeSpaceBytes: Int64?
+    }
+
+    @MainActor
+    static func build(engine: SyncEngine,
+                      buildInfo: KeeperBuildInfo = .current,
+                      device: DeviceSnapshot? = nil,
+                      automationProblem: String? = nil,
+                      now: Date = Date()) -> String {
+        let iso = ISO8601DateFormatter()
+        iso.formatOptions = [.withInternetDateTime, .withTimeZone]
+        func ts(_ date: Date) -> String { iso.string(from: date) }
+
+        var lines: [String] = []
+        lines.append("=== Pendant Keeper Diagnostic Report ===")
+        lines.append("Generated: \(ts(now))")
+        lines.append("Build: \(buildInfo.summaryLine)")
+        if let built = buildInfo.builtLabel() { lines.append("Built: \(built)") }
+        if let device {
+            lines.append("iOS: \(device.iosVersion)")
+            lines.append("Model: \(device.deviceModel)")
+            lines.append("Low Power Mode: \(device.lowPowerMode)")
+            lines.append("Protected Data Available: \(device.protectedDataAvailable)")
+            lines.append("Idle Timer Disabled: \(device.idleTimerDisabled)")
+            if let free = device.freeSpaceBytes {
+                let gb = String(format: "%.2f GB", Double(free) / 1_073_741_824.0)
+                lines.append("iPhone Free Space: \(gb) (\(free) bytes)")
+            }
+        }
+
+        lines.append("")
+        lines.append("--- Engine & Archive State ---")
+        lines.append("Phase: \(engine.phase)")
+        lines.append("Message: \(engine.message)")
+        lines.append("Archive summary state: \(engine.summary.state)")
+        lines.append("Archive live state: \(engine.library.map { String(describing: $0.state) } ?? "nil")")
+        lines.append("Archive indexed: \(engine.library.map { String($0.indexed) } ?? "nil")")
+        lines.append("archiveOpening: \(engine.archiveOpening), recoveringArchive: \(engine.recoveringArchive)")
+        lines.append("ioFaulted: \(engine.ioFaulted), archivePausedUnlocked: \(engine.archivePausedUnlocked), diskFull: \(engine.diskFull), recoveryNeeded: \(engine.recoveryNeeded)")
+        lines.append("canSync: \(engine.canSync), canFreeArchivedBacklog: \(engine.canFreeArchivedBacklog)")
+        lines.append("storageTrialPassed: \(engine.storageTrialPassed), storagePending: \(engine.storagePending), ownerWantsStorageFreeing: \(engine.ownerWantsStorageFreeing)")
+        lines.append("Pages archived: \(engine.summary.pages), Days covered: \(engine.summary.days.count), Sessions: \(engine.summary.sessions)")
+        lines.append("Evidence counts: unverified=\(engine.summary.unverifiedFiles), conflicts=\(engine.summary.conflictFiles), quarantine=\(engine.summary.quarantinedFiles), pending=\(engine.summary.recoveredPendingFiles)")
+        if let v = engine.libraryProblem { lines.append("libraryProblem: \(v)") }
+        if let v = engine.journalProblem { lines.append("journalProblem: \(v)") }
+        if let v = engine.diagnosticsProblem { lines.append("diagnosticsProblem: \(v)") }
+        if let v = automationProblem { lines.append("automationProblem: \(v)") }
+        if let v = engine.storageFreeingNotice { lines.append("storageFreeingNotice: \(v)") }
+        if let v = engine.storageFreeingAlert { lines.append("storageFreeingAlert: \(v)") }
+        if let v = engine.maintenanceProblem { lines.append("maintenanceProblem: \(v)") }
+        if let v = engine.exportMessage { lines.append("exportMessage: \(v)") }
+        if let detail = engine.lastFaultDetail ?? engine.library?.archive.lastFaultDetail {
+            lines.append("Archive lastFaultDetail: \(detail)")
+        }
+        if let root = engine.library?.root {
+            lines.append("Archive root: \(root.path)")
+            let faultFile = root.appendingPathComponent(".fault")
+            if let data = try? Data(contentsOf: faultFile), !data.isEmpty {
+                let text = String(decoding: data.prefix(1024), as: UTF8.self)
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                lines.append("Archive .fault marker: \(text)")
+            }
+            lines.append("")
+            lines.append("--- Archive Directory Inventory (names & counts only) ---")
+            for folder in ["recovery/faults", "recovery/pending", "recovery/ledger", "conflicts", "quarantine", "unverified", "storage-freeing", "windows"] {
+                let url = root.appendingPathComponent(folder)
+                if let items = try? FileManager.default.contentsOfDirectory(atPath: url.path) {
+                    let sorted = items.sorted()
+                    let preview = sorted.prefix(25).joined(separator: ", ")
+                    let suffix = sorted.count > 25 ? " ... (+\(sorted.count - 25) more)" : ""
+                    lines.append("\(folder) (\(sorted.count)): \(preview)\(suffix)")
+                } else {
+                    lines.append("\(folder): absent")
+                }
+            }
+        }
+        if !engine.summary.days.isEmpty {
+            lines.append("")
+            lines.append("--- Recent Archive Days ---")
+            for day in engine.summary.days.suffix(30) {
+                lines.append("\(day.day): \(day.pages) pages")
+            }
+        }
+
+        lines.append("")
+        lines.append("--- Selected Pendant & Sync Journal ---")
+        if let pendant = engine.pendant {
+            lines.append("Pendant: \(pendant.name) (\(pendant.id.uuidString))")
+        } else {
+            lines.append("Pendant: none")
+        }
+        lines.append("Journal path: \(engine.journalURL.path)")
+        if let active = engine.journal.active {
+            let win = active.window.map { "\($0.oldest)-\($0.newest) session=\($0.session) free=\($0.freePages)/\($0.totalPages)" } ?? "nil"
+            lines.append("Active record: id=\(active.id.uuidString) started=\(ts(active.started)) batchMayBeActive=\(active.batchMayBeActive) startConfirmed=\(String(describing: active.startConfirmed)) held=\(active.held) holdLocked=\(String(describing: active.holdLocked)) window=\(win)")
+        } else {
+            lines.append("Active record: none")
+        }
+        if let lock = engine.journal.storageLockPending {
+            lines.append("Journal storageLockPending: \(lock)")
+        }
+        if !engine.outstanding.isEmpty {
+            lines.append("Outstanding windows (\(engine.outstanding.count)):")
+            for item in engine.outstanding {
+                let gaps = item.gaps.map(\.label).joined(separator: ", ")
+                lines.append("  \(item.peripheral.uuidString) session=\(item.window.session) [\(item.window.oldest)-\(item.window.newest)] gaps=[\(gaps)]")
+            }
+        }
+        lines.append("Recent journal events (last \(min(30, engine.journal.events.count)) of \(engine.journal.events.count)):")
+        for event in engine.journal.events.suffix(30) {
+            let req = event.requestID.map { " req=\($0)" } ?? ""
+            let detail = event.detail.map { " detail=\($0)" } ?? ""
+            lines.append("  \(ts(event.date)) \(event.action.rawValue)\(req)\(detail)")
+        }
+        lines.append("Recent sync outcomes (last \(min(20, engine.journal.history.count)) of \(engine.journal.history.count)):")
+        for outcome in engine.journal.history.suffix(20) {
+            let win = outcome.window.map { "[\($0.oldest)-\($0.newest) s=\($0.session) free=\($0.freePages)/\($0.totalPages)]" } ?? "no-window"
+            lines.append("  \(ts(outcome.started)) -> \(ts(outcome.finished)) \(outcome.result.rawValue) \(win) rx=\(outcome.received) new=\(outcome.newPages) replay=\(outcome.replayed) missing=\(outcome.missing) unverified=\(outcome.unverified) conflicts=\(outcome.conflicts) note=\(outcome.note)")
+        }
+
+        lines.append("")
+        let btEvents = engine.diagnostics.bluetoothEvents ?? []
+        lines.append("--- Bluetooth & Sync Events (\(btEvents.count)) ---")
+        for event in btEvents {
+            let pages = (event.received != nil && event.total != nil) ? " \(event.received!)/\(event.total!)" : ""
+            lines.append("  \(ts(event.date)) [\(event.phase)\(pages)] \(event.detail)")
+        }
+
+        lines.append("")
+        lines.append("--- Refused Status Replies (\(engine.diagnostics.statusRejections.count)) ---")
+        for event in engine.diagnostics.statusRejections {
+            let req = event.requestID.map { " req=\($0)" } ?? ""
+            lines.append("  \(ts(event.date)) [\(event.phase.rawValue)\(req)] \(event.diagnosis) | \(event.payload.compact)")
+        }
+
+        lines.append("")
+        lines.append("--- Storage Freeing Notices (\(engine.diagnostics.storageFreeing.count)) ---")
+        for notice in engine.diagnostics.storageFreeing {
+            lines.append("  \(ts(notice.first))..\(ts(notice.last)) (x\(notice.repeats)) \(notice.detail)")
+        }
+
+        lines.append("")
+        lines.append("=== End of Report ===")
+        return lines.joined(separator: "\n") + "\n"
+    }
+
+    static func writeFile(_ text: String, in documents: URL, now: Date = Date()) throws -> URL {
+        let exports = documents.appending(path: "Exports", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: exports, withIntermediateDirectories: true)
+        #if canImport(Darwin)
+        var folder = exports
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        try? folder.setResourceValues(values)
+        #endif
+
+        let formatter = DateFormatter()
+        formatter.calendar = Calendar(identifier: .gregorian)
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = .current
+        formatter.dateFormat = "yyyy-MM-dd_HHmmss"
+        let stamp = formatter.string(from: now)
+
+        var attempt = 1
+        while true {
+            let suffix = attempt == 1 ? "" : "-\(attempt)"
+            let file = exports.appending(path: "Pendant-Keeper-Diagnostics-\(stamp)\(suffix).txt")
+            if !FileManager.default.fileExists(atPath: file.path) {
+                try Data(text.utf8).write(to: file, options: [.atomic])
+                return file
+            }
+            attempt += 1
+        }
+    }
+}

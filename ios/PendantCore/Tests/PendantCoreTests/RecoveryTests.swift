@@ -138,6 +138,51 @@ final class RecoveryTests: XCTestCase {
         archive.close()
     }
 
+    func testRetryAfterIOFaultPreservesFaultMarkerAndRecoversHealthyArchive() throws {
+        let root = try sandbox()
+        let initial = try Archive(root: root, backupRoot: nil)
+        try capture(initial, index: 0)
+        try capture(initial, index: 1)
+        initial.close()
+
+        // Simulate an archive left with a persisted `.io` fault marker on disk.
+        let faultFile = root.appendingPathComponent(".fault")
+        try Data("io".utf8).write(to: faultFile)
+
+        let reopened = try Archive(root: root, backupRoot: nil)
+        defer { reopened.close() }
+        XCTAssertEqual(reopened.state, .faulted(.io))
+        XCTAssertThrowsError(try reopened.forEachEntry { _ in }) {
+            XCTAssertEqual($0 as? CoreError, .storageFailure)
+        }
+
+        try reopened.retryAfterIOFault()
+        XCTAssertEqual(reopened.state, .ready)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: faultFile.path))
+        let archivedFaults = try FileManager.default.contentsOfDirectory(
+            atPath: root.appendingPathComponent("recovery/faults").path
+        )
+        XCTAssertEqual(archivedFaults.count, 1)
+        XCTAssertEqual(reopened.entries.map(\.index), [0, 1])
+
+        // A Class B access error during open pauses cleanly instead of faulting `.io`.
+        reopened.close()
+        let locked = SimulatedClassBFiles()
+        locked.locked = true
+        let paused = try Archive(root: root, backupRoot: nil,
+                                 local: LocalFiles(protection: .completeUnlessOpen),
+                                 files: locked, protectedDataAvailable: true)
+        defer { paused.close() }
+        XCTAssertEqual(paused.state, .paused)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: faultFile.path))
+        XCTAssertTrue(paused.lastFaultDetail?.contains("kind=paused-access") == true)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: root.appendingPathComponent(".last-fault.txt").path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: root.appendingPathComponent("recovery/last-fault.txt").path))
+        locked.locked = false
+        try paused.setProtectedDataAvailable(true)
+        XCTAssertEqual(paused.state, .ready)
+    }
+
     func testPrimaryOnlyReceiptCannotQualifyAsBackup() throws {
         let sandbox = try sandbox()
         let current = try scope()

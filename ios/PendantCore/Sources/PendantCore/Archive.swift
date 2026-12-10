@@ -93,6 +93,7 @@ public final class Archive {
     }
 
     private var faultURL: URL { root.appendingPathComponent(".fault") }
+    private var lastFaultURL: URL { root.appendingPathComponent(".last-fault.txt") }
     private var quarantine: URL { root.appendingPathComponent("quarantine") }
     private var conflicts: URL { root.appendingPathComponent("conflicts") }
     private var unverified: URL { root.appendingPathComponent("unverified") }
@@ -129,6 +130,7 @@ public final class Archive {
             let marker: RawLayoutMarker
             do { marker = try readRawLayoutMarker() }
             catch where Self.isAccessError(error as NSError) {
+                writeLastFaultNote(kind: "paused-access", error: error)
                 currentState = .paused
                 return
             }
@@ -147,6 +149,10 @@ public final class Archive {
             currentState = .ready
         } catch CoreError.archiveBusy {
             throw CoreError.archiveBusy
+        } catch where protection == .completeUnlessOpen && Self.isAccessError(error as NSError) {
+            writeLastFaultNote(kind: "paused-access", error: error)
+            checkpoint = nil
+            currentState = .paused
         } catch {
             handleFailure(error)
         }
@@ -215,13 +221,29 @@ public final class Archive {
         try local.writeOnce(Data(repeating: 0, count: 64 * 1024), to: reserve)
     }
 
-    private func recordFault(_ fault: ArchiveFault, detail: String? = nil) {
+    public var lastFaultDetail: String? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let data = try? Data(contentsOf: lastFaultURL), !data.isEmpty else { return nil }
+        let bounded = data.prefix(4096)
+        return String(decoding: bounded, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private func writeLastFaultNote(kind: String, error: Error) {
+        let note = "kind=\(kind) dataAvailable=\(dataAvailable) protectedDataFlag=\(isProtectedDataAvailable) error=\(String(describing: error))\n"
+        try? Data(note.utf8).write(to: lastFaultURL, options: [.atomic])
+    }
+
+    private func recordFault(_ fault: ArchiveFault, detail: String? = nil, error: Error? = nil) {
         currentState = .faulted(fault)
         checkpoint = nil
         // A fault revokes any live ACK authorization; recovery never revives it.
         ackAuthorization = nil
         ackReceiptChallenge = nil
         ackReceipt = nil
+        if let error {
+            writeLastFaultNote(kind: "fault:\(fault.rawValue)", error: error)
+        }
         let bytes = Data((detail ?? fault.rawValue).utf8)
         do { try local.writeOnce(bytes, to: faultURL) }
         catch {
@@ -248,18 +270,19 @@ public final class Archive {
         if error is ArchiveOffloadError { return }
         let failure = error as NSError
         let cause = failure.userInfo[NSUnderlyingErrorKey] as? NSError ?? failure
-        if (!dataAvailable || !isProtectedDataAvailable) && Self.isAccessError(failure) {
+        if (!dataAvailable || !isProtectedDataAvailable || protection == .completeUnlessOpen) && Self.isAccessError(failure) {
+            writeLastFaultNote(kind: "paused-access", error: error)
             checkpoint = nil
             currentState = .paused
         } else if (failure.domain == NSCocoaErrorDomain && failure.code == NSFileWriteOutOfSpaceError) ||
                   (cause.domain == NSPOSIXErrorDomain && cause.code == 28) {
-            recordFault(.diskFull)
+            recordFault(.diskFull, error: error)
         } else if error as? CoreError == .conflict {
-            recordFault(.conflictingReplay)
+            recordFault(.conflictingReplay, error: error)
         } else if error is DecodingError || error as? CoreError == .corruptLedger {
-            recordFault(.integrity)
+            recordFault(.integrity, error: error)
         } else {
-            recordFault(.io)
+            recordFault(.io, error: error)
         }
     }
 
@@ -270,6 +293,19 @@ public final class Archive {
             throw CoreError.storageFailure
         }
         try prepareReserve()
+        try preserveFaultMarker()
+        ledger = nil
+        try open()
+    }
+
+    /// Re-opens an archive left in `.faulted(.io)` after preserving its fault marker under `recovery/faults/`.
+    /// Runs the full recovery and ledger verification on open, so real corruption or conflicts still fail closed.
+    public func retryAfterIOFault() throws {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !closed, dataAvailable, writer != nil, currentState == .faulted(.io) else {
+            throw CoreError.storageFailure
+        }
         try preserveFaultMarker()
         ledger = nil
         try open()

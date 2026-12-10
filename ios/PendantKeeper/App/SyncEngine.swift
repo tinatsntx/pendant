@@ -130,6 +130,10 @@ final class SyncEngine {
     var maintainingStorage: Bool { maintenanceProgress != nil }
     private(set) var libraryProblem: String?
     private(set) var diskFull = false
+    private(set) var ioFaulted = false
+    private(set) var archivePausedUnlocked = false
+    private(set) var lastFaultDetail: String?
+    private(set) var recoveringArchive = false { didSet { notifyKeepScreenAwakeIfNeeded() } }
     private(set) var outstanding: [OutstandingWindow] = []
     private(set) var exporting = false { didSet { notifyKeepScreenAwakeIfNeeded() } }
     /// A stopped record found during an export: retired when the export ends, and no batch starts before then.
@@ -144,7 +148,7 @@ final class SyncEngine {
     private(set) var archiveOpening = false { didSet { notifyKeepScreenAwakeIfNeeded() } }
     var onKeepScreenAwakeChanged: (@MainActor (Bool) -> Void)?
     var shouldKeepScreenAwake: Bool {
-        phase != .idle || archiveOpening || exporting || maintainingStorage
+        phase != .idle || archiveOpening || recoveringArchive || exporting || maintainingStorage
     }
     private var lastKeepScreenAwake = false
     private var archiveWaiters: [AsyncStream<Result<KeeperArchive, Error>>.Continuation] = []
@@ -172,7 +176,7 @@ final class SyncEngine {
     private var nextReconciliation: Date?
     private var qualifiedStorageDevice: String?
     var storageTrialPassed: Bool {
-        guard let pendant else { return false }
+        guard let pendant, !storageLockOutstanding else { return false }
         return qualifiedStorageDevice == pendant.id.uuidString
     }
     private(set) var storagePending = false
@@ -810,6 +814,7 @@ final class SyncEngine {
             freeingAvailable = false
             suspendFreeing()
             archiveReady = false
+            archivePausedUnlocked = false
             if phase == .receiving {
                 if lockedCaptureReady && !waitForUnlock && library != nil && reserved == nil {
                     recordBluetoothDiagnostic(detail: "Screen locked; continuing sync with open archive")
@@ -825,7 +830,7 @@ final class SyncEngine {
         guard let library else { return }
         work.submit({
             try library.setProtectedDataAvailable(available)
-            return (state: library.state, indexed: library.indexed)
+            return (state: library.state, indexed: library.indexed, lastFault: library.archive.lastFaultDetail)
         }) { [weak self] result in
             guard let self else { return }
             let wasUnavailable = self.libraryProblem != nil
@@ -839,10 +844,13 @@ final class SyncEngine {
             } else if available, self.protectedDataAvailable, case .success(let readiness) = result,
                       readiness.state == .ready {
                 self.libraryProblem = nil
+                let hadFreeing = self.freeing != nil
                 self.installFreeing(for: library)
+                if hadFreeing, self.storageLockOutstanding { _ = self.applyPendingStorageLock() }
                 self.freeingAvailable = self.freeing != nil
             }
             if case .success(let readiness) = result, available == self.protectedDataAvailable {
+                self.lastFaultDetail = readiness.lastFault
                 self.updateArchiveReadiness(state: readiness.state, indexed: readiness.indexed)
             }
             if available { library.notifyConsumers() }
@@ -863,7 +871,8 @@ final class SyncEngine {
     }
 
     func retryArchivePreparation() {
-        guard phase == .idle, protectedDataAvailable, !archiveOpening, libraryProblem != nil else { return }
+        guard phase == .idle, protectedDataAvailable, !archiveOpening,
+              libraryProblem != nil || archivePausedUnlocked else { return }
         guard let library else { launch(); return }
         archiveOpening = true
         libraryProblem = nil
@@ -875,17 +884,61 @@ final class SyncEngine {
         archiveReady = false
         work.submit({
             try library.retryAfterFreeingSpace()
-            return library.state
+            return (state: library.state, lastFault: library.archive.lastFaultDetail)
         }) { [weak self] result in
             guard let self else { return }
             switch result {
-            case .success(.ready) where self.protectedDataAvailable:
+            case .success(let readiness) where readiness.state == .ready && self.protectedDataAvailable:
+                self.lastFaultDetail = readiness.lastFault
+                let hadFreeing = self.freeing != nil
                 self.installFreeing(for: library)
+                if hadFreeing, self.storageLockOutstanding { _ = self.applyPendingStorageLock() }
                 self.freeingAvailable = self.freeing != nil
-            case .success: self.freeingAvailable = false
+            case .success(let readiness):
+                self.lastFaultDetail = readiness.lastFault
+                self.freeingAvailable = false
             case .failure(let error):
                 self.freeingAvailable = false
                 self.message = error.localizedDescription
+            }
+            self.refreshSummary()
+        }
+    }
+
+    func retryAfterIOFault() {
+        guard phase == .idle, ioFaulted, !recoveringArchive, protectedDataAvailable, let library else { return }
+        recoveringArchive = true
+        archiveReady = false
+        libraryProblem = nil
+        recordBluetoothDiagnostic(detail: "Retrying archive open after I/O fault")
+        work.submit({
+            try library.retryAfterIOFault()
+            return (state: library.state, indexed: library.indexed, lastFault: library.archive.lastFaultDetail)
+        }) { [weak self] result in
+            guard let self else { return }
+            self.recoveringArchive = false
+            switch result {
+            case .success(let readiness) where readiness.state == .ready && self.protectedDataAvailable:
+                self.libraryProblem = nil
+                self.lastFaultDetail = readiness.lastFault
+                let hadFreeing = self.freeing != nil
+                self.installFreeing(for: library)
+                if hadFreeing, self.storageLockOutstanding { _ = self.applyPendingStorageLock() }
+                self.freeingAvailable = self.freeing != nil
+                self.updateArchiveReadiness(state: readiness.state, indexed: readiness.indexed)
+                library.notifyConsumers()
+                self.onArchiveNeedsScheduling?(library)
+                self.recordBluetoothDiagnostic(detail: "Archive recovered to ready state")
+            case .success(let readiness):
+                self.lastFaultDetail = readiness.lastFault
+                self.freeingAvailable = false
+                self.updateArchiveReadiness(state: readiness.state, indexed: readiness.indexed)
+                self.recordBluetoothDiagnostic(detail: "Archive recovery ended in state: \(readiness.state)")
+            case .failure(let error):
+                self.freeingAvailable = false
+                self.libraryProblem = "Archive recovery failed: \(error.localizedDescription)"
+                self.message = self.libraryProblem ?? ""
+                self.recordBluetoothDiagnostic(detail: "Archive recovery failed: \(error)")
             }
             self.refreshSummary()
         }
@@ -895,13 +948,16 @@ final class SyncEngine {
         archiveReady = state == .ready && indexed && protectedDataAvailable && libraryProblem == nil
         lockedCaptureReady = indexed && (state == .ready || state == .paused) && libraryProblem == nil
         diskFull = state == .faulted(.diskFull)
+        ioFaulted = state == .faulted(.io)
+        archivePausedUnlocked = state == .paused && protectedDataAvailable && libraryProblem == nil
     }
 
     func refreshSummary() {
         guard let library else { return }
-        work.submit({ (library.summary(), library.state, library.indexed) }) { [weak self] result in
-            guard let self, case let .success((summary, state, indexed)) = result else { return }
+        work.submit({ (library.summary(), library.state, library.indexed, library.archive.lastFaultDetail) }) { [weak self] result in
+            guard let self, case let .success((summary, state, indexed, lastFault)) = result else { return }
             self.summary = summary
+            self.lastFaultDetail = lastFault
             self.updateArchiveReadiness(state: state, indexed: indexed)
             if self.phase == .idle {
                 guard self.activeFreeingJobs == 0 else { return }
@@ -1546,7 +1602,7 @@ final class SyncEngine {
         batchProblem = detail
         suppressStorageWork = true
         anomalyReported = true
-        guard let freeing else {
+        guard protectedDataAvailable, let freeing else {
             guard makeFreeing != nil else { return }
             // No coordinator yet (or none on a locked launch): fail closed. The lock is deferred durably in the
             // journal for the next coordinator to record, and the owner permit is revoked now.
@@ -1608,7 +1664,8 @@ final class SyncEngine {
     /// the owner permit removed. Throws, keeping it in memory, when none of these worked.
     private func persistUnappliedStorageLock() throws {
         guard let lock = unappliedStorageLock else { return }
-        if let freeing, (try? freeing.reportAnomaly(lock.reason, incident: lock.incident)) != nil {
+        if protectedDataAvailable, let freeing,
+           (try? freeing.reportAnomaly(lock.reason, incident: lock.incident)) != nil {
             refreshFreeingState()
         } else {
             do { try store.deferStorageLock(lock.reason, incident: lock.incident) } catch { try revokeOwnerPermit() }
@@ -1631,7 +1688,7 @@ final class SyncEngine {
         guard journal.storageLockIsPending else { return }
         let reason = journal.storageLockPending ?? SyncJournal.incompleteLockReason
         var unrecorded: Error?
-        if let freeing {
+        if protectedDataAvailable, let freeing {
             do { try freeing.reportAnomaly(reason, incident: store.storageLockIncidentForReport()) } catch { unrecorded = error }
             refreshFreeingState()
             if unrecorded == nil {

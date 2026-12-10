@@ -270,6 +270,18 @@ public final class KeeperArchive: @unchecked Sendable {
         try buildIndex()
     }
 
+    func retryAfterIOFault() throws {
+        Self.archiveChanged()
+        defer { Self.archiveChanged() }
+        indexed = false
+        try archive.retryAfterIOFault()
+        try buildIndex()
+        if indexed, !backupMigrated, let backup = policy as? KeeperArchiveBackupPolicy {
+            try backup.migrateExistingArchive()
+            backupMigrated = true
+        }
+    }
+
     func checkReady() throws {
         guard state == .ready, indexed else { throw KeeperArchiveError.unavailable(String(describing: state)) }
     }

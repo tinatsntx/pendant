@@ -5,9 +5,49 @@ import UIKit
 /// Application Support/M1 and never touches the Pendant or the sync archive.
 struct DiagnosticsView: View {
     @Environment(SyncEngine.self) private var engine
+    @Environment(KeeperAutomation.self) private var automation
+    @State private var sharedReport: DiagnosticReportFile?
+    @State private var exportStatus: String?
 
     var body: some View {
         Form {
+            Section {
+                Button {
+                    exportAndShareReport()
+                } label: {
+                    Label("Export & share diagnostic report", systemImage: "square.and.arrow.up")
+                }
+                Button {
+                    copyReportToClipboard()
+                } label: {
+                    Label("Copy report to clipboard", systemImage: "doc.on.doc")
+                }
+                if let exportStatus {
+                    Text(exportStatus).font(.footnote).foregroundStyle(.secondary)
+                }
+            } header: {
+                Text("Diagnostic report")
+            } footer: {
+                Text("Saves a plain-text report to Files › On My iPhone › \(KeeperAppName.display) › Exports and opens the share sheet. Includes app state, archive health, fault details, sync history, and Bluetooth events. Contains no audio, transcripts, or AI notes.")
+            }
+
+            if (engine.ioFaulted || engine.archivePausedUnlocked) && engine.phase == .idle {
+                Section("Archive recovery") {
+                    if engine.ioFaulted {
+                        if engine.recoveringArchive {
+                            HStack { ProgressView(); Text("Recovering archive…").foregroundStyle(.secondary) }
+                        } else {
+                            Button("Recover archive") { engine.retryAfterIOFault() }
+                        }
+                    } else if engine.archivePausedUnlocked {
+                        Button("Retry opening archive") { engine.retryArchivePreparation() }
+                    }
+                    if let detail = engine.lastFaultDetail {
+                        Text(detail).font(.caption2.monospaced()).textSelection(.enabled)
+                    }
+                }
+            }
+
             Section("Sync journal") {
                 LabeledContent("Events", value: engine.journal.events.count.formatted())
                 LabeledContent("Syncs recorded", value: engine.journal.history.count.formatted())
@@ -81,12 +121,85 @@ struct DiagnosticsView: View {
             }
         }
         .navigationTitle("Diagnostics")
+        .sheet(item: $sharedReport) { report in
+            DiagnosticShareSheet(url: report.url)
+        }
+    }
+
+    private func buildReportText() -> String {
+        let freeSpace = (try? URL.documentsDirectory.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]))?
+            .volumeAvailableCapacityForImportantUsage
+        let device = KeeperDiagnosticReport.DeviceSnapshot(
+            iosVersion: "\(UIDevice.current.systemName) \(UIDevice.current.systemVersion)",
+            deviceModel: UIDevice.current.model,
+            lowPowerMode: ProcessInfo.processInfo.isLowPowerModeEnabled,
+            protectedDataAvailable: UIApplication.shared.isProtectedDataAvailable,
+            idleTimerDisabled: UIApplication.shared.isIdleTimerDisabled,
+            freeSpaceBytes: freeSpace
+        )
+        return KeeperDiagnosticReport.build(
+            engine: engine,
+            buildInfo: .current,
+            device: device,
+            automationProblem: automation.problem
+        )
+    }
+
+    private func exportAndShareReport() {
+        do {
+            let text = buildReportText()
+            let url = try KeeperDiagnosticReport.writeFile(text, in: .documentsDirectory)
+            exportStatus = "Saved \(url.lastPathComponent) to Exports."
+            sharedReport = DiagnosticReportFile(url: url)
+        } catch {
+            exportStatus = "Could not export report: \(error.localizedDescription)"
+        }
+    }
+
+    private func copyReportToClipboard() {
+        let text = buildReportText()
+        UIPasteboard.general.setItems(
+            [["public.utf8-plain-text": text]],
+            options: [.localOnly: true, .expirationDate: Date().addingTimeInterval(600)]
+        )
+        exportStatus = "Copied diagnostic report to clipboard (local only, expires in 10 min)."
     }
 
     private func bluetoothEventSubtitle(_ event: BluetoothDiagnosticEvent) -> String {
         let base = "\(event.date.formatted(date: .abbreviated, time: .standard)) · \(event.phase)"
         guard let received = event.received, let total = event.total else { return base }
         return "\(base) · \(received.formatted())/\(total.formatted()) pages"
+    }
+}
+
+private struct DiagnosticReportFile: Identifiable {
+    let id = UUID()
+    let url: URL
+}
+
+private struct DiagnosticShareSheet: UIViewControllerRepresentable {
+    let url: URL
+    @Environment(\.dismiss) private var dismiss
+
+    func makeUIViewController(context: Context) -> UIActivityViewController {
+        let controller = UIActivityViewController(activityItems: [url], applicationActivities: nil)
+        let coordinator = context.coordinator
+        controller.completionWithItemsHandler = { _, _, _, _ in
+            coordinator.finish()
+        }
+        return controller
+    }
+
+    func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
+
+    func makeCoordinator() -> Coordinator { Coordinator(dismiss: dismiss) }
+
+    final class Coordinator: @unchecked Sendable {
+        private let dismiss: DismissAction
+        init(dismiss: DismissAction) { self.dismiss = dismiss }
+        func finish() {
+            Task { @MainActor in dismiss() }
+        }
     }
 }
 

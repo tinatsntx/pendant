@@ -225,7 +225,8 @@ struct KeeperLibraryTab: View {
                     Text(problem)
                 } actions: {
                     Button("Retry") {
-                        if engine.libraryProblem != nil { engine.retryArchivePreparation() }
+                        if engine.ioFaulted { engine.retryAfterIOFault() }
+                        else if engine.libraryProblem != nil || engine.archivePausedUnlocked { engine.retryArchivePreparation() }
                         else if let library = engine.library { automation.schedule(in: library) }
                     }
                 }

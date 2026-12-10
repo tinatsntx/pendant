@@ -99,10 +99,17 @@ struct SyncTab: View {
                     if engine.diskFull && engine.phase == .idle {
                         Button("Retry after freeing space") { engine.retryAfterFreeingSpace() }
                     }
+                    if engine.ioFaulted && engine.phase == .idle {
+                        if engine.recoveringArchive {
+                            HStack { ProgressView(); Text("Recovering archive…").foregroundStyle(.secondary) }
+                        } else {
+                            Button("Recover archive") { engine.retryAfterIOFault() }
+                        }
+                    }
                     if let problem = engine.libraryProblem, problem != engine.syncStatusMessage {
                         Text(problem).foregroundStyle(.red)
                     }
-                    if engine.libraryProblem != nil, engine.phase == .idle {
+                    if (engine.libraryProblem != nil || engine.archivePausedUnlocked), engine.phase == .idle {
                         Button("Retry opening archive") { engine.retryArchivePreparation() }
                     }
                 }
@@ -185,6 +192,21 @@ struct ArchiveTab: View {
                     LabeledContent("Hours (approx.)", value: String(format: "%.1f", Double(engine.summary.pages) * 1.4 / 3600))
                     LabeledContent("Archive", value: engine.libraryProblem == nil
                                    ? engine.archiveSetupMessage ?? engine.summary.state : "Unavailable")
+                    if engine.ioFaulted && engine.phase == .idle {
+                        if engine.recoveringArchive {
+                            HStack { ProgressView(); Text("Recovering archive…").foregroundStyle(.secondary) }
+                        } else {
+                            Button("Recover archive") { engine.retryAfterIOFault() }
+                        }
+                        if let detail = engine.lastFaultDetail {
+                            Text(detail).font(.caption2).foregroundStyle(.secondary)
+                        }
+                    } else if engine.archivePausedUnlocked && engine.phase == .idle {
+                        Button("Retry opening archive") { engine.retryArchivePreparation() }
+                        if let detail = engine.lastFaultDetail {
+                            Text(detail).font(.caption2).foregroundStyle(.secondary)
+                        }
+                    }
                 }
                 if let storage = engine.storage {
                     StorageOffloadSection(storage: storage, revision: engine.storageRevision) {
@@ -235,7 +257,8 @@ struct ArchiveTab: View {
                     if let problem = automation.problem ?? engine.libraryProblem {
                         Text(problem).font(.footnote)
                         Button("Retry") {
-                            if engine.libraryProblem != nil { engine.retryArchivePreparation() }
+                            if engine.ioFaulted { engine.retryAfterIOFault() }
+                            else if engine.libraryProblem != nil || engine.archivePausedUnlocked { engine.retryArchivePreparation() }
                             else if let library = engine.library { automation.schedule(in: library) }
                         }
                     } else if automation.media?.transcripts == nil {

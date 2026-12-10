@@ -4871,8 +4871,20 @@ final class StorageSyncIntegrationTests: XCTestCase, @unchecked Sendable {
             f.reply(oldest: 33)
             try await f.until("\(variant): idle") { h.engine.phase == .idle }
             XCTAssertFalse(h.engine.storageTrialPassed, "\(variant): locked until a new trial")
+            if variant == "iPhone locked" {
+                // While locked, Class A storage-freeing writes are deferred to the Class C journal (never EPERM),
+                // then recorded into StorageFreeingCoordinator immediately on unlock.
+                XCTAssertTrue(h.engine.journal.storageLockPending?.contains("still open at the stop status") == true, variant)
+                h.engine.setProtectedDataAvailable(true)
+                try await f.until("iPhone locked: deferred lock recorded on unlock") {
+                    !h.engine.journal.storageLockIsPending
+                }
+                if h.engine.phase != .idle {
+                    h.engine.cancel()
+                    try await f.until("iPhone locked: unlock wake stopped") { h.engine.phase == .idle }
+                }
+            }
             assertLocked(h, "still open at the stop status", variant)
-            if variant == "iPhone locked" { h.engine.setProtectedDataAvailable(true) }
             try await nextAutomaticDecision(f)
             XCTAssertEqual(f.writes, [32], "\(variant): no storage-free command after the lock")
         }
@@ -11059,5 +11071,55 @@ final class DownloadsOnRecoveryTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(acks, [1031], "must not send any follow-up ACK when probe did not advance")
         XCTAssertTrue(h.engine.storageFreeingNotice?.contains("kept oldest at 1000") == true,
                       h.engine.storageFreeingNotice ?? "")
+    }
+
+    @MainActor
+    func testRetryAfterIOFaultRecoversEngineAndDiagnosticReportExportsCleanly() async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let seeded = try Harness(root: root)
+        let seededLib = try XCTUnwrap(seeded.engine.library)
+        for i in UInt32(10)...11 {
+            let frame = Data([0xb8]) + Data(repeating: UInt8(i), count: 39)
+            let chunk = scalar(1, 0) + message(2, message(4, frame) + scalar(11, 1))
+            let body = scalar(1, 1_700_000_000_000 + UInt64(i) * 1_000) + message(3, chunk)
+            let buf = scalar(2, 1) + scalar(4, UInt64(i)) + scalar(5, UInt64(i)) + message(6, body)
+            _ = try seededLib.ingest(buf, device: device)
+        }
+        seeded.close()
+
+        let faultFile = root.appending(path: "Support/Archive/.fault")
+        try Data("io".utf8).write(to: faultFile)
+
+        let h = try Harness(root: root, cold: true)
+        defer { h.close() }
+        var scheduled = 0
+        h.engine.onArchiveNeedsScheduling = { _ in scheduled += 1 }
+        h.engine.launch()
+        XCTAssertTrue(h.engine.ioFaulted)
+        XCTAssertEqual(h.engine.summary.state, "faulted(PendantCore.ArchiveFault.io)")
+        XCTAssertFalse(h.engine.canSync)
+        XCTAssertEqual(scheduled, 0)
+
+        let report = KeeperDiagnosticReport.build(
+            engine: h.engine,
+            buildInfo: KeeperBuildInfo(info: ["CFBundleShortVersionString": "0.2.0", "CFBundleVersion": "82", "KeeperGitCommit": "testsha"], appName: "Pendant Keeper"),
+            device: .init(iosVersion: "iOS 26.0", deviceModel: "iPhone", lowPowerMode: false, protectedDataAvailable: true, idleTimerDisabled: false, freeSpaceBytes: 50_000_000_000),
+            automationProblem: "CoreError error 7"
+        )
+        XCTAssertTrue(report.contains("Pendant Keeper 0.2.0 (82) · testsha"))
+        XCTAssertTrue(report.contains("ioFaulted: true"))
+        XCTAssertTrue(report.contains("Archive .fault marker: io"))
+        XCTAssertTrue(report.contains("automationProblem: CoreError error 7"))
+        let savedURL = try KeeperDiagnosticReport.writeFile(report, in: h.documents)
+        XCTAssertTrue(savedURL.lastPathComponent.hasPrefix("Pendant-Keeper-Diagnostics-"))
+        XCTAssertEqual(try String(contentsOf: savedURL, encoding: .utf8), report)
+
+        h.engine.retryAfterIOFault()
+        XCTAssertFalse(h.engine.ioFaulted)
+        XCTAssertEqual(h.engine.summary.state, "ready")
+        XCTAssertEqual(h.engine.summary.pages, 2)
+        XCTAssertTrue(h.engine.canSync)
+        XCTAssertEqual(scheduled, 1)
     }
 }
