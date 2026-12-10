@@ -12,6 +12,7 @@ struct StorageFreeingSettings: View {
     let isFreeingBacklog: Bool
     let backlogFreed: Int?
     let backlogTarget: Int?
+    let backlogPercentFree: Int?
     let notice: String?
     let setAutomatic: (Bool) -> Void
     let startTrial: () -> Void
@@ -25,7 +26,8 @@ struct StorageFreeingSettings: View {
             if let freed = backlogFreed, let target = backlogTarget {
                 VStack(alignment: .leading, spacing: 6) {
                     ProgressView(value: Double(min(freed, max(1, target))), total: Double(max(1, target)))
-                    Text("Freeing archived pages: \(freed.formatted()) of \(target.formatted())")
+                    Text("Freeing archived pages: \(freed.formatted()) of \(target.formatted())"
+                         + (backlogPercentFree.map { " (\($0)% free on Pendant)" } ?? ""))
                         .font(.caption.monospacedDigit())
                         .foregroundStyle(.secondary)
                 }
@@ -39,11 +41,12 @@ struct StorageFreeingSettings: View {
                 Button("Stop freeing", role: .destructive, action: stopBacklogFree)
             } else {
                 Button("Free archived pages on Pendant") { confirmingBacklog = true }
+                    .buttonStyle(.borderedProminent)
                     .disabled(!canFreeBacklog)
                     .confirmationDialog("Free archived pages on Pendant?", isPresented: $confirmingBacklog) {
                         Button("Free archived pages", role: .destructive, action: startBacklogFree)
                     } message: {
-                        Text("Deletes pages on your Pendant that are already saved in this iPhone’s archive, keeping the newest 64 pages on the Pendant. Starts with a 32-page check before clearing the rest.")
+                        Text("Deletes pages on your Pendant that are already saved in this iPhone’s archive, keeping the newest 64 pages on the Pendant. Runs in safe chunks and reconnects automatically if Bluetooth pauses.")
                     }
             }
             Toggle("Automatic storage freeing", isOn: Binding(get: { hasPassedTrial && ownerWantsAutomatic }, set: setAutomatic))

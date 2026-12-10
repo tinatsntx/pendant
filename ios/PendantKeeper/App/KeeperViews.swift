@@ -3,6 +3,7 @@ import SwiftUI
 
 struct SyncTab: View {
     @Environment(SyncEngine.self) private var engine
+    @State private var confirmingBacklogFree = false
 
     var body: some View {
         NavigationStack {
@@ -83,6 +84,15 @@ struct SyncTab: View {
                     if let progress = engine.displayedProgress, engine.phase != .idle || progress.received > 0 {
                         ProgressRows(progress: progress, running: engine.phase != .idle)
                     }
+                    if let freeing = engine.backlogFreeingProgress {
+                        VStack(alignment: .leading, spacing: 6) {
+                            ProgressView(value: Double(min(freeing.freed, max(1, freeing.target))), total: Double(max(1, freeing.target)))
+                            Text("Freeing archived pages: \(freeing.freed.formatted()) of \(freeing.target.formatted())"
+                                 + (freeing.percentFree.map { " (\($0)% free on Pendant)" } ?? ""))
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
+                    }
                     if engine.phase == .idle {
                         Button {
                             engine.syncNow()
@@ -90,6 +100,20 @@ struct SyncTab: View {
                             Label("Sync now", systemImage: "arrow.down.circle.fill").font(.headline)
                         }
                         .disabled(!engine.canSync)
+                        if engine.summary.pages > 64 {
+                            Button {
+                                confirmingBacklogFree = true
+                            } label: {
+                                Label("Free archived pages on Pendant", systemImage: "trash.circle.fill")
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .disabled(!engine.canFreeArchivedBacklog)
+                            .confirmationDialog("Free archived pages on Pendant?", isPresented: $confirmingBacklogFree) {
+                                Button("Free archived pages", role: .destructive) { engine.freeArchivedPendantStorage() }
+                            } message: {
+                                Text("Deletes pages on your Pendant that are already saved in this iPhone’s archive, keeping the newest 64 pages on the Pendant. Runs in safe chunks and reconnects automatically if Bluetooth pauses.")
+                            }
+                        }
                     } else if [.choosing, .finding, .connecting, .checkingStatus, .receiving].contains(engine.phase)
                                 || engine.isFreeingBacklog {
                         Button("Stop", role: .destructive) { engine.cancel() }
@@ -213,6 +237,19 @@ struct ArchiveTab: View {
                         engine.exportArchive(documents: .documentsDirectory, complete: true)
                     }
                 }
+                StorageFreeingSettings(hasPassedTrial: engine.storageTrialPassed, pending: engine.storagePending,
+                                       ownerWantsAutomatic: engine.ownerWantsStorageFreeing,
+                                       canStartTrial: engine.canStartStorageTrial,
+                                       canFreeBacklog: engine.canFreeArchivedBacklog,
+                                       isFreeingBacklog: engine.isFreeingBacklog,
+                                       backlogFreed: engine.backlogFreeingProgress?.freed,
+                                       backlogTarget: engine.backlogFreeingProgress?.target,
+                                       backlogPercentFree: engine.backlogFreeingProgress?.percentFree,
+                                       notice: engine.storageFreeingNotice,
+                                       setAutomatic: engine.setAutomaticStorageFreeing,
+                                       startTrial: engine.startStorageTrial,
+                                       startBacklogFree: engine.freeArchivedPendantStorage,
+                                       stopBacklogFree: engine.cancel)
                 if engine.summary.hasEvidence {
                     Section("Needs review") {
                         if engine.summary.conflictFiles > 0 {
@@ -238,18 +275,6 @@ struct ArchiveTab: View {
                         }
                     }
                 }
-                StorageFreeingSettings(hasPassedTrial: engine.storageTrialPassed, pending: engine.storagePending,
-                                       ownerWantsAutomatic: engine.ownerWantsStorageFreeing,
-                                       canStartTrial: engine.canStartStorageTrial,
-                                       canFreeBacklog: engine.canFreeArchivedBacklog,
-                                       isFreeingBacklog: engine.isFreeingBacklog,
-                                       backlogFreed: engine.backlogFreeingProgress?.freed,
-                                       backlogTarget: engine.backlogFreeingProgress?.target,
-                                       notice: engine.storageFreeingNotice,
-                                       setAutomatic: engine.setAutomaticStorageFreeing,
-                                       startTrial: engine.startStorageTrial,
-                                       startBacklogFree: engine.freeArchivedPendantStorage,
-                                       stopBacklogFree: engine.cancel)
                 Section("Automatic transcription") {
                     if let store = automation.media?.transcripts {
                         AutoTranscriptionStatusView(store: store)

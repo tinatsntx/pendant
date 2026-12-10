@@ -53,6 +53,7 @@ final class SyncEngine {
     struct BacklogFreeingProgress: Equatable {
         let freed: Int
         let target: Int
+        let percentFree: Int?
     }
 
     struct Progress: Equatable {
@@ -183,6 +184,14 @@ final class SyncEngine {
     private(set) var ownerWantsStorageFreeing = false
     private(set) var storageFreeingNotice: String?
     private(set) var backlogFreeingProgress: BacklogFreeingProgress?
+    private var backlogSessionFreed = 0
+    private var backlogSessionTarget: Int?
+    private var backlogInitialOldest: UInt32?
+    private var backlogMaxChunk: UInt32 = 256
+    private var backlogZeroProgressRetries = 0
+    private var backlogTotalRetries = 0
+    private var backlogUserCancelled = false
+    private var backlogProgressThisConnection = false
     var storageFreeingAlert: String?
     /// Storage freeing is in use once a supervised trial passed or was started in this session, a storage-free
     /// request awaits its status check, or any recorder confirmed an earlier one (app-wide, not only the selected
@@ -620,12 +629,19 @@ final class SyncEngine {
         manualReconnectRetries = 0
         activeManualRetryLabel = nil
         retryAfterStall = false
+        if purpose == .freeBacklog { backlogUserCancelled = true }
         switch phase {
         case .freeing: suspendFreeing()
         case .receiving: stopBatch(reason: "Stopped. Tap Sync now to continue; pages already saved are kept.")
         case .choosing, .finding, .connecting, .checkingStatus:
             automaticCleanupUsed = true
-            end("Cancelled.")
+            if purpose == .freeBacklog && backlogSessionFreed > 0 {
+                let text = "Stopped after freeing \(backlogSessionFreed.formatted()) pages on Pendant."
+                storageFreeingNotice = text
+                end(text)
+            } else {
+                end("Cancelled.")
+            }
         default: break
         }
     }
@@ -1248,6 +1264,14 @@ final class SyncEngine {
         manualReconnectRetries = 0
         storageFreeingNotice = nil
         backlogFreeingProgress = nil
+        backlogSessionFreed = 0
+        backlogSessionTarget = nil
+        backlogInitialOldest = nil
+        backlogMaxChunk = 256
+        backlogZeroProgressRetries = 0
+        backlogTotalRetries = 0
+        backlogUserCancelled = false
+        backlogProgressThisConnection = false
         begin(.freeBacklog)
     }
 
@@ -1322,11 +1346,11 @@ final class SyncEngine {
         return .started
     }
 
-    private func reserve(_ scope: PageScope, allowBacklogStatus: Bool = false) -> KeeperFreeingConnection {
+    private func reserve(_ scope: PageScope, allowBacklogStatus: Bool = false, timeout: TimeInterval? = nil) -> KeeperFreeingConnection {
         cancelTimer()
         phase = .freeing
         let link = KeeperFreeingConnection(scope: scope, generation: connection, radio: radio,
-                                           scheduler: scheduler, timeout: timing.status,
+                                           scheduler: scheduler, timeout: timeout ?? timing.status,
                                            allowBacklogStatus: allowBacklogStatus)
         reserved = link
         return link
@@ -1436,16 +1460,27 @@ final class SyncEngine {
         }
     }
 
+    private var canAutoRetryBacklog: Bool {
+        purpose == .freeBacklog && !backlogUserCancelled && protectedDataAvailable && archiveReady &&
+            !suppressStorageWork && !maintainingStorage && !exporting &&
+            backlogZeroProgressRetries < 5 && backlogTotalRetries < 60
+    }
+
     private func runBacklogFreeing(_ link: KeeperFreeingConnection, target: UUID, library: KeeperArchive) {
         let keepMargin: UInt32 = 64
-        let chunkSchedule: [UInt32] = [32, 256, 1024, 2048]
-        message = "Reading Pendant storage status…"
+        message = backlogSessionFreed > 0
+            ? "Reconnected — checking Pendant storage (\(backlogSessionFreed.formatted()) freed so far)…"
+            : "Reading Pendant storage status…"
+        backlogProgressThisConnection = false
         activeFreeingJobs += 1
         freeingJob = Task { [weak self] in
             guard let self else { return }
-            var freedTotal = 0
+            var freedThisRun = 0
+            var shouldAutoRetry = false
             defer {
-                self.backlogFreeingProgress = nil
+                if self.phase == .idle || self.purpose != .freeBacklog {
+                    self.backlogFreeingProgress = nil
+                }
                 self.activeFreeingJobs -= 1
                 if self.activeFreeingJobs == 0 {
                     self.refreshFreeingState()
@@ -1461,13 +1496,19 @@ final class SyncEngine {
                 try self.checkBacklogReservation(link)
 
                 guard let initialStored = currentStatus.storedRange else {
-                    finalMessage = "Your Pendant has no stored pages to free."
+                    finalMessage = self.backlogSessionFreed > 0
+                        ? "Freed \(self.backlogSessionFreed.formatted()) archived pages on Pendant (100% free)."
+                        : "Your Pendant has no stored pages to free."
                     self.storageFreeingNotice = finalMessage
                     if self.reserved === link { self.end(finalMessage) }
                     return
                 }
                 guard UInt64(initialStored.upperBound) - UInt64(initialStored.lowerBound) >= UInt64(keepMargin) else {
-                    finalMessage = "Your Pendant only has \(initialStored.count.formatted()) stored pages (keeping the newest \(keepMargin))."
+                    let totalSlots = max(1, currentStatus.state.totalPages)
+                    let percentFree = Int((Double(currentStatus.state.freePages) / Double(totalSlots) * 100.0).rounded())
+                    finalMessage = self.backlogSessionFreed > 0
+                        ? "Freed \(self.backlogSessionFreed.formatted()) archived pages on Pendant. \(initialStored.count.formatted()) pages remain (\(percentFree)% free)."
+                        : "Your Pendant only has \(initialStored.count.formatted()) stored pages (keeping the newest \(keepMargin))."
                     self.storageFreeingNotice = finalMessage
                     if self.reserved === link { self.end(finalMessage) }
                     return
@@ -1488,16 +1529,35 @@ final class SyncEngine {
                 try self.checkBacklogReservation(link)
 
                 guard let eligibleUpTo = plan.eligibleUpTo, plan.eligibleCount > 0 else {
-                    finalMessage = "Page \(initialStored.lowerBound.formatted()) on your Pendant isn’t archived on this iPhone yet. Run Sync now first."
+                    let totalSlots = max(1, currentStatus.state.totalPages)
+                    let percentFree = Int((Double(currentStatus.state.freePages) / Double(totalSlots) * 100.0).rounded())
+                    finalMessage = self.backlogSessionFreed > 0
+                        ? "Freed \(self.backlogSessionFreed.formatted()) archived pages on Pendant (\(percentFree)% free). Remaining pages need Sync now first."
+                        : "Page \(initialStored.lowerBound.formatted()) on your Pendant isn’t archived on this iPhone yet. Run Sync now first."
                     self.storageFreeingNotice = finalMessage
                     if self.reserved === link { self.end(finalMessage) }
                     return
                 }
 
-                let totalToFree = plan.eligibleCount
-                self.recordBluetoothDiagnostic(detail: "Backlog free start: oldest=\(initialStored.lowerBound), newest=\(currentStatus.state.newest), free=\(currentStatus.state.freePages)/\(currentStatus.state.totalPages), targetUpTo=\(eligibleUpTo) (\(totalToFree) pages)")
-                self.backlogFreeingProgress = BacklogFreeingProgress(freed: 0, target: totalToFree)
-                self.message = "Freeing archived pages on Pendant (0 of \(totalToFree.formatted()))…"
+                if let startOldest = self.backlogInitialOldest, initialStored.lowerBound > startOldest {
+                    let observedFreed = Int(initialStored.lowerBound - startOldest)
+                    if observedFreed > self.backlogSessionFreed {
+                        self.backlogSessionFreed = observedFreed
+                        self.backlogZeroProgressRetries = 0
+                    }
+                } else if self.backlogInitialOldest == nil {
+                    self.backlogInitialOldest = initialStored.lowerBound
+                }
+
+                if self.backlogSessionTarget == nil {
+                    self.backlogSessionTarget = plan.eligibleCount
+                }
+                let sessionTarget = max(self.backlogSessionTarget ?? plan.eligibleCount, self.backlogSessionFreed + plan.eligibleCount)
+                self.backlogSessionTarget = sessionTarget
+                let initialPercentFree = Int((Double(currentStatus.state.freePages) / Double(max(1, currentStatus.state.totalPages)) * 100.0).rounded())
+                self.recordBluetoothDiagnostic(detail: "Backlog free start: oldest=\(initialStored.lowerBound), newest=\(currentStatus.state.newest), free=\(currentStatus.state.freePages)/\(currentStatus.state.totalPages), targetUpTo=\(eligibleUpTo) (\(plan.eligibleCount) pages, maxChunk=\(self.backlogMaxChunk))")
+                self.backlogFreeingProgress = BacklogFreeingProgress(freed: self.backlogSessionFreed, target: sessionTarget, percentFree: initialPercentFree)
+                self.message = "Freeing archived pages on Pendant (\(self.backlogSessionFreed.formatted()) of \(sessionTarget.formatted()) · \(initialPercentFree)% free)…"
 
                 var stepIndex = 0
                 var haltNotice: String?
@@ -1512,11 +1572,13 @@ final class SyncEngine {
                           UInt64(liveStored.upperBound) - UInt64(liveStored.lowerBound) >= UInt64(keepMargin) else { break }
                     let maxAllowed = min(eligibleUpTo, liveStored.upperBound - keepMargin)
                     guard liveStored.lowerBound <= maxAllowed else { break }
-                    let maxChunk = chunkSchedule[min(stepIndex, chunkSchedule.count - 1)]
+                    // Always run a fast 32-page probe first on each connection, then stay within the safe flash-erase cap.
+                    let maxChunk: UInt32 = (stepIndex == 0) ? 32 : self.backlogMaxChunk
                     let remaining = maxAllowed - liveStored.lowerBound
                     let chunkEnd = liveStored.lowerBound + min(remaining, maxChunk - 1)
                     let beforeOldest = liveStored.lowerBound
                     let beforeFree = currentStatus.state.freePages
+                    let chunkStarted = ContinuousClock.now
 
                     try KeeperFreeing.authorizeBacklogAck(archive: library.archive, status: currentStatus,
                                                           plan: plan, through: chunkEnd,
@@ -1533,21 +1595,40 @@ final class SyncEngine {
                     }
                     try self.checkBacklogReservation(link)
 
+                    let elapsed = chunkStarted.duration(to: .now)
                     let expectedNext = chunkEnd + 1
                     if after.state.oldest == expectedNext {
-                        freedTotal += Int(after.state.oldest - beforeOldest)
-                        self.backlogFreeingProgress = BacklogFreeingProgress(freed: freedTotal, target: totalToFree)
-                        self.message = "Freeing archived pages on Pendant (\(freedTotal.formatted()) of \(totalToFree.formatted()))…"
+                        let delta = Int(after.state.oldest - beforeOldest)
+                        freedThisRun += delta
+                        self.backlogSessionFreed += delta
+                        self.backlogProgressThisConnection = true
+                        self.backlogZeroProgressRetries = 0
+                        let percentFree = Int((Double(after.state.freePages) / Double(max(1, after.state.totalPages)) * 100.0).rounded())
+                        let displayTarget = max(sessionTarget, self.backlogSessionFreed)
+                        self.backlogFreeingProgress = BacklogFreeingProgress(freed: self.backlogSessionFreed, target: displayTarget, percentFree: percentFree)
+                        self.message = "Freeing archived pages on Pendant (\(self.backlogSessionFreed.formatted()) of \(displayTarget.formatted()) · \(percentFree)% free)…"
                         if stepIndex == 0 {
                             self.recordBluetoothDiagnostic(detail: "Backlog probe confirmed: oldest \(beforeOldest) -> \(after.state.oldest), free \(beforeFree) -> \(after.state.freePages)")
+                        } else if elapsed > .seconds(7) && self.backlogMaxChunk > 64 {
+                            self.backlogMaxChunk = max(64, self.backlogMaxChunk / 2)
+                            self.recordBluetoothDiagnostic(detail: "Backlog chunk took \(elapsed); stepping max chunk down to \(self.backlogMaxChunk)")
                         }
                         stepIndex += 1
                         currentStatus = after
                     } else if after.state.oldest > beforeOldest && after.state.oldest < expectedNext {
-                        freedTotal += Int(after.state.oldest - beforeOldest)
-                        self.backlogFreeingProgress = BacklogFreeingProgress(freed: freedTotal, target: totalToFree)
-                        self.message = "Freeing archived pages on Pendant (\(freedTotal.formatted()) of \(totalToFree.formatted()))…"
-                        self.recordBluetoothDiagnostic(detail: "Backlog chunk partial advance: asked \(chunkEnd), oldest \(beforeOldest) -> \(after.state.oldest), free \(beforeFree) -> \(after.state.freePages)")
+                        let delta = Int(after.state.oldest - beforeOldest)
+                        freedThisRun += delta
+                        self.backlogSessionFreed += delta
+                        self.backlogProgressThisConnection = true
+                        self.backlogZeroProgressRetries = 0
+                        let percentFree = Int((Double(after.state.freePages) / Double(max(1, after.state.totalPages)) * 100.0).rounded())
+                        let displayTarget = max(sessionTarget, self.backlogSessionFreed)
+                        self.backlogFreeingProgress = BacklogFreeingProgress(freed: self.backlogSessionFreed, target: displayTarget, percentFree: percentFree)
+                        self.message = "Freeing archived pages on Pendant (\(self.backlogSessionFreed.formatted()) of \(displayTarget.formatted()) · \(percentFree)% free)…"
+                        if self.backlogMaxChunk > 64 {
+                            self.backlogMaxChunk = max(64, self.backlogMaxChunk / 2)
+                        }
+                        self.recordBluetoothDiagnostic(detail: "Backlog chunk partial advance: asked \(chunkEnd), oldest \(beforeOldest) -> \(after.state.oldest), free \(beforeFree) -> \(after.state.freePages), nextMaxChunk=\(self.backlogMaxChunk)")
                         currentStatus = after
                         if after.state.oldest == chunkEnd && chunkEnd == maxAllowed { break }
                     } else if after.state.oldest > expectedNext {
@@ -1568,33 +1649,45 @@ final class SyncEngine {
                 let remainingStored = currentStatus.storedRange?.count ?? 0
                 let totalSlots = max(1, currentStatus.state.totalPages)
                 let percentFree = Int((Double(currentStatus.state.freePages) / Double(totalSlots) * 100.0).rounded())
-                self.recordBluetoothDiagnostic(detail: "Backlog free finished: freed=\(freedTotal), oldest=\(currentStatus.state.oldest), free=\(currentStatus.state.freePages)/\(currentStatus.state.totalPages)")
+                self.recordBluetoothDiagnostic(detail: "Backlog free finished: freed=\(self.backlogSessionFreed), oldest=\(currentStatus.state.oldest), free=\(currentStatus.state.freePages)/\(currentStatus.state.totalPages)")
                 if let haltNotice {
-                    finalMessage = freedTotal > 0
-                        ? "Freed \(freedTotal.formatted()) pages. \(haltNotice)"
+                    finalMessage = self.backlogSessionFreed > 0
+                        ? "Freed \(self.backlogSessionFreed.formatted()) pages. \(haltNotice)"
                         : haltNotice
                 } else {
-                    finalMessage = "Freed \(freedTotal.formatted()) archived pages on Pendant. \(remainingStored.formatted()) pages remain (\(percentFree)% free)."
+                    finalMessage = "Freed \(self.backlogSessionFreed.formatted()) archived pages on Pendant. \(remainingStored.formatted()) pages remain (\(percentFree)% free)."
                 }
                 self.storageFreeingNotice = finalMessage
             } catch is CancellationError {
-                finalMessage = freedTotal > 0
-                    ? "Stopped after freeing \(freedTotal.formatted()) pages on Pendant."
+                finalMessage = self.backlogSessionFreed > 0
+                    ? "Stopped after freeing \(self.backlogSessionFreed.formatted()) pages on Pendant."
                     : "Stopped."
                 self.storageFreeingNotice = finalMessage
-            } catch StorageFreeingError.unexpectedStatus where freedTotal == 0 {
+            } catch StorageTransportError.timedOut {
+                if self.canAutoRetryBacklog {
+                    shouldAutoRetry = true
+                    self.recordBluetoothDiagnostic(detail: "Backlog free timed out after \(self.backlogSessionFreed) total pages (\(freedThisRun) this link); reconnecting with smaller chunks")
+                    finalMessage = "Pendant flash erase paused — reconnecting to continue (\(self.backlogSessionFreed.formatted()) freed so far)…"
+                } else {
+                    self.recordBluetoothDiagnostic(detail: "Backlog free timed out after \(self.backlogSessionFreed) total pages (retries exhausted)")
+                    finalMessage = self.backlogSessionFreed > 0
+                        ? "Freed \(self.backlogSessionFreed.formatted()) pages before stopping: The recorder did not complete the requested write or status check in time.. Tap Free archived pages on Pendant again to finish."
+                        : "Could not free Pendant storage: The recorder did not complete the requested write or status check in time."
+                    self.storageFreeingNotice = finalMessage
+                }
+            } catch StorageFreeingError.unexpectedStatus where self.backlogSessionFreed == 0 {
                 finalMessage = "Could not confirm downloads are off on the Pendant. Tap Sync now once, then try again."
                 self.recordBluetoothDiagnostic(detail: "Backlog free refused initial status (unexpectedStatus)")
                 self.storageFreeingNotice = finalMessage
             } catch {
-                self.recordBluetoothDiagnostic(detail: "Backlog free error after \(freedTotal) pages: \(error)")
-                finalMessage = freedTotal > 0
-                    ? "Freed \(freedTotal.formatted()) pages before stopping: \(error.localizedDescription). Tap Free archived pages on Pendant again to finish."
+                self.recordBluetoothDiagnostic(detail: "Backlog free error after \(self.backlogSessionFreed) pages: \(error)")
+                finalMessage = self.backlogSessionFreed > 0
+                    ? "Freed \(self.backlogSessionFreed.formatted()) pages before stopping: \(error.localizedDescription). Tap Free archived pages on Pendant again to finish."
                     : "Could not free Pendant storage: \(error.localizedDescription)"
                 self.storageFreeingNotice = finalMessage
             }
             guard self.reserved === link else { return }
-            self.end(finalMessage)
+            self.end(finalMessage, retryBacklogAfterDisconnect: shouldAutoRetry)
         }
     }
 
@@ -2078,7 +2171,7 @@ final class SyncEngine {
                 case .freeBacklog:
                     guard let target, let library else { throw StorageFreeingError.unavailable }
                     let initialScope = try PageScope(device: target.uuidString, session: 0, epoch: KeeperArchive.epoch)
-                    let link = reserve(initialScope, allowBacklogStatus: true)
+                    let link = reserve(initialScope, allowBacklogStatus: true, timeout: max(timing.status, 25))
                     runBacklogFreeing(link, target: target, library: library)
                 case .cleanup:
                     phase = .stoppingInterrupted
@@ -2130,15 +2223,20 @@ final class SyncEngine {
                 }
                 let dropText = disconnectMessage(reason: reason, detail: detail)
                 recordBluetoothDiagnostic(detail: reason ?? detail ?? "Link disconnected (no error reported)")
+                let retryBacklog = reason == nil && canAutoRetryBacklog
                 let retryForeground = canAutoRetryForegroundDrop(reason: reason) || (reason == nil && retryAfterStall)
-                end(dropText, retryAfterDisconnect: retryForeground)
+                end(dropText, retryAfterDisconnect: retryForeground, retryBacklogAfterDisconnect: retryBacklog)
             case let .failed(reason):
                 recordBluetoothDiagnostic(detail: reason)
                 fail(reason)
             case let .unreachable(reason):
                 recordBluetoothDiagnostic(detail: reason)
-                // The system gave up on the connect request before the physical link, like a connect timeout.
-                giveUp(reason)
+                if purpose == .freeBacklog && backlogSessionFreed > 0 && canAutoRetryBacklog && radio.unavailable == nil {
+                    end(reason, retryBacklogAfterDisconnect: true)
+                } else {
+                    // The system gave up on the connect request before the physical link, like a connect timeout.
+                    giveUp(reason)
+                }
             }
         } catch {
             fail("Sync stopped: \(error)")
@@ -2929,7 +3027,7 @@ final class SyncEngine {
         end(reason, retryAfterDisconnect: retryAfterStall)
     }
 
-    private func end(_ text: String, retryAfterDisconnect: Bool = false) {
+    private func end(_ text: String, retryAfterDisconnect: Bool = false, retryBacklogAfterDisconnect: Bool = false) {
         retryAfterStall = false
         if let current = progress { setProgress(current, forceDisplay: true) }
         // Before anything else, even a repeated end: an open or link-dropped message is reported, never lost.
@@ -2942,7 +3040,8 @@ final class SyncEngine {
         // error, a failure while disconnecting) neither replaces nor cancels it, nor its disconnect timeout.
         if cleanupScheduled, phase == .disconnecting { return }
         cancelTimer()
-        let allowRetry = retryAfterDisconnect && !sawUnresolvedFragment && !storageFreeingInUse &&
+        let allowBacklogRetry = retryBacklogAfterDisconnect && canAutoRetryBacklog
+        let allowRetry = !allowBacklogRetry && retryAfterDisconnect && !sawUnresolvedFragment && !storageFreeingInUse &&
             attempt == .manual && canContinueLockedCapture && manualReconnectRetries > 0
         if let recovery = downloadsOnRecovery {
             downloadsOnRecovery = nil
@@ -2957,7 +3056,9 @@ final class SyncEngine {
         reserved = nil
         freeingJob?.cancel()
         freeingJob = nil
-        backlogFreeingProgress = nil
+        if !allowBacklogRetry {
+            backlogFreeingProgress = nil
+        }
         batch = nil
         confirmedBatch = nil
         discardEarlyTraffic()
@@ -2985,6 +3086,25 @@ final class SyncEngine {
             disconnect(then: { [weak self] in self?.begin(.cleanup(thenSync: thenSync)) }, cleanup: true)
             return
         }
+        if !gate && allowBacklogRetry && radioClosed {
+            backlogTotalRetries += 1
+            if !backlogProgressThisConnection {
+                backlogZeroProgressRetries += 1
+            }
+            backlogMaxChunk = max(64, backlogMaxChunk / 2)
+            recordBluetoothDiagnostic(detail: "Backlog free auto-reconnecting (retry \(backlogTotalRetries), zeroProgress=\(backlogZeroProgressRetries), freed=\(backlogSessionFreed), nextMaxChunk=\(backlogMaxChunk))")
+            connection = UUID()
+            radio.event = nil
+            phase = .finding
+            message = backlogSessionFreed > 0
+                ? "Reconnecting to Pendant to continue freeing (\(backlogSessionFreed.formatted()) freed so far)…"
+                : "Reconnecting to Pendant to continue freeing…"
+            arm(timing.reconnectDelay) { [weak self] in
+                guard let self, self.phase == .finding, !self.backlogUserCancelled else { return }
+                self.begin(.freeBacklog)
+            }
+            return
+        }
         if !gate && allowRetry && radioClosed {
             manualReconnectRetries -= 1
             let retryNumber = timing.foregroundReconnectRetries - manualReconnectRetries
@@ -3000,7 +3120,14 @@ final class SyncEngine {
             return
         }
         if !radioClosed {
-            disconnect(then: { [weak self] in self?.end(text, retryAfterDisconnect: allowRetry) })
+            disconnect(
+                then: { [weak self] in
+                    self?.end(text, retryAfterDisconnect: allowRetry, retryBacklogAfterDisconnect: allowBacklogRetry)
+                },
+                onTimeout: allowBacklogRetry ? { [weak self] in
+                    self?.end(text, retryBacklogAfterDisconnect: true)
+                } : nil
+            )
             return
         }
         lastInterruptionDetail = nil

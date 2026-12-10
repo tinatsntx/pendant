@@ -11174,4 +11174,113 @@ final class DownloadsOnRecoveryTests: XCTestCase, @unchecked Sendable {
         XCTAssertLessThan(secondOpenCalls, firstMigrationCalls, "subsequent open runs apply() without re-walking raw/ledger children")
         XCTAssertEqual(second.summary().pages, 11)
     }
+
+    @MainActor
+    func testFreeArchivedBacklogAutoReconnectsOnCBError6AndTimeoutAndShrinksChunkCap() async throws {
+        let h = try Harness()
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        h.engine.setStorageForeground(true)
+
+        let library = try XCTUnwrap(h.engine.library)
+        func testPage(_ index: UInt32) -> Data {
+            let frame = Data([0xb8]) + Data(repeating: UInt8(index % 200), count: 39)
+            let audioChunk = scalar(1, 0) + message(2, message(4, frame) + scalar(11, 1))
+            let body = scalar(1, 1_700_000_000_000 + UInt64(index) * 1_000) + message(3, audioChunk)
+            return scalar(2, 1) + scalar(4, UInt64(index)) + scalar(5, UInt64(index)) + message(6, body)
+        }
+        // 600 archived pages: 1000...1599 (open-newest 1600 -> 536 eligible keeping 64 margin -> 1000...1535).
+        for i in UInt32(1000)...1599 {
+            _ = try library.ingest(testPage(i), device: device)
+        }
+        try h.store.remember(.init(id: device, name: "Real Pendant"))
+        h.engine.reloadJournal()
+        h.engine.refreshSummary()
+
+        var simOldest: UInt32 = 1000
+        let simNewest: UInt32 = 1600
+        let simTotal: UInt64 = 600
+        var acks: [UInt32] = []
+        h.radio.storageWriter = { token in
+            try CommandPolicy.ack(token, scope: token.scope, connection: try XCTUnwrap(h.radio.generation), index: UInt32(acks.count + 1)) { _ in
+                acks.append(token.upTo)
+                simOldest = token.upTo + 1
+            }
+        }
+        func sendOpenNewestStatus(for requestID: UInt32) {
+            let free = simTotal - UInt64(simNewest - simOldest)
+            h.radio.send(.statusWritten(requestID))
+            h.radio.send(.payload(status(oldest: simOldest, newest: simNewest, request: requestID,
+                                         free: free, total: simTotal, session: 3)))
+        }
+        func waitGET(after priorCount: Int) async throws -> UInt32 {
+            for _ in 0..<200 {
+                if h.radio.commands.count > priorCount && h.radio.commands.last == .status { return h.radio.lastRequest }
+                await Task.yield()
+            }
+            XCTFail("Expected GET status")
+            return 0
+        }
+
+        h.engine.freeArchivedPendantStorage()
+        h.radio.send(.found(device, "Real Pendant"))
+        h.radio.ready()
+        var lastReq = try await waitGET(after: 0)
+        sendOpenNewestStatus(for: lastReq)
+
+        // Chunk 1: 32-page probe (1000...1031).
+        for _ in 0..<200 where acks.count < 1 { await Task.yield() }
+        XCTAssertEqual(acks, [1031])
+        h.radio.send(.storageFreeWritten)
+        lastReq = try await waitGET(after: Int(lastReq))
+        sendOpenNewestStatus(for: lastReq)
+
+        // Chunk 2: 256-page chunk (1032...1287) -> simulate CBError 6 drop while waiting for status!
+        for _ in 0..<200 where acks.count < 2 { await Task.yield() }
+        XCTAssertEqual(acks, [1031, 1287])
+        h.radio.send(.storageFreeWritten)
+        _ = try await waitGET(after: Int(lastReq))
+        h.radio.send(.disconnected(nil, detail: "CBError 6: The connection has timed out unexpectedly."))
+
+        // Engine must stay in .finding (auto-reconnecting, not idle) and keep cumulative progress!
+        XCTAssertEqual(h.engine.phase, .finding)
+        XCTAssertNotNil(h.engine.backlogFreeingProgress)
+        XCTAssertTrue(h.engine.isFreeingBacklog)
+
+        // Fire reconnect delay timer -> reconnects with stepped-down maxChunk = 128!
+        for _ in 0..<200 where h.scheduler.live == nil { await Task.yield() }
+        h.scheduler.fire()
+        h.radio.send(.found(device, "Real Pendant"))
+        h.radio.ready()
+        let cmdCountAfterReconnect = h.radio.commands.count
+        lastReq = try await waitGET(after: cmdCountAfterReconnect)
+        sendOpenNewestStatus(for: lastReq)
+
+        // Probe on new connection: 32 pages (1288...1319)
+        for _ in 0..<200 where acks.count < 3 { await Task.yield() }
+        XCTAssertEqual(acks[2], 1319)
+        h.radio.send(.storageFreeWritten)
+        lastReq = try await waitGET(after: Int(lastReq))
+        sendOpenNewestStatus(for: lastReq)
+
+        // Next chunk MUST be stepped down to 128 pages (1320...1447), NOT 256!
+        for _ in 0..<200 where acks.count < 4 { await Task.yield() }
+        XCTAssertEqual(acks[3], 1447)
+        h.radio.send(.storageFreeWritten)
+        lastReq = try await waitGET(after: Int(lastReq))
+        sendOpenNewestStatus(for: lastReq)
+
+        // Final chunk: remaining 88 pages (1448...1535)
+        for _ in 0..<200 where acks.count < 5 { await Task.yield() }
+        XCTAssertEqual(acks[4], 1535)
+        h.radio.send(.storageFreeWritten)
+        lastReq = try await waitGET(after: Int(lastReq))
+        sendOpenNewestStatus(for: lastReq)
+
+        for _ in 0..<200 where h.engine.phase != .idle { await Task.yield() }
+        XCTAssertEqual(h.engine.phase, .idle)
+        XCTAssertNil(h.engine.backlogFreeingProgress)
+        XCTAssertEqual(simOldest, 1536)
+        XCTAssertTrue(h.engine.storageFreeingNotice?.contains("64 pages remain") == true,
+                      h.engine.storageFreeingNotice ?? "")
+    }
 }

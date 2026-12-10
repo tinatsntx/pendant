@@ -260,7 +260,7 @@ extension KeeperFilePolicy {
     }
 }
 
-private enum StorageTransportError: LocalizedError {
+enum StorageTransportError: LocalizedError {
     case timedOut
     var errorDescription: String? { "The recorder did not complete the requested write or status check in time." }
 }
