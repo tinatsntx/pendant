@@ -1,0 +1,138 @@
+/// What Today shows for a day reached by the date picker or a day swipe, not from a listed row.
+public enum TodayDayStatus: Sendable, Hashable {
+    /// A day Today lists: `main`'s full day, or one listed only for the host's notes (`TodayListing.content`).
+    case listed(TodayDayContent)
+    /// Transcribed recordings whose daily note isn't ready yet.
+    case awaitingNote
+    /// No transcribed recordings at all.
+    case noRecordings
+}
+
+/// Every day Today knows about, unfiltered by any search, for moving between days.
+public struct TodayCalendar: Sendable, Hashable {
+    public var qualifying: Set<String>
+    public var noteDays: Set<String>
+    /// Days with transcripts but no summary yet.
+    public var awaitingSummary: Set<String>
+
+    public init(qualifying: Set<String> = [], noteDays: Set<String> = [], awaitingSummary: Set<String> = []) {
+        self.qualifying = qualifying
+        self.noteDays = noteDays
+        self.awaitingSummary = awaitingSummary
+    }
+
+    /// A listed day keeps `TodayListing`'s decision, so a day listed only for notes still reads nothing else.
+    public func status(for day: String) -> TodayDayStatus {
+        if qualifying.contains(day) || noteDays.contains(day) {
+            return .listed(TodayListing.content(for: day, qualifying: qualifying, noteDays: noteDays))
+        }
+        return awaitingSummary.contains(day) ? .awaitingNote : .noRecordings
+    }
+
+    /// The days Today lists, oldest first.
+    public var listedDays: [String] { TodayListing.days(qualifying: Array(qualifying), noteDays: Array(noteDays)).reversed() }
+}
+
+/// Calendar arithmetic on Today's `yyyy-MM-dd` day names. Pure proleptic Gregorian dates, no time zone: a day name
+/// is already the day in the store's zone, so moving by one day never crosses a clock change.
+public enum TodayDayNavigation {
+    public struct Day: Sendable, Hashable, Comparable {
+        public let year: Int
+        public let month: Int
+        public let day: Int
+
+        public static func < (lhs: Day, rhs: Day) -> Bool {
+            (lhs.year, lhs.month, lhs.day) < (rhs.year, rhs.month, rhs.day)
+        }
+    }
+
+    /// The parts of a valid day name, or nil.
+    public static func parse(_ name: String) -> Day? {
+        let parts = name.split(separator: "-", omittingEmptySubsequences: false)
+        guard parts.count == 3, parts[0].count == 4, parts[1].count == 2, parts[2].count == 2,
+              parts.allSatisfy({ $0.allSatisfy { $0 >= "0" && $0 <= "9" } }),
+              let year = Int(parts[0]), let month = Int(parts[1]), let day = Int(parts[2]) else { return nil }
+        return make(year: year, month: month, day: day)
+    }
+
+    /// A valid date's parts, or nil (month 13, 30 February, year 0 and so on).
+    public static func make(year: Int, month: Int, day: Int) -> Day? {
+        guard (1...9999).contains(year), (1...12).contains(month), (1...daysIn(month: month, year: year)).contains(day)
+        else { return nil }
+        return Day(year: year, month: month, day: day)
+    }
+
+    /// The day name Today uses, zero-padded, or nil for an invalid date.
+    public static func name(year: Int, month: Int, day: Int) -> String? {
+        guard let valid = make(year: year, month: month, day: day) else { return nil }
+        return name(valid)
+    }
+
+    public static func name(_ day: Day) -> String {
+        pad(day.year, 4) + "-" + pad(day.month, 2) + "-" + pad(day.day, 2)
+    }
+
+    /// The day `offset` days after `name` (before, if negative), or nil for an invalid name or a result
+    /// outside years 1...9999.
+    public static func shifted(_ name: String, by offset: Int) -> String? {
+        guard let day = parse(name) else { return nil }
+        let (number, overflow) = serial(day).addingReportingOverflow(offset)
+        guard !overflow, let moved = civil(number) else { return nil }
+        return Self.name(moved)
+    }
+
+    /// Whether a swipe from `name` may go one day later: never past `today`.
+    public static func canMoveLater(from name: String, today: String) -> Bool {
+        guard let nextName = shifted(name, by: 1), let next = parse(nextName), let last = parse(today) else { return false }
+        return next <= last
+    }
+
+    public static func canMoveEarlier(from name: String) -> Bool { shifted(name, by: -1) != nil }
+
+    /// A finished horizontal drag as a day move: right to left is one day later, left to right one day earlier.
+    /// Mostly-vertical or short drags (scrolling) are not a move.
+    public static func swipeOffset(width: Double, height: Double, threshold: Double = 60) -> Int? {
+        guard abs(width) >= threshold, abs(width) > abs(height) * 1.5 else { return nil }
+        return width < 0 ? 1 : -1
+    }
+
+    private static func pad(_ value: Int, _ width: Int) -> String {
+        let digits = String(value)
+        return String(repeating: "0", count: max(0, width - digits.count)) + digits
+    }
+
+    private static func isLeap(_ year: Int) -> Bool { year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) }
+
+    private static func daysIn(month: Int, year: Int) -> Int {
+        switch month {
+        case 2: return isLeap(year) ? 29 : 28
+        case 4, 6, 9, 11: return 30
+        default: return 31
+        }
+    }
+
+    // Days since 1970-01-01 and back (Howard Hinnant's civil-date algorithms).
+    private static func serial(_ date: Day) -> Int {
+        let y = date.month <= 2 ? date.year - 1 : date.year
+        let era = (y >= 0 ? y : y - 399) / 400
+        let yoe = y - era * 400
+        let mp = (date.month + 9) % 12
+        let doy = (153 * mp + 2) / 5 + date.day - 1
+        let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+        return era * 146_097 + doe - 719_468
+    }
+
+    private static func civil(_ serial: Int) -> Day? {
+        guard serial > Int.min / 2, serial < Int.max / 2 else { return nil }
+        let z = serial + 719_468
+        let era = (z >= 0 ? z : z - 146_096) / 146_097
+        let doe = z - era * 146_097
+        let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365
+        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+        let mp = (5 * doy + 2) / 153
+        let day = doy - (153 * mp + 2) / 5 + 1
+        let month = mp < 10 ? mp + 3 : mp - 9
+        let year = yoe + era * 400 + (month <= 2 ? 1 : 0)
+        return make(year: year, month: month, day: day)
+    }
+}

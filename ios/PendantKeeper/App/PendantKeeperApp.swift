@@ -10,6 +10,7 @@ struct PendantKeeperApp: App {
             KeeperRootView(delegate: delegate)
                 .environment(delegate.engine)
                 .environment(delegate.automation)
+                .environment(delegate.pendantLink)
         }
     }
 }
@@ -89,6 +90,8 @@ final class KeeperAppDelegate: NSObject, UIApplicationDelegate {
     lazy var automation = KeeperAutomation(requestCharging: services.submitChargingRequest)
     lazy var engine = SyncEngine.live(protectedDataAvailable: UIApplication.shared.isProtectedDataAvailable,
                                       radio: radio, services: services)
+    /// The Pendant card's battery and signal, read on the radio's open link.
+    var pendantLink: PendantLinkStatus { radio.link }
 
     private var shouldKeepAwake: Bool {
         engineKeepAwake || libraryKeepAwake

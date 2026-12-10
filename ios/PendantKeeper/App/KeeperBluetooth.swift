@@ -54,6 +54,24 @@ final class KeeperBluetooth: NSObject, KeeperRadio, @preconcurrency CBCentralMan
     private var restartingPending: UUID?
     private var restored: [UUID: CBPeripheral] = [:]
 
+    /// The Pendant card's battery and signal. Read-only GATT on the standard Battery Service and `readRSSI`:
+    /// nothing here writes to the Pendant or uses the command channel (`write`, `KeeperCommand`, `CommandPolicy`).
+    let link = PendantLinkStatus()
+    private static let batteryService = CBUUID(string: PendantBattery.service)
+    private static let batteryLevel = CBUUID(string: PendantBattery.level)
+    /// Pendant-service discoveries asked for on this link and not yet answered.
+    private var pendantDiscoveries = 0
+    /// A battery-service discovery asked for on this link and not yet answered.
+    private var batteryDiscovery = false
+    private var batteryCharacteristic: CBCharacteristic?
+    /// The battery service or level is missing or failed on this link: not asked again until the link closes.
+    private var batteryUnavailable = false
+
+    override init() {
+        super.init()
+        link.request = { [weak self] due in self?.readLinkStatus(due) }
+    }
+
     // Recreate this manager during didFinishLaunching, including a headless restoration launch.
     func openForRestoration() {
         if central == nil {
@@ -229,6 +247,7 @@ final class KeeperBluetooth: NSObject, KeeperRadio, @preconcurrency CBCentralMan
 
     /// `adopted` is a link that was already connected when Keeper asked for it.
     private func linkConnected(_ p: CBPeripheral, adopted: Bool) {
+        link.linked()
         if watching == p.identifier {
             let returned = returnedAfterLoss
             returnedAfterLoss = false
@@ -237,6 +256,7 @@ final class KeeperBluetooth: NSObject, KeeperRadio, @preconcurrency CBCentralMan
             // The physical link is up. Missing GATT readiness from here on is a real failure.
             event?(.linked)
             guard !closing, target === p else { return }
+            pendantDiscoveries += 1
             p.discoverServices([Self.service])
         }
     }
@@ -244,13 +264,28 @@ final class KeeperBluetooth: NSObject, KeeperRadio, @preconcurrency CBCentralMan
     func peripheral(_ p: CBPeripheral, didDiscoverServices error: Error?) {
         guard !closing, target === p else { return }
         let services = (p.services ?? []).filter { $0.uuid == Self.service }
-        guard error == nil, services.count == 1 else {
-            event?(.failed("Pendant service discovery failed." + errorSuffix(error))); return
+        // With no battery discovery outstanding this is the old check exactly (`PendantServiceDiscovery`).
+        switch PendantServiceDiscovery.route(awaitingPendant: pendantDiscoveries > 0, awaitingBattery: batteryDiscovery,
+                                             foundPendant: services.count == 1, failed: error != nil) {
+        case .pendant:
+            pendantDiscoveries -= 1
+            p.discoverCharacteristics([Self.transmit, Self.receive], for: services[0])
+        case .pendantFailed:
+            pendantDiscoveries -= 1
+            event?(.failed("Pendant service discovery failed." + errorSuffix(error)))
+        case .battery:
+            batteryDiscovery = false
+            discoveredBattery(p, failed: error != nil)
+        case .ignore:
+            break
         }
-        p.discoverCharacteristics([Self.transmit, Self.receive], for: services[0])
     }
 
     func peripheral(_ p: CBPeripheral, didDiscoverCharacteristicsFor s: CBService, error: Error?) {
+        if s.uuid == Self.batteryService {
+            discoveredBatteryLevel(p, in: s, failed: error != nil)
+            return
+        }
         guard !closing, target === p, s.uuid == Self.service else { return }
         let t = (s.characteristics ?? []).filter { $0.uuid == Self.transmit }
         let r = (s.characteristics ?? []).filter { $0.uuid == Self.receive }
@@ -328,6 +363,12 @@ final class KeeperBluetooth: NSObject, KeeperRadio, @preconcurrency CBCentralMan
     }
 
     func peripheral(_ p: CBPeripheral, didUpdateValueFor c: CBCharacteristic, error: Error?) {
+        // The battery level is a different characteristic from `rx`, so the Pendant's notifications never reach here.
+        if c.uuid == Self.batteryLevel {
+            guard !closing, target === p, c === batteryCharacteristic else { return }
+            link.battery(error == nil ? c.value : nil)
+            return
+        }
         guard !closing, target === p, c === rx else { return }
         guard error == nil, let bytes = c.value else {
             event?(.failed("Pendant notification failed." + errorSuffix(error))); return
@@ -355,6 +396,46 @@ final class KeeperBluetooth: NSObject, KeeperRadio, @preconcurrency CBCentralMan
             event?(.payload(message))
         }
         catch { event?(.invalidPayload(bytes, "Invalid Pendant fragment (\(error)). \(Fragment.headerDescription(bytes))")) }
+    }
+
+    func peripheral(_ p: CBPeripheral, didReadRSSI RSSI: NSNumber, error: Error?) {
+        guard !closing, target === p else { return }
+        link.signal(error == nil ? RSSI.intValue : nil)
+    }
+
+    /// The visible Pendant card's reads on the open link: `readRSSI`, and the standard battery level. Never a write.
+    /// The battery service is looked up only while no Pendant-service discovery is outstanding, once per link.
+    private func readLinkStatus(_ due: PendantLinkSchedule.Due) {
+        guard !closing, draining == nil, let p = target, p.state == .connected else { return }
+        if due.signal { p.readRSSI() }
+        guard due.battery, !batteryUnavailable else { return }
+        if let level = batteryCharacteristic {
+            p.readValue(for: level)
+        } else if !batteryDiscovery, pendantDiscoveries == 0 {
+            batteryDiscovery = true
+            p.discoverServices([Self.batteryService])
+        }
+    }
+
+    private func discoveredBattery(_ p: CBPeripheral, failed: Bool) {
+        guard !failed, let service = (p.services ?? []).first(where: { $0.uuid == Self.batteryService }) else {
+            batteryUnavailable = true
+            link.battery(nil)
+            return
+        }
+        p.discoverCharacteristics([Self.batteryLevel], for: service)
+    }
+
+    private func discoveredBatteryLevel(_ p: CBPeripheral, in s: CBService, failed: Bool) {
+        guard !closing, target === p else { return }
+        guard !failed, let level = (s.characteristics ?? []).first(where: { $0.uuid == Self.batteryLevel }),
+              level.properties.contains(.read) else {
+            batteryUnavailable = true
+            link.battery(nil)
+            return
+        }
+        batteryCharacteristic = level
+        p.readValue(for: level)
     }
 
     func disconnect() {
@@ -402,6 +483,11 @@ final class KeeperBluetooth: NSObject, KeeperRadio, @preconcurrency CBCentralMan
         rx = nil
         pending = []
         resetAssembler()
+        pendantDiscoveries = 0
+        batteryDiscovery = false
+        batteryCharacteristic = nil
+        batteryUnavailable = false
+        link.closed()
     }
 
     private func errorSuffix(_ error: Error?) -> String {

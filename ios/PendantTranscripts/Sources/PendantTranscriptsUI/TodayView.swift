@@ -8,6 +8,11 @@ import SwiftUI
 /// `listedDayAccessory` form passes the day as it was read (`TranscriptDay`), with the absolute
 /// interval its passages were grouped by. A day listed only through `extraDays` shows just the host's
 /// `notesOnlyDay` content: nothing reads a transcript or a summary for it (`TodayListing.content`).
+///
+/// A day's page moves one calendar day with a horizontal swipe or the Previous/Next Day buttons, and the
+/// Go to Date button opens any day directly. A day reached that way that Today doesn't list says plainly
+/// that it has no recordings, or that its note isn't ready yet. With `pullToSync`, pulling the list down
+/// runs it (the host's sync); `syncStatus`, when set, shows under the list.
 public struct TodayView<DayAccessory: View, NotesOnlyDay: View>: View {
     private struct DaySelection: Hashable { let day: String; let content: TodayDayContent }
     private struct Reload: Hashable { let query: String; let revision: Int }
@@ -15,6 +20,8 @@ public struct TodayView<DayAccessory: View, NotesOnlyDay: View>: View {
     private let onSelectPassage: (String, TimeInterval) -> Void
     private let extraDays: @Sendable (String) async -> [String]
     private let extrasRevision: Int
+    private let pullToSync: (@MainActor () async -> Void)?
+    private let syncStatus: String?
     private let dayAccessory: (TranscriptDay) -> DayAccessory
     private let notesOnlyDay: (String) -> NotesOnlyDay
     @State private var query = ""
@@ -22,25 +29,36 @@ public struct TodayView<DayAccessory: View, NotesOnlyDay: View>: View {
     /// The days `main`'s query returned, and the host's note days, from the same reload as `days`.
     @State private var qualifying: Set<String> = []
     @State private var noteDays: Set<String> = []
+    /// Every day, unfiltered by the search, for the date picker and day swipes.
+    @State private var calendar = TodayCalendar()
+    @State private var zone = TimeZone.current
     @State private var problem: String?
+    @State private var choosingDate = false
+    @State private var chosenDay: String?
+    @State private var pickedDay: String?
 
     /// Embed in the host's navigation stack. The callback opens the recording at its audio offset.
     public init(store: TranscriptStore, onSelectPassage: @escaping (String, TimeInterval) -> Void,
                 extraDays: @escaping @Sendable (String) async -> [String], extrasRevision: Int = 0,
+                pullToSync: (@MainActor () async -> Void)? = nil, syncStatus: String? = nil,
                 @ViewBuilder dayAccessory: @escaping (String) -> DayAccessory,
                 @ViewBuilder notesOnlyDay: @escaping (String) -> NotesOnlyDay) {
         self.init(store: store, onSelectPassage: onSelectPassage, extraDays: extraDays, extrasRevision: extrasRevision,
+                  pullToSync: pullToSync, syncStatus: syncStatus,
                   listedDayAccessory: { dayAccessory($0.day) }, notesOnlyDay: notesOnlyDay)
     }
 
     public init(store: TranscriptStore, onSelectPassage: @escaping (String, TimeInterval) -> Void,
                 extraDays: @escaping @Sendable (String) async -> [String], extrasRevision: Int = 0,
+                pullToSync: (@MainActor () async -> Void)? = nil, syncStatus: String? = nil,
                 @ViewBuilder listedDayAccessory: @escaping (TranscriptDay) -> DayAccessory,
                 @ViewBuilder notesOnlyDay: @escaping (String) -> NotesOnlyDay) {
         self.store = store
         self.onSelectPassage = onSelectPassage
         self.extraDays = extraDays
         self.extrasRevision = extrasRevision
+        self.pullToSync = pullToSync
+        self.syncStatus = syncStatus
         self.dayAccessory = listedDayAccessory
         self.notesOnlyDay = notesOnlyDay
     }
@@ -58,36 +76,78 @@ public struct TodayView<DayAccessory: View, NotesOnlyDay: View>: View {
             } else if days == nil {
                 ProgressView("Loading daily notes")
             } else if query.isEmpty {
-                ContentUnavailableView("No Daily Notes Yet", systemImage: "calendar",
-                                       description: Text("Notes appear after your recordings are transcribed and summarized."))
+                // Scrollable so a first pull can sync.
+                ScrollView {
+                    ContentUnavailableView("No Daily Notes Yet", systemImage: "calendar",
+                                           description: Text("Notes appear after your recordings are transcribed and summarized."))
+                        .containerRelativeFrame(.vertical)
+                }
             } else {
                 ContentUnavailableView.search(text: query)
             }
         }
+        .modifier(PullToSync(action: pullToSync))
+        .safeAreaInset(edge: .bottom) {
+            if let syncStatus, !syncStatus.isEmpty {
+                Text(syncStatus)
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity)
+                    .padding(8)
+                    .background(.bar)
+            }
+        }
         .navigationTitle("Daily Notes")
+        .toolbar {
+            ToolbarItem(placement: .primaryAction) {
+                Button { choosingDate = true } label: { Label("Go to Date", systemImage: "calendar") }
+            }
+        }
+        .sheet(isPresented: $choosingDate, onDismiss: {
+            // Pushed only once the sheet is gone, so the jump isn't lost in the dismissal.
+            if let chosenDay { pickedDay = chosenDay }
+            chosenDay = nil
+        }) {
+            TodayDatePicker(calendar: calendar, zone: zone) { day in
+                chosenDay = day
+                choosingDate = false
+            }
+        }
         .navigationDestination(for: DaySelection.self) { selection in
-            switch selection.content {
-            case .full:
-                DailySummaryView(day: selection.day, store: store, onSelectPassage: onSelectPassage, listedAccessory: dayAccessory)
-            case .notesOnly:
-                // Listed only for the host's notes: no transcript or summary is read for this day.
-                List { notesOnlyDay(selection.day) }
-                    .navigationTitle(selection.day)
+            TodayDayPager(opened: selection.day, listed: selection.content, calendar: calendar, zone: zone) { day, status in
+                dayContent(day, status)
+            }
+        }
+        .navigationDestination(item: $pickedDay) { day in
+            TodayDayPager(opened: day, listed: nil, calendar: calendar, zone: zone) { day, status in
+                dayContent(day, status)
             }
         }
         .searchable(text: $query, prompt: "Search daily notes")
         .task(id: Reload(query: query, revision: extrasRevision)) {
             let phrase = query.trimmingCharacters(in: .whitespacesAndNewlines)
+            zone = await store.timeZone
             for await _ in await store.updates() {
                 do {
                     let noted: [String]
                     if phrase.isEmpty { noted = try await store.daysWithSummaries() }
                     else { noted = try await store.searchSummaries(phrase).map(\.day) }
                     let extra = await extraDays(phrase)
+                    // Day names only, unfiltered, for moving between days: no transcript or summary text. A
+                    // failure here only leaves day moves less informed; it never hides the list.
+                    var everyNoted = noted
+                    var everyExtra = extra
+                    if !phrase.isEmpty {
+                        everyNoted = (try? await store.daysWithSummaries()) ?? noted
+                        everyExtra = await extraDays("")
+                    }
+                    let awaiting = (try? await store.daysNeedingSummary()) ?? []
                     try Task.checkCancellation()
                     qualifying = Set(noted)
                     noteDays = Set(extra)
                     days = TodayListing.days(qualifying: noted, noteDays: extra)
+                    calendar = TodayCalendar(qualifying: Set(everyNoted), noteDays: Set(everyExtra),
+                                             awaitingSummary: Set(awaiting))
                     problem = nil
                 } catch {
                     if Task.isCancelled { return }
@@ -95,6 +155,153 @@ public struct TodayView<DayAccessory: View, NotesOnlyDay: View>: View {
                 }
             }
         }
+    }
+
+    /// One day's page. A listed day keeps `TodayListing`'s decision; every other day reads nothing.
+    @ViewBuilder private func dayContent(_ day: String, _ status: TodayDayStatus) -> some View {
+        switch status {
+        case .listed(.full):
+            DailySummaryView(day: day, store: store, onSelectPassage: onSelectPassage, listedAccessory: dayAccessory)
+                .id(day)
+        case .listed(.notesOnly):
+            // Listed only for the host's notes: no transcript or summary is read for this day.
+            List { notesOnlyDay(day) }
+        case .awaitingNote:
+            ContentUnavailableView("Daily Note Not Ready", systemImage: "hourglass",
+                                   description: Text("This day has transcribed recordings. Its note appears after it’s summarized."))
+        case .noRecordings:
+            ContentUnavailableView("No Recordings", systemImage: "calendar",
+                                   description: Text("There are no transcribed recordings from this day."))
+        }
+    }
+}
+
+/// Pull-to-refresh runs the host's sync; without one, the list doesn't offer a pull at all.
+private struct PullToSync: ViewModifier {
+    let action: (@MainActor () async -> Void)?
+
+    @ViewBuilder func body(content: Content) -> some View {
+        if let action {
+            content.refreshable { await action() }
+        } else {
+            content
+        }
+    }
+}
+
+/// A day's page that moves one calendar day at a time, never past today.
+private struct TodayDayPager<Content: View>: View {
+    let opened: String
+    /// The listed row's own decision for `opened`; nil when opened from the date picker.
+    let listed: TodayDayContent?
+    let calendar: TodayCalendar
+    let zone: TimeZone
+    @ViewBuilder let content: (String, TodayDayStatus) -> Content
+    @State private var moved: String?
+
+    private var day: String { moved ?? opened }
+
+    private var status: TodayDayStatus {
+        if day == opened, let listed { return .listed(listed) }
+        return calendar.status(for: day)
+    }
+
+    private var today: String { TodayDatePicker.dayName(Date(), zone: zone) ?? day }
+
+    var body: some View {
+        content(day, status)
+            .navigationTitle(day)
+            .simultaneousGesture(DragGesture(minimumDistance: 30).onEnded { drag in
+                if let offset = TodayDayNavigation.swipeOffset(width: drag.translation.width, height: drag.translation.height) {
+                    move(offset)
+                }
+            })
+            .toolbar {
+                ToolbarItemGroup(placement: Self.dayButtons) {
+                    Button { move(-1) } label: { Label("Previous Day", systemImage: "chevron.left") }
+                        .disabled(!TodayDayNavigation.canMoveEarlier(from: day))
+                    Spacer()
+                    Button { move(1) } label: { Label("Next Day", systemImage: "chevron.right") }
+                        .disabled(!TodayDayNavigation.canMoveLater(from: day, today: today))
+                }
+            }
+    }
+
+    #if os(iOS)
+    private static var dayButtons: ToolbarItemPlacement { .bottomBar }
+    #else
+    private static var dayButtons: ToolbarItemPlacement { .automatic }
+    #endif
+
+    private func move(_ offset: Int) {
+        let allowed = offset > 0 ? TodayDayNavigation.canMoveLater(from: day, today: today)
+                                 : TodayDayNavigation.canMoveEarlier(from: day)
+        guard allowed, let next = TodayDayNavigation.shifted(day, by: offset) else { return }
+        moved = next
+    }
+}
+
+/// Picks any day up to today and says plainly whether it has recordings before opening it.
+private struct TodayDatePicker: View {
+    let calendar: TodayCalendar
+    let zone: TimeZone
+    let choose: (String) -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var date: Date
+
+    init(calendar: TodayCalendar, zone: TimeZone, choose: @escaping (String) -> Void) {
+        self.calendar = calendar
+        self.zone = zone
+        self.choose = choose
+        // Starts on the newest listed day, so the latest notes are one tap away.
+        _date = State(initialValue: calendar.listedDays.last.flatMap { Self.date(of: $0, zone: zone) } ?? Date())
+    }
+
+    private var day: String? { Self.dayName(date, zone: zone) }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                DatePicker("Day", selection: $date, in: ...Date(), displayedComponents: .date)
+                    .datePickerStyle(.graphical)
+                    .environment(\.timeZone, zone)
+                Section {
+                    switch day.map(calendar.status(for:)) {
+                    case .listed?: Label("Has a daily note", systemImage: "checkmark.circle")
+                    case .awaitingNote?: Label("Transcribed, note not ready yet", systemImage: "hourglass")
+                    case .noRecordings?, nil: Label("No recordings on this day", systemImage: "minus.circle")
+                    }
+                }
+            }
+            .navigationTitle("Go to Date")
+            #if os(iOS)
+            .navigationBarTitleDisplayMode(.inline)
+            #endif
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Open") { if let day { choose(day) } }.disabled(day == nil)
+                }
+            }
+        }
+    }
+
+    private static func gregorian(_ zone: TimeZone) -> Calendar {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = zone
+        return calendar
+    }
+
+    /// The store's day name for an instant, in the zone it names days in.
+    static func dayName(_ date: Date, zone: TimeZone) -> String? {
+        let parts = gregorian(zone).dateComponents([.year, .month, .day], from: date)
+        guard let year = parts.year, let month = parts.month, let day = parts.day else { return nil }
+        return TodayDayNavigation.name(year: year, month: month, day: day)
+    }
+
+    static func date(of name: String, zone: TimeZone) -> Date? {
+        guard let day = TodayDayNavigation.parse(name) else { return nil }
+        return gregorian(zone).date(from: DateComponents(year: day.year, month: day.month, day: day.day, hour: 12))
     }
 }
 

@@ -33,18 +33,28 @@ final class TodayListingTests: XCTestCase {
         // A day in neither set reads nothing either.
         XCTAssertEqual(TodayListing.content(for: "2026-12-02", qualifying: [], noteDays: []), .notesOnly)
         let today = try todayView()
-        let destination = section(today, from: ".navigationDestination(for: DaySelection.self) { selection in", to: ".searchable(")
-        let notesOnly = section(destination, from: "case .notesOnly:", to: "\n            }\n")
-        XCTAssertTrue(notesOnly.contains("List { notesOnlyDay(selection.day) }"))
-        for word in ["store", "DailySummaryView", "transcriptDay", "daySnapshot", "dayAccessory", "passage"] {
-            XCTAssertFalse(notesOnly.contains(word), "the notes-only branch mentions " + word)
+        // A listed row's page keeps the row's decision; a day reached by a swipe or the date picker gets
+        // `TodayCalendar.status`, which keeps `TodayListing.content` for every listed day.
+        let rows = section(today, from: ".navigationDestination(for: DaySelection.self) { selection in", to: ".navigationDestination(item:")
+        XCTAssertTrue(rows.contains("TodayDayPager(opened: selection.day, listed: selection.content, calendar: calendar, zone: zone)"))
+        XCTAssertTrue(today.contains("if day == opened, let listed { return .listed(listed) }\n        return calendar.status(for: day)"))
+        let content = section(today, from: "@ViewBuilder private func dayContent(_ day: String, _ status: TodayDayStatus) -> some View {",
+                              to: "\n    }\n")
+        let notesOnly = section(content, from: "case .listed(.notesOnly):", to: "case .awaitingNote:")
+        XCTAssertTrue(notesOnly.contains("List { notesOnlyDay(day) }"))
+        // Neither the notes-only page nor a page for an unlisted day reads the store.
+        let unlisted = String(content[content.range(of: "case .awaitingNote:")!.lowerBound...])
+        for branch in [notesOnly, unlisted] {
+            for word in ["store", "DailySummaryView", "transcriptDay", "daySnapshot", "dayAccessory", "passage"] {
+                XCTAssertFalse(branch.contains(word), "a page that reads nothing mentions " + word)
+            }
         }
-        let full = section(destination, from: "case .full:", to: "case .notesOnly:")
-        XCTAssertTrue(full.contains("DailySummaryView(day: selection.day, store: store,"))
+        let full = section(content, from: "case .listed(.full):", to: "case .listed(.notesOnly):")
+        XCTAssertTrue(full.contains("DailySummaryView(day: day, store: store,"))
         // The day's content is decided by `TodayListing` from the same reload that listed it.
         XCTAssertTrue(today.contains("content: TodayListing.content(for: day, qualifying: qualifying, noteDays: noteDays)"))
         XCTAssertTrue(today.contains("qualifying = Set(noted)\n"))
-        XCTAssertEqual(today.components(separatedBy: "DailySummaryView(day: selection.day").count - 1, 1)
+        XCTAssertEqual(today.components(separatedBy: "DailySummaryView(day:").count - 1, 1)
         XCTAssertEqual(today.components(separatedBy: "store.transcriptDay(").count - 1, 1)
     }
 

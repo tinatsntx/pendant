@@ -187,6 +187,8 @@ struct KeeperLibraryTab: View {
     @State private var path = NavigationPath()
     @State private var aiState = KeeperAIState.shared
     @State private var handoff: HandoffRequest?
+    /// Why the last pull on Today didn't start a sync; cleared when the engine's phase changes.
+    @State private var pullNote: String?
 
     init(section: Section) { self.section = section }
 
@@ -266,6 +268,7 @@ struct KeeperLibraryTab: View {
             // share one state, so only Today's tab reloads it, once per resume.
             if phase == .active, section == .today { aiState.reload() }
         }
+        .onChange(of: engine.phase) { _, _ in pullNote = nil }
         // Transcript export is off in this release: no hand-off can be presented, and the sheet would
         // only say so (`KeeperFeatures.transcriptExport`).
         .environment(\.presentHandoff, presentHandoff)
@@ -289,7 +292,8 @@ struct KeeperLibraryTab: View {
         case .today:
             if let store = media.transcripts {
                 TodayView(store: store, onSelectPassage: openPassage, extraDays: { await KeeperAIState.noteDays($0) },
-                          extrasRevision: aiState.revision, listedDayAccessory: { listed in
+                          extrasRevision: aiState.revision, pullToSync: pullToSync, syncStatus: todaySyncStatus,
+                          listedDayAccessory: { listed in
                     KeeperDayAccessory(listed: listed)
                 }, notesOnlyDay: { day in
                     // A day listed only for its AI notes shows just them (`TodayListing.content`).
@@ -317,6 +321,24 @@ struct KeeperLibraryTab: View {
     private var transcriptsUnavailable: some View {
         ContentUnavailableView("Transcripts Unavailable", systemImage: "exclamationmark.circle",
                                description: Text(automation.problem ?? "Open Archive to retry."))
+    }
+
+    /// Today's pull: the same `syncNow` as the Sync tab's button, under that button's guards (`TodayPullToSync`).
+    private func pullToSync() async {
+        switch TodayPullToSync.decide(idle: engine.phase == .idle, canSync: engine.canSync) {
+        case .start:
+            pullNote = nil
+            engine.syncNow()
+        case .busy:
+            pullNote = TodayPullToSync.busyNote
+        case .unavailable:
+            pullNote = engine.libraryProblem ?? TodayPullToSync.unavailableNote
+        }
+    }
+
+    /// The running sync's status while one runs, else why the last pull didn't start one.
+    private var todaySyncStatus: String? {
+        engine.phase == .idle ? pullNote : engine.syncStatusMessage
     }
 
     private func openPassage(_ id: String, _ offset: TimeInterval) {

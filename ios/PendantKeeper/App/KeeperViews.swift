@@ -25,6 +25,7 @@ struct SyncTab: View {
                 Section("Pendant") {
                     if let pendant = engine.pendant {
                         LabeledContent(pendant.name, value: "…" + pendant.id.uuidString.suffix(6))
+                        PendantStatusRows()
                     } else {
                         Text("No Pendant chosen yet.").foregroundStyle(.secondary)
                     }
@@ -170,6 +171,29 @@ struct SyncTab: View {
                 }
             }
             .navigationTitle(KeeperAppName.display)
+        }
+    }
+}
+
+/// The Pendant card: battery from the standard Battery Service and signal from `readRSSI`, read on the open link
+/// only while this is on screen. "—" when nothing is connected or a read fails. Read-only; sync is untouched.
+private struct PendantStatusRows: View {
+    @Environment(PendantLinkStatus.self) private var link
+
+    var body: some View {
+        LabeledContent("Battery", value: link.batteryLabel)
+            .accessibilityValue(link.batteryLabel == PendantLinkText.unread ? "Not available" : link.batteryLabel)
+            .task {
+                while !Task.isCancelled {
+                    link.tick()
+                    try? await Task.sleep(for: .seconds(PendantLinkSchedule.tick))
+                }
+            }
+        LabeledContent("Signal", value: link.signalLabel)
+            .accessibilityValue(link.signalLabel == PendantLinkText.unread ? "Not available" : link.signalLabel)
+        if !link.connected {
+            Text("Battery and signal show while the Pendant is connected.")
+                .font(.footnote).foregroundStyle(.secondary)
         }
     }
 }
