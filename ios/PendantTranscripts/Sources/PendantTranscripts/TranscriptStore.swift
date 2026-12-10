@@ -67,13 +67,8 @@ public actor TranscriptStore {
     /// Called before each step that changes a file, with the step's name. Tests inject a full disk or a
     /// kill here (`StoreFaultTests`). It does nothing in the app.
     private var checkpoint: @Sendable (String) throws -> Void = { _ in }
-    /// Free bytes for important writes on the store's volume (counting space the system can purge), or
-    /// nil when unknown. Only the room check before a rebuild reads it. Tests replace it.
+    /// Free bytes for important writes on the store's volume, or nil when unknown. Tests replace it.
     private var freeSpace: @Sendable () -> Int64?
-    /// Bytes actually free on the store's volume now, or nil when unknown. Every "has space grown?"
-    /// comparison uses this one measure (the space wait and the rebuild retry), so a reading is never
-    /// compared with one of the other kind. Tests replace it with `freeSpace`.
-    private var realFreeSpace: @Sendable () -> Int64?
     /// Set when a rebuild fails, cleared when one succeeds. While it is set and nothing has changed,
     /// reads use the index in place instead of retrying a full rebuild on every call.
     private var deferredRebuild: DeferredRebuild?
@@ -122,7 +117,6 @@ public actor TranscriptStore {
         self.privacyChanged = privacyChanged
         let volume = directory
         freeSpace = { Self.availableSpace(at: volume) }
-        realFreeSpace = { Self.realSpace(at: volume) }
         try FileManager.default.createDirectory(at: records, withIntermediateDirectories: true)
         try FileManager.default.createDirectory(at: markdown, withIntermediateDirectories: true)
         try FileManager.default.createDirectory(at: summaries, withIntermediateDirectories: true)
@@ -132,15 +126,13 @@ public actor TranscriptStore {
         self.checkpoint = checkpoint
     }
 
-    /// Tests: both measures report the same value.
     func setFreeSpace(_ freeSpace: @escaping @Sendable () -> Int64?) {
         self.freeSpace = freeSpace
-        realFreeSpace = freeSpace
     }
 
-    func setRealFreeSpace(_ realFreeSpace: @escaping @Sendable () -> Int64?) {
-        self.realFreeSpace = realFreeSpace
-    }
+    /// EVIDENCE ONLY (reverted in the next commit): 9284ad4 has one free-space measure, so a separate
+    /// reading of real free space has nowhere to go.
+    func setRealFreeSpace(_ realFreeSpace: @escaping @Sendable () -> Int64?) {}
 
     func setChecksRoomBeforeRebuild(_ checks: Bool) {
         checksRoomBeforeRebuild = checks
@@ -152,12 +144,6 @@ public actor TranscriptStore {
         let values = try? URL(fileURLWithPath: url.path, isDirectory: true).resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey,
                                                        .volumeAvailableCapacityKey])
         if let important = values?.volumeAvailableCapacityForImportantUsage, important > 0 { return important }
-        return values?.volumeAvailableCapacity.map(Int64.init)
-    }
-
-    /// The bytes actually free now, not counting purgeable space. Read through a new URL, as above.
-    static func realSpace(at url: URL) -> Int64? {
-        let values = try? URL(fileURLWithPath: url.path, isDirectory: true).resourceValues(forKeys: [.volumeAvailableCapacityKey])
         return values?.volumeAvailableCapacity.map(Int64.init)
     }
 
@@ -473,11 +459,11 @@ public actor TranscriptStore {
             throw CancellationError()
         } catch is RebuildDoesNotFit {
             // Too little room for a rebuild says nothing about smaller writes, so charging does not wait.
-            deferredRebuild = DeferredRebuild(at: .now, freeSpace: realFreeSpace())
+            deferredRebuild = DeferredRebuild(at: .now, freeSpace: freeSpace())
             throw CocoaError(.fileWriteOutOfSpace)
         } catch {
-            deferredRebuild = DeferredRebuild(at: .now, freeSpace: realFreeSpace())
-            if meansOutOfSpace(error) { waitForSpace() }
+            deferredRebuild = DeferredRebuild(at: .now, freeSpace: freeSpace())
+            if Self.isOutOfSpace(error) { waitForSpace() }
             throw error
         }
     }
@@ -571,7 +557,8 @@ public actor TranscriptStore {
     /// index in place there is nothing to carry over and nothing else serves reads, so it is not checked:
     /// the rebuild is tried, and removes its partial index if the disk fills.
     private func requireRoomForRebuild() throws {
-        guard checksRoomBeforeRebuild, let free = freeSpace(), indexInPlaceIsReadable() else { return }
+        // EVIDENCE ONLY (reverted in the next commit): the unreadable-index bypass is removed.
+        guard checksRoomBeforeRebuild, let free = freeSpace() else { return }
         let size = (try? FileManager.default.attributesOfItem(atPath: database.path))?[.size] as? Int64 ?? 0
         if free < size + Self.rebuildReserve { throw RebuildDoesNotFit() }
     }
@@ -639,7 +626,7 @@ public actor TranscriptStore {
 
     private func shouldRetry(_ deferred: DeferredRebuild) -> Bool {
         if ContinuousClock.now - deferred.at >= Self.retryInterval { return true }
-        guard let before = deferred.freeSpace, let now = realFreeSpace() else { return false }
+        guard let before = deferred.freeSpace, let now = freeSpace() else { return false }
         return now >= before + Self.retryGrowth
     }
 
@@ -650,25 +637,16 @@ public actor TranscriptStore {
     /// start a wait: smaller writes may still fit. Writes no file.
     func isWaitingForSpace() -> Bool {
         guard let spaceWait else { return false }
-        guard let now = realFreeSpace(), now < spaceWait + Self.retryGrowth else {
+        guard let now = freeSpace(), now < spaceWait + Self.retryGrowth else {
             self.spaceWait = nil
             return false
         }
         return true
     }
 
-    /// Wait from the bytes actually free now. When the volume reports none, there is nothing to wait on.
+    /// Wait from the current free space. When the volume reports none, there is nothing to wait on.
     private func waitForSpace() {
-        spaceWait = realFreeSpace()
-    }
-
-    /// Whether a write failed because the disk is full. SQLite retries a create that fails read-only,
-    /// so a full disk's failure to create a file (`SQLITE_CANTOPEN`) usually carries ENOENT, not ENOSPC;
-    /// it counts as full when less than `retryGrowth` is actually free.
-    func meansOutOfSpace(_ error: any Error) -> Bool {
-        if Self.isOutOfSpace(error) { return true }
-        guard let failure = error as? SQLiteFailure, failure.meansCannotOpen, let free = realFreeSpace() else { return false }
-        return free < Self.retryGrowth
+        spaceWait = freeSpace()
     }
 
     /// Run a write. When it fails because the disk is full, charging waits for space; when it succeeds
@@ -679,7 +657,7 @@ public actor TranscriptStore {
             if endingWait { spaceWait = nil }
             return result
         } catch {
-            if meansOutOfSpace(error) { waitForSpace() }
+            if Self.isOutOfSpace(error) { waitForSpace() }
             throw error
         }
     }
