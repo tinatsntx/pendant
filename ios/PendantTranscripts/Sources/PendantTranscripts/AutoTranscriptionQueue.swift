@@ -79,7 +79,7 @@ public actor AutoTranscriptionQueue {
     /// engine is missing (such as an uninstalled language) asks for no charging wake; the host
     /// refreshes again when a sync commits, the archive unlocks, or the owner changes the language
     /// or installs a model.
-    private var servableCount: Int?
+    private(set) var servableCount: Int?
 
     public init(store: TranscriptStore, transcriber: any Transcriber,
                 minimumDuration: @escaping @Sendable () -> TimeInterval = { 0 },

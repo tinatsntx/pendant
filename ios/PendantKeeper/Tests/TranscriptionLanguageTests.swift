@@ -192,6 +192,19 @@ final class TranscriptionLanguageTests: XCTestCase {
         XCTAssertTrue(queue.contains("queuedCount > 0, servableCount.map({ $0 > 0 }) ?? true { return true }"))
     }
 
+    /// Review round 3, bug 3: the foreground re-check lives on the app root, not on a lazily built List row
+    /// that may be off-screen or on another tab when the owner returns from Settings.
+    func testReturningToTheForegroundRechecksEnginesFromTheAppRoot() throws {
+        let app = try source("PendantKeeper/App/PendantKeeperApp.swift")
+        guard let phase = app.range(of: ".onChange(of: scenePhase) { _, next in"),
+              let active = app.range(of: "if active {", range: phase.upperBound..<app.endIndex),
+              let background = app.range(of: "} else if next == .background {", range: active.upperBound..<app.endIndex) else {
+            return XCTFail("PendantKeeperApp lost its scene-phase handler")
+        }
+        XCTAssertTrue(app[active.upperBound..<background.lowerBound].contains("automation.transcriptionEnginesChanged()"))
+        XCTAssertFalse(try source("PendantKeeper/App/TranscriptionLanguage.swift").contains(".onChange(of: scenePhase)"))
+    }
+
     func testAChosenLanguageNeverFallsBackToEnglishInTheEngines() throws {
         let installer = try source("PendantTranscripts/Sources/PendantTranscripts/SpeechAssetInstaller.swift")
         guard let strict = installer.range(of: "guard allowsEnglishFallback else { return Self.sameLanguage(status, as: locale) }"),
