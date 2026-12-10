@@ -1237,6 +1237,8 @@ final class SyncEngine {
 
     func storageUsage() async throws -> KeeperStorageUsage {
         guard let storage else { throw KeeperArchiveError.notIndexed }
+        // Don't make Archive storage usage wait minutes behind background saved-window reconciliation.
+        cancelHistoryCheck()
         // A usage read must see the receipt and local unlink on the same side of an offload.
         return try await withCheckedThrowingContinuation { waiter in
             work.submit({ try storage.usage() }) { waiter.resume(with: $0) }
@@ -1287,6 +1289,7 @@ final class SyncEngine {
                 pendingCount: 0, sampledUnverified: 0, groups: []
             )
         }
+        cancelHistoryCheck()
         return await withCheckedContinuation { waiter in
             work.submit({ library.reviewEvidenceSummary(limit: 250) }) { result in
                 switch result {
@@ -1303,6 +1306,7 @@ final class SyncEngine {
 
     func clearReviewEvidence() {
         guard canClearReviewEvidence, let library else { return }
+        cancelHistoryCheck()
         clearingReviewEvidence = true
         reviewEvidenceMessage = nil
         work.submit({ try library.clearReviewEvidence() }) { [weak self] result in
@@ -1328,6 +1332,7 @@ final class SyncEngine {
 
     func runStorageMaintenanceNow() {
         guard canRunStorageMaintenanceNow else { return }
+        cancelHistoryCheck()
         maintenanceProblem = nil
         maintenanceMessage = nil
         startMaintenance(until: Date(timeIntervalSinceNow: 600), progress: Foundation.Progress(totalUnitCount: 1), userInitiated: true)
