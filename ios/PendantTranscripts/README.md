@@ -112,6 +112,18 @@ For recordings that omit silent gaps from the audio, pass the recording's offset
 
 Use the generated Markdown files as exports. The store rewrites them from JSON on updates and rebuilds. `try await store.rebuild()` recreates both projections, including after manually restoring JSON. A save interrupted after JSON commits is replayed on the next search or save. Retrying a save for the same ID replaces the previous transcript. Store files contain the text of recordings, so the host's archive protection and backup settings should cover the entire directory.
 
+### Full disk and kills (issue #37)
+
+Every write survives a full disk (ENOSPC) or a kill at any step:
+
+- A transcript or summary JSON is replaced by one atomic rename, so it is the old file or the new one. The search index changes in SQLite transactions.
+- `.transcript-projections` is removed before a write and written back only after every projection is current. An interrupted write is finished by a rebuild on the next read or save.
+- `rebuild()` fills `transcript-search.sqlite3.rebuild` beside the current index and swaps it in with one rename. It keeps the current index's words for any recording whose JSON is missing or no longer decodes, or names another recording. Those recordings are listed in the `carried_over` table, with no days and no source revision. Search finds them, they never feed a day, a note or an export, and automatic transcription treats them as untranscribed, so a new transcript can restore their JSON.
+- A record that can't be read right now (locked, protected, an I/O error) stops the rebuild, and the rebuild is tried again later. Bytes that aren't UTF-8 are refused before decoding.
+- While a rebuild can't finish, reads and saves use the current index and the stamp stays missing. Search keeps working on a full disk.
+
+`StoreFaultTests` injects a full disk and a kill (a copy of the library) at every write step of each operation. After a relaunch it checks that every committed word is still found and that search rebuilds from JSON. `FullVolumeParityTests` repeats the writes on a small real volume that runs out of space, beside a copy of `main`'s store. The `PendantTranscripts` workflow runs both on macOS.
+
 ## Automatic transcription and daily notes
 
 `AutoTranscriptionQueue` accepts an immutable recording snapshot and an async `exportWAV(recordingID)` closure. It compares each recording's ID, start, duration and revision with the saved source metadata, then recognizes pending recordings oldest first. The app adapter uses the public page range, page count and audio duration to detect growth. PendantAudio keeps its content digest package-scoped, so a same-size replacement with identical page metadata requires the host to supply a different revision.

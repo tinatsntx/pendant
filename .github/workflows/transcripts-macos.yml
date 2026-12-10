@@ -1,0 +1,50 @@
+name: PendantTranscripts
+# Runs the PendantTranscripts package tests on macOS: the transcript store, search index, automatic
+# transcription queue and daily notes, including the full-disk and kill fault harness (issue #37).
+# The package needs Apple frameworks (CryptoKit, Speech), so the Linux job can't run it, and the Keeper IPA
+# job only archives the app. Synthetic data only.
+on:
+  pull_request:
+    branches: [main]
+    paths: ['ios/PendantTranscripts/**', '.github/workflows/transcripts-macos.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: transcripts-macos-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  package-tests:
+    runs-on: macos-26
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: ios/PendantTranscripts
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Show Swift
+        run: |
+          xcodebuild -version
+          swift --version
+
+      # A 16 MB disk image the tests fill to get real ENOSPC from the file system and SQLite.
+      - name: Attach a small volume for the full-disk tests
+        run: |
+          image="$RUNNER_TEMP/pendant-small-volume.dmg"
+          volume="$RUNNER_TEMP/pendant-small-volume"
+          hdiutil create -size 16m -fs HFS+ -volname PendantSmall "$image"
+          mkdir -p "$volume"
+          hdiutil attach -nobrowse -mountpoint "$volume" "$image"
+          df -k "$volume"
+          echo "PENDANT_TRANSCRIPTS_SMALL_VOLUME=$volume" >> "$GITHUB_ENV"
+
+      - name: Test the package (synthetic data only)
+        run: swift test
+
+      - name: Detach the small volume
+        if: always()
+        run: hdiutil detach "$RUNNER_TEMP/pendant-small-volume" || true

@@ -28,6 +28,14 @@ public struct TranscriptSearchHit: Equatable, Sendable {
     }
 }
 
+/// The words the index holds for one recording, as stored, so a rebuild can keep them when the
+/// recording's JSON is gone or no longer decodes.
+struct IndexedWords: Equatable {
+    let id: String
+    let body: String
+    let anchors: String
+}
+
 struct TranscriptIndex {
     private struct Anchor: Codable {
         let byteOffset: Int
@@ -38,8 +46,9 @@ struct TranscriptIndex {
     private static let closing: Character = "\u{2}"
     private let db: SQLiteDatabase
 
-    init(url: URL) throws {
-        db = try SQLiteDatabase(url: url)
+    /// With `create` false, a missing index is an error and no file is created.
+    init(url: URL, create: Bool = true) throws {
+        db = try SQLiteDatabase(url: url, create: create)
     }
 
     func createSchema() throws {
@@ -54,9 +63,19 @@ struct TranscriptIndex {
         try db.execute("CREATE INDEX days_by_date ON transcript_days (day)")
         try db.execute("CREATE VIRTUAL TABLE transcript_fts USING fts5(body, anchors UNINDEXED, tokenize='unicode61')")
         try db.execute("CREATE VIRTUAL TABLE summary_fts USING fts5(day UNINDEXED, body, tokenize='unicode61')")
+        try db.execute(Self.carriedOverTable)
     }
 
-    func beginUpdates() throws { try db.execute("BEGIN IMMEDIATE") }
+    /// Recordings whose words a rebuild kept from the previous index because their JSON was missing or
+    /// no longer decoded. They have words and no days, so they are found by search and never feed a day,
+    /// a summary or an export. Tracked here, not inferred from day membership.
+    private static let carriedOverTable = "CREATE TABLE IF NOT EXISTS carried_over (id TEXT PRIMARY KEY)"
+
+    /// An index written before carried-over words existed gains the table in the same transaction.
+    func beginUpdates() throws {
+        try db.execute("BEGIN IMMEDIATE")
+        try db.execute(Self.carriedOverTable)
+    }
     func commitUpdates() throws { try db.execute("COMMIT") }
 
     func update(_ transcript: Transcript, days: Set<String>) throws {
@@ -70,6 +89,7 @@ struct TranscriptIndex {
         }
         try db.execute("DELETE FROM transcript_fts WHERE rowid = (SELECT rowid FROM recordings WHERE id = ?)", key)
         try db.execute("DELETE FROM transcript_days WHERE recording_id = ?", key)
+        try db.execute("DELETE FROM carried_over WHERE id = ?", key)
         for day in days {
             try db.execute("INSERT INTO transcript_days (recording_id, day) VALUES (?, ?)", key + [day])
         }
@@ -96,6 +116,54 @@ struct TranscriptIndex {
             "INSERT INTO transcript_fts (rowid, body, anchors) SELECT rowid, ?, ? FROM recordings WHERE id = ?",
             [body, encoded, transcript.recordingID]
         )
+    }
+
+    /// Every recording the index holds words for, as stored. Read-only.
+    func recordingIDs() throws -> [String] {
+        var result: [String] = []
+        try db.query("SELECT id FROM recordings ORDER BY id") { result.append(SQLiteDatabase.text($0, 0)) }
+        return result
+    }
+
+    /// The words stored for one recording. Read-only.
+    func words(of recordingID: String) throws -> IndexedWords? {
+        var result: IndexedWords?
+        try db.query("""
+            SELECT f.body, f.anchors FROM recordings r JOIN transcript_fts f ON f.rowid = r.rowid WHERE r.id = ?
+            """, [recordingID]) {
+            result = IndexedWords(id: recordingID, body: SQLiteDatabase.text($0, 0), anchors: SQLiteDatabase.text($0, 1))
+        }
+        return result
+    }
+
+    /// Keep a recording's words without days or a revision, so search finds them and automatic
+    /// transcription treats the recording as not transcribed. Undecodable anchors point at the start.
+    func carryOver(_ words: IndexedWords) throws {
+        let key = [words.id]
+        try db.execute("INSERT OR IGNORE INTO recordings (id) VALUES (?)", key)
+        try db.execute("UPDATE recordings SET revision = NULL WHERE id = ?", key)
+        try db.execute("INSERT OR IGNORE INTO carried_over (id) VALUES (?)", key)
+        try db.execute("DELETE FROM transcript_days WHERE recording_id = ?", key)
+        try db.execute("DELETE FROM transcript_fts WHERE rowid = (SELECT rowid FROM recordings WHERE id = ?)", key)
+        let decodes = (try? JSONDecoder().decode([Anchor].self, from: Data(words.anchors.utf8))) != nil
+        let anchors = decodes ? words.anchors : #"[{"byteOffset":0,"seconds":0}]"#
+        try db.execute(
+            "INSERT INTO transcript_fts (rowid, body, anchors) SELECT rowid, ?, ? FROM recordings WHERE id = ?",
+            [words.body, anchors, words.id]
+        )
+    }
+
+    func carriedOver() throws -> [String] {
+        var result: [String] = []
+        try db.query("SELECT id FROM carried_over ORDER BY id") { result.append(SQLiteDatabase.text($0, 0)) }
+        return result
+    }
+
+    /// Throws unless every table the reads use can be read.
+    func checkReadable() throws {
+        for table in ["recordings", "transcript_days", "transcript_fts", "summary_fts"] {
+            try db.execute("SELECT 1 FROM \(table) LIMIT 1")
+        }
     }
 
     func days(for recordingID: String) throws -> Set<String> {

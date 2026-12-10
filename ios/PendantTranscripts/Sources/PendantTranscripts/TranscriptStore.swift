@@ -1,5 +1,10 @@
 import CryptoKit
 import Foundation
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#endif
 
 /// A saved transcript as read in one step, with its version: a digest of the saved file, which changes
 /// whenever the transcript is saved again with any difference. Keeper reads a transcript's text and
@@ -23,11 +28,24 @@ public struct TranscriptDaySnapshot: Sendable {
 
 /// Use a single store per directory. JSON is authoritative. Markdown and the search index
 /// are regenerated if a projection update was interrupted.
+///
+/// Every write survives a full disk or a kill at any step (issue #37):
+/// - A transcript or summary is replaced by one atomic rename, so its JSON is the old one or the new one.
+/// - The search index changes in SQLite transactions, so it is the old index or the new one.
+/// - The stamp (`.transcript-projections`) is removed before a write and written back only once every
+///   projection is current, so an interrupted write is finished by a rebuild.
+/// - A rebuild fills a new index beside the old one and swaps it in with one rename. It keeps the old
+///   index's words for any recording whose JSON is missing or no longer decodes (`carried_over`), so
+///   words that exist only in the index are never dropped. A record that cannot be read for now (locked,
+///   protected, an I/O error) stops the rebuild instead, and it is tried again later.
+/// - While a rebuild cannot finish, reads and saves use the index in place, and the stamp stays absent.
 public actor TranscriptStore {
     private let records: URL
     private let markdown: URL
     private let summaries: URL
     private let database: URL
+    /// Where a rebuild fills the new index before swapping it in.
+    private let staging: URL
     private let projectionStamp: URL
     private let stampContents: Data
     private let queueStatusFile: URL
@@ -41,6 +59,9 @@ public actor TranscriptStore {
     /// privacy epoch here, so text read before a save is refused at the last check before it leaves.
     /// It writes nothing, and the save writes exactly what it would write without it.
     private let privacyChanged: @Sendable () -> Void
+    /// Called before each step that changes a file, with the step's name. Tests inject a full disk or a
+    /// kill here (`StoreFaultTests`). It does nothing in the app.
+    private var checkpoint: @Sendable (String) throws -> Void = { _ in }
 
     public init(directory: URL, timeZone: TimeZone = .current,
                 privacyChanged: @escaping @Sendable () -> Void = {}) throws {
@@ -49,8 +70,11 @@ public actor TranscriptStore {
         markdown = directory.appending(path: "transcripts", directoryHint: .isDirectory)
         summaries = directory.appending(path: "summaries", directoryHint: .isDirectory)
         database = directory.appending(path: "transcript-search.sqlite3")
+        staging = directory.appending(path: "transcript-search.sqlite3.rebuild")
         projectionStamp = directory.appending(path: ".transcript-projections")
-        stampContents = Data(("3 " + timeZone.identifier).utf8)
+        // 4: the index keeps carried-over words. An index written by an earlier version is rebuilt once,
+        // keeping every word it holds.
+        stampContents = Data(("4 " + timeZone.identifier).utf8)
         queueStatusFile = directory.appending(path: "auto-transcription.json")
         dayFormat = Self.formatter("yyyy-MM-dd", timeZone: timeZone)
         timeFormat = Self.formatter("HH:mm:ss", timeZone: timeZone)
@@ -59,6 +83,10 @@ public actor TranscriptStore {
         try FileManager.default.createDirectory(at: records, withIntermediateDirectories: true)
         try FileManager.default.createDirectory(at: markdown, withIntermediateDirectories: true)
         try FileManager.default.createDirectory(at: summaries, withIntermediateDirectories: true)
+    }
+
+    func setCheckpoint(_ checkpoint: @escaping @Sendable (String) throws -> Void) {
+        self.checkpoint = checkpoint
     }
 
     /// Replace the transcript for this recording ID and refresh the affected days and index.
@@ -83,24 +111,31 @@ public actor TranscriptStore {
         var transcript = try wallClockAt.map { try input.mappingWallClock($0) } ?? input
         if let sourceRevision { transcript.sourceRevision = sourceRevision }
         let data = try JSONEncoder().encode(transcript)
-        try ensureProjections()
+        let current = try ensureProjections()
         let index = try TranscriptIndex(url: database)
         let oldDays = try index.days(for: transcript.recordingID)
         let newDays = days(in: transcript)
         try Task.checkCancellation()
-        try invalidateProjections()
+        try invalidateProjections("save.stamp.remove")
         privacyChanged()
         defer { privacyChanged() }
+        try checkpoint("save.record.write")
         try data.write(to: file(for: transcript.recordingID), options: .atomic)
-        // An error closes this connection and rolls back its transaction. The dirty
-        // projection stamp remains absent so the next operation can replay the JSON.
+        // One transaction holds the words, their days and the affected days' summaries. An error closes
+        // this connection and rolls it back. The stamp stays absent so the next operation rebuilds from
+        // the JSON.
         try index.beginUpdates()
         try index.update(transcript, days: newDays)
-        try index.commitUpdates()
-        for day in oldDays.union(newDays) {
-            try writeMarkdown(for: day, using: index)
+        var affected: [TranscriptDay] = []
+        for day in oldDays.union(newDays).sorted() {
+            affected.append(try project(day, using: index))
         }
-        try stampContents.write(to: projectionStamp, options: .atomic)
+        try checkpoint("save.index.commit")
+        try index.commitUpdates()
+        for day in affected {
+            try export(day, removingStaleSummary: true)
+        }
+        if current { try writeStamp("save.stamp.write") }
         notifyObservers()
         return transcript
     }
@@ -108,7 +143,7 @@ public actor TranscriptStore {
     public func transcript(for recordingID: String) throws -> Transcript? {
         let url = file(for: recordingID)
         do {
-            return try decode(url)
+            return try Self.decode(Transcript.self, from: Data(contentsOf: url))
         } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
             return nil
         }
@@ -123,7 +158,7 @@ public actor TranscriptStore {
         } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
             return nil
         }
-        return TranscriptSnapshot(transcript: try JSONDecoder().decode(Transcript.self, from: data),
+        return TranscriptSnapshot(transcript: try Self.decode(Transcript.self, from: data),
                                   version: Self.version(of: data))
     }
 
@@ -167,14 +202,16 @@ public actor TranscriptStore {
 
     public func autoTranscriptionStatus() throws -> AutoTranscriptionStatus {
         do {
-            return try JSONDecoder().decode(AutoTranscriptionStatus.self, from: Data(contentsOf: queueStatusFile))
+            return try Self.decode(AutoTranscriptionStatus.self, from: Data(contentsOf: queueStatusFile))
         } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
             return AutoTranscriptionStatus()
         }
     }
 
     func saveStatus(_ status: AutoTranscriptionStatus) throws {
-        try JSONEncoder().encode(status).write(to: queueStatusFile, options: .atomic)
+        let data = try JSONEncoder().encode(status)
+        try checkpoint("status.write")
+        try data.write(to: queueStatusFile, options: .atomic)
         notifyObservers()
     }
 
@@ -258,64 +295,171 @@ public actor TranscriptStore {
     /// same passages, then project the atomic summary JSON into Markdown and SQLite.
     @discardableResult
     func saveSummary(_ summary: DailySummary, for original: TranscriptDay) throws -> Bool {
-        let current = try transcriptDay(original.day)
+        guard original.day.wholeMatch(of: /[0-9]{4}-[0-9]{2}-[0-9]{2}/) != nil else {
+            throw CocoaError(.fileReadInvalidFileName)
+        }
+        let fresh = try ensureProjections()
+        let index = try TranscriptIndex(url: database)
+        let current = try snapshot(original.day, using: index)
         guard current.fingerprint == original.fingerprint, !current.passages.isEmpty else { return false }
         try Task.checkCancellation()
-        try invalidateProjections()
+        try invalidateProjections("summary.stamp.remove")
         let saved = SavedDailySummary(fingerprint: current.fingerprint, summary: summary)
+        let data = try JSONEncoder().encode(saved)
         privacyChanged()
         defer { privacyChanged() }
-        try JSONEncoder().encode(saved).write(to: summaryFile(current.day), options: .atomic)
-        let index = try TranscriptIndex(url: database)
-        try writeMarkdown(for: current.day, using: index)
-        try stampContents.write(to: projectionStamp, options: .atomic)
+        try checkpoint("summary.write")
+        try data.write(to: summaryFile(current.day), options: .atomic)
+        try index.beginUpdates()
+        let projected = try project(current.day, using: index)
+        try checkpoint("summary.index.commit")
+        try index.commitUpdates()
+        try export(projected, removingStaleSummary: true)
+        if fresh { try writeStamp("summary.stamp.write") }
         notifyObservers()
         return true
     }
 
-    /// Recreate the SQLite database and the daily Markdown projections from the saved JSON.
+    /// Recreate the SQLite database and the daily Markdown projections from the saved JSON, keeping
+    /// the words of any recording whose JSON is missing or no longer decodes. The index in place is
+    /// untouched until the new one is complete; if the rebuild fails, it is still there.
     public func rebuild() throws {
         try Task.checkCancellation()
-        try invalidateProjections()
-        try removeIfExists(database)
-        for suffix in ["-journal", "-wal", "-shm"] {
-            try removeIfExists(database.deletingLastPathComponent().appending(path: database.lastPathComponent + suffix))
+        try invalidateProjections("rebuild.stamp.remove")
+        for url in sqliteFiles(of: staging) where exists(url) {
+            try checkpoint("rebuild.staging.remove")
+            try removeIfExists(url)
         }
-        let index = try TranscriptIndex(url: database)
-        try index.createSchema()
+        let projected = try buildStaging()
+        // A journal left by the index in place was rolled back when its words were read, or that index
+        // could not be read at all. Either way it must not be applied to the new index.
+        for url in sqliteFiles(of: database).dropFirst() where exists(url) {
+            try checkpoint("rebuild.journal.remove")
+            try removeIfExists(url)
+        }
+        try checkpoint("rebuild.swap")
+        guard rename(staging.path, database.path) == 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
         var allDays: Set<String> = []
-        let files = try FileManager.default.contentsOfDirectory(at: records, includingPropertiesForKeys: nil)
-        try index.beginUpdates()
-        for url in files where url.pathExtension == "json" {
+        for day in projected {
             try Task.checkCancellation()
-            let transcript = try decode(url)
-            let days = days(in: transcript)
-            try index.update(transcript, days: days)
-            allDays.formUnion(days)
-        }
-        try index.commitUpdates()
-        for day in allDays {
-            try Task.checkCancellation()
-            try writeMarkdown(for: day, using: index)
+            try export(day, removingStaleSummary: false)
+            allDays.insert(day.day)
         }
         let exports = try FileManager.default.contentsOfDirectory(at: markdown, includingPropertiesForKeys: nil)
-        for url in exports where url.lastPathComponent.wholeMatch(of: /[0-9]{4}-[0-9]{2}-[0-9]{2}\.md/) != nil {
+        for url in exports.sorted(by: { $0.lastPathComponent < $1.lastPathComponent })
+        where url.lastPathComponent.wholeMatch(of: /[0-9]{4}-[0-9]{2}-[0-9]{2}\.md/) != nil {
             if !allDays.contains(url.deletingPathExtension().lastPathComponent) {
+                try checkpoint("rebuild.export.remove")
                 try removeIfExists(url)
             }
         }
-        try stampContents.write(to: projectionStamp, options: .atomic)
+        try writeStamp("rebuild.stamp.write")
         notifyObservers()
     }
 
-    private func ensureProjections() throws {
-        if (try? Data(contentsOf: projectionStamp)) != stampContents
-            || !FileManager.default.fileExists(atPath: database.path) {
-            try rebuild()
+    /// Fill the staging index from every record that reads and decodes under its own name, then carry
+    /// over the index in place's words for every other recording it holds, in one transaction. Returns
+    /// each day's projection for the exports. The staging connection is closed on return.
+    private func buildStaging() throws -> [TranscriptDay] {
+        try checkpoint("rebuild.staging.write")
+        let index = try TranscriptIndex(url: staging)
+        try index.createSchema()
+        try index.beginUpdates()
+        var indexed: Set<String> = []
+        var allDays: Set<String> = []
+        let files = try FileManager.default.contentsOfDirectory(at: records, includingPropertiesForKeys: nil)
+            .filter { $0.pathExtension == "json" }
+            .sorted { $0.lastPathComponent < $1.lastPathComponent }
+        for url in files {
+            try Task.checkCancellation()
+            // A file that cannot be read now (locked, protected, an I/O error) stops the rebuild, so it
+            // is tried again later. Only a file that reads in full and fails to decode, or names another
+            // recording, is invalid: it is skipped and its words stay only if the index held them.
+            let data = try Data(contentsOf: url)
+            guard let transcript = try? Self.decode(Transcript.self, from: data),
+                  file(for: transcript.recordingID).lastPathComponent == url.lastPathComponent else { continue }
+            let days = days(in: transcript)
+            try index.update(transcript, days: days)
+            indexed.insert(transcript.recordingID)
+            allDays.formUnion(days)
+        }
+        for words in try wordsOnlyInIndexInPlace(excluding: indexed) {
+            try Task.checkCancellation()
+            try index.carryOver(words)
+        }
+        var projected: [TranscriptDay] = []
+        for day in allDays.sorted() {
+            try Task.checkCancellation()
+            projected.append(try project(day, using: index))
+        }
+        try checkpoint("rebuild.staging.commit")
+        try index.commitUpdates()
+        return projected
+    }
+
+    /// The index in place's words for each recording it holds that is not in `indexed`. Read-only,
+    /// apart from SQLite rolling back a transaction a kill left behind. An index that can never be read
+    /// back (not a database, damaged, missing its tables) has nothing to keep; any other failure throws.
+    private func wordsOnlyInIndexInPlace(excluding indexed: Set<String>) throws -> [IndexedWords] {
+        guard exists(database) else { return [] }
+        do {
+            let index = try TranscriptIndex(url: database, create: false)
+            var result: [IndexedWords] = []
+            for id in try index.recordingIDs() where !indexed.contains(id) {
+                if let words = try index.words(of: id) { result.append(words) }
+            }
+            return result
+        } catch let failure as SQLiteFailure where failure.meansUnreadableIndex {
+            return []
         }
     }
 
-    private func invalidateProjections() throws { try removeIfExists(projectionStamp) }
+    /// Recordings whose words a rebuild carried over from the previous index (`carried_over`).
+    func carriedOverRecordings() throws -> [String] {
+        try ensureProjections()
+        return try TranscriptIndex(url: database).carriedOver()
+    }
+
+    /// Whether the projections are current. When they are not, rebuild; when the rebuild fails, keep
+    /// using the index in place if it can be read, so search and days keep working, and report false
+    /// so no write marks the projections current.
+    @discardableResult
+    private func ensureProjections() throws -> Bool {
+        if (try? Data(contentsOf: projectionStamp)) == stampContents && exists(database) { return true }
+        do {
+            try rebuild()
+            return true
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            guard exists(database), (try? TranscriptIndex(url: database, create: false).checkReadable()) != nil else {
+                throw error
+            }
+            return false
+        }
+    }
+
+    private func invalidateProjections(_ step: String) throws {
+        guard exists(projectionStamp) else { return }
+        try checkpoint(step)
+        try removeIfExists(projectionStamp)
+    }
+
+    private func writeStamp(_ step: String) throws {
+        try checkpoint(step)
+        try stampContents.write(to: projectionStamp, options: .atomic)
+    }
+
+    private func exists(_ url: URL) -> Bool { FileManager.default.fileExists(atPath: url.path) }
+
+    /// A SQLite database file followed by the files SQLite may keep beside it.
+    private func sqliteFiles(of url: URL) -> [URL] {
+        [url] + ["-journal", "-wal", "-shm"].map {
+            url.deletingLastPathComponent().appending(path: url.lastPathComponent + $0)
+        }
+    }
 
     private func removeIfExists(_ url: URL) throws {
         do {
@@ -329,8 +473,22 @@ public actor TranscriptStore {
         return records.appending(path: name + ".json")
     }
 
-    private func decode(_ url: URL) throws -> Transcript {
-        try JSONDecoder().decode(Transcript.self, from: Data(contentsOf: url))
+    /// Decode JSON read from disk. Bytes that are not UTF-8 are refused before the decoder sees them.
+    static func decode<T: Decodable>(_ type: T.Type, from data: Data) throws -> T {
+        guard isUTF8(data) else { throw CocoaError(.fileReadCorruptFile) }
+        return try JSONDecoder().decode(type, from: data)
+    }
+
+    static func isUTF8(_ data: Data) -> Bool {
+        var decoder = UTF8()
+        var iterator = data.makeIterator()
+        while true {
+            switch decoder.decode(&iterator) {
+            case .scalarValue: continue
+            case .emptyInput: return true
+            case .error: return false
+            }
+        }
     }
 
     private func days(in transcript: Transcript) -> Set<String> {
@@ -363,16 +521,18 @@ public actor TranscriptStore {
         try read(day, using: index, keepingSnapshots: false).day
     }
 
-    /// `main`'s day read, unchanged in what it reads and where it throws. Each transcript's snapshot,
-    /// with its version, is kept only when asked for (`daySnapshot`), and the day carries the interval
-    /// and zone it was grouped by.
+    /// `main`'s day read. Each transcript's snapshot, with its version, is kept only when asked for
+    /// (`daySnapshot`), and the day carries the interval and zone it was grouped by. A record that names
+    /// another recording throws like one that does not decode, so it never feeds a day, a summary or an
+    /// export. A summary that reads in full and does not decode counts as none, so it is regenerated.
     private func read(_ day: String, using index: TranscriptIndex, keepingSnapshots: Bool) throws -> TranscriptDaySnapshot {
         var passages: [DailyPassage] = []
         var snapshots: [String: TranscriptSnapshot] = [:]
         for id in try index.recordings(for: day) {
             try Task.checkCancellation()
             let data = try Data(contentsOf: file(for: id))
-            let transcript = try JSONDecoder().decode(Transcript.self, from: data)
+            let transcript = try Self.decode(Transcript.self, from: data)
+            guard transcript.recordingID == id else { throw CocoaError(.fileReadCorruptFile) }
             if keepingSnapshots { snapshots[id] = TranscriptSnapshot(transcript: transcript, version: Self.version(of: data)) }
             for segment in transcript.segments {
                 let date = transcript.startDate(for: segment)
@@ -389,7 +549,9 @@ public actor TranscriptStore {
         let fingerprint = Data(digest).base64EncodedString()
         let saved: SavedDailySummary?
         do {
-            saved = try JSONDecoder().decode(SavedDailySummary.self, from: Data(contentsOf: summaryFile(day)))
+            // A read error throws (try again later); only bytes that do not decode count as none.
+            let data = try Data(contentsOf: summaryFile(day))
+            saved = try? Self.decode(SavedDailySummary.self, from: data)
         } catch let error as CocoaError where error.code == .fileReadNoSuchFile { saved = nil }
         let detail = TranscriptDay(day: day, passages: passages, summary: saved?.fingerprint == fingerprint ? saved?.summary : nil,
                                    fingerprint: fingerprint, shown: Self.interval(of: day, in: timeZone),
@@ -397,13 +559,27 @@ public actor TranscriptStore {
         return TranscriptDaySnapshot(day: detail, transcripts: snapshots)
     }
 
-    private func writeMarkdown(for day: String, using index: TranscriptIndex) throws {
-        let destination = markdown.appending(path: day + ".md")
+    /// Read a day and set its summary's search row, inside the caller's transaction.
+    private func project(_ day: String, using index: TranscriptIndex) throws -> TranscriptDay {
         let current = try snapshot(day, using: index)
         try index.replaceSummary(current.summary, for: day)
-        if current.summary == nil { try removeIfExists(summaryFile(day)) }
+        return current
+    }
+
+    /// Write a projected day's Markdown, or remove it when the day has no passages. A save also removes
+    /// a summary that no longer matches the day's passages, as on `main`; a rebuild leaves it.
+    private func export(_ current: TranscriptDay, removingStaleSummary: Bool) throws {
+        let day = current.day
+        let destination = markdown.appending(path: day + ".md")
+        if removingStaleSummary, current.summary == nil, exists(summaryFile(day)) {
+            try checkpoint("export.summary.remove")
+            try removeIfExists(summaryFile(day))
+        }
         guard !current.passages.isEmpty else {
-            try removeIfExists(destination)
+            if exists(destination) {
+                try checkpoint("export.remove")
+                try removeIfExists(destination)
+            }
             return
         }
         var document = "# \(day)\n"
@@ -413,6 +589,7 @@ public actor TranscriptStore {
         for paragraph in current.passages {
             document += "\n**\(timeFormat.string(from: paragraph.date))** \(paragraph.text)\n"
         }
+        try checkpoint("export.write")
         try Data(document.utf8).write(to: destination, options: .atomic)
     }
 
