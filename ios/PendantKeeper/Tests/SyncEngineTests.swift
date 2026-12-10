@@ -11700,4 +11700,104 @@ final class TodayPullEngineTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(h.engine.syncNow(), .notStarted(off))
         XCTAssertFalse(h.engine.syncWaitsForExport)
     }
+
+    // MARK: Issue #48 repros
+
+    /// Writes an OFF-confirmed (stopped) record, which the next journal reload must retire before anything syncs.
+    private func writeStoppedRecord(_ h: Harness) throws {
+        var stopped = h.engine.journal
+        let window = SyncWindow(oldest: 100, newest: 105, session: 5, freePages: 94, totalPages: 100)
+        stopped.active = SyncRecord(id: UUID(), peripheral: device, window: window, started: .distantPast, batchMayBeActive: false)
+        try JSONEncoder.keeper.encode(stopped).write(to: h.engine.journalURL)
+    }
+
+    /// #48 item 1: with a storage check pending, a pull whose journal re-read fails reports the journal problem, not a
+    /// queued check. The owner's request is still kept: after Retry, the check runs, as before.
+    func testAPullBlockedByTheJournalWithAStorageCheckPendingReportsTheJournalProblem() async throws {
+        let policy = FaultPolicy()
+        let f = try StorageSyncFixture(policy: policy)
+        let h = f.h
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        try await f.initialSync()
+        try await pendingTrial(f)
+        h.engine.setAutomaticEnabled(false)
+        try writeStoppedRecord(h)
+        policy.failJournal = true
+        let lookups = h.radio.lookups.count
+        XCTAssertEqual(h.engine.syncNow(), .notStarted(SyncEngine.retirementProblem))
+        XCTAssertEqual(h.engine.journalProblem, SyncEngine.retirementProblem)
+        XCTAssertEqual(h.engine.phase, .idle)
+        XCTAssertEqual(h.radio.lookups.count, lookups, "nothing runs until Retry")
+        // Retry, as the Sync tab's button does. As on main, Retry itself starts nothing; the storage check is still
+        // ahead of any sync: the owner's next Sync now runs it, and so does an automatic wake.
+        policy.failJournal = false
+        h.engine.reloadJournal()
+        h.engine.launch()
+        XCTAssertNil(h.engine.journalProblem)
+        XCTAssertTrue(h.engine.storagePending)
+        XCTAssertEqual(h.engine.syncNow(), .running)
+        XCTAssertEqual(h.engine.phase, .finding)
+        XCTAssertEqual(h.radio.lookups.count, lookups + 1)
+        XCTAssertEqual(h.radio.freshLookups.last, true, "the storage check's search, not a sync")
+        h.engine.cancel()
+        try await f.until("idle") { h.engine.phase == .idle }
+        XCTAssertTrue(h.engine.storagePending)
+        h.engine.setAutomaticEnabled(true)
+        h.clock.date += 3600
+        h.engine.wakeAutomatic(.launch)
+        XCTAssertEqual(h.engine.phase, .finding, "automatic reconciliation still runs")
+        XCTAssertEqual(h.radio.freshLookups.last, true, "a reconciliation search, not a sync")
+        h.engine.cancel()
+    }
+
+    /// #48 item 2 (`afterSyncNow` path): a journal problem shows while it blocks syncing, and goes once Retry fixes it.
+    func testAJournalProblemNoteGoesOnceRetryFixesIt() async throws {
+        let policy = FaultPolicy()
+        let f = try StorageSyncFixture(policy: policy)
+        let h = f.h
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        try await f.initialSync()
+        h.engine.setAutomaticEnabled(false)
+        try await f.until("other work finished") { !h.engine.maintainingStorage && h.engine.phase == .idle }
+        try writeStoppedRecord(h)
+        policy.failJournal = true
+        var tracker = TodayPullTracker()
+        pull(h.engine, &tracker)
+        XCTAssertEqual(h.engine.phase, .idle)
+        XCTAssertFalse(h.engine.canSync)
+        XCTAssertEqual(shown(tracker, h.engine), SyncEngine.retirementProblem)
+        policy.failJournal = false
+        h.engine.reloadJournal()
+        XCTAssertNil(h.engine.journalProblem)
+        XCTAssertEqual(h.engine.phase, .idle)
+        XCTAssertTrue(h.engine.canSync)
+        XCTAssertNil(shown(tracker, h.engine), "Retry fixed it: syncing is no longer blocked")
+    }
+
+    /// #48 item 4: the kept tap is dropped (the owner left Keeper) after another message was written meanwhile. Today
+    /// must say nothing, not show that other message as the pull's outcome.
+    func testADroppedKeptTapSaysNothingWhateverTheMessage() async throws {
+        let work = BufferedWork()
+        let f = try StorageSyncFixture(work: work)
+        let h = f.h
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        try await f.initialSync()
+        try writeStoppedRecord(h)
+        try await f.until("other work finished") { !h.engine.maintainingStorage && h.engine.phase == .idle }
+        work.hold = true
+        h.engine.exportArchive(documents: h.documents)
+        var tracker = TodayPullTracker()
+        pull(h.engine, &tracker)
+        XCTAssertEqual(shown(tracker, h.engine), TodayPullToSync.exportNote)
+        h.engine.chooseDifferentPendant()
+        XCTAssertEqual(h.engine.message, "Wait for the export to finish, then choose a Pendant.")
+        h.engine.setStorageForeground(false)
+        exportWaitObserved(h.engine, &tracker)
+        work.drain()
+        for _ in 0..<20 { await Task.yield() }
+        h.engine.setStorageForeground(true)
+        XCTAssertEqual(h.engine.phase, .idle)
+        XCTAssertNil(tracker.note, "dropped: nothing will start")
+        XCTAssertNil(shown(tracker, h.engine))
+    }
 }

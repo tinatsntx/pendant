@@ -478,6 +478,17 @@ final class PendantLinkStatusTests: XCTestCase {
         XCTAssertNil(tracker.note)
     }
 
+    /// #48 item 2 (`exportWaitEnded` path): a journal problem that held the kept tap shows while it blocks syncing,
+    /// and goes once Retry fixes it (`canSync` true again). It is never a sticky outcome.
+    func testAJournalProblemAtTheExportsEndHidesOnceSyncingIsPossible() {
+        var tracker = TodayPullTracker()
+        tracker.afterSyncNow(.keptForExport)
+        tracker.exportWaitEnded(idle: true, journalProblem: "The last sync could not be closed.", message: "x")
+        XCTAssertEqual(tracker.status(idle: true, choosing: false, canSync: false, exportWaiting: false, engineStatus: "x"),
+                       "The last sync could not be closed.")
+        XCTAssertNil(tracker.status(idle: true, choosing: false, canSync: true, exportWaiting: false, engineStatus: "x"))
+    }
+
     /// Today's pull calls the same entry point as the Sync tab's button, and nothing else on the engine.
     func testPullToSyncUsesTheSyncNowEntryPoint() throws {
         let tab = try keeperSource("RecordingsTab.swift")
