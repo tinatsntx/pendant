@@ -883,22 +883,6 @@ func indexSize(_ library: URL) throws -> Int64 {
     #expect(try indexSize(library) < damaged)
 }
 
-/// EVIDENCE ONLY (reverted in the next commit): round 2's stub, 16 + 8 MiB free, equals size + reserve,
-/// so this passes even with the unreadable-index bypass removed.
-@Test func evidenceTheRound2StubPassesWithoutTheBypass() async throws {
-    let library = try temporaryDirectory()
-    defer { try? FileManager.default.removeItem(at: library) }
-    try await seedLibrary(library)
-    let damaged: Int64 = 16 << 20
-    try Data(repeating: 0x5A, count: Int(damaged)).write(to: library.appending(path: "transcript-search.sqlite3"))
-    try FileManager.default.removeItem(at: library.appending(path: ".transcript-projections"))
-    let store = try TranscriptStore(directory: library, timeZone: .gmt)
-    _ = await stubbedSpace(store, damaged + damaged / 2)
-    #expect(try await isFound("amber lantern", in: store))
-    #expect(try await isFound("cobalt harbor", in: store))
-    #expect(try indexSize(library) < damaged)
-}
-
 /// Review round 3, the control for the case above: a readable index of the same size, with the same
 /// room, is refused.
 @Test func aLargeReadableIndexWithTheSameRoomIsRefused() async throws {
