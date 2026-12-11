@@ -240,6 +240,22 @@ final class AskSourceGuardTests: XCTestCase {
         XCTAssertTrue(views.contains("let revision: Int\n        let transcriptSaves: Int\n        let expanded: Bool"))
     }
 
+    /// Review round 2 of PR #60, Gemini K2–K4: a Starred read sets or clears the list's problem only while it is
+    /// the current read, and never for a cancelled one (K2); a chat's star tap reads the stars again only through
+    /// the revision it moves (K3); a dictation session dropped without a cancel still stops the microphone and
+    /// closes the record session (K4).
+    func testStarredReadsOwnTheirProblemAndDictationAlwaysCleansUp() throws {
+        let views = try code("AskViews.swift")
+        XCTAssertTrue(views.contains("if list.loaded([], token: token, revision: revision) { problem = service.problem }"))
+        XCTAssertTrue(views.contains("if list.loaded(read, token: token, revision: revision) { problem = nil }"))
+        XCTAssertTrue(views.contains("guard !Task.isCancelled, list.isCurrent(token) else { return }\n            problem = \"Your starred passages couldn't be read just now.\""))
+        XCTAssertEqual(occurrences(of: "problem = nil", in: section(views, from: "struct StarredPassagesView: View {", to: "\n}\n")), 1)
+        XCTAssertEqual(occurrences(of: "await loadStars()", in: views), 1)
+        XCTAssertTrue(views.contains(".task(id: service.revision) { await loadStars() }"))
+        let dictation = try code("AskDictation.swift")
+        XCTAssertTrue(dictation.contains("deinit { cancel() }"))
+    }
+
     /// Ask text is drawn verbatim: never as Markdown, which could turn model text into a link.
     func testAskTextIsDrawnVerbatim() throws {
         let views = try code("AskViews.swift")

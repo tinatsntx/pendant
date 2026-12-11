@@ -682,6 +682,21 @@ private final class Ended {
     #expect(list.readRevision == 2)
     list.removing(read[0].link)
     #expect(list.shown(revision: 2) == [])
+
+    // Gemini K1 (review round 2): a star that changed since it was starred, whose recording is then marked
+    // Private, shows its time only, with no "Changed since you starred it", as a Private star does.
+    let changedStar = StarredPassage(recordingID: askID(30), offset: 0, endOffset: 9, ordinal: 0, passageHash: "old",
+                                     date: askNoon("2026-11-29"), created: askNoon("2026-11-30"))
+    let changedRow = AskStarRow(StarListing(star: changedStar, content: .changed))
+    #expect(changedRow.note == AskChatWording.starChanged)
+    var changed = AskStarredList()
+    let changedRead = changed.beginRead()
+    let changedKept = changed.loaded([changedRow], token: changedRead, revision: 3)
+    #expect(changedKept)
+    #expect(changed.shown(revision: 3)?.first?.note == AskChatWording.starChanged)
+    let underPrivate = try #require(changed.shown(revision: 4)?.first)
+    #expect(underPrivate.note == nil, "a changed star kept its note after its recording was marked Private")
+    #expect(underPrivate == AskStarRow(StarListing(star: changedStar, content: .privateTimeOnly)))
 }
 
 /// F7: a star button acts on what is stored, so an icon drawn before the passage was starred or unstarred
