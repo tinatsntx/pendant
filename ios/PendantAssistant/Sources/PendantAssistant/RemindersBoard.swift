@@ -83,6 +83,8 @@ public struct RemindersSnapshot: Sendable, Equatable {
     public var todos: [Todo]
     /// Undecided suggestions left out because a source recording is Private now, or its privacy can't be judged.
     public var heldBack: Int
+    /// `heldBack` by list ID (review round 2 of PR #63, S9), so a list filter speaks only of its own list.
+    public var heldBackByList: [String: Int]
     /// Days the charging run has pulled to-dos from, whole. Zero before the first one.
     public var pulledDays: Int
     /// Whether the Private marks could judge the read (Gemini's review of PR #63, GM2/GM6): false while they could
@@ -90,10 +92,12 @@ public struct RemindersSnapshot: Sendable, Equatable {
     /// tab says it is waiting for the marks rather than that the recordings are Private.
     public var privacyKnown: Bool
 
-    public init(lists: [TodoList], todos: [Todo], heldBack: Int = 0, pulledDays: Int = 0, privacyKnown: Bool = true) {
+    public init(lists: [TodoList], todos: [Todo], heldBack: Int = 0, heldBackByList: [String: Int] = [:], pulledDays: Int = 0,
+                privacyKnown: Bool = true) {
         self.lists = lists
         self.todos = todos
         self.heldBack = heldBack
+        self.heldBackByList = heldBackByList
         self.pulledDays = pulledDays
         self.privacyKnown = privacyKnown
     }
@@ -103,9 +107,10 @@ public struct RemindersSnapshot: Sendable, Equatable {
     /// count as held back until the marks are checked.
     public var withoutSuggestions: RemindersSnapshot {
         var copy = self
-        let suggestions = copy.todos.filter { $0.state == .suggested }.count
+        let suggestions = copy.todos.filter { $0.state == .suggested }
         copy.todos.removeAll { $0.state == .suggested }
-        copy.heldBack += suggestions
+        copy.heldBack += suggestions.count
+        for suggestion in suggestions { copy.heldBackByList[suggestion.listID, default: 0] += 1 }
         copy.privacyKnown = false
         return copy
     }
@@ -126,7 +131,10 @@ extension TodoBook {
         let allowed = Set(checked.allowed.map(\.value))
         let shown = all.filter { !$0.isUndecided || allowed.contains($0.id) }
         let pulled = try await store.todoDays().count
-        return RemindersSnapshot(lists: lists, todos: shown, heldBack: undecided.count - allowed.count, pulledDays: pulled)
+        var byList: [String: Int] = [:]
+        for todo in undecided where !allowed.contains(todo.id) { byList[todo.listID, default: 0] += 1 }
+        return RemindersSnapshot(lists: lists, todos: shown, heldBack: undecided.count - allowed.count, heldBackByList: byList,
+                                 pulledDays: pulled)
     }
 
     /// `remindersSnapshot()` as the Reminders tab and its badge read it (Gemini's review of PR #63, GM2): while the
@@ -206,14 +214,16 @@ public struct RemindersBoard: Sendable, Equatable {
         let badge = snapshot.todos.filter { $0.state == .suggested }.count
         var empty: Empty?
         // Suggestions held back are there, only not listed: the held-back note says so, not "no to-dos yet".
-        if snapshot.heldBack > 0 {
+        // Held back in the list shown: under All every list's, under one list only its own (S9).
+        let held = shownFilter.listID.map { snapshot.heldBackByList[$0] ?? 0 } ?? snapshot.heldBack
+        if held > 0 {
             empty = nil
         } else if snapshot.todos.isEmpty {
             empty = snapshot.pulledDays == 0 ? .waitingForCharge : .nothingYet
         } else if suggested.isEmpty, groups.isEmpty, done.isEmpty {
             empty = .emptyList
         }
-        let note = snapshot.heldBack > 0 ? RemindersWording.heldBackNote(known: snapshot.privacyKnown) : nil
+        let note = held > 0 ? RemindersWording.heldBackNote(known: snapshot.privacyKnown) : nil
         return RemindersBoard(lists: lists, filter: shownFilter, suggested: suggested, groups: groups, done: done, badge: badge,
                               empty: empty, heldBackNote: note)
     }
@@ -221,6 +231,12 @@ public struct RemindersBoard: Sendable, Equatable {
     /// The badge alone, as the tab bar shows it before the tab is opened.
     public static func badge(_ snapshot: RemindersSnapshot) -> Int {
         snapshot.todos.filter { $0.state == .suggested }.count
+    }
+
+    /// The badge as a read found it (review round 2 of PR #63, S2/S4/S7): a count, or, when the marks couldn't
+    /// judge the read (which then leaves every suggestion out), no count at all, to read again, never a real zero.
+    public static func badgeRead(_ snapshot: RemindersSnapshot) -> RemindersBadge {
+        snapshot.privacyKnown ? .count(badge(snapshot)) : .waitingForMarks
     }
 
     /// Every to-do on the board, in drawing order.
@@ -236,6 +252,25 @@ public struct RemindersBoard: Sendable, Equatable {
         lists.first(where: \.isDefault) ?? TodoList(id: TodoList.defaultID, name: TodoList.defaultName, position: 0,
                                                     created: Date(timeIntervalSinceReferenceDate: 0))
     }
+}
+
+/// The tab's badge as last read.
+public enum RemindersBadge: Sendable, Equatable {
+    case count(Int)
+    /// The marks couldn't judge: hidden, and read again when the archive opens or changes.
+    case waitingForMarks
+}
+
+extension RemindersRead where Value == RemindersBadge {
+    /// The number on the tab under privacy revision `current`: zero (hidden) while stale, after a failed read, or
+    /// while waiting for the marks.
+    public func badge(revision current: Int) -> Int {
+        if case .count(let count)? = self.current(revision: current) { return count }
+        return 0
+    }
+
+    /// Whether the last read couldn't judge, so the badge reads again when the archive opens or changes.
+    public var waitsForMarks: Bool { value == .waitingForMarks }
 }
 
 /// What the owner can do with a to-do, by its state.
@@ -519,6 +554,8 @@ public struct RemindersProblems: Sendable, Equatable {
     public mutating func readSucceeded() { read = nil }
     public mutating func actionFailed(_ message: String) { action = message }
     public mutating func actionSucceeded() { action = nil }
+    /// The owner closed the action's failure line (review round 2 of PR #63, S8).
+    public mutating func dismissAction() { action = nil }
 }
 
 /// The detail sheet's due-date pickers (review round 1 of PR #63, R5). They start from the stored due date, and the
@@ -573,6 +610,10 @@ extension RemindersRead where Value == [RemindersSourceRow] {
         guard let value else { return nil }
         return isStale(revision: current) ? value.map(\.timeOnly) : value
     }
+
+    /// Whether the last read's marks couldn't judge (review round 2 of PR #63, S1/S3/S5/S6): its rows wait for the
+    /// marks, so the sheet reads again when the archive opens or changes.
+    public var waitsForMarks: Bool { value?.contains { $0.timeOnlyReason == .checking } ?? false }
 
     /// As `shown(revision:)`, and time only too while the sheet's to-do is `hidden` (its words wait for the marks).
     public func shown(revision current: Int, hidden: Bool) -> [RemindersSourceRow]? {

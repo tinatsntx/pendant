@@ -22,6 +22,7 @@ struct RemindersDetailSheet: View {
     let play: (RemindersRoute) -> Void
     let changed: () -> Void
     @Environment(KeeperRemindersService.self) private var service
+    @Environment(KeeperAutomation.self) private var automation
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scenePhase
     /// The owner's edits: a field left alone follows the to-do as it is read again and is never written back over
@@ -45,12 +46,16 @@ struct RemindersDetailSheet: View {
     }
 
     /// What the sources are read under: the Private marks, the to-dos (a charging run may have re-transcribed a
-    /// source), the to-do's own sources, and whether Keeper is in the foreground.
+    /// source), the to-do's own sources, whether Keeper is in the foreground, whether the to-do's words are hidden
+    /// (read again as they show again), and, while the last read's marks couldn't judge, the archive, so they are
+    /// read again when it opens or changes, as the tab is (review round 2 of PR #63, S1).
     private struct SourceReload: Hashable {
         let privacy: Int
         let revision: Int
         let sources: [TodoSource]
         let active: Bool
+        let hidden: Bool
+        let archive: Int?
     }
 
     private var canSave: Bool { !hidden && !draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !working }
@@ -120,7 +125,8 @@ struct RemindersDetailSheet: View {
             // to-dos change (a charging run may have re-transcribed a source) or Keeper comes back to the
             // foreground. Until that read lands they show their time only, so the sheet never shows a quote
             // TodoBook would now withhold.
-            .task(id: SourceReload(privacy: privacyRevision, revision: service.revision, sources: todo.sources, active: scenePhase == .active)) {
+            .task(id: SourceReload(privacy: privacyRevision, revision: service.revision, sources: todo.sources, active: scenePhase == .active,
+                                   hidden: hidden, archive: sources.waitsForMarks ? automation.media?.refreshID ?? -1 : nil)) {
                 guard scenePhase == .active else { return }
                 await loadSources()
             }

@@ -28,7 +28,7 @@ final class KeeperRemindersService {
     private(set) var revision = 0
     /// Suggestions waiting for a decision (`RemindersBoard.badge`), tagged with the privacy revision they were read
     /// under (Gemini's review of PR #63, GM5).
-    private(set) var badgeRead = RemindersRead<Int>()
+    private(set) var badgeRead = RemindersRead<RemindersBadge>()
     /// Whether no on-device model can pull to-dos now, so the extractive engine does. Nil until read.
     private(set) var simplerExtraction: Bool?
     @ObservationIgnored private var opening: Task<KeeperTodos?, Never>?
@@ -65,12 +65,15 @@ final class KeeperRemindersService {
 
     /// The tab's badge: shown only while it was read under the current Private marks, so it hides as soon as a
     /// mark is asked for, and after a read that failed, until a read under the current marks lands. Zero hides it.
-    var badge: Int { badgeRead.current(revision: KeeperAIState.shared.privacyRevision) ?? 0 }
+    var badge: Int { badgeRead.badge(revision: KeeperAIState.shared.privacyRevision) }
+
+    /// Whether the last badge read's marks couldn't judge: the badge reads again when the archive opens or changes.
+    var badgeWaitsForMarks: Bool { badgeRead.waitsForMarks }
 
     /// The badge from a read the tab just made, under privacy revision `revision`.
-    func showBadge(_ count: Int, readUnder revision: Int) {
+    func showBadge(_ read: RemindersBadge, readUnder revision: Int) {
         let token = badgeRead.beginRead()
-        badgeRead.loaded(count, token: token, revision: revision)
+        badgeRead.loaded(read, token: token, revision: revision)
     }
 
     /// Reads the badge, only once the to-dos' file exists (drawing the tab bar never creates it). A read that a
@@ -80,13 +83,13 @@ final class KeeperRemindersService {
         let revision = KeeperAIState.shared.privacyRevision
         let exists = await Task.detached(priority: .utility) { KeeperTodos.storeExists() }.value
         guard exists, let todos = await open() else {
-            if !Task.isCancelled { badgeRead.loaded(0, token: token, revision: revision) }
+            if !Task.isCancelled { badgeRead.loaded(.count(0), token: token, revision: revision) }
             return
         }
         do {
             let snapshot = try await todos.book.remindersSnapshot(refreshingIndex: KeeperTodos.refreshPrivacyIndex)
             guard !Task.isCancelled else { return }
-            badgeRead.loaded(RemindersBoard.badge(snapshot), token: token, revision: revision)
+            badgeRead.loaded(RemindersBoard.badgeRead(snapshot), token: token, revision: revision)
         } catch {
             if !Task.isCancelled, badgeRead.isCurrent(token) { badgeRead.invalidate() }
         }
@@ -231,6 +234,7 @@ struct RemindersTab: View {
         if let board {
             RemindersBoardList(board: board, filter: Binding(get: { board.filter }, set: { filter = $0 }),
                                showsDone: $showsDone, problem: problems.shown,
+                               dismissProblem: problems.action == nil ? nil : { problems.dismissAction() },
                                simplerExtraction: service.simplerExtraction == true,
                                open: { selected = RemindersSelection(id: $0.id) },
                                act: { action, todo in Task { await apply(action, to: todo) } })
@@ -257,7 +261,7 @@ struct RemindersTab: View {
             guard !Task.isCancelled else { return }
             if read.loaded(snapshot, token: token, revision: revision) {
                 problems.readSucceeded()
-                service.showBadge(RemindersBoard.badge(snapshot), readUnder: revision)
+                service.showBadge(RemindersBoard.badgeRead(snapshot), readUnder: revision)
             }
         } catch {
             guard !Task.isCancelled, read.isCurrent(token) else { return }
@@ -299,6 +303,8 @@ private struct RemindersBoardList: View {
     @Binding var filter: RemindersFilter
     @Binding var showsDone: Bool
     let problem: String?
+    /// Closes an action's failure line, which otherwise stays until the next row action succeeds (S8).
+    let dismissProblem: (() -> Void)?
     let simplerExtraction: Bool
     let open: (Todo) -> Void
     let act: (RemindersAction, Todo) -> Void
@@ -315,7 +321,16 @@ private struct RemindersBoardList: View {
                 .pickerStyle(.menu)
             }
             if let problem {
-                Label(problem, systemImage: "exclamationmark.triangle").foregroundStyle(.secondary)
+                HStack {
+                    Label(problem, systemImage: "exclamationmark.triangle").foregroundStyle(.secondary)
+                    if let dismissProblem {
+                        Spacer()
+                        Button("Dismiss", systemImage: "xmark.circle.fill", action: dismissProblem)
+                            .labelStyle(.iconOnly)
+                            .buttonStyle(.borderless)
+                            .foregroundStyle(.secondary)
+                    }
+                }
             }
             if simplerExtraction {
                 Label(RemindersWording.simplerExtraction, systemImage: "info.circle")

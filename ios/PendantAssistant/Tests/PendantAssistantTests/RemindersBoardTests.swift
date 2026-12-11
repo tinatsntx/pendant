@@ -711,9 +711,74 @@ private actor RefreshCounter {
 
 /// S9: suggestions held back elsewhere never hide another list's empty state, nor put the held-back note on it.
 @Test func aListFilterSpeaksOnlyOfItsOwnHeldBackSuggestions() {
-    let home = RemindersBoard.make(RemindersSnapshot(lists: lists, todos: [], heldBack: 1, pulledDays: 3), today: "2026-12-02", filter: .list("home"))
+    // Keeper's own list has a to-do, Home has none, and one suggestion is held back (not in Home).
+    let snapshot = RemindersSnapshot(lists: lists, todos: [todoItem("mine", .accepted)], heldBack: 1, pulledDays: 3)
+    let home = RemindersBoard.make(snapshot, today: "2026-12-02", filter: .list("home"))
     #expect(home.empty == .emptyList)
     #expect(home.heldBackNote == nil)
-    let all = RemindersBoard.make(RemindersSnapshot(lists: lists, todos: [], heldBack: 1, pulledDays: 3), today: "2026-12-02", filter: .all)
+    let all = RemindersBoard.make(snapshot, today: "2026-12-02", filter: .all)
     #expect(all.empty == nil && all.heldBackNote != nil)
+}
+
+/// S9: held back by list. A list holding a held-back suggestion says so; the others show their own empty state;
+/// a read counts them by list, and so does a stale read's hiding.
+@Test func heldBackSuggestionsAreCountedByList() async throws {
+    let work = TodoList(id: "work", name: "Work", position: 2, created: todoDate())
+    let snapshot = RemindersSnapshot(lists: lists + [work], todos: [todoItem("mine", .accepted)], heldBack: 1,
+                                     heldBackByList: ["home": 1], pulledDays: 3)
+    let home = RemindersBoard.make(snapshot, today: "2026-12-02", filter: .list("home"))
+    #expect(home.empty == nil && home.heldBackNote != nil)
+    let other = RemindersBoard.make(snapshot, today: "2026-12-02", filter: .list("work"))
+    #expect(other.empty == .emptyList && other.heldBackNote == nil)
+    // A read counts them by list.
+    let store = MemoryTodoStore()
+    let marked = askID(20)
+    await store.seed([pulled("a", recording: marked, list: "home"), pulled("b", recording: marked), pulled("c", recording: askID(10))])
+    let marks = SwitchableMarks([marked])
+    let read = try await book(store, marks: marks).remindersSnapshot()
+    #expect(read.heldBack == 2 && read.heldBackByList == ["home": 1, TodoList.defaultID: 1])
+    // A stale read hides its suggestions by list too.
+    let stale = RemindersSnapshot(lists: lists, todos: [pulled("s", list: "home"), todoItem("mine", .accepted)]).withoutSuggestions
+    #expect(stale.heldBackByList == ["home": 1])
+}
+
+/// S2/S4/S7: a badge read whose marks couldn't judge is no count, hidden and waiting to read again, never a real
+/// zero; a count read under the current marks shows.
+@Test func aBadgeReadThatCouldntJudgeWaitsForTheMarks() {
+    let waiting = RemindersSnapshot(lists: lists, todos: [], heldBack: 2, privacyKnown: false)
+    #expect(RemindersBoard.badgeRead(waiting) == .waitingForMarks)
+    #expect(RemindersBoard.badgeRead(RemindersSnapshot(lists: lists, todos: [pulled("s")])) == .count(1))
+    #expect(RemindersBoard.badgeRead(RemindersSnapshot(lists: lists, todos: [])) == .count(0))
+    var badge = RemindersRead<RemindersBadge>()
+    #expect(badge.badge(revision: 0) == 0 && !badge.waitsForMarks)
+    badge.loaded(.waitingForMarks, token: badge.beginRead(), revision: 1)
+    #expect(badge.badge(revision: 1) == 0 && badge.waitsForMarks)
+    badge.loaded(.count(3), token: badge.beginRead(), revision: 1)
+    #expect(badge.badge(revision: 1) == 3 && !badge.waitsForMarks)
+    #expect(badge.badge(revision: 2) == 0)
+}
+
+/// S1/S3/S5/S6: rows read while the marks couldn't judge say they wait for the marks, so the sheet reads them again
+/// when the archive opens or changes; rows read once the marks can judge don't.
+@Test func sourceRowsReadBeforeTheMarksCouldJudgeWaitForThem() {
+    let source = todoPassage(3, "Call the bank.").source(quote: "Call the bank")
+    var sources = RemindersRead<[RemindersSourceRow]>()
+    #expect(!sources.waitsForMarks)
+    sources.loaded([RemindersSourceRow(TodoSourceListing(source: source, content: .timeOnly), privacyKnown: false)],
+                   token: sources.beginRead(), revision: 1)
+    #expect(sources.waitsForMarks)
+    sources.loaded([RemindersSourceRow(TodoSourceListing(source: source, content: .quote("Call the bank")))], token: sources.beginRead(), revision: 1)
+    #expect(!sources.waitsForMarks)
+    sources.loaded([RemindersSourceRow(TodoSourceListing(source: source, content: .timeOnly))], token: sources.beginRead(), revision: 1)
+    #expect(!sources.waitsForMarks)
+}
+
+/// S8: the owner can close an action's failure line; a read's problem stays until a read succeeds.
+@Test func anActionsFailureLineCanBeDismissed() {
+    var problems = RemindersProblems()
+    problems.readFailed(RemindersWording.couldNotRead)
+    problems.actionFailed(RemindersWording.couldNotSave)
+    #expect(problems.shown == RemindersWording.couldNotSave)
+    problems.dismissAction()
+    #expect(problems.action == nil && problems.shown == RemindersWording.couldNotRead)
 }

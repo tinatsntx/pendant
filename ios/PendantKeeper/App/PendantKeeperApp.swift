@@ -48,8 +48,10 @@ private struct KeeperRootView: View {
         }
         // The Reminders badge, read in the foreground once the library is open (never while the archive opens at
         // launch), after a to-do changes here or in a charging run, and as soon as a Private mark is asked for.
+        // While the last badge read's marks couldn't judge, also when the archive opens or changes (S2).
         .task(id: BadgeReload(revision: reminders.revision, privacy: aiState.privacyRevision,
-                              active: scenePhase == .active, libraryOpen: automation.media != nil)) {
+                              active: scenePhase == .active, libraryOpen: automation.media != nil,
+                              archive: reminders.badgeWaitsForMarks ? automation.media?.refreshID ?? -1 : nil)) {
             guard scenePhase == .active, automation.media != nil else { return }
             await reminders.refreshBadge()
         }
@@ -98,6 +100,7 @@ private struct KeeperRootView: View {
         let privacy: Int
         let active: Bool
         let libraryOpen: Bool
+        let archive: Int?
     }
 
     @ViewBuilder private func tabContent(_ tab: KeeperTab) -> some View {
