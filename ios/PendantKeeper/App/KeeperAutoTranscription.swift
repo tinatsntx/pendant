@@ -17,6 +17,37 @@ enum KeeperChargingRun {
     }
 }
 
+/// When a charging run should start. While the only transcription work waits on a temporarily
+/// unavailable recognizer, the queue names a later start, so the retry is spaced instead of looping
+/// (#36). Otherwise the system picks the time.
+@MainActor
+final class KeeperChargingStart {
+    private var start: Date?
+
+    /// Records the queue's next charging run from `next`, and whether a run is needed at all.
+    func needsCharging(_ next: () async throws -> Date?) async throws -> Bool {
+        // A check that fails leaves no start, so a retry request never carries an older spaced start.
+        start = nil
+        start = try await next()
+        return start != nil
+    }
+
+    /// The earliest start for the request the latest check led to, while it is still in the future.
+    func earliest(now: Date = Date()) -> Date? {
+        start.flatMap { $0 > now ? $0 : nil }
+    }
+
+    /// Whether a charging request asking to start at `earliest` (nil: whenever the system allows) is
+    /// submitted while another may already be queued with `queuedEarliest`. Submitting the same
+    /// identifier replaces the queued request, so a spaced retry gives way to one that may start sooner,
+    /// such as new work an engine can serve now. A request that may start at any time is kept.
+    static func submits(queued: Bool, queuedEarliest: Date?, earliest: Date?) -> Bool {
+        guard queued else { return true }
+        guard let queuedEarliest else { return false }
+        return earliest.map { $0 < queuedEarliest } ?? true
+    }
+}
+
 /// The scan automatic transcription works from: always its own, exactly as on `main`.
 @MainActor
 enum KeeperTranscriptionScan {
@@ -78,14 +109,15 @@ final class KeeperAutoTranscription {
     private let media: KeeperMedia
     private let store: TranscriptStore
     private let queue: AutoTranscriptionQueue
-    private let requestCharging: @MainActor () throws -> Void
+    private let requestCharging: @MainActor (_ earliest: Date?) throws -> Void
     private var running = false
+    private let chargingStart = KeeperChargingStart()
 
-    init(media: KeeperMedia, requestCharging: @escaping @MainActor () throws -> Void) throws {
+    init(media: KeeperMedia, requestCharging: @escaping @MainActor (_ earliest: Date?) throws -> Void) throws {
         let store = try media.openTranscriptStore()
         self.media = media
         self.store = store
-        self.queue = OnDeviceTranscriber.automaticQueue(store: store)
+        self.queue = OnDeviceTranscriber.automaticQueue(store: store) { TranscriptionLanguageSettings.shared.transcriptionLocale(for: $0) }
         self.requestCharging = requestCharging
     }
 
@@ -94,7 +126,16 @@ final class KeeperAutoTranscription {
         let queue = queue
         try await KeeperTranscriptionScan.schedule(scan: { try await refresh() },
                                                    refreshQueue: { try await queue.refresh($0.recordings.map(Self.input)) },
-                                                   needsCharging: { try await queue.needsCharging() }, request: requestCharging)
+                                                   needsCharging: { try await needsCharging() }, request: { try requestChargingRun() })
+    }
+
+    private func needsCharging() async throws -> Bool {
+        let queue = queue
+        return try await chargingStart.needsCharging { try await queue.nextChargingRun() }
+    }
+
+    private func requestChargingRun() throws {
+        try requestCharging(chargingStart.earliest())
     }
 
     /// Cancel the enclosing task from the BGProcessingTask expiration handler.
@@ -107,7 +148,7 @@ final class KeeperAutoTranscription {
             try await withTranscriptionDeadline(deadline) {
                 try await self.process(deadline: deadline, expiration: expiration)
             }
-        }, needsCharging: { try await queue.needsCharging() }, request: requestCharging)
+        }, needsCharging: { try await needsCharging() }, request: { try requestChargingRun() })
     }
 
     private func process(deadline: Date, expiration: ChargingExpiration) async throws {

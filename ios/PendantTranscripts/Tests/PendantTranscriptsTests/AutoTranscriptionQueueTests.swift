@@ -191,6 +191,116 @@ private let wave: @Sendable (String) async throws -> URL = { _ in URL(fileURLWit
     #expect(try await second.pending(in: [grown]).count == 1)
 }
 
+private actor LanguageGate {
+    var blocked: [String: String]
+    var exports: [String] = []
+    init(_ blocked: [String: String]) { self.blocked = blocked }
+    func reasons(for ids: [String]) -> [String: String] { blocked.filter { ids.contains($0.key) } }
+    func unblock() { blocked = [:] }
+    func exported(_ id: String) -> URL {
+        exports.append(id)
+        return URL(fileURLWithPath: "/synthetic.wav")
+    }
+}
+
+@Test func aRecordingWhoseLanguageHasNoEngineIsSkippedBeforeExportWithoutUsingAnAttempt() async throws {
+    let root = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let store = try TranscriptStore(directory: root)
+    let speech = QueueSpeech()
+    let gate = LanguageGate(["spanish": "No on-device Spanish speech engine is installed (es_US)."])
+    let queue = AutoTranscriptionQueue(store: store, transcriber: speech,
+                                       blockedRecordings: { await gate.reasons(for: $0) })
+    let reason = "No on-device Spanish speech engine is installed (es_US)."
+    let work = [recording("spanish", 1), recording("english", 2)]
+    // The English recording after the blocked Spanish one is still transcribed in the same run.
+    try await queue.run(work, deadline: .now + 30) { await gate.exported($0) }
+    var status = try await store.autoTranscriptionStatus()
+    #expect(status.engineUnavailableReason == nil)
+    #expect(status.lastFailure == "spanish: " + reason)
+    #expect(status.queuedCount == 1)
+    // Only the blocked recording is left, so later runs end early; more runs than the attempt limit,
+    // and the recording is never charged or exported.
+    for _ in 1...3 {
+        try await queue.run(work, deadline: .now + 30) { await gate.exported($0) }
+        status = try await store.autoTranscriptionStatus()
+        #expect(status.engineUnavailableReason == reason)
+        #expect(status.queuedCount == 1)
+        #expect(status.attempts?["spanish"] == nil)
+    }
+    #expect(await gate.exports == ["english"])
+    #expect(await speech.calls == ["english"])
+    #expect(try await queue.pending(in: work).map(\.id) == ["spanish"])
+
+    await gate.unblock()
+    try await queue.run(work, deadline: .now + 30) { await gate.exported($0) }
+    #expect(await gate.exports == ["english", "spanish"])
+    #expect(try await queue.pending(in: work).isEmpty)
+    #expect(try await store.autoTranscriptionStatus().lastFailure == nil)
+}
+
+@Test func whenNoPendingRecordingCanBeServedTheRunEndsWithEveryDistinctReason() async throws {
+    let root = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let store = try TranscriptStore(directory: root)
+    let gate = LanguageGate(["a": "No Spanish engine.", "b": "No English engine.", "c": "No Spanish engine."])
+    let queue = AutoTranscriptionQueue(store: store, transcriber: QueueSpeech(),
+                                       blockedRecordings: { await gate.reasons(for: $0) })
+    try await queue.run([recording("a", 1), recording("b", 2), recording("c", 3)], deadline: .now + 30) { id in
+        Issue.record("Blocked recording \(id) was exported")
+        return await gate.exported(id)
+    }
+    let status = try await store.autoTranscriptionStatus()
+    #expect(status.engineUnavailableReason == "No Spanish engine. No English engine.")
+    #expect(status.queuedCount == 3)
+    #expect(status.attempts == nil)
+}
+
+@Test func aQueueHeldOnlyByBlockedRecordingsAsksForNoChargingWake() async throws {
+    let root = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let gate = LanguageGate(["spanish": "No Spanish engine."])
+    let queue = AutoTranscriptionQueue(store: try TranscriptStore(directory: root), transcriber: QueueSpeech(),
+                                       blockedRecordings: { await gate.reasons(for: $0) })
+    let spanish = [recording("spanish", 1)]
+    #expect(try await queue.refresh(spanish) == 1)
+    #expect(try await !queue.needsCharging())
+    try await queue.run(spanish, deadline: .now + 30) { await gate.exported($0) }
+    #expect(try await !queue.needsCharging())
+    #expect(await gate.exports.isEmpty)
+
+    // A relaunched process has not checked engines yet, so it asks for one wake to find out.
+    let relaunched = AutoTranscriptionQueue(store: try TranscriptStore(directory: root), transcriber: QueueSpeech(),
+                                            blockedRecordings: { await gate.reasons(for: $0) })
+    #expect(try await relaunched.needsCharging())
+    #expect(try await relaunched.refresh(spanish) == 1)
+    #expect(try await !relaunched.needsCharging())
+
+    // New servable work, or the blocked language becoming available, asks again on the next refresh.
+    #expect(try await queue.refresh(spanish + [recording("english", 2)]) == 2)
+    #expect(try await queue.needsCharging())
+    #expect(try await queue.refresh(spanish) == 1)
+    #expect(try await !queue.needsCharging())
+    await gate.unblock()
+    #expect(try await queue.refresh(spanish) == 1)
+    #expect(try await queue.needsCharging())
+}
+
+@Test func automaticLanguageChecksRunOncePerDistinctLanguage() async throws {
+    let spanish = TranscriptionLocale(locale: Locale(identifier: "es_US"), allowsEnglishFallback: false)
+    let english = TranscriptionLocale(locale: Locale(identifier: "en_US"), allowsEnglishFallback: false)
+    var checks: [TranscriptionLocale] = []
+    // English is available (a nil reason); repeating it locks in that nil results are remembered too.
+    let blocked = try await OnDeviceTranscriber.blockedRecordings(
+        ["one", "two", "three", "four"], language: { $0 == "two" || $0 == "four" ? english : spanish }
+    ) { request in
+        checks.append(request)
+        return request == spanish ? "No Spanish engine." : nil
+    }
+    #expect(blocked == ["one": "No Spanish engine.", "three": "No Spanish engine."])
+    #expect(checks == [spanish, english])
+}
+
 @Test func minimumDurationSkipsShortClipsWithoutBlockingLongerRecordings() async throws {
     let root = try temporaryDirectory()
     defer { try? FileManager.default.removeItem(at: root) }
@@ -207,4 +317,379 @@ private let wave: @Sendable (String) async throws -> URL = { _ in URL(fileURLWit
     #expect(try await queue.refresh(clips) == 2)
     try await queue.run(clips, deadline: Date().addingTimeInterval(30), exportWAV: wave)
     #expect(await speech.calls == ["exact", "long"])
+}
+
+@Test func minimumDurationAlsoAppliesWithPerRecordingLanguageChecks() async throws {
+    let root = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let gate = LanguageGate(["spanish": "No Spanish engine."])
+    let queue = AutoTranscriptionQueue(store: try TranscriptStore(directory: root), transcriber: QueueSpeech(),
+                                       minimumDuration: { 3.0 }, blockedRecordings: { await gate.reasons(for: $0) })
+    let clips = [recording("tiny", 1, 1.4), recording("spanish", 2, 5), recording("english", 3, 5)]
+    #expect(try await queue.pending(in: clips).map(\.id) == ["spanish", "english"])
+    try await queue.run(clips, deadline: .now + 30) { await gate.exported($0) }
+    #expect(await gate.exports == ["english"])
+}
+
+/// Availability whose next check can be held mid-call. The result is taken when the check starts,
+/// so a held check returns what it saw then, like a slow engine query racing a language change.
+private actor HeldAvailability {
+    private var blocked: [String: String]
+    private var holdNext = false
+    private var held: CheckedContinuation<Void, Never>?
+    private var heldSignal: CheckedContinuation<Void, Never>?
+    init(_ blocked: [String: String]) { self.blocked = blocked }
+    func holdNextCheck() { holdNext = true }
+    func unblock() { blocked = [:] }
+    func reasons(for ids: [String]) async -> [String: String] {
+        let result = blocked.filter { ids.contains($0.key) }
+        if holdNext {
+            holdNext = false
+            heldSignal?.resume()
+            heldSignal = nil
+            await withCheckedContinuation { held = $0 }
+        }
+        return result
+    }
+    func waitUntilHeld() async {
+        if held != nil { return }
+        await withCheckedContinuation { heldSignal = $0 }
+    }
+    func release() {
+        held?.resume()
+        held = nil
+    }
+}
+
+/// Review round 3, bug 1: a deadline that interrupts servable work must leave the queue asking for a wake.
+@Test func interruptedRunKeepsAServableBacklogAskingForChargingWakes() async throws {
+    let root = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let gate = LanguageGate(["spanish": "No Spanish engine."])
+    let speech = QueueSpeech()
+    await speech.delay("english")
+    let queue = AutoTranscriptionQueue(store: try TranscriptStore(directory: root), transcriber: speech,
+                                       blockedRecordings: { await gate.reasons(for: $0) })
+    let spanish = recording("spanish", 1)
+    #expect(try await queue.refresh([spanish]) == 1)
+    #expect(try await !queue.needsCharging())
+    // English arrives while locked (no refresh), and a charging wake is cut off mid-transcription.
+    await #expect(throws: TranscriptionWorkError.deadlineReached) {
+        try await queue.run([spanish, recording("english", 2)], deadline: .now + 1) { await gate.exported($0) }
+    }
+    #expect(await speech.calls == ["english"])
+    #expect(await queue.servableCount == 1)
+    #expect(try await queue.needsCharging())
+}
+
+/// Review round 3, bug 2A: a refresh suspended in its engine check while a run finishes must not
+/// overwrite the run's newer servable count when it resumes.
+@Test func aRefreshThatResumesAfterARunKeepsTheRunsServableCount() async throws {
+    let root = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let gate = HeldAvailability(["spanish": "No Spanish engine."])
+    await gate.holdNextCheck()
+    let store = try TranscriptStore(directory: root)
+    let queue = AutoTranscriptionQueue(store: store, transcriber: QueueSpeech(),
+                                       blockedRecordings: { await gate.reasons(for: $0) })
+    let work = [recording("spanish", 1), recording("english", 2)]
+    let refreshing = Task { try await queue.refresh(work) }
+    await gate.waitUntilHeld()
+    try await queue.run(work, deadline: .now + 30, exportWAV: wave)
+    #expect(await queue.servableCount == 0)
+    await gate.release()
+    _ = try? await refreshing.value
+    #expect(await queue.servableCount == 0)
+    #expect(try await store.autoTranscriptionStatus().queuedCount == 1)
+}
+
+/// Review round 3, bug 2B: a cancelled older refresh that resumes after a newer one must not
+/// overwrite the newer servable count.
+@Test func aCancelledOlderRefreshNeverOverwritesANewerOne() async throws {
+    let root = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let gate = HeldAvailability(["spanish": "No Spanish engine."])
+    await gate.holdNextCheck()
+    let queue = AutoTranscriptionQueue(store: try TranscriptStore(directory: root), transcriber: QueueSpeech(),
+                                       blockedRecordings: { await gate.reasons(for: $0) })
+    let spanish = [recording("spanish", 1)]
+    let older = Task { try await queue.refresh(spanish) }
+    await gate.waitUntilHeld()
+    // The owner installs Spanish; a newer refresh sees it as servable.
+    await gate.unblock()
+    #expect(try await queue.refresh(spanish) == 1)
+    #expect(await queue.servableCount == 1)
+    older.cancel()
+    await gate.release()
+    _ = try? await older.value
+    #expect(await queue.servableCount == 1)
+    #expect(try await queue.needsCharging())
+}
+
+/// Review round 3, bug 2: a check cancelled while it waits on an engine query stops instead of returning.
+@Test func blockedRecordingsStopsWhenCancelledDuringACheck() async throws {
+    let check = Task {
+        try await OnDeviceTranscriber.blockedRecordings(
+            ["one"], language: { _ in TranscriptionLocale(locale: Locale(identifier: "es_US"), allowsEnglishFallback: false) }
+        ) { _ in
+            withUnsafeCurrentTask { $0?.cancel() }
+            return "No Spanish engine."
+        }
+    }
+    await #expect(throws: CancellationError.self) { try await check.value }
+}
+
+/// Fails every store status write after the first `allowed` ones with ENOSPC, like a disk that fills mid-run.
+private final class FullAfterWrites: @unchecked Sendable {
+    private let lock = NSLock()
+    private var remaining: Int
+    init(allowed: Int) { remaining = allowed }
+    func check(_ step: String) throws {
+        guard step == "status.write" else { return }
+        let full = lock.withLock {
+            remaining -= 1
+            return remaining < 0
+        }
+        if full { throw POSIXError(.ENOSPC) }
+    }
+}
+
+/// Merge with #43: the servable count is tracked before each status write, so a write that hits a full
+/// disk leaves it accurate. Wakes stop while the store waits for space, and once space returns they follow
+/// the work an engine can actually serve.
+@Test func aFullDiskStatusWriteStillLeavesAnAccurateServableCount() async throws {
+    let root = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let store = try TranscriptStore(directory: root)
+    let space = await stubbedSpace(store, 64 << 20)
+    let gate = LanguageGate(["spanish": "No Spanish engine."])
+    let queue = AutoTranscriptionQueue(store: store, transcriber: QueueSpeech(),
+                                       blockedRecordings: { await gate.reasons(for: $0) })
+    let spanish = recording("spanish", 1)
+    #expect(try await queue.refresh([spanish]) == 1)
+    #expect(await queue.servableCount == 0)
+
+    // English arrives while locked. The run's first status write fits; the next, for the skipped
+    // Spanish recording, hits a full disk before English is exported.
+    let disk = FullAfterWrites(allowed: 1)
+    await store.setCheckpoint { try disk.check($0) }
+    await #expect(throws: POSIXError.self) {
+        try await queue.run([spanish, recording("english", 2)], deadline: .now + 30, exportWAV: wave)
+    }
+    #expect(await queue.servableCount == 1)
+    #expect(await store.isWaitingForSpace())
+    #expect(try await !queue.needsCharging())
+    space.value += TranscriptStore.retryGrowth
+    #expect(await !store.isWaitingForSpace())
+    #expect(try await store.autoTranscriptionStatus().queuedCount == 2)
+    #expect(try await queue.needsCharging())
+
+    // A refresh whose queued-count write hits a full disk still publishes the servable count it found:
+    // English was deleted, so only blocked Spanish is left and no wake is needed once space returns.
+    await #expect(throws: POSIXError.self) { try await queue.refresh([spanish]) }
+    #expect(await queue.servableCount == 0)
+    await store.setCheckpoint { _ in }
+    space.value += TranscriptStore.retryGrowth
+    #expect(await !store.isWaitingForSpace())
+    #expect(try await !queue.needsCharging())
+}
+
+/// A transcriber whose first call is held until released, like a long English recording still
+/// transcribing while the owner changes something in Settings. Later calls return at once.
+private actor HeldSpeech: Transcriber {
+    private var holdNext = true
+    private var held: CheckedContinuation<Void, Never>?
+    private var startedSignal: CheckedContinuation<Void, Never>?
+    private(set) var calls: [String] = []
+    func transcribe(audioURL: URL, recordingID: String, recordingStart: Date,
+                    progress: @escaping @Sendable (Double) -> Void) async throws -> TranscriptionResult {
+        calls.append(recordingID)
+        if holdNext {
+            holdNext = false
+            startedSignal?.resume()
+            startedSignal = nil
+            await withCheckedContinuation { held = $0 }
+        }
+        return .transcribed(Transcript(recordingID: recordingID, recordingStart: recordingStart,
+                                       segments: [.init(startOffset: 0, endOffset: 1, text: "Synthetic held words.")],
+                                       engine: .speechRecognizer, localeIdentifier: "en_US"))
+    }
+    func waitUntilStarted() async {
+        if held != nil { return }
+        await withCheckedContinuation { startedSignal = $0 }
+    }
+    func release() {
+        held?.resume()
+        held = nil
+    }
+}
+
+/// Codex review on ea5f0d7: a language that becomes available while a run is transcribing (Spanish
+/// installed in Settings while English transcribes) must leave its recordings asking for a charging
+/// wake when the run ends, not stalled until some later refresh.
+@Test func aLanguageInstalledDuringARunStillAsksForAChargingWake() async throws {
+    let root = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let store = try TranscriptStore(directory: root)
+    let gate = LanguageGate(["spanish": "No Spanish engine."])
+    let speech = HeldSpeech()
+    let queue = AutoTranscriptionQueue(store: store, transcriber: speech,
+                                       blockedRecordings: { await gate.reasons(for: $0) })
+    let work = [recording("spanish", 1), recording("english", 2)]
+    let running = Task { try await queue.run(work, deadline: .now + 30, exportWAV: wave) }
+    await speech.waitUntilStarted()
+    // The owner installs Spanish mid-run, and the host refreshes.
+    await gate.unblock()
+    #expect(try await queue.refresh(work) == 2)
+    await speech.release()
+    try await running.value
+    #expect(await speech.calls == ["english"])
+    #expect(try await store.autoTranscriptionStatus().queuedCount == 1)
+    // Summarize the English day so only the transcription queue can ask for a wake.
+    for day in try await store.daysNeedingSummary() {
+        try #require(try await store.saveSummary(DailySummary(engine: .extractive, text: "Synthetic summary."),
+                                                 for: store.transcriptDay(day)))
+    }
+    #expect(try await store.daysNeedingSummary().isEmpty)
+    #expect(try await queue.needsCharging())
+    // The wake's run serves Spanish.
+    try await queue.run(work, deadline: .now + 30, exportWAV: wave)
+    #expect(await speech.calls == ["english", "spanish"])
+    #expect(try await queue.pending(in: work).isEmpty)
+}
+
+/// Engine issues per recording, like the per-language checks Keeper makes before any export.
+private actor EngineIssues {
+    var issues: [String: RecordingEngineIssue]
+    var exports: [String] = []
+    init(_ issues: [String: RecordingEngineIssue]) { self.issues = issues }
+    func issues(for ids: [String]) -> [String: RecordingEngineIssue] { issues.filter { ids.contains($0.key) } }
+    func clear() { issues = [:] }
+    func exported(_ id: String) -> URL {
+        exports.append(id)
+        return URL(fileURLWithPath: "/synthetic.wav")
+    }
+}
+
+private let busySpanish = RecordingEngineIssue(
+    reason: "On-device Spanish speech recognition (es_US) is temporarily unavailable. Try again later.", retryLater: true)
+private let missingSpanish = RecordingEngineIssue(
+    reason: "No on-device Spanish speech engine is installed (es_US).", retryLater: false)
+
+/// Codex review on 266f65b: an installed recognizer that briefly reports itself unavailable is not a
+/// missing model. Its recordings keep asking for charging wakes so an unattended queue retries, and a
+/// run that can only meet that recognizer ends without exporting or using an attempt.
+@Test func aTemporarilyUnavailableRecognizerStillAsksForAChargingWake() async throws {
+    let root = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let store = try TranscriptStore(directory: root)
+    let engines = EngineIssues(["spanish": busySpanish])
+    let speech = QueueSpeech()
+    let queue = AutoTranscriptionQueue(store: store, transcriber: speech, engineIssues: { await engines.issues(for: $0) })
+    let spanish = [recording("spanish", 1)]
+    #expect(try await queue.refresh(spanish) == 1)
+    #expect(try await queue.needsCharging())
+
+    try await queue.run(spanish, deadline: .now + 30) { await engines.exported($0) }
+    let status = try await store.autoTranscriptionStatus()
+    #expect(status.attempts == nil)
+    #expect(status.queuedCount == 1)
+    #expect(status.engineUnavailableReason == busySpanish.reason)
+    #expect(await engines.exports.isEmpty)
+    #expect(await speech.calls.isEmpty)
+    #expect(try await queue.needsCharging())
+
+    // Once the recognizer is ready again, the next run transcribes it.
+    await engines.clear()
+    try await queue.run(spanish, deadline: .now + 30) { await engines.exported($0) }
+    #expect(await engines.exports == ["spanish"])
+    #expect(try await queue.pending(in: spanish).isEmpty)
+}
+
+/// The control for the case above: a missing model needs the owner, so it still asks for no wake.
+@Test func aMissingModelStillAsksForNoChargingWake() async throws {
+    let root = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let engines = EngineIssues(["spanish": missingSpanish])
+    let queue = AutoTranscriptionQueue(store: try TranscriptStore(directory: root), transcriber: QueueSpeech(),
+                                       engineIssues: { await engines.issues(for: $0) })
+    let spanish = [recording("spanish", 1)]
+    #expect(try await queue.refresh(spanish) == 1)
+    #expect(try await !queue.needsCharging())
+    try await queue.run(spanish, deadline: .now + 30) { await engines.exported($0) }
+    #expect(try await !queue.needsCharging())
+    #expect(await engines.exports.isEmpty)
+}
+
+/// No #36 wake loop: while the only servable work waits on a busy recognizer, the next charging run
+/// starts no sooner than `temporaryRetryDelay`. Work an engine can serve now, or a daily note, asks for
+/// a run as soon as the system allows; work that needs the owner asks for none.
+@Test func aBacklogWaitingOnlyOnABusyRecognizerSpacesItsChargingWakes() async throws {
+    let root = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let store = try TranscriptStore(directory: root)
+    let engines = EngineIssues(["spanish": busySpanish, "missing": missingSpanish])
+    let queue = AutoTranscriptionQueue(store: store, transcriber: QueueSpeech(), engineIssues: { await engines.issues(for: $0) })
+    let spanish = recording("spanish", 1)
+    let missing = recording("missing", 2)
+    #expect(try await queue.nextChargingRun() == nil)
+    #expect(try await queue.refresh([missing]) == 1)
+    #expect(try await queue.nextChargingRun() == nil)
+
+    let before = Date()
+    try await queue.run([spanish, missing], deadline: .now + 30) { await engines.exported($0) }
+    let retry = try #require(try await queue.nextChargingRun())
+    #expect(retry >= before.addingTimeInterval(AutoTranscriptionQueue.temporaryRetryDelay))
+    #expect(retry <= Date().addingTimeInterval(AutoTranscriptionQueue.temporaryRetryDelay))
+    #expect(try await store.autoTranscriptionStatus().attempts == nil)
+    #expect(await engines.exports.isEmpty)
+    // A run in that window still ends at once without an attempt, and keeps the spacing.
+    try await queue.run([spanish, missing], deadline: .now + 30) { await engines.exported($0) }
+    #expect(try await queue.nextChargingRun()! > Date().addingTimeInterval(AutoTranscriptionQueue.temporaryRetryDelay - 60))
+    #expect(try await store.autoTranscriptionStatus().attempts == nil)
+
+    // A recording an engine can serve now asks for a run without waiting.
+    #expect(try await queue.refresh([spanish, missing, recording("english", 3)]) == 3)
+    #expect(try await queue.nextChargingRun() == .distantPast)
+    try await queue.run([spanish, missing, recording("english", 3)], deadline: .now + 30) { await engines.exported($0) }
+    #expect(await engines.exports == ["english"])
+    // English left a day needing its note, which needs no recognizer.
+    #expect(try await !store.daysNeedingSummary().isEmpty)
+    #expect(try await queue.nextChargingRun() == .distantPast)
+}
+
+/// Engine checks that answer from a script, one entry per call; a nil entry throws, like a check cut
+/// off by the charging deadline.
+private actor ScriptedEngines {
+    struct CheckFailed: Error {}
+    private var script: [[String: RecordingEngineIssue]?]
+    init(_ script: [[String: RecordingEngineIssue]?]) { self.script = script }
+    func issues(for ids: [String]) throws -> [String: RecordingEngineIssue] {
+        guard !script.isEmpty, let next = script.removeFirst() else { throw CheckFailed() }
+        return next.filter { ids.contains($0.key) }
+    }
+}
+
+/// Round 4, item 1: when the refresh a run replays at its end fails before publishing, the count the run
+/// published from its older engine check must not stop wakes for a language installed mid-run.
+@Test func aFailedEndOfRunRefreshStillAsksForAChargingWake() async throws {
+    let root = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let store = try TranscriptStore(directory: root)
+    // The run's own check: Spanish missing. The refresh mid-run: installed. The end-of-run refresh: fails.
+    let engines = ScriptedEngines([["spanish": missingSpanish], [:], nil])
+    let speech = HeldSpeech()
+    let queue = AutoTranscriptionQueue(store: store, transcriber: speech, engineIssues: { try await engines.issues(for: $0) })
+    let work = [recording("spanish", 1), recording("english", 2)]
+    let running = Task { try await queue.run(work, deadline: .now + 30, exportWAV: wave) }
+    await speech.waitUntilStarted()
+    #expect(try await queue.refresh(work) == 2)
+    await speech.release()
+    await #expect(throws: ScriptedEngines.CheckFailed.self) { try await running.value }
+    #expect(try await store.autoTranscriptionStatus().queuedCount == 1)
+    for day in try await store.daysNeedingSummary() {
+        try #require(try await store.saveSummary(DailySummary(engine: .extractive, text: "Synthetic summary."),
+                                                 for: store.transcriptDay(day)))
+    }
+    #expect(try await queue.needsCharging())
 }

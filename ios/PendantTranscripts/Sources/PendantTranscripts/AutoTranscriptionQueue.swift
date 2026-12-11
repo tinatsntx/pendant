@@ -47,6 +47,20 @@ public struct AutoTranscriptionStatus: Codable, Equatable, Sendable {
 
 public enum TranscriptionWorkError: Error { case deadlineReached, alreadyRunning }
 
+/// Why no installed engine can transcribe a recording right now.
+public struct RecordingEngineIssue: Sendable, Equatable {
+    public let reason: String
+    /// True when an installed engine reports itself unavailable for now, so a later charging run may
+    /// succeed without the owner doing anything. False when the owner must act (install a model, add a
+    /// dictation language, or allow speech recognition).
+    public let retryLater: Bool
+
+    public init(reason: String, retryLater: Bool) {
+        self.reason = reason
+        self.retryLater = retryLater
+    }
+}
+
 /// Cancel active export, recognition or summary work when the budget expires. The task
 /// group joins its children, including any synchronous atomic commit already in progress.
 public func withTranscriptionDeadline<T: Sendable>(
@@ -69,19 +83,63 @@ public func withTranscriptionDeadline<T: Sendable>(
 public actor AutoTranscriptionQueue {
     public static let minimumDurationKey = "keeper.transcription.minimumDurationSeconds"
     private static let attemptLimit = 3
+    /// While the only servable work waits on an installed recognizer that is temporarily unavailable,
+    /// the next charging run starts no sooner than this, so an unattended queue retries without a
+    /// wake loop (#36).
+    public static let temporaryRetryDelay: TimeInterval = 30 * 60
     private let store: TranscriptStore
     private let transcriber: any Transcriber
     private let minimumDuration: @Sendable () -> TimeInterval
-    private let unavailableReason: @Sendable () async throws -> String?
+    private let engineIssues: @Sendable ([String]) async throws -> [String: RecordingEngineIssue]
     private var running = false
+    /// Pending recordings an installed engine can serve, now or after a temporary outage, from this
+    /// process's latest refresh or run. Until known, `needsCharging` counts the whole queue. A queue
+    /// held only by recordings whose engine needs the owner (such as an uninstalled language) asks
+    /// for no charging wake; the host refreshes again when a sync commits, the archive unlocks, or
+    /// the owner changes the language or installs a model.
+    private(set) var servableCount: Int?
+    /// Set when every servable recording waits on a temporarily unavailable recognizer: the earliest
+    /// time the next charging run should start.
+    private var temporaryRetryAt: Date?
+    /// Bumped by every refresh and run. A refresh writes its counts only if no newer refresh or run
+    /// started while it waited on engine checks, and never while a run owns the counts.
+    private var countEpoch = 0
+    /// The newest recordings a refresh was asked about while a run owned the counts. The run's engine
+    /// snapshot predates that request (an engine may have been installed since), so the run refreshes
+    /// again with them when it ends.
+    private var refreshAfterRun: [TranscriptionRecording]?
 
     public init(store: TranscriptStore, transcriber: any Transcriber,
                 minimumDuration: @escaping @Sendable () -> TimeInterval = { 0 },
                 unavailableReason: @escaping @Sendable () async throws -> String?) {
+        self.init(store: store, transcriber: transcriber, minimumDuration: minimumDuration, blockedRecordings: { ids in
+            guard let reason = try await unavailableReason() else { return [:] }
+            return Dictionary(ids.map { ($0, reason) }, uniquingKeysWith: { first, _ in first })
+        })
+    }
+
+    /// Every blocked recording needs the owner to act, as with `engineIssues` whose `retryLater` is false.
+    public init(store: TranscriptStore, transcriber: any Transcriber,
+                minimumDuration: @escaping @Sendable () -> TimeInterval = { 0 },
+                blockedRecordings: @escaping @Sendable ([String]) async throws -> [String: String]) {
+        self.init(store: store, transcriber: transcriber, minimumDuration: minimumDuration, engineIssues: { ids in
+            try await blockedRecordings(ids).mapValues { RecordingEngineIssue(reason: $0, retryLater: false) }
+        })
+    }
+
+    /// `engineIssues` receives the pending IDs before any export and returns an issue for each one no
+    /// installed engine can transcribe now (for example, its own language's model is missing). Such a
+    /// recording is skipped without exporting or using an attempt and stays queued; the run ends early
+    /// with `engineUnavailableReason` only when every pending recording has an issue. A recording whose
+    /// issue is `retryLater` still asks for charging wakes, spaced by `temporaryRetryDelay` while it
+    /// is all the servable work; one that needs the owner asks for none.
+    public init(store: TranscriptStore, transcriber: any Transcriber,
+                minimumDuration: @escaping @Sendable () -> TimeInterval = { 0 },
+                engineIssues: @escaping @Sendable ([String]) async throws -> [String: RecordingEngineIssue]) {
         self.store = store
         self.transcriber = transcriber
         self.minimumDuration = minimumDuration
-        self.unavailableReason = unavailableReason
+        self.engineIssues = engineIssues
     }
 
     /// Each entry describes one distinct recording in the same immutable index snapshot.
@@ -104,27 +162,83 @@ public actor AutoTranscriptionQueue {
     /// Refresh the displayed backlog after a sync, without starting recognition.
     @discardableResult
     public func refresh(_ recordings: [TranscriptionRecording]) async throws -> Int {
-        let count = try await pending(in: recordings).count
-        if !running { try await store.updateQueuedCount(count) }
-        return count
+        countEpoch += 1
+        let epoch = countEpoch
+        if running { refreshAfterRun = recordings }
+        let work = try await pending(in: recordings)
+        let servable = try await servable(work)
+        try Task.checkCancellation()
+        // A newer refresh or run has fresher counts; this one's snapshot is stale.
+        guard epoch == countEpoch, !running else { return work.count }
+        publish(servable: servable.servable, ready: servable.ready)
+        try await store.updateQueuedCount(work.count)
+        return work.count
     }
 
     public func needsCharging() async throws -> Bool {
+        try await nextChargingRun() != nil
+    }
+
+    /// When the next charging run should start: nil for no wake, `.distantPast` for as soon as the system
+    /// allows, or a later time while the only work waits on a temporarily unavailable recognizer.
+    public func nextChargingRun() async throws -> Date? {
         // After a write really failed because the disk was full, a charging run can't make progress, so
         // it asks for no wake until free space grows (#36). A rebuild that merely doesn't fit doesn't
         // count: saves on the index in place may still fit, so queued work still asks for a wake.
-        if await store.isWaitingForSpace() { return false }
-        if try await store.autoTranscriptionStatus().queuedCount > 0 { return true }
-        return try await !store.daysNeedingSummary().isEmpty
+        if await store.isWaitingForSpace() { return nil }
+        // Queued work asks for a wake only while an installed engine can serve some of it.
+        var start: Date?
+        if try await store.autoTranscriptionStatus().queuedCount > 0, servableCount.map({ $0 > 0 }) ?? true {
+            guard let later = temporaryRetryAt, later > Date() else { return .distantPast }
+            start = later
+        }
+        // Daily notes need no recognizer, so they never wait.
+        return try await store.daysNeedingSummary().isEmpty ? start : .distantPast
+    }
+
+    /// Recordings an engine can serve now or after a temporary outage, and those it can serve now.
+    private func servable(_ work: [TranscriptionRecording]) async throws -> (servable: Int, ready: Int) {
+        guard !work.isEmpty else { return (0, 0) }
+        let issues = try await engineIssues(work.map(\.id))
+        let ready = work.filter { issues[$0.id] == nil }.count
+        return (ready + work.filter { issues[$0.id]?.retryLater == true }.count, ready)
+    }
+
+    private func publish(servable: Int, ready: Int) {
+        servableCount = servable
+        temporaryRetryAt = servable > 0 && ready == 0 ? Date().addingTimeInterval(Self.temporaryRetryDelay) : nil
     }
 
     public func run(_ recordings: [TranscriptionRecording], deadline: Date,
                     exportWAV: @escaping @Sendable (String) async throws -> URL) async throws {
         guard !running else { throw TranscriptionWorkError.alreadyRunning }
         running = true
-        defer { running = false }
-        try await withTranscriptionDeadline(deadline) {
-            try await self.process(recordings, exportWAV: exportWAV)
+        // Refreshes that started before this run are older than its engine checks and never publish.
+        countEpoch += 1
+        refreshAfterRun = nil
+        do {
+            try await withTranscriptionDeadline(deadline) {
+                try await self.process(recordings, exportWAV: exportWAV)
+            }
+        } catch {
+            running = false
+            if let latest = refreshAfterRun {
+                refreshAfterRun = nil
+                // Unknown, so wakes count the whole queue, unless the refresh below can still run.
+                servableCount = nil
+                temporaryRetryAt = nil
+                _ = try? await refresh(latest)
+            }
+            throw error
+        }
+        running = false
+        if let latest = refreshAfterRun {
+            refreshAfterRun = nil
+            // The run's count predates that refresh. Unknown, so wakes count the whole queue, unless the
+            // refresh below publishes (it may be cancelled or fail first).
+            servableCount = nil
+            temporaryRetryAt = nil
+            try await refresh(latest)
         }
     }
 
@@ -136,16 +250,37 @@ public actor AutoTranscriptionQueue {
         status.lastRun = Date()
         status.engineUnavailableReason = nil
         if !work.isEmpty { status.lastFailure = nil }
+        // Conservative until the engine checks finish: every pending recording may be servable now.
+        publish(servable: work.count, ready: work.count)
         try await store.saveStatus(status)
         guard !work.isEmpty else { return }
-        if let reason = try await unavailableReason() {
-            status.engineUnavailableReason = reason
+        let issues = try await engineIssues(work.map(\.id))
+        // Recordings with an engine issue never change queuedCount, so the servable rest is always the
+        // difference. Tracking it at each status save leaves an accurate count if a deadline or
+        // cancellation interrupts the run. A temporary issue still counts as servable for wakes.
+        let ownerCount = work.filter { issues[$0.id]?.retryLater == false }.count
+        let laterCount = work.filter { issues[$0.id]?.retryLater == true }.count
+        func track() {
+            let servable = max(0, status.queuedCount - ownerCount)
+            publish(servable: servable, ready: max(0, servable - laterCount))
+        }
+        track()
+        if work.allSatisfy({ issues[$0.id] != nil }) {
+            var reasons: [String] = []
+            for reason in work.compactMap({ issues[$0.id]?.reason }) where !reasons.contains(reason) { reasons.append(reason) }
+            status.engineUnavailableReason = reasons.joined(separator: " ")
             try await store.saveStatus(status)
             return
         }
 
         for recording in work {
             try Task.checkCancellation()
+            if let issue = issues[recording.id] {
+                // Not exported and not charged: it stays queued until an engine can serve it.
+                status.lastFailure = "\(recording.id): \(issue.reason)"
+                try await store.saveStatus(status)
+                continue
+            }
             let prior = status.attempts?[recording.id]
             let count = (prior?.revision == recording.source ? prior?.count ?? 0 : 0) + 1
             status.cursor = .init(start: recording.source.start, id: recording.id)
@@ -153,6 +288,7 @@ public actor AutoTranscriptionQueue {
             status.attempts?[recording.id] = .init(revision: recording.source, count: count)
             let lastAttempt = count >= Self.attemptLimit
             if lastAttempt { status.queuedCount -= 1 }
+            track()
             // Persist rotation and charge the attempt before any slow call. Expiration
             // or process death can otherwise restart the same recording indefinitely.
             try await store.saveStatus(status)
@@ -164,6 +300,7 @@ public actor AutoTranscriptionQueue {
                 if previous.transcript?.sourceRevision == recording.source {
                     status.attempts?[recording.id] = nil
                     if !lastAttempt { status.queuedCount -= 1 }
+                    track()
                     try await store.saveStatus(status)
                     continue
                 }
@@ -192,6 +329,7 @@ public actor AutoTranscriptionQueue {
                 try Task.checkCancellation()
                 status.lastFailure = "\(recording.id): \(error.localizedDescription)"
             }
+            track()
             try await store.saveStatus(status)
             if status.engineUnavailableReason != nil { return }
         }

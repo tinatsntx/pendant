@@ -1,6 +1,13 @@
 import PendantTranscripts
 import SwiftUI
 
+/// True while a transcription or a speech-model download runs below this view. Leaving these views
+/// cancels that work, so a host can disable controls that would rebuild them (such as a language picker).
+public struct SpeechWorkInProgressKey: PreferenceKey {
+    public static let defaultValue = false
+    public static func reduce(value: inout Bool, nextValue: () -> Bool) { value = value || nextValue() }
+}
+
 public struct TranscribeButton: View {
     private let audioURL: URL?
     private let prepareAudio: () async throws -> URL
@@ -87,6 +94,7 @@ public struct TranscribeButton: View {
                     .foregroundStyle(.secondary)
             }
         }
+        .transformPreference(SpeechWorkInProgressKey.self) { [busy = task != nil] value in value = value || busy }
         .onDisappear(perform: abandon)
         .onChange(of: recordingID) { abandon() }
         .onChange(of: sourceRevision) { abandon() }
@@ -96,7 +104,7 @@ public struct TranscribeButton: View {
     @ViewBuilder private var transcriptionAction: some View {
         #if PENDANT_ALLOW_SPEECH_ASSET_INSTALL
         if #available(iOS 26, macOS 26, *), let local = transcriber as? OnDeviceTranscriber {
-            SpeechModelStatusView(locale: local.locale, transcribe: start)
+            SpeechModelStatusView(locale: local.locale, allowsEnglishFallback: local.allowsEnglishFallback, transcribe: start)
         } else {
             Button("Transcribe", systemImage: "waveform", action: start)
         }

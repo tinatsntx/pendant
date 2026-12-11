@@ -13,9 +13,9 @@ final class KeeperAutomation {
     private var archive: KeeperArchive?
     private var auto: KeeperAutoTranscription?
     private var scheduling: Task<Void, Never>?
-    private let requestCharging: @MainActor () throws -> Void
+    private let requestCharging: @MainActor (_ earliest: Date?) throws -> Void
 
-    init(requestCharging: @escaping @MainActor () throws -> Void) {
+    init(requestCharging: @escaping @MainActor (_ earliest: Date?) throws -> Void) {
         self.requestCharging = requestCharging
     }
 
@@ -76,7 +76,7 @@ final class KeeperAutomation {
             coordinator = try self.coordinator(for: library)
         } catch {
             expiration.finishedReadingArchive()
-            do { try requestCharging() }
+            do { try requestCharging(nil) }
             catch { NSLog("Keeper could not reschedule transcription: %@", error.localizedDescription) }
             throw error
         }
@@ -108,6 +108,8 @@ final class IPhoneAutomation: KeeperAutomationServices {
     private let notifications = UNUserNotificationCenter.current()
     private var refreshQueued = false
     private var processingQueued = false
+    /// The earliest start of the queued charging request; nil when the system may start it at any time.
+    private var queuedEarliest: Date?
     private var permission: Task<Bool, Never>?
     private var reopenReminderTask: Task<Void, Never>?
 
@@ -143,6 +145,7 @@ final class IPhoneAutomation: KeeperAutomationServices {
             MainActor.assumeIsolated {
                 guard let task = task as? BGProcessingTask else { task.setTaskCompleted(success: false); return }
                 self.processingQueued = false
+                self.queuedEarliest = nil
                 let completion = TaskCompletion(task)
                 let expiration = ChargingExpiration { completion.finish(false) }
                 let deadline = Date(timeIntervalSinceNow: 5 * 60)
@@ -199,18 +202,22 @@ final class IPhoneAutomation: KeeperAutomationServices {
     }
 
     func scheduleProcessing() {
-        do { try submitChargingRequest() }
+        do { try submitChargingRequest(earliest: nil) }
         catch { NSLog("Keeper charging processing unavailable: %@", error.localizedDescription) }
     }
 
-    func submitChargingRequest() throws {
-        guard !processingQueued else { return }
+    /// `earliest` spaces a retry while the only transcription work waits on a temporarily unavailable
+    /// recognizer; nil lets the system choose.
+    func submitChargingRequest(earliest: Date?) throws {
+        guard KeeperChargingStart.submits(queued: processingQueued, queuedEarliest: queuedEarliest, earliest: earliest) else { return }
         let request = BGProcessingTaskRequest(identifier: processingID)
         request.requiresExternalPower = true
         request.requiresNetworkConnectivity = false
+        request.earliestBeginDate = earliest
         do {
             try BGTaskScheduler.shared.submit(request)
             processingQueued = true
+            queuedEarliest = earliest
         } catch let error as BGTaskScheduler.Error where error.code == .unavailable {
             NSLog("Keeper charging transcription scheduling unavailable: %@", error.localizedDescription)
         }
