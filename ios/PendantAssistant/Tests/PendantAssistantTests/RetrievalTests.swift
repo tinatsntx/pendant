@@ -636,6 +636,28 @@ private func callArguments(of name: String, in code: String) -> [String] {
     #expect(QueryTerms.terms(question: "¿Qué dice todo el equipo sobre el contrato?") == ["equipo", "contrato"])
 }
 
+/// Codex r4882679441: a recording saved after the version check but before its context is read drops
+/// its window. That match existed, so the result is not complete and does not say nothing matched, and
+/// with a Private match beside it, it does not say every match was Private.
+@Test func aWindowDroppedMeanwhileLeavesTheResultIncomplete() async throws {
+    let index = MentionRemovingIndex()
+    index.base.add(rid(8), day: "2026-11-29", ["Synthetic quartz words."])
+    let result = try await PassageRetriever(index: index, marks: PrivateIDs(ids: []), now: { noon("2026-11-30") })
+        .retrieve(RetrievalRequest(question: "quartz", contextRadius: 0))
+    #expect(result.excerpts.isEmpty)
+    #expect(!result.indexComplete)
+    #expect(!result.nothingMatched && !result.allMatchesPrivate)
+
+    let mixed = MentionRemovingIndex()
+    mixed.base.add(rid(8), day: "2026-11-29", ["Synthetic quartz words."])
+    mixed.base.add(rid(9), day: "2026-11-28", ["Synthetic quartz secret."])
+    let both = try await PassageRetriever(index: mixed, marks: PrivateIDs(ids: [rid(9)]), now: { noon("2026-11-30") })
+        .retrieve(RetrievalRequest(question: "quartz", contextRadius: 0))
+    #expect(both.excerpts.isEmpty && both.privateMatchesLeftOut)
+    #expect(!both.indexComplete)
+    #expect(!both.allMatchesPrivate && !both.nothingMatched)
+}
+
 /// Removes the name from the mention passage when a match's context is first read.
 private final class MentionRemovingIndex: PassageIndexReading, @unchecked Sendable {
     let base = MemoryIndex()
