@@ -1034,8 +1034,214 @@ struct ArmingHideModel: AskModelSource {
     let answer = try #require(turn.answer)
     #expect(answer.kind == .noModel("Needs iOS 26 or later"))
     #expect(answer.results.map(\.recordingID) == [askID(20)])
+    #expect(answer.notices.contains(.privateLeftOut))
     #expect(!String(describing: answer).contains("kite is blue"))
     let saved = try #require(await world.store.turn(turn.id)?.answer)
     #expect(!String(describing: saved).contains("kite is blue"))
     #expect(world.probes.apple.requests.isEmpty)
+}
+
+// MARK: Review round 3 of PR #58
+
+/// Marks that count `late` Private from the second time they are asked about it: phrase search judged it
+/// allowed, and it turned Private before the hits were judged again.
+final class LateMarks: PrivacyMarks, @unchecked Sendable {
+    private let lock = NSLock()
+    private let marked: Set<String>
+    private let late: String
+    private var askedAboutLate = 0
+
+    init(marked: Set<String>, late: String) {
+        self.marked = marked
+        self.late = late
+    }
+
+    func privateRecordings(among ids: Set<String>) async -> Set<String> {
+        lock.withLock {
+            var result = ids.intersection(marked)
+            if ids.contains(late) {
+                askedAboutLate += 1
+                if askedAboutLate > 1 { result.insert(late) }
+            }
+            return result
+        }
+    }
+}
+
+/// R1 (codex review of 2308628): phrase search filled its ten places with one recording's hits and stopped
+/// reading. That recording turned Private before the hits were judged again, so the places emptied while
+/// later hits (an allowed recording holding the word) were never read: Ask never claims every match is
+/// Private. It searches again and offers the allowed one, or says the search isn't complete.
+@Test(arguments: [true, false])
+func aFullPhraseScanEmptiedByALateMarkNeverClaimsAllPrivate(passageMatchIsPrivate: Bool) async throws {
+    let world = AskWorld()
+    world.index.add(askID(10), day: "2026-11-29", [passageMatchIsPrivate ? "Synthetic lantern talk." : "The kite is blue."])
+    let many = (0..<10).map { PhraseHit(recordingID: askID(40), offset: Double($0) * 10, snippet: "Older lantern words \($0).") }
+    let phrases = ExactPhrases(hits: many + [PhraseHit(recordingID: askID(50), offset: 0, snippet: "Another lantern here.")])
+    let marks = LateMarks(marked: [askID(10)], late: askID(40))
+    let now = askNoon(world.today)
+    let engine = AskEngine(retriever: PassageRetriever(index: world.index, marks: marks, now: { now }),
+                           model: OnDeviceAskModel(router: try askRouter(apple: [.text("unused"), .finish], probes: world.probes)),
+                           history: world.store, phrases: phrases, now: { now })
+    let answer = try #require(await collect(engine.ask("lantern")).turn?.answer)
+    #expect(answer.kind != .allMatchesPrivate)
+    #expect(!answer.results.contains { $0.recordingID == askID(40) })
+    #expect(answer.results.map(\.recordingID) == [askID(50)] || answer.notices.contains(.searchIncomplete), "\(answer)")
+    #expect(answer.notices.contains(.privateLeftOut))
+    #expect(world.probes.apple.requests.isEmpty)
+}
+
+/// An engine over `world`'s index and store, with page-range marks and a scripted Apple model.
+func rangeEngine(_ world: AskWorld, _ marks: RangeMarks, _ script: [ScriptStep]) throws -> AskEngine {
+    let now = askNoon(world.today)
+    let ids = world.ids
+    return AskEngine(retriever: PassageRetriever(index: world.index, marks: marks, now: { now }),
+                     model: OnDeviceAskModel(router: try askRouter(apple: script, probes: world.probes)),
+                     history: world.store, now: { now }, makeID: { ids.id() })
+}
+
+/// R2: a routine re-save (the transcript's version moves, nothing is marked) never keeps a follow-up's
+/// answer out of later follow-ups: the answer drew on the recording at two readings, both allowed.
+@Test func aResavedRecordingNeverKeepsAFollowUpAnswerOutLater() async throws {
+    let world = AskWorld()
+    world.index.add(askID(10), day: "2026-11-28", ["The canoe budget is ninety."])
+    let marks = RangeMarks(index: world.index)
+    let a = try #require(await collect(try rangeEngine(world, marks, [.text(#"ANSWER-A ninety [1 "canoe budget"]."#), .finish])
+        .ask("What is the canoe budget?")).turn)
+    world.index.replace(askID(10), ordinal: 0, text: "The canoe budget is ninety five.")
+    _ = await collect(try rangeEngine(world, marks, [.text(#"ANSWER-B ninety five [1 "canoe budget"]."#), .finish])
+        .ask("And the canoe budget now?", chatID: a.chatID))
+    #expect(sentText(world.probes.apple.requests.last).contains("ANSWER-A"))
+    _ = await collect(try rangeEngine(world, marks, [.text(#"ANSWER-C [1 "canoe budget"]."#), .finish])
+        .ask("And the canoe budget again?", chatID: a.chatID))
+    let request = try #require(world.probes.apple.requests.last)
+    #expect(world.probes.apple.requests.count == 3)
+    #expect(sentText(request).contains("ANSWER-B"))
+    #expect(sentText(request).contains("ANSWER-A"))
+}
+
+/// T1: a three-turn chain over a narrowed recording. A drew on recording 10 at pages 10-15; it is
+/// re-transcribed to pages 10-12, and B, asked then, carries A's text. Once pages 13-15 are Private, C's
+/// request holds neither A's text nor B's, whatever B read recording 10 as.
+@Test func aFollowUpCarryingAnAnswerFromNowPrivatePagesIsLeftOutLater() async throws {
+    let world = AskWorld()
+    world.index.add(askID(10), day: "2026-11-28", ["The canoe budget is ninety."])
+    world.index.setRevision(askID(10), "10:15:6")
+    let marks = RangeMarks(index: world.index)
+    let a = try #require(await collect(try rangeEngine(world, marks, [.text(#"ANSWER-A ninety [1 "canoe budget"]."#), .finish])
+        .ask("What is the canoe budget?")).turn)
+    world.index.setRevision(askID(10), "10:12:3")
+    _ = await collect(try rangeEngine(world, marks, [.text(#"ANSWER-B still ninety [1 "canoe budget"]."#), .finish])
+        .ask("And the canoe budget now?", chatID: a.chatID))
+    #expect(sentText(world.probes.apple.requests.last).contains("ANSWER-A"))
+    marks.mark(RecordingRange(device: "dev", session: 1, epoch: "e1", start: PagePosition(page: 13, packet: 0),
+                              end: PagePosition(page: 15, packet: PagePosition.endOfPage)))
+    _ = await collect(try rangeEngine(world, marks, [.text(#"ANSWER-C [1 "canoe budget"]."#), .finish])
+        .ask("And the canoe budget again?", chatID: a.chatID))
+    let request = try #require(world.probes.apple.requests.last)
+    #expect(world.probes.apple.requests.count == 3)
+    #expect(!sentText(request).contains("ANSWER-A"))
+    #expect(!sentText(request).contains("ANSWER-B"))
+    #expect(sentText(request).contains("And the canoe budget now?"))
+}
+
+/// T1, the other way: while everything stays allowed, a three-turn chain sends both earlier answers.
+@Test func aThreeTurnChainSendsEveryAllowedAnswer() async throws {
+    let world = AskWorld()
+    world.index.add(askID(10), day: "2026-11-28", ["The canoe budget is ninety."])
+    world.index.setRevision(askID(10), "10:15:6")
+    let marks = RangeMarks(index: world.index)
+    let a = try #require(await collect(try rangeEngine(world, marks, [.text(#"ANSWER-A ninety [1 "canoe budget"]."#), .finish])
+        .ask("What is the canoe budget?")).turn)
+    _ = await collect(try rangeEngine(world, marks, [.text(#"ANSWER-B still ninety [1 "canoe budget"]."#), .finish])
+        .ask("And the canoe budget now?", chatID: a.chatID))
+    _ = await collect(try rangeEngine(world, marks, [.text(#"ANSWER-C [1 "canoe budget"]."#), .finish])
+        .ask("And the canoe budget again?", chatID: a.chatID))
+    let request = try #require(world.probes.apple.requests.last)
+    #expect(sentText(request).contains("ANSWER-A"))
+    #expect(sentText(request).contains("ANSWER-B"))
+}
+
+/// Phrase search that marks `recording` Private on its second call: after the first call returned it.
+final class MarkingPhrases: PhraseSearching, @unchecked Sendable {
+    private let lock = NSLock()
+    private var calls = 0
+    let inner: ExactPhrases
+    let marks: SwitchableMarks
+    let recording: String
+
+    init(inner: ExactPhrases, marks: SwitchableMarks, recording: String) {
+        self.inner = inner
+        self.marks = marks
+        self.recording = recording
+    }
+
+    func hasIndexOnlyRecordings() async throws -> Bool { false }
+    func phrase(_ text: String, limit: Int) async throws -> [PhraseHit] {
+        if lock.withLock({ calls += 1; return calls }) == 2 { marks.set([recording]) }
+        return try await inner.phrase(text, limit: limit)
+    }
+}
+
+/// T2: a phrase hit judged allowed by the first query turns Private before the last: it is judged again
+/// before it is shown, so it is neither listed nor saved, and the reply says Private matches were left out.
+@Test func aPhraseHitMarkedPrivateWhileSearchingIsNeverShown() async throws {
+    let world = AskWorld()
+    world.index.add(askID(10), day: "2026-11-29", ["The kite is blue."])
+    let phrases = MarkingPhrases(inner: ExactPhrases(hits: [PhraseHit(recordingID: askID(30), offset: 0, snippet: "Amber orchard words."),
+                                                           PhraseHit(recordingID: askID(31), offset: 0, snippet: "Amber only.")]),
+                                 marks: world.marks, recording: askID(30))
+    let engine = try world.engine(apple: [.text("unused"), .finish], phrases: phrases)
+    let turn = try #require(await collect(engine.ask("amber orchard")).turn)
+    let answer = try #require(turn.answer)
+    #expect(!answer.results.contains { $0.recordingID == askID(30) })
+    #expect(answer.results.map(\.recordingID) == [askID(31)])
+    #expect(answer.notices.contains(.privateLeftOut))
+    #expect(!String(describing: answer).contains("Amber orchard"))
+    let saved = try #require(await world.store.turn(turn.id)?.answer)
+    #expect(!String(describing: saved).contains("Amber orchard"))
+}
+
+/// Phrase search during which the marks can't judge: unavailable from its first call, available again at
+/// its `last`.
+final class UnavailableWhilePhrasing: PhraseSearching, @unchecked Sendable {
+    private let lock = NSLock()
+    private var calls = 0
+    let inner: ExactPhrases
+    let marks: SwitchableMarks
+    let reason: String
+    let last: Int
+
+    init(inner: ExactPhrases, marks: SwitchableMarks, reason: String, last: Int) {
+        self.inner = inner
+        self.marks = marks
+        self.reason = reason
+        self.last = last
+    }
+
+    func hasIndexOnlyRecordings() async throws -> Bool { false }
+    func phrase(_ text: String, limit: Int) async throws -> [PhraseHit] {
+        let call = lock.withLock { calls += 1; return calls }
+        if call == 1 { marks.setUnavailable(reason) }
+        if call == last { marks.setUnavailable(nil) }
+        return try await inner.phrase(text, limit: limit)
+    }
+}
+
+/// T3: retrieval matched nothing, so it never asked whether the marks could judge. Phrase search left a hit
+/// out while they couldn't, and they judge again by its last query: what phrase search saw keeps the claim
+/// from being made.
+@Test func marksThatCouldNotJudgeDuringPhraseSearchNeverGiveAnAllPrivateClaim() async throws {
+    let world = AskWorld()
+    world.index.add(askID(10), day: "2026-11-29", ["The kite is blue."])
+    world.marks.set([askID(30)])
+    let reason = "Keeper is still checking new recordings. Try again in a moment."
+    let phrases = UnavailableWhilePhrasing(inner: ExactPhrases(hits: [PhraseHit(recordingID: askID(30), offset: 0,
+                                                                                snippet: "Amber orchard words.")]),
+                                           marks: world.marks, reason: reason, last: 3)
+    let engine = try world.engine(apple: [.text("unused"), .finish], phrases: phrases)
+    let answer = try #require(await collect(engine.ask("amber orchard")).turn?.answer)
+    #expect(answer.kind != .allMatchesPrivate)
+    #expect(answer.notices.contains(.marksUnavailable(reason)))
+    #expect(answer.results.isEmpty)
 }
