@@ -753,6 +753,67 @@ private func callArguments(of name: String, in code: String) -> [String] {
     #expect(index.mentionDays == ["2026-11-29"..."2026-11-29", nil])
 }
 
+// MARK: Review round 3 (PR #53)
+
+/// H1: a read that is not complete (the index not yet current, or a row left out as damaged) may have
+/// held a public match, so with only Private matches read the result never claims every match was
+/// Private. Empty-hits path: nothing was kept.
+@Test func anIncompleteReadIsNotAClaimOfAllPrivate() async throws {
+    let index = MemoryIndex()
+    index.add(rid(1), day: "2026-11-29", ["Synthetic topaz secret."])
+    index.complete = false
+    let result = try await retriever(index, marks: PrivateIDs(ids: [rid(1)])).retrieve(RetrievalRequest(question: "topaz"))
+    #expect(result.excerpts.isEmpty && result.privateMatchesLeftOut)
+    #expect(!result.allMatchesPrivate && !result.nothingMatched && !result.indexComplete)
+}
+
+/// H1, the final check's path: the kept match is marked Private before the final check, after a read
+/// that was not complete.
+@Test func anIncompleteReadThenAPrivateRecheckIsNotAClaimOfAllPrivate() async throws {
+    let index = MemoryIndex()
+    index.add(rid(1), day: "2026-11-29", ["Synthetic onyx words."])
+    index.complete = false
+    let result = try await PassageRetriever(index: index, marks: MarkAfterFirstCheck(id: rid(1)), now: { noon("2026-11-30") })
+        .retrieve(RetrievalRequest(question: "onyx"))
+    #expect(result.excerpts.isEmpty && result.privateMatchesLeftOut)
+    #expect(!result.allMatchesPrivate && !result.nothingMatched && !result.indexComplete)
+}
+
+/// H1: a mention read that is not complete (the store's candidate cap for a split name) may have missed
+/// a mention that keeps a public match: both paths.
+@Test func anIncompleteMentionReadIsNotAClaimOfAllPrivate() async throws {
+    let index = IncompleteMentionsIndex()
+    index.base.add(rid(5), day: "2026-11-29", ["Maria Lopez said the synthetic budget is final."])
+    let request = RetrievalRequest(question: "budget", person: "Maria Lopez", contextRadius: 0)
+    let empty = try await PassageRetriever(index: index, marks: PrivateIDs(ids: [rid(5)]), now: { noon("2026-11-30") })
+        .retrieve(request)
+    #expect(empty.excerpts.isEmpty && empty.privateMatchesLeftOut)
+    #expect(!empty.allMatchesPrivate && !empty.indexComplete)
+    let recheck = try await PassageRetriever(index: index, marks: MarkAfterFirstCheck(id: rid(5)), now: { noon("2026-11-30") })
+        .retrieve(request)
+    #expect(recheck.excerpts.isEmpty && recheck.privateMatchesLeftOut)
+    #expect(!recheck.allMatchesPrivate && !recheck.indexComplete)
+}
+
+/// Mentions read as not complete, as the store reports past its split-name candidate cap.
+private final class IncompleteMentionsIndex: PassageIndexReading, @unchecked Sendable {
+    let base = MemoryIndex()
+    func timeZone() async -> TimeZone { utc }
+    func passages(matchingAny terms: [String], days: ClosedRange<String>?, offset: Int,
+                  limit: Int) async throws -> IndexedPassageRead {
+        try await base.passages(matchingAny: terms, days: days, offset: offset, limit: limit)
+    }
+    func mentions(of name: String, days: ClosedRange<String>?, limit: Int) async throws -> IndexedMentionRead {
+        var read = try await base.mentions(of: name, days: days, limit: limit)
+        read.complete = false
+        return read
+    }
+    func passages(ofRecording id: String, ordinals: ClosedRange<Int>) async throws -> IndexedPassageRead {
+        try await base.passages(ofRecording: id, ordinals: ordinals)
+    }
+    func versions(of recordingIDs: Set<String>) async -> [String: String] { await base.versions(of: recordingIDs) }
+}
+
 /// Removes one Private recording's passages before the second page is read.
 private final class ShiftingIndex: PassageIndexReading, @unchecked Sendable {
     let base = MemoryIndex()

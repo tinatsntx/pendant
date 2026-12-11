@@ -252,6 +252,43 @@ private func seedPhaseZeroLibrary(_ library: URL) async throws {
     try db.execute("UPDATE passage_sources SET span_end = 'inf'")
     let infinite = try await store.passages(matchingAny: ["cobalt"])
     #expect(infinite.passages.isEmpty && !infinite.complete)
+    // Review round 3: finite ends whose length overflows to infinity are damaged too.
+    try db.execute("UPDATE passage_sources SET span_start = '-1e308', span_end = '1e308'")
+    // Only counts are compared, so a failure never prints a date this far out.
+    let overflowing = try await store.passages(matchingAny: ["cobalt"])
+    let overflowingCount = overflowing.passages.count
+    let overflowingComplete = overflowing.complete
+    #expect(overflowingCount == 0 && !overflowingComplete)
+}
+
+/// Review round 3, H2: over the real store, `indexGeneration` moves on with a save, a summary and a
+/// rebuild's swap, not with reads, and passage and mention reads carry it.
+@Test func theIndexGenerationMovesWithEveryCommittedChange() async throws {
+    let library = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: library) }
+    let store = try TranscriptStore(directory: library, timeZone: .gmt)
+    let start = await store.indexGeneration
+    try await store.save(transcript("g", at: "2026-11-12T10:00:00Z", ["Synthetic cobalt with Maria Lopez."]))
+    let saved = await store.indexGeneration
+    #expect(saved > start)
+    #expect(try await store.passages(matchingAny: ["cobalt"]).generation == saved)
+    let mentions = try await store.mentions(of: "Maria Lopez")
+    #expect(mentions.mentions.count == 1 && mentions.generation == saved)
+    #expect(await store.indexGeneration == saved)
+
+    let day = try #require(try await store.daysNeedingSummary().first)
+    try #require(try await store.saveSummary(DailySummary(engine: .extractive, text: "Synthetic summary."),
+                                             for: store.transcriptDay(day)))
+    let summarized = await store.indexGeneration
+    #expect(summarized > saved)
+    #expect(try await store.passages(matchingAny: ["cobalt"]).generation == summarized)
+
+    try await store.rebuild()
+    let rebuilt = await store.indexGeneration
+    #expect(rebuilt > summarized)
+    #expect(try await store.mentions(of: "Maria Lopez").generation == rebuilt)
+    #expect(try await store.passages(matchingAny: ["cobalt"]).generation == rebuilt)
+    #expect(await store.indexGeneration == rebuilt)
 }
 
 @Test func spanishAndEnglishMatchWithoutCaseOrAccents() async throws {

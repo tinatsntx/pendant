@@ -251,3 +251,22 @@ private func allText(_ result: RetrievalResult) -> String { String(describing: r
     #expect(result.excerpts.isEmpty && result.allMatchesPrivate)
     #expect(!allText(result).contains("synthetic amber"))
 }
+
+// MARK: Review round 3 (PR #53)
+
+/// H1: a public match whose row is damaged at rest is left out of the read, which says it is not
+/// complete. With only a Private match read, the result must not claim every match was Private.
+@Test func aDamagedPublicRowIsNotAClaimOfAllPrivate() async throws {
+    let world = try World()
+    defer { world.remove() }
+    try await world.save(30, on: "2026-11-28", ["The synthetic topaz plan is secret."])
+    try await world.save(31, on: "2026-11-27", ["Synthetic topaz notes."])
+    world.publishPages([30: "2026-11-28", 31: "2026-11-27"])
+    try world.library.setPrivate(true, range: pageRange(30))
+    let db = try SQLiteDatabase(url: world.folder.appending(path: "transcripts/transcript-search.sqlite3"), create: false)
+    try db.execute("UPDATE passages SET start_offset = 'damaged' WHERE recording_id = ?", [page(31)])
+    let result = try await world.retriever().retrieve(RetrievalRequest(question: "topaz", contextRadius: 0))
+    #expect(result.excerpts.isEmpty && result.privateMatchesLeftOut)
+    #expect(!result.allMatchesPrivate && !result.nothingMatched && !result.indexComplete)
+    #expect(!allText(result).contains("is secret"))
+}
