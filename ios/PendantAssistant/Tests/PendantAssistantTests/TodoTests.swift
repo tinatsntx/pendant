@@ -963,3 +963,36 @@ func todoItem(_ id: String, _ state: TodoState, due: String? = nil, day: String 
     #expect(try dates("Llamar a Alice el lunes y escribir a Bob el viernes.",
                       "Llamar a Alice", "escribir a Bob") == [monday, friday])
 }
+
+/// Opposite actions cannot share a decision, even if their quoted object is identical.
+@Test func oppositeParticlesKeepActionsSeparate() {
+    for (one, other) in [
+        ("Turn on the heater", "Turn off the heater"),
+        ("Switch the hall light on", "Switch the hall light off"),
+        ("Turn the volume up", "Turn the volume down"),
+        ("Log in to the account", "Log out of the account"),
+        ("Put it on", "Put it off"),
+    ] {
+        let passage = todoPassage(24, "\(one). \(other).")
+        let a = TodoCandidate(text: one, due: nil, sources: [passage.source(quote: one)])
+        let b = TodoCandidate(text: other, due: nil, sources: [passage.source(quote: other)])
+        #expect(a.dedupeKey != b.dedupeKey)
+        #expect(TodoExtraction.merge([a, b]).count == 2)
+        let elsewhere = todoPassage(25, other, recording: "other")
+        #expect(!TodoDedupe.sameItem(key: a.dedupeKey, sources: a.sources, as: b.dedupeKey,
+                                    sources: [elsewhere.source(quote: other)]))
+        for state in [TodoState.accepted, .dismissed] {
+            let decision = Todo(id: "d", text: one, state: state, origin: .extracted, day: "2026-12-02",
+                                created: todoDate(), updated: todoDate(), dedupeKey: a.dedupeKey,
+                                quoteMarks: a.quoteMarks, sources: a.sources)
+            #expect(!TodoDedupe.suppresses(decision, b))
+        }
+    }
+    #expect(TodoDedupe.key("Turn on the heater") == TodoDedupe.key("Turn the heater on"))
+    #expect(TodoDedupe.key("Call Alice on Friday") == TodoDedupe.key("Call Alice Friday"))
+    let passage = todoPassage(26, "Turn the heater on tomorrow. Turn the heater off tomorrow.")
+    let items = ["Turn the heater on tomorrow", "Turn the heater off tomorrow"].map {
+        TodoCandidate(text: "Adjust the heater", due: nil, sources: [passage.source(quote: $0)])
+    }
+    #expect(TodoExtraction.merge(items).count == 2)
+}
