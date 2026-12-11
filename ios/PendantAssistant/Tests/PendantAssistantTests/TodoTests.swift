@@ -989,6 +989,13 @@ func todoItem(_ id: String, _ state: TodoState, due: String? = nil, day: String 
         ("Turn the volume up", "Turn the volume down"),
         ("Log in to the account", "Log out of the account"),
         ("Put it on", "Put it off"),
+        ("I will be turning the heater on tomorrow", "I will be turning the heater off tomorrow"),
+        ("She switches the lamp on", "She switches the lamp off"),
+        ("I powered on the heater", "I powered off the heater"),
+        ("Putting it on", "Putting it off"),
+        ("Logging in to the account", "Logging out of the account"),
+        ("I plugged it in", "I plugged it out"),
+        ("Checking in", "Checking out"),
     ] {
         let passage = todoPassage(24, "\(one). \(other).")
         let a = TodoCandidate(text: one, due: nil, sources: [passage.source(quote: one)])
@@ -1061,4 +1068,23 @@ func todoItem(_ id: String, _ state: TodoState, due: String? = nil, day: String 
                 item("Pay invoice 101 on Dec 12th at 3 pm"), item("Pay invoice", quote: "pay invoice 101")]
     #expect(TodoExtraction.merge(same).count == 1)
     #expect(TodoExtraction.merge([item("Call Alice at 3:30"), item("Call Alice tomorrow")]).count == 1)
+}
+
+/// A verb spelling alone does not end a list of things or people.
+@Test func aCoordinatedObjectKeepsTheActionsDate() throws {
+    let friday = TodoDue(day: "2026-12-04")
+    let cases: [(String, String, TodoDue?)] = [
+        ("I need to buy apples and water on Friday.", "buy apples", friday),
+        ("I need to call Alice and Lee on Friday.", "call Alice", friday),
+        ("I need to call Alice and Bob on Friday.", "call Alice", friday),
+        ("Buy apples and water the plants on Friday.", "Buy apples", nil),
+        ("Buy apples and water the plants on Friday.", "water the plants", friday),
+        ("Buy apples and water on Friday and email Bob on Monday.", "Buy apples", friday),
+        ("Call Alice and Lee on Friday and email Bob on Monday.", "email Bob", TodoDue(day: "2026-12-07")),
+    ]
+    for (sentence, quote, expected) in cases {
+        let item = try #require(TodoExtraction.candidate(text: quote, quote: quote, in: sentence,
+                                                        passage: todoPassage(29, sentence), timeZone: todoZone))
+        #expect(item.due == expected, "\(sentence) / \(quote)")
+    }
 }
