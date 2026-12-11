@@ -631,3 +631,126 @@ private let packageRoot = URL(fileURLWithPath: #filePath)
     #expect(world.probes.apple.requests.isEmpty)
     #expect(!String(describing: answer).contains("amber lantern"))
 }
+
+// MARK: Review round 1 of PR #58 (part B)
+
+/// P1 addition: a follow-up's retrieval also searches the earlier questions' words; phrase search must too
+/// before Ask may claim every match is Private.
+@Test func aFollowUpsEarlierWordsAreSearchedBeforeClaimingAllPrivate() async throws {
+    let world = AskWorld()
+    world.index.add(askID(10), day: "2026-11-29", ["The kite is blue."])
+    let phrases = ExactPhrases(hits: [PhraseHit(recordingID: askID(100), offset: 0, snippet: "Synthetic budget words."),
+                                      PhraseHit(recordingID: askID(200), offset: 4, snippet: "Synthetic landlord words.")])
+    world.marks.set([askID(100)])
+    let engine = try world.engine(apple: [.text("unused"), .finish], phrases: phrases)
+    let opening = try #require(await collect(engine.ask("landlord")).turn)
+    #expect(opening.answer?.results.map(\.recordingID) == [askID(200)])
+    let followUp = try #require(await collect(engine.ask("budget", chatID: opening.chatID)).turn?.answer)
+    #expect(followUp.kind != .allMatchesPrivate)
+    #expect(followUp.results.map(\.recordingID) == [askID(200)])
+    #expect(followUp.notices.contains(.privateLeftOut))
+}
+
+/// P4: a question scoped by date can't be phrase-searched, so while the index holds recordings carried over
+/// from an older index (no passages, no days), a Private passage match never becomes "nothing outside
+/// Private". With none carried over, the claim stands.
+@Test func aScopedQuestionNeverClaimsAllPrivateWhileCarriedOverRecordingsExist() async throws {
+    let world = AskWorld()
+    world.index.add(askID(10), day: "2026-11-29", ["Synthetic amber lantern."])
+    world.marks.set([askID(10)])
+    let carried = try world.engine(apple: [.text("unused"), .finish], phrases: ExactPhrases(hits: [], indexOnly: true))
+    let answer = try #require(await collect(carried.ask("amber lantern", scope: AskScope(dates: .last7Days))).turn?.answer)
+    #expect(answer.kind != .allMatchesPrivate)
+    #expect(answer.notices.contains(.privateLeftOut))
+    #expect(answer.notices.contains(.searchIncomplete))
+    #expect(answer.results.isEmpty)
+    let none = try world.engine(apple: [.text("unused"), .finish], phrases: ExactPhrases(hits: [], indexOnly: false))
+    let claimed = try #require(await collect(none.ask("amber lantern", scope: AskScope(dates: .last7Days))).turn?.answer)
+    #expect(claimed.kind == .allMatchesPrivate)
+    #expect(world.probes.apple.requests.isEmpty)
+}
+
+/// Stops the run the first time the marks are asked after the model's status was read: that is request
+/// assembly's own source check, between the last Stop check and the model's stream.
+final class StopDuringAssembly: PrivacyMarks, @unchecked Sendable {
+    private let lock = NSLock()
+    private var armed = false
+    let control = AskControl()
+    func arm() { lock.withLock { armed = true } }
+    func privateRecordings(among ids: Set<String>) async -> Set<String> {
+        if lock.withLock({ armed }) { control.stop() }
+        return []
+    }
+}
+
+struct ArmingModel: AskModelSource {
+    let inner: OnDeviceAskModel
+    let marks: StopDuringAssembly
+    func status() async -> AskModelStatus {
+        let status = await inner.status()
+        marks.arm()
+        return status
+    }
+    func stream(_ request: ModelRequest) -> AsyncThrowingStream<RoutedEvent, Error> { inner.stream(request) }
+}
+
+final class EventBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var all: [AskEvent] = []
+    func append(_ event: AskEvent) { lock.withLock { all.append(event) } }
+    var events: [AskEvent] { lock.withLock { all } }
+}
+
+/// B1: Stop while the request is being assembled sends nothing: no "answering", no model call.
+@Test func stopDuringAssemblySendsNothingToTheModel() async throws {
+    let world = AskWorld()
+    world.index.add(askID(10), day: "2026-11-29", ["The kite is blue."])
+    let marks = StopDuringAssembly()
+    let now = askNoon(world.today)
+    let model = ArmingModel(inner: OnDeviceAskModel(router: try askRouter(apple: [.text(#"Blue [1 "kite is blue"]."#), .finish],
+                                                                          probes: world.probes)),
+                            marks: marks)
+    let engine = AskEngine(retriever: PassageRetriever(index: world.index, marks: marks, now: { now }), model: model,
+                           history: world.store, now: { now })
+    let box = EventBox()
+    let turn = AskTurn(id: "t", chatID: "c", position: 0, question: "What colour is the kite?", scope: AskScope(), asked: now)
+    let answer = await engine.answer(for: turn, earlier: [], control: marks.control, emit: { box.append($0) })
+    #expect(answer.state == .stopped)
+    #expect(answer.text.isEmpty)
+    #expect(!box.events.contains { if case .answering = $0 { true } else { false } })
+    #expect(world.probes.apple.requests.isEmpty)
+}
+
+/// B5: two starred passages of one recording that disagree on provenance make that recording untrusted, as
+/// retrieval and request assembly do: neither star shows text.
+@Test func starsWhosePassagesDisagreeOnProvenanceShowNoText() async throws {
+    let world = AskWorld()
+    world.index.add(askID(10), day: "2026-11-29", ["The kite is blue.", "The canoe is red."])
+    world.index.setSpan(askID(10), ordinal: 1, DateInterval(start: askNoon("2026-11-29"), duration: 60))
+    let stars = AskStars(history: world.store, index: world.index, marks: world.marks, now: { askNoon("2026-11-30") })
+    let read = try await world.index.passages(ofRecording: askID(10), ordinals: 0...1).passages
+    for passage in read { try await stars.star(passage) }
+    let listed = try await stars.list()
+    #expect(listed.count == 2)
+    #expect(listed.allSatisfy { $0.content == .privateTimeOnly }, "\(listed.map(\.content))")
+}
+
+/// B6: a quote of stop words only ("the") grounds nothing.
+@Test func aQuoteOfStopWordsOnlyIsNoCitation() async throws {
+    let passage = RetrievedPassage(IndexedPassage(recordingID: askID(1), ordinal: 0, startOffset: 0, endOffset: 9, day: "2026-11-29",
+                                                  date: askNoon("2026-11-29"), text: "The kite is blue.", hash: "h",
+                                                  sourceRevision: nil, version: "v1"), isMatch: true)
+    for quote in ["the", "The", "is the", "el"] {
+        let checked = AskCitations.check("Yes [1 \"\(quote)\"].", passages: [1: passage])
+        #expect(checked.citations.isEmpty, "\(quote) counted as a citation")
+    }
+    #expect(AskCitations.check(#"Yes [1 "the kite"]."#, passages: [1: passage]).citations.count == 1)
+    #expect(AskCitations.check(#"Yes [0 "kite"] [1, 2]."#, passages: [1: passage]).citations.isEmpty)
+
+    let world = AskWorld()
+    world.index.add(askID(10), day: "2026-11-29", ["The kite is blue."])
+    let engine = try world.engine(apple: [.text(#"It is blue [1 "the"]."#), .finish])
+    let answer = try #require(await collect(engine.ask("What colour is the kite?")).turn?.answer)
+    #expect(answer.notices.contains(.notGrounded))
+    #expect(!answer.isGrounded)
+}

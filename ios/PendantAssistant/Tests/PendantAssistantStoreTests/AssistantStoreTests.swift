@@ -310,6 +310,37 @@ enum StoreSeed {
     #expect(FileManager.default.fileExists(atPath: storeFile(target).path))
 }
 
+/// Review round 1 of PR #58, B2: a set-aside name whose journal name is already taken (a retry in the same
+/// second) is not reused; the next free name is, and the file already there is left alone.
+@Test func aSetAsideNameTakenByAJournalIsNotReused() async throws {
+    let support = try storeTemporaryDirectory()
+    let store = AssistantStore(support: support, now: { storeDate(0) })
+    try await StoreSeed.fill(store)
+    await store.close()
+    let damaged = Data(String(repeating: "not a database, synthetic bytes. ", count: 200).utf8)
+    try damaged.write(to: storeFile(support))
+    let leftover = Data([0]) + Data("synthetic leftover journal".utf8)
+    try leftover.write(to: storeLibrary(support).appending(path: "assistant.sqlite3-journal"))
+    let formatter = DateFormatter()
+    formatter.locale = Locale(identifier: "en_US_POSIX")
+    formatter.timeZone = TimeZone(identifier: "UTC")
+    formatter.dateFormat = "yyyyMMdd'T'HHmmss"
+    let stamp = formatter.string(from: storeDate(0))
+    let occupied = Data("synthetic file already there".utf8)
+    let taken = storeLibrary(support).appending(path: "assistant-set-aside-\(stamp).sqlite3-journal")
+    try occupied.write(to: taken)
+
+    let reopened = AssistantStore(support: support, now: { storeDate(0) })
+    let chats = try? await reopened.chats()
+    #expect(chats == [], "the store did not open")
+    #expect(await reopened.setAside == ["assistant-set-aside-\(stamp)-2.sqlite3"])
+    #expect(try Data(contentsOf: taken) == occupied)
+    let aside = storeLibrary(support).appending(path: "assistant-set-aside-\(stamp)-2.sqlite3")
+    #expect((try? Data(contentsOf: aside)) == damaged)
+    let asideJournal = storeLibrary(support).appending(path: "assistant-set-aside-\(stamp)-2.sqlite3-journal")
+    #expect((try? Data(contentsOf: asideJournal)) == leftover)
+}
+
 /// Two follow-ups stored at once in one chat get their own positions, allocated in each question's own write
 /// (codex review of PR #58, P2); a duplicate position is refused by the schema too.
 @Test func concurrentQuestionsInOneChatGetTheirOwnPositions() async throws {

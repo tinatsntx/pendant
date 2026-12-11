@@ -54,6 +54,16 @@ final class AskIndex: PassageIndexReading, @unchecked Sendable {
         }
     }
 
+    /// Gives one passage a covered span its recording's other passages don't have: they then disagree on
+    /// provenance.
+    func setSpan(_ id: String, ordinal: Int, _ span: DateInterval?) {
+        lock.withLock {
+            guard let index = rows.firstIndex(where: { $0.recordingID == id && $0.ordinal == ordinal }) else { return }
+            generation += 1
+            rows[index].span = span
+        }
+    }
+
     func timeZone() async -> TimeZone { askZone }
 
     func passages(matchingAny terms: [String], days: ClosedRange<String>?, offset: Int,
@@ -107,6 +117,11 @@ final class SwitchableMarks: PrivacyMarks, @unchecked Sendable {
 
     func privateRecordings(among ids: Set<String>) async -> Set<String> { lock.withLock { ids.intersection(self.ids) } }
     func unavailable() async -> String? { lock.withLock { reason } }
+    /// Judges sources read with the text as `StoredPrivacyMarks` does for an untrusted one: Private.
+    func privateRecordings(among ids: Set<String>, snapshots: [String: TranscriptSource]) async -> Set<String> {
+        let marked = lock.withLock { ids.intersection(self.ids) }
+        return marked.union(ids.filter { snapshots[$0]?.untrusted == true })
+    }
 }
 
 /// The history in memory, with every write atomic, and a switch that makes every write fail as a full disk does.
@@ -194,6 +209,9 @@ final class AskCounter: @unchecked Sendable {
 /// Phrase search over fixed hits.
 struct FixedPhrases: PhraseSearching {
     var hits: [PhraseHit]
+    /// Whether the transcript index holds recordings carried over from an older index (no passages).
+    var indexOnly = false
+    func hasIndexOnlyRecordings() async throws -> Bool { indexOnly }
     func phrase(_ text: String, limit: Int) async throws -> [PhraseHit] {
         let words = Set(QueryTerms.words(text))
         return Array(hits.filter { !words.isDisjoint(with: QueryTerms.words($0.snippet)) }.prefix(limit))
@@ -237,8 +255,13 @@ final class PagedPhrases: PhraseSearching, @unchecked Sendable {
     private let lock = NSLock()
     private let hits: [PhraseHit]
     private var asked: [Int] = []
-    init(_ hits: [PhraseHit]) { self.hits = hits }
+    private let indexOnly: Bool
+    init(_ hits: [PhraseHit], indexOnly: Bool = false) {
+        self.hits = hits
+        self.indexOnly = indexOnly
+    }
     var limits: [Int] { lock.withLock { asked } }
+    func hasIndexOnlyRecordings() async throws -> Bool { indexOnly }
     func phrase(_ text: String, limit: Int) async throws -> [PhraseHit] {
         lock.withLock { asked.append(limit) }
         let words = Set(QueryTerms.words(text))
@@ -329,6 +352,8 @@ func eventually(_ condition: () -> Bool) async -> Bool {
 /// other, in order, in the snippet. Honours the limit.
 struct ExactPhrases: PhraseSearching {
     var hits: [PhraseHit]
+    var indexOnly = false
+    func hasIndexOnlyRecordings() async throws -> Bool { indexOnly }
     func phrase(_ text: String, limit: Int) async throws -> [PhraseHit] {
         let wanted = QueryTerms.words(text)
         return Array(hits.filter { AskCitations.contains($0.snippet, quote: text) && !wanted.isEmpty }.prefix(limit))
