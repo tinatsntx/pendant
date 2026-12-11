@@ -962,6 +962,23 @@ func todoItem(_ id: String, _ state: TodoState, due: String? = nil, day: String 
         [TodoDue(day: "2026-12-07", time: "09:15"), TodoDue(day: "2026-12-04", time: "15:30")])
     #expect(try dates("Llamar a Alice el lunes y escribir a Bob el viernes.",
                       "Llamar a Alice", "escribir a Bob") == [monday, friday])
+    let repeated = "I need to call Alice on Monday and I need to email Bob on Friday."
+    #expect(try dates(repeated, "call Alice on Monday", "email Bob on Friday") == [monday, friday])
+    #expect(try dates(repeated, "call Alice", "email Bob") == [monday, friday])
+    #expect(try dates("Call Alice and we must email Bob on Friday.", "Call Alice", "email Bob") == [nil, friday])
+    #expect(try dates("On Monday, call Alice and I will email Bob.", "call Alice", "email Bob") == [monday, nil])
+    #expect(try dates("I need to call Alice on Monday at 9:15 and I'm going to email Bob on Friday at 3:30 pm.",
+                      "call Alice", "email Bob") ==
+        [TodoDue(day: "2026-12-07", time: "09:15"), TodoDue(day: "2026-12-04", time: "15:30")])
+    #expect(try dates("Tengo que llamar a Alice el lunes y tengo que escribir a Bob el viernes.",
+                      "llamar a Alice", "escribir a Bob") == [monday, friday])
+    #expect(try dates("Call Alice and Carol on Monday and then email Bob on Friday.",
+                      "Call Alice", "email Bob") == [monday, friday])
+    #expect(try dates("Turn on the heater on Monday and call Alice on Friday.",
+                      "Turn on the heater", "call Alice") == [monday, friday])
+    #expect(try dates("Check in and check out on Friday.", "Check in", "check out") == [nil, friday])
+    #expect(try dates("Book the train on Monday and I'll email Bob on Friday.",
+                      "Book the train", "email Bob on Friday") == [monday, friday])
 }
 
 /// Opposite actions cannot share a decision, even if their quoted object is identical.
@@ -995,4 +1012,25 @@ func todoItem(_ id: String, _ state: TodoState, due: String? = nil, day: String 
         TodoCandidate(text: "Adjust the heater", due: nil, sources: [passage.source(quote: $0)])
     }
     #expect(TodoExtraction.merge(items).count == 2)
+}
+
+/// A whole-sentence fallback and a model's individual suggestions must agree on which action went with each object.
+@Test func aDismissedSentenceKeepsBothDirectionsWithTheirObjects() {
+    let sentence = "I need to turn off the lights and turn on the alarm"
+    let passage = todoPassage(27, sentence)
+    let original = TodoCandidate(text: sentence, due: nil, sources: [passage.source(quote: sentence)])
+    let broad = passage.source(quote: "Turn the heater on and turn the heater off")
+    #expect(TodoDedupe.key("Adjust the heater", sources: [broad]) == TodoDedupe.key("Adjust the heater"))
+    #expect(TodoDedupe.key("Sign the contract in the office") == TodoDedupe.key("Sign the contract at the office"))
+    for deleted in [false, true] {
+        let marker = Todo(id: "d", text: deleted ? "" : sentence, state: .dismissed, origin: .extracted,
+                          day: "2026-12-02", created: todoDate(), updated: todoDate(),
+                          dedupeKey: original.dedupeKey, quoteMarks: original.quoteMarks,
+                          sources: [passage.source(quote: deleted ? "" : sentence)])
+        for (title, expected) in [("Turn off the lights", true), ("Turn on the alarm", true),
+                                  ("Turn on the lights", false), ("Turn off the alarm", false)] {
+            let item = TodoCandidate(text: title, due: nil, sources: [passage.source(quote: title)])
+            #expect(TodoDedupe.suppresses(marker, item) == expected, "\(title)")
+        }
+    }
 }
