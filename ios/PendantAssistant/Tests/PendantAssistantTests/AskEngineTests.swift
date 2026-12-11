@@ -928,3 +928,114 @@ struct StatusHookModel: AskModelSource {
     #expect(!String(describing: events).contains("secret orchard"))
     #expect(world.probes.apple.requests.isEmpty)
 }
+
+/// G1 (Gemini, round 2): a question scoped by date can't be phrase-searched. When nothing matches it and the
+/// index holds recordings carried over from an older index (or can't tell), they were never searched: the
+/// reply says the search isn't complete. With none carried over, it says nothing more.
+@Test func aScopedQuestionWithNoMatchSaysTheSearchIsIncompleteWhileCarriedOverRecordingsExist() async throws {
+    let world = AskWorld()
+    world.index.add(askID(10), day: "2026-11-29", ["The kite is blue."])
+    let carried = try world.engine(apple: [.text("unused"), .finish], phrases: ExactPhrases(hits: [], indexOnly: true))
+    let answer = try #require(await collect(carried.ask("amber lantern", scope: AskScope(dates: .last7Days))).turn?.answer)
+    #expect(answer.kind == .nothingFound)
+    #expect(answer.notices.contains(.searchIncomplete))
+    #expect(answer.results.isEmpty)
+    let none = try world.engine(apple: [.text("unused"), .finish], phrases: ExactPhrases(hits: [], indexOnly: false))
+    let complete = try #require(await collect(none.ask("amber lantern", scope: AskScope(dates: .last7Days))).turn?.answer)
+    #expect(complete.kind == .nothingFound)
+    #expect(!complete.notices.contains(.searchIncomplete))
+    #expect(world.probes.apple.requests.isEmpty)
+}
+
+/// Stops the run, and counts every recording Private, the first time the marks are asked after the model's
+/// status was read: assembly then has nothing to send.
+final class StopAndHideDuringAssembly: PrivacyMarks, @unchecked Sendable {
+    private let lock = NSLock()
+    private var armed = false
+    let control = AskControl()
+    func arm() { lock.withLock { armed = true } }
+    func privateRecordings(among ids: Set<String>) async -> Set<String> {
+        guard lock.withLock({ armed }) else { return [] }
+        control.stop()
+        return ids
+    }
+}
+
+struct ArmingHideModel: AskModelSource {
+    let inner: OnDeviceAskModel
+    let marks: StopAndHideDuringAssembly
+    func status() async -> AskModelStatus {
+        let status = await inner.status()
+        marks.arm()
+        return status
+    }
+    func stream(_ request: ModelRequest) -> AsyncThrowingStream<RoutedEvent, Error> { inner.stream(request) }
+}
+
+/// G2 (Gemini, round 2): a Stop during assembly wins over "nothing usable", even when assembly left every
+/// passage out.
+@Test func aStopDuringAssemblyWinsOverNothingUsable() async throws {
+    let world = AskWorld()
+    world.index.add(askID(10), day: "2026-11-29", ["The kite is blue."])
+    let marks = StopAndHideDuringAssembly()
+    let now = askNoon(world.today)
+    let model = ArmingHideModel(inner: OnDeviceAskModel(router: try askRouter(apple: [.text(#"Blue [1 "kite is blue"]."#), .finish],
+                                                                             probes: world.probes)),
+                                marks: marks)
+    let engine = AskEngine(retriever: PassageRetriever(index: world.index, marks: marks, now: { now }), model: model,
+                           history: world.store, now: { now })
+    let turn = AskTurn(id: "t", chatID: "c", position: 0, question: "What colour is the kite?", scope: AskScope(), asked: now)
+    let answer = await engine.answer(for: turn, earlier: [], control: marks.control, emit: { _ in })
+    #expect(answer.state == .stopped)
+    #expect(answer.text.isEmpty)
+    #expect(world.probes.apple.requests.isEmpty)
+}
+
+/// G4 (Gemini, round 2): B6's stop-word rule follows the passage's language. Spanish quotes with a content
+/// word count; a quote of Spanish stop words only does not ("dos" is one, so a bare "dos" grounds nothing);
+/// a number counts, alone or with its sign.
+@Test func citationQuotesFollowThePassagesLanguageAndKeepNumbers() {
+    func passage(_ text: String) -> RetrievedPassage {
+        RetrievedPassage(IndexedPassage(recordingID: askID(1), ordinal: 0, startOffset: 0, endOffset: 9, day: "2026-11-29",
+                                        date: askNoon("2026-11-29"), text: text, hash: "h", sourceRevision: nil, version: "v1"),
+                         isMatch: true)
+    }
+    func counts(_ quote: String, in text: String) -> Bool {
+        AskCitations.check("Sí [1 \"\(quote)\"].", passages: [1: passage(text)]).citations.count == 1
+    }
+    let spanish = "El médico dijo que la casa es azul y que pagué $90 por 5 libros y dos mapas."
+    #expect(counts("el médico", in: spanish))
+    #expect(counts("la casa", in: spanish))
+    #expect(!counts("el", in: spanish))
+    #expect(!counts("que la", in: spanish))
+    #expect(counts("5", in: spanish))
+    #expect(counts("$90", in: spanish))
+    #expect(!counts("dos", in: spanish))
+    #expect(counts("dos mapas", in: spanish))
+    #expect(counts("5", in: "I paid for 5 kites."))
+}
+
+/// G5 (codex review of 843d575): with no model, Ask offers the matching passages instead. A recording marked
+/// Private while the model's status was read is judged again before it is offered: its passage is neither
+/// shown nor saved.
+@Test func noModelNeverOffersARecordingMarkedPrivateMeanwhile() async throws {
+    let world = AskWorld()
+    world.index.add(askID(10), day: "2026-11-29", ["The kite is blue."])
+    world.index.add(askID(20), day: "2026-11-28", ["The kite string is red."])
+    let now = askNoon(world.today)
+    let marks = world.marks
+    let model = StatusHookModel(inner: OnDeviceAskModel(router: try askRouter(apple: [.text("unused"), .finish],
+                                                                             unavailable: "Needs iOS 26 or later",
+                                                                             probes: world.probes)),
+                                onStatus: { marks.set([askID(10)]) })
+    let engine = AskEngine(retriever: PassageRetriever(index: world.index, marks: marks, now: { now }), model: model,
+                           history: world.store, now: { now })
+    let turn = try #require(await collect(engine.ask("What about the kite?")).turn)
+    let answer = try #require(turn.answer)
+    #expect(answer.kind == .noModel("Needs iOS 26 or later"))
+    #expect(answer.results.map(\.recordingID) == [askID(20)])
+    #expect(!String(describing: answer).contains("kite is blue"))
+    let saved = try #require(await world.store.turn(turn.id)?.answer)
+    #expect(!String(describing: saved).contains("kite is blue"))
+    #expect(world.probes.apple.requests.isEmpty)
+}
