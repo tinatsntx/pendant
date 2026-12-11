@@ -470,3 +470,26 @@ func requestText(_ request: ModelRequest) -> String { request.messages.map(\.tex
     try await cache.prepare()
     #expect(try await cache.secureDeleteSetting() == 1)
 }
+
+/// Review of 664f204 (Codex r4881278513): when transcription finished but the deadline passed before card
+/// work could start, nothing is generated, yet days whose cards are out of date still ask for a charging
+/// run, within the same retry limit (transcription no longer needs one, so nothing else would).
+@MainActor
+@Test func aDeadlinePassedBeforeCardWorkStillAsksForARunWithinTheLimit() async throws {
+    let world = try makeCardsWorld()
+    defer { try? FileManager.default.removeItem(at: world.root) }
+    try await seedCardsLibrary(world.store)
+    let now = cardsDate(cardsDay2, "23:00:00")
+    let box = RetryBox(), runs = CallCount(), requests = CallCount()
+    let step = await ConversationChargeRun.perform(afterTranscription: nil, deadline: now.addingTimeInterval(-1), now: now,
+                                                   store: world.store, retries: box.retries,
+                                                   run: { _ in runs.call(); return .finished }, request: { requests.call() })
+    #expect(step == .rescheduled)
+    #expect(runs.value == 0 && requests.value == 1)
+    for _ in 0..<4 {
+        await ConversationChargeRun.perform(afterTranscription: nil, deadline: now, now: now, store: world.store, retries: box.retries,
+                                            run: { _ in runs.call(); return .finished }, request: { requests.call() })
+    }
+    #expect(runs.value == 0)
+    #expect(requests.value == ConversationChargeRun.retryLimit)
+}
