@@ -26,6 +26,8 @@ final class KeeperChargingStart {
 
     /// Records the queue's next charging run from `next`, and whether a run is needed at all.
     func needsCharging(_ next: () async throws -> Date?) async throws -> Bool {
+        // A check that fails leaves no start, so a retry request never carries an older spaced start.
+        start = nil
         start = try await next()
         return start != nil
     }
@@ -36,9 +38,13 @@ final class KeeperChargingStart {
     }
 
     /// Whether a charging request asking to start at `earliest` (nil: whenever the system allows) is
-    /// submitted while another may already be queued with `queuedEarliest`.
+    /// submitted while another may already be queued with `queuedEarliest`. Submitting the same
+    /// identifier replaces the queued request, so a spaced retry gives way to one that may start sooner,
+    /// such as new work an engine can serve now. A request that may start at any time is kept.
     static func submits(queued: Bool, queuedEarliest: Date?, earliest: Date?) -> Bool {
-        !queued
+        guard queued else { return true }
+        guard let queuedEarliest else { return false }
+        return earliest.map { $0 < queuedEarliest } ?? true
     }
 }
 
