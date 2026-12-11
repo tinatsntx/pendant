@@ -383,10 +383,12 @@ public enum TodoExtraction {
     /// "3.5" and "9 p.m. tomorrow" stay whole (Gemini review G3); "!", "?", "。", "！", "？" and a line break always end
     /// one. A quote with a period of its own that does cut ("Dr. Lee") spans the pieces it cuts, so the sentence is
     /// the shortest run of consecutive pieces holding the whole quote: a day named in the next sentence is never its
-    /// due date (review round 1, C6). Of runs as short, the first, unless it does not open with the quote (an
-    /// instruction, "Call Alice on Friday") and a later one says an obligation (`obliges`: "I must call Alice on
-    /// Friday" over "I used to call Alice on Monday"); then the first of those (Codex review, PR #62, r4892750373;
-    /// a plain "will" or "have" is no obligation, review of the round 3 delta, B).
+    /// due date (review round 1, C6). Of runs as short, the first, unless it is neither an instruction (the quote
+    /// opens its sentence, after filler such as "okay", "please" or "can you") nor the speaker's own obligation or
+    /// intention (`speakersCue`), and a later one is either: then the first of those. So "I must call Alice on
+    /// Friday" wins over "I used to call Alice on Monday", but "Mom has to", "Bob should", "Mom will" or "I don't
+    /// need to" never win (Codex review, PR #62, r4892750373; review of the round 3 delta, B; re-check of c82665a, G).
+    /// Linear in the text.
     static func sentence(of quote: String, in text: String) -> String {
         let wanted = QueryTerms.words(quote)
         guard !wanted.isEmpty else { return text }
@@ -402,44 +404,85 @@ public enum TodoExtraction {
         // of pieces was cubic (Codex review, PR #62).
         var words: [String] = []
         var piece: [Int] = []
-        var obligation = Array(repeating: false, count: pieces.count)
-        var opens: [Int] = []
+        // Each piece's first word and its first word after leading filler.
+        var starts: [Int] = [], opens: [Int] = []
         for (number, range) in pieces.enumerated() {
             let pieceWords = QueryTerms.words(String(text[range]))
-            opens.append(words.count)
+            starts.append(words.count)
+            opens.append(words.count + leadingFiller(pieceWords))
             words += pieceWords
             piece += Array(repeating: number, count: pieceWords.count)
-            obligation[number] = obliges(pieceWords)
         }
         guard wanted.count <= words.count else { return text }
-        var best: (first: Int, last: Int, obliges: Bool, instruction: Bool)?
+        // Whether the speaker's own obligation or intention is said earlier in the same piece, for each word.
+        var ownBefore = Array(repeating: false, count: words.count)
+        var said = false
+        for index in words.indices {
+            if index == starts[piece[index]] { said = false }
+            ownBefore[index] = said
+            let number = piece[index]
+            let end = number + 1 < starts.count ? starts[number + 1] : words.count
+            if speakersCue(words, at: index, start: starts[number], open: opens[number], end: end) { said = true }
+        }
+        let subjects: Set<String> = ["i", "we", "you", "he", "she", "they", "it"]
+        var best: (first: Int, last: Int, counts: Bool)?
         for place in 0...(words.count - wanted.count) where words[place] == wanted[0] {
             guard words[place..<(place + wanted.count)].elementsEqual(wanted) else { continue }
             let first = piece[place], last = piece[place + wanted.count - 1]
-            let found = (first: first, last: last, obliges: obligation[first...last].contains(true), instruction: opens[first] == place)
+            let open = opens[first]
+            let instruction = place == open || (place == open + 1 && !subjects.contains(words[open]))
+            let found = (first: first, last: last, counts: instruction || ownBefore[place])
             guard let current = best else {
                 best = found
                 continue
             }
             let span = found.last - found.first, bestSpan = current.last - current.first
-            if span < bestSpan || (span == bestSpan && found.obliges && !current.obliges && !current.instruction) { best = found }
+            if span < bestSpan || (span == bestSpan && found.counts && !current.counts) { best = found }
         }
         return best.map { String(text[pieces[$0.first].lowerBound..<pieces[$0.last].upperBound]) } ?? text
     }
 
-    /// Whether `words` (folded) say an obligation or an intention to act: "need to", "have to", "has to", "got to",
-    /// "must", "gotta", "should", "remember to", "tengo que", "hay que", "debo", "necesito". A plain auxiliary ("will",
-    /// "would", "have", "going") is not one.
-    static func obliges(_ words: [String]) -> Bool {
-        let single: Set<String> = ["must", "gotta", "should", "debo", "debes", "debe", "debemos", "deben", "necesito",
-                                   "necesitas", "necesita", "necesitamos", "necesitan"]
-        let before: [String: Set<String>] = [
-            "to": ["need", "needs", "have", "has", "got", "remember", "forget"],
-            "que": ["tengo", "tienes", "tiene", "tenemos", "tienen", "hay"],
-        ]
-        for (index, word) in words.enumerated() {
-            if single.contains(word) { return true }
-            if index > 0, let heads = before[word], heads.contains(words[index - 1]) { return true }
+    /// How many of `words` (folded) open a sentence as filler before an instruction: "okay", "ok", "so", "please",
+    /// "just", "and", "then", "vale", "pues", "can you", "could you", "would you", "por favor".
+    static func leadingFiller(_ words: [String]) -> Int {
+        let single: Set<String> = ["okay", "ok", "so", "please", "just", "and", "then", "vale", "pues"]
+        let pairs: Set<[String]> = [["can", "you"], ["could", "you"], ["would", "you"], ["por", "favor"]]
+        var index = 0
+        while index < words.count {
+            if single.contains(words[index]) {
+                index += 1
+            } else if index + 1 < words.count, pairs.contains([words[index], words[index + 1]]) {
+                index += 2
+            } else {
+                break
+            }
+        }
+        return index
+    }
+
+    /// Whether the word at `index` of the piece `start..<end` (its filler ending at `open`) says the speaker's own
+    /// obligation or intention: "need to", "have to", "has to", "got to", "going to", "want to", "remember to",
+    /// "must", "should", "will", "'ll", "gotta", "gonna", "wanna", "let's", or the Spanish "tengo que", "tenemos que",
+    /// "hay que", "voy a", "vamos a", "necesito", "debo", "quiero". An English one counts only with "I" or "we" up to
+    /// three words before it, or with no subject at the sentence's start; none counts after a negation ("not", "don't",
+    /// "never", "no", "nunca"). Constant work per word.
+    static func speakersCue(_ words: [String], at index: Int, start: Int, open: Int, end: Int) -> Bool {
+        let word = words[index]
+        let next = index + 1 < end ? words[index + 1] : nil
+        let negations: Set<String> = ["not", "never", "no", "don", "doesn", "didn", "won", "t", "cannot", "dont", "doesnt",
+                                      "wont", "nunca"]
+        let spanishSingle: Set<String> = ["necesito", "necesitamos", "debo", "debemos", "quiero", "queremos"]
+        let spanishPairs: [String: Set<String>] = ["que": ["tengo", "tenemos", "hay"], "a": ["voy", "vamos"]]
+        if spanishSingle.contains(word) || next.map({ spanishPairs[$0]?.contains(word) ?? false }) == true {
+            return !(max(start, index - 2)..<index).contains { negations.contains(words[$0]) }
+        }
+        if word == "let", next == "s" { return true }
+        let englishSingle: Set<String> = ["must", "should", "will", "ll", "gotta", "gonna", "wanna", "shall"]
+        let englishHeads: Set<String> = ["need", "needs", "have", "has", "got", "going", "want", "remember"]
+        guard englishSingle.contains(word) || (englishHeads.contains(word) && next == "to") else { return false }
+        if index == open { return true }
+        for subject in stride(from: index - 1, through: max(start, index - 3), by: -1) where ["i", "we"].contains(words[subject]) {
+            return !((subject + 1)..<index).contains { negations.contains(words[$0]) }
         }
         return false
     }
@@ -502,8 +545,8 @@ public enum TodoExtraction {
 ///   every one of the other's (two at least), an object word among them: a re-transcription that moved the
 ///   passage's times or changed a word, the model's short instruction ("Call the plumber") against the extractive
 ///   engine's whole sentence ("I need to call the plumber tomorrow about the leak");
-/// - neither has an object word, and one's content words hold the other's ("I need to call him tomorrow", "Call
-///   him tomorrow"); or
+/// - neither has an object word, and their content words are the same ("I need to call him tomorrow", "Call him
+///   tomorrow"; not "Schedule the call"); or
 /// - their quotes say the same words: at least half of the shorter quote's marks (one at least) are in the
 ///   other's, as when the model words an item anew ("Phone the plumber") from the words it was said in. A mark
 ///   is a pair of words said one after the other, an object word one of them.
@@ -565,7 +608,7 @@ public enum TodoDedupe {
         forms.subtract(["meeting", "cleaning", "washing", "cooking", "reading", "finding", "setting"])
         forms.formUnion(["bought", "sent", "took", "taken", "brought", "paid", "made", "did", "done", "wrote", "written",
                          "got", "gotten", "told", "saw", "seen", "met", "went", "gone", "came", "gave", "given", "found",
-                         "spoke", "spoken", "picking", "dropping", "setting", "putting", "emailing", "emailed"])
+                         "spoke", "spoken", "picking", "dropping", "putting", "emailing", "emailed"])
         let spanishAr = ["llamar", "comprar", "enviar", "mandar", "pagar", "llevar", "reservar", "arreglar", "preguntar",
                          "terminar", "limpiar", "lavar", "cocinar", "visitar", "renovar", "firmar", "imprimir", "cancelar",
                          "regar", "sacar", "buscar", "contestar", "avisar", "recordar", "entregar", "revisar", "hablar",
@@ -634,12 +677,10 @@ public enum TodoDedupe {
             if Double(shared.count) / Double(words.union(others).count) >= sharedWords { return true }
             if min(words.count, others.count) >= 2, words.isSubset(of: others) || others.isSubset(of: words) { return true }
         }
-        // Two wordings with no object word ("I need to call him tomorrow", "Call him tomorrow"): one item when one's
-        // content holds the other's, as before object words (review of the round 3 delta, A).
-        if objects(words).isEmpty, objects(others).isEmpty, !words.isEmpty, !others.isEmpty,
-           words.isSubset(of: others) || others.isSubset(of: words) {
-            return true
-        }
+        // Two wordings with no object word ("I need to call him tomorrow", "Call him tomorrow"): one item when they
+        // say the same, never when one only holds the other's verb ("Schedule the call"; review of the round 3 delta,
+        // A; re-check of c82665a, E).
+        if objects(words).isEmpty, objects(others).isEmpty, !words.isEmpty, words == others { return true }
         let pairs = Set(marks.split(separator: " ")), otherPairs = Set(otherMarks.split(separator: " "))
         guard !pairs.isEmpty, !otherPairs.isEmpty else { return false }
         return pairs.intersection(otherPairs).count >= max(1, (min(pairs.count, otherPairs.count) + 1) / 2)
