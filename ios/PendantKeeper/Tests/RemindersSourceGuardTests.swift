@@ -152,6 +152,65 @@ final class RemindersSourceGuardTests: XCTestCase {
         XCTAssertEqual(occurrences(of: "deleteList(", in: sheets), 1)
     }
 
+    // MARK: Review round 1 of PR #63
+
+    /// R1/R2: the list-name alert hands its request to its button, which passes it, and the name typed, to
+    /// `saveName`. SwiftUI clears the alert's presentation (and with it `naming`) as the button's action returns,
+    /// before the save's task runs, so a save that read `naming` itself found nil and did nothing.
+    func testNamingAListSurvivesTheAlertClosing() throws {
+        let sheets = try code("RemindersSheets.swift")
+        let lists = section(sheets, from: "struct RemindersListsSheet: View {", to: "\n}\n")
+        XCTAssertTrue(lists.contains("presenting: naming) { request in"))
+        XCTAssertTrue(lists.contains("let typed = name\n                    Task { await saveName(request, name: typed) }"))
+        let save = section(lists, from: "private func saveName(", to: "\n    }\n")
+        XCTAssertTrue(save.hasPrefix("private func saveName(_ request: Naming, name: String) async {"))
+        XCTAssertFalse(save.contains("guard let naming"))
+        XCTAssertFalse(save.contains("self.naming"))
+        XCTAssertEqual(occurrences(of: "saveName(", in: lists), 2)
+    }
+
+    /// R3: a row action's failure is kept apart from the tab's read problem, so the reload the action triggers
+    /// doesn't clear it as soon as it shows.
+    func testARowActionsFailureOutlivesTheReloadItTriggers() throws {
+        let views = try code("RemindersViews.swift")
+        let load = section(views, from: "private func load() async {", to: "\n    }\n")
+        XCTAssertFalse(load.contains("problem = nil"))
+        XCTAssertTrue(load.contains("problems.readSucceeded()"))
+        XCTAssertFalse(load.contains("actionSucceeded"))
+        let apply = section(views, from: "private func apply(_ action: RemindersAction, to todo: Todo) async {", to: "\n    }\n")
+        XCTAssertTrue(apply.contains("problems.actionFailed(RemindersWording.couldNotSave)"))
+        XCTAssertTrue(apply.contains("problems.actionSucceeded()"))
+        XCTAssertEqual(occurrences(of: "@State private var problem:", in: views), 0)
+    }
+
+    /// R4: an open detail sheet reads its sources again after a change here or in a charging run and when Keeper
+    /// comes back to the foreground, and shows them with their time only from the moment either happens until then.
+    func testAnOpenDetailSheetReadsItsSourcesAgain() throws {
+        let sheets = try code("RemindersSheets.swift")
+        XCTAssertTrue(sheets.contains(".task(id: SourceReload(privacy: privacyRevision, revision: service.revision, active: scenePhase == .active)) {"))
+        XCTAssertTrue(sheets.contains(".onChange(of: service.revision) { sources.invalidate() }"))
+        XCTAssertTrue(sheets.contains(".onChange(of: scenePhase) { _, phase in\n                if phase != .active { sources.invalidate() }"))
+        XCTAssertEqual(occurrences(of: ".task(id: privacyRevision)", in: sheets), 0)
+    }
+
+    /// R6: the tab's rows never draw a source's quote; only the detail sheet does, from `TodoBook.sources(of:)` as
+    /// `RemindersSourceRow` allows it.
+    func testTheRowsNeverDrawAQuote() throws {
+        let views = try code("RemindersViews.swift")
+        XCTAssertEqual(occurrences(of: "quote", in: views), 0)
+        XCTAssertEqual(occurrences(of: "sources.first", in: views), 1)
+        XCTAssertTrue(views.contains("return \"Heard \" + first.date.formatted("))
+    }
+
+    /// R7: a source's play button sets the route, the sheet closes, and only its dismissal opens the recording.
+    func testClosingTheSheetOpensTheChosenRecording() throws {
+        let views = try code("RemindersViews.swift")
+        XCTAssertTrue(views.contains(".sheet(item: $selected, onDismiss: openPendingRoute) { selection in"))
+        XCTAssertTrue(views.contains("play: { pendingRoute = $0 }"))
+        XCTAssertTrue(views.contains("private func openPendingRoute() {\n        guard let route = pendingRoute else { return }\n        pendingRoute = nil\n        path.append(route)\n    }"))
+        XCTAssertEqual(occurrences(of: "openPendingRoute", in: views), 2)
+    }
+
     private func section(_ text: String, from start: String, to end: String,
                          file: StaticString = #filePath, line: UInt = #line) -> String {
         guard let lower = text.range(of: start) else {

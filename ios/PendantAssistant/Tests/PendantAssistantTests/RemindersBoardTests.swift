@@ -314,3 +314,75 @@ private func board(_ book: TodoBook, filter: RemindersFilter = .all) async throw
     #expect(RemindersRoute.playing(PassageLink(recordingID: "dev:1:e1:7:0", offset: 42.5))
         == .passage(recordingID: "dev:1:e1:7:0", offset: 42.5))
 }
+
+// MARK: Review round 1 of PR #63
+
+/// R5: a due time in the hour a spring-forward change skips (02:30 on 14 March 2027 in Chicago) is kept by the
+/// editor unless the owner changes the date: Save, Accept, Dismiss and Done never rewrite it or mark it edited.
+@Test func aDueTimeInTheSkippedHourSurvivesTheEditor() async throws {
+    let gap = TodoDue(day: "2027-03-14", time: "02:30")
+    let todo = Todo(id: "cat", text: "Feed the cat", state: .suggested, due: gap, origin: .extracted, day: "2027-03-13",
+                    created: todoDate(), updated: todoDate(), sources: [todoPassage(0, "Feed the cat at 2:30.").source(quote: "Feed the cat")])
+    let store = MemoryTodoStore()
+    await store.seed([todo])
+    // The detail sheet seeds its pickers from the stored due date and saves what they say.
+    let seeded = try #require(RemindersCalendar.date(of: gap, in: phone))
+    let shown = RemindersCalendar.due(from: seeded, withTime: true, in: phone)
+    try await book(store).save(todo, text: todo.text, listID: todo.listID, due: shown)
+    let after = try #require(await store.todo("cat"))
+    #expect(after.due == gap)
+    #expect(!after.edited)
+}
+
+/// A store whose days have been pulled: `MemoryTodoStore` with `todoDays()` answering `days`.
+private actor PulledDaysStore: TodoStore {
+    let base = MemoryTodoStore()
+    let days: [TodoDayRecord]
+
+    init(days: [TodoDayRecord]) { self.days = days }
+
+    func todoLists() async throws -> [TodoList] { try await base.todoLists() }
+    func todos() async throws -> [Todo] { try await base.todos() }
+    func todo(_ id: String) async throws -> Todo? { try await base.todo(id) }
+    func todoDays() async throws -> [TodoDayRecord] { days }
+    func todoChunks(onDay day: String) async throws -> [String: String] { try await base.todoChunks(onDay: day) }
+    func beginTodoDay(_ day: String, keeping chunks: Set<String>, stillCurrent: @escaping @Sendable () -> Bool) async throws -> TodoDayStart {
+        try await base.beginTodoDay(day, keeping: chunks, stillCurrent: stillCurrent)
+    }
+    func storeTodoChunk(_ suggestions: TodoChunkSuggestions, makeID: @escaping @Sendable () -> String,
+                        stillCurrent: @escaping @Sendable () -> Bool) async throws -> Int {
+        try await base.storeTodoChunk(suggestions, makeID: makeID, stillCurrent: stillCurrent)
+    }
+    func finishTodoDay(_ record: TodoDayRecord, stillCurrent: @escaping @Sendable () -> Bool) async throws {
+        try await base.finishTodoDay(record, stillCurrent: stillCurrent)
+    }
+    func undecidedSuggestionRecordings() async throws -> (recordings: Set<String>, unsourced: Bool) {
+        try await base.undecidedSuggestionRecordings()
+    }
+    func removeUndecidedSuggestions(judged: Set<String>, marked: Set<String>, everything: Bool) async throws -> Int {
+        try await base.removeUndecidedSuggestions(judged: judged, marked: marked, everything: everything)
+    }
+    func addTodo(_ todo: Todo) async throws { try await base.addTodo(todo) }
+    func setTodoState(_ id: String, to state: TodoState, at date: Date) async throws { try await base.setTodoState(id, to: state, at: date) }
+    func editTodoText(_ id: String, to text: String, at date: Date) async throws { try await base.editTodoText(id, to: text, at: date) }
+    func setTodoDue(_ id: String, to due: TodoDue?, at date: Date) async throws { try await base.setTodoDue(id, to: due, at: date) }
+    func moveTodo(_ id: String, toList listID: String, at date: Date) async throws { try await base.moveTodo(id, toList: listID, at: date) }
+    func deleteTodo(_ id: String, at date: Date) async throws { try await base.deleteTodo(id, at: date) }
+    func createTodoList(_ list: TodoList) async throws { try await base.createTodoList(list) }
+    func renameTodoList(_ id: String, to name: String) async throws { try await base.renameTodoList(id, to: name) }
+    func deleteTodoList(_ id: String) async throws { try await base.deleteTodoList(id) }
+}
+
+/// R8: the snapshot counts the days the charging run has pulled, so the tab tells "to-dos arrive after a charge"
+/// (none pulled) from "no to-dos yet" (pulled, nothing found).
+@Test func theSnapshotCountsPulledDaysForTheEmptyState() async throws {
+    let none = TodoBook(store: PulledDaysStore(days: []), index: AskIndex(), marks: SwitchableMarks(), timeZone: todoZone)
+    let waiting = try await none.remindersSnapshot()
+    #expect(waiting.pulledDays == 0)
+    #expect(RemindersBoard.make(waiting, today: "2026-12-02", filter: .all).empty == .waitingForCharge)
+    let days = ["2026-11-30", "2026-12-01"].map { TodoDayRecord(day: $0, fingerprint: "f-\($0)", writer: TodoWriterKey.extractive, updated: todoDate()) }
+    let read = TodoBook(store: PulledDaysStore(days: days), index: AskIndex(), marks: SwitchableMarks(), timeZone: todoZone)
+    let nothing = try await read.remindersSnapshot()
+    #expect(nothing.pulledDays == 2)
+    #expect(RemindersBoard.make(nothing, today: "2026-12-02", filter: .all).empty == .nothingYet)
+}
