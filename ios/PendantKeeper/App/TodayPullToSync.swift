@@ -15,14 +15,14 @@ enum TodayPullToSync: Equatable {
         return canSync ? .start : .unavailable
     }
 
-    static let unavailableNote = "Sync isn’t available right now. Open the Sync tab for details."
-    static let choosePendantNote = "Choose your Pendant on the Sync tab."
+    static let unavailableNote = "Sync isn’t available right now. Open Pendant › Sync for details."
+    static let choosePendantNote = "Choose your Pendant in Pendant › Sync."
     static let finishedNote = "Sync finished."
     static let exportNote = "Sync will start when the export finishes."
     static let storageCheckNote = "Keeper will check the Pendant’s storage first, as soon as it can."
 
     /// A short line for Today from the engine's own message: a pull that ended (failed, deferred, finished) keeps
-    /// saying why, and a chooser prompt points to the Sync tab instead.
+    /// saying why, and a chooser prompt points to Pendant › Sync instead.
     static func outcome(_ message: String) -> String {
         let text = message.trimmingCharacters(in: .whitespacesAndNewlines)
         if text.isEmpty { return finishedNote }

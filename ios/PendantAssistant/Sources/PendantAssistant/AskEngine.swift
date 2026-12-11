@@ -114,6 +114,46 @@ final class AskControl: @unchecked Sendable {
     }
 }
 
+/// The questions being answered now, shared by every copy of one engine (review round 1 of PR #60, F1): a
+/// screen opened again while an answer is written shows it as still being answered, and a second run of the
+/// same question is refused.
+public final class AskRunningTurns: @unchecked Sendable {
+    private let lock = NSLock()
+    private var running: Set<String> = []
+    private var waiters: [String: [CheckedContinuation<Void, Never>]] = [:]
+
+    public init() {}
+
+    /// Whether `turnID` is being answered now.
+    public func contains(_ turnID: String) -> Bool { lock.withLock { running.contains(turnID) } }
+
+    /// Every question being answered now.
+    public var snapshot: Set<String> { lock.withLock { running } }
+
+    /// Returns once `turnID` is no longer being answered (at once when it isn't).
+    public func finished(_ turnID: String) async {
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            let done = lock.withLock { () -> Bool in
+                guard running.contains(turnID) else { return true }
+                waiters[turnID, default: []].append(continuation)
+                return false
+            }
+            if done { continuation.resume() }
+        }
+    }
+
+    /// Marks `turnID` as being answered; false when it already is.
+    func claim(_ turnID: String) -> Bool { lock.withLock { running.insert(turnID).inserted } }
+
+    func release(_ turnID: String) {
+        let resumed = lock.withLock { () -> [CheckedContinuation<Void, Never>] in
+            running.remove(turnID)
+            return waiters.removeValue(forKey: turnID) ?? []
+        }
+        for waiter in resumed { waiter.resume() }
+    }
+}
+
 /// The answer's text as it streams in.
 final class AskTextBuffer: @unchecked Sendable {
     private let lock = NSLock()
@@ -147,6 +187,8 @@ public struct AskEngine: Sendable {
     public var phrases: (any PhraseSearching)?
     public var now: @Sendable () -> Date
     public var makeID: @Sendable () -> String
+    /// The questions this engine is answering now; copies of the engine share it.
+    public let running: AskRunningTurns
 
     /// Passages sent to an on-device model (design §2.3, "Model size").
     public static let passagesOnDevice = 6
@@ -172,6 +214,7 @@ public struct AskEngine: Sendable {
         self.phrases = phrases
         self.now = now
         self.makeID = makeID
+        self.running = AskRunningTurns()
     }
 
     /// The Private marks retrieval and request assembly judge with.
@@ -193,7 +236,8 @@ public struct AskEngine: Sendable {
         run(.ask(question: prompt.question, searchText: prompt.searchText, scope: scope ?? prompt.scope, chatID: chatID))
     }
 
-    /// Asks a stored question again with the same scope, replacing its answer once the new one is stored.
+    /// Asks a stored question again with the same scope, replacing its answer once the new one is stored. A
+    /// question already being answered is not asked again: the run ends at once with no events.
     public func retry(_ turnID: String) -> AskRun {
         run(.retry(turnID: turnID))
     }
@@ -227,6 +271,9 @@ public struct AskEngine: Sendable {
         var turn: AskTurn
         var earlier: [AskTurn] = []
         var notSaved: String?
+        // The question this run answers, released once its answer is stored (or not saved).
+        var claimed: String?
+        defer { if let claimed { running.release(claimed) } }
         switch start {
         case .ask(let question, let searchText, let scope, let chatID):
             let text = Self.capped(question.trimmingCharacters(in: .whitespacesAndNewlines), Self.questionCharacters)
@@ -242,7 +289,9 @@ public struct AskEngine: Sendable {
                 chat = makeID()
                 newChat = AskChat(id: chat, title: AskChat.title(for: text), created: asked, updated: asked)
             }
-            turn = AskTurn(id: makeID(), chatID: chat, position: (earlier.map(\.position).max() ?? -1) + 1, question: text,
+            let turnID = makeID()
+            if running.claim(turnID) { claimed = turnID }
+            turn = AskTurn(id: turnID, chatID: chat, position: (earlier.map(\.position).max() ?? -1) + 1, question: text,
                            scope: scope, searchText: searchText, asked: asked)
             do {
                 // The store allocates the position in the same write as the question.
@@ -251,6 +300,9 @@ public struct AskEngine: Sendable {
                 notSaved = AskWording.notSaved(error)
             }
         case .retry(let turnID):
+            // One run per question: a Retry of a question being answered now is refused.
+            guard running.claim(turnID) else { return nil }
+            claimed = turnID
             guard let stored = try? await history.turn(turnID) else { return nil }
             turn = stored
             turn.answer = nil

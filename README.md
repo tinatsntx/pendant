@@ -11,7 +11,7 @@ GitHub Actions builds Pendant Keeper as an unsigned IPA file, and you install it
 3. The file is named `Pendant-Keeper-<version>-<build>-<commit>-unsigned.ipa`: the build number is the Actions run number, and the commit is the short commit ID.
 4. Install only from runs on `main` titled **Install: Pendant Keeper build …**. Never install a file that starts with `TEST-`: those are test builds from pull requests or from manual runs on other branches (run title "TEST build … do not install", shown as **PK TEST** on the home screen).
 
-Each update installs over the existing app and keeps its recordings, as long as Signulous signs it with the same account as the copy already on your phone. If iOS refuses an update, keep the app you have. Don't delete it, because deleting it erases its recordings. **Archive** tab → **About** (at the bottom) shows the installed version, build and commit.
+Each update installs over the existing app and keeps its recordings, as long as Signulous signs it with the same account as the copy already on your phone. If iOS refuses an update, keep the app you have. Don't delete it, because deleting it erases its recordings. **Pendant** tab → **Archive** → **About** (at the bottom) shows the installed version, build and commit.
 
 For developers: builds made on a Mac are the same app. Install them through Signulous too: iOS only accepts an update signed by the same account as the installed app, and installing straight from Xcode would be refused. See [`ios/PendantKeeper/README.md`](ios/PendantKeeper/README.md).
 

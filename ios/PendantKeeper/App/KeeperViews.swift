@@ -9,6 +9,7 @@ struct SyncTab: View {
     var body: some View {
         NavigationStack {
             List {
+                PendantSectionPickerSection()
                 if engine.phase == .idle, engine.recoveryNeeded || engine.journalProblem != nil {
                     Section {
                         Label(engine.journalProblem ?? "The last sync was interrupted. Stop it on your Pendant before syncing again.",
@@ -282,6 +283,7 @@ struct ArchiveTab: View {
     var body: some View {
         NavigationStack {
             List {
+                PendantSectionPickerSection()
                 Section("Your library") {
                     LabeledContent("Audio saved", value: String(format: "%.1f hrs", Double(engine.summary.pages) * 1.4 / 3600))
                     if !engine.summary.days.isEmpty {

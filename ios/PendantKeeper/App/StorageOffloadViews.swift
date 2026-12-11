@@ -1,6 +1,15 @@
 #if os(iOS)
+import Observation
 import SwiftUI
 import PendantCore
+
+/// A full backup's iCloud download, asked for and not yet finished or cancelled.
+@MainActor
+@Observable
+final class StorageOffloadDownloadRequest {
+    static let shared = StorageOffloadDownloadRequest()
+    var active = false
+}
 
 struct StorageOffloadSection: View {
     @Environment(SyncEngine.self) private var engine
@@ -12,7 +21,14 @@ struct StorageOffloadSection: View {
     @State private var exports: [URL] = []
     @State private var selected: URL?
     @State private var confirming = false
-    @State private var downloading = false
+    /// Whether "Full backup with iCloud audio" is downloading. Held outside the view, so switching the Pendant tab
+    /// to Sync and back resumes the download as switching tabs did when Archive was a tab of its own (review
+    /// round 1 of PR #60, F9): the download task stops while Archive isn't shown and starts again when it is.
+    @State private var download = StorageOffloadDownloadRequest.shared
+    private var downloading: Bool {
+        get { download.active }
+        nonmutating set { download.active = newValue }
+    }
     @State private var progress = 0
     @State private var total = 0
     @State private var problem: String?

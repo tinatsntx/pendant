@@ -43,9 +43,17 @@ public struct AskStars: Sendable {
     }
 
     public func star(_ citation: AskCitation) async throws {
-        try await history.star(StarredPassage(recordingID: citation.recordingID, offset: citation.startOffset,
-                                              endOffset: citation.endOffset, ordinal: citation.ordinal,
-                                              passageHash: citation.passageHash, date: citation.date, created: now()))
+        try await history.star(starred(citation))
+    }
+
+    private func starred(_ citation: AskCitation) -> StarredPassage {
+        StarredPassage(recordingID: citation.recordingID, offset: citation.startOffset, endOffset: citation.endOffset,
+                       ordinal: citation.ordinal, passageHash: citation.passageHash, date: citation.date, created: now())
+    }
+
+    private func starred(_ passage: IndexedPassage) -> StarredPassage {
+        StarredPassage(recordingID: passage.recordingID, offset: passage.startOffset, endOffset: passage.endOffset,
+                       ordinal: passage.ordinal, passageHash: passage.hash, date: passage.date, created: now())
     }
 
     public func star(_ passage: RetrievedPassage) async throws {
@@ -55,9 +63,7 @@ public struct AskStars: Sendable {
     }
 
     public func star(_ passage: IndexedPassage) async throws {
-        try await history.star(StarredPassage(recordingID: passage.recordingID, offset: passage.startOffset,
-                                              endOffset: passage.endOffset, ordinal: passage.ordinal,
-                                              passageHash: passage.hash, date: passage.date, created: now()))
+        try await history.star(starred(passage))
     }
 
     public func unstar(recordingID: String, offset: TimeInterval) async throws {
@@ -66,6 +72,21 @@ public struct AskStars: Sendable {
 
     public func isStarred(recordingID: String, offset: TimeInterval) async throws -> Bool {
         try await history.stars().contains { $0.recordingID == recordingID && $0.offset == offset }
+    }
+
+    /// A star button's tap: unstars the citation's passage if it is starred now, else stars it, judged by
+    /// what is stored, never by an icon drawn before a star changed elsewhere (review round 1 of PR #60, F7).
+    /// The history reads and flips the star in one write, so two quick taps leave it as it was (review round 2,
+    /// H3). Returns whether it is starred afterwards.
+    @discardableResult
+    public func toggle(_ citation: AskCitation) async throws -> Bool {
+        try await history.toggleStar(starred(citation))
+    }
+
+    /// As `toggle(_:)` for a citation, for a passage in the recording view.
+    @discardableResult
+    public func toggle(_ passage: IndexedPassage) async throws -> Bool {
+        try await history.toggleStar(starred(passage))
     }
 
     /// Every star, newest first. A star's text is shown only when its passage reads back exactly as

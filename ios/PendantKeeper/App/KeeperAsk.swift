@@ -38,6 +38,15 @@ struct KeeperAsk: Sendable {
         guard let privacy = KeeperPrivacy.shared, let transcripts = try KeeperTranscripts.existingStore() else { return nil }
         return try make(privacy: privacy, transcripts: transcripts)
     }
+
+    /// The most passages one recording's star list reads (phase 3b-2).
+    static let starrablePassages = 10_000
+
+    /// A recording's passages as the passage index holds them, so the recording view can star one (phase 3b-2).
+    /// A star keeps the passage's position and hash, never its text (`AskStars`).
+    func passages(ofRecording id: String) async throws -> [IndexedPassage] {
+        try await stars.index.passages(ofRecording: id, ordinals: 0...(Self.starrablePassages - 1)).passages
+    }
 }
 
 /// Phrase search over the transcript library (`TranscriptStore.search`), for words only an older index
