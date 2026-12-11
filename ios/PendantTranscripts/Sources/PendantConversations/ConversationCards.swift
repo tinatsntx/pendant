@@ -80,8 +80,29 @@ public struct ConversationCardReader: Sendable {
 
     /// Throws where `TranscriptStore.daySnapshot` throws. A missing or unreadable cache only means no notes.
     public func cards(for day: String) async throws -> DayConversations {
+        try await cardsAndCacheState(for: day).cards
+    }
+
+    /// The day's cards, whether the cache could be read for them, and whether the Private marks could judge them
+    /// (Phase 2b: Today falls back to its content from before cards when the cache could not be read, and shows
+    /// time and duration only, saying the marks can't be read, when they could not judge).
+    /// - `cacheOpened` is false when the cache file exists but cannot be opened or read now (a locked iPhone, a
+    ///   lock held past the timeout, an I/O error): every card then has no notes, though some may be written. A
+    ///   missing or damaged file opens as empty.
+    /// - `privacyKnown` is false when the marks could not judge before or after the read
+    ///   (`ConversationPrivacy.isUnknown`, the charge run's rule): every card then reads as Private, which is not
+    ///   a decision that it is.
+    /// Throws where `cards(for:)` throws.
+    public func cardsAndCacheState(for day: String) async throws
+        -> (cards: DayConversations, cacheOpened: Bool, privacyKnown: Bool) {
+        let unknownBefore = await ConversationPrivacy.isUnknown(marks)
         let read = try await ConversationDay.read(day, store: store, marks: marks, rules: rules)
-        let cached = (try? await cache.conversations(on: day)) ?? []
+        let cached: [StoredConversation]
+        var cacheOpened = true
+        do { cached = try await cache.conversationsOrUnavailable(on: day) } catch {
+            cached = []
+            cacheOpened = false
+        }
         let byID = Dictionary(cached.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         let generating = activity.generatingDay == day
         let cards = read.spans.map { span -> ConversationCard in
@@ -97,6 +118,7 @@ public struct ConversationCardReader: Sendable {
             return ConversationCard(id: span.id, day: day, start: span.start, end: span.end, firstPassage: span.firstPassage,
                                     sources: span.sources, state: state)
         }
-        return DayConversations(day: day, cards: cards)
+        let unknownAfter = await ConversationPrivacy.isUnknown(marks)
+        return (DayConversations(day: day, cards: cards), cacheOpened, !unknownBefore && !unknownAfter)
     }
 }
