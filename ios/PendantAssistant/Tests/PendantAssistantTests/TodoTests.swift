@@ -1102,6 +1102,8 @@ func todoItem(_ id: String, _ state: TodoState, due: String? = nil, day: String 
     let cases: [(String, String, TodoDue?)] = [
         ("I need to buy apples and water on Friday.", "buy apples", friday),
         ("I need to call Alice and Lee on Friday.", "call Alice", friday),
+        ("Tengo que comprar pan y dos huevos el viernes.", "comprar pan", friday),
+        ("Buy soil and seed packets on Friday.", "Buy soil", friday),
         ("Call Alice and Leo about the party on Friday.", "Call Alice", friday),
         ("Call Alice and Lea about the party on Friday.", "Call Alice", friday),
         ("Llama a Ana y lee el contrato el viernes.", "Llama a Ana", nil),
@@ -1157,6 +1159,10 @@ func todoItem(_ id: String, _ state: TodoState, due: String? = nil, day: String 
         ("Call Alice and the plumber", "I need to call Alice and a plumber"),
         ("Buy milk and bread", "I need to buy milk and a loaf of bread"),
         ("Call Alice and Lee", "I need to call Alice and Lee about the party"),
+        ("Comprar pan y huevos", "Tengo que comprar pan y dos huevos"),
+        ("Print the cover and numbers", "I need to print the cover and page numbers"),
+        ("Buy soil and packets", "I need to buy soil and seed packets"),
+        ("Ir al médico", "Va al médico"),
         ("Call Alice and Leo", "I need to call Alice and Leo about the party"),
         ("Call Alice and Lea", "I need to call Alice and Lea about the party"),
         ("Buy batteries and chargers", "I need to buy batteries and phone chargers"),
@@ -1173,8 +1179,19 @@ func todoItem(_ id: String, _ state: TodoState, due: String? = nil, day: String 
         #expect(TodoDedupe.actionByForm[word] == nil, "\(word)")
     }
     for action in ["Call Alice and phone Bob", "Buy batteries and phone the plumber",
+                   "Buy milk and go home", "Comprar pan y pagar la cuenta",
                    "Llama a Ana y lee el contrato", "Call Alice and read the contract",
                    "Llamar a Ana y leer el contrato", "Comprar pan y luego ir a casa"] {
         #expect(TodoDedupe.key(action).contains("|"), "\(action)")
+    }
+}
+
+@Test func irregularVerbsDoNotTurnListEntriesIntoActions() {
+    for word in ["dos", "god", "seed", "page", "vo", "vido"] {
+        #expect(TodoDedupe.actionByForm[word] == nil, "\(word)")
+    }
+    for (word, base) in [("does", "do"), ("goes", "go"), ("sees", "see"), ("va", "ir"),
+                         ("veo", "ver"), ("visto", "ver"), ("pague", "pagar"), ("entregue", "entregar")] {
+        #expect(TodoDedupe.actionByForm[word] == base, "\(word)")
     }
 }
