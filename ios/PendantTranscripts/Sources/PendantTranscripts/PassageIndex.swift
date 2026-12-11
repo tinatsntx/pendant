@@ -223,17 +223,19 @@ extension TranscriptIndex {
 
     /// Neighbouring passages, as (recording, first ordinal), the first matching `head` and the next
     /// matching `tail` (FTS5 expressions), with either on a day in `days` when given: candidates for a
-    /// name split across two passages, which the caller checks word by word. Latest day first.
-    func adjacentPassages(head: String, tail: String, days: ClosedRange<String>?,
+    /// name split across two passages, which the caller checks word by word. Latest day first, then by
+    /// row, a total order: the `limit` after the first `offset`, so the caller pages on past candidates
+    /// that fail its check.
+    func adjacentPassages(head: String, tail: String, days: ClosedRange<String>?, offset: Int = 0,
                           limit: Int) throws -> [(recordingID: String, ordinal: Int)] {
-        guard limit > 0 else { return [] }
+        guard limit > 0, offset >= 0 else { return [] }
         var arguments = [head, tail]
         var dayFilter = ""
         if let days {
             dayFilter = "AND ((a.day >= ? AND a.day <= ?) OR (b.day >= ? AND b.day <= ?))"
             arguments += [days.lowerBound, days.upperBound, days.lowerBound, days.upperBound]
         }
-        arguments.append(String(limit))
+        arguments += [String(limit), String(offset)]
         var result: [(recordingID: String, ordinal: Int)] = []
         try db.query("""
             SELECT a.recording_id, a.ordinal
@@ -243,7 +245,7 @@ extension TranscriptIndex {
               AND b.passage_id IN (SELECT rowid FROM passage_fts WHERE passage_fts MATCH ?)
               \(dayFilter)
             ORDER BY a.day DESC, a.passage_id
-            LIMIT CAST(? AS INTEGER)
+            LIMIT CAST(? AS INTEGER) OFFSET CAST(? AS INTEGER)
             """, arguments) { row in
             try Task.checkCancellation()
             result.append((SQLiteDatabase.text(row, 0), Int(SQLiteDatabase.int64(row, 1))))
@@ -292,6 +294,13 @@ extension TranscriptIndex {
 extension TranscriptStore {
     /// At most this many words are ORed in one passage search.
     public static let maximumPassageTerms = 64
+    /// Candidate pairs for a name split across two passages are read this many at a time at first,
+    /// then four times as many up to `maximumMentionPage`.
+    static let firstMentionPage = 500
+    static let maximumMentionPage = 5_000
+    /// Candidate pairs checked for one way of splitting a name before the search stops; the read is
+    /// then not complete.
+    public static let maximumMentionCandidates = 20_000
 
     /// What the passage index records about the transcript saved as `data`: the version a snapshot of
     /// that JSON reads as, its source revision and its covered span.
@@ -339,11 +348,16 @@ extension TranscriptStore {
     /// matches them (best first), then each pair of neighbouring passages of one recording, the first
     /// ending with the name's first words and the next starting with the rest (latest day first). On
     /// days in `days` when given; a pair counts when either passage is. Ask's person scope reads them.
+    ///
+    /// Candidate pairs are paged until `limit` mentions are found or no candidate is left, so pairs
+    /// that only look like a split name never hide a real one. Past `maximumMentionCandidates`
+    /// candidates for one split, the search stops and the result is not complete.
     public func mentions(of name: String, days: ClosedRange<String>? = nil, limit: Int = 5_000) throws -> TranscriptMentionResults {
         let words = Self.indexWords(name)
         guard limit > 0, let phrase = TranscriptIndex.anyOf([words.joined(separator: " ")]) else {
             return TranscriptMentionResults(mentions: [], complete: true)
         }
+        var capped = false
         let read = try readPassageIndex { index -> [TranscriptMention] in
             var mentions = try index.passages(matching: phrase, days: days, limit: limit).map { TranscriptMention(passages: [$0]) }
             for split in 1..<max(1, words.count) where mentions.count < limit {
@@ -351,18 +365,34 @@ extension TranscriptStore {
                 let tail = Array(words[split...])
                 guard let headMatch = TranscriptIndex.anyOf([head.joined(separator: " ")]),
                       let tailMatch = TranscriptIndex.anyOf([tail.joined(separator: " ")]) else { continue }
-                for pair in try index.adjacentPassages(head: headMatch, tail: tailMatch, days: days, limit: limit) {
-                    guard mentions.count < limit else { break }
-                    let rows = try index.passages(ofRecording: pair.recordingID, ordinals: pair.ordinal...(pair.ordinal + 1))
-                    // The phrase matches anywhere in a passage; a split name must end the first and start the next.
-                    guard rows.count == 2, Array(Self.indexWords(rows[0].text).suffix(head.count)) == head,
-                          Array(Self.indexWords(rows[1].text).prefix(tail.count)) == tail else { continue }
-                    mentions.append(TranscriptMention(passages: rows))
+                var offset = 0
+                var page = Self.firstMentionPage
+                candidates: while mentions.count < limit {
+                    guard offset < Self.maximumMentionCandidates else {
+                        capped = true
+                        break
+                    }
+                    let requested = min(page, Self.maximumMentionCandidates - offset)
+                    let pairs = try index.adjacentPassages(head: headMatch, tail: tailMatch, days: days, offset: offset,
+                                                           limit: requested)
+                    offset += pairs.count
+                    for pair in pairs {
+                        try Task.checkCancellation()
+                        let rows = try index.passages(ofRecording: pair.recordingID, ordinals: pair.ordinal...(pair.ordinal + 1))
+                        // The phrase matches anywhere in a passage; a split name must end the first and start the next.
+                        guard rows.count == 2, Array(Self.indexWords(rows[0].text).suffix(head.count)) == head,
+                              Array(Self.indexWords(rows[1].text).prefix(tail.count)) == tail else { continue }
+                        mentions.append(TranscriptMention(passages: rows))
+                        if mentions.count == limit { break candidates }
+                    }
+                    // Fewer than asked for: no candidate is left.
+                    guard pairs.count == requested else { break }
+                    page = min(page * 4, Self.maximumMentionPage)
                 }
             }
             return mentions
         }
-        return TranscriptMentionResults(mentions: read.value, complete: read.complete)
+        return TranscriptMentionResults(mentions: read.value, complete: read.complete && !capped)
     }
 
     /// Passages holding `phrase` as consecutive words, as phrase search matches it, best first, on days
