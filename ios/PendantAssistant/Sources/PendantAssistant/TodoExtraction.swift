@@ -437,22 +437,29 @@ public enum TodoExtraction {
         return actionClause(in: run, words: words[startWord..<endWord], quote: best.place..<(best.place + wanted.count))
     }
 
+    static let joins: Set<String> = ["and", "then", "but", "y", "luego", "pero"]
+
+    // Some words can open a clause but must remain possible objects in matching keys.
+    static func isClauseVerb(_ word: String) -> Bool {
+        TodoDedupe.actionByForm[word] != nil || TodoDedupe.directionalVerbs[word] != nil
+            || ["book", "order", "water", "file"].contains(word)
+    }
+
     /// Bound the matched occurrence at adjacent actions, keeping the original punctuation
     /// for clock times. A join between two names ("Alice and Bob") is not a new action.
     static func actionClause(in sentence: Substring, words: ArraySlice<String>, quote: Range<Int>) -> String {
         let tokens = sentence.split { !$0.isLetter && !$0.isNumber }
         guard tokens.count == words.count else { return String(sentence) }
         var lower = sentence.startIndex, upper = sentence.endIndex
-        let joins: Set<String> = ["and", "then", "but", "y", "luego", "pero"]
         var sawAction = false
         for index in words.indices.dropFirst() {
-            if TodoDedupe.actionByForm[words[index - 1]] != nil || index > quote.lowerBound { sawAction = true }
+            if isClauseVerb(words[index - 1]) || index > quote.lowerBound { sawAction = true }
             // Preserve a leading date such as "On Monday, call Alice".
-            guard sawAction else { continue }
+            guard sawAction || joins.contains(words[index - 1]) else { continue }
             let local = index - words.startIndex
             let gap = sentence[tokens[local - 1].endIndex..<tokens[local].startIndex]
             guard joins.contains(words[index - 1]) || gap.contains(",") || gap.contains(";") else { continue }
-            guard TodoDedupe.actionByForm[words[index]] != nil || index == quote.lowerBound else { continue }
+            guard startsAction(words[index...], quoteStart: quote.lowerBound) else { continue }
             if index <= quote.lowerBound {
                 lower = tokens[local].startIndex
             } else if index >= quote.upperBound {
@@ -461,6 +468,20 @@ public enum TodoExtraction {
             }
         }
         return String(sentence[lower..<upper])
+    }
+
+    /// A join may introduce "I need to email" or "tengo que escribir". Look only
+    /// through a short lead-in, so a list of recipients stays in the original clause.
+    static func startsAction(_ tail: ArraySlice<String>, quoteStart: Int? = nil) -> Bool {
+        let prefix = Array(tail.prefix(8))
+        for place in prefix.indices {
+            let word = prefix[place]
+            if place > 0, joins.contains(word) { break }
+            if place == 0 || speakersCue(prefix, before: place, open: 0) {
+                if tail.startIndex + place == quoteStart || isClauseVerb(word) { return true }
+            }
+        }
+        return false
     }
 
     /// How many of `words` (folded) open a sentence as filler before an instruction: "okay", "ok", "so", "please",
@@ -549,7 +570,8 @@ public enum TodoExtraction {
 /// How Keeper recognises the same to-do again (the dedupe key, §16).
 ///
 /// A to-do's key is its text's content words: folded as the passage index folds words (no case, accents or
-/// punctuation), without the stop words of its language, each once, sorted. "Call the landlord by Friday"
+/// punctuation), retaining directional particles, each once, sorted within each directional action.
+/// "Call the landlord by Friday"
 /// and "call landlord, by friday!" share a key. The key of a pulled to-do is fixed when it is first stored and
 /// kept when the owner edits it. Its quote marks (`quoteMarks`) are fixed with it: each pair of words its
 /// quotes say one after the other, as a short digest, so a deleted to-do keeps them with no quote.
@@ -586,38 +608,74 @@ public enum TodoDedupe {
     public static func key(_ text: String, sources: [TodoSource] = []) -> String {
         let stop = QueryTerms.stopWords(for: QueryTerms.language(of: text))
         let words = QueryTerms.words(text)
+        // Keep each direction with its object in a whole-sentence fallback. A flat set
+        // cannot distinguish "lights off, alarm on" from "lights on, alarm off".
+        if words.filter({ directions.contains($0) }).count > 1 {
+            var actions: [[String]] = []
+            var count = 0
+            for part in words.split(whereSeparator: { TodoExtraction.joins.contains($0) }) {
+                let clause = Array(part)
+                let directional = !actionDirections(clause).isEmpty
+                if directional { count += 1 }
+                if actions.isEmpty || directional || TodoExtraction.startsAction(part) {
+                    actions.append(clause)
+                } else {
+                    actions[actions.count - 1] += clause
+                }
+            }
+            if count > 1 {
+                return actions.map { singleKey($0, stop: stop, sources: []) }.sorted().joined(separator: "|")
+            }
+        }
+        return singleKey(words, stop: stop, sources: sources)
+    }
+
+    private static func singleKey(_ words: [String], stop: Set<String>, sources: [TodoSource]) -> String {
         var content = Set(words.filter { !stop.contains($0) && ($0.count > 1 || $0.allSatisfy(\.isNumber)) })
         // A short model title can omit the direction. Keep it in the original key even
         // after deletion clears the quote. An explicit title wins over a broader quote.
-        if let direction = actionDirection(words) {
-            content.insert(direction)
+        let explicit = actionDirections(words)
+        if !explicit.isEmpty {
+            content.formUnion(explicit)
         } else {
-            let directions = Set(sources.compactMap { actionDirection(QueryTerms.words($0.quote)) })
+            let directions = Set(sources.flatMap { actionDirections(QueryTerms.words($0.quote)) })
             if directions.count == 1 { content.formUnion(directions) }
         }
         return (content.isEmpty ? Set(words) : content).sorted().joined(separator: " ")
     }
 
-    static let directions: Set<String> = ["on", "off", "up", "down", "in", "out"]
+    static let directionalVerbs: [String: Set<String>] = {
+        var verbs: [String: Set<String>] = [:]
+        for word in ["turn", "switch", "power", "put"] { verbs[word] = ["on", "off", "up", "down"] }
+        for word in ["log", "sign", "check", "plug", "clock"] { verbs[word] = ["in", "out"] }
+        return verbs
+    }()
+    static let directions = Set(directionalVerbs.values.flatMap { $0 })
 
     /// Search normally ignores these words. For a directional verb the particle can
     /// precede or follow its object ("turn on the heater", "turn the heater on").
-    static func actionDirection(_ words: [String]) -> String? {
-        var allowed: Set<String> = []
+    static func actionDirections(_ words: [String]) -> Set<String> {
+        var found: Set<String> = []
+        var verb: Int?
         for (index, word) in words.enumerated() {
-            switch word {
-            case "turn", "switch", "power", "put": allowed = ["on", "off", "up", "down"]
-            case "log", "sign", "check", "plug", "clock": allowed = ["in", "out"]
-            default:
-                guard allowed.contains(word) else { continue }
-                if (word == "on" || word == "in"), index + 1 < words.count {
-                    let next = words[index + 1]
-                    if TodoDueDates.weekdays[next] != nil || TodoDueDates.months[next] != nil { continue }
-                }
-                return word
+            if directionalVerbs[word] != nil { verb = index; continue }
+            guard let start = verb else { continue }
+            if TodoExtraction.joins.contains(word), index + 1 < words.count, !directions.contains(words[index + 1]) {
+                verb = nil
+                continue
             }
+            guard directionalVerbs[words[start]]?.contains(word) == true else { continue }
+            if (word == "on" || word == "in"), index + 1 < words.count {
+                let next = words[index + 1]
+                if TodoDueDates.weekdays[next] != nil || TodoDueDates.months[next] != nil { continue }
+                // "Sign in" and "check the guests in" differ from "sign the contract in the office".
+                if index > start + 1, !TodoExtraction.joins.contains(words[index - 1]),
+                   !TodoExtraction.joins.contains(next), !timeWords.contains(next),
+                   !["at", "by", "before", "after", "on", "for", "to"].contains(next) { continue }
+            }
+            found.insert(word)
         }
-        return nil
+        return found
     }
 
     /// Words that frame an action rather than say it ("I need to", "remember to", "tengo que"), folded. They make
@@ -739,6 +797,19 @@ public enum TodoDedupe {
 
     public static func sameItem(key: String, marks: String = "", sources: [TodoSource],
                                 as otherKey: String, marks otherMarks: String = "", sources otherSources: [TodoSource]) -> Bool {
+        // The separator cannot occur in folded words. Compare a later individual item
+        // only with the matching part, never with quote marks from the other action.
+        if key.contains("|") || otherKey.contains("|") {
+            if key == otherKey, !objects(content(QueryTerms.words(key))).isEmpty { return true }
+            guard sources.contains(where: { one in otherSources.contains { overlaps(one, $0) } }) else { return false }
+            let first = key.split(separator: "|"), second = otherKey.split(separator: "|")
+            // The existing item must cover every action in the incoming suggestion.
+            // A decision about the lights alone cannot discard a new alarm instruction.
+            guard !second.isEmpty, first.count >= second.count else { return false }
+            return second.allSatisfy { part in
+                first.contains { sameItem(key: String($0), sources: sources, as: String(part), sources: otherSources) }
+            }
+        }
         let words = content(key.split(separator: " ").map(String.init))
         let others = content(otherKey.split(separator: " ").map(String.init))
         // Shared objects and quote marks cannot override opposite actions.
