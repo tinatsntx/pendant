@@ -362,6 +362,23 @@ public struct FlashPage {
         return entropy > 6.5
     }
 
+    /// Identifies a complete, header-only StorageBuffer envelope with no flash_page payload (field 6).
+    /// After freeing older slots, some Pendant firmwares still step through erased indices during sync
+    /// and emit header-only envelopes (sometimes omitting proto3 default session=0 and/or setting field 7).
+    public static func erasedHeader(storageBuffer raw: Data) -> (index: UInt32, session: UInt32?)? {
+        guard !raw.isEmpty, let fields = try? Wire.fields(raw), hasKnownEnvelopeShape(fields) else { return nil }
+        guard !fields.contains(where: { $0.number == 6 }) else { return nil }
+        guard let index = try? trialIdentifier(5, in: fields) else { return nil }
+        let session: UInt32?
+        if let field = try? Wire.unique(fields, 2) {
+            guard let value = field.value, value <= UInt64(Int32.max) else { return nil }
+            session = UInt32(value)
+        } else {
+            session = nil
+        }
+        return (index, session)
+    }
+
     /// Privacy-safe structural reason why `FlashPage.trialPage(storageBuffer:)` rejected a page.
     /// Reports only failure category, protobuf field numbers, wire types, lengths, and Opus TOC bytes
     /// (first byte only) — never audio payload bytes or decoded text.

@@ -138,6 +138,33 @@ final class RecoveryTests: XCTestCase {
         archive.close()
     }
 
+    func testLockedReplayFallsBackToMetadataWhenClassBAccessDeniedBeforeFlagUpdate() throws {
+        let sandbox = try sandbox()
+        let files = SimulatedClassBFiles()
+        let archive = try Archive(root: sandbox, backupRoot: nil,
+                                  local: LocalFiles(protection: .completeUnlessOpen),
+                                  files: files)
+        let (_, entry0) = try archive.captureEntry(storageBuffer: synthetic(0), scope: scope(), index: 0, day: "2026-11-17")
+        let unverified = Data([0xAA, 0xBB, 0xCC, 0xDD])
+        try archive.preserveUnverifiedCapture(unverified, index: 9, conflictingReplay: false)
+
+        // Real iOS lock race: kernel enforces Class B (EPERM on closed file reads) BEFORE
+        // protectedDataWillBecomeUnavailable updates dataAvailable / protectedDataFlag.
+        files.locked = true
+        try archive.verifyOrRestorePrimary(synthetic(0), for: entry0)
+        XCTAssertEqual(archive.state, .ready)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: sandbox.appendingPathComponent(".fault").path))
+        try archive.preserveUnverifiedCapture(unverified, index: 9, conflictingReplay: false)
+        XCTAssertEqual(archive.state, .ready)
+
+        // A genuine size mismatch under the same pre-notification lock race still faults integrity immediately.
+        let primary0 = sandbox.appendingPathComponent(entry0.rawPath)
+        try Data([0x01]).write(to: primary0)
+        XCTAssertThrowsError(try archive.verifyOrRestorePrimary(synthetic(0), for: entry0))
+        XCTAssertEqual(archive.state, .faulted(.integrity))
+        archive.close()
+    }
+
     func testRetryAfterIOFaultPreservesFaultMarkerAndRecoversHealthyArchive() throws {
         let root = try sandbox()
         let initial = try Archive(root: root, backupRoot: nil)

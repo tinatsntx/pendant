@@ -11549,6 +11549,119 @@ final class DownloadsOnRecoveryTests: XCTestCase, @unchecked Sendable {
         XCTAssertTrue(afterReview.groups.isEmpty)
         XCTAssertEqual(library.summary().pages, 1)
     }
+
+    @MainActor
+    func testErasedGhostHeadersForArchivedPagesSkipUnverifiedAndAllowAutoFree() async throws {
+        let h = try Harness()
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        h.engine.setStorageForeground(true)
+        try h.store.remember(.init(id: device, name: "Real Pendant"))
+        h.engine.reloadJournal()
+        let library = try XCTUnwrap(h.engine.library)
+
+        // Archive pages 1000...1089 in session 50 first.
+        func makePage(_ index: UInt32, session: UInt32) -> Data {
+            let frame = Data([0xb8]) + Data(repeating: UInt8(index % 200), count: 39)
+            let audioChunk = scalar(1, 0) + message(2, message(4, frame) + scalar(11, 1))
+            let body = scalar(1, 1_700_000_000_000 + UInt64(index) * 1_000) + message(3, audioChunk)
+            return scalar(2, UInt64(session)) + scalar(4, UInt64(index)) + scalar(5, UInt64(index)) + message(6, body)
+        }
+        for i in UInt32(1000)...1089 {
+            _ = try library.ingest(makePage(i, session: 50), device: device)
+        }
+        h.engine.refreshSummary()
+        h.engine.setAutoFreeAfterSync(true)
+        XCTAssertTrue(h.engine.autoFreeAfterSync)
+
+        // Now Pendant rolled oldest back to 1000 (session 51) and emits erased header-only envelopes
+        // for already-archived 1000...1039 (including omitted session=0 variants), normal replays for
+        // 1040...1089, and new pages 1090...1099.
+        var simOldest: UInt32 = 1000
+        let simNewestOpen: UInt32 = 1100
+        let totalPages: UInt64 = 95_232
+        var acks: [UInt32] = []
+
+        h.radio.storageWriter = { token in
+            try CommandPolicy.ack(token, scope: token.scope, connection: try XCTUnwrap(h.radio.generation), index: UInt32(acks.count + 1)) { _ in
+                acks.append(token.upTo)
+                if token.upTo >= simOldest { simOldest = min(simNewestOpen, token.upTo + 1) }
+            }
+        }
+        func openNewestStatus(requestID: UInt32) -> Data {
+            let used = simOldest < simNewestOpen ? UInt64(simNewestOpen - simOldest) : 0
+            return status(oldest: simOldest, newest: simNewestOpen, request: requestID, free: totalPages - used, total: totalPages, session: 51)
+        }
+
+        h.engine.syncNow()
+        h.radio.send(.found(device, "Real Pendant"))
+        h.radio.ready()
+        h.radio.send(.payload(openNewestStatus(requestID: h.radio.lastRequest)))
+        XCTAssertEqual(h.engine.phase, .receiving)
+        h.radio.send(.wrote(.startBatch))
+
+        for i in UInt32(1000)...1099 {
+            if i < 1020 {
+                // Header-only with session (50 or 51) and field 7 set, no field 6.
+                let s: UInt64 = i < 1010 ? 50 : 51
+                let ghost = scalar(1, 1) + scalar(2, s) + scalar(3, 1) + scalar(4, 1) + scalar(5, UInt64(i)) + scalar(7, 1)
+                h.radio.send(.payload(notification([ghost])))
+            } else if i < 1040 {
+                // Header-only with proto3 omitted session (field 2 absent) and field 7 set.
+                let ghost = scalar(1, 1) + scalar(4, 1) + scalar(5, UInt64(i)) + scalar(7, 2)
+                h.radio.send(.payload(notification([ghost])))
+            } else if i < 1090 {
+                h.radio.send(.payload(notification([makePage(i, session: 50)])))
+            } else {
+                h.radio.send(.payload(notification([makePage(i, session: 51)])))
+            }
+        }
+        XCTAssertEqual(h.engine.phase, .stopping)
+        h.radio.send(.wrote(.stopBatch))
+        let stopReq = h.radio.lastRequest
+        let commandsBeforeAutoFree = h.radio.commands.count
+        h.radio.send(.payload(openNewestStatus(requestID: stopReq)))
+
+        func waitGET(after priorCount: Int) async throws -> UInt32 {
+            for _ in 0..<200 {
+                if h.radio.commands.count > priorCount && h.radio.commands.last == .status { return h.radio.lastRequest }
+                await Task.yield()
+            }
+            XCTFail("Expected GET status during post-sync auto-free")
+            return 0
+        }
+        let get1 = try await waitGET(after: commandsBeforeAutoFree)
+        h.radio.send(.statusWritten(get1))
+        h.radio.send(.payload(openNewestStatus(requestID: get1)))
+
+        for _ in 0..<200 where acks.count < 1 { await Task.yield() }
+        XCTAssertEqual(acks, [1031])
+        let commandsBeforeGet2 = h.radio.commands.count
+        h.radio.send(.storageFreeWritten)
+        let get2 = try await waitGET(after: commandsBeforeGet2)
+        h.radio.send(.statusWritten(get2))
+        h.radio.send(.payload(openNewestStatus(requestID: get2)))
+
+        for _ in 0..<200 where acks.count < 2 { await Task.yield() }
+        XCTAssertEqual(acks, [1031, 1035])
+        let commandsBeforeGet3 = h.radio.commands.count
+        h.radio.send(.storageFreeWritten)
+        let get3 = try await waitGET(after: commandsBeforeGet3)
+        h.radio.send(.statusWritten(get3))
+        h.radio.send(.payload(openNewestStatus(requestID: get3)))
+
+        for _ in 0..<200 where h.engine.phase != .idle { await Task.yield() }
+        XCTAssertEqual(h.engine.phase, .idle)
+        XCTAssertEqual(h.engine.summary.unverifiedFiles, 0)
+        XCTAssertEqual(h.engine.lastOutcome?.result, .complete)
+        XCTAssertEqual(h.engine.lastOutcome?.unverified, 0)
+        XCTAssertEqual(h.engine.lastOutcome?.missing, 0)
+        XCTAssertEqual(simOldest, 1036)
+
+        // An erased header for an UNARCHIVED page must still be preserved as unverified (never dropped).
+        let unarchivedGhost = scalar(1, 1) + scalar(2, 51) + scalar(5, 2000) + scalar(7, 1)
+        XCTAssertEqual(try library.ingest(unarchivedGhost, device: device), .unverified(2000))
+        XCTAssertEqual(library.summary().unverifiedFiles, 1)
+    }
 }
 
 /// Today's pull (review round 3 on #42): what the pull reports must follow what `syncNow` did, not engine state

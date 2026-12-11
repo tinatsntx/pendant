@@ -34,12 +34,12 @@ struct StorageFreeingSettings: View {
     }
 
     var body: some View {
-        Section("Pendant storage") {
+        Section {
             if let freed = backlogFreed, let target = backlogTarget {
                 VStack(alignment: .leading, spacing: 6) {
                     ProgressView(value: Double(min(freed, max(1, target))), total: Double(max(1, target)))
-                    Text("Freeing archived pages: \(freed.formatted()) of \(target.formatted())"
-                         + (backlogPercentFree.map { " (\($0)% free on Pendant)" } ?? ""))
+                    Text("Freeing space: \(freed.formatted()) of \(target.formatted()) pages"
+                         + (backlogPercentFree.map { " (\($0)% free)" } ?? ""))
                         .font(.caption.monospacedDigit())
                         .foregroundStyle(.secondary)
                 }
@@ -47,31 +47,31 @@ struct StorageFreeingSettings: View {
             } else if isFreeingBacklog {
                 HStack {
                     ProgressView()
-                    Text("Preparing to free archived pages…")
+                    Text("Preparing to free space on Pendant…")
                         .foregroundStyle(.secondary)
                 }
                 Button("Stop freeing", role: .destructive, action: stopBacklogFree)
             } else {
-                Button("Free archived pages on Pendant") { confirmingBacklog = true }
+                Button("Free space on Pendant") { confirmingBacklog = true }
                     .buttonStyle(.borderedProminent)
                     .disabled(!canFreeBacklog)
-                    .confirmationDialog("Free archived pages on Pendant?", isPresented: $confirmingBacklog) {
-                        Button("Free archived pages", role: .destructive, action: startBacklogFree)
+                    .confirmationDialog("Free space on Pendant?", isPresented: $confirmingBacklog) {
+                        Button("Free space on Pendant", role: .destructive, action: startBacklogFree)
                     } message: {
-                        Text("Deletes pages on your Pendant that are already saved in this iPhone’s archive, keeping the newest 64 pages on the Pendant. Runs in safe chunks and reconnects automatically if Bluetooth pauses.")
+                        Text("Deletes older recordings from your Pendant that are already saved on this iPhone, while keeping the newest 64 pages on your Pendant.")
                     }
             }
-            Toggle("Automatic storage freeing", isOn: Binding(
+            Toggle("Auto-free Pendant space", isOn: Binding(
                 get: { autoFreeAfterSync },
                 set: { next in
                     if next { confirmingAutoFree = true } else { setAutoFree(false) }
                 }
             ))
             .disabled(!canToggleAutoFree)
-            .confirmationDialog("Turn on automatic storage freeing?", isPresented: $confirmingAutoFree) {
-                Button("Turn on automatic freeing", role: .destructive) { setAutoFree(true) }
+            .confirmationDialog("Turn on auto-free?", isPresented: $confirmingAutoFree) {
+                Button("Turn on auto-free", role: .destructive) { setAutoFree(true) }
             } message: {
-                Text("After each complete sync saves recordings to this iPhone, Keeper will automatically free older archived pages on your Pendant, always keeping the newest 64 pages.")
+                Text("After each complete sync saves recordings to this iPhone, Keeper will automatically clear older saved pages from your Pendant, keeping the newest 64 pages.")
             }
             if hasPassedTrial || pending {
                 if pending && !hasPassedTrial && ownerWantsAutomatic {
@@ -85,11 +85,20 @@ struct StorageFreeingSettings: View {
                         Text("Confirm that iCloud Backup is on and your iPhone backup is current. The Pendant permanently deletes these pages. Keeper checks the remaining pages. \(ownerWantsAutomatic ? "Passing this trial turns on automatic storage freeing." : "Automatic storage freeing will stay off.")")
                     }
             }
-            Text("When Automatic storage freeing is on, Keeper frees archived pages on your Pendant after each complete sync while keeping the newest 64 pages. Turn on iCloud Backup for this iPhone and include Keeper in iOS Settings.")
-                .font(.footnote)
-                .foregroundStyle(.secondary)
-            if pending { Text("Waiting for recorder status to check the previous storage-free request.") }
-            if let visibleNotice { Text(visibleNotice).font(.footnote) }
+            if pending {
+                Text("Waiting for the Pendant to confirm the last storage-free request.")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            }
+            if let visibleNotice {
+                Text(visibleNotice)
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            }
+        } header: {
+            Text("Pendant storage")
+        } footer: {
+            Text("When Auto-free Pendant space is on, Keeper clears older recordings from your Pendant after each complete sync while keeping the newest 64 pages.")
         }
     }
 }

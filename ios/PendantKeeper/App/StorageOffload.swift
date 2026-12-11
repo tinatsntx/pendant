@@ -100,8 +100,6 @@ struct KeeperStorageUsage: Sendable {
     var cloudBytes = 0
     var available = false
     var phoneBytesIncomplete = false
-    var cloudFolderName: String? = nil
-    var isUserPickedFolder = false
 }
 
 struct KeeperMaintenanceOutcome: Sendable, Equatable {
@@ -189,7 +187,7 @@ struct KeeperStorageOffload: Sendable {
 
     init(library: KeeperArchive) {
         #if os(iOS)
-        let drive: (any ArchiveCloudStore)? = ICloudRecordingStore(support: library.root.deletingLastPathComponent())
+        let drive: (any ArchiveCloudStore)? = ICloudRecordingStore()
         #else
         let drive: (any ArchiveCloudStore)? = nil
         #endif
@@ -268,26 +266,8 @@ struct KeeperStorageOffload: Sendable {
         store?.available == true
     }
 
-    var cloudFolderName: String? {
-        #if os(iOS)
-        return (store as? ICloudRecordingStore)?.displayFolderName
-        #else
-        return nil
-        #endif
-    }
-
-    var isUserPickedFolder: Bool {
-        #if os(iOS)
-        return (store as? ICloudRecordingStore)?.isUserPickedFolder == true
-        #else
-        return false
-        #endif
-    }
-
     func usage() throws -> KeeperStorageUsage {
-        var usage = KeeperStorageUsage(available: isCloudAvailable,
-                                       cloudFolderName: cloudFolderName,
-                                       isUserPickedFolder: isUserPickedFolder)
+        var usage = KeeperStorageUsage(available: isCloudAvailable)
         var entries: [LedgerEntry] = []
         try library.archive.forEachEntry { entries.append($0) }
         let hasOffloadDir = FileManager.default.fileExists(atPath: library.root.path + "/offload-index/raw")
