@@ -471,6 +471,64 @@ func noDueDateUnlessOneIsStated(_ sentence: String) {
     #expect(found.map(\.due) == [TodoDue(day: "2026-12-04")])
 }
 
+/// Re-check of c82665a (E): wordings with no object word are one item only when they say the same ("Call him
+/// tomorrow" is not "Schedule the call"). (F): a gerund that is a thing ("setting", "meeting") is an object word, so
+/// an equal key holding it is the same item from any passage.
+@Test func objectlessWordingsAreOneItemOnlyWhenTheySayTheSame() {
+    let passage = todoPassage(18, "I need to call him tomorrow, schedule the call. I need to email her, print the email. "
+                                  + "I need to text him, answer the text. I need to update it, send the update.")
+    let elsewhere = todoPassage(2, "Fix the setting. Cancel the meeting.", recording: "dev:1:e1:99:0")
+    func candidate(_ text: String, from source: TodoPassage? = nil) -> TodoCandidate {
+        TodoCandidate(text: text, due: nil, sources: [(source ?? passage).source(quote: text.lowercased())])
+    }
+    func decided(_ item: TodoCandidate) -> Todo {
+        Todo(id: "d", text: item.text, state: .dismissed, origin: .extracted, day: "2026-12-02", created: todoDate(),
+             updated: todoDate(), dedupeKey: item.dedupeKey, quoteMarks: item.quoteMarks, sources: item.sources)
+    }
+    for (said, other) in [("I need to call him tomorrow", "Schedule the call"), ("I need to email her", "Print the email"),
+                          ("I need to text him", "Answer the text"), ("I need to update it", "Send the update")] {
+        #expect(TodoExtraction.merge([candidate(said), candidate(other)]).count == 2, "\(said) / \(other)")
+        #expect(!TodoDedupe.suppresses(decided(candidate(said)), candidate(other)), "\(said) / \(other)")
+    }
+    for text in ["Fix the setting", "Cancel the meeting"] {
+        #expect(TodoDedupe.suppresses(decided(candidate(text)), candidate(text, from: elsewhere)), "\(text)")
+    }
+}
+
+/// Re-check of c82665a (G, H): of two places as short, a later sentence wins a quote's due date only when the speaker
+/// says their own obligation or intention ("I'm going to", "I need to", "voy a", "tengo que"), never someone else's
+/// ("Mom has to", "Bob should", "Mom will") or a negated one ("I don't need to"), and never over an earlier sentence
+/// that is an instruction or the speaker's own intention ("Okay, call Alice", "Can you call Alice", "I will call
+/// Alice").
+@Test func aLaterSentenceWinsAQuotesDueDateOnlyWithTheSpeakersOwnObligation() throws {
+    func due(_ text: String, quote: String = "call Alice") throws -> TodoDue? {
+        let passage = todoPassage(19, text)
+        return try #require(TodoExtraction.candidate(text: "Call Alice", quote: quote, in: text, passage: passage,
+                                                     timeZone: todoZone)).due
+    }
+    let friday = TodoDue(day: "2026-12-04")
+    for text in [
+        "I will call Alice on Friday. Mom has to call Alice on Monday.",
+        "I'm going to call Alice on Friday. Bob should call Alice on Monday.",
+        "I will call Alice on Friday. I don't need to call Alice on Monday.",
+        "Okay, call Alice on Friday. Mom has to call Alice on Monday.",
+        "Please call Alice on Friday. Mom has to call Alice on Monday.",
+        "So call Alice on Friday. Mom has to call Alice on Monday.",
+        "Can you call Alice on Friday? Mom needs to call Alice on Monday.",
+        "I used to call Alice on Monday. I'm going to call Alice on Friday.",
+        "I used to call Alice on Monday. I will call Alice on Friday.",
+        "I used to call Alice on Monday. I want to call Alice on Friday.",
+        "I used to call Alice on Monday. Please call Alice on Friday.",
+        "I used to call Alice on Monday. I need to call Alice on Friday.",
+        // H: a third person's "will" never wins.
+        "I used to call Alice on Friday. Mom will call Alice on Monday.",
+    ] {
+        #expect(try due(text) == friday, "\(text)")
+    }
+    #expect(try due("Antes solía llamar a Alice el lunes. Voy a llamar a Alice el viernes.", quote: "llamar a Alice") == friday)
+    #expect(try due("Antes solía llamar a Alice el lunes. Tengo que llamar a Alice el viernes.", quote: "llamar a Alice") == friday)
+}
+
 /// Codex review (PR #62, P2, r4892750373): a quote said twice in a long passage takes its due date from the piece that
 /// was sent, never from an earlier piece; within one piece, from the sentence that frames an action. The extractive
 /// engine's due date is its own sentence's, even when the quote, clipped, also opens an earlier sentence.
