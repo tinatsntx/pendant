@@ -463,8 +463,7 @@ public enum TodoExtraction {
             // A lone word before the date can finish a list ("apples and water",
             // "Alice and Lee"). A new object, an explicit cue, or a quoted second
             // action supplies stronger evidence than a verb spelling alone.
-            if index >= quote.upperBound, ["and", "y"].contains(words[index - 1]),
-               followedByDate(words[(index + 1)...]) { continue }
+            if index >= quote.upperBound, continuesList(after: words[index - 1], with: words[index...]) { continue }
             if index <= quote.lowerBound {
                 lower = tokens[local].startIndex
             } else if index >= quote.upperBound {
@@ -475,7 +474,20 @@ public enum TodoExtraction {
         return String(sentence[lower..<upper])
     }
 
-    fileprivate static func followedByDate(_ tail: ArraySlice<String>) -> Bool {
+    /// Use the same list boundaries for deadlines and for matching an owner's decision.
+    fileprivate static func continuesList(after join: String, with part: ArraySlice<String>) -> Bool {
+        guard join == "and" || join == "y", let first = part.first else { return false }
+        let rest = part.dropFirst()
+        guard let next = rest.first else { return true }
+        // English "and Lee" names another recipient. Spanish "y lee" can mean "and read".
+        if join == "and", first == "lee" { return true }
+        // In "phone chargers" the noun modifies an accessory. "Phone Bob" is still an instruction.
+        if first == "phone", ["charger", "chargers", "case", "cases", "cable", "cables",
+                              "battery", "batteries", "adapter", "adapters"].contains(next) { return true }
+        return followedByDate(rest)
+    }
+
+    private static func followedByDate(_ tail: ArraySlice<String>) -> Bool {
         let lead = tail.prefix(5).drop(while: { ["on", "by", "next", "el", "para", "este"].contains($0) })
         guard let word = lead.first else { return false }
         if TodoDueDates.dayOfMonth(word) != nil {
@@ -634,8 +646,7 @@ public enum TodoDedupe {
             for part in tokens.split(whereSeparator: TodoExtraction.joins.contains) {
                 // A lone name or object can look like a verb ("Alice and Lee",
                 // "apples and water on Friday"). An explicit cue or object disambiguates it.
-                let listEnd = part.startIndex > 0 && ["and", "y"].contains(tokens[part.startIndex - 1])
-                    && (part.count == 1 || TodoExtraction.followedByDate(part.dropFirst()))
+                let listEnd = part.startIndex > 0 && TodoExtraction.continuesList(after: tokens[part.startIndex - 1], with: part)
                 let clause = Array(part)
                 if actions.isEmpty || !actionDirections(clause).isEmpty || (!listEnd && TodoExtraction.startsAction(part)) {
                     actions.append(clause)
@@ -813,7 +824,9 @@ public enum TodoDedupe {
                          "regar", "sacar", "buscar", "contestar", "avisar", "recordar", "entregar", "revisar", "hablar",
                          "llamarle", "llamarla", "comprarle", "mandarle", "enviarle", "escribirle"]
         let spanishErIr = ["escribir", "imprimir", "traer", "recoger", "pedir", "decir", "hacer", "ver", "devolver", "leer", "responder",
-                           "recibir", "abrir", "poner", "ir", "venir"]
+                           "recibir", "abrir", "poner", "venir"]
+        // Regular endings on the empty stem of "ir" would turn "a", "en" and "es" into verbs.
+        register("ir", ["ir", "voy", "vas", "va", "vamos", "vaya", "vayan", "ido", "yendo"])
         for verb in spanishAr where verb.hasSuffix("ar") {
             let stem = String(verb.dropLast(2))
             register(verb, [verb, stem + "o", stem + "a", stem + "as", stem + "amos", stem + "an", stem + "e", stem + "ado",
