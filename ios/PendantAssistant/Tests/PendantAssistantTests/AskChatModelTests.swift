@@ -18,6 +18,15 @@ private func waitFor(_ condition: () -> Bool) async -> Bool {
     return condition()
 }
 
+/// Waits up to three seconds for an asynchronous condition (a test store's state).
+@MainActor private func waitForAsync(_ condition: @MainActor () async -> Bool) async -> Bool {
+    for _ in 0..<300 {
+        if await condition() { return true }
+        try? await Task.sleep(nanoseconds: 10_000_000)
+    }
+    return await condition()
+}
+
 /// Every state a session published, in order.
 @MainActor
 private final class Published {
@@ -411,7 +420,7 @@ private func observed(_ session: AskChatSession) -> Published {
 
 /// A history whose reads wait until released, to hold a screen mid-load or a Retry mid-read.
 actor GatedAskStore: AskHistoryStore {
-    enum Gate: Sendable { case turn, turnsInChat }
+    enum Gate: Sendable { case turn, turnsInChat, addQuestion }
     let inner: MemoryAskStore
     let gate: Gate
     private var open = false
@@ -446,7 +455,10 @@ actor GatedAskStore: AskHistoryStore {
         return try await inner.turn(id)
     }
     @discardableResult
-    func addQuestion(_ turn: AskTurn, newChat: AskChat?) async throws -> AskTurn { try await inner.addQuestion(turn, newChat: newChat) }
+    func addQuestion(_ turn: AskTurn, newChat: AskChat?) async throws -> AskTurn {
+        await pass(.addQuestion)
+        return try await inner.addQuestion(turn, newChat: newChat)
+    }
     func saveAnswer(_ answer: AskAnswer, forTurn turnID: String) async throws { try await inner.saveAnswer(answer, forTurn: turnID) }
     func deleteChat(_ chatID: String) async throws { try await inner.deleteChat(chatID) }
     func star(_ star: StarredPassage) async throws { try await inner.star(star) }
@@ -505,9 +517,16 @@ private final class Ended {
     let world = AskWorld()
     world.index.add(askID(10), day: "2026-11-29", ["The kite is blue."])
     let engine = try world.engine(apple: [.text(#"Blue [1 "kite is blue"]."#), .finish])
-    let session = AskChatSession(engine: engine)
+    // The run is held while it stores the question, so Stop surely comes before the model could be asked (the
+    // run works off the main actor and could otherwise finish before the next line).
+    let storing = GatedAskStore(world.store, gating: .addQuestion)
+    var held = engine
+    held.history = storing
+    let session = AskChatSession(engine: held)
     #expect(session.ask("What colour is the kite?"))
+    #expect(await waitForAsync { await storing.waiting == 1 })
     session.stop()
+    await storing.release()
     await session.idle()
     let asked = try #require(session.state.turns.first)
     #expect(asked.phase == .stopped, "Stop right after asking was lost")
@@ -775,8 +794,30 @@ actor FilingAskStore: AskHistoryStore {
         for waiter in resumed { waiter.resume() }
     }
 
+    /// Single-turn reads wait again until the next `release()`.
+    func hold() { open = false }
+
+    /// Chat reads so far.
+    private(set) var chatReads = 0
+    private var holdsNextChatRead = false
+    private var chatWaiter: CheckedContinuation<Void, Never>?
+    /// The next chat read (only that one) waits until `releaseChatRead()`.
+    func holdNextChatRead() { holdsNextChatRead = true }
+    var chatReadWaiting: Bool { chatWaiter != nil }
+    func releaseChatRead() {
+        chatWaiter?.resume()
+        chatWaiter = nil
+    }
+
     func chats() async throws -> [AskChat] { await inner.chats() }
-    func turns(inChat chatID: String) async throws -> [AskTurn] { await inner.turns(inChat: chatID) }
+    func turns(inChat chatID: String) async throws -> [AskTurn] {
+        chatReads += 1
+        if holdsNextChatRead {
+            holdsNextChatRead = false
+            await withCheckedContinuation { chatWaiter = $0 }
+        }
+        return await inner.turns(inChat: chatID)
+    }
     func turn(_ id: String) async throws -> AskTurn? {
         if !open { await withCheckedContinuation { waiters.append($0) } }
         return await inner.turn(id)
@@ -819,8 +860,12 @@ actor FilingAskStore: AskHistoryStore {
     let chatID = try #require(session.storedChatID, "the stored question's chat was lost")
     #expect(shown.chatID == chatID)
 
+    // The follow-up is held while it reads the chat, so Stop surely comes before the model could be asked.
+    await filing.holdNextChatRead()
     if !early { #expect(session.ask("And the canoe?")) }
+    #expect(await waitForAsync { await filing.chatReadWaiting })
     session.stop()
+    await filing.releaseChatRead()
     await session.idle()
     #expect(session.state.turns.map(\.question) == ["What colour is the kite?", "And the canoe?"])
     let followUp = try #require(session.state.turns.last)
@@ -828,6 +873,58 @@ actor FilingAskStore: AskHistoryStore {
     #expect(followUp.chatID == chatID, "the follow-up started a chat of its own")
     #expect(world.probes.apple.requests.count == 1)
     #expect(await world.store.turns(inChat: chatID).map(\.question) == ["What colour is the kite?", "And the canoe?"])
+
+    // Review round 2 of PR #60, Z2: the chat read again while a later answer in it is still being filed (a
+    // screen opened on it meanwhile) keeps what the session shows, the answer as written and said not to be
+    // saved, rather than the stored question with no answer. `load()` checks for an open run before reading
+    // the history, and again after.
+    func waitUntilFiling() async -> Bool {
+        for _ in 0..<300 {
+            if await filing.waiting == 1 { return true }
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+        return false
+    }
+
+    // The run is open before `load()` starts: the history isn't even read.
+    await filing.hold()
+    #expect(session.ask("And the kite again?"))
+    #expect(await waitUntilFiling(), "the run never filed its question")
+    let filed = try #require(session.state.turns.last)
+    #expect(filed.question == "And the kite again?" && !filed.isRunning)
+    #expect(filed.notSaved != nil && filed.text == "Blue [1].")
+    #expect(!session.state.isRunning && session.state.runOpen)
+    let readsBefore = await filing.chatReads
+    await session.load()
+    #expect(await filing.chatReads == readsBefore, "the chat was read while an answer in it was being filed")
+    #expect(session.state.turns.last == filed, "reading the chat again replaced the answer being filed")
+    #expect(session.state.turns.count == 3)
+    await filing.release()
+    await session.idle()
+    #expect(session.state.turns.last?.notSaved != nil && session.state.turns.last?.text == "Blue [1].")
+
+    // The run opens while `load()` reads the history: what it read is dropped.
+    await filing.hold()
+    await filing.holdNextChatRead()
+    let reading = Task { await session.load() }
+    var paused = false
+    for _ in 0..<300 where !paused {
+        paused = await filing.chatReadWaiting
+        if !paused { try? await Task.sleep(nanoseconds: 10_000_000) }
+    }
+    #expect(paused, "load() never read the chat")
+    #expect(session.ask("And the canoe again?"))
+    #expect(await waitUntilFiling(), "the run never filed its question")
+    let filedAgain = try #require(session.state.turns.last)
+    #expect(filedAgain.question == "And the canoe again?" && filedAgain.notSaved != nil && !filedAgain.text.isEmpty)
+    #expect(!session.state.isRunning && session.state.runOpen)
+    await filing.releaseChatRead()
+    await reading.value
+    #expect(session.state.turns.last == filedAgain, "a chat read begun before the question replaced its answer")
+    #expect(session.state.turns.count == 4)
+    await filing.release()
+    await session.idle()
+    #expect(world.probes.apple.requests.count == 3)
 }
 
 /// A history whose first two star reads wait for each other, so two star taps both read before either writes.

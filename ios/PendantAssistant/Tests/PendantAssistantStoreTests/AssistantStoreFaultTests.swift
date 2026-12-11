@@ -77,6 +77,10 @@ enum StoreOperation: String, CaseIterable, Sendable {
     case deleteChat
     case star
     case unstar
+    /// A star tap on a passage not starred: the star is stored (review round 2 of PR #60, H3).
+    case toggleStarOn
+    /// A star tap on a starred passage: the star is removed.
+    case toggleStarOff
     /// The file is damaged (with a leftover file beside it): it is set aside and a new store started.
     case setAsideDamaged
     /// The file comes from a newer Keeper: it is set aside and a new store started.
@@ -135,6 +139,8 @@ enum StoreOperation: String, CaseIterable, Sendable {
         case .deleteChat: try await store.deleteChat("chat-1")
         case .star: try await store.star(Self.newStar)
         case .unstar: try await store.unstar(recordingID: "dev:1:e1:10:0", offset: 10)
+        case .toggleStarOn: _ = try await store.toggleStar(Self.newStar)
+        case .toggleStarOff: _ = try await store.toggleStar(StoreSeed.star1)
         }
     }
 
@@ -275,6 +281,8 @@ func everyAskStoreWriteStepSurvivesAFullDiskAndAKill(_ operation: StoreOperation
     #expect(steps[.deleteChat] == ["assistant.chat.delete.commit"])
     #expect(steps[.star] == ["assistant.star.commit"])
     #expect(steps[.unstar] == ["assistant.unstar.commit"])
+    #expect(steps[.toggleStarOn] == ["assistant.star.toggle.commit"])
+    #expect(steps[.toggleStarOff] == ["assistant.star.toggle.commit"])
     // A file beside the damaged one is moved first, so it is never played into the new store.
     #expect(steps[.setAsideDamaged] == ["assistant.setAside.journal", "assistant.setAside"] + start)
     #expect(steps[.setAsideNewer] == ["assistant.setAside"] + start)
@@ -331,7 +339,7 @@ func fillAskVolume(_ volume: URL, leaving slack: Int) throws {
 /// disk is full the store shows what it held or what was written; after space is freed and Keeper relaunched,
 /// the operation runs again and lands whole.
 @Test(.serialized, .enabled(if: askStoreVolume != nil),
-      arguments: [StoreOperation.firstQuestion, .followUp, .answer, .retryAnswer, .deleteChat, .star])
+      arguments: [StoreOperation.firstQuestion, .followUp, .answer, .retryAnswer, .deleteChat, .star, .toggleStarOn])
 func aRealFullDiskLeavesAskHistoryWhole(_ operation: StoreOperation) async throws {
     let volume = URL(fileURLWithPath: try #require(askStoreVolume), isDirectory: true)
     let real = try #require(realpath(volume.path, nil))
