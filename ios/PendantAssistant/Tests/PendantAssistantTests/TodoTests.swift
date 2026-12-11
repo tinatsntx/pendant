@@ -370,6 +370,21 @@ func noDueDateUnlessOneIsStated(_ sentence: String) {
     #expect(pieces.allSatisfy { $0.utf8.count <= 40 })
 }
 
+/// Codex review (PR #62, P2): finding a quote's sentence in a long passage is linear in the passage. Before, the
+/// search tried every run of sentences and tokenized each again (cubic: a 400-sentence passage took tens of seconds
+/// in a release build). A generous cap that the cubic search misses many times over and the linear one never nears.
+@Test func aQuoteNearTheEndOfALongPassageIsFoundQuickly() {
+    let sentences = (0..<200).map { "Sentence \($0) is about the garden path." } + ["I must book the vet for the cat tomorrow."]
+    let passage = todoPassage(9, sentences.joined(separator: " "))
+    var found: TodoCandidate?
+    let elapsed = ContinuousClock().measure {
+        found = TodoExtraction.candidate(text: "Book the vet", quote: "book the vet for the cat tomorrow", in: passage.text,
+                                         passage: passage, timeZone: todoZone)
+    }
+    #expect(found?.due == TodoDue(day: "2026-12-03"))
+    #expect(elapsed < .seconds(3), "\(elapsed)")
+}
+
 @Test func writerKeysFollowTheCardsRules() {
     let apple = ModelRef(provider: "apple", model: "system")
     let model = TodoWriterKey.model(apple)

@@ -766,6 +766,18 @@ func drawn(from id: String, _ list: [Todo]) -> [Todo] { list.filter { $0.sources
     #expect(found.first?.due == TodoDue(day: cardsDay2))
 }
 
+/// Codex review (PR #62, P2): the extractive engine splits a passage into sentences by the same rule as due dates
+/// and pieces (`TodoExtraction.sentences`), so an abbreviation's period ("Dr. Lee", "9 a.m. on Monday") never cuts
+/// an action sentence short.
+@Test func theExtractiveEngineKeepsAnAbbreviationInsideItsSentence() {
+    let text = "I need to ask Dr. Lee about the refill tomorrow. The clinic opens at 9 a.m. on Monday."
+    let passage = TodoPassage(recordingID: cardsID(66), ordinal: 0, startOffset: 0, endOffset: 30,
+                              date: cardsDate(cardsDay1, "10:00:00"), text: text, hash: "h", recordingRevision: nil, sourceVersion: "v")
+    let found = TodoExtraction.chunks([passage], digest: { $0 }).flatMap { TodoGenerator.extractive($0, passages: [passage], timeZone: .gmt) }
+    #expect(found.map(\.text) == ["I need to ask Dr. Lee about the refill tomorrow"])
+    #expect(found.first?.due == TodoDue(day: cardsDay2))
+}
+
 // MARK: A long day
 
 @Test func aLongDaysLastPassageIsRead() async throws {
