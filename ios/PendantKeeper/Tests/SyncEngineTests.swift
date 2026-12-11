@@ -11572,13 +11572,14 @@ final class TodayPullEngineTests: XCTestCase, @unchecked Sendable {
 
     /// `RecordingsTab.pullToSync`'s `.start` branch.
     private func pull(_ engine: SyncEngine, _ tracker: inout TodayPullTracker) {
-        tracker.afterSyncNow(engine.syncNow())
+        tracker.afterSyncNow(engine.syncNow(), journalProblem: engine.journalProblem)
     }
 
     /// `RecordingsTab`'s observer of `syncWaitsForExport`, as SwiftUI calls it once the value turns false.
     private func exportWaitObserved(_ engine: SyncEngine, _ tracker: inout TodayPullTracker) {
         guard !engine.syncWaitsForExport else { return }
-        tracker.exportWaitEnded(idle: engine.phase == .idle, journalProblem: engine.journalProblem, message: engine.message)
+        tracker.exportWaitEnded(idle: engine.phase == .idle, journalProblem: engine.journalProblem,
+                                dropped: engine.keptTapDropped, message: engine.message)
     }
 
     /// `RecordingsTab.todaySyncStatus`.

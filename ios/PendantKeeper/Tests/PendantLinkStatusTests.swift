@@ -375,14 +375,14 @@ final class PendantLinkStatusTests: XCTestCase {
     /// the idle hint already says so.
     func testAPulledSyncReportsItsOwnOutcomeNotTheMaintenanceHint() {
         var tracker = TodayPullTracker()
-        tracker.afterSyncNow(.running)
+        tracker.afterSyncNow(.running, journalProblem: nil)
         XCTAssertTrue(tracker.awaitingOutcome)
         tracker.phaseChanged(wasIdle: false, isIdle: true, message: "Sync complete.")
         let maintenance = "Finishing iPhone storage maintenance before syncing…"
         XCTAssertEqual(tracker.status(idle: true, choosing: false, canSync: false, exportWaiting: false, engineStatus: maintenance), "Sync complete.")
         XCTAssertFalse(tracker.awaitingOutcome)
         // A failed attempt says why.
-        tracker.afterSyncNow(.running)
+        tracker.afterSyncNow(.running, journalProblem: nil)
         tracker.phaseChanged(wasIdle: false, isIdle: true, message: "Bluetooth is off.")
         XCTAssertEqual(tracker.status(idle: true, choosing: false, canSync: true, exportWaiting: false, engineStatus: "x"), "Bluetooth is off.")
     }
@@ -391,7 +391,7 @@ final class PendantLinkStatusTests: XCTestCase {
     /// any phase change. The failure is kept as the pull's outcome, though `canSync` (which ignores Bluetooth) is true.
     func testASyncThatFailsInsideSyncNowKeepsItsMessage() {
         var tracker = TodayPullTracker()
-        tracker.afterSyncNow(.notStarted("Bluetooth is off. Turn it on to sync."))
+        tracker.afterSyncNow(.notStarted("Bluetooth is off. Turn it on to sync."), journalProblem: nil)
         XCTAssertFalse(tracker.awaitingOutcome)
         XCTAssertEqual(tracker.note, .outcome("Bluetooth is off. Turn it on to sync."))
         XCTAssertEqual(tracker.status(idle: true, choosing: false, canSync: true, exportWaiting: false, engineStatus: "x"),
@@ -403,7 +403,7 @@ final class PendantLinkStatusTests: XCTestCase {
         tracker.phaseChanged(wasIdle: true, isIdle: false, message: "")
         XCTAssertNil(tracker.note)
         // Pulled again, it fails the same way and says so again.
-        tracker.afterSyncNow(.notStarted("Keeper isn’t allowed to use Bluetooth."))
+        tracker.afterSyncNow(.notStarted("Keeper isn’t allowed to use Bluetooth."), journalProblem: nil)
         XCTAssertEqual(tracker.status(idle: true, choosing: false, canSync: true, exportWaiting: false, engineStatus: "x"),
                        "Keeper isn’t allowed to use Bluetooth.")
     }
@@ -425,48 +425,59 @@ final class PendantLinkStatusTests: XCTestCase {
         XCTAssertNil(tracker.status(idle: true, choosing: false, canSync: true, exportWaiting: false, engineStatus: "x"))
 
         // A pull kept for an export says so only while the engine keeps it, and reports the kept sync's outcome.
-        tracker.afterSyncNow(.keptForExport)
+        tracker.afterSyncNow(.keptForExport, journalProblem: nil)
         XCTAssertEqual(tracker.status(idle: true, choosing: false, canSync: true, exportWaiting: true, engineStatus: "x"), TodayPullToSync.exportNote)
         XCTAssertNil(tracker.status(idle: true, choosing: false, canSync: true, exportWaiting: false, engineStatus: "x"))
         // The export ends and starts it: the wait ends with the engine busy, so the sync itself reports.
         tracker.phaseChanged(wasIdle: true, isIdle: false, message: "Looking for your Pendant…")
-        tracker.exportWaitEnded(idle: false, journalProblem: nil, message: "Looking for your Pendant…")
+        tracker.exportWaitEnded(idle: false, journalProblem: nil, dropped: false, message: "Looking for your Pendant…")
         XCTAssertTrue(tracker.awaitingOutcome)
         tracker.phaseChanged(wasIdle: false, isIdle: true, message: "Sync complete.")
         XCTAssertEqual(tracker.note, .outcome("Sync complete."))
         // In either order of the two observers.
-        tracker.afterSyncNow(.keptForExport)
-        tracker.exportWaitEnded(idle: false, journalProblem: nil, message: "Looking for your Pendant…")
+        tracker.afterSyncNow(.keptForExport, journalProblem: nil)
+        tracker.exportWaitEnded(idle: false, journalProblem: nil, dropped: false, message: "Looking for your Pendant…")
         tracker.phaseChanged(wasIdle: true, isIdle: false, message: "Looking for your Pendant…")
         tracker.phaseChanged(wasIdle: false, isIdle: true, message: "Sync complete.")
         XCTAssertEqual(tracker.note, .outcome("Sync complete."))
         // Dropped (the owner left Keeper): nothing will start, so nothing is said.
-        tracker.afterSyncNow(.keptForExport)
-        tracker.exportWaitEnded(idle: true, journalProblem: nil, message: SyncEngine.keptForExportMessage)
+        tracker.afterSyncNow(.keptForExport, journalProblem: nil)
+        tracker.exportWaitEnded(idle: true, journalProblem: nil, dropped: true, message: SyncEngine.keptForExportMessage)
         XCTAssertNil(tracker.note)
         XCTAssertFalse(tracker.awaitingOutcome)
-        // Started and ended at once, or held by a journal problem: that is the outcome.
-        tracker.afterSyncNow(.keptForExport)
-        tracker.exportWaitEnded(idle: true, journalProblem: nil, message: "Bluetooth is off or unavailable.")
+        // #48 item 4: dropped is the engine's flag, whatever message was written meanwhile.
+        tracker.afterSyncNow(.keptForExport, journalProblem: nil)
+        tracker.exportWaitEnded(idle: true, journalProblem: nil, dropped: true,
+                                message: "Wait for the export to finish, then choose a Pendant.")
+        XCTAssertNil(tracker.note)
+        XCTAssertFalse(tracker.awaitingOutcome)
+        // Started and ended at once: that is the outcome.
+        tracker.afterSyncNow(.keptForExport, journalProblem: nil)
+        tracker.exportWaitEnded(idle: true, journalProblem: nil, dropped: false, message: "Bluetooth is off or unavailable.")
         XCTAssertEqual(tracker.note, .outcome("Bluetooth is off or unavailable."))
-        tracker.afterSyncNow(.keptForExport)
-        tracker.exportWaitEnded(idle: true, journalProblem: "The sync journal can't be saved.", message: "x")
-        XCTAssertEqual(tracker.note, .outcome("The sync journal can't be saved."))
+        // Held by a journal problem: shown only while it blocks syncing (#48 item 2).
+        tracker.afterSyncNow(.keptForExport, journalProblem: nil)
+        tracker.exportWaitEnded(idle: true, journalProblem: "The sync journal can't be saved.", dropped: false, message: "x")
+        XCTAssertEqual(tracker.note, .unavailable("The sync journal can't be saved."))
+        XCTAssertFalse(tracker.awaitingOutcome)
         // Not waiting for an export: the wait's end changes nothing.
-        tracker.exportWaitEnded(idle: true, journalProblem: nil, message: "Other.")
-        XCTAssertEqual(tracker.note, .outcome("The sync journal can't be saved."))
+        tracker.exportWaitEnded(idle: true, journalProblem: nil, dropped: false, message: "Other.")
+        XCTAssertEqual(tracker.note, .unavailable("The sync journal can't be saved."))
 
         // A storage check that can't start yet says so, and its outcome is kept when it runs.
-        tracker.afterSyncNow(.storageCheckQueued)
+        tracker.afterSyncNow(.storageCheckQueued, journalProblem: nil)
         XCTAssertEqual(tracker.note, .outcome(TodayPullToSync.storageCheckNote))
         XCTAssertTrue(tracker.awaitingOutcome)
         tracker.phaseChanged(wasIdle: true, isIdle: false, message: "")
         tracker.phaseChanged(wasIdle: false, isIdle: true, message: "Storage check finished.")
         XCTAssertEqual(tracker.note, .outcome("Storage check finished."))
 
-        // A refusal (a journal problem) is kept like any outcome.
-        tracker.afterSyncNow(.notStarted("The sync journal can't be read."))
-        XCTAssertEqual(tracker.status(idle: true, choosing: false, canSync: true, exportWaiting: false, engineStatus: "x"), "The sync journal can't be read.")
+        // #48 item 2: a journal problem shows while it blocks syncing, and goes once Retry fixes it.
+        tracker.afterSyncNow(.notStarted("The sync journal can't be read."), journalProblem: "The sync journal can't be read.")
+        XCTAssertEqual(tracker.note, .unavailable("The sync journal can't be read."))
+        XCTAssertEqual(tracker.status(idle: true, choosing: false, canSync: false, exportWaiting: false, engineStatus: "x"),
+                       "The sync journal can't be read.")
+        XCTAssertNil(tracker.status(idle: true, choosing: false, canSync: true, exportWaiting: false, engineStatus: "x"))
 
         // Another sync (automatic) clears an outcome nobody waits for, and its end adds no note.
         tracker = TodayPullTracker()
@@ -482,8 +493,8 @@ final class PendantLinkStatusTests: XCTestCase {
     /// and goes once Retry fixes it (`canSync` true again). It is never a sticky outcome.
     func testAJournalProblemAtTheExportsEndHidesOnceSyncingIsPossible() {
         var tracker = TodayPullTracker()
-        tracker.afterSyncNow(.keptForExport)
-        tracker.exportWaitEnded(idle: true, journalProblem: "The last sync could not be closed.", message: "x")
+        tracker.afterSyncNow(.keptForExport, journalProblem: nil)
+        tracker.exportWaitEnded(idle: true, journalProblem: "The last sync could not be closed.", dropped: false, message: "x")
         XCTAssertEqual(tracker.status(idle: true, choosing: false, canSync: false, exportWaiting: false, engineStatus: "x"),
                        "The last sync could not be closed.")
         XCTAssertNil(tracker.status(idle: true, choosing: false, canSync: true, exportWaiting: false, engineStatus: "x"))
@@ -495,13 +506,15 @@ final class PendantLinkStatusTests: XCTestCase {
         let pull = section(tab, from: "    private func pullToSync() async {", to: "\n    }\n")
         XCTAssertTrue(pull.contains("switch TodayPullToSync.decide(idle: engine.phase == .idle, canSync: engine.canSync) {"))
         // Review round 3: the tracker gets what `syncNow` reports it did, not engine state read afterwards.
-        XCTAssertTrue(pull.contains("pull.afterSyncNow(engine.syncNow())"))
+        XCTAssertTrue(pull.contains("pull.afterSyncNow(engine.syncNow(), journalProblem: engine.journalProblem)"))
         XCTAssertEqual(pull.components(separatedBy: "engine.syncNow()").count - 1, 1)
         let used = Set(pull.matches(of: /engine\.(\w+)/).map { String($0.output.1) })
-        XCTAssertEqual(used, ["phase", "canSync", "syncNow", "libraryProblem"])
+        XCTAssertEqual(used, ["phase", "canSync", "syncNow", "journalProblem", "libraryProblem"])
         // The export wait's end is observed on Today, with the engine's own state at that moment.
         XCTAssertTrue(tab.contains(".onChange(of: engine.syncWaitsForExport) { _, waiting in\n            guard section == .today, !waiting else { return }"))
-        XCTAssertTrue(tab.contains("pull.exportWaitEnded(idle: engine.phase == .idle, journalProblem: engine.journalProblem, message: engine.message)"))
+        XCTAssertTrue(tab.contains("pull.exportWaitEnded(idle: engine.phase == .idle, journalProblem: engine.journalProblem,\n                                 dropped: engine.keptTapDropped, message: engine.message)"))
+        // #48 item 4: no message-text comparison decides a dropped tap.
+        XCTAssertFalse(try keeperSource("TodayPullToSync.swift").contains("== SyncEngine.keptForExportMessage"))
         XCTAssertTrue(tab.contains("exportWaiting: engine.syncWaitsForExport, engineStatus: engine.syncStatusMessage)"))
         XCTAssertTrue(tab.contains("pullToSync: pullToSync, syncStatus: todaySyncStatus,"))
         let views = try keeperSource("KeeperViews.swift")
