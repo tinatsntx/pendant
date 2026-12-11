@@ -228,9 +228,9 @@ actor BarrierAskStore: AskHistoryStore {
 
     init(parties: Int) { self.parties = parties }
 
-    func chats() async throws -> [AskChat] { try await inner.chats() }
+    func chats() async throws -> [AskChat] { await inner.chats() }
     func turns(inChat chatID: String) async throws -> [AskTurn] {
-        let turns = try await inner.turns(inChat: chatID)
+        let turns = await inner.turns(inChat: chatID)
         arrived += 1
         if arrived >= parties {
             for continuation in waiting { continuation.resume() }
@@ -240,14 +240,14 @@ actor BarrierAskStore: AskHistoryStore {
         }
         return turns
     }
-    func turn(_ id: String) async throws -> AskTurn? { try await inner.turn(id) }
+    func turn(_ id: String) async throws -> AskTurn? { await inner.turn(id) }
     @discardableResult
     func addQuestion(_ turn: AskTurn, newChat: AskChat?) async throws -> AskTurn { try await inner.addQuestion(turn, newChat: newChat) }
     func saveAnswer(_ answer: AskAnswer, forTurn turnID: String) async throws { try await inner.saveAnswer(answer, forTurn: turnID) }
     func deleteChat(_ chatID: String) async throws { try await inner.deleteChat(chatID) }
     func star(_ star: StarredPassage) async throws { try await inner.star(star) }
     func unstar(recordingID: String, offset: TimeInterval) async throws { try await inner.unstar(recordingID: recordingID, offset: offset) }
-    func stars() async throws -> [StarredPassage] { try await inner.stars() }
+    func stars() async throws -> [StarredPassage] { await inner.stars() }
 }
 
 /// Phrase search over many fixed hits, honouring the limit, recording each limit asked for.

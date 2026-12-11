@@ -269,7 +269,7 @@ import Testing
     #expect(stopped.citations.count == 1)
     #expect(last == .answered(turn))
     #expect(await eventually { world.probes.apple.cancellations >= 1 }, "the provider's stream was not cancelled")
-    #expect(try await world.store.turn(turn.id)?.answer?.state == .stopped)
+    #expect(await world.store.turn(turn.id)?.answer?.state == .stopped)
 
     // Retry: the same question and scope, sent again; the stored answer is replaced.
     let probes = world.probes
@@ -279,9 +279,9 @@ import Testing
     #expect(retried.id == turn.id && retried.scope == AskScope(dates: .last7Days))
     #expect(probes.apple.requests.count == 2)
     #expect(probes.apple.requests[1].messages == first.messages)
-    let stored = try #require(try await world.store.turn(turn.id)?.answer)
+    let stored = try #require(await world.store.turn(turn.id)?.answer)
     #expect(stored.state == .complete && stored.text == "Ninety [1].")
-    #expect(try await world.store.turns(inChat: turn.chatID).count == 1)
+    #expect(await world.store.turns(inChat: turn.chatID).count == 1)
 }
 
 /// Stop before any text: nothing is sent to the model once Stop is seen, and an empty stopped answer is kept.
@@ -305,7 +305,7 @@ import Testing
     let midway = try #require(await collect(during.ask("What colour is the kite?")).turn)
     #expect(midway.answer?.state == .failed(AskWording.failed(ModelError.server(status: 500))))
     #expect(midway.answer?.text == "Half an answer")
-    #expect(try await world.store.turn(midway.id)?.answer?.state == midway.answer?.state)
+    #expect(await world.store.turn(midway.id)?.answer?.state == midway.answer?.state)
 
     let before = try world.engine(apple: [.fail(.unavailable("Apple's model is still downloading"))])
     let early = try #require(await collect(before.ask("What colour is the kite?")).turn)
@@ -324,7 +324,7 @@ import Testing
     #expect(turn?.answer?.text == "Blue [1].")
     guard case .notSaved(_, let reason)? = events.last else { Issue.record("expected notSaved, got \(String(describing: events.last))"); return }
     #expect(reason.hasPrefix("Not saved"))
-    #expect(try await world.store.chats().isEmpty)
+    #expect(await world.store.chats().isEmpty)
 }
 
 // MARK: Follow-ups
@@ -360,7 +360,7 @@ import Testing
     #expect(followUp.answer?.sources == [askID(20)])
     #expect(followUp.position == 2)
     // The chat history still holds the old text (plan §1 limit): it is shown, never sent.
-    #expect(try await world.store.turn(opening.id)?.answer?.text.contains("SECRET-ANSWER") == true)
+    #expect(await world.store.turn(opening.id)?.answer?.text.contains("SECRET-ANSWER") == true)
 }
 
 /// An earlier answer whose sources are unknown counts as Private and is left out too.
@@ -418,7 +418,7 @@ import Testing
     #expect(try await engine.turns(inChat: turn.chatID).map(\.id) == [turn.id])
     try await engine.deleteChat(turn.chatID)
     #expect(try await engine.chats().isEmpty)
-    #expect(try await world.store.turn(turn.id) == nil)
+    #expect(await world.store.turn(turn.id) == nil)
     #expect(AskChat.title(for: String(repeating: "a", count: 80)).count == AskChat.titleLength)
     #expect(await engine.ask("   ").finished() == nil)
 }
