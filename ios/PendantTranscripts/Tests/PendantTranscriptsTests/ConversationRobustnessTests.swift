@@ -503,3 +503,26 @@ func requestText(_ request: ModelRequest) -> String { request.messages.map(\.tex
     #expect(upToDate == .finished)
     #expect(requests.value == ConversationChargeRun.retryLimit)
 }
+
+/// Codex r4881410639 on becab24: a topic's `passage` from the model is checked before any arithmetic, so a
+/// value like Int.min cannot trap. Any number outside the conversation's passages makes the answer unusable,
+/// and the card falls back to extractive notes.
+@Test(arguments: [Int.min, -1, 0, 3, Int.max])
+func aTopicPassageOutsideTheConversationFallsBackWithoutCrashing(_ passage: Int) async throws {
+    let world = try makeCardsWorld()
+    defer { try? FileManager.default.removeItem(at: world.root) }
+    // One conversation of two passages.
+    try await world.store.save(cardsTranscript(cardsID(40), start: cardsDate(cardsDay2, "15:00:00"), [
+        (0, 25, "Violet bicycle repair at the corner workshop."), (50, 75, "The bicycle chain and both brakes get replaced."),
+    ]))
+    let reply = #"{"title":"T","summary":"S","topics":[{"title":"Edge","passage":\#(passage)}]}"#
+    let probe = ScriptProbe()
+    let outcome = try await world.generator(writer: ConversationWriter(provider: replyProvider(reply, probe: probe)))
+        .run(until: .distantFuture)
+    #expect(outcome == .finished)
+    #expect(probe.requests.count == 1)
+    let cards = try await world.reader().cards(for: cardsDay2).cards
+    #expect(cards.count == 1)
+    guard case .ready(let notes, let engine) = cards.first?.state else { Issue.record("no card written"); return }
+    #expect(engine == .extractive && !notes.title.isEmpty)
+}
