@@ -303,14 +303,21 @@ public struct TodoGenerator: Sendable {
 
     /// Whether anything stops the day before a chunk is pulled or stored (as `ConversationGenerator.check`).
     private func check(_ day: TodoDay, recordings: Set<String>?) async -> DayResult? {
-        // PROBE (review round 1, C9): the sync, Private-mark and transcript-version checks removed.
-        _ = recordings
+        if await isSyncBatchRunning() { return .stopped(.stoppedForSync) }
+        switch await day.privacyStillHolds(marks) {
+        case .unchanged: break
+        case .unknown: return .stopped(.privacyUnknown)
+        case .changed: return .stopped(.privacyChanged)
+        }
+        if let recordings, await store.versions(of: recordings) != day.versions.filter({ recordings.contains($0.key) }) {
+            return .transcriptsChanged
+        }
         return nil
     }
 
     private func unchanged(since seen: UInt64?) -> @Sendable () -> Bool {
-        // PROBE (review round 1, C9): the epoch guard removed.
-        return { true }
+        let epoch = privacyEpoch
+        return { epoch?.value == seen }
     }
 }
 

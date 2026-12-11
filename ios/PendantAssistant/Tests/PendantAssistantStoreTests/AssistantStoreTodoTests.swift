@@ -286,22 +286,54 @@ func aDecisionHoldsWhicheverEngineWordsTheItemAgain(_ decision: String) async th
                                                 everything: false)
     #expect(try await marked.todos().isEmpty)
     #expect(try await marked.todoChunks(onDay: day).isEmpty)
+
+    // The same when chunk A is pulled again (the model answered this time) and no longer lists the item.
+    let repulled = AssistantStore(support: try storeTemporaryDirectory(), now: { storeDate(0) })
+    try await repulled.storeTodoChunk(TodoSeed.chunk("chunk-a", [first], made: 510), makeID: TodoSeed.ids(["s-a"]), stillCurrent: { true })
+    try await repulled.storeTodoChunk(TodoSeed.chunk("chunk-b", [again], made: 511), makeID: TodoSeed.ids(), stillCurrent: { true })
+    try await repulled.storeTodoChunk(TodoSeed.chunk("chunk-a", [TodoSeed.kite], made: 600), makeID: TodoSeed.ids(["kite"]), stillCurrent: { true })
+    #expect(try await repulled.todos().map(\.id) == ["kite"])
+    #expect(Set(try await repulled.todoChunks(onDay: day).keys) == ["chunk-a"])
+    // Pulled again, chunk B lists the item.
+    #expect(try await repulled.storeTodoChunk(TodoSeed.chunk("chunk-b", [again], made: 610), makeID: TodoSeed.ids(["s-b"]),
+                                              stillCurrent: { true }) == 1)
+    // A chunk whose item an owner's decision left out leans on nothing: it stays when the decided item's chunk is
+    // pulled again and drops a suggestion.
+    try await repulled.setTodoState("s-b", to: .accepted, at: storeDate(620))
+    try await repulled.storeTodoChunk(TodoSeed.chunk("chunk-b", [again, TodoSeed.garden], made: 625), makeID: TodoSeed.ids(["g"]),
+                                      stillCurrent: { true })
+    try await repulled.storeTodoChunk(TodoSeed.chunk("chunk-c", [first], made: 630), makeID: TodoSeed.ids(), stillCurrent: { true })
+    try await repulled.storeTodoChunk(TodoSeed.chunk("chunk-b", [], made: 640), makeID: TodoSeed.ids(), stillCurrent: { true })
+    #expect(try await repulled.todo("g") == nil)
+    #expect(Set(try await repulled.todoChunks(onDay: day).keys) == ["chunk-a", "chunk-b", "chunk-c"])
 }
 
-/// Review round 1, C3: a Private mark that removes one suggestion of a chunk removes the chunk's other undecided
-/// suggestions too, so none is left behind without its chunk's record to keep or replace it.
-@Test func aPrivateMarkLeavesNoSuggestionWithoutItsChunk() async throws {
+/// Review round 1, C3: a Private mark removes one suggestion of a chunk and the chunk's record; the chunk's other
+/// suggestion, from a recording still allowed, stays listed. Pulled again, the chunk leans on it for that item, and
+/// when a later run finds its old chunk gone and drops it, the item is listed again from the new chunk: never lost.
+@Test func aSuggestionLeftWithoutItsChunkIsNeverLost() async throws {
     let store = AssistantStore(support: try storeTemporaryDirectory(), now: { storeDate(0) })
+    let day = TodoSeed.day
     let secret = TodoCandidate(text: "Renew the passport", due: nil, sources: [TodoSeed.source(TodoSeed.recording1, 1, "renew the passport")])
     let open = TodoCandidate(text: "Water the garden", due: nil, sources: [TodoSeed.source(TodoSeed.recording2, 2, "water the garden")])
-    try await store.storeTodoChunk(TodoSeed.chunk("chunk-mixed", [secret, open], made: 510), makeID: TodoSeed.ids(), stillCurrent: { true })
-    try await store.finishTodoDay(TodoDayRecord(day: TodoSeed.day, fingerprint: "day-1", writer: TodoSeed.writer, updated: storeDate(520)),
+    try await store.storeTodoChunk(TodoSeed.chunk("chunk-mixed", [secret, open], made: 510), makeID: TodoSeed.ids(["p", "w"]),
+                                   stillCurrent: { true })
+    try await store.finishTodoDay(TodoDayRecord(day: day, fingerprint: "day-1", writer: TodoSeed.writer, updated: storeDate(520)),
                                   stillCurrent: { true })
     try await store.removeUndecidedSuggestions(judged: [TodoSeed.recording1, TodoSeed.recording2], marked: [TodoSeed.recording1],
                                                everything: false)
-    #expect(try await store.todoChunks(onDay: TodoSeed.day).isEmpty)
+    #expect(try await store.todos().map(\.id) == ["w"])
+    #expect(try await store.todoChunks(onDay: day).isEmpty)
     #expect(try await store.todoDays().isEmpty)
-    #expect(!(try await store.todos()).contains { $0.isUndecided && $0.sourceFingerprint == "chunk-mixed" })
+    // The next run pulls the day without the Private recording: its one chunk now says only the garden.
+    #expect(try await store.storeTodoChunk(TodoSeed.chunk("chunk-open", [open], made: 600), makeID: TodoSeed.ids(),
+                                           stillCurrent: { true }) == 0)
+    // A later run finds a chunk gone and the garden's old chunk with it: the item is listed again, never lost.
+    try await store.beginTodoDay(day, keeping: ["chunk-open"], stillCurrent: { true })
+    #expect(try await store.todoChunks(onDay: day)["chunk-open"] == nil)
+    #expect(try await store.storeTodoChunk(TodoSeed.chunk("chunk-open", [open], made: 700), makeID: TodoSeed.ids(["w2"]),
+                                           stillCurrent: { true }) == 1)
+    #expect(try await store.todos().filter { $0.text == "Water the garden" }.count == 1)
 }
 
 @Test func aDeletedPulledToDoLeavesAMarkerWithNoTextAndNeverComesBack() async throws {

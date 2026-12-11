@@ -205,6 +205,20 @@ func todoReply(_ items: [(text: String, passage: Int, quote: String)]) -> String
     #expect(clipped.sources[0].quote.count <= TodoExtraction.maximumQuote)
 }
 
+/// Gemini review G3: "a.m." and "p.m." do not end the sentence a quote was said in, so a quote that leaves out the
+/// meridiem or the day still takes both from its sentence; a capital after the period does start a new one.
+@Test(arguments: [
+    ("Call Ana tomorrow at 9 p.m. Bring the cake.", "call Ana tomorrow at 9", "2026-12-03", "21:00"),
+    ("Pay the rent tomorrow at 3:30 p.m. Thanks.", "pay the rent tomorrow", "2026-12-03", "15:30"),
+    ("Feed the baby tomorrow at 3 a.m. It is late.", "feed the baby tomorrow", "2026-12-03", "03:00"),
+    ("Call Ana at 9 p.m. tomorrow about the cake.", "call Ana at 9 p.m", "2026-12-03", "21:00"),
+] as [(String, String, String, String)])
+func aMeridiemsPeriodsStayInTheQuotesSentence(_ text: String, _ quote: String, _ day: String, _ time: String) throws {
+    let passage = todoPassage(5, text)
+    let item = try #require(TodoExtraction.candidate(text: "To-do", quote: quote, in: passage.text, passage: passage, timeZone: todoZone))
+    #expect(item.due == TodoDue(day: day, time: time))
+}
+
 // MARK: Due dates
 
 @Test(arguments: [
@@ -226,6 +240,12 @@ func todoReply(_ items: [(text: String, passage: Int, quote: String)]) -> String
     ("La cita es el 12 de diciembre de 2026 al mediodía", "2026-12-12", "12:00"),
     // Review round 1, C4: "esta mañana" is this morning, the day it was said.
     ("Tengo que mandar el correo esta mañana", "2026-12-02", nil),
+    // Gemini review G6: a date that does not exist is passed over, and the day said after it still counts.
+    ("Fix the April 31 bug tomorrow", "2026-12-03", nil),
+    ("Arreglar el error del 31 de abril mañana", "2026-12-03", nil),
+    // Gemini review G6: a meridiem needs an hour from 1 to 12; another is no time.
+    ("Do it tomorrow at 0pm", "2026-12-03", nil),
+    ("Do it tomorrow at 13pm", "2026-12-03", nil),
 ] as [(String, String, String?)])
 func aStatedDueDateResolvesAgainstTheDayItWasSaid(_ sentence: String, _ day: String, _ time: String?) {
     #expect(TodoDueDates.resolve(sentence, spokenAt: todoDate(), timeZone: todoZone) == TodoDue(day: day, time: time))

@@ -30,7 +30,7 @@ public enum TodoChargeRun {
                                run: @MainActor (ConversationProgress) async throws -> ConversationRunOutcome,
                                request: @MainActor () throws -> Void) async -> ConversationChargeStep {
         guard transcriptionError == nil else { return .skipped }
-        // PROBE (review round 1, C10): the waiting-for-space guard removed.
+        guard !(await store.isWaitingForSpace()) else { return .skipped }
         let progress = ConversationProgress()
         let needsMore: Bool
         if Task.isCancelled {
@@ -53,10 +53,9 @@ public enum TodoChargeRun {
             retries.setCount(0)
             return .finished
         }
-        // PROBE (review round 1, C10): every step counted; the waiting-for-space guard removed.
-        let streak = retries.count() + 1
+        let streak = progress.committed > 0 ? 0 : retries.count() + 1
         retries.setCount(streak)
-        guard streak <= retryLimit else { return .waiting }
+        guard streak <= retryLimit, !(await store.isWaitingForSpace()) else { return .waiting }
         do {
             try request()
         } catch {

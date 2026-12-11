@@ -249,7 +249,7 @@ public enum TodoExtraction {
             guard let number = item.passage, number >= 1, number <= chunk.entries.count,
                   let text = item.text, let quote = item.quote else { continue }
             let entry = chunk.entries[number - 1]
-            guard let candidate = candidate(text: text, quote: quote, in: passages[entry.passage].text, passage: passages[entry.passage],
+            guard let candidate = candidate(text: text, quote: quote, in: entry.text, passage: passages[entry.passage],
                                             timeZone: timeZone) else { continue }
             found.append(candidate)
         }

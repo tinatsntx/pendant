@@ -186,6 +186,23 @@ final class MarkSavedWhileReadMarks: PrivacyMarks, @unchecked Sendable {
     }
 }
 
+/// Marks that, the first time they are asked about `id`, answer as marks that cannot judge do (every recording
+/// asked about is Private), and can judge every time after, with nothing Private: the marks become readable while
+/// the day is read.
+final class MarksJudgedOnlyAfterTheReadMarks: PrivacyMarks, @unchecked Sendable {
+    private let lock = NSLock()
+    private let id: String
+    private var asked = 0
+    init(_ id: String) { self.id = id }
+    func privateRecordings(among ids: Set<String>) async -> Set<String> {
+        lock.withLock { () -> Set<String> in
+            guard ids.contains(id) else { return [] }
+            asked += 1
+            return asked == 1 ? ids : []
+        }
+    }
+}
+
 /// Marks with nothing Private that, once armed, move their privacy epoch every time they are asked, as a mark
 /// saved and cleared again does: every answer is the same, but a commit checked against the epoch read before it
 /// must not go through.
@@ -460,6 +477,45 @@ func drawn(from id: String, _ list: [Todo]) -> [Todo] { list.filter { $0.sources
     }
 }
 
+/// Gemini review G1 (C1 the other way round): marks that could not judge while the day was read (so its passages
+/// were all left out) and can judge after never let the run take the day for empty: its undecided suggestions and
+/// its record stay.
+@Test func marksThatCouldNotJudgeWhileTheDayWasReadNeverEmptyIt() async throws {
+    let world = try await makeTodoWorld()
+    defer { try? FileManager.default.removeItem(at: world.cards.root) }
+    #expect(try await world.generator().run(until: .distantFuture) == .finished)
+    let before = try await world.todos.todos()
+    let days = try await world.todos.todoDays()
+    #expect(!drawn(from: todoHome, before).isEmpty)
+    // The home recording is re-transcribed, so the day must be pulled again.
+    try await world.store.save(todoHomeTranscript(fence: "We will paint the garden fence on Saturday."))
+    let marks = MarksJudgedOnlyAfterTheReadMarks(todoHome)
+    #expect(try await world.generator(marks: marks).run(until: .distantFuture) == .privacyChanged)
+    #expect(try await world.todos.todos() == before)
+    #expect(try await world.todos.todoDays() == days)
+}
+
+/// Gemini review G2: when the writer changes (Apple's model is available now), a chunk's undecided suggestions are
+/// replaced only once its new answer is committed: a run that reaches its deadline first leaves them as they were,
+/// with their IDs.
+@Test func aChunksSuggestionsStayUntilItsNewAnswerIsCommitted() async throws {
+    let world = try await makeTodoWorld()
+    defer { try? FileManager.default.removeItem(at: world.cards.root) }
+    #expect(try await world.generator().run(until: .distantFuture) == .finished)
+    let before = try await world.todos.todos()
+    let model = TodoTestModel()
+    let clock = SendCounter()
+    let deadline = cardsDate(cardsDay2, "23:00:00")
+    let stopped = try await world.generator(model: model, now: { clock.next() > 2 ? deadline : deadline.addingTimeInterval(-60) })
+        .run(until: deadline)
+    #expect(stopped == .deadlineReached)
+    #expect(model.requests.isEmpty)
+    #expect(try await world.todos.todos() == before)
+    // The next run replaces them with the model's, keeping the ID of each item it repeats.
+    #expect(try await world.generator(model: model).run(until: .distantFuture) == .finished)
+    #expect(try await world.todos.todos().contains { $0.text.hasPrefix("Model: ") })
+}
+
 // MARK: Stops part way (review round 1, C9)
 
 /// The privacy epoch moved between the run's last check and a chunk's commit: the commit is refused inside its
@@ -561,6 +617,29 @@ func drawn(from id: String, _ list: [Todo]) -> [Todo] { list.filter { $0.sources
     activity.end()
     // The to-dos' lock is their own, never the cards'.
     #expect(TodoGenerator.activity !== ConversationActivity.shared)
+}
+
+// MARK: Segments that start together
+
+/// Codex review (PR #62, P2): two segments with words may start at the same offset; the store saves them and the
+/// passage index numbers them apart. Each is its own passage, so a thing to do said only in the second is pulled,
+/// with the second's ordinal, end and digest as the index has them.
+@Test func twoSegmentsStartingAtTheSameOffsetAreBothRead() async throws {
+    let cards = try makeCardsWorld()
+    defer { try? FileManager.default.removeItem(at: cards.root) }
+    let id = cardsID(62)
+    try await cards.store.save(cardsTranscript(id, start: cardsDate(cardsDay1, "10:00:00"), [
+        (0, 10, "Good morning."),
+        (0, 12, "I need to call the plumber tomorrow about the leak."),
+    ]))
+    let world = TodoWorld(cards: cards, todos: AssistantStore(support: cards.support))
+    #expect(try await world.generator().run(until: .distantFuture) == .finished)
+    let todos = try await world.todos.todos()
+    let plumber = try #require(todos.first { $0.text.contains("plumber") })
+    let source = try #require(plumber.sources.first)
+    #expect(source.recordingID == id && source.ordinal == 1 && source.startOffset == 0 && source.endOffset == 12)
+    let indexed = try #require(try await world.store.passages(ofRecording: id, ordinals: 1...1).passages.first)
+    #expect(source.passageHash == indexed.hash)
 }
 
 // MARK: A long day
