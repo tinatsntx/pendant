@@ -675,6 +675,54 @@ func drawn(from id: String, _ list: [Todo]) -> [Todo] { list.filter { $0.sources
     #expect(try await world.generator().needsWork() == false)
 }
 
+// MARK: A day that leaves the transcripts
+
+/// Codex review (PR #62, P2): re-transcription moves a day's last passage to another day, so the transcript
+/// store lists the day no more. The day is visited as empty: its undecided suggestions and records go, the owner's
+/// decisions stay as they are. Marks that cannot judge stop the run first and leave it all exactly as it was.
+@Test func aDayThatLeavesTheTranscriptsLosesItsUndecidedSuggestionsAndKeepsDecidedOnes() async throws {
+    let cards = try makeCardsWorld()
+    defer { try? FileManager.default.removeItem(at: cards.root) }
+    let id = cardsID(64)
+    let start = cardsDate(cardsDay1, "23:59:00")
+    let world = TodoWorld(cards: cards, todos: AssistantStore(support: cards.support))
+    try await cards.store.save(cardsTranscript(id, start: start, [
+        (0, 20, "I need to call the plumber tomorrow about the leak."),
+        (30, 50, "We will paint the fence on Saturday."),
+    ]))
+    #expect(try await world.generator().run(until: .distantFuture) == .finished)
+    let fence = try #require(try await world.todos.todos().first { $0.text.contains("fence") })
+    try await world.todos.setTodoState(fence.id, to: .accepted, at: cardsDate(cardsDay2, "08:00:00"))
+    #expect(try await world.todos.todoDays().map(\.day) == [cardsDay1])
+    // Re-transcribed: every word is now said after midnight, and nothing to do is said.
+    try await cards.store.save(cardsTranscript(id, start: start, [(120, 140, "Good night.")]))
+    #expect(!(try await world.store.daysNeedingSummary()).contains(cardsDay1))
+    #expect(!(try await world.store.daysWithSummaries()).contains(cardsDay1))
+    let before = try await world.todos.todos()
+
+    // Marks that cannot judge: nothing is read or written, so no day is taken for gone.
+    let (library, marks) = storedMarks(cards)
+    try library.setPrivate(true, day: "2026-11-15", timeZone: .gmt)
+    #expect(await marks.unavailable() != nil)
+    #expect(try await world.generator(marks: marks).run(until: .distantFuture) == .privacyUnknown)
+    #expect(try await world.todos.todos() == before)
+    #expect(try await world.todos.todoDays().map(\.day) == [cardsDay1])
+
+    let progress = ConversationProgress()
+    #expect(try await world.generator(progress: progress).run(until: .distantFuture) == .finished)
+    #expect(progress.committed > 0)
+    let after = try await world.todos.todos()
+    #expect(!after.contains { $0.text.contains("plumber") })
+    #expect(after.first { $0.id == fence.id } == before.first { $0.id == fence.id })
+    #expect(!(try await world.todos.todoDays()).contains { $0.day == cardsDay1 })
+    #expect(try await world.todos.todoChunks(onDay: cardsDay1).isEmpty)
+    #expect(try await world.generator().needsWork() == false)
+    // A later run has nothing left to do there.
+    let again = ConversationProgress()
+    #expect(try await world.generator(progress: again).run(until: .distantFuture) == .finished)
+    #expect(again.committed == 0)
+}
+
 // MARK: A long day
 
 @Test func aLongDaysLastPassageIsRead() async throws {
