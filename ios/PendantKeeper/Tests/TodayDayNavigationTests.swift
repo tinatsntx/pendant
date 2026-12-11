@@ -62,6 +62,23 @@ final class TodayDayNavigationTests: XCTestCase {
         XCTAssertFalse(pager.contains("TodayDayNavigation.pages(opened: opened,"), "anchored on the opened day")
     }
 
+    /// #48 item 3: the pager's minute check restarts when the calendar's earliest day or the app's activity changes
+    /// (so it never refreshes against a stale calendar), stops in the background, does nothing once cancelled, and an
+    /// earlier listed day is picked up at once.
+    func testThePagerMinuteCheckFollowsTheCalendarAndTheForeground() throws {
+        let today = try todayView()
+        let pager = section(today, from: "private struct TodayDayPager<Content: View>: View {", to: "\n}\n")
+        XCTAssertFalse(pager.isEmpty)
+        XCTAssertTrue(pager.contains(".task(id: MinuteCheck(earliest: calendar.earliestDay, active: scenePhase == .active)) {"),
+                      "keyed on the live calendar and the foreground")
+        let task = section(pager, from: ".task(id: MinuteCheck(", to: "\n            }\n")
+        XCTAssertTrue(task.contains("guard scenePhase == .active else { return }"), "paused in the background")
+        XCTAssertTrue(task.contains("try? await Task.sleep(for: .seconds(60))\n                    guard !Task.isCancelled else { return }\n                    refreshPages()"),
+                      "nothing after cancellation")
+        XCTAssertTrue(pager.contains(".onChange(of: calendar.earliestDay) { refreshPages() }"))
+        XCTAssertFalse(pager.contains("            .task {\n"), "no unkeyed task")
+    }
+
     /// Bug 6 (the hazard, pure): with more days than the window holds, a window anchored on the opened day can lose
     /// the selected day when midnight passes; one anchored on the selected day keeps it.
     func testAWindowAnchoredOnTheOpenedDayCanLoseTheSelectedDayAtMidnight() {
