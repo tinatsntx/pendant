@@ -93,9 +93,18 @@ struct ICloudRecordingStore: ArchiveCloudStore {
     static func saveFolderBookmark(for url: URL, in support: URL) throws -> String {
         let accessed = url.startAccessingSecurityScopedResource()
         defer { if accessed { url.stopAccessingSecurityScopedResource() } }
-        let values = try url.resourceValues(forKeys: [.isDirectoryKey])
-        guard values.isDirectory == true else { throw ArchiveOffloadError.inaccessible }
-        let data = try url.bookmarkData(options: .minimalBookmark, includingResourceValuesForKeys: nil, relativeTo: nil)
+        let values = try? url.resourceValues(forKeys: [.isDirectoryKey])
+        var isDir: ObjCBool = false
+        let existsAsDir = FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir) && isDir.boolValue
+        guard values?.isDirectory == true || existsAsDir || url.hasDirectoryPath else {
+            throw ArchiveOffloadError.inaccessible
+        }
+        let data: Data
+        do {
+            data = try url.bookmarkData(options: .minimalBookmark, includingResourceValuesForKeys: nil, relativeTo: nil)
+        } catch {
+            data = try url.bookmarkData(options: [], includingResourceValuesForKeys: nil, relativeTo: nil)
+        }
         try FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
         let bookmarkFile = support.appending(path: Self.bookmarkFilename)
         try data.write(to: bookmarkFile, options: [.atomic])
@@ -110,6 +119,8 @@ struct ICloudRecordingStore: ArchiveCloudStore {
         var mutableName = nameFile
         try? mutableName.setResourceValues(exclude)
         Self.scopedCache.invalidate(bookmarkFile: bookmarkFile)
+        // Verify the saved bookmark resolves cleanly right away so any permission issue surfaces immediately.
+        _ = try Self.scopedCache.resolveRoot(bookmarkFile: bookmarkFile)
         return name
     }
 

@@ -1,5 +1,6 @@
 #if os(iOS)
 import SwiftUI
+import UIKit
 import UniformTypeIdentifiers
 import PendantCore
 
@@ -14,7 +15,7 @@ struct StorageOffloadSection: View {
     @State private var selected: URL?
     @State private var confirming = false
     @State private var downloading = false
-    @State private var pickingCloudFolder = false
+    @State private var pickerPresenter: CloudFolderPickerPresenter?
     @State private var confirmingClearFolder = false
     @State private var progress = 0
     @State private var total = 0
@@ -75,8 +76,8 @@ struct StorageOffloadSection: View {
                         .disabled(!engine.canRunStorageMaintenanceNow)
                 }
                 if isUserPicked {
-                    Button("Change cloud folder…") { pickingCloudFolder = true }
-                        .disabled(busy)
+                    Button("Change cloud folder…") { presentCloudFolderPicker() }
+                        .disabled(busy || pickerPresenter != nil)
                     Button("Stop using cloud folder", role: .destructive) { confirmingClearFolder = true }
                         .disabled(busy)
                 }
@@ -85,10 +86,10 @@ struct StorageOffloadSection: View {
                         .disabled(busy)
                 }
             } else {
-                Button("Choose iCloud Drive folder…") { pickingCloudFolder = true }
+                Button("Choose iCloud Drive folder…") { presentCloudFolderPicker() }
                     .buttonStyle(.borderedProminent)
-                    .disabled(busy)
-                Text("Pick a folder in iCloud Drive (or Files) to offload older original audio off this iPhone and download it on demand when played.")
+                    .disabled(busy || pickerPresenter != nil)
+                Text("In the picker, open iCloud Drive, tap into the folder you want to use (so you’re inside it), then tap Open in the top-right corner.")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
             }
@@ -112,20 +113,6 @@ struct StorageOffloadSection: View {
             if let message = engine.maintenanceMessage { Text(message).font(.footnote).foregroundStyle(.secondary) }
             if let problem = engine.maintenanceProblem { Text(problem).font(.footnote).foregroundStyle(.red) }
             if let problem { Text(problem).font(.footnote).foregroundStyle(.red) }
-        }
-        .fileImporter(isPresented: $pickingCloudFolder, allowedContentTypes: [.folder]) { result in
-            switch result {
-            case .success(let url):
-                do {
-                    _ = try engine.chooseCloudFolder(url)
-                    usage = nil
-                    problem = nil
-                } catch {
-                    problem = "Could not use that folder: \(error.localizedDescription)"
-                }
-            case .failure(let error):
-                problem = error.localizedDescription
-            }
         }
         .confirmationDialog("Stop using this cloud folder?", isPresented: $confirmingClearFolder) {
             Button("Stop using folder", role: .destructive) {
@@ -187,8 +174,91 @@ struct StorageOffloadSection: View {
         } catch { if !Task.isCancelled { problem = error.localizedDescription } }
     }
 
+    private func presentCloudFolderPicker() {
+        guard pickerPresenter == nil else { return }
+        let presenter = CloudFolderPickerPresenter()
+        pickerPresenter = presenter
+        engine.recordCloudFolderDiagnostic("Cloud folder picker presented")
+        presenter.present { result in
+            pickerPresenter = nil
+            switch result {
+            case .success(let url):
+                guard let url else {
+                    engine.recordCloudFolderDiagnostic("Cloud folder picker cancelled")
+                    return
+                }
+                do {
+                    let name = try engine.chooseCloudFolder(url)
+                    usage = nil
+                    problem = nil
+                    engine.recordCloudFolderDiagnostic("Cloud folder selected: \(name)")
+                } catch {
+                    problem = "Could not use that folder: \(error.localizedDescription)"
+                    engine.recordCloudFolderDiagnostic("Cloud folder save failed: \(error)")
+                }
+            case .failure(let error):
+                problem = "Could not open folder picker: \(error.localizedDescription)"
+                engine.recordCloudFolderDiagnostic("Cloud folder picker error: \(error)")
+            }
+        }
+    }
+
     private func bytes(_ count: Int) -> String {
         ByteCountFormatter.string(fromByteCount: Int64(count), countStyle: .file)
+    }
+}
+
+/// Presents UIKit's native `UIDocumentPickerViewController(forOpeningContentTypes: [.folder], asCopy: false)`
+/// directly on the active view controller, avoiding SwiftUI `.fileImporter` presentation/callback bugs
+/// inside `List` `Section`s on iOS 18/26.
+@MainActor
+private final class CloudFolderPickerPresenter: NSObject, UIDocumentPickerDelegate, UIAdaptivePresentationControllerDelegate {
+    private var completion: (@MainActor (Result<URL?, Error>) -> Void)?
+    private var retainedSelf: CloudFolderPickerPresenter?
+
+    func present(completion: @escaping @MainActor (Result<URL?, Error>) -> Void) {
+        guard let host = Self.topViewController() else {
+            completion(.failure(ArchiveOffloadError.inaccessible))
+            return
+        }
+        let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.folder], asCopy: false)
+        picker.allowsMultipleSelection = false
+        picker.shouldShowFileExtensions = true
+        picker.delegate = self
+        picker.presentationController?.delegate = self
+        self.completion = completion
+        self.retainedSelf = self
+        host.present(picker, animated: true)
+    }
+
+    private func finish(_ result: Result<URL?, Error>) {
+        let callback = completion
+        completion = nil
+        retainedSelf = nil
+        callback?(result)
+    }
+
+    func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+        finish(.success(urls.first))
+    }
+
+    func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
+        finish(.success(nil))
+    }
+
+    func presentationControllerDidDismiss(_ presentationController: UIPresentationController) {
+        finish(.success(nil))
+    }
+
+    private static func topViewController() -> UIViewController? {
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        let activeScene = scenes.first { $0.activationState == .foregroundActive } ?? scenes.first
+        let keyWindow = activeScene?.windows.first(where: \.isKeyWindow) ?? activeScene?.windows.first
+        var top = keyWindow?.rootViewController
+        while let presented = top?.presentedViewController {
+            top = presented
+        }
+        return top
     }
 }
 #endif
