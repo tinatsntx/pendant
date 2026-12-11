@@ -804,6 +804,7 @@ struct StarredPassagesView: View {
         // Only the latest read, never a superseded or cancelled one, says whether the list could be read
         // (review round 2 of PR #60, Gemini K2).
         guard let ask = await service.open() else {
+            guard !Task.isCancelled else { return }
             if list.loaded([], token: token, revision: revision) { problem = service.problem }
             return
         }

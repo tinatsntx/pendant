@@ -59,19 +59,29 @@ final class KeeperTabsTests: XCTestCase {
     }
 
     /// Review round 1 of PR #60, Gemini G5: the Sync | Archive switch is drawn by each screen's root, so a page
-    /// pushed inside Sync or Archive never shows it.
+    /// pushed inside Sync or Archive never shows it. Mac verify of c87a9b2: it is the first section of each root's
+    /// list, not a top safe-area inset inside the navigation stack, which smeared the large title above it.
     func testThePendantSwitchShowsOnEachRootOnly() throws {
         let tabs = try code("KeeperTabs.swift")
         XCTAssertEqual(occurrences(of: ".safeAreaInset", in: tabs), 0)
         XCTAssertTrue(tabs.contains(".environment(selection)"))
+        // The switch is a list section of its own, never an inset or bar over the stack.
+        XCTAssertTrue(tabs.contains("Section {\n            PendantSectionPicker()\n"))
+        XCTAssertEqual(occurrences(of: "PendantSectionPicker()", in: tabs), 1)
+        XCTAssertEqual(occurrences(of: ".background(.bar)", in: tabs), 0)
         let views = try code("KeeperViews.swift")
-        let inset = ".safeAreaInset(edge: .top, spacing: 0) { PendantSectionPicker() }"
-        XCTAssertEqual(occurrences(of: inset, in: views), 2)
-        for title in [".navigationTitle(KeeperAppName.display)", ".navigationTitle(\"Archive\")"] {
-            let root = try XCTUnwrap(views.range(of: title), title)
-            let next = try XCTUnwrap(views.range(of: inset, range: root.upperBound..<views.endIndex), title)
-            XCTAssertEqual(views[root.upperBound..<next.lowerBound].trimmingCharacters(in: .whitespacesAndNewlines), "",
-                           title)
+        XCTAssertEqual(occurrences(of: ".safeAreaInset", in: views), 0)
+        XCTAssertEqual(occurrences(of: "PendantSectionPicker()", in: views), 0)
+        // Each root's list starts with it, so it scrolls under that root's large title and pushed pages never show it.
+        let first = "NavigationStack {\n            List {\n                PendantSectionPickerSection()\n"
+        XCTAssertEqual(occurrences(of: "PendantSectionPickerSection()", in: views), 2)
+        XCTAssertEqual(occurrences(of: first, in: views), 2)
+        for (root, title) in [("struct SyncTab: View {", ".navigationTitle(KeeperAppName.display)"),
+                              ("struct ArchiveTab: View {", ".navigationTitle(\"Archive\")")] {
+            let start = try XCTUnwrap(views.range(of: root), root)
+            let stack = try XCTUnwrap(views.range(of: first, range: start.upperBound..<views.endIndex), root)
+            let named = try XCTUnwrap(views.range(of: title, range: start.upperBound..<views.endIndex), title)
+            XCTAssertLessThan(stack.lowerBound, named.lowerBound, root)
         }
     }
 

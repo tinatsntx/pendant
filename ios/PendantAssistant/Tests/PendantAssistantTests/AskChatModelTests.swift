@@ -445,14 +445,14 @@ actor GatedAskStore: AskHistoryStore {
         await withCheckedContinuation { waiters.append($0) }
     }
 
-    func chats() async throws -> [AskChat] { try await inner.chats() }
+    func chats() async throws -> [AskChat] { await inner.chats() }
     func turns(inChat chatID: String) async throws -> [AskTurn] {
         await pass(.turnsInChat)
-        return try await inner.turns(inChat: chatID)
+        return await inner.turns(inChat: chatID)
     }
     func turn(_ id: String) async throws -> AskTurn? {
         await pass(.turn)
-        return try await inner.turn(id)
+        return await inner.turn(id)
     }
     @discardableResult
     func addQuestion(_ turn: AskTurn, newChat: AskChat?) async throws -> AskTurn {
@@ -464,7 +464,7 @@ actor GatedAskStore: AskHistoryStore {
     func star(_ star: StarredPassage) async throws { try await inner.star(star) }
     func unstar(recordingID: String, offset: TimeInterval) async throws { try await inner.unstar(recordingID: recordingID, offset: offset) }
     func toggleStar(_ star: StarredPassage) async throws -> Bool { try await inner.toggleStar(star) }
-    func stars() async throws -> [StarredPassage] { try await inner.stars() }
+    func stars() async throws -> [StarredPassage] { await inner.stars() }
 }
 
 /// Whether a run's events have ended.

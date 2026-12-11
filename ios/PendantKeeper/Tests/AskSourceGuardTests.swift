@@ -246,7 +246,7 @@ final class AskSourceGuardTests: XCTestCase {
     /// closes the record session (K4).
     func testStarredReadsOwnTheirProblemAndDictationAlwaysCleansUp() throws {
         let views = try code("AskViews.swift")
-        XCTAssertTrue(views.contains("if list.loaded([], token: token, revision: revision) { problem = service.problem }"))
+        XCTAssertTrue(views.contains("guard !Task.isCancelled else { return }\n            if list.loaded([], token: token, revision: revision) { problem = service.problem }"))
         XCTAssertTrue(views.contains("if list.loaded(read, token: token, revision: revision) { problem = nil }"))
         XCTAssertTrue(views.contains("guard !Task.isCancelled, list.isCurrent(token) else { return }\n            problem = \"Your starred passages couldn't be read just now.\""))
         XCTAssertEqual(occurrences(of: "problem = nil", in: section(views, from: "struct StarredPassagesView: View {", to: "\n}\n")), 1)
@@ -254,6 +254,7 @@ final class AskSourceGuardTests: XCTestCase {
         XCTAssertTrue(views.contains(".task(id: service.revision) { await loadStars() }"))
         let dictation = try code("AskDictation.swift")
         XCTAssertTrue(dictation.contains("deinit { cancel() }"))
+        XCTAssertTrue(dictation.contains("private func stopAudio() {\n        guard audioActive else { return }\n"))
     }
 
     /// Ask text is drawn verbatim: never as Markdown, which could turn model text into a link.

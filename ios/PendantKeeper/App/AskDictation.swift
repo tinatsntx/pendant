@@ -245,10 +245,12 @@ private final class DictationSession: @unchecked Sendable {
         task = nil
     }
 
+    /// The tap and the engine only exist once the audio session is active, so a second stop (or `deinit` after
+    /// `cancel`) touches nothing (Gemini, review round 2 of PR #60).
     private func stopAudio() {
+        guard audioActive else { return }
         if engine.isRunning { engine.stop() }
         engine.inputNode.removeTap(onBus: 0)
-        guard audioActive else { return }
         audioActive = false
         try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
     }

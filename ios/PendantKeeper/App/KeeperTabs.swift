@@ -95,6 +95,19 @@ struct PendantTab: View {
     }
 }
 
+/// The Sync | Archive switch as the first section of a root screen's list. It scrolls with the list under the
+/// screen's large title; a top safe-area inset inside the navigation stack collided with that title and smeared
+/// it (Mac verify of c87a9b2). Nothing outside the Pendant tab.
+struct PendantSectionPickerSection: View {
+    var body: some View {
+        Section {
+            PendantSectionPicker()
+                .listRowInsets(EdgeInsets())
+                .listRowBackground(Color.clear)
+        }
+    }
+}
+
 /// The Pendant tab's Sync | Archive switch, drawn by each screen's root. Nothing outside the Pendant tab.
 struct PendantSectionPicker: View {
     @Environment(PendantTabSelection.self) private var selection: PendantTabSelection?
@@ -107,9 +120,7 @@ struct PendantSectionPicker: View {
                 }
             }
             .pickerStyle(.segmented)
-            .padding(.horizontal)
-            .padding(.vertical, 8)
-            .background(.bar)
+            .labelsHidden()
         }
     }
 }
