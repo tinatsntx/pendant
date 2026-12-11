@@ -743,8 +743,6 @@ final class FormatAndSafetyTests: XCTestCase {
                     XCTAssertFalse(source.contains(call), "\(file.path): \(call)")
                 }
             }
-            // The iCloud Drive / Files folder picker needs UTType.folder only.
-            if keeperFile == "StorageOffloadViews.swift" { permitted.append("UniformTypeIdentifiers") }
             // The AI networking module (rule 4, keeper-ai-design.md §4.1) is reached from one file only.
             if keeperFile == "AIServices.swift" { permitted.append("PendantModelsTransport") }
             // The Shortcuts actions (keeper-ai-design.md §2.2) are the only App Intents.

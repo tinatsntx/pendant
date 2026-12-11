@@ -75,6 +75,7 @@ public final class KeeperArchive: @unchecked Sendable {
     public let root: URL
     let archive: Archive
     private var known: [Key: LedgerEntry] = [:]
+    private var knownByDeviceIndex: [DeviceIndexKey: LedgerEntry] = [:]
     /// Evidence names ("unverified/<name>", "conflicts/<name>") kept before this build recorded provenance.
     private var legacyEvidence: Set<String> = []
     /// Syncs whose provenance mark is known to be on disk.
@@ -98,6 +99,7 @@ public final class KeeperArchive: @unchecked Sendable {
     let policy: any KeeperFilePolicy
 
     private struct Key: Hashable, Codable { let device: String; let session: UInt32; let index: UInt32 }
+    private struct DeviceIndexKey: Hashable { let device: String; let index: UInt32 }
     /// A page that arrived during one sync and could not be verified then, written at capture time. It names its sync
     /// (the window's id), so a copy in another sync's folder binds nothing.
     private struct Arrival: Codable { let sync: UUID; let device: String; let index: UInt32; let sha256: String }
@@ -133,7 +135,7 @@ public final class KeeperArchive: @unchecked Sendable {
                               protectedDataAvailable: protectedDataAvailable,
                               onRecoveredEntry: { Self.index($0, in: &recovered) })
         #if os(iOS)
-        archive.setOffloadStore(ICloudRecordingStore(support: self.root.deletingLastPathComponent()))
+        archive.setOffloadStore(ICloudRecordingStore())
         #endif
         if archive.state == .ready { try finishIndex(recovered) }
     }
@@ -221,6 +223,19 @@ public final class KeeperArchive: @unchecked Sendable {
         if entries[key]?.scope.epoch != repairEpoch { entries[key] = entry }
     }
 
+    private static func indexByDevice(_ entry: LedgerEntry, in byDeviceIndex: inout [DeviceIndexKey: LedgerEntry]) {
+        guard entry.classification != .malformed else { return }
+        let key = DeviceIndexKey(device: entry.scope.device, index: entry.index)
+        if let current = byDeviceIndex[key] {
+            if entry.scope.session > current.scope.session ||
+                (entry.scope.session == current.scope.session && entry.scope.epoch == repairEpoch && current.scope.epoch != repairEpoch) {
+                byDeviceIndex[key] = entry
+            }
+        } else {
+            byDeviceIndex[key] = entry
+        }
+    }
+
     private func finishIndex(_ entries: [Key: LedgerEntry]) throws {
         var names: [String] = []
         for folder in ["conflicts", "unverified"] {
@@ -232,6 +247,12 @@ public final class KeeperArchive: @unchecked Sendable {
         }
         legacyEvidence = try loadLegacyEvidence(freezing: names)
         known = entries
+        var byDeviceIndex: [DeviceIndexKey: LedgerEntry] = [:]
+        byDeviceIndex.reserveCapacity(entries.count)
+        for entry in entries.values {
+            Self.indexByDevice(entry, in: &byDeviceIndex)
+        }
+        knownByDeviceIndex = byDeviceIndex
         cachedSummaryStats = nil
         indexed = true
     }
@@ -499,7 +520,7 @@ public final class KeeperArchive: @unchecked Sendable {
 
     func ingest(_ bytes: Data, during record: SyncRecord) throws -> IngestResult {
         guard let device = record.peripheral, let window = record.window else { throw JournalError.wrongRecorder }
-        let result = try ingest(bytes, device: device)
+        let (result, matchedSession) = try ingestWithSession(bytes, device: device)
         // Provenance for this sync's window (see `remaining(in:)`): the sync is marked at its first capture, and
         // every page that arrives unverified at a unique index inside the window gets an arrival witness.
         try markProvenance(of: record.id, device: device)
@@ -508,7 +529,7 @@ public final class KeeperArchive: @unchecked Sendable {
             return result
         }
         guard let index = result.index, window.contains(index) else { return result }
-        let session = try FlashPage.trialSession(of: bytes)
+        let session = try matchedSession ?? FlashPage.trialSession(of: bytes)
         if session != window.session {
             // Status names the current session. A notification may deliver an older session.
             // Bind its verified primary to this window so a relaunch can establish coverage.
@@ -584,25 +605,54 @@ public final class KeeperArchive: @unchecked Sendable {
     /// Persists one storage buffer. Throws only when the archive itself cannot store anything. Moves
     /// `privacyGeneration` before returning whenever the archive may have changed, a failure included.
     func ingest(_ bytes: Data, device: UUID) throws -> IngestResult {
+        try ingestWithSession(bytes, device: device).result
+    }
+
+    private func ingestWithSession(_ bytes: Data, device: UUID) throws -> (result: IngestResult, matchedSession: UInt32?) {
         do {
-            let result = try ingestPage(bytes, device: device)
-            if result.changesArchive { Self.archiveChanged() }
-            return result
+            let outcome = try ingestPage(bytes, device: device)
+            if outcome.result.changesArchive { Self.archiveChanged() }
+            return outcome
         } catch {
             Self.archiveChanged()
             throw error
         }
     }
 
-    private func ingestPage(_ bytes: Data, device: UUID) throws -> IngestResult {
+    private func archivedEntryForErasedHeader(_ bytes: Data, device: UUID) -> LedgerEntry? {
+        guard let header = FlashPage.erasedHeader(storageBuffer: bytes) else { return nil }
+        let deviceID = device.uuidString
+        let candidate: LedgerEntry?
+        if let session = header.session, session > 0,
+           let exact = known[Key(device: deviceID, session: session, index: header.index)],
+           exact.classification != .malformed {
+            candidate = exact
+        } else if let byIndex = knownByDeviceIndex[DeviceIndexKey(device: deviceID, index: header.index)],
+                  byIndex.classification != .malformed,
+                  header.session == nil || header.session == 0 || byIndex.scope.session <= header.session! {
+            candidate = byIndex
+        } else {
+            candidate = nil
+        }
+        guard let entry = candidate else { return nil }
+        // Confirm the archived copy still exists locally (metadata check works even while locked) or is offloaded.
+        if FileManager.default.fileExists(atPath: root.appending(path: entry.rawPath).path) { return entry }
+        if (try? archive.offloadedPage(entry)) != nil { return entry }
+        return nil
+    }
+
+    private func ingestPage(_ bytes: Data, device: UUID) throws -> (result: IngestResult, matchedSession: UInt32?) {
         guard indexed else { throw KeeperArchiveError.notIndexed }
         guard canCapture else { throw KeeperArchiveError.unavailable(String(describing: archive.state)) }
         guard let page = Self.validPage(bytes), let index = page.index, let session = page.session else {
+            if let archived = archivedEntryForErasedHeader(bytes, device: device) {
+                return (.replay(archived.index), archived.scope.session)
+            }
             // Only a unique index identifies the page for progress, early stopping and the stall timer.
             // An envelope naming several candidates still files its evidence under the first one.
             let unique = try? FlashPage.trialIndex(of: bytes)
             try preserve(bytes, index: unique ?? FlashPage.trialIndexCandidates(of: bytes).first ?? 0, conflict: false)
-            return .unverified(unique)
+            return (.unverified(unique), nil)
         }
         let key = Key(device: device.uuidString, session: session, index: index)
         let hash = Self.hash(bytes)
@@ -617,7 +667,7 @@ public final class KeeperArchive: @unchecked Sendable {
                 catch { throw KeeperArchiveError.unreadablePrimary(index, error.localizedDescription) }
                 // A restored page is back in what a scan reads: at the restore itself.
                 if !present { Self.archiveChanged() }
-                return present ? .replay(index) : .restored(index)
+                return (present ? .replay(index) : .restored(index), session)
             }
             let original: Data
             do { original = try archive.verifiedPrimary(existing) }
@@ -628,7 +678,7 @@ public final class KeeperArchive: @unchecked Sendable {
             }
             if Self.validPage(original) != nil {
                 try preserve(bytes, index: index, conflict: true)
-                return .conflict(index) // Coverage rests on the reverified primary.
+                return (.conflict(index), session) // Coverage rests on the reverified primary.
             }
             // Older Keepers could commit an empty flash payload. Keep the old immutable
             // ledger and bytes, and give the first valid copy a distinct route.
@@ -650,6 +700,7 @@ public final class KeeperArchive: @unchecked Sendable {
         // At the commit itself, before anything else can fail or suspend.
         Self.archiveChanged()
         known[key] = entry
+        Self.indexByDevice(entry, in: &knownByDeviceIndex)
         cachedSummaryStats = nil
         // Omi fab07e226686d94f8ae506f5f83c64de947f53b6
         // app/ios/Runner/Batch/LimitlessBatchAudioWriter.swift:28,91-95 (50 packets/second).
@@ -658,7 +709,7 @@ public final class KeeperArchive: @unchecked Sendable {
                 guard let toc = packet.first else { return false }
                 return [0xb8, 0x78, 0xf8].contains(toc)
             }
-        return .stored(index, audioSeconds: playable ? Double(page.frames.count) / 50 : 0)
+        return (.stored(index, audioSeconds: playable ? Double(page.frames.count) / 50 : 0), session)
     }
 
     /// Read only, for a message held before its batch's START is confirmed: the anomaly `ingest` would report for one
@@ -666,6 +717,7 @@ public final class KeeperArchive: @unchecked Sendable {
     /// written. Run on the archive queue, as `ingest` is. Unreadable and offloaded copies are handled by `ingest`.
     func examine(_ bytes: Data, device: UUID) -> IngestResult? {
         guard let page = Self.validPage(bytes), let index = page.index, let session = page.session else {
+            if archivedEntryForErasedHeader(bytes, device: device) != nil { return nil }
             return .unverified(try? FlashPage.trialIndex(of: bytes))
         }
         guard let existing = known[Key(device: device.uuidString, session: session, index: index)],

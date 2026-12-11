@@ -1380,32 +1380,6 @@ final class SyncEngine {
         maintenanceProgress?.cancel()
     }
 
-    func recordCloudFolderDiagnostic(_ detail: String) {
-        recordBluetoothDiagnostic(detail: detail)
-    }
-
-    #if os(iOS)
-    @discardableResult
-    func chooseCloudFolder(_ url: URL) throws -> String {
-        let support = library?.root.deletingLastPathComponent() ?? store.directory
-        let name = try ICloudRecordingStore.saveFolderBookmark(for: url, in: support)
-        maintenanceProblem = nil
-        maintenanceMessage = "Cloud folder set to “\(name)”. Tap Offload older recordings now to start moving older audio."
-        storageRevision += 1
-        library?.notifyConsumers()
-        return name
-    }
-
-    func clearCloudFolder() {
-        let support = library?.root.deletingLastPathComponent() ?? store.directory
-        ICloudRecordingStore.clearFolderBookmark(in: support)
-        maintenanceProblem = nil
-        maintenanceMessage = "Stopped using the custom cloud folder. New recordings stay on this iPhone."
-        storageRevision += 1
-        library?.notifyConsumers()
-    }
-    #endif
-
     private func startMaintenance(until deadline: Date, progress: Foundation.Progress, userInitiated: Bool = false) {
         guard let storage, let library else { return }
         maintenanceDue = false
@@ -2001,7 +1975,7 @@ final class SyncEngine {
                 } else {
                     self.recordBluetoothDiagnostic(detail: "Backlog free timed out after \(self.backlogSessionFreed) total pages (retries exhausted)")
                     finalMessage = self.backlogSessionFreed > 0
-                        ? "Freed \(self.backlogSessionFreed.formatted()) pages before stopping: The recorder did not complete the requested write or status check in time.. Tap Free archived pages on Pendant again to finish."
+                        ? "Freed \(self.backlogSessionFreed.formatted()) pages before stopping: The recorder did not complete the requested write or status check in time. Tap Free space on Pendant again to finish."
                         : "Could not free Pendant storage: The recorder did not complete the requested write or status check in time."
                     self.storageFreeingNotice = finalMessage
                 }
@@ -2012,7 +1986,7 @@ final class SyncEngine {
             } catch {
                 self.recordBluetoothDiagnostic(detail: "Backlog free error after \(self.backlogSessionFreed) pages: \(error)")
                 finalMessage = self.backlogSessionFreed > 0
-                    ? "Freed \(self.backlogSessionFreed.formatted()) pages before stopping: \(error.localizedDescription). Tap Free archived pages on Pendant again to finish."
+                    ? "Freed \(self.backlogSessionFreed.formatted()) pages before stopping: \(error.localizedDescription). Tap Free space on Pendant again to finish."
                     : "Could not free Pendant storage: \(error.localizedDescription)"
                 self.storageFreeingNotice = finalMessage
             }

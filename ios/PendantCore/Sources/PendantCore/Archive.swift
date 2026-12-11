@@ -728,7 +728,7 @@ public final class Archive {
         let target = folder.appendingPathComponent(path)
         do {
             try files.writeOnce(bytes, to: target)
-        } catch where (!dataAvailable || !isProtectedDataAvailable) && protection == .completeUnlessOpen && Self.isAccessError(error as NSError) {
+        } catch where protection == .completeUnlessOpen && Self.isAccessError(error as NSError) {
             guard try LocalFiles.exists(target),
                   try fileType(target) == .typeRegular,
                   (try FileManager.default.attributesOfItem(atPath: target.path)[.size] as? NSNumber)?.intValue == bytes.count else {
@@ -1077,12 +1077,20 @@ public final class Archive {
         guard !closed, writer != nil, let ledger,
               currentState == .ready || (currentState == .paused && protection == .completeUnlessOpen),
               bytes.count <= 4 * 1024 * 1024, SHA256.hex(bytes) == entry.sha256 else { throw CoreError.storageFailure }
-        let lockedUnlessOpen = (!dataAvailable || !isProtectedDataAvailable) && protection == .completeUnlessOpen
+        var lockedUnlessOpen = (!dataAvailable || !isProtectedDataAvailable || currentState == .paused)
+            && protection == .completeUnlessOpen
         do {
             if lockedUnlessOpen {
                 guard try ledger.hasLookup(entry.scope, entry.index) else { throw CoreError.corruptLedger }
             } else {
-                guard try ledger.entry(entry.scope, entry.index) == entry else { throw CoreError.corruptLedger }
+                do {
+                    guard try ledger.entry(entry.scope, entry.index) == entry else { throw CoreError.corruptLedger }
+                } catch where protection == .completeUnlessOpen && Self.isAccessError(error as NSError) {
+                    // iOS can enforce Class B protection before protectedDataWillBecomeUnavailable updates our flags.
+                    // The incoming bytes already matched entry.sha256 above; fall back to locked metadata verification.
+                    lockedUnlessOpen = true
+                    guard try ledger.hasLookup(entry.scope, entry.index) else { throw CoreError.corruptLedger }
+                }
             }
             let primary = try rawURL(entry.rawPath, in: root, scope: entry.scope, index: entry.index)
             if try LocalFiles.exists(primary) {
@@ -1090,7 +1098,12 @@ public final class Archive {
                 guard attributes[.type] as? FileAttributeType == .typeRegular,
                       (attributes[.size] as? NSNumber)?.intValue == bytes.count else { throw CoreError.conflict }
                 if !lockedUnlessOpen {
-                    guard try files.read(primary) == bytes else { throw CoreError.conflict }
+                    do {
+                        guard try files.read(primary) == bytes else { throw CoreError.conflict }
+                    } catch where protection == .completeUnlessOpen && Self.isAccessError(error as NSError) {
+                        // Class B key evicted between lookup read and raw read; regular file + exact size + SHA-256
+                        // match are already verified above.
+                    }
                 }
             } else {
                 try files.writeOnce(bytes, to: primary)
