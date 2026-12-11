@@ -62,6 +62,30 @@ public struct AskScope: Sendable, Equatable, Hashable, Codable {
     }
 }
 
+/// What Keeper read about one recording's transcript when an answer drew on it: its source revision, the
+/// saved transcript's version and its covered span, as the passages carried them, and whether its passages
+/// disagreed. A follow-up judges the earlier answer by these as well as by the recording as it is then, so
+/// an answer drawn from pages marked Private since is never sent again (review round 2 of PR #58, C3).
+public struct AskSourceProvenance: Sendable, Equatable, Codable {
+    public var revision: String?
+    public var version: String?
+    public var span: DateInterval?
+    public var untrusted: Bool
+
+    public init(revision: String?, version: String?, span: DateInterval?, untrusted: Bool = false) {
+        self.revision = revision
+        self.version = version
+        self.span = span
+        self.untrusted = untrusted
+    }
+
+    /// The source this reading names for the shared source check; nil for an ID that is no recording.
+    public func snapshot(of recordingID: String) -> TranscriptSource? {
+        TranscriptSource.checked(recordingID: recordingID, audio: nil, revision: revision, span: span, version: version,
+                                 untrusted: untrusted)
+    }
+}
+
 /// One citation in an answer: a passage the model was sent, cited by its number with a quote that was
 /// found in that passage's text (`AskCitations`). It keeps what a later "source changed" check needs.
 public struct AskCitation: Sendable, Equatable, Hashable, Codable {
@@ -206,13 +230,15 @@ public struct AskAnswer: Sendable, Equatable, Codable {
     /// answers it was given. A follow-up leaves this answer's text out of the model's context when any
     /// of them is Private then, or its privacy is unknown (§4.3).
     public var sources: Set<String>
+    /// What the text was drawn from, for each of `sources` (`AskSourceProvenance`).
+    public var provenance: [String: AskSourceProvenance]
     /// Passages offered instead of an answer (`noModel`, phrase search).
     public var results: [AskSearchResult]
     public var answered: Date
 
     public init(id: String, text: String, kind: AskAnswerKind, state: AskAnswerState, citations: [AskCitation] = [],
                 notices: [AskNotice] = [], destination: AskDestination? = nil, sources: Set<String> = [],
-                results: [AskSearchResult] = [], answered: Date) {
+                provenance: [String: AskSourceProvenance] = [:], results: [AskSearchResult] = [], answered: Date) {
         self.id = id
         self.text = text
         self.kind = kind
@@ -221,6 +247,7 @@ public struct AskAnswer: Sendable, Equatable, Codable {
         self.notices = notices
         self.destination = destination
         self.sources = sources
+        self.provenance = provenance
         self.results = results
         self.answered = answered
     }

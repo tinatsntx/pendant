@@ -379,7 +379,7 @@ public struct AskEngine: Sendable {
             notices.append(.notGrounded)
         }
         return AskAnswer(id: id, text: checked.text, kind: .model, state: state, citations: checked.citations, notices: notices,
-                         destination: shown, sources: assembled.sources, answered: now())
+                         destination: shown, sources: assembled.sources, provenance: assembled.provenance, answered: now())
     }
 
     /// The reply when no passage can be sent: every passage match is Private, or none could be used.
@@ -395,12 +395,12 @@ public struct AskEngine: Sendable {
         var notices = notices
         var found = await phraseResults(for: turn, earlier: earlier)
         let leftOutPrivate = result.allMatchesPrivate || found.privateLeftOut
-        // Marks that can't judge make everything Private: say so, never claim it.
-        var cantJudge: String?
-        if leftOutPrivate, let reason = await marks.unavailable() {
-            cantJudge = reason
-            if !notices.contains(.marksUnavailable(reason)) { notices.append(.marksUnavailable(reason)) }
-        }
+        // Marks that can't judge make everything Private: say so, never claim it. The first reason seen
+        // counts, by retrieval, by phrase search or now: marks that can judge again by the end never vouch
+        // for what was left out while they couldn't (review round 2 of PR #58, C2).
+        var cantJudge = result.marksUnavailable ?? found.marksUnavailable
+        if cantJudge == nil, leftOutPrivate { cantJudge = await marks.unavailable() }
+        if let cantJudge, !notices.contains(.marksUnavailable(cantJudge)) { notices.append(.marksUnavailable(cantJudge)) }
         let retrievalAllPrivate = result.allMatchesPrivate
             || (result.nothingMatched && result.indexComplete && found.privateLeftOut)
         if retrievalAllPrivate, let phrases = self.phrases, !Self.phraseSearchable(turn) {
@@ -439,6 +439,8 @@ public struct AskEngine: Sendable {
         var messages: [ModelMessage]
         /// Every recording behind the request's text.
         var sources: Set<String>
+        /// What the request's text was drawn from, for each of `sources`.
+        var provenance: [String: AskSourceProvenance]
     }
 
     /// Builds the request's messages. Right before, every passage and every earlier answer goes through
@@ -448,38 +450,49 @@ public struct AskEngine: Sendable {
     /// of the model's context; its question stays. There is no other privacy check here.
     func assemble(_ turn: AskTurn, earlier: [AskTurn], passages: [RetrievedPassage]) async -> Assembled {
         var snapshots: [String: TranscriptSource] = [:]
+        var provenance: [String: AskSourceProvenance] = [:]
         for (id, group) in Dictionary(grouping: passages, by: \.recordingID) {
             let first = group[0]
             let agrees = group.allSatisfy {
                 $0.recordingVersion == first.recordingVersion && $0.recordingRevision == first.recordingRevision
                     && $0.recordingSpan == first.recordingSpan
             }
-            if let source = TranscriptSource.checked(recordingID: id, audio: nil, revision: first.recordingRevision,
-                                                     span: first.recordingSpan, version: first.recordingVersion, untrusted: !agrees) {
-                snapshots[id] = source
-            }
+            let read = AskSourceProvenance(revision: first.recordingRevision, version: first.recordingVersion,
+                                           span: first.recordingSpan, untrusted: !agrees)
+            provenance[id] = read
+            if let source = read.snapshot(of: id) { snapshots[id] = source }
         }
         let checkedPassages = await SourceCheck.filter(passages.map { SourcedItem(sources: [$0.recordingID], value: $0) },
                                                        marks: marks, snapshots: snapshots)
         let allowed = checkedPassages.allowed.map(\.value)
 
         let recent = Array(earlier.suffix(Self.historyTurns))
-        let answers: [SourcedItem<String>] = recent.compactMap { earlierTurn in
+        var allowedAnswers: [String: AskAnswer] = [:]
+        for earlierTurn in recent {
             guard let answer = earlierTurn.answer, answer.kind == .model,
-                  !answer.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
-            return SourcedItem(sources: answer.sources, value: earlierTurn.id)
+                  !answer.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                  await answerMaySend(answer) else { continue }
+            allowedAnswers[earlierTurn.id] = answer
         }
-        let checkedAnswers = await SourceCheck.filter(answers, marks: marks)
-        var allowedAnswers: [String: Set<String>] = [:]
-        for item in checkedAnswers.allowed { allowedAnswers[item.value] = item.sources }
 
         var sources = Set(allowed.map(\.recordingID))
+        provenance = provenance.filter { sources.contains($0.key) }
         var messages: [ModelMessage] = []
         for earlierTurn in recent {
             messages.append(.user(Self.capped(earlierTurn.question, Self.questionCharacters)))
-            if let answer = earlierTurn.answer, let answerSources = allowedAnswers[earlierTurn.id] {
+            if let answer = allowedAnswers[earlierTurn.id] {
                 messages.append(.assistant(Self.capped(answer.text, Self.historyCharacters)))
-                sources.formUnion(answerSources)
+                sources.formUnion(answer.sources)
+                // What it drew on goes with the new answer, so a later follow-up judges it the same way. Two
+                // different readings of one recording make it untrusted.
+                for (id, read) in answer.provenance {
+                    if let held = provenance[id], held != read {
+                        provenance[id] = AskSourceProvenance(revision: held.revision, version: held.version, span: held.span,
+                                                             untrusted: true)
+                    } else {
+                        provenance[id] = read
+                    }
+                }
             } else {
                 messages.append(.assistant(AskPromptText.answerLeftOut))
             }
@@ -499,7 +512,23 @@ public struct AskEngine: Sendable {
         let content = AskPromptText.passagesIntro + "\n" + lines.joined(separator: "\n") + "\n\n" + AskPromptText.questionLabel + " "
             + Self.capped(turn.question, Self.questionCharacters)
         messages.append(.user(content))
-        return Assembled(numbered: numbered, messages: messages, sources: sources)
+        return Assembled(numbered: numbered, messages: messages, sources: sources, provenance: provenance)
+    }
+
+    /// Whether an earlier answer's text may go to the model now. It is judged twice with the shared source
+    /// check: by the transcripts it was drawn from, as the answer recorded them (`AskAnswer.provenance`), and
+    /// by each recording as it is now. A recording re-transcribed over fewer pages can look allowed now
+    /// while the answer came from pages since marked Private (review round 2 of PR #58, C3). A source with
+    /// nothing recorded, or none at all, keeps the answer out.
+    func answerMaySend(_ answer: AskAnswer) async -> Bool {
+        guard !answer.sources.isEmpty, answer.sources.allSatisfy({ answer.provenance[$0] != nil }) else { return false }
+        var snapshots: [String: TranscriptSource] = [:]
+        for (id, read) in answer.provenance where answer.sources.contains(id) {
+            if let source = read.snapshot(of: id) { snapshots[id] = source }
+        }
+        let item = [SourcedItem(sources: answer.sources, value: answer.id)]
+        guard !(await SourceCheck.filter(item, marks: marks, snapshots: snapshots)).allowed.isEmpty else { return false }
+        return !(await SourceCheck.filter(item, marks: marks)).allowed.isEmpty
     }
 
     /// What phrase search found for a question.
@@ -510,6 +539,8 @@ public struct AskEngine: Sendable {
         var privateLeftOut = false
         /// Every hit of every query was read: no query failed or reached `phraseScanLimit`.
         var exhaustive = true
+        /// Why the marks could not judge, the first time phrase search left a hit out and asked.
+        var marksUnavailable: String?
     }
 
     /// Phrase search has no scopes: it serves only questions over every day with no person.
@@ -532,10 +563,11 @@ public struct AskEngine: Sendable {
         let words = plan.all
         guard !words.isEmpty else { return found }
         // Phrase search matches words next to each other: the question's words together first, then each
-        // of the first few words alone.
+        // of the first few words alone. A follow-up of stop words only has no words of its own, so the
+        // words it carries on are searched alone even when there is one (review round 2 of PR #58, C1).
         var queries: [String] = []
         if !plan.current.isEmpty { queries.append(plan.current.joined(separator: " ")) }
-        if words.count > 1 {
+        if words.count > 1 || plan.current.isEmpty {
             for word in words.prefix(Self.phraseWords) where !queries.contains(word) { queries.append(word) }
         }
         // A word never searched alone may be in an allowed recording: the scan is then not exhaustive, so
@@ -553,7 +585,10 @@ public struct AskEngine: Sendable {
                 let fresh = hits.filter { judged.insert(PassageLink(recordingID: $0.recordingID, offset: $0.offset)).inserted }
                 let checked = await SourceCheck.filter(fresh.map { SourcedItem(sources: [$0.recordingID], value: $0) },
                                                        marks: marks)
-                if checked.leftOut > 0 { found.privateLeftOut = true }
+                if checked.leftOut > 0 {
+                    found.privateLeftOut = true
+                    if found.marksUnavailable == nil { found.marksUnavailable = await marks.unavailable() }
+                }
                 for item in checked.allowed where found.results.count < Self.phraseResults {
                     found.results.append(AskSearchResult(recordingID: item.value.recordingID, offset: item.value.offset, date: nil,
                                                          text: item.value.snippet))

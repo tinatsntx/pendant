@@ -68,7 +68,12 @@ enum StoreSeed {
                                    citations: [storeCitation(1, "dev:1:e1:10:0", quote: "lantern budget is ninety"),
                                                storeCitation(2, "dev:1:e1:20:0", quote: "raised the lantern budget")],
                                    notices: [.searchIncomplete], destination: storeDestination,
-                                   sources: ["dev:1:e1:10:0", "dev:1:e1:20:0"], answered: storeDate(110))
+                                   sources: ["dev:1:e1:10:0", "dev:1:e1:20:0"],
+                                   provenance: ["dev:1:e1:10:0": AskSourceProvenance(revision: "10:12:3", version: "v1",
+                                                                                     span: DateInterval(start: storeDate(1), duration: 60)),
+                                                "dev:1:e1:20:0": AskSourceProvenance(revision: nil, version: "v2", span: nil,
+                                                                                     untrusted: true)],
+                                   answered: storeDate(110))
     static let question2 = AskTurn(id: "q2", chatID: "chat-1", position: 1, question: "And who set it?",
                                    scope: AskScope(dates: .custom(from: "2026-11-01", through: "2026-11-30"), person: "Rowan"),
                                    asked: storeDate(120))

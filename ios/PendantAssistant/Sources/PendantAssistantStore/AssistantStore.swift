@@ -146,7 +146,7 @@ public actor AssistantStore: AskHistoryStore {
     private func readAnswer(_ db: StoreDatabase, question: String) throws -> AskAnswer? {
         var answer: AskAnswer?
         try db.query("""
-            SELECT id, text, kind, state, notices, destination, sources, results, created FROM messages
+            SELECT id, text, kind, state, notices, destination, sources, results, created, provenance FROM messages
             WHERE role = 'answer' AND question_id = ?
             """, [.text(question)]) { row in
             func decode<T: Decodable>(_ type: T.Type, _ column: Int32) throws -> T {
@@ -155,7 +155,9 @@ public actor AssistantStore: AskHistoryStore {
             answer = AskAnswer(id: row.text(0), text: row.text(1), kind: try decode(AskAnswerKind.self, 2),
                                state: try decode(AskAnswerState.self, 3), notices: try decode([AskNotice].self, 4),
                                destination: try row.optionalText(5).map { try Self.decoder.decode(AskDestination.self, from: Data($0.utf8)) },
-                               sources: Set(try decode([String].self, 6)), results: try decode([AskSearchResult].self, 7),
+                               sources: Set(try decode([String].self, 6)),
+                               provenance: try decode([String: AskSourceProvenance].self, 9),
+                               results: try decode([AskSearchResult].self, 7),
                                answered: Date(timeIntervalSinceReferenceDate: row.real(8)))
         }
         guard var found = answer else { return nil }
@@ -215,6 +217,7 @@ public actor AssistantStore: AskHistoryStore {
         let notices = try Self.json(answer.notices)
         let destination = try answer.destination.map { try Self.json($0) }
         let sources = try Self.json(answer.sources.sorted())
+        let provenance = try Self.json(answer.provenance)
         let results = try Self.json(answer.results)
         try transaction(db, step: "assistant.answer.commit") {
             var question: (chat: String, position: Int64)?
@@ -229,11 +232,11 @@ public actor AssistantStore: AskHistoryStore {
             try db.execute("DELETE FROM messages WHERE role = 'answer' AND question_id = ?", [.text(turnID)])
             try db.execute("""
                 INSERT INTO messages (id, chat_id, position, role, question_id, text, kind, state, notices, destination,
-                                      sources, results, created)
-                VALUES (?, ?, ?, 'answer', ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                      sources, provenance, results, created)
+                VALUES (?, ?, ?, 'answer', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """, [.text(answer.id), .text(question.chat), .integer(question.position), .text(turnID), .text(answer.text),
-                      .text(kind), .text(state), .text(notices), .optional(destination), .text(sources), .text(results),
-                      .real(answer.answered.timeIntervalSinceReferenceDate)])
+                      .text(kind), .text(state), .text(notices), .optional(destination), .text(sources), .text(provenance),
+                      .text(results), .real(answer.answered.timeIntervalSinceReferenceDate)])
             for (position, citation) in answer.citations.enumerated() {
                 try db.execute("""
                     INSERT INTO citations (message_id, position, number, recording_id, ordinal, start_offset, end_offset,
@@ -526,6 +529,7 @@ public actor AssistantStore: AskHistoryStore {
                         notices TEXT,
                         destination TEXT,
                         sources TEXT,
+                        provenance TEXT,
                         results TEXT,
                         created REAL NOT NULL
                     )
