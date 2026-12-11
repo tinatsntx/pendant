@@ -195,13 +195,16 @@ final class TranscriptionLanguageTests: XCTestCase {
     /// queue's later start reaches the charging request, so the unattended retry is spaced (#36).
     func testABusyRecognizerRetrySpacesTheChargingRequest() throws {
         let adapter = try source("PendantKeeper/App/KeeperAutoTranscription.swift")
-        XCTAssertTrue(adapter.contains("chargingStart = try await queue.nextChargingRun()"))
-        XCTAssertTrue(adapter.contains("try requestCharging(chargingStart.flatMap { $0 > Date() ? $0 : nil })"))
+        XCTAssertTrue(adapter.contains("return try await chargingStart.needsCharging { try await queue.nextChargingRun() }"))
+        XCTAssertTrue(adapter.contains("try requestCharging(chargingStart.earliest())"))
         XCTAssertEqual(adapter.components(separatedBy: "needsCharging: { try await needsCharging() }, request: { try requestChargingRun() }").count, 3)
         XCTAssertFalse(adapter.contains("queue.needsCharging()"))
         let automation = try source("PendantKeeper/App/KeeperAutomation.swift")
-        XCTAssertTrue(automation.contains("func submitChargingRequest(earliest: Date?) throws {"))
+        XCTAssertTrue(automation.contains("func submitChargingRequest(earliest: Date?) throws {\n"
+            + "        guard KeeperChargingStart.submits(queued: processingQueued, queuedEarliest: queuedEarliest, earliest: earliest) else { return }"))
         XCTAssertTrue(automation.contains("request.requiresNetworkConnectivity = false\n        request.earliestBeginDate = earliest"))
+        XCTAssertTrue(automation.contains("processingQueued = true\n            queuedEarliest = earliest"))
+        XCTAssertTrue(automation.contains("self.processingQueued = false\n                self.queuedEarliest = nil"))
         XCTAssertTrue(try source("PendantKeeper/App/PendantKeeperApp.swift")
             .contains("KeeperAutomation(requestCharging: services.submitChargingRequest(earliest:))"))
     }

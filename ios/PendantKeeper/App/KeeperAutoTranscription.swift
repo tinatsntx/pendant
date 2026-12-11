@@ -17,6 +17,31 @@ enum KeeperChargingRun {
     }
 }
 
+/// When a charging run should start. While the only transcription work waits on a temporarily
+/// unavailable recognizer, the queue names a later start, so the retry is spaced instead of looping
+/// (#36). Otherwise the system picks the time.
+@MainActor
+final class KeeperChargingStart {
+    private var start: Date?
+
+    /// Records the queue's next charging run from `next`, and whether a run is needed at all.
+    func needsCharging(_ next: () async throws -> Date?) async throws -> Bool {
+        start = try await next()
+        return start != nil
+    }
+
+    /// The earliest start for the request the latest check led to, while it is still in the future.
+    func earliest(now: Date = Date()) -> Date? {
+        start.flatMap { $0 > now ? $0 : nil }
+    }
+
+    /// Whether a charging request asking to start at `earliest` (nil: whenever the system allows) is
+    /// submitted while another may already be queued with `queuedEarliest`.
+    static func submits(queued: Bool, queuedEarliest: Date?, earliest: Date?) -> Bool {
+        !queued
+    }
+}
+
 /// The scan automatic transcription works from: always its own, exactly as on `main`.
 @MainActor
 enum KeeperTranscriptionScan {
@@ -80,8 +105,7 @@ final class KeeperAutoTranscription {
     private let queue: AutoTranscriptionQueue
     private let requestCharging: @MainActor (_ earliest: Date?) throws -> Void
     private var running = false
-    /// From the latest `needsCharging` check: the earliest start for the charging request it led to.
-    private var chargingStart: Date?
+    private let chargingStart = KeeperChargingStart()
 
     init(media: KeeperMedia, requestCharging: @escaping @MainActor (_ earliest: Date?) throws -> Void) throws {
         let store = try media.openTranscriptStore()
@@ -99,15 +123,13 @@ final class KeeperAutoTranscription {
                                                    needsCharging: { try await needsCharging() }, request: { try requestChargingRun() })
     }
 
-    /// While the only work waits on a temporarily unavailable recognizer, the queue names a later start,
-    /// so the retry is spaced instead of looping (#36). Otherwise the system picks the time.
     private func needsCharging() async throws -> Bool {
-        chargingStart = try await queue.nextChargingRun()
-        return chargingStart != nil
+        let queue = queue
+        return try await chargingStart.needsCharging { try await queue.nextChargingRun() }
     }
 
     private func requestChargingRun() throws {
-        try requestCharging(chargingStart.flatMap { $0 > Date() ? $0 : nil })
+        try requestCharging(chargingStart.earliest())
     }
 
     /// Cancel the enclosing task from the BGProcessingTask expiration handler.
