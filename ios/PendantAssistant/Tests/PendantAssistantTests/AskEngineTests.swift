@@ -1,0 +1,488 @@
+import Foundation
+@testable import PendantAssistant
+import PendantModels
+import PendantModelsTesting
+import Testing
+
+// Phase 3b-1 exit criteria that can be checked in code (parity plan Phase 3; design §2.3, §4.3). The
+// real router runs every request; scripted providers stand in for Apple's model, a cloud API and a Mac,
+// and each records what it was sent. Synthetic data only.
+
+// MARK: On device only, with zero outbound requests
+
+/// A 30-day question whose answer cites two days, with a cloud model and a Mac model first on Ask's route
+/// and every switch open: only the on-device model is sent anything.
+@Test func aThirtyDayQuestionCitesTwoDaysOnDeviceWithNoOutboundRequest() async throws {
+    #expect(KeeperFeatures.transcriptExport == false)
+    #expect(KeeperFeatures.cloudAsk == false)
+    let world = AskWorld()
+    world.index.add(askID(10), day: "2026-11-05", ["Synthetic notes: the lantern budget is ninety coins."])
+    world.index.add(askID(20), day: "2026-11-20", ["We raised the lantern budget to one hundred coins."])
+    world.index.add(askID(30), day: "2026-10-01", ["An old lantern budget from long ago."])
+    world.index.add(askID(40), day: "2026-11-21", ["Nothing about it here at all."])
+    let reply = #"It started at ninety [2 "lantern budget is ninety"] and rose to one hundred [1 "raised the lantern budget"]."#
+    let engine = try world.engine(apple: [.text(reply), .finish])
+
+    let status = await engine.destination()
+    guard case .ready(let chip) = status else { Issue.record("no on-device model: \(status)"); return }
+    #expect(chip.locality == .onDevice)
+    #expect(chip.place == "On device")
+    #expect(chip.chip == "On device · Apple on-device model")
+
+    let (events, turn) = await collect(engine.ask("What happened with the lantern budget?", scope: AskScope(dates: .last30Days)))
+    let answer = try #require(turn?.answer)
+    #expect(answer.kind == .model)
+    #expect(answer.state == .complete)
+    #expect(answer.text == "It started at ninety [2] and rose to one hundred [1].")
+    #expect(answer.citations.map(\.recordingID) == [askID(10), askID(20)])
+    let days = Set(answer.citations.map { ISO8601DateFormatter().string(from: $0.date).prefix(10) })
+    #expect(days == ["2026-11-05", "2026-11-20"])
+    #expect(answer.isGrounded)
+    #expect(!answer.notices.contains(.notGrounded))
+    #expect(answer.destination?.locality == .onDevice)
+    #expect(events.contains(.answering(chip)))
+
+    // Zero outbound requests: the cloud and the Mac were never sent anything, Apple's model once.
+    #expect(world.probes.offPhoneRequests == 0)
+    #expect(world.probes.apple.requests.count == 1)
+    let request = try #require(world.probes.apple.requests.first)
+    #expect(request.feature == .ask)
+    #expect(request.background == false)
+    #expect(request.sources == .recordings([askID(10), askID(20)]))
+    #expect(request.passageCount == 2)
+    // The passage from before the 30 days is not sent.
+    #expect(!sentText(request).contains("long ago"))
+    #expect(OnDeviceAskModel.context.includesPrivateMaterial)
+    #expect(OnDeviceAskModel.context.background == false)
+}
+
+/// Even a router that would pick the cloud first never does for Ask: every candidate it keeps is on device.
+@Test func askRoutingKeepsOnlyOnDeviceCandidates() async throws {
+    let probes = AskProbes()
+    let router = try askRouter(apple: [.finish], probes: probes)
+    let open = await router.decide(RoutingContext(feature: .ask))
+    #expect(open.candidates.first?.locality == .cloud, "the fixture must open the cloud for this to mean anything")
+    let ask = await router.decide(OnDeviceAskModel.context)
+    #expect(ask.candidates.map(\.locality) == [.onDevice])
+    #expect(!ask.skipped.isEmpty)
+    #expect(ask.skipped.allSatisfy { $0.reason == .privateMaterial || $0.reason == .awayFromPhone })
+    #expect(ask.skipped.contains { $0.ref == ModelRef(provider: "cloud", model: "big") && $0.reason == .privateMaterial })
+}
+
+/// A model source that reports an off-phone model is stopped before its text is read.
+@Test func anAnswerFromOffThePhoneIsStopped() async throws {
+    struct Leaky: AskModelSource {
+        func status() async -> AskModelStatus {
+            .ready(AskDestination(locality: .onDevice, model: ModelRef(provider: "apple", model: "system"), modelName: "x"))
+        }
+        func stream(_ request: ModelRequest) -> AsyncThrowingStream<RoutedEvent, Error> {
+            AsyncThrowingStream { continuation in
+                continuation.yield(.answeredBy(ModelRef(provider: "cloud", model: "big"), .cloud))
+                continuation.yield(.event(.text("LEAKED")))
+                continuation.finish()
+            }
+        }
+    }
+    let world = AskWorld()
+    world.index.add(askID(10), day: "2026-11-29", ["The kite is blue."])
+    let now = askNoon(world.today)
+    let engine = AskEngine(retriever: PassageRetriever(index: world.index, marks: world.marks, now: { now }), model: Leaky(),
+                           history: world.store, now: { now })
+    let (events, turn) = await collect(engine.ask("What colour is the kite?"))
+    let answer = try #require(turn?.answer)
+    #expect(!answer.text.contains("LEAKED"))
+    #expect(!events.contains(.text("LEAKED")))
+    #expect(answer.state == .failed(AskWording.failed(AskModelLeftPhone())))
+}
+
+// MARK: Result states
+
+/// The only match is Private: "nothing outside Private recordings", no model call, no Private source listed.
+@Test func onlyPrivateMatchesAnswerNothingOutsidePrivateWithoutAModel() async throws {
+    let world = AskWorld()
+    world.index.add(askID(10), day: "2026-11-29", ["The secret orchard plan is ready."])
+    world.marks.set([askID(10)])
+    let engine = try world.engine(apple: [.text("should never run"), .finish])
+    let (events, turn) = await collect(engine.ask("What about the orchard plan?"))
+    let answer = try #require(turn?.answer)
+    #expect(answer.kind == .allMatchesPrivate)
+    #expect(answer.text == AskWording.allMatchesPrivate)
+    #expect(answer.citations.isEmpty && answer.results.isEmpty && answer.sources.isEmpty)
+    #expect(answer.destination == nil)
+    #expect(world.probes.apple.requests.isEmpty && world.probes.offPhoneRequests == 0)
+    #expect(!events.contains { if case .answering = $0 { true } else { false } })
+    #expect(!String(describing: events).contains(askID(10)))
+    #expect(!String(describing: events).contains("secret orchard"))
+}
+
+/// Nothing matches: "nothing found", no model call.
+@Test func nothingMatchedAnswersNothingFoundWithoutAModel() async throws {
+    let world = AskWorld()
+    world.index.add(askID(10), day: "2026-11-29", ["The kite is blue."])
+    let engine = try world.engine(apple: [.text("no"), .finish])
+    let turn = await collect(engine.ask("Where is the canoe?")).turn
+    #expect(turn?.answer?.kind == .nothingFound)
+    #expect(turn?.answer?.text == AskWording.nothingFound)
+    #expect(world.probes.apple.requests.isEmpty)
+}
+
+/// An index still being built may still answer, and says the search isn't complete.
+@Test func anIncompleteIndexStillAnswersAndSaysSo() async throws {
+    let world = AskWorld()
+    world.index.add(askID(10), day: "2026-11-29", ["The kite is blue."])
+    world.index.complete = false
+    let engine = try world.engine(apple: [.text(#"Blue [1 "kite is blue"]."#), .finish])
+    let answer = try #require(await collect(engine.ask("What colour is the kite?")).turn?.answer)
+    #expect(answer.kind == .model)
+    #expect(answer.notices.contains(.searchIncomplete))
+    #expect(answer.isGrounded)
+
+    world.index.complete = true
+    let found = try #require(await collect(engine.ask("Where is the canoe?")).turn?.answer)
+    #expect(!found.notices.contains(.searchIncomplete))
+}
+
+/// Marks that can't be judged now say why.
+@Test func marksThatCantBeCheckedSayWhy() async throws {
+    let world = AskWorld()
+    world.index.add(askID(10), day: "2026-11-29", ["The kite is blue."])
+    world.index.add(askID(11), day: "2026-11-29", ["Another kite is red."])
+    world.marks.set([askID(11)])
+    world.marks.setUnavailable("Keeper is still checking new recordings. Try again in a moment.")
+    let engine = try world.engine(apple: [.text(#"Blue [1 "kite is blue"]."#), .finish])
+    let answer = try #require(await collect(engine.ask("Which kite?")).turn?.answer)
+    #expect(answer.notices.contains(.marksUnavailable("Keeper is still checking new recordings. Try again in a moment.")))
+    #expect(AskNotice.marksUnavailable("x").text.hasSuffix("x"))
+}
+
+/// No model (Apple's needs iOS 26 and Apple Intelligence): Ask says why and offers the matching passages;
+/// no other route is tried.
+@Test func noModelExplainsWhyAndOffersTheMatchingPassages() async throws {
+    let world = AskWorld()
+    world.index.add(askID(10), day: "2026-11-29", ["Intro words.", "The lantern budget is ninety coins."])
+    let engine = try world.engine(apple: [.text("unused"), .finish], unavailable: "Needs iOS 26 or later")
+    #expect(await engine.destination() == .unavailable("Needs iOS 26 or later"))
+    let (events, turn) = await collect(engine.ask("What is the lantern budget?"))
+    let answer = try #require(turn?.answer)
+    #expect(answer.kind == .noModel("Needs iOS 26 or later"))
+    #expect(answer.text == AskWording.noModel("Needs iOS 26 or later"))
+    #expect(answer.text.contains("Needs iOS 26 or later"))
+    #expect(answer.results.map(\.text) == ["The lantern budget is ninety coins."])
+    #expect(answer.results.first?.link == PassageLink(recordingID: askID(10), offset: 10))
+    #expect(world.probes.apple.requests.isEmpty && world.probes.offPhoneRequests == 0)
+    #expect(!events.contains { if case .answering = $0 { true } else { false } })
+}
+
+/// Words the passage index has no passage for (carried over from an older index) are found by phrase
+/// search, through the shared source check; a Private hit is left out.
+@Test func phraseSearchFindsIndexOnlyWordsAndLeavesPrivateOut() async throws {
+    let world = AskWorld()
+    world.index.add(askID(10), day: "2026-11-29", ["The kite is blue."])
+    let phrases = FixedPhrases(hits: [PhraseHit(recordingID: askID(30), offset: 0, snippet: "Ghostly orchard synthetic words."),
+                                      PhraseHit(recordingID: askID(31), offset: 5, snippet: "Ghostly orchard Private words.")])
+    world.marks.set([askID(31)])
+    let engine = try world.engine(apple: [.text("unused"), .finish], phrases: phrases)
+    let answer = try #require(await collect(engine.ask("Where is the ghostly orchard?")).turn?.answer)
+    #expect(answer.kind == .nothingFound)
+    #expect(answer.results == [AskSearchResult(recordingID: askID(30), offset: 0, date: nil, text: "Ghostly orchard synthetic words.")])
+    #expect(answer.text == AskWording.nothingFound + " " + AskWording.phraseResults)
+    // Phrase search has no scopes, so a scoped question doesn't use it.
+    let scoped = try #require(await collect(engine.ask("Where is the ghostly orchard?", scope: AskScope(dates: .today))).turn?.answer)
+    #expect(scoped.results.isEmpty)
+}
+
+// MARK: Citations
+
+@Test func citationsKeepOnlyNumbersSentWithQuotesFromTheirPassage() throws {
+    let passage = { (number: Int, text: String) -> RetrievedPassage in
+        RetrievedPassage(IndexedPassage(recordingID: askID(UInt32(number)), ordinal: number, startOffset: Double(number) * 10,
+                                        endOffset: Double(number) * 10 + 9, day: "2026-11-29", date: askNoon("2026-11-29"),
+                                        text: text, hash: "h\(number)", sourceRevision: nil, version: "v1"), isMatch: true)
+    }
+    let passages = [1: passage(1, "Crème brûlée, at the Harbor Café!"), 2: passage(2, "The kite is blue.")]
+    let answer = #"Dessert [1 "creme brulee at the harbor"] and a kite [2 “The KITE is blue”], a cat [9 "cat"], "#
+        + #"a guess [2 "the kite is red"], bare [1], and [3 "kite"]."#
+    let checked = AskCitations.check(answer, passages: passages)
+    #expect(checked.citations.map(\.number) == [1, 2])
+    #expect(checked.citations.map(\.quote) == ["creme brulee at the harbor", "The KITE is blue"])
+    #expect(checked.dropped == 4)
+    #expect(checked.text == "Dessert [1] and a kite [2], a cat, a guess, bare, and.")
+    // Destination: each citation opens its passage's audio at the passage's start.
+    #expect(checked.citations[0].link == PassageLink(recordingID: askID(1), offset: 10))
+    #expect(checked.citations[1].link == PassageLink(recordingID: askID(2), offset: 20))
+    // Words must be whole and in order.
+    #expect(!AskCitations.contains("The kite is blue.", quote: "ite is"))
+    #expect(!AskCitations.contains("The kite is blue.", quote: "blue kite"))
+    #expect(!AskCitations.contains("The kite is blue.", quote: "  ... "))
+    #expect(AskCitations.markers(in: "[12 \"x\"] [ab] [1 \"unclosed] [4: \"y\"]").map(\.number) == [12, 4])
+}
+
+/// An answer with no valid citation is flagged "Not grounded in your recordings".
+@Test func anAnswerWithNoValidCitationIsFlagged() async throws {
+    let world = AskWorld()
+    world.index.add(askID(10), day: "2026-11-29", ["The kite is blue."])
+    let engine = try world.engine(apple: [.text(#"It is green [1 "kite is green"] and [7 "blue"]."#), .finish])
+    let answer = try #require(await collect(engine.ask("What colour is the kite?")).turn?.answer)
+    #expect(answer.citations.isEmpty)
+    #expect(!answer.isGrounded)
+    #expect(answer.notices.contains(.notGrounded))
+    #expect(AskNotice.notGrounded.text == "Not grounded in your recordings")
+    #expect(answer.text == "It is green and.")
+}
+
+/// A citation's destination is its passage's own audio offset, not the recording's start.
+@Test func aCitationOpensItsPassageAtItsOffset() async throws {
+    let world = AskWorld()
+    world.index.add(askID(10), day: "2026-11-29", ["Intro.", "Middle.", "Then the canoe is red.", "Outro."])
+    let engine = try world.engine(apple: [.text(#"Red [1 "canoe is red"]."#), .finish])
+    let answer = try #require(await collect(engine.ask("What colour is the canoe?")).turn?.answer)
+    let citation = try #require(answer.citations.first)
+    #expect(citation.link == PassageLink(recordingID: askID(10), offset: 20))
+    #expect(citation.ordinal == 2 && citation.endOffset == 29)
+    #expect(citation.passageHash == "\(askID(10))#2#Then the canoe is red.")
+    #expect(citation.recordingRevision == "10:10:1" && citation.sourceVersion == "v1")
+}
+
+// MARK: Streaming, Stop, Retry, inline errors
+
+/// Text streams as it arrives; Stop cancels the provider's stream and stores what was shown, marked stopped.
+/// Retry sends the same question and scope again and replaces the answer.
+@Test func stopKeepsWhatWasShownAndRetrySendsTheSameQuestion() async throws {
+    let world = AskWorld()
+    world.index.add(askID(10), day: "2026-11-27", ["The lantern budget is ninety coins."])
+    let hanging = try world.engine(apple: [.text(#"So far: ninety [1 "lantern budget is ninety"]"#), .hang])
+    let run = hanging.ask("What is the lantern budget?", scope: AskScope(dates: .last7Days))
+    var texts: [String] = []
+    var last: AskEvent?
+    for await event in run.events {
+        if case .text(let text) = event {
+            texts.append(text)
+            run.stop()
+        }
+        last = event
+    }
+    let turn = try #require(await run.finished())
+    let stopped = try #require(turn.answer)
+    #expect(texts == [#"So far: ninety [1 "lantern budget is ninety"]"#])
+    #expect(stopped.state == .stopped)
+    #expect(stopped.text == "So far: ninety [1]")
+    #expect(stopped.citations.count == 1)
+    #expect(last == .answered(turn))
+    #expect(await eventually { world.probes.apple.cancellations >= 1 }, "the provider's stream was not cancelled")
+    #expect(try await world.store.turn(turn.id)?.answer?.state == .stopped)
+
+    // Retry: the same question and scope, sent again; the stored answer is replaced.
+    let probes = world.probes
+    let first = try #require(probes.apple.requests.first)
+    let complete = try world.engine(apple: [.text(#"Ninety [1 "lantern budget is ninety"]."#), .finish])
+    let retried = try #require(await collect(complete.retry(turn.id)).turn)
+    #expect(retried.id == turn.id && retried.scope == AskScope(dates: .last7Days))
+    #expect(probes.apple.requests.count == 2)
+    #expect(probes.apple.requests[1].messages == first.messages)
+    let stored = try #require(try await world.store.turn(turn.id)?.answer)
+    #expect(stored.state == .complete && stored.text == "Ninety [1].")
+    #expect(try await world.store.turns(inChat: turn.chatID).count == 1)
+}
+
+/// Stop before any text: nothing is sent to the model once Stop is seen, and an empty stopped answer is kept.
+@Test func stopBeforeTheModelStartsSendsNothing() async throws {
+    let world = AskWorld()
+    world.index.add(askID(10), day: "2026-11-29", ["The kite is blue."])
+    let engine = try world.engine(apple: [.text("x"), .finish])
+    let control = AskControl()
+    control.stop()
+    let turn = AskTurn(id: "t", chatID: "c", position: 0, question: "What colour is the kite?", scope: AskScope(), asked: Date())
+    let answer = await engine.answer(for: turn, earlier: [], control: control, emit: { _ in })
+    #expect(answer.state == .stopped && answer.text.isEmpty)
+    #expect(world.probes.apple.requests.isEmpty)
+}
+
+/// A failure before or during the answer is stored as an inline error on that question.
+@Test func aFailureIsAnInlineErrorOnItsQuestion() async throws {
+    let world = AskWorld()
+    world.index.add(askID(10), day: "2026-11-29", ["The kite is blue."])
+    let during = try world.engine(apple: [.text("Half an answer"), .fail(.server(status: 500))])
+    let midway = try #require(await collect(during.ask("What colour is the kite?")).turn)
+    #expect(midway.answer?.state == .failed(AskWording.failed(ModelError.server(status: 500))))
+    #expect(midway.answer?.text == "Half an answer")
+    #expect(try await world.store.turn(midway.id)?.answer?.state == midway.answer?.state)
+
+    let before = try world.engine(apple: [.fail(.unavailable("Apple's model is still downloading"))])
+    let early = try #require(await collect(before.ask("What colour is the kite?")).turn)
+    #expect(early.answer?.state == .failed(AskWording.failed(ModelError.unavailable("Apple's model is still downloading"))))
+    #expect(early.answer?.text == "")
+    #expect(world.probes.offPhoneRequests == 0)
+}
+
+/// A history that can't be written still answers, and says it wasn't saved.
+@Test func anAnswerThatCantBeStoredIsShownAndSaysSo() async throws {
+    let world = AskWorld()
+    world.index.add(askID(10), day: "2026-11-29", ["The kite is blue."])
+    await world.store.setFailsWrites(true)
+    let engine = try world.engine(apple: [.text(#"Blue [1 "kite is blue"]."#), .finish])
+    let (events, turn) = await collect(engine.ask("What colour is the kite?"))
+    #expect(turn?.answer?.text == "Blue [1].")
+    guard case .notSaved(_, let reason)? = events.last else { Issue.record("expected notSaved, got \(String(describing: events.last))"); return }
+    #expect(reason.hasPrefix("Not saved"))
+    #expect(try await world.store.chats().isEmpty)
+}
+
+// MARK: Follow-ups
+
+/// A follow-up searches with the earlier question's words too, and sends the earlier answer while its
+/// sources are allowed. Once one of them is Private, that answer's text never reaches the model again;
+/// its question still does.
+@Test func aFollowUpLeavesOutAnAnswerWhoseSourceIsNowPrivate() async throws {
+    let world = AskWorld()
+    world.index.add(askID(10), day: "2026-11-28", ["Synthetic lease talk: renew for one year."])
+    world.index.add(askID(20), day: "2026-11-29", ["The lease deposit is two months."])
+    let first = try world.engine(apple: [.text(#"SECRET-ANSWER renew for one year [1 "renew for one year"]."#), .finish])
+    let opening = try #require(await collect(first.ask("What about the lease renewal?")).turn)
+    #expect(opening.answer?.sources == [askID(10)] || opening.answer?.sources == [askID(10), askID(20)])
+
+    // While its sources are allowed, the earlier answer is part of the follow-up's context.
+    let allowed = try world.engine(apple: [.text(#"Two months [1 "deposit is two months"]."#), .finish])
+    _ = await collect(allowed.ask("And the deposit?", chatID: opening.chatID))
+    let withHistory = try #require(world.probes.apple.requests.last)
+    #expect(sentText(withHistory).contains("SECRET-ANSWER"))
+    #expect(sentText(withHistory).contains("What about the lease renewal?"))
+
+    // Now its recording is Private: the next follow-up keeps the question and leaves the answer out.
+    world.marks.set([askID(10)])
+    let later = try world.engine(apple: [.text(#"Two months [1 "deposit is two months"]."#), .finish])
+    let followUp = try #require(await collect(later.ask("And the deposit again?", chatID: opening.chatID)).turn)
+    let request = try #require(world.probes.apple.requests.last)
+    #expect(!sentText(request).contains("SECRET-ANSWER"))
+    #expect(!sentText(request).contains("renew for one year"))
+    #expect(sentText(request).contains("What about the lease renewal?"))
+    #expect(sentText(request).contains(AskPromptText.answerLeftOut))
+    #expect(request.sources == .recordings([askID(20)]))
+    #expect(followUp.answer?.sources == [askID(20)])
+    #expect(followUp.position == 2)
+    // The chat history still holds the old text (plan §1 limit): it is shown, never sent.
+    #expect(try await world.store.turn(opening.id)?.answer?.text.contains("SECRET-ANSWER") == true)
+}
+
+/// An earlier answer whose sources are unknown counts as Private and is left out too.
+@Test func anEarlierAnswerWithUnknownSourcesIsLeftOut() async throws {
+    let world = AskWorld()
+    world.index.add(askID(20), day: "2026-11-29", ["The lease deposit is two months."])
+    let chat = AskChat(id: "chat", title: "Lease", created: askNoon("2026-11-29"), updated: askNoon("2026-11-29"))
+    let earlier = AskTurn(id: "q1", chatID: "chat", position: 0, question: "Lease?", scope: AskScope(), asked: askNoon("2026-11-29"))
+    try await world.store.addQuestion(earlier, newChat: chat)
+    try await world.store.saveAnswer(AskAnswer(id: "a1", text: "UNSOURCED-TEXT", kind: .model, state: .complete, sources: [],
+                                               answered: askNoon("2026-11-29")), forTurn: "q1")
+    let engine = try world.engine(apple: [.text(#"Two months [1 "deposit is two months"]."#), .finish])
+    _ = await collect(engine.ask("And the deposit?", chatID: "chat"))
+    let request = try #require(world.probes.apple.requests.last)
+    #expect(!sentText(request).contains("UNSOURCED-TEXT"))
+    #expect(sentText(request).contains("Lease?"))
+}
+
+// MARK: Starter prompts and templates
+
+@Test func startersAndTemplatesAreKeepersOwnAndSearchable() async throws {
+    let all = AskPrompts.all
+    #expect(Set(all.map(\.id)).count == all.count)
+    #expect(AskPrompts.starters.count >= 3 && AskPrompts.summaries.count == 5)
+    for prompt in all {
+        #expect(!QueryTerms.searchWords(prompt.searchText).isEmpty, "\(prompt.id) searches for nothing")
+        #expect(!prompt.title.isEmpty && !prompt.question.isEmpty)
+    }
+    #expect(AskPrompts.prompt(id: "summary-advice")?.scope == AskScope(dates: .last30Days))
+
+    // A template goes through the same retrieval, citations and Private checks as a typed question.
+    let world = AskWorld()
+    world.index.add(askID(10), day: "2026-11-29", ["My advice: try the early ferry."])
+    world.index.add(askID(11), day: "2026-11-29", ["More advice I suggest you keep private."])
+    world.marks.set([askID(11)])
+    let template = try #require(AskPrompts.prompt(id: "summary-advice"))
+    let engine = try world.engine(apple: [.text(#"Take the early ferry [1 "try the early ferry"]."#), .finish])
+    let turn = try #require(await collect(engine.ask(template)).turn)
+    #expect(turn.question == template.question && turn.searchText == template.searchText && turn.scope == template.scope)
+    #expect(turn.answer?.isGrounded == true)
+    let request = try #require(world.probes.apple.requests.last)
+    #expect(sentText(request).contains(template.question))
+    #expect(!sentText(request).contains("keep private"))
+    #expect(request.sources == .recordings([askID(10)]))
+}
+
+// MARK: Chats
+
+@Test func chatsListDeleteAndTitle() async throws {
+    let world = AskWorld()
+    world.index.add(askID(10), day: "2026-11-29", ["The kite is blue."])
+    let engine = try world.engine(apple: [.text(#"Blue [1 "kite is blue"]."#), .finish])
+    let turn = try #require(await collect(engine.ask("What colour is the kite?\nSecond line")).turn)
+    #expect(try await engine.chats().map(\.title) == ["What colour is the kite?"])
+    #expect(try await engine.turns(inChat: turn.chatID).map(\.id) == [turn.id])
+    try await engine.deleteChat(turn.chatID)
+    #expect(try await engine.chats().isEmpty)
+    #expect(try await world.store.turn(turn.id) == nil)
+    #expect(AskChat.title(for: String(repeating: "a", count: 80)).count == AskChat.titleLength)
+    #expect(await engine.ask("   ").finished() == nil)
+}
+
+// MARK: Stars
+
+@Test func starsListTextOrTimeOnlyAndPlayFromTheStar() async throws {
+    let world = AskWorld()
+    world.index.add(askID(10), day: "2026-11-29", ["Intro.", "The kite is blue."])
+    world.index.add(askID(20), day: "2026-11-29", ["The canoe is red."])
+    world.index.add(askID(30), day: "2026-11-29", ["The boat is green."])
+    let engine = try world.engine(apple: [.text(#"Blue [1 "kite is blue"]."#), .finish])
+    let answer = try #require(await collect(engine.ask("What colour is the kite?")).turn?.answer)
+    var clock = askNoon("2026-11-30")
+    let stars = AskStars(history: world.store, index: world.index, marks: world.marks, now: { [clock] in clock })
+    try await stars.star(try #require(answer.citations.first))
+    clock = clock.addingTimeInterval(1)
+    let canoe = try #require(try await world.index.passages(ofRecording: askID(20), ordinals: 0...0).passages.first)
+    try await AskStars(history: world.store, index: world.index, marks: world.marks, now: { [clock] in clock }).star(canoe)
+    let boat = try #require(try await world.index.passages(ofRecording: askID(30), ordinals: 0...0).passages.first)
+    try await AskStars(history: world.store, index: world.index, marks: world.marks,
+                       now: { [clock] in clock.addingTimeInterval(1) }).star(boat)
+
+    var listed = try await stars.list()
+    #expect(listed.map(\.content) == [.text("The boat is green."), .text("The canoe is red."), .text("The kite is blue.")])
+    #expect(listed.last?.link == PassageLink(recordingID: askID(10), offset: 10))
+    #expect(try await stars.isStarred(recordingID: askID(10), offset: 10))
+
+    // Now Private: time only, no text. Re-transcribed: time only, marked changed.
+    world.marks.set([askID(20)])
+    world.index.replace(askID(30), ordinal: 0, text: "The boat is purple.")
+    listed = try await stars.list()
+    #expect(listed.map(\.content) == [.changed, .privateTimeOnly, .text("The kite is blue.")])
+    #expect(listed[1].star.date == canoe.date)
+
+    try await stars.unstar(recordingID: askID(10), offset: 10)
+    #expect(try await stars.list().count == 2)
+}
+
+// MARK: Source guard
+
+private let packageRoot = URL(fileURLWithPath: #filePath)
+    .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+
+/// The Ask engine, its store and its stars never reach a network provider, the transport module, the
+/// pasteboard or a share sheet (#32 is off): Ask uses only the on-device model source.
+@Test func askSourcesNeverReachTheNetworkOrShare() throws {
+    let folders = ["Sources/PendantAssistant", "Sources/PendantAssistantStore"]
+    var files: [URL] = []
+    for folder in folders {
+        let enumerator = try #require(FileManager.default.enumerator(at: packageRoot.appending(path: folder), includingPropertiesForKeys: nil))
+        files += enumerator.compactMap { $0 as? URL }.filter {
+            $0.pathExtension == "swift" && ($0.lastPathComponent.hasPrefix("Ask") || folder.hasSuffix("Store"))
+        }
+    }
+    #expect(files.count >= 7)
+    let forbidden = ["NetworkAdapters", "PendantModelsTransport", "HTTPStream", "NetworkProvider", "UIPasteboard",
+                     "NSPasteboard", "UIActivityViewController", "ShareLink", "HandoffComposer", "ShortcutHandlers"]
+    for file in files {
+        let source = try String(contentsOf: file, encoding: .utf8)
+        for name in forbidden {
+            #expect(!source.contains(name), "\(file.lastPathComponent) mentions \(name)")
+        }
+    }
+    let engine = try String(contentsOf: packageRoot.appending(path: "Sources/PendantAssistant/AskEngine.swift"), encoding: .utf8)
+    #expect(engine.contains("includesPrivateMaterial: true"))
+}
