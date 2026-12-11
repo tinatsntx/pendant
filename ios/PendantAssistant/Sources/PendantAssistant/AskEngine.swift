@@ -310,16 +310,21 @@ public struct AskEngine: Sendable {
         case .ready(let ready):
             destination = ready
         case .unavailable(let reason):
-            // No model: say why and offer the matching passages. Never another route.
-            let results = passages.map { AskSearchResult(recordingID: $0.recordingID, offset: $0.startOffset, date: $0.date, text: $0.text) }
+            // No model: say why and offer the matching passages. Never another route. They are judged again
+            // first, each with the provenance it was read with: a recording marked Private while the status
+            // was read is never offered or saved (codex review of 843d575, G5).
+            let offered = await allowedNow(passages)
+            if offered.count < passages.count, !notices.contains(.privateLeftOut) { notices.append(.privateLeftOut) }
+            let results = offered.map { AskSearchResult(recordingID: $0.recordingID, offset: $0.startOffset, date: $0.date, text: $0.text) }
             return reply(.noModel(reason), AskWording.noModel(reason), notices: notices, results: results)
         }
         if control.isStopped { return reply(.model, "", state: .stopped) }
 
         let assembled = await assemble(turn, earlier: earlier, passages: passages)
-        guard !assembled.numbered.isEmpty else { return reply(.nothingUsable, AskWording.nothingUsable, notices: notices) }
-        // Assembly awaits the marks: a Stop that came meanwhile sends nothing (review round 1 of PR #58, B1).
+        // Assembly awaits the marks: a Stop that came meanwhile sends nothing (review round 1 of PR #58, B1),
+        // and wins over "nothing usable" (round 2, G2).
         if control.isStopped { return reply(.model, "", state: .stopped) }
+        guard !assembled.numbered.isEmpty else { return reply(.nothingUsable, AskWording.nothingUsable, notices: notices) }
         emit(.answering(destination))
         let modelRequest = ModelRequest(model: destination.model.model, system: AskPromptText.system, messages: assembled.messages,
                                         output: .text, maxOutputTokens: Self.maxOutputTokens, feature: .ask, background: false,
@@ -394,6 +399,16 @@ public struct AskEngine: Sendable {
                   reply: (AskAnswerKind, String, AskAnswerState, [AskNotice], [AskSearchResult]) -> AskAnswer) async -> AskAnswer {
         var notices = notices
         var found = await phraseResults(for: turn, earlier: earlier)
+        if !found.results.isEmpty {
+            // Hits from earlier queries are judged again with the last ones, right before any is shown: a
+            // mark made while Ask searched keeps its hits out (round 2, G5).
+            let again = await SourceCheck.filter(found.results.map { SourcedItem(sources: [$0.recordingID], value: $0) },
+                                                 marks: marks)
+            if again.leftOut > 0 {
+                found.results = again.allowed.map(\.value)
+                found.privateLeftOut = true
+            }
+        }
         let leftOutPrivate = result.allMatchesPrivate || found.privateLeftOut
         // Marks that can't judge make everything Private: say so, never claim it. The first reason seen
         // counts, by retrieval, by phrase search or now: marks that can judge again by the end never vouch
@@ -403,8 +418,9 @@ public struct AskEngine: Sendable {
         if let cantJudge, !notices.contains(.marksUnavailable(cantJudge)) { notices.append(.marksUnavailable(cantJudge)) }
         let retrievalAllPrivate = result.allMatchesPrivate
             || (result.nothingMatched && result.indexComplete && found.privateLeftOut)
-        if retrievalAllPrivate, let phrases = self.phrases, !Self.phraseSearchable(turn) {
-            // Unknown counts as "some exist": the claim is never made on a failed read.
+        if retrievalAllPrivate || result.nothingMatched, let phrases = self.phrases, !Self.phraseSearchable(turn) {
+            // Carried-over recordings were never searched: no all-Private claim, and "nothing found" says the
+            // search isn't complete (round 1 P4, round 2 G1). Unknown counts as "some exist".
             if (try? await phrases.hasIndexOnlyRecordings()) ?? true { found.exhaustive = false }
         }
         if retrievalAllPrivate, found.results.isEmpty, found.exhaustive, cantJudge == nil {
@@ -449,22 +465,8 @@ public struct AskEngine: Sendable {
     /// recording behind it. An answer with a Private source, or a source Keeper can't judge, is left out
     /// of the model's context; its question stays. There is no other privacy check here.
     func assemble(_ turn: AskTurn, earlier: [AskTurn], passages: [RetrievedPassage]) async -> Assembled {
-        var snapshots: [String: TranscriptSource] = [:]
-        var provenance: [String: AskSourceProvenance] = [:]
-        for (id, group) in Dictionary(grouping: passages, by: \.recordingID) {
-            let first = group[0]
-            let agrees = group.allSatisfy {
-                $0.recordingVersion == first.recordingVersion && $0.recordingRevision == first.recordingRevision
-                    && $0.recordingSpan == first.recordingSpan
-            }
-            let read = AskSourceProvenance(revision: first.recordingRevision, version: first.recordingVersion,
-                                           span: first.recordingSpan, untrusted: !agrees)
-            provenance[id] = read
-            if let source = read.snapshot(of: id) { snapshots[id] = source }
-        }
-        let checkedPassages = await SourceCheck.filter(passages.map { SourcedItem(sources: [$0.recordingID], value: $0) },
-                                                       marks: marks, snapshots: snapshots)
-        let allowed = checkedPassages.allowed.map(\.value)
+        var provenance = Self.provenance(of: passages)
+        let allowed = await allowedNow(passages, provenance: provenance)
 
         let recent = Array(earlier.suffix(Self.historyTurns))
         var allowedAnswers: [String: AskAnswer] = [:]
@@ -513,6 +515,32 @@ public struct AskEngine: Sendable {
             + Self.capped(turn.question, Self.questionCharacters)
         messages.append(.user(content))
         return Assembled(numbered: numbered, messages: messages, sources: sources, provenance: provenance)
+    }
+
+    /// What each recording's passages were read with, as retrieval read them: passages of one recording that
+    /// disagree make it untrusted.
+    static func provenance(of passages: [RetrievedPassage]) -> [String: AskSourceProvenance] {
+        var provenance: [String: AskSourceProvenance] = [:]
+        for (id, group) in Dictionary(grouping: passages, by: \.recordingID) {
+            let first = group[0]
+            let agrees = group.allSatisfy {
+                $0.recordingVersion == first.recordingVersion && $0.recordingRevision == first.recordingRevision
+                    && $0.recordingSpan == first.recordingSpan
+            }
+            provenance[id] = AskSourceProvenance(revision: first.recordingRevision, version: first.recordingVersion,
+                                                 span: first.recordingSpan, untrusted: !agrees)
+        }
+        return provenance
+    }
+
+    /// The passages the shared source check allows now, each judged with the provenance it was read with.
+    func allowedNow(_ passages: [RetrievedPassage], provenance: [String: AskSourceProvenance]? = nil) async -> [RetrievedPassage] {
+        var snapshots: [String: TranscriptSource] = [:]
+        for (id, read) in provenance ?? Self.provenance(of: passages) {
+            if let source = read.snapshot(of: id) { snapshots[id] = source }
+        }
+        return await SourceCheck.filter(passages.map { SourcedItem(sources: [$0.recordingID], value: $0) },
+                                        marks: marks, snapshots: snapshots).allowed.map(\.value)
     }
 
     /// Whether an earlier answer's text may go to the model now. It is judged twice with the shared source

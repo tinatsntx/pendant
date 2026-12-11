@@ -480,7 +480,9 @@ public actor AssistantStore: AskHistoryStore {
         formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.timeZone = TimeZone(identifier: "UTC")
         formatter.dateFormat = "yyyyMMdd'T'HHmmss"
-        var base = "assistant-set-aside-\(formatter.string(from: now()))"
+        // One time for every name tried (round 2, G3).
+        let stamp = formatter.string(from: now())
+        var base = "assistant-set-aside-\(stamp)"
         var attempt = 1
         // A name is free only when the file and every journal name beside it are: a journal already there
         // would be played into, or overwritten by, the file set aside (review round 1 of PR #58, B2).
@@ -488,7 +490,7 @@ public actor AssistantStore: AskHistoryStore {
             FileManager.default.fileExists(atPath: folder.appending(path: base + ".sqlite3" + $0).path)
         }) {
             attempt += 1
-            base = "assistant-set-aside-\(formatter.string(from: now()))-\(attempt)"
+            base = "assistant-set-aside-\(stamp)-\(attempt)"
         }
         // Journals first: a journal left beside a new database would be played into it.
         for suffix in Self.journalSuffixes {
