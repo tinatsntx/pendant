@@ -1034,3 +1034,31 @@ func todoItem(_ id: String, _ state: TodoState, due: String? = nil, day: String 
         }
     }
 }
+
+/// A number can identify an object even when the surrounding words and deadline agree.
+@Test func numericIdentifiersKeepDecisionsSeparate() {
+    let passage = todoPassage(28, "I need to pay invoice 101. I need to pay invoice 102.")
+    func item(_ text: String, quote: String? = nil) -> TodoCandidate {
+        TodoCandidate(text: text, due: nil, sources: [passage.source(quote: quote ?? text)])
+    }
+    for (a, b) in [
+        (item("I need to pay invoice 101"), item("I need to pay invoice 102")),
+        (item("Pay invoice 1 on December 12 at 3:30"), item("Pay invoice 2 on December 12 at 3:30")),
+        (item("Pagar factura 12 el 5 de diciembre"), item("Pagar factura 13 el 5 de diciembre")),
+        (item("Pay invoice", quote: "pay invoice 101"), item("Pay invoice", quote: "pay invoice 102")),
+    ] {
+        #expect(TodoExtraction.merge([a, b]).count == 2)
+        for deleted in [false, true] {
+            let marker = Todo(id: "d", text: deleted ? "" : a.text, state: .dismissed, origin: .extracted,
+                              day: "2026-12-02", created: todoDate(), updated: todoDate(),
+                              dedupeKey: a.dedupeKey, quoteMarks: a.quoteMarks,
+                              sources: deleted ? [passage.source(quote: "")] : a.sources)
+            #expect(!TodoDedupe.suppresses(marker, b))
+            #expect(TodoDedupe.suppresses(marker, a))
+        }
+    }
+    let same = [item("Pay invoice 101 on December 12 at 3:30"), item("Pay invoice 101"),
+                item("Pay invoice 101 on Dec 12th at 3 pm"), item("Pay invoice", quote: "pay invoice 101")]
+    #expect(TodoExtraction.merge(same).count == 1)
+    #expect(TodoExtraction.merge([item("Call Alice at 3:30"), item("Call Alice tomorrow")]).count == 1)
+}
