@@ -201,6 +201,8 @@ struct SyncTab: View {
                 }
             }
             .navigationTitle(KeeperAppName.display)
+            // The Pendant tab's Sync | Archive switch, on this root screen only (layout only).
+            .safeAreaInset(edge: .top, spacing: 0) { PendantSectionPicker() }
         }
     }
 }
@@ -421,6 +423,8 @@ struct ArchiveTab: View {
                 }
             }
             .navigationTitle("Archive")
+            // The Pendant tab's Sync | Archive switch, on this root screen only (layout only).
+            .safeAreaInset(edge: .top, spacing: 0) { PendantSectionPicker() }
             .refreshable { engine.refreshSummary() }
             .onAppear { engine.refreshSummary() }
         }

@@ -217,47 +217,8 @@ struct KeeperLibraryTab: View {
                             StarredPassagesView(privacyRevision: aiState.privacyRevision, onSelect: openPassage)
                         }
                     }
-            } else if engine.ioFaulted && !engine.recoveringArchive {
-                ContentUnavailableView {
-                    Label("Archive Needs Recovery", systemImage: "exclamationmark.triangle")
-                } description: {
-                    Text("The archive stopped after an earlier storage error. Tap Recover archive to verify and reopen your recordings.")
-                } actions: {
-                    Button("Recover archive") { engine.retryAfterIOFault() }
-                        .buttonStyle(.borderedProminent)
-                }
-            } else if engine.diskFull {
-                ContentUnavailableView {
-                    Label("iPhone Storage Full", systemImage: "externaldrive.badge.exclamationmark")
-                } description: {
-                    Text("Free space on this iPhone, then retry opening your recording archive.")
-                } actions: {
-                    Button("Retry after freeing space") { engine.retryAfterFreeingSpace() }
-                        .buttonStyle(.borderedProminent)
-                }
-            } else if engine.archivePausedUnlocked {
-                ContentUnavailableView {
-                    Label("Archive Paused", systemImage: "pause.circle")
-                } description: {
-                    Text("Protected storage paused while opening the archive. Tap below to retry.")
-                } actions: {
-                    Button("Retry opening archive") { engine.retryArchivePreparation() }
-                        .buttonStyle(.borderedProminent)
-                }
-            } else if let problem = automation.problem ?? engine.libraryProblem {
-                ContentUnavailableView {
-                    Label("Library Unavailable", systemImage: "exclamationmark.circle")
-                } description: {
-                    Text(problem)
-                } actions: {
-                    Button("Retry") {
-                        if engine.ioFaulted { engine.retryAfterIOFault() }
-                        else if engine.libraryProblem != nil || engine.archivePausedUnlocked { engine.retryArchivePreparation() }
-                        else if let library = engine.library { automation.schedule(in: library) }
-                    }
-                }
             } else {
-                ProgressView(engine.archiveSetupMessage ?? "Opening library")
+                KeeperLibraryUnavailable()
             }
         }
         .onChange(of: scenePhase) { _, phase in
@@ -361,6 +322,59 @@ struct KeeperLibraryTab: View {
     }
 }
 
+/// Why the recording library isn't open, with its recovery step, or a spinner while it opens: the Today and
+/// Recordings tabs' screen, and the one a passage opened from Ask or the Starred list shows (review round 1 of
+/// PR #60, F8), so an archive that can't open never leaves an endless "Loading recordings".
+struct KeeperLibraryUnavailable: View {
+    @Environment(SyncEngine.self) private var engine
+    @Environment(KeeperAutomation.self) private var automation
+
+    var body: some View {
+        if engine.ioFaulted && !engine.recoveringArchive {
+            ContentUnavailableView {
+                Label("Archive Needs Recovery", systemImage: "exclamationmark.triangle")
+            } description: {
+                Text("The archive stopped after an earlier storage error. Tap Recover archive to verify and reopen your recordings.")
+            } actions: {
+                Button("Recover archive") { engine.retryAfterIOFault() }
+                    .buttonStyle(.borderedProminent)
+            }
+        } else if engine.diskFull {
+            ContentUnavailableView {
+                Label("iPhone Storage Full", systemImage: "externaldrive.badge.exclamationmark")
+            } description: {
+                Text("Free space on this iPhone, then retry opening your recording archive.")
+            } actions: {
+                Button("Retry after freeing space") { engine.retryAfterFreeingSpace() }
+                    .buttonStyle(.borderedProminent)
+            }
+        } else if engine.archivePausedUnlocked {
+            ContentUnavailableView {
+                Label("Archive Paused", systemImage: "pause.circle")
+            } description: {
+                Text("Protected storage paused while opening the archive. Tap below to retry.")
+            } actions: {
+                Button("Retry opening archive") { engine.retryArchivePreparation() }
+                    .buttonStyle(.borderedProminent)
+            }
+        } else if let problem = automation.problem ?? engine.libraryProblem {
+            ContentUnavailableView {
+                Label("Library Unavailable", systemImage: "exclamationmark.circle")
+            } description: {
+                Text(problem)
+            } actions: {
+                Button("Retry") {
+                    if engine.ioFaulted { engine.retryAfterIOFault() }
+                    else if engine.libraryProblem != nil || engine.archivePausedUnlocked { engine.retryArchivePreparation() }
+                    else if let library = engine.library { automation.schedule(in: library) }
+                }
+            }
+        } else {
+            ProgressView(engine.archiveSetupMessage ?? "Opening library")
+        }
+    }
+}
+
 /// A recording opened at a passage: `Destination.passage(recordingID:offset:)` on Today, Search, the Starred list
 /// and Ask's citations, all through the same recording view and player.
 struct KeeperPassageDestination: View {
@@ -372,6 +386,8 @@ struct KeeperPassageDestination: View {
         if let media = automation.media, let recording = media.recording(id: recordingID) {
             KeeperRecordingDetail(recording: recording, index: media.index,
                                   transcripts: media.transcripts, initialOffset: offset)
+        } else if automation.media == nil {
+            KeeperLibraryUnavailable()
         } else if automation.media.map({ !$0.hasIndexed }) ?? true, automation.problem == nil {
             ProgressView("Loading recordings")
         } else {
@@ -386,18 +402,22 @@ private struct KeeperRecordingDetail: View {
     let transcripts: TranscriptStore?
     @Environment(KeeperAutomation.self) private var automation
     var initialOffset: TimeInterval?
+    /// Transcripts this screen saved, so the Stars section reads the new passages.
+    @State private var transcriptSaves = 0
 
     var body: some View {
         RecordingDetailView(recording: recording, index: index, initialOffset: initialOffset) { seek in
             Section("Transcript") {
                 if let store = transcripts {
-                    KeeperTranscript(recording: recording, index: index, store: store, seek: seek)
+                    KeeperTranscript(recording: recording, index: index, store: store, seek: seek,
+                                     saved: { transcriptSaves += 1 })
                 } else {
                     Label(automation.problem ?? "Transcripts unavailable", systemImage: "exclamationmark.triangle")
                 }
             }
             if transcripts != nil {
-                RecordingStarsSection(recordingID: recording.id, seek: seek)
+                // Read again once this screen saves a transcript (review round 1 of PR #60, Gemini G4).
+                RecordingStarsSection(recordingID: recording.id, seek: seek, transcriptSaves: transcriptSaves)
             }
             PrivateMarkSection(subject: .recording(recording.id, range: recording.archiveRange))
             // Transcript export is off in this release (`KeeperFeatures.transcriptExport`).
@@ -413,6 +433,8 @@ private struct KeeperTranscript: View {
     let index: RecordingIndex
     let store: TranscriptStore
     let seek: (TimeInterval) -> Void
+    /// Called after a transcript of this recording is saved here.
+    let saved: () -> Void
     @Environment(KeeperAutomation.self) private var automation
     @State private var transcript: Transcript?
     @State private var loadError: String?
@@ -439,6 +461,7 @@ private struct KeeperTranscript: View {
         } onSaved: { saved in
             transcript = saved
             loadError = nil
+            self.saved()
         }
         // The picker is disabled while this button works, so a rebuild for a new language never cancels it.
         .id(language)

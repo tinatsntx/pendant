@@ -16,6 +16,8 @@ public enum AskChatWording {
     public static let starChanged = "Changed since you starred it"
     public static let emptyChat = "Ask about your recordings. Answers are written on this iPhone and cite the passages they come from."
     public static let historyUnreadable = "Your Ask history couldn't be read just now."
+    public static let stillAnswering = "Still answering. The answer shows here when it's ready."
+    public static let dictationStopped = "Dictation stopped. Type or try the mic again."
 }
 
 /// Answer text as it streams in: complete citation markers read "[n]", and a marker still being written is
@@ -50,6 +52,9 @@ public struct AskTurnDisplay: Sendable, Equatable, Identifiable {
         case stopped
         /// An inline error, with Retry.
         case failed(String)
+        /// Being answered by a run this screen didn't start (the chat was opened again meanwhile): no Retry,
+        /// and the stored answer replaces it when the run ends (review round 1 of PR #60, F1).
+        case stillAnswering
     }
 
     public var id: String
@@ -98,13 +103,14 @@ public struct AskTurnDisplay: Sendable, Equatable, Identifiable {
         self.notSaved = nil
     }
 
-    /// A turn as stored: answered, or asked and never answered (Keeper was closed meanwhile).
-    public init(_ turn: AskTurn) {
+    /// A turn as stored: answered, being answered now (`answering`), or asked and never answered (Keeper was
+    /// closed meanwhile).
+    public init(_ turn: AskTurn, answering: Bool = false) {
         self.init(id: turn.id, chatID: turn.chatID, question: turn.question, scope: turn.scope, searchText: turn.searchText)
         if let answer = turn.answer {
             show(answer)
         } else {
-            phase = .failed(AskChatWording.unanswered)
+            phase = answering ? .stillAnswering : .failed(AskChatWording.unanswered)
         }
     }
 
@@ -168,6 +174,9 @@ public struct AskChatState: Sendable, Equatable {
     public var scope: AskScope = AskScope()
     /// Why the chat's history could not be read.
     public var problem: String?
+    /// A stored chat takes questions only once its history has been read, so a question sent meanwhile can't
+    /// hide the turns before it (review round 1 of PR #60, F5). A new chat is ready at once.
+    public internal(set) var ready: Bool
     /// The turn being asked now, by ID; a placeholder ID until the engine has stored it.
     public private(set) var runningID: String?
     /// The running turn's ID while it is still a placeholder, before the engine reports it asked.
@@ -175,11 +184,14 @@ public struct AskChatState: Sendable, Equatable {
 
     public init(chatID: String? = nil) {
         self.chatID = chatID
+        self.ready = chatID == nil
     }
 
     public var isRunning: Bool { runningID != nil }
     /// An empty chat shows the starter chips and the "Summarize…" templates.
-    public var showsStarters: Bool { turns.isEmpty && !isRunning }
+    public var showsStarters: Bool { ready && turns.isEmpty && !isRunning }
+    /// Whether a question can be sent now.
+    public var acceptsQuestions: Bool { ready && !isRunning }
 
     /// The destination chip, always shown: "On device · <model name>". Gate 3c is off, so it never names
     /// anywhere off this iPhone.
@@ -193,11 +205,17 @@ public struct AskChatState: Sendable, Equatable {
 
     public func turn(_ id: String) -> AskTurnDisplay? { turns.first { $0.id == id } }
 
-    /// A stored chat, as read from the history.
-    public mutating func load(_ stored: [AskTurn]) {
-        turns = stored.map(AskTurnDisplay.init)
+    /// A stored chat, as read from the history. Unanswered turns in `answering` are being answered now.
+    public mutating func load(_ stored: [AskTurn], answering: Set<String> = []) {
+        turns = stored.map { AskTurnDisplay($0, answering: answering.contains($0.id)) }
         if let first = stored.first { chatID = first.chatID }
         problem = nil
+    }
+
+    /// A turn as stored now, in place of what was shown (a run elsewhere stored its answer).
+    public mutating func refresh(_ stored: AskTurn) {
+        guard stored.id != runningID, let index = turns.firstIndex(where: { $0.id == stored.id }) else { return }
+        turns[index] = AskTurnDisplay(stored)
     }
 
     /// A question was sent: it shows at once, before the engine stores it.
@@ -219,7 +237,7 @@ public struct AskChatState: Sendable, Equatable {
     public mutating func apply(_ event: AskEvent) {
         switch event {
         case .asked(let turn):
-            var shown = AskTurnDisplay(id: turn.id, chatID: turn.chatID, question: turn.question, scope: turn.scope,
+            let shown = AskTurnDisplay(id: turn.id, chatID: turn.chatID, question: turn.question, scope: turn.scope,
                                        searchText: turn.searchText)
             if let running = runningID, let index = turns.firstIndex(where: { $0.id == running }) {
                 turns[index] = shown
@@ -267,6 +285,8 @@ public struct AskChatState: Sendable, Equatable {
                                    searchText: turn.searchText)
         if let answer = turn.answer { shown.show(answer) } else { shown.phase = .failed(AskChatWording.unanswered) }
         shown.notSaved = notSaved
+        // No model could answer after all: the chip says so too (review round 1 of PR #60, Gemini G7).
+        if case .noModel(let reason)? = turn.answer?.kind { model = .unavailable(reason) }
         if let index { turns[index] = shown } else { turns.append(shown) }
         runningID = nil
         placeholderID = nil
@@ -287,12 +307,19 @@ public final class AskChatSession {
     }
     /// Called on the main actor after every change of `state`.
     public var onChange: (@MainActor (AskChatState) -> Void)?
+    /// Called with a chat's ID once a question in it is asked (`AskChatSessions` finds the session by it).
+    var onChatAsked: (@MainActor (String) -> Void)?
+    /// Called when a run's question is asked and when the run ends, whether or not a screen shows it.
+    var onRunActivity: (@MainActor () -> Void)?
     public let engine: AskEngine
     /// The chat the history holds: new questions are asked in it. Nil until one is stored.
     public private(set) var storedChatID: String?
     private var run: AskRun?
     private var task: Task<Void, Never>?
     private var placeholders = 0
+    /// Stop tapped before the run existed (Retry still reading the question): applied as the run starts, before
+    /// any model request (review round 1 of PR #60, F4).
+    private var stopRequested = false
 
     public init(engine: AskEngine, chatID: String? = nil) {
         self.engine = engine
@@ -300,14 +327,33 @@ public final class AskChatSession {
         self.storedChatID = chatID
     }
 
-    /// Reads the destination chip's model and, for a stored chat, its turns.
+    /// Reads the destination chip's model and, for a stored chat, its turns; then the chat takes questions. A
+    /// turn another run is answering shows as still answering until that run stores its answer.
     public func load() async {
         state.model = await engine.destination()
+        defer { state.ready = true }
         guard let chatID = storedChatID, !state.isRunning else { return }
+        // Read before the turns: a run that ends meanwhile has stored its answer by the time they are read.
+        let answering = engine.running.snapshot
         do {
-            state.load(try await engine.turns(inChat: chatID))
+            let stored = try await engine.turns(inChat: chatID)
+            // A question asked meanwhile (a screen opened again on a chat already shown) keeps what is shown.
+            guard !state.isRunning else { return }
+            let elsewhere = Set(stored.filter { $0.answer == nil && answering.contains($0.id) }.map(\.id))
+            state.load(stored, answering: elsewhere)
+            for id in elsewhere { follow(id) }
         } catch {
             state.problem = AskChatWording.historyUnreadable
+        }
+    }
+
+    /// Shows `turnID`'s stored answer once the run answering it ends.
+    private func follow(_ turnID: String) {
+        let engine = self.engine
+        Task { [weak self] in
+            await engine.running.finished(turnID)
+            guard let stored = try? await engine.history.turn(turnID) else { return }
+            self?.state.refresh(stored)
         }
     }
 
@@ -318,7 +364,7 @@ public final class AskChatSession {
     @discardableResult
     public func ask(_ question: String) -> Bool {
         let text = question.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty, !state.isRunning else { return false }
+        guard !text.isEmpty, state.acceptsQuestions else { return false }
         let scope = state.scope
         state.began(placeholder: nextPlaceholder(), question: text, scope: scope)
         start(engine.ask(text, scope: scope, chatID: storedChatID))
@@ -329,23 +375,29 @@ public final class AskChatSession {
     /// with its own default scope, or the scope controls' when the owner set one.
     @discardableResult
     public func ask(_ prompt: AskPrompt) -> Bool {
-        guard !state.isRunning else { return false }
+        guard state.acceptsQuestions else { return false }
         let scope = state.scope == AskScope() ? prompt.scope : state.scope
         state.began(placeholder: nextPlaceholder(), question: prompt.question, scope: scope, searchText: prompt.searchText)
         start(engine.ask(prompt, scope: scope, chatID: storedChatID))
         return true
     }
 
-    /// Stop: cancels the model; the text shown so far is kept, marked stopped.
+    /// Stop: cancels the model; the text shown so far is kept, marked stopped. Before the run exists (Retry
+    /// still reading the question), Stop is kept and applied as it starts.
     public func stop() {
-        run?.stop()
+        if let run {
+            run.stop()
+        } else if state.isRunning {
+            stopRequested = true
+        }
     }
 
     /// Retry on a stopped, failed or not-saved turn: the same stored question with the same scope, its answer
     /// replaced. A question the history never stored is asked again as a new question with the same words,
     /// search words and scope.
     public func retry(_ id: String) {
-        guard !state.isRunning, let turn = state.turn(id), turn.canRetry else { return }
+        guard state.acceptsQuestions, let turn = state.turn(id), turn.canRetry else { return }
+        stopRequested = false
         state.retrying(id)
         let engine = self.engine
         task = Task { [weak self] in
@@ -360,6 +412,7 @@ public final class AskChatSession {
                                       searchText: turn.searchText ?? turn.question, scope: turn.scope)
                 run = engine.ask(again, scope: turn.scope, chatID: self.storedChatID)
             }
+            self.attach(run)
             await self.drive(run)
         }
     }
@@ -375,14 +428,24 @@ public final class AskChatSession {
     }
 
     private func start(_ run: AskRun) {
+        stopRequested = false
+        // Held at once, so Stop right after asking reaches the run before the model is asked.
+        attach(run)
         task = Task { [weak self] in await self?.drive(run) }
     }
 
-    private func drive(_ run: AskRun) async {
+    private func attach(_ run: AskRun) {
         self.run = run
+        if stopRequested { run.stop() }
+    }
+
+    private func drive(_ run: AskRun) async {
         for await event in run.events {
             state.apply(event)
             switch event {
+            case .asked(let turn):
+                onChatAsked?(turn.chatID)
+                onRunActivity?()
             case .answered(let turn):
                 storedChatID = turn.chatID
                 state.chatID = turn.chatID
@@ -399,6 +462,43 @@ public final class AskChatSession {
         _ = await run.finished()
         state.ended()
         self.run = nil
+        stopRequested = false
+        onRunActivity?()
+    }
+}
+
+/// One live session per chat for the app's run (review round 1 of PR #60, F1): a chat opened again while its
+/// answer is written shows that run, streaming, with Stop, rather than a second screen that could start a
+/// competing run of the same question.
+@MainActor
+public final class AskChatSessions {
+    public let engine: AskEngine
+    private var sessions: [String: AskChatSession] = [:]
+    /// Called when any session's question is asked and when its run ends, so the chats list and Today's recent
+    /// chats show a chat left while its answer is written (review round 1 of PR #60, Gemini G3).
+    public var onActivity: (@MainActor () -> Void)?
+
+    public init(engine: AskEngine) {
+        self.engine = engine
+    }
+
+    /// The live session of `chatID`, or a new one; a new chat (nil) always gets a new session, found by its
+    /// chat's ID from its first question on.
+    public func session(chatID: String?) -> AskChatSession {
+        if let chatID, let live = sessions[chatID] { return live }
+        let session = AskChatSession(engine: engine, chatID: chatID)
+        if let chatID { sessions[chatID] = session }
+        session.onChatAsked = { [weak self, weak session] id in
+            guard let self, let session, self.sessions[id] == nil else { return }
+            self.sessions[id] = session
+        }
+        session.onRunActivity = { [weak self] in self?.onActivity?() }
+        return session
+    }
+
+    /// A deleted chat: its run is stopped and its session dropped.
+    public func forget(_ chatID: String) {
+        sessions.removeValue(forKey: chatID)?.stop()
     }
 }
 
@@ -515,6 +615,52 @@ public struct AskStarRow: Sendable, Equatable, Identifiable {
     public var id: PassageLink { link }
     /// The line under the time: "changed" for a changed passage, nothing for a Private one.
     public var note: String? { changed ? AskChatWording.starChanged : nil }
+
+    /// The row with its time only.
+    public var timeOnly: AskStarRow {
+        var row = self
+        row.text = nil
+        return row
+    }
+}
+
+/// Today's Starred list as last read (review round 1 of PR #60, F6): each read is tagged with the privacy
+/// revision it was made under, and text shows only while that is still the current revision; otherwise every
+/// row shows its time only until a read under the current revision succeeds. A read that a later one
+/// superseded is dropped.
+public struct AskStarredList: Sendable, Equatable {
+    public private(set) var rows: [AskStarRow]?
+    /// The privacy revision the rows were read under.
+    public private(set) var readRevision: Int?
+    private var reads = 0
+
+    public init() {}
+
+    /// The rows as they may be shown under privacy revision `current`; nil before the first read.
+    public func shown(revision current: Int) -> [AskStarRow]? {
+        guard let rows else { return nil }
+        return readRevision == current ? rows : rows.map(\.timeOnly)
+    }
+
+    /// A read starts: its token, to hand back with its rows.
+    public mutating func beginRead() -> Int {
+        reads += 1
+        return reads
+    }
+
+    /// Rows read under privacy revision `revision` by read `token`. False, and dropped, when a later read began.
+    @discardableResult
+    public mutating func loaded(_ rows: [AskStarRow], token: Int, revision: Int) -> Bool {
+        guard token == reads else { return false }
+        self.rows = rows
+        readRevision = revision
+        return true
+    }
+
+    /// A star removed from the list.
+    public mutating func removing(_ link: PassageLink) {
+        rows?.removeAll { $0.link == link }
+    }
 }
 
 /// Whether the Ask field's mic can dictate, on this iPhone only. Speech is recognized on device
@@ -549,5 +695,73 @@ public enum AskDictationAvailability: Sendable, Equatable {
     public var reason: String? {
         if case .unavailable(let reason) = self { return reason }
         return nil
+    }
+}
+
+/// Which dictation the mic's callbacks belong to (review round 1 of PR #60, F2 and F3). Every tap on the mic
+/// and every cancel moves the generation; a start still waiting on a permission prompt, and a late result from
+/// an earlier dictation, no longer belong to the current one and are ignored.
+public struct AskDictationState: Sendable, Equatable {
+    public enum Delivery: Sendable, Equatable {
+        case ignore
+        /// The words heard so far.
+        case text(String)
+        /// The dictation ended: its last words, if any, and why it stopped early, if it did.
+        case end(text: String?, problem: String?)
+    }
+
+    public private(set) var generation = 0
+    public private(set) var listening = false
+    /// A start is waiting (on a permission prompt, or for the audio).
+    public private(set) var starting = false
+
+    public init() {}
+
+    /// A tap on the mic: the token the start must still hold after each wait.
+    public mutating func beginStart() -> Int {
+        generation += 1
+        starting = true
+        listening = false
+        return generation
+    }
+
+    public func isCurrent(_ token: Int) -> Bool { token == generation }
+
+    /// The audio opened for `token`: true only if nothing superseded the start meanwhile.
+    public mutating func started(_ token: Int) -> Bool {
+        guard token == generation, starting else { return false }
+        starting = false
+        listening = true
+        return true
+    }
+
+    /// The start for `token` gave up.
+    public mutating func startFailed(_ token: Int) {
+        guard token == generation else { return }
+        starting = false
+    }
+
+    /// Stop listening: the words already heard still arrive.
+    public mutating func finish() {
+        listening = false
+    }
+
+    /// Cancel: nothing from the current dictation, or a start still waiting, is used any more.
+    public mutating func cancel() {
+        generation += 1
+        starting = false
+        listening = false
+    }
+
+    /// A result from dictation `token`.
+    public mutating func received(_ token: Int, text: String?, isFinal: Bool, failed: Bool) -> Delivery {
+        guard token == generation, !starting else { return .ignore }
+        let words = text.flatMap { $0.isEmpty ? nil : $0 }
+        guard isFinal || failed else { return words.map(Delivery.text) ?? .ignore }
+        let problem = failed && listening ? AskChatWording.dictationStopped : nil
+        // Nothing after the end belongs to any dictation.
+        generation += 1
+        listening = false
+        return .end(text: words, problem: problem)
     }
 }

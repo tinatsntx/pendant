@@ -32,6 +32,8 @@ final class KeeperAskService {
     /// Moves after a chat or a star changes, so Today's entry and the lists read again.
     private(set) var revision = 0
     @ObservationIgnored private var opening: Task<KeeperAsk?, Never>?
+    /// One live session per chat, so a chat opened again shows its running answer (review round 1 of PR #60, F1).
+    @ObservationIgnored private var sessions: AskChatSessions?
 
     /// Ask, opened off the main actor the first time. Nil before Keeper has a transcript library.
     func open() async -> KeeperAsk? {
@@ -60,6 +62,23 @@ final class KeeperAskService {
     }
 
     func changed() { revision += 1 }
+
+    /// The live session of `chatID` (a new one for a new chat), or nil while Ask can't open.
+    func session(chatID: String?) async -> AskChatSession? {
+        guard let ask = await open() else { return nil }
+        let sessions = sessions ?? AskChatSessions(engine: ask.engine)
+        if self.sessions == nil {
+            // A run asking or ending moves `revision`, shown or not, so the lists read again (Gemini G3).
+            sessions.onActivity = { [weak self] in self?.changed() }
+            self.sessions = sessions
+        }
+        return sessions.session(chatID: chatID)
+    }
+
+    /// A chat about to be deleted: its running answer is stopped and its session dropped.
+    func forget(_ chatID: String) {
+        sessions?.forget(chatID)
+    }
 }
 
 // MARK: Ask tab
@@ -180,6 +199,7 @@ private struct AskChatsList: View {
     private func delete(_ chat: AskChat) async {
         deleting = nil
         guard let ask = await service.open() else { return }
+        service.forget(chat.id)
         do {
             try await ask.engine.deleteChat(chat.id)
             chats?.removeAll { $0.id == chat.id }
@@ -233,17 +253,18 @@ private struct AskChatScreen: View {
         .navigationTitle(model?.state.turns.first.map { AskChat.title(for: $0.question) } ?? "New chat")
         .navigationBarTitleDisplayMode(.inline)
         .task { await prepare() }
+        // Star icons follow stars changed in the recording view or the Starred list (review round 1 of PR #60, F7).
+        .task(id: service.revision) { await loadStars() }
     }
 
     private func prepare() async {
-        guard model == nil, let ask = await service.open() else { return }
+        // The chat's live session: opened again while its answer is written, it shows that run (F1).
+        guard model == nil, let session = await service.session(chatID: chatID) else { return }
         zone = await KeeperTranscripts.timeZone()
-        let session = AskChatSession(engine: ask.engine, chatID: chatID)
         let screen = AskChatScreenModel(session: session)
         model = screen
         await session.load()
         scope = AskScopeChoice(session.state.scope)
-        await loadStars(ask)
     }
 
     @ViewBuilder private func chat(_ model: AskChatScreenModel) -> some View {
@@ -253,6 +274,9 @@ private struct AskChatScreen: View {
                 LazyVStack(alignment: .leading, spacing: 20) {
                     if let problem = state.problem {
                         Label(problem, systemImage: "exclamationmark.triangle").foregroundStyle(.secondary)
+                    }
+                    if !state.ready {
+                        ProgressView("Opening chat")
                     }
                     if state.showsStarters {
                         AskStarters { model.session.ask($0) }
@@ -297,7 +321,8 @@ private struct AskChatScreen: View {
             .background(.bar)
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {
-            AskQuestionField(draft: $draft, running: state.isRunning, send: {
+            // Questions wait until the chat's history is shown (review round 1 of PR #60, F5).
+            AskQuestionField(draft: $draft, running: state.isRunning, accepting: state.acceptsQuestions, send: {
                 if model.session.ask(draft) { draft = "" }
             }, stop: { model.session.stop() })
         }
@@ -307,27 +332,19 @@ private struct AskChatScreen: View {
                 model.session.setScope(chosen.scope)
             }
         }
-        .onChange(of: state.isRunning) { _, running in
-            if !running { service.changed() }
-        }
     }
 
-    private func loadStars(_ ask: KeeperAsk) async {
-        guard let stars = try? await ask.engine.history.stars() else { return }
+    private func loadStars() async {
+        guard let ask = await service.open(), let stars = try? await ask.engine.history.stars() else { return }
         starred = Set(stars.map(\.link))
     }
 
+    /// Acts on the stored star, never on the icon as drawn (F7).
     private func toggleStar(_ citation: AskCitation) async {
         guard let ask = await service.open() else { return }
-        do {
-            if starred.contains(citation.link) {
-                try await ask.stars.unstar(recordingID: citation.recordingID, offset: citation.startOffset)
-            } else {
-                try await ask.stars.star(citation)
-            }
-            service.changed()
-        } catch {}
-        await loadStars(ask)
+        _ = try? await ask.stars.toggle(citation)
+        service.changed()
+        await loadStars()
     }
 }
 
@@ -381,6 +398,9 @@ private struct AskTurnView: View {
             switch turn.phase {
             case .searching:
                 Label { Text(AskChatWording.searching) } icon: { ProgressView() }
+                    .foregroundStyle(.secondary)
+            case .stillAnswering:
+                Label { Text(AskChatWording.stillAnswering) } icon: { ProgressView() }
                     .foregroundStyle(.secondary)
             case .writing where turn.text.isEmpty:
                 Label { Text(AskChatWording.writing) } icon: { ProgressView() }
@@ -481,8 +501,11 @@ private struct AskTurnView: View {
 private struct AskQuestionField: View {
     @Binding var draft: String
     let running: Bool
+    /// Whether a question can be sent now (the chat's history is shown and nothing runs).
+    let accepting: Bool
     let send: () -> Void
     let stop: () -> Void
+    @Environment(\.scenePhase) private var scenePhase
     @State private var dictation = KeeperDictation()
     /// The question as it was when dictation started; dictated words follow it.
     @State private var dictationBase = ""
@@ -499,7 +522,6 @@ private struct AskQuestionField: View {
                 TextField("Ask about your recordings", text: $draft, axis: .vertical)
                     .lineLimit(1...4)
                     .textFieldStyle(.roundedBorder)
-                    .submitLabel(.send)
                 Button {
                     toggleDictation()
                 } label: {
@@ -526,7 +548,7 @@ private struct AskQuestionField: View {
                         Label("Ask", systemImage: "arrow.up.circle.fill")
                     }
                     .buttonStyle(.borderedProminent)
-                    .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .disabled(!accepting || draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
             }
         }
@@ -535,6 +557,15 @@ private struct AskQuestionField: View {
         .background(.bar)
         .onAppear { dictation.refresh() }
         .onDisappear { dictation.cancel() }
+        // Leaving the foreground (or locking) stops dictation; coming back reads the permissions again, so one
+        // turned on in Settings meanwhile turns the mic on (review round 1 of PR #60, Gemini G2).
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .active {
+                dictation.refresh()
+            } else {
+                dictation.cancel()
+            }
+        }
     }
 
     private func toggleDictation() {
@@ -727,8 +758,12 @@ struct StarredPassagesView: View {
     let privacyRevision: Int
     let onSelect: (String, TimeInterval) -> Void
     @Environment(KeeperAskService.self) private var service
-    @State private var rows: [AskStarRow]?
+    /// The rows as last read, with the privacy revision they were read under (review round 1 of PR #60, F6).
+    @State private var list = AskStarredList()
     @State private var problem: String?
+
+    /// Text only from a read under the current privacy revision; time only otherwise.
+    private var rows: [AskStarRow]? { list.shown(revision: privacyRevision) }
 
     var body: some View {
         List {
@@ -772,15 +807,21 @@ struct StarredPassagesView: View {
     }
 
     private func load() async {
+        let token = list.beginRead()
+        let revision = privacyRevision
         guard let ask = await service.open() else {
             problem = service.problem
-            rows = []
+            list.loaded([], token: token, revision: revision)
             return
         }
         do {
-            rows = try await ask.stars.list().map(AskStarRow.init)
+            let read = try await ask.stars.list().map(AskStarRow.init)
+            // A read the privacy revision moved past is dropped: a later one follows (`task(id:)`).
+            guard !Task.isCancelled else { return }
+            list.loaded(read, token: token, revision: revision)
             problem = nil
         } catch {
+            // The rows read before stay, with their time only once the revision moves on.
             problem = "Your starred passages couldn't be read just now."
         }
     }
@@ -788,6 +829,7 @@ struct StarredPassagesView: View {
     private func unstar(_ row: AskStarRow) async {
         guard let ask = await service.open() else { return }
         try? await ask.stars.unstar(recordingID: row.link.recordingID, offset: row.link.offset)
+        list.removing(row.link)
         service.changed()
     }
 }
@@ -798,6 +840,8 @@ struct StarredPassagesView: View {
 struct RecordingStarsSection: View {
     let recordingID: String
     let seek: (TimeInterval) -> Void
+    /// Moves when this screen saves a transcript of the recording, so its new passages are read.
+    let transcriptSaves: Int
     @Environment(KeeperAskService.self) private var service
     @State private var passages: [IndexedPassage] = []
     @State private var starred: Set<TimeInterval> = []
@@ -840,12 +884,17 @@ struct RecordingStarsSection: View {
         } footer: {
             Text(AskScreenWording.starsFooter)
         }
-        .task(id: Reload(recordingID: recordingID, revision: service.revision)) { await load() }
+        // Read again after a star changes, after a transcript is saved here, and each time the list is opened
+        // (a transcript saved elsewhere meanwhile; review round 1 of PR #60, Gemini G4).
+        .task(id: Reload(recordingID: recordingID, revision: service.revision, transcriptSaves: transcriptSaves,
+                         expanded: expanded)) { await load() }
     }
 
     private struct Reload: Hashable {
         let recordingID: String
         let revision: Int
+        let transcriptSaves: Int
+        let expanded: Bool
     }
 
     private func load() async {
@@ -866,11 +915,8 @@ struct RecordingStarsSection: View {
     private func toggle(_ passage: IndexedPassage) async {
         guard let ask = await service.open() else { return }
         do {
-            if starred.contains(passage.startOffset) {
-                try await ask.stars.unstar(recordingID: recordingID, offset: passage.startOffset)
-            } else {
-                try await ask.stars.star(passage)
-            }
+            // Acts on the stored star, never on the icon as drawn (review round 1 of PR #60, F7).
+            try await ask.stars.toggle(passage)
             service.changed()
         } catch {
             problem = "The star couldn't be saved. Try again."

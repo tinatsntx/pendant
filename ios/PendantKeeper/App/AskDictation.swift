@@ -10,17 +10,21 @@ import PendantAssistant
 // microphone. When on-device recognition isn't available the mic is off and says why
 // (`AskDictationAvailability`). The dictated words only fill the question field; nothing is stored or sent.
 
-/// The mic beside Ask's question field.
+/// The mic beside Ask's question field. Which dictation a callback belongs to is `AskDictationState`'s
+/// (review round 1 of PR #60, F2 and F3): a late result from an earlier dictation, or a start still waiting on
+/// a permission prompt when the field closed, is ignored.
 @MainActor
 @Observable
 final class KeeperDictation {
     /// Whether the mic can dictate, and why not; nil until first read.
     private(set) var availability: AskDictationAvailability?
-    private(set) var listening = false
+    private(set) var state = AskDictationState()
     /// Why the last dictation stopped early.
     private(set) var problem: String?
     @ObservationIgnored private var session: DictationSession?
     @ObservationIgnored private var onText: (@MainActor (String) -> Void)?
+
+    var listening: Bool { state.listening }
 
     /// Reads permissions and the recognizer's on-device support. Never prompts.
     func refresh() {
@@ -28,15 +32,20 @@ final class KeeperDictation {
     }
 
     /// Starts dictating, asking for speech recognition and the microphone the first time. `onText` gets the
-    /// words heard so far, each time they change.
+    /// words heard so far, each time they change. A cancel while a permission prompt is up drops the start.
     func start(_ onText: @escaping @MainActor (String) -> Void) async {
-        guard !listening else { return }
+        guard !state.listening, !state.starting else { return }
+        session?.cancel()
+        session = nil
+        let token = state.beginStart()
         problem = nil
         if SFSpeechRecognizer.authorizationStatus() == .notDetermined {
             _ = await Self.requestSpeechPermission()
+            guard state.isCurrent(token) else { return }
         }
         if AVAudioApplication.shared.recordPermission == .undetermined {
             _ = await AVAudioApplication.requestRecordPermission()
+            guard state.isCurrent(token) else { return }
         }
         refresh()
         let locale = Self.locale
@@ -44,48 +53,61 @@ final class KeeperDictation {
               SFSpeechRecognizer.authorizationStatus() == .authorized,
               AVAudioApplication.shared.recordPermission == .granted,
               let recognizer = SFSpeechRecognizer(locale: locale), recognizer.supportsOnDeviceRecognition else {
+            state.startFailed(token)
             return
         }
         guard recognizer.isAvailable else {
+            state.startFailed(token)
             problem = "Dictation isn't ready on this iPhone just now. Type your question instead."
             return
         }
-        self.onText = onText
         do {
-            session = try DictationSession.begin(recognizer: recognizer, onResult: Self.resultHandler(for: self))
-            listening = true
+            let opened = try DictationSession.begin(recognizer: recognizer,
+                                                    onResult: Self.resultHandler(for: self, token: token))
+            guard state.started(token) else {
+                opened.cancel()
+                return
+            }
+            self.onText = onText
+            session = opened
+        } catch is DictationNoInput {
+            state.startFailed(token)
+            problem = "The microphone isn't available just now. Type your question instead."
         } catch {
-            self.onText = nil
-            session = nil
+            state.startFailed(token)
             problem = "Dictation couldn't start. Type your question instead."
         }
     }
 
-    /// Stops listening; the words heard so far stay in the field.
+    /// Stops listening; the words heard so far stay in the field, and the last ones still arrive.
     func finish() {
-        guard listening else { return }
-        listening = false
+        guard state.listening else { return }
+        state.finish()
         session?.finish()
     }
 
-    /// Stops listening and drops anything still being recognized (the screen closed).
+    /// Stops listening and drops anything still being recognized, and any start still waiting (the field
+    /// closed, or the question was sent).
     func cancel() {
-        listening = false
+        state.cancel()
         onText = nil
         session?.cancel()
         session = nil
     }
 
-    fileprivate func received(_ text: String?, isFinal: Bool, failed: Bool) {
-        if let text, !text.isEmpty { onText?(text) }
-        guard isFinal || failed else { return }
-        if failed, listening {
-            problem = "Dictation stopped. Type or try the mic again."
+    fileprivate func received(_ token: Int, text: String?, isFinal: Bool, failed: Bool) {
+        switch state.received(token, text: text, isFinal: isFinal, failed: failed) {
+        case .ignore:
+            return
+        case .text(let words):
+            onText?(words)
+        case .end(let words, let reason):
+            if let words { onText?(words) }
+            if let reason { problem = reason }
+            onText = nil
+            session?.cancel()
+            session = nil
         }
-        listening = false
-        onText = nil
-        session?.cancel()
-        session = nil
     }
 
     /// Keeper's default transcription language: the language its recordings are transcribed in.
@@ -118,11 +140,13 @@ final class KeeperDictation {
         }
     }
 
-    /// Built outside the main actor: Speech calls it on its own queue, and it hops back to the main actor.
-    private nonisolated static func resultHandler(for dictation: KeeperDictation) -> @Sendable (String?, Bool, Bool) -> Void {
+    /// Built outside the main actor: Speech calls it on its own queue, and it hops back to the main actor with
+    /// the dictation's token.
+    private nonisolated static func resultHandler(for dictation: KeeperDictation,
+                                                  token: Int) -> @Sendable (String?, Bool, Bool) -> Void {
         let target = WeakDictation(dictation)
         return { text, isFinal, failed in
-            Task { @MainActor in target.value?.received(text, isFinal: isFinal, failed: failed) }
+            Task { @MainActor in target.value?.received(token, text: text, isFinal: isFinal, failed: failed) }
         }
     }
 }
@@ -131,6 +155,9 @@ private final class WeakDictation: @unchecked Sendable {
     weak var value: KeeperDictation?
     init(_ value: KeeperDictation) { self.value = value }
 }
+
+/// The microphone gives no usable audio just now.
+private struct DictationNoInput: Error {}
 
 /// One dictation: the microphone's audio into an on-device-only recognition request.
 private final class DictationSession: @unchecked Sendable {
@@ -158,6 +185,12 @@ private final class DictationSession: @unchecked Sendable {
 
         let input = session.engine.inputNode
         let format = input.outputFormat(forBus: 0)
+        // No usable input (no microphone, or a route change under way): installing a tap with this format raises
+        // an exception nothing can catch, so stop here and say why (review round 1 of PR #60, Gemini G1).
+        guard format.sampleRate > 0, format.channelCount > 0 else {
+            session.cancel()
+            throw DictationNoInput()
+        }
         let request = session.request
         input.installTap(onBus: 0, bufferSize: 1024, format: format) { buffer, _ in
             request.append(buffer)

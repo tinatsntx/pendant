@@ -435,7 +435,7 @@ private final class Ended {
     let engine = try world.engine(apple: [.text("Still writing"), .hang])
     let first = AskChatSession(engine: engine)
     #expect(first.ask("What colour is the kite?"))
-    #expect(await waitFor { first.state.turns.first?.phase == .writing })
+    #expect(await waitFor { first.state.turns.first?.text == "Still writing" })
     let running = try #require(first.state.turns.first)
 
     // The chat is opened again while the answer is written.
@@ -520,4 +520,186 @@ private final class Ended {
         await session.idle()
         #expect(session.state.turns.map(\.question) == ["What colour is the kite?", "And the canoe?"])
     }
+}
+
+/// F1: the app keeps one live session per chat, so a chat opened again while its answer is written shows that
+/// run, streaming, with Stop; a deleted chat's run is stopped.
+@Test @MainActor func aChatOpenedAgainAttachesToItsRunningAnswer() async throws {
+    let world = AskWorld()
+    world.index.add(askID(10), day: "2026-11-29", ["The kite is blue."])
+    let sessions = AskChatSessions(engine: try world.engine(apple: [.text("Still writing"), .hang]))
+    let first = sessions.session(chatID: nil)
+    #expect(first.ask("What colour is the kite?"))
+    #expect(await waitFor { first.state.turns.first?.text == "Still writing" })
+    let chatID = try #require(first.state.turns.first?.chatID)
+
+    let reopened = sessions.session(chatID: chatID)
+    #expect(reopened === first)
+    await reopened.load()
+    #expect(reopened.state.turns.count == 1)
+    #expect(reopened.state.turns[0].phase == .writing && reopened.state.turns[0].canStop)
+    #expect(reopened.state.turns[0].text == "Still writing")
+    // A new chat always gets its own session.
+    #expect(sessions.session(chatID: nil) !== first)
+
+    reopened.stop()
+    await reopened.idle()
+    #expect(reopened.state.turns[0].phase == .stopped)
+    #expect(world.probes.apple.requests.count == 1)
+
+    sessions.forget(chatID)
+    #expect(sessions.session(chatID: chatID) !== first)
+}
+
+/// F1: a run's question is released once its answer is stored, so it can be retried again then.
+@Test func theEngineReleasesAQuestionOnceItsAnswerIsStored() async throws {
+    let world = AskWorld()
+    world.index.add(askID(10), day: "2026-11-29", ["The kite is blue."])
+    let engine = try world.engine(apple: [.text(#"Blue [1 "kite is blue"]."#), .finish])
+    let turn = try #require(await collect(engine.ask("What colour is the kite?")).turn)
+    #expect(engine.running.snapshot.isEmpty)
+    await engine.running.finished(turn.id)
+    let again = await collect(engine.retry(turn.id))
+    #expect(again.turn?.answer?.state == .complete)
+    #expect(world.probes.apple.requests.count == 2)
+    #expect(engine.running.snapshot.isEmpty)
+}
+
+/// F2 and F3: a late result from a superseded dictation is ignored, a start still waiting on a permission
+/// prompt is dropped by a cancel, and nothing from a dictation arrives after its end.
+@Test func dictationCallbacksBelongToTheirOwnDictation() {
+    var state = AskDictationState()
+    // A start waiting on a permission prompt, then the field closes: the start never opens the mic.
+    let waiting = state.beginStart()
+    state.cancel()
+    #expect(!state.isCurrent(waiting))
+    let opened1 = state.started(waiting)
+    #expect(!opened1)
+    #expect(!state.listening && !state.starting)
+    let delivery1 = state.received(waiting, text: "late", isFinal: false, failed: false)
+    #expect(delivery1 == .ignore)
+
+    // A dictation, stopped; a new one begins before the first one's final words arrive.
+    let first = state.beginStart()
+    let opened2 = state.started(first)
+    #expect(opened2 && state.listening)
+    let delivery2 = state.received(first, text: "Hello", isFinal: false, failed: false)
+    #expect(delivery2 == .text("Hello"))
+    state.finish()
+    let second = state.beginStart()
+    let opened3 = state.started(second)
+    #expect(opened3)
+    let delivery3 = state.received(first, text: "Hello there", isFinal: true, failed: false)
+    #expect(delivery3 == .ignore)
+    let delivery4 = state.received(first, text: nil, isFinal: false, failed: true)
+    #expect(delivery4 == .ignore)
+    #expect(state.listening, "a superseded dictation's end stopped the new one")
+    let delivery5 = state.received(second, text: "What", isFinal: false, failed: false)
+    #expect(delivery5 == .text("What"))
+    let delivery6 = state.received(second, text: "", isFinal: false, failed: false)
+    #expect(delivery6 == .ignore)
+
+    // The current dictation fails while listening: its words are kept and the reason is said; then nothing more.
+    let delivery7 = state.received(second, text: "What now", isFinal: false, failed: true)
+    #expect(delivery7 == .end(text: "What now", problem: AskChatWording.dictationStopped))
+    #expect(!state.listening)
+    let delivery8 = state.received(second, text: "What now?", isFinal: true, failed: false)
+    #expect(delivery8 == .ignore)
+
+    // Stopped by the owner, its final words arrive, with no problem.
+    let third = state.beginStart()
+    let opened4 = state.started(third)
+    #expect(opened4)
+    state.finish()
+    let delivery9 = state.received(third, text: "Done", isFinal: true, failed: false)
+    #expect(delivery9 == .end(text: "Done", problem: nil))
+}
+
+/// F6: Starred rows show text only while the privacy revision they were read under is current; otherwise their
+/// time only, until a read under the current revision succeeds. A superseded read is dropped.
+@Test func starredRowsShowTextOnlyUnderTheRevisionTheyWereReadUnder() async throws {
+    let world = AskWorld()
+    world.index.add(askID(10), day: "2026-11-29", ["The kite is blue."])
+    let stars = AskStars(history: world.store, index: world.index, marks: world.marks, now: { askNoon("2026-11-30") })
+    try await stars.star(try #require(try await world.index.passages(ofRecording: askID(10), ordinals: 0...0).passages.first))
+    let read = try await stars.list().map(AskStarRow.init)
+
+    var list = AskStarredList()
+    #expect(list.shown(revision: 1) == nil)
+    let token = list.beginRead()
+    let kept1 = list.loaded(read, token: token, revision: 1)
+    #expect(kept1)
+    #expect(list.shown(revision: 1)?.first?.text == "The kite is blue.")
+    // A Private mark is asked for: revision 2. The rows read under 1 show their time only…
+    let hidden = try #require(list.shown(revision: 2)?.first)
+    #expect(hidden.text == nil && hidden.date == read[0].date && hidden.link == read[0].link)
+    // …and stay so while a re-read fails (nothing loaded), until a read under 2 succeeds.
+    let failed = list.beginRead()
+    _ = failed
+    #expect(list.shown(revision: 2)?.first?.text == nil)
+    // Two reads in flight: the earlier one finishing last is dropped.
+    let older = list.beginRead()
+    let newer = list.beginRead()
+    let kept2 = list.loaded(read, token: newer, revision: 2)
+    #expect(kept2)
+    let kept3 = list.loaded([], token: older, revision: 1)
+    #expect(!kept3)
+    #expect(list.shown(revision: 2)?.first?.text == "The kite is blue.")
+    #expect(list.readRevision == 2)
+    list.removing(read[0].link)
+    #expect(list.shown(revision: 2) == [])
+}
+
+/// F7: a star button acts on what is stored, so an icon drawn before the passage was starred or unstarred
+/// elsewhere can't do the opposite of what the owner sees.
+@Test func aStarTapActsOnTheStoredStar() async throws {
+    let world = AskWorld()
+    world.index.add(askID(10), day: "2026-11-29", ["Intro.", "Then the canoe is red."])
+    let engine = try world.engine(apple: [.text(#"Red [1 "canoe is red"]."#), .finish])
+    let citation = try #require(await collect(engine.ask("What colour is the canoe?")).turn?.answer?.citations.first)
+    let stars = AskStars(history: world.store, index: world.index, marks: world.marks, now: { askNoon("2026-11-30") })
+    let passage = try #require(try await world.index.passages(ofRecording: askID(10), ordinals: 1...1).passages.first)
+    #expect(citation.link == PassageLink(recordingID: askID(10), offset: passage.startOffset))
+
+    // Starred in the recording view; the chat's tap then unstars it, as its icon (reloaded) shows.
+    #expect(try await stars.toggle(passage))
+    #expect(try await stars.toggle(citation) == false)
+    #expect(try await stars.isStarred(recordingID: askID(10), offset: passage.startOffset) == false)
+    #expect(try await stars.toggle(citation))
+    #expect(try await stars.isStarred(recordingID: askID(10), offset: passage.startOffset))
+    #expect(try await stars.list().count == 1)
+}
+
+/// Gemini G3: every session's run reports its question asked and its end, shown or not, so the chats list and
+/// Today's recent chats read again.
+@Test @MainActor func aRunReportsItsStartAndEndWhetherShownOrNot() async throws {
+    let world = AskWorld()
+    world.index.add(askID(10), day: "2026-11-29", ["The kite is blue."])
+    let sessions = AskChatSessions(engine: try world.engine(apple: [.text(#"Blue [1 "kite is blue"]."#), .finish]))
+    var activity = 0
+    sessions.onActivity = { activity += 1 }
+    let session = sessions.session(chatID: nil)
+    #expect(session.ask("What colour is the kite?"))
+    await session.idle()
+    #expect(activity == 2)
+    #expect(await world.store.chats().count == 1)
+}
+
+/// Gemini G7: when a question finds no model after all, the chip stops naming one.
+@Test func aNoModelAnswerUpdatesTheChip() async throws {
+    let world = AskWorld()
+    world.index.add(askID(10), day: "2026-11-29", ["The lantern budget is ninety coins."])
+    let ready = try world.engine(apple: [.text("unused"), .finish])
+    // The chip as read when the chat opened: the model is there.
+    var state = AskChatState()
+    state.model = await ready.destination()
+    #expect(state.chip == "On device · Apple on-device model")
+    // Apple Intelligence is turned off before the question.
+    let gone = try world.engine(apple: [.text("unused"), .finish], unavailable: "Apple Intelligence is off")
+    state.began(placeholder: "pending-1", question: "What is the lantern budget?", scope: AskScope())
+    for event in await collect(gone.ask("What is the lantern budget?")).events { state.apply(event) }
+    state.ended()
+    #expect(state.turns.first?.noModelReason == "Apple Intelligence is off")
+    #expect(state.model == .unavailable("Apple Intelligence is off"))
+    #expect(state.chip == "On device · No model here")
 }

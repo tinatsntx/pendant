@@ -68,6 +68,30 @@ public struct AskStars: Sendable {
         try await history.stars().contains { $0.recordingID == recordingID && $0.offset == offset }
     }
 
+    /// A star button's tap: unstars the citation's passage if it is starred now, else stars it, judged by
+    /// what is stored, never by an icon drawn before a star changed elsewhere (review round 1 of PR #60, F7).
+    /// Returns whether it is starred afterwards.
+    @discardableResult
+    public func toggle(_ citation: AskCitation) async throws -> Bool {
+        if try await isStarred(recordingID: citation.recordingID, offset: citation.startOffset) {
+            try await unstar(recordingID: citation.recordingID, offset: citation.startOffset)
+            return false
+        }
+        try await star(citation)
+        return true
+    }
+
+    /// As `toggle(_:)` for a citation, for a passage in the recording view.
+    @discardableResult
+    public func toggle(_ passage: IndexedPassage) async throws -> Bool {
+        if try await isStarred(recordingID: passage.recordingID, offset: passage.startOffset) {
+            try await unstar(recordingID: passage.recordingID, offset: passage.startOffset)
+            return false
+        }
+        try await star(passage)
+        return true
+    }
+
     /// Every star, newest first. A star's text is shown only when its passage reads back exactly as
     /// starred from the saved transcript's version and the shared source check allows it, judged with
     /// the provenance the index stored with it. Anything else shows its time only.
