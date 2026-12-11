@@ -21,8 +21,9 @@ struct TodoDay: Sendable {
     let privateIDs: Set<String>
 
     /// Reads the day through `TranscriptStore.daySnapshot`, as the cards and Today do. Each passage's recording
-    /// is judged by the shared rule (`SourceCheck`) on the transcript read with its text: a recording that is
-    /// Private, that Keeper could not mark, or that has no readable transcript in the same read is left out.
+    /// is judged by the shared rule (`SourceCheck`'s, through `ConversationDay.privateRecordings`) on the
+    /// transcript read with its text, in one read of the marks: a recording that is Private, that Keeper could
+    /// not mark, or that has no readable transcript in the same read is left out.
     static func read(_ day: String, store: TranscriptStore, marks: any PrivacyMarks) async throws -> TodoDay {
         let snapshot = try await store.daySnapshot(day)
         let ids = Set(snapshot.day.passages.map(\.recordingID)).union(snapshot.transcripts.keys)
@@ -30,34 +31,42 @@ struct TodoDay: Sendable {
         let storeZone = await store.timeZone
         let zone = TimeZone(identifier: snapshot.day.timeZoneIdentifier) ?? storeZone
         // Each recording's passages as the passage index numbers them (`PassageIndex.passageRows`): segments
-        // with words, from 0, with their end and words.
-        var rows: [String: [TimeInterval: (ordinal: Int, end: TimeInterval, text: String)]] = [:]
+        // with words, from 0, with their end and words, listed by start in their order.
+        var rows: [String: [TimeInterval: [(ordinal: Int, end: TimeInterval, text: String)]]] = [:]
         for (id, read) in snapshot.transcripts {
-            var byStart: [TimeInterval: (ordinal: Int, end: TimeInterval, text: String)] = [:]
+            var byStart: [TimeInterval: [(ordinal: Int, end: TimeInterval, text: String)]] = [:]
             var ordinal = 0
             for segment in read.transcript.segments {
                 let text = TodoExtraction.tidy(segment.text)
                 guard !text.isEmpty else { continue }
-                if byStart[segment.startOffset] == nil { byStart[segment.startOffset] = (ordinal, segment.endOffset, text) }
+                byStart[segment.startOffset, default: []].append((ordinal, segment.endOffset, text))
                 ordinal += 1
             }
             rows[id] = byStart
         }
+        // Each of the day's passages is its own segment: the first not yet taken with its start and its words. Two
+        // segments may start at the same offset (the store saves them, the index numbers them apart), so the start
+        // alone never names one (Codex review, PR #62).
+        var taken: [String: Set<Int>] = [:]
         var candidates: [TodoPassage] = []
         for passage in snapshot.day.passages {
             let id = passage.recordingID
-            guard let read = snapshot.transcripts[id], let row = rows[id]?[passage.offset] else { continue }
+            guard let read = snapshot.transcripts[id],
+                  let row = rows[id]?[passage.offset]?.first(where: { $0.text == passage.text
+                                                                      && !taken[id, default: []].contains($0.ordinal) }) else { continue }
+            taken[id, default: []].insert(row.ordinal)
             candidates.append(TodoPassage(recordingID: id, ordinal: row.ordinal, startOffset: passage.offset, endOffset: row.end,
                                           date: passage.date, text: row.text,
                                           hash: Self.passageHash(id, passage.offset, row.end, row.text),
                                           recordingRevision: read.transcript.sourceRevision?.revision, sourceVersion: read.version))
         }
-        let checked = await SourceCheck.filter(candidates.map { SourcedItem(sources: [$0.recordingID], value: $0) },
-                                               marks: marks, snapshots: sources)
-        // A recording with no transcript source read with its text is not vouched for: left out too.
-        let allowed = checked.allowed.map(\.value).filter { sources[$0.recordingID] != nil }
-        // The answer the checks before each commit compare with, by the same rule over every recording read.
+        // One read of the marks judges the day: the passages kept and the answer every later check compares with
+        // come from the same answer, so a mark saved while the day is read is seen by the next check (review
+        // round 1, C1). The rule is `SourceCheck`'s, over every recording read: an ID Keeper could not mark counts
+        // as Private, and the marks judge each transcript by the source read with its text.
         let privateIDs = await ConversationDay.privateRecordings(among: ids, sources: sources, marks: marks)
+        // A recording with no transcript source read with its text is not vouched for: left out too.
+        let allowed = candidates.filter { !privateIDs.contains($0.recordingID) && sources[$0.recordingID] != nil }
         return TodoDay(day: day, timeZone: zone, passages: allowed, versions: snapshot.transcripts.mapValues(\.version),
                        recordingIDs: ids, sources: sources, privateIDs: privateIDs)
     }
@@ -99,14 +108,15 @@ struct TodoDay: Sendable {
 /// marked with its fingerprint.
 ///
 /// A day whose allowed passages changed (a re-transcription, a recording that grew, a Private mark) first loses
-/// the undecided suggestions of chunks that no longer exist, in one transaction; then only changed chunks are
-/// pulled again. The owner's decisions (accepted, dismissed, done, edited, deleted) are never touched, and the
-/// store leaves out any candidate the owner already decided (`TodoDedupe`).
+/// the undecided suggestions of chunks that no longer exist, and of chunks leaning on them, in one transaction;
+/// then only changed chunks are pulled again. The owner's decisions (accepted, dismissed, done, edited, deleted)
+/// are never touched, and the store leaves out any candidate the owner already decided (`TodoDedupe`).
 ///
 /// A model that refuses, answers something unusable, or fails for good is replaced by the extractive engine for
 /// that chunk, stored under the model's writer so it is not asked again. A model that could not take a chunk
 /// now (busy, assets not ready) is replaced too, but stored under the extractive writer, so a later run asks the
-/// model again; that run ends `modelBusy` and is not counted as progress.
+/// model again; that run ends `modelBusy` and is not counted as progress, and a run in which the model is still
+/// busy stores the same suggestions under the same IDs, so the charging step's retry limit holds.
 ///
 /// Before each chunk and again before each commit it checks for a sync batch, that the Private marks give the
 /// answer the day was read with and (before each commit) that the transcripts read as they did; each commit also
@@ -220,56 +230,73 @@ public struct TodoGenerator: Sendable {
             return .unchanged
         }
         let stored = try await todos.todoChunks(onDay: key)
-        let keep = Set(chunks.map(\.fingerprint).filter { stored[$0].map { TodoWriterKey.isReusable($0, by: writer, hasModel: hasModel) } ?? false })
+        let current = Set(chunks.map(\.fingerprint))
+        var keep = Set(chunks.map(\.fingerprint).filter { stored[$0].map { TodoWriterKey.isReusable($0, by: writer, hasModel: hasModel) } ?? false })
         let started = now()
 
-        // First: the undecided suggestions of every chunk that changed or went go, in one transaction, so a day
-        // whose passages changed never keeps them while the rest is pulled.
-        if record != nil || !Set(stored.keys).isSubset(of: keep) {
+        // First, when a chunk pulled before is gone (the day's passages changed): its undecided suggestions, its record
+        // and the day's record go, in one transaction, so the day never keeps them while the rest is pulled; so do
+        // those of every chunk leaning on it, pulled again below (review round 1, C3). A chunk still there keeps its
+        // suggestions until it is pulled again: its new answer replaces them, keeping the IDs of those it repeats,
+        // so a run that only asks a busy model again changes nothing and is no progress (C7, C8).
+        if !Set(stored.keys).isSubset(of: current) {
             let seen = privacyEpoch?.value
             if let stop = await check(day, recordings: nil) { return stop }
+            let start: TodoDayStart
             do {
-                try await todos.beginTodoDay(key, keeping: keep, stillCurrent: unchanged(since: seen))
+                start = try await todos.beginTodoDay(key, keeping: current, stillCurrent: unchanged(since: seen))
             } catch is TodoPrivacyChanged {
                 return .stopped(.privacyChanged)
             }
-            progress.recordCommit()
+            keep.formIntersection(start.kept)
+            if start.removed > 0 { progress.recordCommit() }
         }
 
         var modelBusy = false
-        for chunk in chunks where !keep.contains(chunk.fingerprint) {
-            try Task.checkCancellation()
-            if now() >= deadline { return .stopped(.deadlineReached) }
-            if let stop = await check(day, recordings: nil) { return stop }
-            var suggestions = TodoChunkSuggestions(day: key, chunk: chunk.fingerprint, writer: writer, modelID: nil,
-                                                   promptVersion: TodoExtraction.extractiveVersion, candidates: [], made: started)
-            var retryLater = false
-            if let ref, let model {
-                switch try await TodoExtraction.ask(model, model: ref, chunk: chunk, passages: day.passages, timeZone: day.timeZone) {
-                case .todos(let found):
-                    suggestions.candidates = found
-                    suggestions.modelID = "\(ref)"
-                    suggestions.promptVersion = TodoExtraction.promptVersion
-                case .unusable:
+        var pending = chunks.filter { !keep.contains($0.fingerprint) }
+        var passes = 0
+        while !pending.isEmpty {
+            passes += 1
+            for chunk in pending {
+                try Task.checkCancellation()
+                if now() >= deadline { return .stopped(.deadlineReached) }
+                if let stop = await check(day, recordings: nil) { return stop }
+                var suggestions = TodoChunkSuggestions(day: key, chunk: chunk.fingerprint, writer: writer, modelID: nil,
+                                                       promptVersion: TodoExtraction.extractiveVersion, candidates: [], made: started)
+                var retryLater = false
+                if let ref, let model {
+                    switch try await TodoExtraction.ask(model, model: ref, chunk: chunk, passages: day.passages, timeZone: day.timeZone) {
+                    case .todos(let found):
+                        suggestions.candidates = found
+                        suggestions.modelID = "\(ref)"
+                        suggestions.promptVersion = TodoExtraction.promptVersion
+                    case .unusable:
+                        suggestions.candidates = Self.extractive(chunk, passages: day.passages, timeZone: day.timeZone)
+                    case .retryLater:
+                        suggestions.candidates = Self.extractive(chunk, passages: day.passages, timeZone: day.timeZone)
+                        suggestions.writer = TodoWriterKey.extractive
+                        retryLater = true
+                    }
+                } else {
                     suggestions.candidates = Self.extractive(chunk, passages: day.passages, timeZone: day.timeZone)
-                case .retryLater:
-                    suggestions.candidates = Self.extractive(chunk, passages: day.passages, timeZone: day.timeZone)
-                    suggestions.writer = TodoWriterKey.extractive
-                    retryLater = true
                 }
-            } else {
-                suggestions.candidates = Self.extractive(chunk, passages: day.passages, timeZone: day.timeZone)
+                try Task.checkCancellation()
+                let recordings = Set(chunk.passages.map { day.passages[$0].recordingID })
+                let seen = privacyEpoch?.value
+                if let stop = await check(day, recordings: recordings) { return stop }
+                do {
+                    try await todos.storeTodoChunk(suggestions, makeID: makeID, stillCurrent: unchanged(since: seen))
+                } catch is TodoPrivacyChanged {
+                    return .stopped(.privacyChanged)
+                }
+                if retryLater { modelBusy = true } else { progress.recordCommit() }
             }
-            try Task.checkCancellation()
-            let recordings = Set(chunk.passages.map { day.passages[$0].recordingID })
-            let seen = privacyEpoch?.value
-            if let stop = await check(day, recordings: recordings) { return stop }
-            do {
-                try await todos.storeTodoChunk(suggestions, makeID: makeID, stillCurrent: unchanged(since: seen))
-            } catch is TodoPrivacyChanged {
-                return .stopped(.privacyChanged)
-            }
-            if retryLater { modelBusy = true } else { progress.recordCommit() }
+            // Storing a chunk's new answer drops every chunk that leaned on a suggestion it no longer lists (C3): such
+            // a chunk of this day is pulled again now, before the day is marked whole. Should that not settle, the
+            // day is left unmarked for the next run.
+            let recorded = try await todos.todoChunks(onDay: key)
+            pending = chunks.filter { recorded[$0.fingerprint] == nil }
+            if passes >= 3, !pending.isEmpty { return modelBusy ? .writtenModelBusy : .written }
         }
 
         let seen = privacyEpoch?.value

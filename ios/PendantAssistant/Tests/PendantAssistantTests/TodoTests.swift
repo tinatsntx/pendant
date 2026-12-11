@@ -70,6 +70,15 @@ func todoReply(_ items: [(text: String, passage: Int, quote: String)]) -> String
     #expect(TodoExtraction.pieces(word, budget: 500).allSatisfy { $0.utf8.count <= 500 })
 }
 
+/// Gemini review G6: with a budget under 4 bytes a 4-byte scalar fits no piece. It goes alone instead of
+/// looping forever (on the code before the fix this test never returned).
+@Test func aScalarWiderThanTheBudgetGoesAloneAndTheCutMovesOn() {
+    #expect(TodoExtraction.pieces("😀😀 ok", budget: 2) == ["😀", "😀", "ok"])
+    #expect(TodoExtraction.pieces("a😀b", budget: 3) == ["a", "😀", "b"])
+    let chunks = TodoExtraction.chunks([todoPassage(0, "😀😀 ok")], budget: 2, digest: todoDigest)
+    #expect(chunks.flatMap(\.entries).map(\.text) == ["😀", "😀", "ok"])
+}
+
 @Test func onlyTheChunkThatChangedGetsANewFingerprint() {
     let passages = (0..<200).map { todoPassage($0, "Line \($0) about the allotment and its many vegetables and their care.") }
     var changed = passages
@@ -445,7 +454,9 @@ actor MemoryTodoStore: TodoStore {
     func todo(_ id: String) -> Todo? { rows.first { $0.id == id } }
     func todoDays() -> [TodoDayRecord] { [] }
     func todoChunks(onDay day: String) -> [String: String] { [:] }
-    func beginTodoDay(_ day: String, keeping chunks: Set<String>, stillCurrent: @escaping @Sendable () -> Bool) {}
+    func beginTodoDay(_ day: String, keeping chunks: Set<String>, stillCurrent: @escaping @Sendable () -> Bool) -> TodoDayStart {
+        TodoDayStart(kept: chunks, removed: 0)
+    }
     func storeTodoChunk(_ suggestions: TodoChunkSuggestions, makeID: @escaping @Sendable () -> String,
                         stillCurrent: @escaping @Sendable () -> Bool) -> Int { 0 }
     func finishTodoDay(_ record: TodoDayRecord, stillCurrent: @escaping @Sendable () -> Bool) {}
