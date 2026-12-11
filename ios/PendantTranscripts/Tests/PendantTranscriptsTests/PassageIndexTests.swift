@@ -215,6 +215,25 @@ private func seedPhaseZeroLibrary(_ library: URL) async throws {
 
 /// English and Spanish both match regardless of case and accents (`remove_diacritics 2`), and a name is
 /// matched as consecutive words.
+/// Review round 1, F4 follow-up (Codex r4882596147): neighbouring pairs that only look like a split
+/// name ("Maria" in the first passage but not at its end, "Lopez" in the next but not at its start) rank
+/// above a real split, more of them than the limit and than one page of candidates. The real mention is
+/// still found, and the read is complete.
+@Test func falseSplitCandidatesDoNotHideARealSplitName() async throws {
+    let library = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: library) }
+    let store = try TranscriptStore(directory: library, timeZone: .gmt)
+    let lookalikes = (0..<550).flatMap { _ in ["Maria went home early.", "Then Lopez called."] }
+    try await store.save(transcript("lookalike", at: "2026-11-20T10:00:00Z", lookalikes, every: 2))
+    try await store.save(transcript("real", at: "2026-11-10T10:00:00Z", ["We met synthetic Maria", "Lopez at the harbor."]))
+    for limit in [1, 3] {
+        let found = try await store.mentions(of: "Maria Lopez", limit: limit)
+        #expect(found.mentions.map { $0.passages.map(\.recordingID) } == [["real", "real"]], "limit \(limit)")
+        #expect(found.mentions.first?.passages.map(\.ordinal) == [0, 1])
+        #expect(found.complete)
+    }
+}
+
 @Test func spanishAndEnglishMatchWithoutCaseOrAccents() async throws {
     let library = try temporaryDirectory()
     defer { try? FileManager.default.removeItem(at: library) }
