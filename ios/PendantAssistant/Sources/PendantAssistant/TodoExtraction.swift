@@ -627,11 +627,18 @@ public enum TodoDedupe {
                 return actions.map { singleKey($0, stop: stop, sources: []) }.sorted().joined(separator: "|")
             }
         }
-        return singleKey(words, stop: stop, sources: sources)
+        return singleKey(words, stop: stop, sources: sources, text: text)
     }
 
-    private static func singleKey(_ words: [String], stop: Set<String>, sources: [TodoSource]) -> String {
+    private static func singleKey(_ words: [String], stop: Set<String>, sources: [TodoSource], text: String? = nil) -> String {
         var content = Set(words.filter { !stop.contains($0) && ($0.count > 1 || $0.allSatisfy(\.isNumber)) })
+        // Mark identifiers before sorting loses the distinction between "invoice 12" and "December 12".
+        var numbers = identifiers(in: text ?? words.joined(separator: " "))
+        if numbers.isEmpty {
+            let quoted = Set(sources.flatMap { identifiers(in: $0.quote) })
+            if quoted.count == 1 { numbers = quoted }
+        }
+        content.formUnion(numbers.map { "#" + $0 })
         // A short model title can omit the direction. Keep it in the original key even
         // after deletion clears the quote. An explicit title wins over a broader quote.
         let explicit = actionDirections(words)
@@ -642,6 +649,34 @@ public enum TodoDedupe {
             if directions.count == 1 { content.formUnion(directions) }
         }
         return (content.isEmpty ? Set(words) : content).sorted().joined(separator: " ")
+    }
+
+    /// Keep clock tokens intact so neither half of "3:30" is an identifier.
+    private static func identifiers(in text: String) -> Set<String> {
+        guard text.contains(where: \.isNumber) else { return [] }
+        let words = TodoDueDates.tokens(text)
+        func word(_ i: Int) -> String { words.indices.contains(i) ? words[i] : "" }
+        func month(_ i: Int) -> Bool { TodoDueDates.months[word(i)] != nil }
+        func link(_ i: Int) -> Bool { ["of", "de"].contains(word(i)) }
+        var result: Set<String> = []
+        for (i, number) in words.enumerated() where number.allSatisfy(\.isNumber) {
+            // A repetition count describes the action, not a numbered object.
+            if ["time", "times", "vez", "veces"].contains(word(i + 1)) { continue }
+            if TodoDueDates.dayOfMonth(number) != nil,
+               month(i - 1) || month(i + 1) || (link(i + 1) && month(i + 2)) { continue }
+            if number.count == 4 {
+                let end = link(i - 1) ? i - 2 : i - 1
+                if month(end - 1), TodoDueDates.dayOfMonth(word(end)) != nil { continue }
+                if month(end), TodoDueDates.dayOfMonth(word(end - (link(end - 1) ? 2 : 1))) != nil { continue }
+            }
+            if number.count <= 2, let hour = Int(number), hour < 24 {
+                if word(i - 1) == "at" || (word(i - 2) == "a" && ["la", "las"].contains(word(i - 1))) { continue }
+                if ["am", "pm"].contains(word(i + 1)) ||
+                    (["a", "p"].contains(word(i + 1)) && word(i + 2) == "m") { continue }
+            }
+            result.insert(number)
+        }
+        return result
     }
 
     static let directionalVerbs: [String: Set<String>] = {
@@ -810,8 +845,11 @@ public enum TodoDedupe {
                 first.contains { sameItem(key: String($0), sources: sources, as: String(part), sources: otherSources) }
             }
         }
-        let words = content(key.split(separator: " ").map(String.init))
-        let others = content(otherKey.split(separator: " ").map(String.init))
+        let left = key.split(separator: " "), right = otherKey.split(separator: " ")
+        // Neither a shared object nor identical quote marks can override conflicting identifiers.
+        guard left.filter({ $0.hasPrefix("#") }) == right.filter({ $0.hasPrefix("#") }) else { return false }
+        let words = content(left.filter { !$0.hasPrefix("#") }.map(String.init))
+        let others = content(right.filter { !$0.hasPrefix("#") }.map(String.init))
         // Shared objects and quote marks cannot override opposite actions.
         let firstDirection = words.intersection(directions)
         let secondDirection = others.intersection(directions)
