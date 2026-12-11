@@ -11,6 +11,8 @@ struct PendantKeeperApp: App {
                 .environment(delegate.engine)
                 .environment(delegate.automation)
                 .environment(delegate.pendantLink)
+                .environment(delegate.navigation)
+                .environment(delegate.ask)
         }
     }
 }
@@ -19,6 +21,7 @@ private struct KeeperRootView: View {
     let delegate: KeeperAppDelegate
     @Environment(SyncEngine.self) private var engine
     @Environment(KeeperAutomation.self) private var automation
+    @Environment(KeeperNavigation.self) private var navigation
     @Environment(\.scenePhase) private var scenePhase
 
     private var libraryWorkActive: Bool {
@@ -30,15 +33,13 @@ private struct KeeperRootView: View {
     }
 
     var body: some View {
-        TabView {
-            KeeperLibraryTab(section: .today)
-                .tabItem { Label("Today", systemImage: "calendar") }
-            KeeperLibraryTab(section: .recordings)
-                .tabItem { Label("Recordings", systemImage: "waveform") }
-            SyncTab()
-                .tabItem { Label("Sync", systemImage: "arrow.triangle.2.circlepath") }
-            ArchiveTab()
-                .tabItem { Label("Archive", systemImage: "archivebox") }
+        // Today · Ask · Recordings · Pendant (parity plan §4, an owner decision [A]: see `KeeperTab`).
+        TabView(selection: Binding(get: { navigation.tab }, set: { navigation.tab = $0 })) {
+            ForEach(KeeperTab.allCases, id: \.self) { tab in
+                tabContent(tab)
+                    .tabItem { Label(tab.title, systemImage: tab.systemImage) }
+                    .tag(tab)
+            }
         }
         .onAppear {
             let active = scenePhase == .active
@@ -79,6 +80,15 @@ private struct KeeperRootView: View {
             }
         }
     }
+
+    @ViewBuilder private func tabContent(_ tab: KeeperTab) -> some View {
+        switch tab {
+        case .today: KeeperLibraryTab(section: .today)
+        case .ask: AskTab()
+        case .recordings: KeeperLibraryTab(section: .recordings)
+        case .pendant: PendantTab()
+        }
+    }
 }
 
 @MainActor
@@ -94,6 +104,9 @@ final class KeeperAppDelegate: NSObject, UIApplicationDelegate {
                                       radio: radio, services: services)
     /// The Pendant card's battery and signal, read on the radio's open link.
     var pendantLink: PendantLinkStatus { radio.link }
+    let navigation = KeeperNavigation()
+    /// Ask (phase 3b-2), built once, the first time a screen needs it; nothing is opened at launch.
+    let ask = KeeperAskService()
 
     private var shouldKeepAwake: Bool {
         engineKeepAwake || libraryKeepAwake

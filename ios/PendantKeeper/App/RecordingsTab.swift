@@ -178,6 +178,8 @@ struct KeeperLibraryTab: View {
     private enum Destination: Hashable {
         case search
         case passage(recordingID: String, offset: TimeInterval)
+        /// Today's Starred list (phase 3b-2).
+        case starred
     }
 
     let section: Section
@@ -210,14 +212,9 @@ struct KeeperLibraryTab: View {
                                 transcriptsUnavailable
                             }
                         case let .passage(id, offset):
-                            if let recording = media.recording(id: id) {
-                                KeeperRecordingDetail(recording: recording, index: media.index,
-                                                      transcripts: media.transcripts, initialOffset: offset)
-                            } else if !media.hasIndexed && automation.problem == nil {
-                                ProgressView("Loading recordings")
-                            } else {
-                                ContentUnavailableView("Recording Unavailable", systemImage: "waveform")
-                            }
+                            KeeperPassageDestination(recordingID: id, offset: offset)
+                        case .starred:
+                            StarredPassagesView(privacyRevision: aiState.privacyRevision, onSelect: openPassage)
                         }
                     }
             } else if engine.ioFaulted && !engine.recoveringArchive {
@@ -311,6 +308,10 @@ struct KeeperLibraryTab: View {
                     // A day listed only for its AI notes shows just them (`TodayListing.content`).
                     AINotesSection(day: day)
                 })
+                // Ask with recent chats, and the Starred list (phase 3b-2).
+                .safeAreaInset(edge: .top, spacing: 0) {
+                    TodayAskEntry(privacyRevision: aiState.privacyRevision) { path.append(Destination.starred) }
+                }
             } else {
                 transcriptsUnavailable
             }
@@ -332,7 +333,7 @@ struct KeeperLibraryTab: View {
 
     private var transcriptsUnavailable: some View {
         ContentUnavailableView("Transcripts Unavailable", systemImage: "exclamationmark.circle",
-                               description: Text(automation.problem ?? "Open Archive to retry."))
+                               description: Text(automation.problem ?? "Open Pendant › Archive to retry."))
     }
 
     /// Today's pull: the same `syncNow` as the Sync tab's button, under that button's guards (`TodayPullToSync`).
@@ -360,6 +361,25 @@ struct KeeperLibraryTab: View {
     }
 }
 
+/// A recording opened at a passage: `Destination.passage(recordingID:offset:)` on Today, Search, the Starred list
+/// and Ask's citations, all through the same recording view and player.
+struct KeeperPassageDestination: View {
+    let recordingID: String
+    let offset: TimeInterval
+    @Environment(KeeperAutomation.self) private var automation
+
+    var body: some View {
+        if let media = automation.media, let recording = media.recording(id: recordingID) {
+            KeeperRecordingDetail(recording: recording, index: media.index,
+                                  transcripts: media.transcripts, initialOffset: offset)
+        } else if automation.media.map({ !$0.hasIndexed }) ?? true, automation.problem == nil {
+            ProgressView("Loading recordings")
+        } else {
+            ContentUnavailableView("Recording Unavailable", systemImage: "waveform")
+        }
+    }
+}
+
 private struct KeeperRecordingDetail: View {
     let recording: Recording
     let index: RecordingIndex
@@ -375,6 +395,9 @@ private struct KeeperRecordingDetail: View {
                 } else {
                     Label(automation.problem ?? "Transcripts unavailable", systemImage: "exclamationmark.triangle")
                 }
+            }
+            if transcripts != nil {
+                RecordingStarsSection(recordingID: recording.id, seek: seek)
             }
             PrivateMarkSection(subject: .recording(recording.id, range: recording.archiveRange))
             // Transcript export is off in this release (`KeeperFeatures.transcriptExport`).
