@@ -60,7 +60,7 @@ struct KeeperTodos: Sendable {
         await TodoChargeRun.perform(afterTranscription: transcription, deadline: deadline, store: store, retries: retries,
                                     todosOutOfDate: { try await generator().needsWork() },
                                     run: { progress in
-            let running = generator(progress)
+            let running = generator() // PROBE (review round 1, C10): the step's progress dropped.
             return try await withTranscriptionDeadline(deadline) { try await running.run(until: deadline) }
         }, request: requestCharging)
     }
