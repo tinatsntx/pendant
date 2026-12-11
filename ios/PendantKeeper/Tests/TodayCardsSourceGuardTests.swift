@@ -85,6 +85,17 @@ final class TodayCardsSourceGuardTests: XCTestCase {
         XCTAssertFalse(loader.contains("ensurePrivacyIndex"))
     }
 
+    /// Review round 2 (S1): a read whose caller was cancelled during the shared refresh (Today left the
+    /// foreground) stops right after it, before the cache is opened or the day read.
+    func testACancelledReadStopsBeforeOpeningTheCache() throws {
+        let views = try cardViews
+        let load = section(views, from: "            let cards = await reader()\n", to: "            return Read(source: read.source,")
+        let check = "guard !Task.isCancelled else { return Read(source: .loading, privacyKnown: false, writes: started) }"
+        XCTAssertTrue(load.contains(check), "no cancellation check after the host's refresh")
+        guard let checked = load.range(of: check), let read = load.range(of: "await Self.read(cards, day: day)") else { return }
+        XCTAssertLessThan(checked.lowerBound, read.lowerBound)
+    }
+
     /// B7 and B8: topic rows are told apart by position, so a repeated topic is two rows; VoiceOver reads a
     /// card's summary and status as its value.
     func testCardRowsHaveStableIDsAndReadTheirNotes() throws {
