@@ -85,7 +85,7 @@ private struct World {
 
     func save(_ number: UInt32, on day: String, _ texts: [String]) async throws {
         let (transcript, revision) = onePage(number, on: day, texts)
-        try await store.save(transcript, sourceRevision: revision)
+        try await store.save(transcript, sourceRevision: revision, wallClockAt: nil)
     }
 
     /// The archive's page clock, each page spanning five minutes from noon of its day.
@@ -120,7 +120,8 @@ private func allText(_ result: RetrievalResult) -> String { String(describing: r
     let older = Transcript(recordingID: page(10), recordingStart: noonOn("2026-11-28"),
                            segments: [TranscriptSegment(startOffset: 0, endOffset: 8, text: "Synthetic harbor plans by the hidden cove.")],
                            engine: .speechAnalyzer, localeIdentifier: "en_US")
-    try await world.store.save(older, sourceRevision: RecordingRevision(start: noonOn("2026-11-28"), duration: 900, revision: "10:12:3"))
+    try await world.store.save(older, sourceRevision: RecordingRevision(start: noonOn("2026-11-28"), duration: 900, revision: "10:12:3"),
+                               wallClockAt: nil)
     try world.library.setPrivate(true, range: pageRange(12))
 
     let newer = Transcript(recordingID: page(10), recordingStart: noonOn("2026-11-28"),
@@ -129,7 +130,8 @@ private func allText(_ result: RetrievalResult) -> String { String(describing: r
     await world.store.setCheckpoint { if $0 == "save.index.commit" { throw CocoaError(.fileWriteOutOfSpace) } }
     await #expect(throws: CocoaError.self) {
         try await world.store.save(newer, sourceRevision: RecordingRevision(start: noonOn("2026-11-28"), duration: 300,
-                                                                            revision: "10:10:1"))
+                                                                            revision: "10:10:1"),
+                                       wallClockAt: nil)
     }
     await world.store.setCheckpoint { _ in }
     await world.store.setFreeSpace { 1_024 }
@@ -192,7 +194,7 @@ private func allText(_ result: RetrievalResult) -> String { String(describing: r
     try await world.save(82, on: "2026-11-29", ["Synthetic Ana Ruiz brought the garnet ledger."])
     let today = try await world.retriever().retrieve(RetrievalRequest(question: "garnet ledger", scope: .today, contextRadius: 0))
     #expect(today.passages.map(\.recordingID) == [page(80)])
-    let month = try await world.retriever().retrieve(RetrievalRequest(question: "garnet ledger", scope: .last30, contextRadius: 0))
+    let month = try await world.retriever().retrieve(RetrievalRequest(question: "garnet ledger", scope: .last30Days, contextRadius: 0))
     #expect(Set(month.passages.map(\.recordingID)) == [page(80), page(82)])
     let all = try await world.retriever().retrieve(RetrievalRequest(question: "garnet ledger", contextRadius: 0))
     #expect(Set(all.passages.map(\.recordingID)) == [page(80), page(81), page(82)])
