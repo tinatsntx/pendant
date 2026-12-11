@@ -187,6 +187,8 @@ struct KeeperLibraryTab: View {
     @State private var path = NavigationPath()
     @State private var aiState = KeeperAIState.shared
     @State private var handoff: HandoffRequest?
+    /// What Today says about its last pull (`TodayPullTracker`).
+    @State private var pull = TodayPullTracker()
 
     init(section: Section) { self.section = section }
 
@@ -266,6 +268,15 @@ struct KeeperLibraryTab: View {
             // share one state, so only Today's tab reloads it, once per resume.
             if phase == .active, section == .today { aiState.reload() }
         }
+        .onChange(of: engine.phase) { old, new in
+            guard section == .today else { return }
+            // `message` is the attempt's own outcome; the idle hint that follows it may already be maintenance's.
+            pull.phaseChanged(wasIdle: old == .idle, isIdle: new == .idle, message: engine.message)
+        }
+        .onChange(of: engine.syncWaitsForExport) { _, waiting in
+            guard section == .today, !waiting else { return }
+            pull.exportWaitEnded(idle: engine.phase == .idle, journalProblem: engine.journalProblem, message: engine.message)
+        }
         // Transcript export is off in this release: no hand-off can be presented, and the sheet would
         // only say so (`KeeperFeatures.transcriptExport`).
         .environment(\.presentHandoff, presentHandoff)
@@ -289,7 +300,8 @@ struct KeeperLibraryTab: View {
         case .today:
             if let store = media.transcripts {
                 TodayView(store: store, onSelectPassage: openPassage, extraDays: { await KeeperAIState.noteDays($0) },
-                          extrasRevision: aiState.revision, listedDayAccessory: { listed in
+                          extrasRevision: aiState.revision, pullToSync: pullToSync, syncStatus: todaySyncStatus,
+                          openDay: { path.append($0) }, listedDayAccessory: { listed in
                     KeeperDayAccessory(listed: listed)
                 }, notesOnlyDay: { day in
                     // A day listed only for its AI notes shows just them (`TodayListing.content`).
@@ -317,6 +329,25 @@ struct KeeperLibraryTab: View {
     private var transcriptsUnavailable: some View {
         ContentUnavailableView("Transcripts Unavailable", systemImage: "exclamationmark.circle",
                                description: Text(automation.problem ?? "Open Archive to retry."))
+    }
+
+    /// Today's pull: the same `syncNow` as the Sync tab's button, under that button's guards (`TodayPullToSync`).
+    private func pullToSync() async {
+        switch TodayPullToSync.decide(idle: engine.phase == .idle, canSync: engine.canSync) {
+        case .start:
+            // What `syncNow` reports it did, not engine state read afterwards.
+            pull.afterSyncNow(engine.syncNow())
+        case .busy:
+            pull.joinedRunningSync()
+        case .unavailable:
+            pull.couldNotStart(engine.libraryProblem ?? TodayPullToSync.unavailableNote)
+        }
+    }
+
+    /// The running sync's status while one runs, else the last pull's note (`TodayPullTracker.status`).
+    private var todaySyncStatus: String? {
+        pull.status(idle: engine.phase == .idle, choosing: engine.phase == .choosing, canSync: engine.canSync,
+                    exportWaiting: engine.syncWaitsForExport, engineStatus: engine.syncStatusMessage)
     }
 
     private func openPassage(_ id: String, _ offset: TimeInterval) {
