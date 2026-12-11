@@ -195,3 +195,62 @@ func shownText(_ page: TodayCardFeed.Page) -> String {
     #expect(after.passages.contains { $0.recordingID == cardsID(10) && $0.offset == 60 })
     #expect(await todayPage(world, cardsDay1).passages == .folded)
 }
+
+// MARK: Review round 1 of PR #56
+
+/// B3: a marks file that cannot be read makes every card read as Private, but that is not a decision: the read
+/// reports the marks could not judge (the rule the charge run uses, `ConversationPrivacy.isUnknown`), whether or
+/// not the host adds a check of its own, so Today says "can't be read" and reads again.
+@Test func todaysLoaderReportsAnUnreadableMarksFile() async throws {
+    let world = try makeCardsWorld()
+    defer { try? FileManager.default.removeItem(at: world.root) }
+    try await seedCardsLibrary(world.store)
+    let (library, marks) = storedMarks(world)
+    #expect(try await world.generator(marks: marks).run(until: .distantFuture) == .finished)
+    try FileManager.default.createDirectory(at: library.directory, withIntermediateDirectories: true)
+    try Data("not the marks file".utf8).write(to: library.directory.appending(path: "private-marks.json"))
+    #expect(throws: (any Error).self) { try library.loadPrivateMarks() }
+
+    let reader = world.reader(marks: marks)
+    for loader in [TodayCardsLoader(reader: { reader }),
+                   TodayCardsLoader(reader: { reader }, privacyKnown: { await marks.unavailable() == nil })] {
+        let read = await loader.load(cardsDay1)
+        #expect(!read.privacyKnown)
+        let page = TodayCardFeed.page(read.source, privacy: .unknown)
+        #expect(page.rows.count == 3)
+        #expect(page.rows.allSatisfy { !$0.isPrivate && $0.status == TodayCardFeed.unknownStatus })
+        #expect(shownText(page).isEmpty)
+    }
+}
+
+/// B4: a read that fails after the cache opened (here: another connection holds the file's lock past the
+/// timeout) is a cache Today cannot read now, not cards without notes: Today falls back to its content from
+/// before cards.
+@Test func todayFallsBackWhenACacheReadFailsAfterItOpened() async throws {
+    let world = try makeCardsWorld()
+    defer { try? FileManager.default.removeItem(at: world.root) }
+    try await seedCardsLibrary(world.store)
+    #expect(try await world.generator().run(until: .distantFuture) == .finished)
+    #expect(try await world.cache.day(cardsDay1) != nil)  // the cache's connection is open
+    let holder = try SQLiteDatabase(url: world.cache.url, create: false)
+    try holder.execute("BEGIN EXCLUSIVE")
+    defer { try? holder.execute("ROLLBACK") }
+    let source = await TodayCardsLoader.source(world.reader(), day: cardsDay1)
+    #expect(source == .unavailable)
+}
+
+/// B9c: a cache file that is not a database at all is one the next charge run rebuilds: Today shows the
+/// conversations without notes, and the passages, and no text.
+@Test func todayShowsCardsWithoutNotesOverADamagedCache() async throws {
+    let world = try makeCardsWorld()
+    defer { try? FileManager.default.removeItem(at: world.root) }
+    try await seedCardsLibrary(world.store)
+    #expect(try await world.generator().run(until: .distantFuture) == .finished)
+    try Data(repeating: 0x5A, count: 8_192).write(to: world.cache.url)
+    let reader = ConversationCardReader(store: world.store, cache: ConversationCache(support: world.support), marks: TestMarks())
+    let page = TodayCardFeed.page(await TodayCardsLoader.source(reader, day: cardsDay1), privacy: .current)
+    #expect(page.rows.count == 3)
+    #expect(page.rows.allSatisfy { $0.title == nil && $0.status == TodayCardFeed.notWrittenStatus })
+    #expect(shownText(page).isEmpty)
+    #expect(page.passages == .listed && page.notice == TodayCardFeed.notReadyNotice)
+}

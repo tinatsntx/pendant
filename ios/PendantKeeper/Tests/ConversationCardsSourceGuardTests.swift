@@ -92,11 +92,12 @@ final class ConversationCardsSourceGuardTests: XCTestCase {
         XCTAssertTrue(loader.contains("let marks = privacy.marks"))
         XCTAssertTrue(loader.contains("ConversationCardReader(store: store, cache: ConversationCache(support: support), marks: marks)"))
         XCTAssertTrue(loader.contains("return .unavailable"))
-        // Review of PR #56: a stale privacy index is brought up to date before each read, and a read the marks
-        // still cannot judge is reported as such.
-        XCTAssertLessThan(offset(of: "if await marks.unavailable() != nil { await KeeperMedia.ensurePrivacyIndex() }", in: loader),
+        // Review of PR #56: a stale privacy index is brought up to date before each read, through one refresh
+        // shared by every day page (round 1, B6). Whether the marks could judge is reported by the read itself
+        // (`cardsAndCacheState`, round 1, B3), not by a weaker check of Keeper's own.
+        XCTAssertLessThan(offset(of: "if await marks.unavailable() != nil { await todayPrivacyRefresh.run() }", in: loader),
                           offset(of: "return ConversationCardReader(", in: loader))
-        XCTAssertTrue(loader.contains("privacyKnown: { await marks.unavailable() == nil }"))
+        XCTAssertFalse(loader.contains("privacyKnown:"))
         XCTAssertFalse(loader.contains("requestCharging"))
         XCTAssertFalse(loader.contains("ConversationGenerator"))
 

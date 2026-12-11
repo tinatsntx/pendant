@@ -75,10 +75,17 @@ final class TodayCardFeedTests: XCTestCase {
     }
 
     /// Notes picked from the transcript say so plainly; the model's say who wrote them.
+    /// Review round 1 of PR #56 (B5): extractive notes say only where they came from. A phone with the model
+    /// gets them too when the model's answer could not be used, so they must not say no model was available.
+    func testExtractiveNotesSayOnlyWhereTheyCameFrom() {
+        XCTAssertEqual(TodayCardFeed.extractiveStatus, "Picked from the transcript.")
+        XCTAssertFalse(TodayCardFeed.extractiveStatus.contains("model"))
+    }
+
     func testExtractiveNotesAreMarkedPlainly() {
         let rows = TodayCardFeed.page(.cards([card(0, written("A", byModel: false)), card(1, written("B"))]), privacy: .current).rows
         XCTAssertEqual(rows.map(\.status), [TodayCardFeed.extractiveStatus, TodayCardFeed.modelStatus])
-        XCTAssertTrue(TodayCardFeed.extractiveStatus.contains("No on-device model"))
+        XCTAssertNotEqual(TodayCardFeed.extractiveStatus, TodayCardFeed.modelStatus)
     }
 
     /// Cards not written yet show their time and duration, play from their start, and leave the day's
