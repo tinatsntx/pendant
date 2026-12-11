@@ -65,8 +65,10 @@ final class TodayCardFeedTests: XCTestCase {
                 XCTAssertNil(row.playsFrom, "\(privacy)")
                 XCTAssertFalse(row.duration.isEmpty)
             }
-            XCTAssertEqual(page.rows.dropLast().map(\.status), Array(repeating: status, count: 3))
-            XCTAssertEqual(page.rows.last?.status, TodayCardFeed.privateStatus)
+            // Every card, the one read as Private included: marks that cannot judge read every card as Private,
+            // so none is labelled Private until the marks are read again (review of PR #56).
+            XCTAssertEqual(page.rows.map(\.status), Array(repeating: status, count: 4))
+            XCTAssertEqual(page.rows.map(\.isPrivate), Array(repeating: false, count: 4))
             // The passages stay listed while the cards cannot be trusted.
             XCTAssertEqual(page.passages, .listed)
         }

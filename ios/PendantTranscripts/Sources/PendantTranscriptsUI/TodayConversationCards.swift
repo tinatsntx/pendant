@@ -7,19 +7,36 @@ import SwiftUI
 /// Reads a day's conversation cards for Today (Phase 2b). Reading writes nothing and generates nothing: the
 /// charge run writes the cards.
 public struct TodayCardsLoader: Sendable {
-    let load: @Sendable (String) async -> TodayCardFeed.Source
+    /// One read: the cards, and whether the Private marks could judge them. While they cannot (a stale privacy
+    /// index with a day marked), every card reads as Private; Today shows time and duration only, says the
+    /// marks can't be read, and reads again.
+    struct Read: Equatable, Sendable {
+        let source: TodayCardFeed.Source
+        let privacyKnown: Bool
+    }
 
-    init(_ load: @escaping @Sendable (String) async -> TodayCardFeed.Source) { self.load = load }
+    let load: @Sendable (String) async -> Read
+
+    init(_ load: @escaping @Sendable (String) async -> Read) { self.load = load }
 
     /// Cards through the read API, which splits the day again and judges privacy on every read. `reader` is
-    /// called for each read, so a host can open the cache afresh each time.
-    public init(reader: @escaping @Sendable () -> ConversationCardReader) {
-        self.init { await Self.source(reader(), day: $0) }
+    /// called for each read, so a host can open the cache afresh and bring its privacy index up to date
+    /// first. `privacyKnown` says whether the host's marks can judge now; it is asked once `reader` has returned
+    /// and again after the read, and the read counts as judged only if both say yes.
+    public init(reader: @escaping @Sendable () async -> ConversationCardReader,
+                privacyKnown: @escaping @Sendable () async -> Bool = { true }) {
+        self.init { day in
+            let cards = await reader()
+            let before = await privacyKnown()
+            let source = await Self.source(cards, day: day)
+            let after = await privacyKnown()
+            return Read(source: source, privacyKnown: before && after)
+        }
     }
 
     /// For a host that cannot read cards now (its Private marks are not set up): Today shows its content
     /// from before cards.
-    public static let unavailable = TodayCardsLoader { _ in .unavailable }
+    public static let unavailable = TodayCardsLoader({ _ in Read(source: .unavailable, privacyKnown: true) })
 
     /// `.unavailable` when the day cannot be read now, or when the cache file exists but cannot be opened (a
     /// locked iPhone). A day with no cache yet reads as cards without notes.

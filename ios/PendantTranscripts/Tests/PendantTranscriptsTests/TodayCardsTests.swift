@@ -122,6 +122,30 @@ func shownText(_ page: TodayCardFeed.Page) -> String {
     }
 }
 
+/// Review of PR #56: while the marks cannot judge (here: a day marked and the privacy index never published),
+/// the loader says so, so Today shows "can't be read" with time and duration only, and reads again, instead
+/// of labelling every card Private. Once the marks can judge, the same loader reads them as judged.
+@Test func todaysLoaderReportsMarksThatCannotJudge() async throws {
+    let world = try makeCardsWorld()
+    defer { try? FileManager.default.removeItem(at: world.root) }
+    try await seedCardsLibrary(world.store)
+    #expect(try await world.generator().run(until: .distantFuture) == .finished)
+    let (library, marks) = storedMarks(world)
+    let reader = world.reader(marks: marks)
+    let loader = TodayCardsLoader(reader: { reader }, privacyKnown: { await marks.unavailable() == nil })
+    let judged = await loader.load(cardsDay1)
+    #expect(judged.privacyKnown)
+    #expect(TodayCardFeed.page(judged.source, privacy: .current).rows.allSatisfy { $0.title != nil })
+
+    try library.setPrivate(true, day: "2026-11-15", timeZone: .gmt)
+    let unjudged = await loader.load(cardsDay1)
+    #expect(!unjudged.privacyKnown)
+    let page = TodayCardFeed.page(unjudged.source, privacy: .unknown)
+    #expect(page.rows.count == 3)
+    #expect(page.rows.allSatisfy { !$0.isPrivate && $0.title == nil && $0.status == TodayCardFeed.unknownStatus })
+    #expect(shownText(page).isEmpty)
+}
+
 /// A cache that exists but cannot be opened now (here: no permission, as a locked iPhone denies it) gives no
 /// cards at all: Today keeps its content from before cards. No card text is shown.
 @Test func todayFallsBackWhenTheCacheCannotBeOpened() async throws {

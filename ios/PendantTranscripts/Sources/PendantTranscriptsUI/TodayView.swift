@@ -398,12 +398,17 @@ public struct DailySummaryView<Accessory: View>: View {
     @State private var cardSource = TodayCardFeed.Source.loading
     /// `cards.privacyRevision` when `cardSource` was read.
     @State private var cardsReadUnder: Int?
+    /// Whether the marks could judge `cardSource` when it was read (`TodayCardsLoader.Read.privacyKnown`).
+    @State private var cardsPrivacyKnown = false
+    /// Counts card reads started; only the latest one started may show its result, so a slow read never
+    /// replaces a newer one.
+    @State private var cardReads = 0
     @Environment(\.scenePhase) private var scenePhase
 
     private var cardPage: TodayCardFeed.Page? {
         guard let cards else { return nil }
         let privacy: TodayCardFeed.Privacy
-        if !cards.privacyReadable { privacy = .unknown }
+        if !cards.privacyReadable || !cardsPrivacyKnown { privacy = .unknown }
         else { privacy = cardsReadUnder == cards.privacyRevision ? .current : .changing }
         return TodayCardFeed.page(cardSource, privacy: privacy)
     }
@@ -460,24 +465,18 @@ public struct DailySummaryView<Accessory: View>: View {
         .task(id: CardReload(day: day, revision: cards?.privacyRevision, active: scenePhase == .active)) {
             guard let loader = cards?.loader, let revision = cards?.privacyRevision else { return }
             for await _ in await store.updates() {
-                let source = await loader.load(day)
-                if Task.isCancelled { return }
-                cardSource = source
-                cardsReadUnder = revision
+                await readCards(loader, under: revision)
             }
         }
-        // While the charge run may still be writing this day's cards, look again every 30 seconds (reading only).
-        .task(id: CardPoll(day: day, revision: cards?.privacyRevision, waiting: cardPage.map { $0.notice != nil } ?? false,
-                           active: scenePhase == .active)) {
+        // While the charge run may still be writing this day's cards, or the marks could not judge them, look
+        // again every 30 seconds (reading only).
+        .task(id: CardPoll(day: day, revision: cards?.privacyRevision, waiting: cardsWaiting, active: scenePhase == .active)) {
             guard let loader = cards?.loader, let revision = cards?.privacyRevision, scenePhase == .active,
-                  cardPage?.notice != nil else { return }
+                  cardsWaiting else { return }
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(30))
                 guard !Task.isCancelled else { return }
-                let source = await loader.load(day)
-                if Task.isCancelled { return }
-                cardSource = source
-                cardsReadUnder = revision
+                await readCards(loader, under: revision)
             }
         }
         .task(id: day) {
@@ -510,6 +509,24 @@ extension DailySummaryView {
         var copy = self
         copy.showsNavigationTitle = false
         return copy
+    }
+
+    /// Whether to read the cards again soon: some have no notes yet, or the marks could not judge them.
+    private var cardsWaiting: Bool {
+        guard let cards, let page = cardPage else { return false }
+        return page.notice != nil || (cards.privacyReadable && !cardsPrivacyKnown && cardsReadUnder != nil)
+    }
+
+    /// Reads the cards and shows them, unless a newer read started meanwhile (by the poll or a transcript
+    /// change) or the task was cancelled.
+    private func readCards(_ loader: TodayCardsLoader, under revision: Int) async {
+        cardReads += 1
+        let started = cardReads
+        let read = await loader.load(day)
+        guard !Task.isCancelled, started == cardReads else { return }
+        cardSource = read.source
+        cardsPrivacyKnown = read.privacyKnown
+        cardsReadUnder = revision
     }
 
     /// For Today's day pager: the host's conversation cards, if any.

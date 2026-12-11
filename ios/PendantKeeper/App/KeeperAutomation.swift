@@ -134,9 +134,13 @@ final class KeeperAutomation {
         let marks = privacy.marks
         // A cache of its own for each read, so a cache the charging run rebuilt is never read through an old
         // connection.
+        // As the removal below: with a day marked and the privacy index stale (just after unlocking), the marks
+        // judge every recording Private, so bring the index up to date first. If it still is not, Today says the
+        // marks can't be read (time and duration only) and reads again, rather than labelling the cards Private.
         return TodayCardsLoader(reader: {
-            ConversationCardReader(store: store, cache: ConversationCache(support: support), marks: marks)
-        })
+            if await marks.unavailable() != nil { await KeeperMedia.ensurePrivacyIndex() }
+            return ConversationCardReader(store: store, cache: ConversationCache(support: support), marks: marks)
+        }, privacyKnown: { await marks.unavailable() == nil })
     }
 
     /// Phase 2a: right after the owner marks a day or a recording Private, removes every conversation card

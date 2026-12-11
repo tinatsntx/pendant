@@ -151,9 +151,11 @@ public enum TodayCardFeed {
                 status: status, isPrivate: isPrivate, playsFrom: nil)
         }
         switch (privacy, card.notes) {
-        case (_, .private): return timeOnly(privateStatus, private: true)
+        // While the marks are changing or cannot judge, no card is labelled Private either: marks that cannot judge
+        // read every recording as Private (review of PR #56), so the label would be wrong for most of them.
         case (.changing, _): return timeOnly(changingStatus, private: false)
         case (.unknown, _): return timeOnly(unknownStatus, private: false)
+        case (_, .private): return timeOnly(privateStatus, private: true)
         case (.current, .written(let title, let summary, let topics, let byModel)):
             return Row(id: card.id, start: card.start, end: card.end, duration: duration, title: title, summary: summary,
                        topics: topics, status: byModel ? modelStatus : extractiveStatus, isPrivate: false,

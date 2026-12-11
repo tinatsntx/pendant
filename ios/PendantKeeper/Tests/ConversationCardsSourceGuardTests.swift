@@ -92,6 +92,11 @@ final class ConversationCardsSourceGuardTests: XCTestCase {
         XCTAssertTrue(loader.contains("let marks = privacy.marks"))
         XCTAssertTrue(loader.contains("ConversationCardReader(store: store, cache: ConversationCache(support: support), marks: marks)"))
         XCTAssertTrue(loader.contains("return .unavailable"))
+        // Review of PR #56: a stale privacy index is brought up to date before each read, and a read the marks
+        // still cannot judge is reported as such.
+        XCTAssertLessThan(offset(of: "if await marks.unavailable() != nil { await KeeperMedia.ensurePrivacyIndex() }", in: loader),
+                          offset(of: "return ConversationCardReader(", in: loader))
+        XCTAssertTrue(loader.contains("privacyKnown: { await marks.unavailable() == nil }"))
         XCTAssertFalse(loader.contains("requestCharging"))
         XCTAssertFalse(loader.contains("ConversationGenerator"))
 
@@ -112,5 +117,23 @@ final class ConversationCardsSourceGuardTests: XCTestCase {
         XCTAssertLessThan(bump, offset(of: "lastMarkChange = Task {", in: change))
         let apply = section(handoff, from: "private func apply(_ loaded: Loaded, written: Int)", to: "\n    }\n")
         XCTAssertTrue(apply.contains("privacyRevision += 1"))
+    }
+
+    /// Review of PR #56: Today's two card reads (on a transcript change and the 30-second poll) both go through
+    /// one function that shows a result only if no newer read started meanwhile.
+    func testTodayShowsOnlyTheLatestCardRead() throws {
+        let ios = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        let today = try String(contentsOf: ios.appendingPathComponent("PendantTranscripts/Sources/PendantTranscriptsUI/TodayView.swift"),
+                               encoding: .utf8).replacingOccurrences(of: "\r\n", with: "\n")
+        let read = section(today, from: "private func readCards(_ loader: TodayCardsLoader, under revision: Int) async {", to: "\n    }\n")
+        let started = offset(of: "let started = cardReads", in: read)
+        XCTAssertGreaterThan(started, offset(of: "cardReads += 1", in: read))
+        let guarded = offset(of: "guard !Task.isCancelled, started == cardReads else { return }", in: read)
+        XCTAssertGreaterThan(guarded, offset(of: "let read = await loader.load(day)", in: read))
+        XCTAssertLessThan(guarded, offset(of: "cardSource = read.source", in: read))
+        XCTAssertEqual(occurrences(of: "cardSource = ", in: today), 2, "declared once and set only by readCards")
+        XCTAssertEqual(occurrences(of: "cardSource = read.source", in: today), 1)
+        XCTAssertEqual(occurrences(of: "await readCards(loader, under: revision)", in: today), 2)
+        XCTAssertEqual(occurrences(of: "loader.load(", in: today), 1)
     }
 }
