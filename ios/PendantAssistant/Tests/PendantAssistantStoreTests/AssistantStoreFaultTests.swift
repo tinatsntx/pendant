@@ -255,6 +255,13 @@ func expectRecovered(_ operation: StoreOperation, _ support: URL, before: StoreS
     }
     await relaunched.close()
     try expectOnlyStoreFiles(support, keeping: operation.keptBytes, label)
+    // The relaunched file is whole at the current version, with every table: a fault in the middle of an upgrade
+    // left nothing half-made for the next open to trip over.
+    #expect(try tableNames(support) == AssistantStore.requiredTables[AssistantStore.schemaVersion], "\(label): tables")
+    let db = try StoreDatabase(url: storeFile(support), create: false)
+    var version: Int64 = -1
+    try db.query("PRAGMA user_version") { version = $0.integer(0) }
+    #expect(version == Int64(AssistantStore.schemaVersion), "\(label): user_version \(version)")
 }
 
 /// One case: seed, run with the fault at checkpoint `target` (none: record the steps), check the store while
@@ -327,7 +334,10 @@ func everyAskStoreWriteStepSurvivesAFullDiskAndAKill(_ operation: StoreOperation
     for operation in StoreOperation.allCases {
         steps[operation] = try await runStoreFaultCase(operation, target: nil, fault: .fullDisk).steps
     }
-    let start = ["assistant.create", "assistant.migrate.1.commit", "assistant.migrate.2.commit", "assistant.question.commit"]
+    // The version 2 upgrade has a step between its tables (review of the Mac verify, T12): a fault there, inside
+    // its one transaction, must leave the version 1 file whole, so the upgrade runs again cleanly on the next open.
+    let start = ["assistant.create", "assistant.migrate.1.commit", "assistant.migrate.2.tables", "assistant.migrate.2.commit",
+                 "assistant.question.commit"]
     #expect(steps[.firstQuestion] == ["assistant.directory.create"] + start)
     #expect(steps[.followUp] == ["assistant.question.commit"])
     #expect(steps[.answer] == ["assistant.answer.commit"])
@@ -341,7 +351,7 @@ func everyAskStoreWriteStepSurvivesAFullDiskAndAKill(_ operation: StoreOperation
     #expect(steps[.setAsideDamaged] == ["assistant.setAside.journal", "assistant.setAside"] + start)
     #expect(steps[.setAsideNewer] == ["assistant.setAside"] + start)
     // Phase 4a-1: the upgrade of a version 1 file is one transaction of its own, then the first to-do.
-    #expect(steps[.migrateFromV1] == ["assistant.migrate.2.commit", "assistant.todo.add.commit"])
+    #expect(steps[.migrateFromV1] == ["assistant.migrate.2.tables", "assistant.migrate.2.commit", "assistant.todo.add.commit"])
     #expect(steps[.todoBeginDay] == ["assistant.todo.day.begin.commit"])
     #expect(steps[.todoChunk] == ["assistant.todo.chunk.commit"])
     #expect(steps[.todoChunkAgain] == ["assistant.todo.chunk.commit"])
