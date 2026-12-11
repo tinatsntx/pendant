@@ -156,7 +156,7 @@ public actor AssistantStore: AskHistoryStore {
                                state: try decode(AskAnswerState.self, 3), notices: try decode([AskNotice].self, 4),
                                destination: try row.optionalText(5).map { try Self.decoder.decode(AskDestination.self, from: Data($0.utf8)) },
                                sources: Set(try decode([String].self, 6)),
-                               provenance: try decode([String: AskSourceProvenance].self, 9),
+                               provenance: try decode([String: [AskSourceProvenance]].self, 9),
                                results: try decode([AskSearchResult].self, 7),
                                answered: Date(timeIntervalSinceReferenceDate: row.real(8)))
         }

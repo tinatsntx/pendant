@@ -230,15 +230,17 @@ public struct AskAnswer: Sendable, Equatable, Codable {
     /// answers it was given. A follow-up leaves this answer's text out of the model's context when any
     /// of them is Private then, or its privacy is unknown (§4.3).
     public var sources: Set<String>
-    /// What the text was drawn from, for each of `sources` (`AskSourceProvenance`).
-    public var provenance: [String: AskSourceProvenance]
+    /// What the text was drawn from, for each of `sources`: every reading of the recording behind it
+    /// (`AskSourceProvenance`), its own passages' and those of the earlier answers it was given, without
+    /// repeats. A follow-up sends this answer only while every reading is allowed (review round 3, R2).
+    public var provenance: [String: [AskSourceProvenance]]
     /// Passages offered instead of an answer (`noModel`, phrase search).
     public var results: [AskSearchResult]
     public var answered: Date
 
     public init(id: String, text: String, kind: AskAnswerKind, state: AskAnswerState, citations: [AskCitation] = [],
                 notices: [AskNotice] = [], destination: AskDestination? = nil, sources: Set<String> = [],
-                provenance: [String: AskSourceProvenance] = [:], results: [AskSearchResult] = [], answered: Date) {
+                provenance: [String: [AskSourceProvenance]] = [:], results: [AskSearchResult] = [], answered: Date) {
         self.id = id
         self.text = text
         self.kind = kind

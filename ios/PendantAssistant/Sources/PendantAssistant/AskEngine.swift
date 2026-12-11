@@ -463,8 +463,8 @@ public struct AskEngine: Sendable {
         var messages: [ModelMessage]
         /// Every recording behind the request's text.
         var sources: Set<String>
-        /// What the request's text was drawn from, for each of `sources`.
-        var provenance: [String: AskSourceProvenance]
+        /// What the request's text was drawn from, for each of `sources`: every reading, without repeats.
+        var provenance: [String: [AskSourceProvenance]]
     }
 
     /// Builds the request's messages. Right before, every passage and every earlier answer goes through
@@ -473,8 +473,8 @@ public struct AskEngine: Sendable {
     /// recording behind it. An answer with a Private source, or a source Keeper can't judge, is left out
     /// of the model's context; its question stays. There is no other privacy check here.
     func assemble(_ turn: AskTurn, earlier: [AskTurn], passages: [RetrievedPassage]) async -> Assembled {
-        var provenance = Self.provenance(of: passages)
-        let allowed = await allowedNow(passages, provenance: provenance)
+        let read = Self.provenance(of: passages)
+        let allowed = await allowedNow(passages, provenance: read)
 
         let recent = Array(earlier.suffix(Self.historyTurns))
         var allowedAnswers: [String: AskAnswer] = [:]
@@ -486,21 +486,19 @@ public struct AskEngine: Sendable {
         }
 
         var sources = Set(allowed.map(\.recordingID))
-        provenance = provenance.filter { sources.contains($0.key) }
+        var provenance = read.filter { sources.contains($0.key) }.mapValues { [$0] }
         var messages: [ModelMessage] = []
         for earlierTurn in recent {
             messages.append(.user(Self.capped(earlierTurn.question, Self.questionCharacters)))
             if let answer = allowedAnswers[earlierTurn.id] {
                 messages.append(.assistant(Self.capped(answer.text, Self.historyCharacters)))
                 sources.formUnion(answer.sources)
-                // What it drew on goes with the new answer, so a later follow-up judges it the same way. Two
-                // different readings of one recording make it untrusted.
-                for (id, read) in answer.provenance {
-                    if let held = provenance[id], held != read {
-                        provenance[id] = AskSourceProvenance(revision: held.revision, version: held.version, span: held.span,
-                                                             untrusted: true)
-                    } else {
-                        provenance[id] = read
+                // What it drew on goes with the new answer, so a later follow-up judges it the same way: every
+                // reading of a recording is kept, and each must be allowed then. A routine re-save adds a
+                // reading; it never makes the recording untrusted (review round 3 of PR #58, R2).
+                for (id, readings) in answer.provenance {
+                    for reading in readings where !(provenance[id] ?? []).contains(reading) {
+                        provenance[id, default: []].append(reading)
                     }
                 }
             } else {
@@ -557,13 +555,23 @@ public struct AskEngine: Sendable {
     /// while the answer came from pages since marked Private (review round 2 of PR #58, C3). A source with
     /// nothing recorded, or none at all, keeps the answer out.
     func answerMaySend(_ answer: AskAnswer) async -> Bool {
-        guard !answer.sources.isEmpty, answer.sources.allSatisfy({ answer.provenance[$0] != nil }) else { return false }
-        var snapshots: [String: TranscriptSource] = [:]
-        for (id, read) in answer.provenance where answer.sources.contains(id) {
-            if let source = read.snapshot(of: id) { snapshots[id] = source }
+        guard !answer.sources.isEmpty,
+              answer.sources.allSatisfy({ !(answer.provenance[$0] ?? []).isEmpty }) else { return false }
+        // One check per reading depth: the first reading of every source, then the second of those with two,
+        // and so on, so every reading is judged.
+        let depth = answer.sources.map { answer.provenance[$0]?.count ?? 0 }.max() ?? 0
+        for index in 0..<depth {
+            var snapshots: [String: TranscriptSource] = [:]
+            var ids: Set<String> = []
+            for id in answer.sources {
+                guard let readings = answer.provenance[id], index < readings.count else { continue }
+                ids.insert(id)
+                if let source = readings[index].snapshot(of: id) { snapshots[id] = source }
+            }
+            let item = [SourcedItem(sources: ids, value: answer.id)]
+            guard !(await SourceCheck.filter(item, marks: marks, snapshots: snapshots)).allowed.isEmpty else { return false }
         }
         let item = [SourcedItem(sources: answer.sources, value: answer.id)]
-        guard !(await SourceCheck.filter(item, marks: marks, snapshots: snapshots)).allowed.isEmpty else { return false }
         return !(await SourceCheck.filter(item, marks: marks)).allowed.isEmpty
     }
 
