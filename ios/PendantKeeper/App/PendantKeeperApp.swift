@@ -13,6 +13,7 @@ struct PendantKeeperApp: App {
                 .environment(delegate.pendantLink)
                 .environment(delegate.navigation)
                 .environment(delegate.ask)
+                .environment(delegate.reminders)
         }
     }
 }
@@ -22,7 +23,9 @@ private struct KeeperRootView: View {
     @Environment(SyncEngine.self) private var engine
     @Environment(KeeperAutomation.self) private var automation
     @Environment(KeeperNavigation.self) private var navigation
+    @Environment(KeeperRemindersService.self) private var reminders
     @Environment(\.scenePhase) private var scenePhase
+    @State private var aiState = KeeperAIState.shared
 
     private var libraryWorkActive: Bool {
         engine.archiveOpening || automation.media?.recordingLibrary.isLoading == true
@@ -33,13 +36,22 @@ private struct KeeperRootView: View {
     }
 
     var body: some View {
-        // Today · Ask · Recordings · Pendant (parity plan §4, an owner decision [A]: see `KeeperTab`).
+        // Today · Ask · Reminders · Recordings · Pendant (parity plan §4, an owner decision [A]: see `KeeperTab`).
         TabView(selection: Binding(get: { navigation.tab }, set: { navigation.tab = $0 })) {
             ForEach(KeeperTab.allCases, id: \.self) { tab in
                 tabContent(tab)
                     .tabItem { Label(tab.title, systemImage: tab.systemImage) }
                     .tag(tab)
+                    // Suggestions waiting for a decision; zero hides the badge.
+                    .badge(tab == .reminders ? reminders.badge : 0)
             }
+        }
+        // The Reminders badge, read in the foreground once the library is open (never while the archive opens at
+        // launch), after a to-do changes here or in a charging run, and as soon as a Private mark is asked for.
+        .task(id: BadgeReload(revision: reminders.revision, privacy: aiState.privacyRevision,
+                              active: scenePhase == .active, libraryOpen: automation.media != nil)) {
+            guard scenePhase == .active, automation.media != nil else { return }
+            await reminders.refreshBadge()
         }
         .onAppear {
             let active = scenePhase == .active
@@ -81,10 +93,18 @@ private struct KeeperRootView: View {
         }
     }
 
+    private struct BadgeReload: Hashable {
+        let revision: Int
+        let privacy: Int
+        let active: Bool
+        let libraryOpen: Bool
+    }
+
     @ViewBuilder private func tabContent(_ tab: KeeperTab) -> some View {
         switch tab {
         case .today: KeeperLibraryTab(section: .today)
         case .ask: AskTab()
+        case .reminders: RemindersTab()
         case .recordings: KeeperLibraryTab(section: .recordings)
         case .pendant: PendantTab()
         }
@@ -107,6 +127,8 @@ final class KeeperAppDelegate: NSObject, UIApplicationDelegate {
     let navigation = KeeperNavigation()
     /// Ask (phase 3b-2), built once, the first time a screen needs it; nothing is opened at launch.
     let ask = KeeperAskService()
+    /// The Reminders tab's to-dos and badge (phase 4a-2), opened the first time a screen needs them.
+    let reminders = KeeperRemindersService.shared
 
     private var shouldKeepAwake: Bool {
         engineKeepAwake || libraryKeepAwake
