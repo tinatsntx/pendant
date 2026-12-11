@@ -165,7 +165,8 @@ struct PreparedWriter: Sendable {
         for topic in (reply.topics ?? []).prefix(4) {
             let name = tidy(topic.title, characters: 40)
             guard !name.isEmpty else { continue }
-            guard span.passages.indices.contains(topic.passage - 1) else { return nil }
+            // Checked before any arithmetic: the model can answer any Int, Int.min included.
+            guard topic.passage >= 1, topic.passage <= span.passages.count else { return nil }
             topics.append(ConversationTopic(title: name, anchor: span.passages[topic.passage - 1].anchor))
         }
         return ConversationNotes(title: title, summary: summary, topics: topics)
