@@ -337,8 +337,8 @@ private struct AskChatScreen: View {
     private func toggleStar(_ citation: AskCitation) async {
         guard let ask = await service.open() else { return }
         _ = try? await ask.stars.toggle(citation)
+        // Moving the revision reads the stars again (`.task(id: service.revision)`; Gemini K3).
         service.changed()
-        await loadStars()
     }
 }
 
@@ -801,19 +801,20 @@ struct StarredPassagesView: View {
     private func load() async {
         let token = list.beginRead()
         let revision = privacyRevision
+        // Only the latest read, never a superseded or cancelled one, says whether the list could be read
+        // (review round 2 of PR #60, Gemini K2).
         guard let ask = await service.open() else {
-            problem = service.problem
-            list.loaded([], token: token, revision: revision)
+            if list.loaded([], token: token, revision: revision) { problem = service.problem }
             return
         }
         do {
             let read = try await ask.stars.list().map(AskStarRow.init)
             // A read the privacy revision moved past is dropped: a later one follows (`task(id:)`).
             guard !Task.isCancelled else { return }
-            list.loaded(read, token: token, revision: revision)
-            problem = nil
+            if list.loaded(read, token: token, revision: revision) { problem = nil }
         } catch {
             // The rows read before stay, with their time only once the revision moves on.
+            guard !Task.isCancelled, list.isCurrent(token) else { return }
             problem = "Your starred passages couldn't be read just now."
         }
     }

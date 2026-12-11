@@ -188,6 +188,10 @@ private final class DictationSession: @unchecked Sendable {
 
     private init() {}
 
+    /// A session dropped without a cancel still stops the microphone and recognition and closes the record
+    /// session (review round 2 of PR #60, Gemini K4). Cancelling twice does nothing more.
+    deinit { cancel() }
+
     /// Starts the microphone and recognition. Built outside the main actor: the tap and the result handler
     /// run on the audio and Speech queues.
     nonisolated static func begin(recognizer: SFSpeechRecognizer,

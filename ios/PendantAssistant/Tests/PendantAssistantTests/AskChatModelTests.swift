@@ -674,6 +674,8 @@ private final class Ended {
     // Two reads in flight: the earlier one finishing last is dropped.
     let older = list.beginRead()
     let newer = list.beginRead()
+    // Only the latest read may say the list couldn't be read (Gemini K2).
+    #expect(list.isCurrent(newer) && !list.isCurrent(older))
     let kept2 = list.loaded(read, token: newer, revision: 2)
     #expect(kept2)
     let kept3 = list.loaded([], token: older, revision: 1)

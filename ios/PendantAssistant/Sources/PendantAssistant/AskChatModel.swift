@@ -675,10 +675,12 @@ public struct AskStarRow: Sendable, Equatable, Identifiable {
     /// The line under the time: "changed" for a changed passage, nothing for a Private one.
     public var note: String? { changed ? AskChatWording.starChanged : nil }
 
-    /// The row with its time only.
+    /// The row with its time only, as a star on a Private recording shows: no text and no "Changed" note
+    /// (review round 2 of PR #60, Gemini K1).
     public var timeOnly: AskStarRow {
         var row = self
         row.text = nil
+        row.changed = false
         return row
     }
 }
@@ -706,6 +708,9 @@ public struct AskStarredList: Sendable, Equatable {
         reads += 1
         return reads
     }
+
+    /// Whether read `token` is still the latest one: only it may say the list couldn't be read (Gemini K2).
+    public func isCurrent(_ token: Int) -> Bool { token == reads }
 
     /// Rows read under privacy revision `revision` by read `token`. False, and dropped, when a later read began.
     @discardableResult
