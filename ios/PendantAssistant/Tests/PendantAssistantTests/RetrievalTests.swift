@@ -17,64 +17,93 @@ private func noon(_ day: String) -> Date { ISO8601DateFormatter().date(from: day
 
 /// A passage index held in memory: words are ORed and scored by how many distinct question words a
 /// passage holds (more first), then latest day first, as bm25 orders them closely enough for these tests.
+/// Each recording's passages carry the version of its saved transcript, which `replace` moves on, as a
+/// re-transcription does; `versions(of:)` answers as the saved JSON would.
 private final class MemoryIndex: PassageIndexReading, @unchecked Sendable {
     private let lock = NSLock()
     private var rows: [IndexedPassage] = []
+    private var saved: [String: Int] = [:]
     var complete = true
     let zone: TimeZone
     private(set) var mentionReads = 0
 
     init(zone: TimeZone = utc) { self.zone = zone }
 
-    /// Add a recording's passages on one day, one per text, ten seconds apart, from ordinal `first`.
-    func add(_ id: String, day: String, _ texts: [String], from first: Int = 0, revision: String? = "r1") {
+    /// Add a recording's passages on one day, one per text, ten seconds apart, from ordinal `first`. The
+    /// revision defaults to the one page a Keeper ID names (`P:P:1`), as Keeper saves it.
+    func add(_ id: String, day: String, _ texts: [String], from first: Int = 0, revision: String? = nil) {
+        let parts = id.split(separator: ":")
+        let revision = revision ?? (parts.count == 5 ? "\(parts[3]):\(parts[3]):1" : nil)
         lock.withLock {
+            let version = "v\(saved[id, default: 1])"
+            saved[id] = saved[id, default: 1]
             for (offset, text) in texts.enumerated() {
                 let ordinal = first + offset
                 rows.append(IndexedPassage(recordingID: id, ordinal: ordinal, startOffset: Double(ordinal) * 10,
                                            endOffset: Double(ordinal) * 10 + 9, day: day,
                                            date: noon(day).addingTimeInterval(Double(ordinal) * 10), text: text,
-                                           hash: "\(id)#\(ordinal)#\(text)", sourceRevision: revision))
+                                           hash: "\(id)#\(ordinal)#\(text)", sourceRevision: revision, version: version))
             }
         }
     }
 
+    /// A re-transcription that changes one passage's words: the recording's version moves on.
     func replace(_ id: String, ordinal: Int, text: String) {
         lock.withLock {
             guard let index = rows.firstIndex(where: { $0.recordingID == id && $0.ordinal == ordinal }) else { return }
             rows[index].text = text
             rows[index].hash = "\(id)#\(ordinal)#\(text)"
+            saved[id, default: 1] += 1
+            for row in rows.indices where rows[row].recordingID == id { rows[row].version = "v\(saved[id, default: 1])" }
         }
     }
 
     func timeZone() async -> TimeZone { zone }
 
-    func passages(matchingAny terms: [String], days: ClosedRange<String>?, limit: Int) async throws -> IndexedPassageRead {
+    func passages(matchingAny terms: [String], days: ClosedRange<String>?, offset: Int,
+                  limit: Int) async throws -> IndexedPassageRead {
         let wanted = Set(terms.flatMap(QueryTerms.words))
         let scored = lock.withLock { rows }
             .filter { days?.contains($0.day) ?? true }
             .map { ($0, Set(QueryTerms.words($0.text)).intersection(wanted).count) }
             .filter { $0.1 > 0 }
-            .sorted { ($0.1, $0.0.day, -$0.0.ordinal) > ($1.1, $1.0.day, -$1.0.ordinal) }
-        return IndexedPassageRead(passages: Array(scored.prefix(limit).map(\.0)), complete: complete)
+            .sorted { ($0.1, $0.0.day, $1.0.recordingID, -$0.0.ordinal) > ($1.1, $1.0.day, $0.0.recordingID, -$1.0.ordinal) }
+        return IndexedPassageRead(passages: Array(scored.dropFirst(offset).prefix(limit).map(\.0)), complete: complete)
     }
 
-    func passages(mentioning phrase: String, days: ClosedRange<String>?, limit: Int) async throws -> IndexedPassageRead {
+    /// One passage holding the name's words in order, or a passage ending with its first words and the
+    /// next starting with the rest.
+    func mentions(of name: String, days: ClosedRange<String>?, limit: Int) async throws -> IndexedMentionRead {
         lock.withLock { mentionReads += 1 }
-        let wanted = QueryTerms.words(phrase)
-        let found = lock.withLock { rows }.filter { row in
-            guard days?.contains(row.day) ?? true else { return false }
+        let wanted = QueryTerms.words(name)
+        let all = lock.withLock { rows }
+        var found: [IndexedMention] = []
+        for row in all where days?.contains(row.day) ?? true {
             let words = QueryTerms.words(row.text)
-            guard words.count >= wanted.count, !wanted.isEmpty else { return false }
-            return (0...(words.count - wanted.count)).contains { Array(words[$0..<($0 + wanted.count)]) == wanted }
+            guard words.count >= wanted.count, !wanted.isEmpty else { continue }
+            if (0...(words.count - wanted.count)).contains(where: { Array(words[$0..<($0 + wanted.count)]) == wanted }) {
+                found.append(IndexedMention(passages: [row]))
+            }
         }
-        return IndexedPassageRead(passages: Array(found.prefix(limit)), complete: complete)
+        for row in all {
+            guard let next = all.first(where: { $0.recordingID == row.recordingID && $0.ordinal == row.ordinal + 1 }),
+                  days.map({ $0.contains(row.day) || $0.contains(next.day) }) ?? true else { continue }
+            for split in 1..<max(1, wanted.count) where QueryTerms.words(row.text).suffix(split) == wanted.prefix(split)
+                && QueryTerms.words(next.text).prefix(wanted.count - split) == wanted.suffix(wanted.count - split) {
+                found.append(IndexedMention(passages: [row, next]))
+            }
+        }
+        return IndexedMentionRead(mentions: Array(found.prefix(limit)), complete: complete)
     }
 
     func passages(ofRecording id: String, ordinals: ClosedRange<Int>) async throws -> IndexedPassageRead {
         let found = lock.withLock { rows }.filter { $0.recordingID == id && ordinals.contains($0.ordinal) }
             .sorted { $0.ordinal < $1.ordinal }
         return IndexedPassageRead(passages: found, complete: complete)
+    }
+
+    func versions(of recordingIDs: Set<String>) async -> [String: String] {
+        lock.withLock { saved.filter { recordingIDs.contains($0.key) }.mapValues { "v\($0)" } }
     }
 }
 
@@ -286,17 +315,19 @@ private func everything(in result: RetrievalResult) -> String {
 private final class ChangingIndex: PassageIndexReading, @unchecked Sendable {
     let base = MemoryIndex()
     func timeZone() async -> TimeZone { utc }
-    func passages(matchingAny terms: [String], days: ClosedRange<String>?, limit: Int) async throws -> IndexedPassageRead {
-        let read = try await base.passages(matchingAny: terms, days: days, limit: limit)
+    func passages(matchingAny terms: [String], days: ClosedRange<String>?, offset: Int,
+                  limit: Int) async throws -> IndexedPassageRead {
+        let read = try await base.passages(matchingAny: terms, days: days, offset: offset, limit: limit)
         for passage in read.passages { base.replace(passage.recordingID, ordinal: passage.ordinal, text: "Re-transcribed words.") }
         return read
     }
-    func passages(mentioning phrase: String, days: ClosedRange<String>?, limit: Int) async throws -> IndexedPassageRead {
-        try await base.passages(mentioning: phrase, days: days, limit: limit)
+    func mentions(of name: String, days: ClosedRange<String>?, limit: Int) async throws -> IndexedMentionRead {
+        try await base.mentions(of: name, days: days, limit: limit)
     }
     func passages(ofRecording id: String, ordinals: ClosedRange<Int>) async throws -> IndexedPassageRead {
         try await base.passages(ofRecording: id, ordinals: ordinals)
     }
+    func versions(of recordingIDs: Set<String>) async -> [String: String] { await base.versions(of: recordingIDs) }
 }
 
 @Test func anIncompleteIndexIsReported() async throws {
@@ -611,12 +642,14 @@ private final class MentionRemovingIndex: PassageIndexReading, @unchecked Sendab
     private let lock = NSLock()
     private var changed = false
     func timeZone() async -> TimeZone { utc }
-    func passages(matchingAny terms: [String], days: ClosedRange<String>?, limit: Int) async throws -> IndexedPassageRead {
-        try await base.passages(matchingAny: terms, days: days, limit: limit)
+    func passages(matchingAny terms: [String], days: ClosedRange<String>?, offset: Int,
+                  limit: Int) async throws -> IndexedPassageRead {
+        try await base.passages(matchingAny: terms, days: days, offset: offset, limit: limit)
     }
-    func passages(mentioning phrase: String, days: ClosedRange<String>?, limit: Int) async throws -> IndexedPassageRead {
-        try await base.passages(mentioning: phrase, days: days, limit: limit)
+    func mentions(of name: String, days: ClosedRange<String>?, limit: Int) async throws -> IndexedMentionRead {
+        try await base.mentions(of: name, days: days, limit: limit)
     }
+    func versions(of recordingIDs: Set<String>) async -> [String: String] { await base.versions(of: recordingIDs) }
     func passages(ofRecording id: String, ordinals: ClosedRange<Int>) async throws -> IndexedPassageRead {
         let first = lock.withLock { () -> Bool in defer { changed = true }; return !changed }
         if first { base.replace(id, ordinal: 0, text: "Then someone joined.") }
@@ -628,12 +661,14 @@ private final class MentionRemovingIndex: PassageIndexReading, @unchecked Sendab
 private final class DayMovingIndex: PassageIndexReading, @unchecked Sendable {
     let base = MemoryIndex()
     func timeZone() async -> TimeZone { utc }
-    func passages(matchingAny terms: [String], days: ClosedRange<String>?, limit: Int) async throws -> IndexedPassageRead {
-        try await base.passages(matchingAny: terms, days: days, limit: limit)
+    func passages(matchingAny terms: [String], days: ClosedRange<String>?, offset: Int,
+                  limit: Int) async throws -> IndexedPassageRead {
+        try await base.passages(matchingAny: terms, days: days, offset: offset, limit: limit)
     }
-    func passages(mentioning phrase: String, days: ClosedRange<String>?, limit: Int) async throws -> IndexedPassageRead {
-        try await base.passages(mentioning: phrase, days: days, limit: limit)
+    func mentions(of name: String, days: ClosedRange<String>?, limit: Int) async throws -> IndexedMentionRead {
+        try await base.mentions(of: name, days: days, limit: limit)
     }
+    func versions(of recordingIDs: Set<String>) async -> [String: String] { await base.versions(of: recordingIDs) }
     func passages(ofRecording id: String, ordinals: ClosedRange<Int>) async throws -> IndexedPassageRead {
         var read = try await base.passages(ofRecording: id, ordinals: ordinals)
         read.passages = read.passages.map { var moved = $0; moved.day = "2026-11-01"; return moved }

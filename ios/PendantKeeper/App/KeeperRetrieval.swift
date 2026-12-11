@@ -10,22 +10,33 @@ struct KeeperPassageIndex: PassageIndexReading {
 
     func timeZone() async -> TimeZone { await store.timeZone }
 
-    func passages(matchingAny terms: [String], days: ClosedRange<String>?, limit: Int) async throws -> IndexedPassageRead {
-        Self.read(try await store.passages(matchingAny: terms, days: days, limit: limit))
+    func passages(matchingAny terms: [String], days: ClosedRange<String>?, offset: Int,
+                  limit: Int) async throws -> IndexedPassageRead {
+        Self.read(try await store.passages(matchingAny: terms, days: days, offset: offset, limit: limit))
     }
 
-    func passages(mentioning phrase: String, days: ClosedRange<String>?, limit: Int) async throws -> IndexedPassageRead {
-        Self.read(try await store.passages(mentioning: phrase, days: days, limit: limit))
+    func mentions(of name: String, days: ClosedRange<String>?, limit: Int) async throws -> IndexedMentionRead {
+        let read = try await store.mentions(of: name, days: days, limit: limit)
+        return IndexedMentionRead(mentions: read.mentions.map { IndexedMention(passages: $0.passages.map(Self.passage)) },
+                                  complete: read.complete)
     }
 
     func passages(ofRecording id: String, ordinals: ClosedRange<Int>) async throws -> IndexedPassageRead {
         Self.read(try await store.passages(ofRecording: id, ordinals: ordinals))
     }
 
+    func versions(of recordingIDs: Set<String>) async -> [String: String] {
+        await store.versions(of: recordingIDs)
+    }
+
     static func read(_ results: TranscriptPassageResults) -> IndexedPassageRead {
-        IndexedPassageRead(passages: results.passages.map {
-            IndexedPassage(recordingID: $0.recordingID, ordinal: $0.ordinal, startOffset: $0.startOffset, endOffset: $0.endOffset,
-                           day: $0.day, date: $0.date, text: $0.text, hash: $0.hash, sourceRevision: $0.sourceRevision)
-        }, complete: results.complete)
+        IndexedPassageRead(passages: results.passages.map(passage), complete: results.complete)
+    }
+
+    /// A passage with the provenance the index stored with it, which retrieval's source check judges.
+    static func passage(_ passage: TranscriptPassage) -> IndexedPassage {
+        IndexedPassage(recordingID: passage.recordingID, ordinal: passage.ordinal, startOffset: passage.startOffset,
+                       endOffset: passage.endOffset, day: passage.day, date: passage.date, text: passage.text, hash: passage.hash,
+                       sourceRevision: passage.sourceRevision, version: passage.version, span: passage.span)
     }
 }

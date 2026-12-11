@@ -212,7 +212,8 @@ public actor TranscriptStore {
         try index.beginUpdates()
         try index.createPassageSchema()
         try index.update(transcript, days: newDays)
-        try index.replacePassages(of: transcript.recordingID, with: passageRows(in: transcript))
+        try index.replacePassages(of: transcript.recordingID, with: passageRows(in: transcript),
+                                  source: passageSource(of: transcript, savedAs: data))
         var affected: [TranscriptDay] = []
         for day in oldDays.union(newDays).sorted() {
             affected.append(try project(day, using: index))
@@ -541,6 +542,8 @@ public actor TranscriptStore {
         try index.createSchema()
         try index.createPassageSchema()
         try index.beginUpdates()
+        // In the same transaction as the rows: only a rebuild writes every transcript's passages.
+        try index.markPassagesComplete()
         var indexed: Set<String> = []
         var allDays: Set<String> = []
         let files = try FileManager.default.contentsOfDirectory(at: records, includingPropertiesForKeys: nil)
@@ -556,7 +559,8 @@ public actor TranscriptStore {
                   file(for: transcript.recordingID).lastPathComponent == url.lastPathComponent else { continue }
             let days = days(in: transcript)
             try index.update(transcript, days: days)
-            try index.replacePassages(of: transcript.recordingID, with: passageRows(in: transcript))
+            try index.replacePassages(of: transcript.recordingID, with: passageRows(in: transcript),
+                                      source: passageSource(of: transcript, savedAs: data))
             indexed.insert(transcript.recordingID)
             allDays.formUnion(days)
         }
@@ -581,8 +585,10 @@ public actor TranscriptStore {
     private func requireRoomForRebuild() throws {
         guard checksRoomBeforeRebuild, let free = freeSpace(), indexInPlaceIsReadable() else { return }
         let size = (try? FileManager.default.attributesOfItem(atPath: database.path))?[.size] as? Int64 ?? 0
-        // An index written before phase 3a has no passages; the new one holds each word about twice.
-        let hasPassages = (try? TranscriptIndex(url: database, create: false).hasPassageTables()) == true
+        // An index a rebuild has not yet filled with passages (written before phase 3a, perhaps with one
+        // save's passages since) will hold each word about twice. Only a rebuild marks the passages
+        // complete, so a save's few rows never lower this (review round 1, F2).
+        let hasPassages = (try? TranscriptIndex(url: database, create: false).passagesComplete()) == true
         if free < size * (hasPassages ? 1 : 2) + Self.rebuildReserve { throw RebuildDoesNotFit() }
     }
 

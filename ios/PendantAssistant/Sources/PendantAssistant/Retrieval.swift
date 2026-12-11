@@ -5,7 +5,10 @@ import PendantModels
 // and no network. Keeper's passage index (`passage_fts` in the transcript library's search database)
 // is read through `PassageIndexReading`, which the app adapts from `TranscriptStore`'s read API. Every
 // match goes through the shared source check (`SourceCheck.filter`, phase 2b) before it is returned:
-// Private recordings and days, and sources Keeper cannot judge, are never returned.
+// Private recordings and days, and sources Keeper cannot judge, are never returned. The check judges the
+// provenance the index stored with the passages (JSON version, source revision, covered span), the
+// version behind the text actually returned, never whatever the JSON says by then; a passage whose
+// version is no longer the saved transcript's is not returned at all.
 
 /// One passage as the passage index holds it.
 public struct IndexedPassage: Sendable, Equatable, Hashable {
@@ -23,9 +26,15 @@ public struct IndexedPassage: Sendable, Equatable, Hashable {
     public var hash: String
     /// The recording's source revision when its transcript was saved with one.
     public var sourceRevision: String?
+    /// The version of the transcript JSON the passage was indexed from (`TranscriptSnapshot.version`).
+    /// Empty when unknown, which matches no saved transcript, so such a passage is never returned.
+    public var version: String
+    /// The transcript's covered span (`Transcript.coveredSpan`) when it was indexed, when known.
+    public var span: DateInterval?
 
     public init(recordingID: String, ordinal: Int, startOffset: TimeInterval, endOffset: TimeInterval, day: String,
-                date: Date, text: String, hash: String, sourceRevision: String?) {
+                date: Date, text: String, hash: String, sourceRevision: String?, version: String = "",
+                span: DateInterval? = nil) {
         self.recordingID = recordingID
         self.ordinal = ordinal
         self.startOffset = startOffset
@@ -35,6 +44,29 @@ public struct IndexedPassage: Sendable, Equatable, Hashable {
         self.text = text
         self.hash = hash
         self.sourceRevision = sourceRevision
+        self.version = version
+        self.span = span
+    }
+}
+
+/// A mention of a name: one passage holding its words in order, or two neighbouring passages of one
+/// recording, the first ending with the name's first words and the next starting with the rest.
+public struct IndexedMention: Sendable, Equatable, Hashable {
+    public var passages: [IndexedPassage]
+
+    public init(passages: [IndexedPassage]) {
+        self.passages = passages
+    }
+}
+
+/// Mentions read from the index, and whether the index held every transcript's passages then.
+public struct IndexedMentionRead: Sendable, Equatable {
+    public var mentions: [IndexedMention]
+    public var complete: Bool
+
+    public init(mentions: [IndexedMention], complete: Bool) {
+        self.mentions = mentions
+        self.complete = complete
     }
 }
 
@@ -49,17 +81,23 @@ public struct IndexedPassageRead: Sendable, Equatable {
     }
 }
 
-/// Reads Keeper's passage index. Keeper adapts `TranscriptStore` (`passages(matchingAny:days:limit:)`,
-/// `passages(mentioning:days:limit:)`, `passages(ofRecording:ordinals:)` and `timeZone`).
+/// Reads Keeper's passage index. Keeper adapts `TranscriptStore` (`passages(matchingAny:days:offset:limit:)`,
+/// `mentions(of:days:limit:)`, `passages(ofRecording:ordinals:)`, `versions(of:)` and `timeZone`).
 public protocol PassageIndexReading: Sendable {
     /// The zone the index names days in.
     func timeZone() async -> TimeZone
-    /// Passages holding any of `terms`, best first (bm25), on days in `days` when given.
-    func passages(matchingAny terms: [String], days: ClosedRange<String>?, limit: Int) async throws -> IndexedPassageRead
-    /// Passages holding `phrase` as consecutive words, on days in `days` when given.
-    func passages(mentioning phrase: String, days: ClosedRange<String>?, limit: Int) async throws -> IndexedPassageRead
+    /// Passages holding any of `terms`, best first (bm25), on days in `days` when given: `limit` of them
+    /// after the first `offset`, in an order that stays the same from page to page while the index does.
+    func passages(matchingAny terms: [String], days: ClosedRange<String>?, offset: Int, limit: Int) async throws
+        -> IndexedPassageRead
+    /// At most `limit` mentions of `name` (words as `QueryTerms.words` folds them, separated by spaces),
+    /// with either passage on a day in `days` when given.
+    func mentions(of name: String, days: ClosedRange<String>?, limit: Int) async throws -> IndexedMentionRead
     /// A recording's passages with ordinals in `ordinals`, in order.
     func passages(ofRecording id: String, ordinals: ClosedRange<Int>) async throws -> IndexedPassageRead
+    /// The version of each saved transcript among `recordingIDs` now (`TranscriptStore.versions(of:)`).
+    /// A recording with no readable transcript is left out.
+    func versions(of recordingIDs: Set<String>) async -> [String: String]
 }
 
 /// Which days a question looks at, by passage day.
@@ -108,6 +146,24 @@ public enum DateScope: Sendable, Equatable, Hashable {
 public enum QueryTerms {
     /// At most this many terms are searched.
     public static let maximumTerms = 32
+    /// A follow-up adds the words of at most this many earlier questions, the latest ones.
+    public static let earlierQuestions = 2
+
+    /// The language whose stop words are dropped from a question.
+    public enum Language: Sendable, Equatable {
+        case english
+        case spanish
+    }
+
+    /// A question's search words, its own first, then the earlier questions' it carries on.
+    public struct Plan: Sendable, Equatable {
+        /// The current question's words.
+        public var current: [String]
+        /// Words of the last `earlierQuestions` questions not already in `current`, latest question first.
+        public var earlier: [String]
+        /// Every word searched for, `current` first.
+        public var all: [String] { current + earlier }
+    }
 
     /// Runs of letters and digits, lowercased and without diacritics, as the index's tokenizer
     /// (`unicode61 remove_diacritics 2`) splits and folds them.
@@ -117,45 +173,82 @@ public enum QueryTerms {
             .split(whereSeparator: { !($0.isLetter || $0.isNumber) }).map(String.init)
     }
 
-    /// The words worth searching for in a question: not a stop word (English or Spanish, compared
-    /// without accents), and two or more characters unless a number.
+    /// The question's language, by its function words: Spanish when more of its words are Spanish-only
+    /// stop words (with "¿" and "¡" counting for Spanish) than English-only ones, else English. Pure,
+    /// with no system language detection, so it answers the same on every platform.
+    public static func language(of text: String) -> Language {
+        var english = 0
+        var spanish = text.reduce(0) { $0 + ($1 == "¿" || $1 == "¡" ? 1 : 0) }
+        for word in words(text) {
+            let isEnglish = englishStopWords.contains(word)
+            let isSpanish = spanishStopWords.contains(word)
+            if isEnglish && !isSpanish { english += 1 }
+            if isSpanish && !isEnglish { spanish += 1 }
+        }
+        return spanish > english ? .spanish : .english
+    }
+
+    /// The stop words of one language.
+    public static func stopWords(for language: Language) -> Set<String> {
+        language == .spanish ? spanishStopWords : englishStopWords
+    }
+
+    /// The words worth searching for in a question: not a stop word of the question's language
+    /// (compared without accents), and two or more characters unless a number. Only that language's
+    /// list is used, so "son" and "era" stay in an English question and "will" in any.
     public static func searchWords(_ text: String) -> [String] {
-        words(text).filter { word in
-            !stopWords.contains(word) && (word.count > 1 || word.allSatisfy(\.isNumber))
+        let stop = stopWords(for: language(of: text))
+        return words(text).filter { word in
+            !stop.contains(word) && (word.count > 1 || word.allSatisfy(\.isNumber))
         }
     }
 
-    /// The search terms for a question in a conversation: the current question's words first, then
-    /// those of earlier questions, latest first, without repeats, at most `maximumTerms`. Earlier
-    /// questions carry what a follow-up leaves out ("And the deposit?" after a question about the lease).
-    public static func terms(question: String, previous: [String] = []) -> [String] {
+    /// The search words for a question in a conversation: its own, then those of the last
+    /// `earlierQuestions` earlier questions, latest first, without repeats, at most `maximumTerms` in all.
+    /// Earlier questions carry what a follow-up leaves out ("And the deposit?" after a question about the
+    /// lease). Retrieval ranks on `current` first and fills from `all`, so earlier topics never crowd out
+    /// the question asked.
+    public static func plan(question: String, previous: [String] = []) -> Plan {
         var seen: Set<String> = []
-        var result: [String] = []
-        for text in [question] + previous.reversed() {
-            for word in searchWords(text) where seen.insert(word).inserted {
-                result.append(word)
-                if result.count == maximumTerms { return result }
+        var current: [String] = []
+        for word in searchWords(question) where current.count < maximumTerms && seen.insert(word).inserted {
+            current.append(word)
+        }
+        var earlier: [String] = []
+        for text in previous.suffix(earlierQuestions).reversed() {
+            for word in searchWords(text) where current.count + earlier.count < maximumTerms && seen.insert(word).inserted {
+                earlier.append(word)
             }
         }
-        return result
+        return Plan(current: current, earlier: earlier)
     }
 
-    /// Function words and question words in English and Spanish, folded as `words` folds them.
-    public static let stopWords: Set<String> = Set("""
+    /// Every word `plan` searches for, the question's own first.
+    public static func terms(question: String, previous: [String] = []) -> [String] {
+        plan(question: question, previous: previous).all
+    }
+
+    /// English function and question words, folded as `words` folds them. "will", "won" and "us" are
+    /// not among them: they are also content words (a will, a won game, the US).
+    public static let englishStopWords: Set<String> = Set("""
         a about above after again against all also am an and any are aren as at be because been before being \
         below between both but by can cannot could couldn did didn do does doesn doing don down during each \
         else ever every few for from further get got had hadn has hasn have haven having he her here hers \
         herself him himself his how i if in into is isn it its itself just let me more most much my myself \
         no nor not now of off on once only or other ought our ours ourselves out over own please really same \
         she should shouldn so some such than that the their theirs them themselves then there these they \
-        this those through to too under until up us very was wasn we were weren what whats when where \
-        which while who whom whose why will with won would wouldn yes yet you your yours yourself \
-        yourselves anything something everything nothing say said says tell told know think thing things ll re ve \
+        this those through to too under until up very was wasn we were weren what whats when where \
+        which while who whom whose why with would wouldn yes yet you your yours yourself \
+        yourselves anything something everything nothing say said says tell told know think thing things ll re ve
+        """.split(whereSeparator: { $0.isWhitespace }).map(String.init))
+
+    /// Spanish function and question words, folded as `words` folds them.
+    public static let spanishStopWords: Set<String> = Set("""
         de la que el en y a los se del las un por con no una su para es al lo como mas o pero sus le ha me \
         si sin sobre este ya entre cuando todo esta ser son dos tambien fue habia era muy anos hasta desde \
-        esta mi porque que cual cuales quien quienes cuanto cuanta cuantos cuantas donde como cuando \
-        sido parte tiene el ella ellos ellas nos ni otro otra otros otras eso esto esos esas ese esa estos \
-        estas algo nada hay fui fuiste fueron soy eres somos estoy estas estamos estan he has hemos han \
+        mi porque cual cuales quien quienes cuanto cuanta cuantos cuantas donde \
+        sido parte tiene ella ellos ellas nos ni otro otra otros otras eso esto esos esas ese esa estos \
+        estas algo nada hay fui fuiste fueron soy eres somos estoy estamos estan he has hemos han \
         yo tu usted ustedes te ti mis tus nuestro nuestra vosotros les unos unas dijo dije decir sabes \
         algun alguna algunos algunas cada mismo misma tan tanto dice
         """.split(whereSeparator: { $0.isWhitespace }).map(String.init))
@@ -200,6 +293,8 @@ public struct RetrievedPassage: Sendable, Equatable, Hashable {
     public var passageHash: String
     /// The recording's source revision when its transcript was saved with one.
     public var recordingRevision: String?
+    /// The version of the transcript JSON the passage comes from, for the same check.
+    public var recordingVersion: String
     /// True for a passage that matched the question, false for one added as context.
     public var isMatch: Bool
 
@@ -213,6 +308,7 @@ public struct RetrievedPassage: Sendable, Equatable, Hashable {
         text = passage.text
         passageHash = passage.hash
         recordingRevision = passage.sourceRevision
+        recordingVersion = passage.version
         self.isMatch = isMatch
     }
 }
@@ -232,13 +328,15 @@ public struct RetrievalResult: Sendable, Equatable {
     /// The days searched, or nil for every day.
     public var days: ClosedRange<String>?
     /// Matches were found and every one was left out as Private (a Private recording or day, or a source
-    /// Keeper cannot judge). Ask then answers that nothing outside Private recordings matched. Nothing
-    /// else about them is returned.
+    /// Keeper cannot judge), and every match was looked at. Ask then answers that nothing outside
+    /// Private recordings matched. Nothing else about them is returned.
     public var allMatchesPrivate: Bool
     /// At least one match was left out as Private. Which ones is never returned.
     public var privateMatchesLeftOut: Bool
     /// False when the passage index did not yet hold every transcript (an upgrade waiting for room to
-    /// rebuild), so a missing answer may only mean "not indexed yet".
+    /// rebuild), held passages of an older version of a transcript (left out), or had more matches than
+    /// retrieval reads (`PassageRetriever.maximumScanned`, `mentionLimit`), so a missing answer may only
+    /// mean "not found yet".
     public var indexComplete: Bool
     /// Why the Private marks cannot judge recordings now (`PrivacyMarks.unavailable`), when matches were
     /// left out as Private meanwhile.
@@ -257,14 +355,22 @@ public struct RetrievalResult: Sendable, Equatable {
 
 /// Finds passages for a question: question words ORed and ranked with bm25, filtered by date and person
 /// scope and by the shared source check, each match with its neighbours.
+///
+/// Matches are read a page at a time, best first, and every filter (person, Private, a stale version)
+/// runs on each page before the next is read, until `limit` matches are kept or no match is left, so
+/// matches that are filtered out never use up the search (review round 1, F3).
 public struct PassageRetriever: Sendable {
     public var index: any PassageIndexReading
     public var marks: any PrivacyMarks
     public var now: @Sendable () -> Date
 
-    /// Matches read before the person and Private filters, so those cannot use up `limit`.
+    /// Matches read in the first page. Each later page is four times larger, up to `maximumPage`.
     public static let candidateLimit = 500
-    /// Mentions of a name read for the person scope.
+    /// The largest page of matches read at once.
+    public static let maximumPage = 5_000
+    /// Matches read for one set of words before retrieval stops looking; the result is then not complete.
+    public static let maximumScanned = 20_000
+    /// Mentions of a name read for the person scope; with as many, the result is not complete.
     public static let mentionLimit = 5_000
     /// A passage is near a mention when it is in the same recording and at most this many passages away
     /// (the mention itself is distance 0). Keeper's passages are transcript segments, a sentence or two
@@ -277,73 +383,225 @@ public struct PassageRetriever: Sendable {
         self.now = now
     }
 
+    /// A passage and where it was read, for de-duplicating.
+    struct Key: Hashable {
+        let recordingID: String
+        let ordinal: Int
+        init(_ passage: IndexedPassage) {
+            recordingID = passage.recordingID
+            ordinal = passage.ordinal
+        }
+    }
+
+    /// A match, with the mention of the person that keeps it (none without a person scope).
+    struct Hit: Sendable {
+        var passage: IndexedPassage
+        var mention: [IndexedPassage]
+    }
+
+    /// What the index stored about a recording's transcript, as read during one retrieval.
+    struct Provenance: Equatable {
+        let version: String
+        let revision: String?
+        let span: DateInterval?
+        init(_ passage: IndexedPassage) {
+            version = passage.version
+            revision = passage.sourceRevision
+            span = passage.span
+        }
+    }
+
     public func retrieve(_ request: RetrievalRequest) async throws -> RetrievalResult {
-        let terms = QueryTerms.terms(question: request.question, previous: request.previousQuestions)
+        let plan = QueryTerms.plan(question: request.question, previous: request.previousQuestions)
+        let terms = plan.all
         let zone = await index.timeZone()
         let days = try request.scope.days(now: now(), timeZone: zone)
         let person = request.person.map { QueryTerms.words($0).joined(separator: " ") }.flatMap { $0.isEmpty ? nil : $0 }
-        guard request.limit > 0, !terms.isEmpty || person != nil else { return .empty(terms: terms, days: days, complete: true) }
-        var complete = true
+        let limit = request.limit
+        guard limit > 0, !terms.isEmpty || person != nil else { return .empty(terms: terms, days: days, complete: true) }
 
-        // Candidates: question matches, kept near a mention of the person when one is given. With no
-        // question words, the mentions themselves.
-        var candidates: [IndexedPassage] = []
-        if !terms.isEmpty {
-            let read = try await index.passages(matchingAny: terms, days: days, limit: Self.candidateLimit)
-            complete = complete && read.complete
-            candidates = read.passages
-        }
-        if let person {
-            let mentions = try await index.passages(mentioning: person, days: days, limit: Self.mentionLimit)
-            complete = complete && mentions.complete
-            if terms.isEmpty {
-                candidates = mentions.passages
-            } else {
-                let near = Dictionary(grouping: mentions.passages, by: \.recordingID).mapValues { $0.map(\.ordinal) }
-                candidates = candidates.filter { hit in
-                    near[hit.recordingID]?.contains { abs($0 - hit.ordinal) <= Self.personRadius } ?? false
+        var complete = true
+        // Every match was looked at: no cap stopped the search and `limit` was not reached.
+        var exhaustive = true
+        // A match was left out as Private, or for something else (a stale version, a changed passage).
+        var leftOut = false
+        var droppedOtherwise = false
+        var hits: [Hit] = []
+        var considered: Set<Key> = []
+        var provenance: [String: Provenance] = [:]
+        var conflicting: Set<String> = []
+        var currentVersions: [String: String] = [:]
+        var versionChecked: Set<String> = []
+
+        // Each recording's sources as the index stored them with the passages read. Two reads of one
+        // recording that disagree make it untrusted, so it is Private.
+        func note(_ passages: [IndexedPassage]) {
+            for passage in passages {
+                let read = Provenance(passage)
+                if let earlier = provenance[passage.recordingID], earlier != read {
+                    conflicting.insert(passage.recordingID)
+                } else {
+                    provenance[passage.recordingID] = read
                 }
             }
         }
-        candidates = Self.distinct(candidates)
-        guard !candidates.isEmpty else { return .empty(terms: terms, days: days, complete: complete) }
+        func snapshots(_ ids: Set<String>) -> [String: TranscriptSource] {
+            var result: [String: TranscriptSource] = [:]
+            for id in ids {
+                guard let read = provenance[id],
+                      let source = TranscriptSource.checked(recordingID: id, audio: nil, revision: read.revision, span: read.span,
+                                                            version: read.version, untrusted: conflicting.contains(id))
+                else { continue }
+                result[id] = source
+            }
+            return result
+        }
 
-        // The shared source check, before the limit, so Private matches never use it up.
-        let checked = await SourceCheck.filter(candidates.map { SourcedItem(sources: [$0.recordingID], value: $0) },
-                                               marks: marks)
-        var leftOut = checked.leftOut > 0
-        let hits = Array(checked.allowed.map(\.value).prefix(request.limit))
+        // Keeps allowed matches from `found` until `limit`, each through the shared source check with its
+        // stored sources, and only while its version is still the saved transcript's.
+        func take(_ found: [Hit]) async {
+            let fresh = found.filter { considered.insert(Key($0.passage)).inserted }
+            guard !fresh.isEmpty else { return }
+            for hit in fresh { note([hit.passage] + hit.mention) }
+            let items = fresh.map { SourcedItem(sources: [$0.passage.recordingID], value: $0) }
+            let checked = await SourceCheck.filter(items, marks: marks, snapshots: snapshots(Set(fresh.map(\.passage.recordingID))))
+            leftOut = leftOut || checked.leftOut > 0
+            var queue = checked.allowed.map(\.value)[...]
+            while !queue.isEmpty {
+                guard hits.count < limit else {
+                    exhaustive = false
+                    return
+                }
+                let batch = queue.prefix(limit - hits.count)
+                queue = queue.dropFirst(batch.count)
+                let unknown = Set(batch.map(\.passage.recordingID)).subtracting(versionChecked)
+                if !unknown.isEmpty {
+                    let saved = await index.versions(of: unknown)
+                    currentVersions.merge(saved) { _, latest in latest }
+                    versionChecked.formUnion(unknown)
+                }
+                for hit in batch {
+                    // Passages of another version than the saved transcript's are stale: never returned.
+                    guard ([hit.passage] + hit.mention).allSatisfy({ currentVersions[$0.recordingID] == $0.version }) else {
+                        complete = false
+                        droppedOtherwise = true
+                        continue
+                    }
+                    hits.append(hit)
+                }
+            }
+        }
 
-        // Each match with its neighbours, overlapping windows of one recording merged, read again now.
-        var excerpts: [RetrievedExcerpt] = []
-        for window in Self.windows(for: hits, radius: max(0, request.contextRadius)) {
-            let read = try await index.passages(ofRecording: window.recordingID, ordinals: window.ordinals)
+        // The person's mentions, read whole, so the person scope is applied to every page of matches.
+        var mentions: [IndexedMention] = []
+        if let person {
+            let read = try await index.mentions(of: person, days: days, limit: Self.mentionLimit)
             complete = complete && read.complete
+            mentions = read.mentions.filter { !$0.passages.isEmpty }
+            if read.mentions.count >= Self.mentionLimit {
+                complete = false
+                exhaustive = false
+            }
+        }
+        let mentionsByRecording = Dictionary(grouping: mentions, by: { $0.passages[0].recordingID })
+        func nearestMention(to passage: IndexedPassage) -> IndexedMention? {
+            func distance(_ mention: IndexedMention) -> Int {
+                mention.passages.map { abs($0.ordinal - passage.ordinal) }.min() ?? Int.max
+            }
+            return mentionsByRecording[passage.recordingID]?
+                .filter { distance($0) <= Self.personRadius }
+                .min { distance($0) < distance($1) }
+        }
+
+        if person != nil && mentions.isEmpty {
+            // Nobody by that name: no match can be near a mention.
+        } else if terms.isEmpty {
+            // No question words: the mentions themselves, best first.
+            await take(mentions.flatMap { mention in mention.passages.map { Hit(passage: $0, mention: mention.passages) } })
+        } else {
+            // The question's own words first, then filling from the earlier questions' too.
+            var passes: [[String]] = []
+            if !plan.current.isEmpty { passes.append(plan.current) }
+            if !plan.earlier.isEmpty { passes.append(terms) }
+            for words in passes where hits.count < limit {
+                var offset = 0
+                var page = Self.candidateLimit
+                while hits.count < limit {
+                    guard offset < Self.maximumScanned else {
+                        complete = false
+                        exhaustive = false
+                        break
+                    }
+                    let read = try await index.passages(matchingAny: words, days: days, offset: offset, limit: page)
+                    complete = complete && read.complete
+                    offset += read.passages.count
+                    var found: [Hit] = []
+                    for passage in read.passages {
+                        if person == nil {
+                            found.append(Hit(passage: passage, mention: []))
+                        } else if let mention = nearestMention(to: passage) {
+                            found.append(Hit(passage: passage, mention: mention.passages))
+                        }
+                    }
+                    await take(found)
+                    guard read.passages.count == page else { break }
+                    page = min(page * 4, Self.maximumPage)
+                }
+            }
+        }
+        // Matches past the `limit`th were not looked at.
+        if hits.count >= limit { exhaustive = false }
+        guard !hits.isEmpty else {
+            var result = RetrievalResult.empty(terms: terms, days: days, complete: complete)
+            result.allMatchesPrivate = leftOut && exhaustive && !droppedOtherwise
+            result.privateMatchesLeftOut = leftOut
+            if leftOut { result.marksUnavailable = await marks.unavailable() }
+            return result
+        }
+
+        // Each match with its neighbours, overlapping windows of one recording merged, read again now
+        // together with the mentions that keep them.
+        var mentionOf: [Key: [IndexedPassage]] = [:]
+        for hit in hits { mentionOf[Key(hit.passage)] = hit.mention }
+        var excerpts: [RetrievedExcerpt] = []
+        for window in Self.windows(for: hits.map(\.passage), radius: max(0, request.contextRadius)) {
+            let kept = window.matches + window.matches.flatMap { mentionOf[Key($0)] ?? [] }
+            let lower = min(window.ordinals.lowerBound, kept.map(\.ordinal).min() ?? window.ordinals.lowerBound)
+            let upper = max(window.ordinals.upperBound, kept.map(\.ordinal).max() ?? window.ordinals.upperBound)
+            let read = try await index.passages(ofRecording: window.recordingID, ordinals: lower...upper)
+            complete = complete && read.complete
+            note(read.passages)
             let current = Dictionary(read.passages.map { ($0.ordinal, $0) }, uniquingKeysWith: { first, _ in first })
-            // A match whose passage changed since it was found (a save in between) drops its window.
-            guard window.matches.allSatisfy({ current[$0.ordinal]?.hash == $0.hash }) else { continue }
+            // A match or mention whose passage changed since it was found (a save in between), or a read
+            // mixing versions, drops the window rather than return words that are no longer there.
+            guard kept.allSatisfy({ current[$0.ordinal]?.hash == $0.hash && current[$0.ordinal]?.version == $0.version }),
+                  Set(read.passages.map(\.version)).count <= 1 else {
+                droppedOtherwise = true
+                continue
+            }
             let matchOrdinals = Set(window.matches.map(\.ordinal))
             let passages = read.passages
-                .filter { days?.contains($0.day) ?? true }
+                .filter { window.ordinals.contains($0.ordinal) && (days?.contains($0.day) ?? true) }
                 .map { RetrievedPassage($0, isMatch: matchOrdinals.contains($0.ordinal)) }
+            // A window whose matches all moved out of the date scope meanwhile adds nothing.
+            guard passages.contains(where: \.isMatch) else {
+                droppedOtherwise = true
+                continue
+            }
             excerpts.append(RetrievedExcerpt(recordingID: window.recordingID, passages: passages))
         }
 
-        // The same shared check again on what is returned, with the marks as they stand now.
-        let recheck = await SourceCheck.filter(excerpts.map { SourcedItem(sources: [$0.recordingID], value: $0) }, marks: marks)
+        // The same shared check again on what is returned, with the marks as they stand now and the
+        // sources stored with the passages read.
+        let recheck = await SourceCheck.filter(excerpts.map { SourcedItem(sources: [$0.recordingID], value: $0) }, marks: marks,
+                                               snapshots: snapshots(Set(excerpts.map(\.recordingID))))
         leftOut = leftOut || recheck.leftOut > 0
         let returned = recheck.allowed.map(\.value)
         var unavailable: String?
         if leftOut { unavailable = await marks.unavailable() }
-        return RetrievalResult(excerpts: returned, terms: terms, days: days, allMatchesPrivate: returned.isEmpty && leftOut,
+        return RetrievalResult(excerpts: returned, terms: terms, days: days,
+                               allMatchesPrivate: returned.isEmpty && leftOut && exhaustive && !droppedOtherwise,
                                privateMatchesLeftOut: leftOut, indexComplete: complete, marksUnavailable: unavailable)
-    }
-
-    /// The first of each passage (recording and ordinal), in order.
-    static func distinct(_ passages: [IndexedPassage]) -> [IndexedPassage] {
-        struct Key: Hashable { let recordingID: String; let ordinal: Int }
-        var seen: Set<Key> = []
-        return passages.filter { seen.insert(Key(recordingID: $0.recordingID, ordinal: $0.ordinal)).inserted }
     }
 
     struct Window: Equatable {

@@ -32,6 +32,9 @@ private func seedPhaseZeroLibrary(_ library: URL) async throws {
     let db = try SQLiteDatabase(url: library.appending(path: "transcript-search.sqlite3"), create: false)
     try db.execute("DROP TABLE passage_fts")
     try db.execute("DROP TABLE passages")
+    try db.execute("DROP TABLE passage_sources")
+    // `main`'s index never sets the passage marker (review round 1, F2).
+    try db.execute("PRAGMA user_version = 0")
     try Data("4 GMT".utf8).write(to: library.appending(path: ".transcript-projections"))
 }
 
@@ -246,6 +249,10 @@ private func seedPhaseZeroLibrary(_ library: URL) async throws {
     let second = try #require(try await store.passages(matchingAny: ["garnet"]).passages.first)
     #expect(second.sourceRevision == nil)
     #expect(second.hash != first.hash)
+    // Review F1: each passage carries the version and covered span of the JSON it was indexed from.
+    let saved = try #require(try await store.snapshot(for: "r"))
+    #expect(second.version == saved.version && second.version != first.version)
+    #expect(second.span == saved.transcript.coveredSpan)
 }
 
 // MARK: Benchmark
