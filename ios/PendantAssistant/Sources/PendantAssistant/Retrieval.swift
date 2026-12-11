@@ -437,7 +437,8 @@ public struct PassageRetriever: Sendable {
         guard limit > 0, !terms.isEmpty || person != nil else { return .empty(terms: terms, days: days, complete: true) }
 
         var complete = true
-        // Every match was looked at: no cap stopped the search and `limit` was not reached.
+        // Every match was looked at: no cap stopped the search, `limit` was not reached, every read was
+        // complete and the index did not change between reads.
         var exhaustive = true
         // A match was left out as Private, or for something else (a stale version, a changed passage).
         var leftOut = false
@@ -451,8 +452,13 @@ public struct PassageRetriever: Sendable {
         // The index's generation at each read. Reads that disagree saw it change: paging by offset may
         // then have skipped a match, so the result is neither complete nor exhaustive (review round 2, G3).
         var generations: Set<UInt64?> = []
+        // A read that is not complete (the index not yet current, a row left out as damaged, a capped
+        // mention search) may have missed a match, so no claim about every match holds (review round 3, H1).
         func noteRead(_ isComplete: Bool, at generation: UInt64?) {
-            complete = complete && isComplete
+            if !isComplete {
+                complete = false
+                exhaustive = false
+            }
             generations.insert(generation)
             if generations.count > 1 {
                 complete = false

@@ -290,7 +290,8 @@ extension TranscriptIndex {
 
     /// Rows of `passageColumns`. A row whose numbers or source do not read back (damaged at rest) is
     /// skipped and counted in `passageDamage`, so the read is reported as not complete (review round 2,
-    /// F-b). A stored empty revision reads back as the empty string, never as no revision.
+    /// F-b); a span whose length is not finite is damaged too (round 3). A stored empty revision reads
+    /// back as the empty string, never as no revision.
     private func readPassages(_ sql: String, _ arguments: [String]) throws -> [TranscriptPassage] {
         var result: [TranscriptPassage] = []
         try db.query(sql, arguments) { row in
@@ -298,7 +299,7 @@ extension TranscriptIndex {
             func number(_ column: Int32) -> Double? { Double(SQLiteDatabase.text(row, column)).flatMap { $0.isFinite ? $0 : nil } }
             let version = SQLiteDatabase.text(row, 7)
             guard let start = number(2), let end = number(3), let date = number(5), let spanStart = number(9),
-                  let spanEnd = number(10), spanStart <= spanEnd, !version.isEmpty else {
+                  let spanEnd = number(10), spanStart <= spanEnd, (spanEnd - spanStart).isFinite, !version.isEmpty else {
                 passageDamage.record()
                 return
             }
