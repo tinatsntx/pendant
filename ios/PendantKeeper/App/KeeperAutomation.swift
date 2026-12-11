@@ -4,6 +4,7 @@ import Observation
 import PendantConversations
 import PendantModels
 import PendantTranscripts
+import PendantTranscriptsUI
 import UIKit
 @preconcurrency import UserNotifications
 
@@ -123,6 +124,28 @@ final class KeeperAutomation {
             try self.requestCharging(nil)
         })
     }
+
+    /// Phase 2b: how Today reads a day's conversation cards, through the cards' read API with Keeper's own
+    /// Private marks (held marks included, so a card turns Private as soon as its mark is asked for). Reading
+    /// only: cards are written by the charging run. Without Keeper's Private marks, no card is read and Today
+    /// shows its content from before cards.
+    nonisolated static func todayCards(store: TranscriptStore) -> TodayCardsLoader {
+        guard let privacy = KeeperPrivacy.shared, let support = try? SyncJournalStore.defaultDirectory() else { return .unavailable }
+        let marks = privacy.marks
+        // A cache of its own for each read, so a cache the charging run rebuilt is never read through an old
+        // connection.
+        // As the removal below: with a day marked and the privacy index stale (just after unlocking), the marks
+        // judge every recording Private, so bring the index up to date first, through one refresh shared by the
+        // pager's pages. If the marks still cannot judge, the read says so (`cardsAndCacheState`) and Today says
+        // the marks can't be read (time and duration only) and reads again, rather than labelling cards Private.
+        return TodayCardsLoader(reader: {
+            if await marks.unavailable() != nil { await todayPrivacyRefresh.run() }
+            return ConversationCardReader(store: store, cache: ConversationCache(support: support), marks: marks)
+        })
+    }
+
+    /// The privacy-index refresh Today's day pages share, so neighbouring pages never scan side by side.
+    nonisolated static let todayPrivacyRefresh = TodayCardsRefresh { await KeeperMedia.ensurePrivacyIndex() }
 
     /// Phase 2a: right after the owner marks a day or a recording Private, removes every conversation card
     /// drawn from a recording the marks now judge Private, so its text does not wait in `Assistant Cache` for

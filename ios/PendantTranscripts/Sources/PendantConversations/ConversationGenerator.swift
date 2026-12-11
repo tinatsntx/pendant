@@ -9,12 +9,16 @@ public final class ConversationActivity: @unchecked Sendable {
     private let lock = NSLock()
     private var running = false
     private var day: String?
+    private var finished = 0
 
     public init() {}
 
     /// The day whose cards are being written now, if any.
     public var generatingDay: String? { lock.withLock { day } }
     public var isRunning: Bool { lock.withLock { running } }
+    /// How many charge runs have ended in this process, so Today can read its cards again once one has (Phase 2b):
+    /// a run's cache commits do not change the transcripts, so nothing else tells it.
+    public var finishedRuns: Int { lock.withLock { finished } }
 
     func begin() -> Bool {
         lock.withLock {
@@ -30,6 +34,7 @@ public final class ConversationActivity: @unchecked Sendable {
         lock.withLock {
             running = false
             day = nil
+            finished += 1
         }
     }
 }

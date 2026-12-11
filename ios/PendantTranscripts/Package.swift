@@ -22,14 +22,16 @@ let package = Package(
     targets: [
         .target(name: "PendantTranscripts", swiftSettings: speechAssetSettings),
         .target(name: "PendantTodayListing"),
-        .target(name: "PendantTranscriptsUI", dependencies: ["PendantTranscripts", "PendantTodayListing"], swiftSettings: speechAssetSettings),
+        // Today's conversation cards (Phase 2b) read through PendantConversations' read API only.
+        .target(name: "PendantTranscriptsUI", dependencies: ["PendantTranscripts", "PendantTodayListing", "PendantConversations"],
+                swiftSettings: speechAssetSettings),
         // Phase 2a conversation cards: segmentation, the rebuildable Assistant Cache store and the charge run.
         // It reads TranscriptStore's read API only and writes nothing but Assistant Cache.
         .target(name: "PendantConversations", dependencies: [
             "PendantTranscripts", .product(name: "PendantModels", package: "PendantAssistant"),
         ]),
         .testTarget(name: "PendantTranscriptsTests", dependencies: [
-            "PendantTranscripts", "PendantTranscriptsUI", "PendantConversations",
+            "PendantTranscripts", "PendantTranscriptsUI", "PendantConversations", "PendantTodayListing",
             .product(name: "PendantModels", package: "PendantAssistant"),
             .product(name: "PendantModelsTesting", package: "PendantAssistant"),
             // Phase 3a: retrieval run end to end over a real store and FTS5 index.
