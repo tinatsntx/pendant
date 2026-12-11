@@ -479,8 +479,10 @@ public enum TodoExtraction {
         guard join == "and" || join == "y", let first = part.first else { return false }
         let rest = part.dropFirst()
         guard let next = rest.first else { return true }
-        // English "and Lee" names another recipient. Spanish "y lee" can mean "and read".
-        if join == "and", first == "lee" { return true }
+        // A Spanish inflection alone does not introduce a new task after English
+        // "and" (Lee, Leo, Lea). Keep explicit infinitives and Spanish "y lee".
+        if join == "and", TodoDedupe.spanishOnlyForms.contains(first),
+           TodoDedupe.actionByForm[first] != first { return true }
         // In "phone chargers" the noun modifies an accessory. "Phone Bob" is still an instruction.
         if first == "phone", ["charger", "chargers", "case", "cases", "cable", "cables",
                               "battery", "batteries", "adapter", "adapters"].contains(next) { return true }
@@ -793,7 +795,7 @@ public enum TodoDedupe {
 
     /// Common to-do verbs, folded, in the forms said: what an action does, not what it is about. Words that are as
     /// often things ("book", "water", "file", "order") are left out: they stay object words.
-    static let actionByForm: [String: String] = {
+    private static let verbForms: (actions: [String: String], spanishOnly: Set<String>) = {
         let english = [
             "call", "phone", "ring", "email", "send", "write", "buy", "get", "pick", "drop", "bring", "take", "pay",
             "fix", "repair", "ask", "tell", "remind", "finish", "start", "make", "do", "clean", "wash", "cook", "visit",
@@ -807,8 +809,12 @@ public enum TodoDedupe {
         }
         for verb in english {
             let action = ["phone", "ring"].contains(verb) ? "call" : verb
-            register(action, [verb, verb + "s", verb + "ed", verb + "ing", verb + "d"])
-            if verb.hasSuffix("e") { forms[String(verb.dropLast()) + "ing"] = action }
+            // Unconditional suffixes made ordinary words like "dos" and "seed" into actions.
+            let third = ["do", "go", "fix", "wash", "finish"].contains(verb) ? "es" : "s"
+            let silentE = verb.hasSuffix("e") && verb != "see"
+            let stem = silentE ? String(verb.dropLast()) : verb
+            register(action, [verb, verb + third, stem + "ing"])
+            if !["see", "do", "go"].contains(verb) { forms[stem + "ed"] = action }
         }
         // Gerunds that are as often things ("the meeting", "the dry cleaning") stay object words.
         for word in ["meeting", "cleaning", "washing", "cooking", "reading", "finding", "setting"] { forms[word] = nil }
@@ -819,17 +825,20 @@ public enum TodoDedupe {
             "give": ["gave", "given"], "find": ["found"], "speak": ["spoke", "spoken"], "drop": ["dropping"], "put": ["putting"],
         ]
         for (verb, spellings) in irregular { register(verb, spellings) }
+        let englishForms = Set(forms.keys)
         let spanishAr = ["llamar", "comprar", "enviar", "mandar", "pagar", "llevar", "reservar", "arreglar", "preguntar",
                          "terminar", "limpiar", "lavar", "cocinar", "visitar", "renovar", "firmar", "cancelar",
                          "regar", "sacar", "buscar", "contestar", "avisar", "recordar", "entregar", "revisar", "hablar",
                          "llamarle", "llamarla", "comprarle", "mandarle", "enviarle", "escribirle"]
-        let spanishErIr = ["escribir", "imprimir", "traer", "recoger", "pedir", "decir", "hacer", "ver", "devolver", "leer", "responder",
+        let spanishErIr = ["escribir", "imprimir", "traer", "recoger", "pedir", "decir", "hacer", "devolver", "leer", "responder",
                            "recibir", "abrir", "poner", "venir"]
         // Regular endings on the empty stem of "ir" would turn "a", "en" and "es" into verbs.
         register("ir", ["ir", "voy", "vas", "va", "vamos", "vaya", "vayan", "ido", "yendo"])
+        register("ver", ["ver", "veo", "ves", "ve", "vemos", "ven", "vea", "vean", "visto", "viendo"])
         for verb in spanishAr where verb.hasSuffix("ar") {
             let stem = String(verb.dropLast(2))
-            register(verb, [verb, stem + "o", stem + "a", stem + "as", stem + "amos", stem + "an", stem + "e", stem + "ado",
+            let beforeE = stem.hasSuffix("g") ? stem + "u" : stem
+            register(verb, [verb, stem + "o", stem + "a", stem + "as", stem + "amos", stem + "an", beforeE + "e", stem + "ado",
                             stem + "ando"])
         }
         for verb in spanishAr where !verb.hasSuffix("ar") { forms[verb] = String(verb.dropLast(2)) }
@@ -838,8 +847,10 @@ public enum TodoDedupe {
             register(verb, [verb, stem + "o", stem + "e", stem + "es", stem + "emos", stem + "imos", stem + "en", stem + "a",
                             stem + "ido", stem + "iendo"])
         }
-        return forms
+        return (forms, Set(forms.keys).subtracting(englishForms))
     }()
+    static let actionByForm = verbForms.actions
+    fileprivate static let spanishOnlyForms = verbForms.spanishOnly
     static let actionVerbs = Set(actionByForm.keys).union(particles)
 
     /// Use the same time exclusions for key comparisons and adjacent quote words.
@@ -937,6 +948,8 @@ public enum TodoDedupe {
             return firstSpoken != secondSpoken
         }
         if !shared.isEmpty {
+            // A single shared object can fall below the ratio when only the verb form changed.
+            if actions == otherActions, words.filter({ actionByForm[$0] == nil }) == others.filter({ actionByForm[$0] == nil }) { return true }
             if Double(shared.count) / Double(words.union(others).count) >= sharedWords { return true }
             if min(words.count, others.count) >= 2, words.isSubset(of: others) || others.isSubset(of: words) { return true }
         }
