@@ -620,7 +620,7 @@ public actor AssistantStore: AskHistoryStore {
             }
         }
         if version < 2 {
-            try transaction(db, step: "assistant.migrate.2.commit") { try Self.createTodoTables(db) }
+            try transaction(db, step: "assistant.migrate.2.commit") { try Self.createTodoTables(db, checkpoint: checkpoint) }
         }
     }
 }

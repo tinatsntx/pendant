@@ -19,7 +19,9 @@ import PendantModels
 // - `todo_days`: per day pulled whole, the fingerprint of its allowed passages and the writer.
 
 extension AssistantStore: TodoStore {
-    static func createTodoTables(_ db: StoreDatabase) throws {
+    /// Creates version 2's tables. `checkpoint` runs between them (the fault harness's step
+    /// `assistant.migrate.2.tables`), so a fault in the middle of the upgrade is tested as well as one at its commit.
+    static func createTodoTables(_ db: StoreDatabase, checkpoint: (String) throws -> Void = { _ in }) throws {
         try db.execute("""
             CREATE TABLE todo_lists (
                 id TEXT PRIMARY KEY NOT NULL,
@@ -31,6 +33,7 @@ extension AssistantStore: TodoStore {
         // Keeper's own list. Its time is fixed, so every upgrade writes the same row.
         try db.execute("INSERT INTO todo_lists (id, name, position, created) VALUES (?, ?, 0, 0)",
                        [.text(TodoList.defaultID), .text(TodoList.defaultName)])
+        try checkpoint("assistant.migrate.2.tables")
         try db.execute("""
             CREATE TABLE todos (
                 id TEXT PRIMARY KEY NOT NULL,

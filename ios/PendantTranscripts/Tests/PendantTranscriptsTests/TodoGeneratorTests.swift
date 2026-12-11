@@ -1,6 +1,6 @@
 import Foundation
 import PendantAssistant
-import PendantAssistantStore
+@testable import PendantAssistantStore
 @testable import PendantConversations
 import PendantModels
 import PendantModelsTesting
@@ -604,6 +604,49 @@ func drawn(from id: String, _ list: [Todo]) -> [Todo] { list.filter { $0.sources
     flag.set(false)
     #expect(try await world.generator().run(until: .distantFuture) == .finished)
     #expect(!(try await world.todos.todos()).isEmpty)
+}
+
+/// Mac verify of 29f6614, item 2: the to-do step has no `isProtectedDataAvailable` check. A locked iPhone reaches it in
+/// one of two ways: marks that can't judge (above: `.privacyUnknown` before anything is read or written), or a store
+/// whose file can't be opened while locked, as here. That store reads as unavailable; the step writes nothing, sets
+/// nothing aside and records nothing but the retry count any step that stores nothing moves, and asks for another
+/// charging run within the limit. Unlocked, the next run goes on.
+@MainActor
+@Test func aLockedToDoStoreWritesNothingAndAsksForAnotherRun() async throws {
+    let world = try await makeTodoWorld()
+    defer { try? FileManager.default.removeItem(at: world.cards.root) }
+    #expect(try await world.generator().run(until: .distantFuture) == .finished)
+    let before = try await world.todos.todos()
+    // New words to pull, then the iPhone locks: the file is there but can't be opened (SQLITE_CANTOPEN, 14).
+    try await world.store.save(cardsTranscript(cardsID(91), start: cardsDate(cardsDay2, "18:00:00"), [
+        (0, 20, "I need to buy the synthetic light bulbs."),
+    ]))
+    await world.todos.close()
+    let bytes = try Data(contentsOf: world.todos.url)
+    await world.todos.setStateReadFailure(14)
+    let box = RetryBox(), requests = CallCount()
+    let progress = ConversationProgress()
+    let step = await TodoChargeRun.perform(afterTranscription: nil, deadline: .distantFuture, store: world.store, retries: box.retries,
+                                           todosOutOfDate: { true },
+                                           run: { _ in try await world.generator(progress: progress).run(until: .distantFuture) },
+                                           request: { requests.call() })
+    #expect(step == .rescheduled)
+    #expect(requests.value == 1 && box.value == 1)
+    #expect(progress.committed == 0)
+    // The same file, byte for byte, and nothing beside it.
+    #expect(try Data(contentsOf: world.todos.url) == bytes)
+    #expect(try FileManager.default.contentsOfDirectory(atPath: world.todos.url.deletingLastPathComponent().path)
+            == [AssistantStore.fileName])
+    // Unlocked: everything is there, and the next run pulls the new words and starts the count again.
+    await world.todos.setStateReadFailure(nil)
+    #expect(try await world.todos.todos() == before)
+    let unlocked = await TodoChargeRun.perform(afterTranscription: nil, deadline: .distantFuture, store: world.store,
+                                               retries: box.retries, todosOutOfDate: { true },
+                                               run: { progress in try await world.generator(progress: progress).run(until: .distantFuture) },
+                                               request: { requests.call() })
+    #expect(unlocked == .finished)
+    #expect(box.value == 0)
+    #expect(todoTexts(try await world.todos.todos()).contains("I need to buy the synthetic light bulbs"))
 }
 
 @Test func anotherRunUnderWayIsNotJoined() async throws {
