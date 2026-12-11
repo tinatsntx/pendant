@@ -413,3 +413,21 @@ func requestText(_ request: ModelRequest) -> String { request.messages.map(\.tex
     #expect(joined.first?.sources.map(\.recordingID) == [cardsID(60), cardsID(61)])
     #expect(try await world.reader().cards(for: cardsDay2).cards.count == 2)
 }
+
+/// Round 1, finding 6c: a day whose cards are removed leaves none of their text in the file's free pages.
+/// Nothing is written over the freed space here, so only `PRAGMA secure_delete` clears it.
+@Test func aRemovedDayLeavesNoTextInTheFile() async throws {
+    let world = try makeCardsWorld()
+    defer { try? FileManager.default.removeItem(at: world.root) }
+    try await seedCardsLibrary(world.store)
+    #expect(try await world.generator().run(until: .distantFuture) == .finished)
+    let words = ["Violet", "violet", "bicycle", "Bicycle", "workshop", "brakes"]
+    let raw = try Data(contentsOf: world.cache.url)
+    #expect(words.contains { raw.range(of: Data($0.utf8)) != nil }, "day 2's card text was never stored")
+    try await world.cache.removeDays(notIn: [cardsDay1])
+    #expect(try await world.cache.days() == [cardsDay1])
+    let after = try Data(contentsOf: world.cache.url)
+    for word in words {
+        #expect(after.range(of: Data(word.utf8)) == nil, "\(word) left in the file")
+    }
+}
