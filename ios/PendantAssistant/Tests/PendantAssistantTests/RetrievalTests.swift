@@ -795,6 +795,200 @@ private func callArguments(of name: String, in code: String) -> [String] {
     #expect(!recheck.allMatchesPrivate && !recheck.indexComplete)
 }
 
+// MARK: Review round 3, mutation coverage (PR #53)
+
+/// A source as Keeper checks it, from a page revision.
+private func checkedSource(_ id: String, revision: String) -> TranscriptSource {
+    TranscriptSource.checked(recordingID: id, audio: nil, revision: revision, span: nil, version: "v1")!
+}
+
+/// One archive page of the test device's session.
+private func onePageRange(_ page: UInt32) -> RecordingRange {
+    RecordingRange(device: "dev", session: 1, epoch: "e1", start: PagePosition(page: page, packet: 0),
+                   end: PagePosition(page: page, packet: PagePosition.endOfPage))
+}
+
+private func emptyLibrary() -> AssistantLibrary {
+    AssistantLibrary(support: FileManager.default.temporaryDirectory.appending(path: "retrieval-\(UUID().uuidString)",
+                                                                               directoryHint: .isDirectory))
+}
+
+/// Kills M1 at the first check (`snapshots: nil` there). The index stored rid(10)'s passages with a
+/// source running onto page 11, which is Private; looked up by ID, its saved transcript names page 10
+/// only. The first check must judge the stored source, so rid(10) never takes the only place
+/// (`limit` 1) and the public rid(20) is returned. In Keeper a looked-up source that differs from the
+/// indexed one also differs in version, which `versions(of:)` drops right after; here the versions
+/// agree, so only the snapshot keeps rid(10) out of the place.
+@Test func theFirstCheckJudgesTheStoredSourceNotTheLookedUpOne() async throws {
+    let index = MemoryIndex()
+    index.add(rid(10), day: "2026-11-29", ["Synthetic quartz plan."], revision: "10:11:2")
+    index.add(rid(20), day: "2026-11-28", ["Synthetic quartz notes."])
+    let library = emptyLibrary()
+    try library.setPrivate(true, range: onePageRange(11))
+    let lookedUp = FixedTranscriptSources([rid(10): checkedSource(rid(10), revision: "10:10:1"),
+                                           rid(20): checkedSource(rid(20), revision: "20:20:1")])
+    let marks = StoredPrivacyMarks(library: library, transcripts: lookedUp, archive: ArchivePageIndex())
+    let result = try await PassageRetriever(index: index, marks: marks, now: { noon("2026-11-30") })
+        .retrieve(RetrievalRequest(question: "quartz plan", limit: 1, contextRadius: 0))
+    #expect(result.passages.map(\.recordingID) == [rid(20)])
+    #expect(result.privateMatchesLeftOut)
+}
+
+/// Kills M1 at the final check (`snapshots: nil` there). After the version check, page 11 is marked
+/// Private and a save lands whose index commit fails: the JSON now names page 10 only, while the index
+/// still holds the text whose source runs onto page 11. The final check must judge the source of the
+/// text it returns, so that text is left out; judged by the saved JSON it would leak.
+@Test func theFinalCheckJudgesTheStoredSourceNotTheLookedUpOne() async throws {
+    let library = emptyLibrary()
+    let sources = SwitchingSources([rid(10): checkedSource(rid(10), revision: "10:11:2")])
+    let index = SaveBeforeContextIndex(library: library, sources: sources, privatePage: 11,
+                                       saved: [rid(10): checkedSource(rid(10), revision: "10:10:1")])
+    index.base.add(rid(10), day: "2026-11-29", ["Synthetic quartz plan."], revision: "10:11:2")
+    let marks = StoredPrivacyMarks(library: library, transcripts: sources, archive: ArchivePageIndex())
+    let result = try await PassageRetriever(index: index, marks: marks, now: { noon("2026-11-30") })
+        .retrieve(RetrievalRequest(question: "quartz plan", contextRadius: 0))
+    #expect(index.contextReads == 1)
+    #expect(result.excerpts.isEmpty && result.privateMatchesLeftOut)
+    #expect(!everything(in: result).contains("quartz plan."))
+}
+
+/// Kills M2 (two disagreeing reads of one recording trusted). The page read and the context read report
+/// different stored sources for rid(1), each valid alone. Provenance that changed within one retrieval
+/// is untrusted, so the recording is Private.
+@Test func disagreeingStoredSourcesWithinOneRetrievalAreRefused() async throws {
+    let index = SourceChangingIndex(contextRevision: "1:2:2")
+    index.base.add(rid(1), day: "2026-11-29", ["Synthetic beryl words."], revision: "1:1:1")
+    let marks = StoredPrivacyMarks(library: emptyLibrary(), transcripts: FixedTranscriptSources([:]), archive: ArchivePageIndex())
+    let result = try await PassageRetriever(index: index, marks: marks, now: { noon("2026-11-30") })
+        .retrieve(RetrievalRequest(question: "beryl", contextRadius: 0))
+    #expect(result.excerpts.isEmpty && result.privateMatchesLeftOut)
+    #expect(!everything(in: result).contains("beryl words"))
+}
+
+/// Kills M4 (only the matches re-checked at the context read) and M5 at the hash branch (a dropped
+/// window not marking the result incomplete). Only the mention passage's words differ at the context
+/// read, with the same version and no index change, as damage at rest would show it. In Keeper a save
+/// rewrites every passage of a recording under one new version, so the version check alone would catch
+/// a save; this pins the hash check on the mention for the case a save cannot explain.
+@Test func aMentionAloneDifferingAtTheContextReadDropsTheWindow() async throws {
+    let index = MentionDamagingIndex()
+    index.base.add(rid(3), day: "2026-11-29", ["Then Maria Lopez joined.", "Filler.", "The synthetic budget was short."])
+    let result = try await PassageRetriever(index: index, marks: PrivateIDs(ids: []), now: { noon("2026-11-30") })
+        .retrieve(RetrievalRequest(question: "budget", person: "Maria Lopez", contextRadius: 0))
+    #expect(index.contextReads >= 1)
+    #expect(result.excerpts.isEmpty && result.changedMatchesLeftOut)
+    #expect(!result.indexComplete && !result.nothingMatched)
+}
+
+/// Kills M5 at the scope branch: a match whose day moved out of the scope at the context read, with no
+/// index change between reads, still leaves the result incomplete.
+@Test func aMatchMovedOutOfScopeWithoutAnIndexChangeIsIncomplete() async throws {
+    let index = DayMovingIndex()
+    index.base.add(rid(4), day: "2026-11-29", ["The synthetic invoice is due."])
+    let result = try await PassageRetriever(index: index, marks: PrivateIDs(ids: []), now: { noon("2026-11-30") })
+        .retrieve(RetrievalRequest(question: "invoice", scope: .custom(from: "2026-11-29", through: "2026-11-29")))
+    #expect(result.excerpts.isEmpty && result.changedMatchesLeftOut)
+    #expect(!result.indexComplete && !result.nothingMatched)
+}
+
+/// Saved transcripts' sources as looked up by ID, which a save can change.
+private final class SwitchingSources: TranscriptSourceReader, @unchecked Sendable {
+    private let lock = NSLock()
+    private var current: [String: TranscriptSource]
+    init(_ sources: [String: TranscriptSource]) { current = sources }
+    func set(_ sources: [String: TranscriptSource]) { lock.withLock { current = sources } }
+    func sources(of recordingIDs: Set<String>) async -> [String: TranscriptSource] {
+        lock.withLock { current.filter { recordingIDs.contains($0.key) } }
+    }
+}
+
+/// At the first context read, marks `privatePage` Private and saves `saved` as the JSON's sources, with
+/// the index left as it was (its commit failed).
+private final class SaveBeforeContextIndex: PassageIndexReading, @unchecked Sendable {
+    let base = MemoryIndex()
+    let library: AssistantLibrary
+    let sources: SwitchingSources
+    let privatePage: UInt32
+    let saved: [String: TranscriptSource]
+    private let lock = NSLock()
+    private var reads = 0
+    var contextReads: Int { lock.withLock { reads } }
+    init(library: AssistantLibrary, sources: SwitchingSources, privatePage: UInt32, saved: [String: TranscriptSource]) {
+        self.library = library
+        self.sources = sources
+        self.privatePage = privatePage
+        self.saved = saved
+    }
+    func timeZone() async -> TimeZone { utc }
+    func passages(matchingAny terms: [String], days: ClosedRange<String>?, offset: Int,
+                  limit: Int) async throws -> IndexedPassageRead {
+        try await base.passages(matchingAny: terms, days: days, offset: offset, limit: limit)
+    }
+    func mentions(of name: String, days: ClosedRange<String>?, limit: Int) async throws -> IndexedMentionRead {
+        try await base.mentions(of: name, days: days, limit: limit)
+    }
+    func passages(ofRecording id: String, ordinals: ClosedRange<Int>) async throws -> IndexedPassageRead {
+        let first = lock.withLock { () -> Bool in reads += 1; return reads == 1 }
+        if first {
+            try library.setPrivate(true, range: onePageRange(privatePage))
+            sources.set(saved)
+        }
+        return try await base.passages(ofRecording: id, ordinals: ordinals)
+    }
+    func versions(of recordingIDs: Set<String>) async -> [String: String] { await base.versions(of: recordingIDs) }
+}
+
+/// Reads context with every passage's stored source revision replaced, words and version unchanged.
+private final class SourceChangingIndex: PassageIndexReading, @unchecked Sendable {
+    let base = MemoryIndex()
+    let contextRevision: String
+    init(contextRevision: String) { self.contextRevision = contextRevision }
+    func timeZone() async -> TimeZone { utc }
+    func passages(matchingAny terms: [String], days: ClosedRange<String>?, offset: Int,
+                  limit: Int) async throws -> IndexedPassageRead {
+        try await base.passages(matchingAny: terms, days: days, offset: offset, limit: limit)
+    }
+    func mentions(of name: String, days: ClosedRange<String>?, limit: Int) async throws -> IndexedMentionRead {
+        try await base.mentions(of: name, days: days, limit: limit)
+    }
+    func passages(ofRecording id: String, ordinals: ClosedRange<Int>) async throws -> IndexedPassageRead {
+        var read = try await base.passages(ofRecording: id, ordinals: ordinals)
+        read.passages = read.passages.map { var changed = $0; changed.sourceRevision = contextRevision; return changed }
+        return read
+    }
+    func versions(of recordingIDs: Set<String>) async -> [String: String] { await base.versions(of: recordingIDs) }
+}
+
+/// Reads context with the mention passage (ordinal 0) holding other words and hash, its version and
+/// every other passage unchanged, and the index itself untouched.
+private final class MentionDamagingIndex: PassageIndexReading, @unchecked Sendable {
+    let base = MemoryIndex()
+    private let lock = NSLock()
+    private var reads = 0
+    var contextReads: Int { lock.withLock { reads } }
+    func timeZone() async -> TimeZone { utc }
+    func passages(matchingAny terms: [String], days: ClosedRange<String>?, offset: Int,
+                  limit: Int) async throws -> IndexedPassageRead {
+        try await base.passages(matchingAny: terms, days: days, offset: offset, limit: limit)
+    }
+    func mentions(of name: String, days: ClosedRange<String>?, limit: Int) async throws -> IndexedMentionRead {
+        try await base.mentions(of: name, days: days, limit: limit)
+    }
+    func passages(ofRecording id: String, ordinals: ClosedRange<Int>) async throws -> IndexedPassageRead {
+        lock.withLock { reads += 1 }
+        var read = try await base.passages(ofRecording: id, ordinals: ordinals)
+        read.passages = read.passages.map { passage in
+            guard passage.ordinal == 0 else { return passage }
+            var damaged = passage
+            damaged.text = "Then someone joined."
+            damaged.hash = "damaged#0"
+            return damaged
+        }
+        return read
+    }
+    func versions(of recordingIDs: Set<String>) async -> [String: String] { await base.versions(of: recordingIDs) }
+}
+
 /// Mentions read as not complete, as the store reports past its split-name candidate cap.
 private final class IncompleteMentionsIndex: PassageIndexReading, @unchecked Sendable {
     let base = MemoryIndex()
