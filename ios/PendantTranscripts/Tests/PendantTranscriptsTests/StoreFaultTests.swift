@@ -333,11 +333,44 @@ func expectOnlyStoreFiles(in library: URL, _ label: Comment) throws {
     }
 }
 
+/// Ask's passage index (phase 3a) against the JSON. When the index reports itself complete, every record
+/// that decodes under its own name has exactly its passages (offsets, days, starts and words, so no stale
+/// offsets after a replacement), each is found by its words, and no other recording has any: words
+/// carried over from an older index stay in phrase search only. With `requireComplete`, the index must
+/// be complete.
+func expectPassagesMatchJSON(_ library: URL, in store: TranscriptStore, requireComplete: Bool,
+                             _ label: Comment) async throws {
+    let probe = try await store.passages(ofRecording: "", ordinals: 0...0)
+    if requireComplete { #expect(probe.complete, "\(label): the passage index is not complete") }
+    guard probe.complete else { return }
+    var expected: [String: [PassageRow]] = [:]
+    let files = (try? FileManager.default.contentsOfDirectory(at: library.appending(path: "recordings"),
+                                                              includingPropertiesForKeys: nil)) ?? []
+    for url in files where url.pathExtension == "json" {
+        guard let data = try? Data(contentsOf: url), let transcript = try? TranscriptStore.decode(Transcript.self, from: data),
+              recordFile(library, transcript.recordingID).lastPathComponent == url.lastPathComponent else { continue }
+        expected[transcript.recordingID] = await store.passageRows(in: transcript)
+    }
+    #expect(try await store.passageRecordingIDs() == Set(expected.filter { !$0.value.isEmpty }.keys), label)
+    for (id, rows) in expected {
+        let read = try await store.passages(ofRecording: id, ordinals: 0...Int.max)
+        #expect(read.passages.map {
+            PassageRow(ordinal: $0.ordinal, startOffset: $0.startOffset, endOffset: $0.endOffset, day: $0.day, date: $0.date,
+                       text: $0.text)
+        } == rows, "\(label): \(id)'s passages differ from its JSON")
+        for row in rows {
+            let found = try await store.passages(matchingAny: [row.text], limit: 50).passages
+            #expect(found.contains { $0.recordingID == id && $0.ordinal == row.ordinal }, "\(label): \(row.text) not found")
+        }
+    }
+}
+
 /// Relaunch on `library` and check it fully: committed words, readable days, a rebuild from the JSON,
 /// no phantom days, a summary pass that finishes, and the JSON alone holding every word it should.
 func expectRecovered(_ operation: StoreOperation, at library: URL, succeeded: Bool, _ label: Comment) async throws {
     let store = try TranscriptStore(directory: library, timeZone: .gmt)
     try await expectCommittedWords(operation, in: store, succeeded: succeeded, label)
+    try await expectPassagesMatchJSON(library, in: store, requireComplete: false, label)
     _ = try await store.transcriptDay(faultDay1)
     _ = try await store.transcriptDay(faultDay2)
     if operation.seedsDayOneSummary {
@@ -352,6 +385,7 @@ func expectRecovered(_ operation: StoreOperation, at library: URL, succeeded: Bo
     // Search rebuilds from the JSON and keeps every committed word, including those only in the index.
     try await store.rebuild()
     try await expectCommittedWords(operation, in: store, succeeded: succeeded, label)
+    try await expectPassagesMatchJSON(library, in: store, requireComplete: true, label)
     #expect(try await store.carriedOverRecordings() == operation.carriedOver(succeeded: succeeded), label)
     if operation == .restoreDamaged {
         // The damaged bytes are kept unchanged wherever the record went.
@@ -366,6 +400,11 @@ func expectRecovered(_ operation: StoreOperation, at library: URL, succeeded: Bo
     try await DailySummarizer(model: nil).regenerateChangedDays(in: store)
     #expect(try await store.daysNeedingSummary().isEmpty, label)
     try expectOnlyStoreFiles(in: library, label)
+
+    // Relaunched again, the passage index is current with no rebuild.
+    let again = try TranscriptStore(directory: library, timeZone: .gmt)
+    try await expectPassagesMatchJSON(library, in: again, requireComplete: true, label)
+    #expect(await again.rebuildAttempts == 0, label)
 
     // The JSON alone holds every committed word that has a record.
     try FileManager.default.removeItem(at: library.appending(path: "transcript-search.sqlite3"))
@@ -406,6 +445,7 @@ func runFaultCase(_ operation: StoreOperation, target: Int?, fault: InjectedFaul
         // readable index exists.
         if operation != .recoverUnreadableIndex {
             try await expectCommittedWords(operation, in: store, succeeded: false, label)
+            try await expectPassagesMatchJSON(library, in: store, requireComplete: false, label)
         }
         try expectOnlyStoreFiles(in: library, label)
         plan.free()
@@ -475,7 +515,7 @@ func everyWriteStepSurvivesAFullDiskAndAKill(_ operation: StoreOperation) async 
     let reopened = try TranscriptStore(directory: library, timeZone: .gmt)
     #expect(try await reopened.search("ghostly orchard").map(\.recordingID) == ["ghost"])
     #expect(try await reopened.search("amber lantern").map(\.recordingID) == ["alpha"])
-    #expect(String(decoding: try Data(contentsOf: library.appending(path: ".transcript-projections")), as: UTF8.self) == "4 GMT")
+    #expect(String(decoding: try Data(contentsOf: library.appending(path: ".transcript-projections")), as: UTF8.self) == "5 GMT")
     // Saving the recording again replaces the carried words and ends the carry-over.
     try await reopened.save(faultWords("ghost", "Restored orchard synthetic words.", at: faultDate("2026-12-03T12:00:00Z")))
     #expect(try await reopened.carriedOverRecordings().isEmpty)

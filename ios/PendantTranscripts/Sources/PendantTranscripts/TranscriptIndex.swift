@@ -44,7 +44,7 @@ struct TranscriptIndex {
 
     private static let opening: Character = "\u{1}"
     private static let closing: Character = "\u{2}"
-    private let db: SQLiteDatabase
+    let db: SQLiteDatabase
 
     /// With `create` false, a missing index is an error and no file is created.
     init(url: URL, create: Bool = true) throws {

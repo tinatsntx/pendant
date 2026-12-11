@@ -15,7 +15,7 @@ let package = Package(
                       "PendantKeeperApp.swift", "RecordingsTab.swift", "StorageTrial.swift",
                       "Info-iCloud.plist", "PendantKeeper-iCloud.entitlements",
                       "AISettingsView.swift", "AIServices.swift",
-                      "KeeperHandoff.swift", "HandoffViews.swift", "KeeperShortcuts.swift"]
+                      "KeeperHandoff.swift", "HandoffViews.swift", "KeeperShortcuts.swift", "KeeperRetrieval.swift"]
         ),
         .testTarget(
             name: "PendantKeeperTests",
