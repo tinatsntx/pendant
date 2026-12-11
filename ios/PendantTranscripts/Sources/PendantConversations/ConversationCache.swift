@@ -139,6 +139,9 @@ public actor ConversationCache {
     private var spillsBeforeCommit = false
     /// Tests only: called after each read step, to write from another connection between them.
     private var readHook: @Sendable (String) -> Void = { _ in }
+    /// Tests only: called as a card or a day write starts, with its commit step's name, before anything is
+    /// opened or begun, to change the Private marks and remove cards from another connection right then.
+    private var beforeWrite: @Sendable (String) async -> Void = { _ in }
 
     /// `support` is the app's support folder, the parent of `Transcript Library` and `Assistant Library`.
     public init(support: URL) {
@@ -149,6 +152,7 @@ public actor ConversationCache {
     func setCheckpoint(_ checkpoint: @escaping @Sendable (String) throws -> Void) { self.checkpoint = checkpoint }
     func setSpillsBeforeCommit(_ spills: Bool) { spillsBeforeCommit = spills }
     func setReadHook(_ hook: @escaping @Sendable (String) -> Void) { readHook = hook }
+    func setBeforeWrite(_ hook: @escaping @Sendable (String) async -> Void) { beforeWrite = hook }
     /// Tests only: `PRAGMA secure_delete` on the open connection, or nil when none is open.
     func secureDeleteSetting() throws -> Int64? {
         guard let database else { return nil }
@@ -208,7 +212,8 @@ public actor ConversationCache {
 
     /// Stores one card in one transaction, replacing the card with its ID. The day is no longer whole until
     /// `replaceDay` finishes it.
-    public func storeConversation(_ conversation: StoredConversation, position: Int) throws {
+    public func storeConversation(_ conversation: StoredConversation, position: Int) async throws {
+        await beforeWrite("cache.conversation.commit")
         let db = try requireOpen()
         try transaction(db, step: "cache.conversation.commit") {
             try db.execute("DELETE FROM days WHERE day = ?", [conversation.day])
@@ -218,7 +223,8 @@ public actor ConversationCache {
     }
 
     /// Replaces a day's cards in one transaction and marks the day whole.
-    public func replaceDay(_ stored: StoredDay) throws {
+    public func replaceDay(_ stored: StoredDay) async throws {
+        await beforeWrite("cache.day.commit")
         let db = try requireOpen()
         try transaction(db, step: "cache.day.commit") {
             try deleteDay(stored.day, in: db)
@@ -250,7 +256,8 @@ public actor ConversationCache {
     /// stores each Private conversation's card, which has no text. The day is no longer whole until
     /// `replaceDay` finishes it.
     func storePrivate(_ cards: [(position: Int, conversation: StoredConversation)], removing ids: Set<String>,
-                      on day: String) throws {
+                      on day: String) async throws {
+        await beforeWrite("cache.private.commit")
         let db = try requireOpen()
         try transaction(db, step: "cache.private.commit") {
             try db.execute("DELETE FROM days WHERE day = ?", [day])

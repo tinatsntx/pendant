@@ -27,13 +27,21 @@ enum CacheOperation: String, CaseIterable, Sendable {
     /// The owner marked a recording Private after its card was written: the card is removed as the mark is
     /// saved (`removeCards(nowPrivateUnder:)`), then the charge run stores its Private card.
     case markedPrivate
+    /// The same mark, but the charge run is the first to act on it (the removal at the mark failed or the app
+    /// was killed first): its first step on the day removes the card's text and stores its Private card.
+    case markedPrivateNoPurge
+
+    /// The words of a recording the operation's marks make Private, which no cache file may hold once the
+    /// cache has recovered.
+    var privateWords: [String] { [.markedPrivate, .markedPrivateNoPurge].contains(self) ? ferryWords : [] }
 }
 
 let prunedDay = "2026-11-20"
 
-/// The marks each operation's charge run sees: `markedPrivate` has day 1's second recording marked.
+/// The marks each operation's charge run sees: `markedPrivate` and `markedPrivateNoPurge` have day 1's second
+/// recording marked.
 func cacheMarks(_ operation: CacheOperation) -> TestMarks {
-    operation == .markedPrivate ? TestMarks([cardsID(20)]) : TestMarks()
+    operation.privateWords.isEmpty ? TestMarks() : TestMarks([cardsID(20)])
 }
 
 func cacheGenerator(_ support: URL, cache: ConversationCache? = nil, marks: TestMarks = TestMarks()) throws -> ConversationGenerator {
@@ -72,7 +80,7 @@ func seedCache(_ operation: CacheOperation, _ support: URL) async throws {
         try SQLiteDatabase(url: url).execute("PRAGMA user_version = 99")
         // A rollback-journal database never opens its `-shm`, so SQLite leaves it for the reset to remove.
         try Data(repeating: 0x5a, count: 512).write(to: support.appending(path: "Assistant Cache/conversations.sqlite3-shm"))
-    case .firstBuild, .prune, .markedPrivate:
+    case .firstBuild, .prune, .markedPrivate, .markedPrivateNoPurge:
         break
     }
 }
@@ -140,9 +148,11 @@ func expectNoWrongCards(_ support: URL, reference: [String: StoredDay], before: 
 }
 
 /// Relaunch on `support` and check it fully: no wrong cards, transcripts untouched, then a fault-free
-/// charge run rebuilds exactly the reference and leaves only the cache's own files.
+/// charge run rebuilds exactly the reference and leaves only the cache's own files, which hold none of
+/// `privateWords` (the text of a recording the marks make Private) in any byte.
 func expectCacheRecovered(_ support: URL, reference: [String: StoredDay], before: [String: StoredDay],
-                          transcripts: [String: String], marks: TestMarks = TestMarks(), _ label: Comment) async throws {
+                          transcripts: [String: String], marks: TestMarks = TestMarks(), privateWords: [String] = [],
+                          _ label: Comment) async throws {
     try await expectNoWrongCards(support, reference: reference, before: before, marks: marks, label)
     let library = support.appending(path: "Transcript Library", directoryHint: .isDirectory)
     #expect(fileDigests(library) == transcripts, "\(label): transcripts or daily notes changed")
@@ -159,6 +169,8 @@ func expectCacheRecovered(_ support: URL, reference: [String: StoredDay], before
     }
     let siblings = try FileManager.default.contentsOfDirectory(atPath: support.path).sorted()
     #expect(siblings == ["Assistant Cache", "Transcript Library"], label)
+    let held = cacheFilesHold(support, privateWords)
+    #expect(held.isEmpty, "\(label): text from the Private recording left in the cache files: \(held)")
 }
 
 /// One case: seed, run with the fault at checkpoint `target` (none: record the steps), check the cache
@@ -187,7 +199,8 @@ func runCacheFaultCase(_ operation: CacheOperation, target: Int?, fault: Injecte
     } catch { succeeded = false }
     let label: Comment = "\(operation.rawValue), \(fault.rawValue) at checkpoint \(target.map { String($0) } ?? "none") (\(plan.firedStep ?? "-"))"
     guard let target else {
-        try await expectCacheRecovered(support, reference: reference, before: before, transcripts: transcripts, marks: marks, label)
+        try await expectCacheRecovered(support, reference: reference, before: before, transcripts: transcripts, marks: marks,
+                                       privateWords: operation.privateWords, label)
         return FaultOutcome(steps: plan.steps, succeeded: succeeded)
     }
     #expect(plan.firedStep != nil, "\(label): checkpoint \(target) never ran")
@@ -197,9 +210,11 @@ func runCacheFaultCase(_ operation: CacheOperation, target: Int?, fault: Injecte
         // While the disk is still full, cards are right or missing, and the transcripts are untouched.
         try await expectNoWrongCards(support, reference: reference, before: before, marks: marks, label)
         plan.free()
-        try await expectCacheRecovered(support, reference: reference, before: before, transcripts: transcripts, marks: marks, label)
+        try await expectCacheRecovered(support, reference: reference, before: before, transcripts: transcripts, marks: marks,
+                                       privateWords: operation.privateWords, label)
     case .kill:
-        try await expectCacheRecovered(killed, reference: reference, before: before, transcripts: transcripts, marks: marks, label)
+        try await expectCacheRecovered(killed, reference: reference, before: before, transcripts: transcripts, marks: marks,
+                                       privateWords: operation.privateWords, label)
     }
     return FaultOutcome(steps: plan.steps, succeeded: succeeded)
 }
@@ -236,6 +251,8 @@ func everyCacheWriteStepSurvivesAFullDiskAndAKill(_ operation: CacheOperation) a
     // The mark removes the card's row at once; the charge run then stores its Private card before any other
     // work on the day, and stores the day whole.
     #expect(steps[.markedPrivate] == ["cache.purge.commit", "cache.private.commit", "cache.day.commit"])
+    // Without the removal at the mark, the charge run's first step on the day removes the text.
+    #expect(steps[.markedPrivateNoPurge] == ["cache.private.commit", "cache.day.commit"])
 }
 
 /// A kill in the middle of a card's transaction, with its pages already in the file, rolls back on the next
