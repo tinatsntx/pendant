@@ -354,33 +354,38 @@ public enum TodoExtraction {
     /// A checked to-do, or nil: `quote` must hold a word worth grounding on and appear in `checkedText` (the
     /// passage, or the piece of it that was sent), and `text` must be one non-empty line with a letter, at most
     /// `maximumText` characters. Its due date comes from the sentence the quote was said in, only when that
-    /// sentence states one (`TodoDueDates`), resolved against when the passage was said.
+    /// sentence states one (`TodoDueDates`), resolved against when the passage was said. That sentence is looked
+    /// for in `checkedText`, never in the rest of the passage, so a quote said again in a piece that was not sent
+    /// never lends it that piece's day (Codex review, PR #62, r4892750373); `said`, when given, is the sentence.
     public static func candidate(text: String, quote: String, in checkedText: String, passage: TodoPassage,
-                                 timeZone: TimeZone) -> TodoCandidate? {
+                                 timeZone: TimeZone, said: String? = nil) -> TodoCandidate? {
         let line = tidy(text)
         let quoted = tidy(quote)
         guard !line.isEmpty, line.count <= maximumText, line.contains(where: \.isLetter) else { return nil }
         guard !quoted.isEmpty, quoted.count <= maximumQuote, AskCitations.hasContentWord(quoted, in: checkedText),
               AskCitations.contains(checkedText, quote: quoted) else { return nil }
-        let due = TodoDueDates.resolve(sentence(of: quoted, in: passage.text), spokenAt: passage.date, timeZone: timeZone)
+        let due = TodoDueDates.resolve(said ?? sentence(of: quoted, in: checkedText), spokenAt: passage.date, timeZone: timeZone)
         return TodoCandidate(text: line, due: due, sources: [passage.source(quote: quoted)])
     }
 
     /// The extractive engine's sentence as a to-do: the sentence, cut at a word to `maximumText` characters,
     /// quoting its first words (at most `maximumQuote` characters). Nil for a sentence with no word to ground on.
+    /// Its due date is read from the sentence itself: its quote, clipped, may also open an earlier sentence.
     public static func extractive(sentence: String, passage: TodoPassage, timeZone: TimeZone) -> TodoCandidate? {
         let line = tidy(sentence)
         let text = clipped(line, characters: maximumText, ellipsis: true)
         let quote = clipped(line, characters: maximumQuote, ellipsis: false)
-        return candidate(text: text, quote: quote, in: passage.text, passage: passage, timeZone: timeZone)
+        return candidate(text: text, quote: quote, in: passage.text, passage: passage, timeZone: timeZone, said: line)
     }
 
     /// The sentence of `text` holding `quote`, or the whole text when none does. A period ends a sentence only
     /// at the end of the text or before white space and a character that is not lower case, so "p.m.", "a.m.",
     /// "3.5" and "9 p.m. tomorrow" stay whole (Gemini review G3); "!", "?", "。", "！", "？" and a line break always end
     /// one. A quote with a period of its own that does cut ("Dr. Lee") spans the pieces it cuts, so the sentence is
-    /// the shortest run of consecutive pieces holding the whole quote, the first when two are as short: a day named
-    /// in the next sentence is never its due date (review round 1, C6).
+    /// the shortest run of consecutive pieces holding the whole quote: a day named in the next sentence is never its
+    /// due date (review round 1, C6). Of runs as short, the first that frames an action ("I must call Alice on
+    /// Friday" over "I used to call Alice on Monday", `TodoDedupe.framingWords`), else the first (Codex review,
+    /// PR #62, r4892750373).
     static func sentence(of quote: String, in text: String) -> String {
         let wanted = QueryTerms.words(quote)
         guard !wanted.isEmpty else { return text }
@@ -396,18 +401,26 @@ public enum TodoExtraction {
         // of pieces was cubic (Codex review, PR #62).
         var words: [String] = []
         var piece: [Int] = []
+        var frames = Array(repeating: false, count: pieces.count)
         for (number, range) in pieces.enumerated() {
             for word in QueryTerms.words(String(text[range])) {
                 words.append(word)
                 piece.append(number)
+                if TodoDedupe.framingWords.contains(word) { frames[number] = true }
             }
         }
         guard wanted.count <= words.count else { return text }
-        var best: (first: Int, last: Int)?
+        var best: (first: Int, last: Int, frames: Bool)?
         for place in 0...(words.count - wanted.count) where words[place] == wanted[0] {
             guard words[place..<(place + wanted.count)].elementsEqual(wanted) else { continue }
-            let found = (first: piece[place], last: piece[place + wanted.count - 1])
-            if best.map({ found.last - found.first < $0.last - $0.first }) ?? true { best = found }
+            let first = piece[place], last = piece[place + wanted.count - 1]
+            let found = (first: first, last: last, frames: frames[first...last].contains(true))
+            guard let current = best else {
+                best = found
+                continue
+            }
+            let span = found.last - found.first, bestSpan = current.last - current.first
+            if span < bestSpan || (span == bestSpan && found.frames && !current.frames) { best = found }
         }
         return best.map { String(text[pieces[$0.first].lowerBound..<pieces[$0.last].upperBound]) } ?? text
     }
@@ -456,18 +469,27 @@ public enum TodoExtraction {
 /// kept when the owner edits it. Its quote marks (`quoteMarks`) are fixed with it: each pair of words its
 /// quotes say one after the other, as a short digest, so a deleted to-do keeps them with no quote.
 ///
-/// A candidate is the same item as a stored to-do when their keys are equal, or when they share a source
-/// passage (the same recording, with passage times that overlap within `overlapSlack`) and either
-/// - at least half of their key words are shared, or one key holds every word of the other (of two words at
-///   least): a re-transcription that moved the passage's times or changed a word, the model's short
-///   instruction ("Call the plumber") against the extractive engine's whole sentence ("I need to call the
-///   plumber tomorrow about the leak"); or
-/// - their quotes say the same words: at least half of the shorter quote's word pairs (one at least) are in the
-///   other's, as when the model words an item anew ("Phone the plumber") from the words it was said in.
+/// Only what an action is about can make two wordings one item (Codex review, PR #62, r4892750363). A key's
+/// words are of three kinds: framing (`framingWords`: "need", "must", "tengo"), the time it is due (`timeWords`:
+/// "tomorrow", "Friday", "mañana", numbers), and its content; its object words are its content without the
+/// common to-do verbs (`actionVerbs`: "call", "email", "llamar"). Framing and time words are left out of the
+/// comparison, and verbs never count as shared.
+///
+/// A candidate is the same item as a stored to-do when their keys are equal and hold an object word, or when
+/// they share a source passage (the same recording, with passage times that overlap within `overlapSlack`) and
+/// - their keys are equal (a key of framing, verbs and a day only, "I need to call tomorrow", is one item only
+///   within its passage);
+/// - their shared object words are at least half of their content words together, or one's content words hold
+///   every one of the other's (two at least), an object word among them: a re-transcription that moved the
+///   passage's times or changed a word, the model's short instruction ("Call the plumber") against the extractive
+///   engine's whole sentence ("I need to call the plumber tomorrow about the leak"); or
+/// - their quotes say the same words: at least half of the shorter quote's marks (one at least) are in the
+///   other's, as when the model words an item anew ("Phone the plumber") from the words it was said in. A mark
+///   is a pair of words said one after the other, an object word one of them.
 ///
 /// So an item the owner decided never comes back from its passage, whichever engine pulls it again and however
 /// it is worded (review round 1, C2), while another item said in the same passage, in other words, is still
-/// listed.
+/// listed: "I need to call Alice" and "I need to call Bob" share framing and a verb only, so they are two.
 public enum TodoDedupe {
     /// Passage times this close still overlap: a re-transcription can move a passage's edges.
     public static let overlapSlack: TimeInterval = 2
@@ -491,9 +513,68 @@ public enum TodoDedupe {
         "acordarme", "acuerdate", "recordar", "recuerda", "olvidar", "olvides", "porfa", "favor",
     ]
 
-    /// The marks of `quotes`: each pair of action words said one after the other (stop words, framing words and
-    /// one-letter words left out, as the key leaves out stop words), folded as the key's words are, as a 64-bit
-    /// FNV-1a digest in hex, each once, sorted, space-separated. Empty when no quote has two such words.
+    /// Words that say when, not what ("tomorrow", "Friday", "mañana", "December", "3"), folded: a shared day is
+    /// not a shared action.
+    static let timeWords: Set<String> = Set(TodoDueDates.weekdays.keys).union(TodoDueDates.months.keys).union([
+        "today", "tonight", "tomorrow", "yesterday", "morning", "afternoon", "evening", "night", "noon", "midnight",
+        "week", "weekend", "month", "year", "next", "later", "soon", "now", "am", "pm", "day", "days", "hour", "hours",
+        "minute", "minutes", "oclock", "hoy", "manana", "noche", "tarde", "mediodia", "semana", "mes", "ano", "proximo",
+        "proxima", "luego", "pronto", "ahora", "dia", "dias", "hora", "horas", "minutos", "pasado",
+    ])
+
+    /// Common to-do verbs, folded, in the forms said: what an action does, not what it is about. Words that are as
+    /// often things ("book", "water", "file", "order") are left out: they stay object words.
+    static let actionVerbs: Set<String> = {
+        let english = [
+            "call", "phone", "ring", "email", "send", "write", "buy", "get", "pick", "drop", "bring", "take", "pay",
+            "fix", "repair", "ask", "tell", "remind", "finish", "start", "make", "do", "clean", "wash", "cook", "visit",
+            "meet", "see", "return", "renew", "sign", "submit", "print", "read", "review", "update", "schedule", "cancel",
+            "sort", "pack", "feed", "collect", "deliver", "move", "reply", "answer", "contact", "follow", "go", "come",
+            "put", "set", "look", "find", "give", "talk", "speak", "message", "text",
+        ]
+        // The particles of phrasal verbs ("pick up", "call back", "drop off") are the verb's too.
+        let particles = ["up", "back", "off", "out", "over", "down", "in", "on"]
+        var forms: Set<String> = []
+        for verb in english {
+            forms.formUnion([verb, verb + "s", verb + "ed", verb + "ing", verb + "d"])
+            if verb.hasSuffix("e") { forms.insert(String(verb.dropLast()) + "ing") }
+        }
+        forms.formUnion(particles)
+        forms.formUnion(["bought", "sent", "took", "taken", "brought", "paid", "made", "did", "done", "wrote", "written",
+                         "got", "gotten", "told", "saw", "seen", "met", "went", "gone", "came", "gave", "given", "found",
+                         "spoke", "spoken", "picking", "dropping", "setting", "putting", "emailing", "emailed"])
+        let spanishAr = ["llamar", "comprar", "enviar", "mandar", "pagar", "llevar", "reservar", "arreglar", "preguntar",
+                         "terminar", "limpiar", "lavar", "cocinar", "visitar", "renovar", "firmar", "imprimir", "cancelar",
+                         "regar", "sacar", "buscar", "contestar", "avisar", "recordar", "entregar", "revisar", "hablar",
+                         "llamarle", "llamarla", "comprarle", "mandarle", "enviarle", "escribirle"]
+        let spanishErIr = ["escribir", "traer", "recoger", "pedir", "decir", "hacer", "ver", "devolver", "leer", "responder",
+                           "recibir", "abrir", "poner", "ir", "venir"]
+        for verb in spanishAr where verb.hasSuffix("ar") {
+            let stem = String(verb.dropLast(2))
+            forms.formUnion([verb, stem + "o", stem + "a", stem + "as", stem + "amos", stem + "an", stem + "e", stem + "ado",
+                             stem + "ando"])
+        }
+        for verb in spanishAr where !verb.hasSuffix("ar") { forms.insert(verb) }
+        for verb in spanishErIr {
+            let stem = String(verb.dropLast(2))
+            forms.formUnion([verb, stem + "o", stem + "e", stem + "es", stem + "emos", stem + "imos", stem + "en", stem + "a",
+                             stem + "ido", stem + "iendo"])
+        }
+        return forms
+    }()
+
+    /// A key's (or a quote's) words that frame nothing and say no time: what the action does and what it is about.
+    static func content(_ words: [String]) -> Set<String> {
+        Set(words.filter { !framingWords.contains($0) && !timeWords.contains($0) && !$0.allSatisfy(\.isNumber) })
+    }
+
+    /// What the action is about: content words that are not a common verb.
+    static func objects(_ content: Set<String>) -> Set<String> { content.subtracting(actionVerbs) }
+
+    /// The marks of `quotes`: each pair of words said one after the other (stop words, framing words and one-letter
+    /// words left out, as the key leaves out stop words) with an object word among the two, so neither framing nor
+    /// a verb and a day decide identity ("call email", "call tomorrow" make none), folded as the key's words are, as
+    /// a 64-bit FNV-1a digest in hex, each once, sorted, space-separated. Empty when no quote has such a pair.
     public static func quoteMarks(_ quotes: [String]) -> String {
         var marks: Set<String> = []
         for quote in quotes {
@@ -502,7 +583,9 @@ public enum TodoDedupe {
                 !stop.contains(word) && !framingWords.contains(word) && (word.count > 1 || word.allSatisfy(\.isNumber))
             }
             guard words.count > 1 else { continue }
-            for index in 1..<words.count { marks.insert(digest(words[index - 1] + " " + words[index])) }
+            for index in 1..<words.count where !objects(content([words[index - 1], words[index]])).isEmpty {
+                marks.insert(digest(words[index - 1] + " " + words[index]))
+            }
         }
         return marks.sorted().joined(separator: " ")
     }
@@ -518,11 +601,14 @@ public enum TodoDedupe {
 
     public static func sameItem(key: String, marks: String = "", sources: [TodoSource],
                                 as otherKey: String, marks otherMarks: String = "", sources otherSources: [TodoSource]) -> Bool {
-        if !key.isEmpty, key == otherKey { return true }
+        let words = content(key.split(separator: " ").map(String.init))
+        let others = content(otherKey.split(separator: " ").map(String.init))
+        let shared = objects(words).intersection(objects(others))
+        if !key.isEmpty, key == otherKey, !objects(words).isEmpty { return true }
         guard sources.contains(where: { one in otherSources.contains { overlaps(one, $0) } }) else { return false }
-        let words = Set(key.split(separator: " ")), others = Set(otherKey.split(separator: " "))
-        if !words.isEmpty, !others.isEmpty {
-            if Double(words.intersection(others).count) / Double(words.union(others).count) >= sharedWords { return true }
+        if !key.isEmpty, key == otherKey { return true }
+        if !shared.isEmpty {
+            if Double(shared.count) / Double(words.union(others).count) >= sharedWords { return true }
             if min(words.count, others.count) >= 2, words.isSubset(of: others) || others.isSubset(of: words) { return true }
         }
         let pairs = Set(marks.split(separator: " ")), otherPairs = Set(otherMarks.split(separator: " "))

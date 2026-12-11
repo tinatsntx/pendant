@@ -9,9 +9,11 @@ import Foundation
 /// - A weekday ("Friday", "on Friday", "by next Friday", "el viernes"): the first such day after the day it
 ///   was said, so "Friday" said on a Friday is a week later. "next" does not add a week. A weekday that has
 ///   passed ("last Friday", "this past Monday", "the previous Tuesday", "el viernes pasado", "el pasado lunes",
-///   "el lunes anterior") is no due date.
+///   "el lunes anterior") is no due date. A weekday followed by a calendar date ("Friday, December 11",
+///   "el viernes 11 de diciembre") is that date, the more exact of the two.
 /// - A month and a day ("December 12", "12 December", "Dec 12th", "12 de diciembre"), with a year when one
-///   follows: that date, or, without a year, its next occurrence on or after the day it was said.
+///   follows: that date, or, without a year, its next occurrence on or after the day it was said, however many
+///   years ahead ("February 29" said in 2026 is 29 February 2028). A date no year has ("April 31") is none.
 /// - With a day, a time: "at 3", "at 3:30 pm", "at 15:00", "3pm", "noon", "a las 5", "a las 17:30",
 ///   "mediodía". "at 3" with no am or pm reads as 3:00 in the afternoon from 1 to 7, else as said. A time
 ///   with no day sets nothing.
@@ -97,6 +99,8 @@ public enum TodoDueDates {
                     || ["pasado", "pasada", "anterior"].contains(next ?? "") {
                     continue
                 }
+                // "Friday, December 11", "el viernes 11 de diciembre": the date that follows is read next instead.
+                if startsCalendarDate(at: index + 1, in: words) { continue }
                 let current = calendar.component(.weekday, from: today)
                 let ahead = (weekday - current + 7) % 7
                 return adding(ahead == 0 ? 7 : ahead)
@@ -127,6 +131,19 @@ public enum TodoDueDates {
         return nil
     }
 
+    /// Whether a month and a day start at `index`: "December 11", "Dec 11th", "11 December", "11 de diciembre", read
+    /// as `date(in:)` reads them.
+    private static func startsCalendarDate(at index: Int, in words: [String]) -> Bool {
+        guard index + 1 < words.count else { return false }
+        let word = words[index], next = words[index + 1]
+        if months[word] != nil, word != "mar", dayOfMonth(next) != nil { return true }
+        guard dayOfMonth(word) != nil else { return false }
+        let joined = next == "de" || next == "of"
+        let monthIndex = index + (joined ? 2 : 1)
+        guard monthIndex < words.count, months[words[monthIndex]] != nil else { return false }
+        return joined || !["may", "mar"].contains(words[monthIndex])
+    }
+
     /// A four-digit year right after `index` (or after "de"/"of"), if any.
     private static func year(after index: Int, in words: [String]) -> Int? {
         var position = index + 1
@@ -146,8 +163,12 @@ public enum TodoDueDates {
             return date
         }
         if let year { return make(year) }
-        if let date = make(thisYear), date >= today { return date }
-        return make(thisYear + 1)
+        // The next occurrence on or after today: within a year for most dates, up to eight years ahead for February
+        // 29 (a century year not divisible by 400 has none). A date no year has is none.
+        for candidate in thisYear...(thisYear + 8) {
+            if let date = make(candidate), date >= today { return date }
+        }
+        return nil
     }
 
     /// `HH:mm` from "at 3", "at 3:30 pm", "15:00", "3pm", "noon", "a las 5", "mediodía"; nil when none.
