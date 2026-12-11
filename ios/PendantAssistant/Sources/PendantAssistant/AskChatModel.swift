@@ -16,6 +16,8 @@ public enum AskChatWording {
     public static let starChanged = "Changed since you starred it"
     public static let emptyChat = "Ask about your recordings. Answers are written on this iPhone and cite the passages they come from."
     public static let historyUnreadable = "Your Ask history couldn't be read just now."
+    /// Retry couldn't read the stored question, so nothing was asked.
+    public static let retryUnreadable = "Your Ask history couldn't be read just now, so this question wasn't asked again. Try again."
     public static let stillAnswering = "Still answering. The answer shows here when it's ready."
     public static let dictationStopped = "Dictation stopped. Type or try the mic again."
 }
@@ -289,6 +291,18 @@ public struct AskChatState: Sendable, Equatable {
         runOpen = true
     }
 
+    /// Retry couldn't read the stored question: the turn shows as it was before Retry, with why, and Retry; no
+    /// run started, and the chat takes questions again (codex review of ce95b76, Z3).
+    public mutating func retryUnread(_ original: AskTurnDisplay) {
+        if let index = turns.firstIndex(where: { $0.id == original.id }) {
+            turns[index] = original
+            turns[index].phase = .failed(AskChatWording.retryUnreadable)
+        }
+        runningID = nil
+        placeholderID = nil
+        runOpen = false
+    }
+
     public mutating func apply(_ event: AskEvent) {
         switch event {
         case .asked(let turn):
@@ -457,7 +471,17 @@ public final class AskChatSession {
         state.retrying(id)
         let engine = self.engine
         task = Task { [weak self] in
-            let stored = (try? await engine.history.turn(id)) != nil
+            // A read that fails is not "never stored": asking again as new would store the question twice
+            // (codex review of ce95b76, Z3). The turn stays as it was, says why, and offers Retry; nothing runs.
+            let stored: Bool
+            do {
+                stored = try await engine.history.turn(id) != nil
+            } catch {
+                guard let self else { return }
+                self.stopRequested = false
+                self.state.retryUnread(turn)
+                return
+            }
             guard let self else { return }
             let run: AskRun
             if stored {
