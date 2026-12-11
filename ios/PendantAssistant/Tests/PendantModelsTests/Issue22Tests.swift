@@ -92,6 +92,7 @@ private let discoveringStub = #"{"schema":1,"providers":[{"id":"stub","kind":"op
         (.invalidResponse, true),
         (.responseTooLarge, true),
         (.unavailable("Synthetic model not ready"), true),
+        (.unsupportedLanguage("Synthetic language not supported"), true),
         (.notConfigured, true),
         (.unauthorized, true),
         (.overBudget, true),

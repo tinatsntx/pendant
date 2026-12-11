@@ -328,8 +328,11 @@ public enum ModelError: Error, Sendable, Equatable {
     /// The response held more than Keeper keeps in memory for one request: a body far ahead of its
     /// reader, or tool-call arguments past their cap. The request is stopped.
     case responseTooLarge
-    /// An on-device model that is not ready, not enabled or not supported on this device.
+    /// An on-device model that is not ready, not enabled or not supported on this device. It may pass.
     case unavailable(String)
+    /// The model does not support the language or locale of the request's text. Unlike `unavailable`,
+    /// the same request meets it again however often it is retried.
+    case unsupportedLanguage(String)
     /// The outbound gate or the usage ledger refused the request before anything was sent (§4.1, §4.3, §4.6).
     case blocked(OutboundRefusal)
 }

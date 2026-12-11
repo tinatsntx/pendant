@@ -1,6 +1,8 @@
 @preconcurrency import BackgroundTasks
 import Foundation
 import Observation
+import PendantConversations
+import PendantModels
 import PendantTranscripts
 import UIKit
 @preconcurrency import UserNotifications
@@ -80,7 +82,65 @@ final class KeeperAutomation {
             catch { NSLog("Keeper could not reschedule transcription: %@", error.localizedDescription) }
             throw error
         }
-        try await coordinator.runCharging(deadline: deadline, expiration: expiration)
+        var transcription: (any Error)?
+        do { try await coordinator.runCharging(deadline: deadline, expiration: expiration) } catch { transcription = error }
+        await writeConversationCards(engine: engine, deadline: deadline, afterTranscription: transcription)
+        if let transcription { throw transcription }
+    }
+
+    private static let cardRetriesKey = "keeper.conversation-cards.retries.v1"
+
+    /// Phase 2a: Today's conversation cards, written to `Assistant Cache` after transcription and daily notes,
+    /// by Apple's on-device model or the extractive fallback, never during a sync batch, within the same
+    /// deadline (docs/keeper-ai-design.md §5.1, §5.4). When to start and when to ask for another charging run
+    /// is `ConversationChargeRun`'s decision.
+    private func writeConversationCards(engine: SyncEngine, deadline: Date, afterTranscription transcription: (any Error)?) async {
+        guard let media, let privacy = KeeperPrivacy.shared, let support = try? SyncJournalStore.defaultDirectory() else { return }
+        let store: TranscriptStore
+        do { store = try media.openTranscriptStore() }
+        catch {
+            NSLog("Keeper could not open transcripts for conversation cards: %@", error.localizedDescription)
+            return
+        }
+        // On device only: ConversationWriter never uses a provider that is not on the phone.
+        let apple = (try? privacy.library.loadCatalog())?.provider("apple").map { AppleOnDeviceProvider(spec: $0) }
+        let cache = ConversationCache(support: support)
+        let marks = privacy.marks
+        let retries = ConversationRetries(count: { UserDefaults.standard.integer(forKey: Self.cardRetriesKey) },
+                                          setCount: { UserDefaults.standard.set($0, forKey: Self.cardRetriesKey) })
+        func generator(_ progress: ConversationProgress = ConversationProgress()) -> ConversationGenerator {
+            ConversationGenerator(store: store, cache: cache, marks: marks, writer: ConversationWriter(provider: apple),
+                                  progress: progress, isSyncBatchRunning: { await MainActor.run { engine.isBusy } })
+        }
+        await ConversationChargeRun.perform(afterTranscription: transcription, deadline: deadline, store: store, retries: retries,
+                                            cardsOutOfDate: { try await generator().needsWork() },
+                                            run: { progress in
+            let running = generator(progress)
+            return try await withTranscriptionDeadline(deadline) { try await running.run(until: deadline) }
+        }, request: {
+            // Card work does not wait on the speech recognizer, so it has no earliest start of its own (#41):
+            // nil lets the system start it whenever it allows, replacing a retry spaced only for transcription.
+            try self.requestCharging(nil)
+        })
+    }
+
+    /// Phase 2a: right after the owner marks a day or a recording Private, removes every conversation card
+    /// drawn from a recording the marks now judge Private, so its text does not wait in `Assistant Cache` for
+    /// the next charging run (`ConversationCache.removeCards(nowPrivateUnder:)`). Best effort, off the main
+    /// actor: a failure is logged without text, and that next run removes the text instead. While a day is
+    /// marked the marks need a current privacy index, so it is refreshed first, as before a hand-off or a
+    /// Shortcut; marks that still cannot judge (a locked iPhone) remove every card with text.
+    nonisolated static func removeConversationCardsNowPrivate() {
+        guard let privacy = KeeperPrivacy.shared, let support = try? SyncJournalStore.defaultDirectory() else { return }
+        let marks = privacy.marks
+        Task.detached(priority: .utility) {
+            if await marks.unavailable() != nil { await KeeperMedia.ensurePrivacyIndex() }
+            do {
+                try await ConversationCache(support: support).removeCards(nowPrivateUnder: marks)
+            } catch {
+                AILog.notice(.cards, "conversation cards could not drop Private text", .error(AILog.ErrorKind(error)))
+            }
+        }
     }
 }
 

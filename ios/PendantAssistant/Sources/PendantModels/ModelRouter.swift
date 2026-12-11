@@ -370,7 +370,7 @@ public struct ModelRouter: Sendable {
     /// The switch lists every case, so a new error or refusal cannot fall back until it is classified.
     public static func fallback(after error: ModelError) -> Fallback {
         switch error {
-        case .offline, .server, .rateLimited, .invalidResponse, .responseTooLarge, .unavailable,
+        case .offline, .server, .rateLimited, .invalidResponse, .responseTooLarge, .unavailable, .unsupportedLanguage,
              .notConfigured, .unauthorized, .overBudget, .contextTooLong:
             return .nextCandidate
         case .blocked(let refusal):

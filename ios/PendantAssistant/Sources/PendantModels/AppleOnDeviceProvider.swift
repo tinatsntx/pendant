@@ -127,7 +127,7 @@ public struct AppleOnDeviceProvider: ModelProvider {
             case .exceededContextWindowSize: return ModelError.contextTooLong
             case .rateLimited, .concurrentRequests: return ModelError.rateLimited(retryAfter: nil)
             case .assetsUnavailable: return ModelError.unavailable("Apple's model is still downloading")
-            case .unsupportedLanguageOrLocale: return ModelError.unavailable("Apple's model does not support this language")
+            case .unsupportedLanguageOrLocale: return ModelError.unsupportedLanguage("Apple's model does not support this language")
             default: return ModelError.invalidResponse
             }
         }
