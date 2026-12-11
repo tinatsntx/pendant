@@ -727,10 +727,10 @@ public enum TodoDedupe {
             if (word == "on" || word == "in"), index + 1 < words.count {
                 let next = words[index + 1]
                 if TodoDueDates.weekdays[next] != nil || TodoDueDates.months[next] != nil { continue }
-                // "Sign in" and "check the guests in" differ from "sign the contract in the office".
+                // A following noun phrase suggests a location ("sign the contract in the office").
+                // A condition such as "when I get home" still leaves "turn the oven on" intact.
                 if index > start + 1, !TodoExtraction.joins.contains(words[index - 1]),
-                   !TodoExtraction.joins.contains(next), !timeWords.contains(next),
-                   !["at", "by", "before", "after", "on", "for", "to"].contains(next) { continue }
+                   ["a", "an", "the", "this", "that", "my", "your", "our", "their"].contains(next) { continue }
             }
             found.insert(word)
         }
@@ -870,8 +870,11 @@ public enum TodoDedupe {
             }
         }
         let left = key.split(separator: " "), right = otherKey.split(separator: " ")
-        // Neither a shared object nor identical quote marks can override conflicting identifiers.
-        guard left.filter({ $0.hasPrefix("#") }) == right.filter({ $0.hasPrefix("#") }) else { return false }
+        // A shorter quote may omit an amount or time. Only two stated, different
+        // identifier sets conflict. Otherwise the ordinary passage and wording rules apply.
+        let leftIDs = left.filter { $0.hasPrefix("#") }
+        let rightIDs = right.filter { $0.hasPrefix("#") }
+        if !leftIDs.isEmpty, !rightIDs.isEmpty, leftIDs != rightIDs { return false }
         let words = content(left.filter { !$0.hasPrefix("#") }.map(String.init))
         let others = content(right.filter { !$0.hasPrefix("#") }.map(String.init))
         // Shared objects and quote marks cannot override opposite actions.
