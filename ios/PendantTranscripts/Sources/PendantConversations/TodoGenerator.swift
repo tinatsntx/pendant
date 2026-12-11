@@ -391,8 +391,10 @@ public struct TodoGenerator: Sendable {
     static func extractive(_ chunk: TodoChunk, passages: [TodoPassage], timeZone: TimeZone) -> [TodoCandidate] {
         var found: [TodoCandidate] = []
         for entry in chunk.entries {
+            // Each sentence's work is linear in its passage; a cancelled run stores nothing it pulled.
+            if Task.isCancelled { break }
             let passage = passages[entry.passage]
-            for sentence in ExtractiveActionItems.sentences(in: entry.text) {
+            for sentence in TodoExtraction.sentences(in: entry.text) where ExtractiveActionItems.isAction(sentence) {
                 if let candidate = TodoExtraction.extractive(sentence: sentence, passage: passage, timeZone: timeZone) {
                     found.append(candidate)
                 }

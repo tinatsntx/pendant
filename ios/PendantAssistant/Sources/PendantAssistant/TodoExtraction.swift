@@ -165,18 +165,42 @@ public enum TodoExtraction {
         return ranges
     }
 
+    /// Words whose period is an abbreviation's, never a sentence's end ("Dr. Lee", "Sra. Ruiz", "Dec. 12"), folded.
+    static let abbreviations: Set<String> = [
+        "dr", "drs", "dra", "mr", "mrs", "ms", "mx", "prof", "st", "jr", "sr", "sra", "srta", "ud", "uds", "vd", "vds",
+        "vs", "etc", "approx", "dept", "inc", "ltd", "mt", "ave", "apt", "sgt", "capt", "lt", "col", "gov", "rev", "hon",
+        "jan", "feb", "apr", "jun", "jul", "aug", "sep", "sept", "oct", "nov", "dec",
+    ]
+
     /// Whether the character at `index` ends a sentence: "!", "?", "。", "！", "？" and a line break always do; a period
     /// only at the end of the text or before white space and a character that is not lower case, so "p.m.", "a.m.",
-    /// "3.5" and "9 p.m. tomorrow" stay whole (Gemini review G3).
-    static func endsSentence(_ text: String, at index: String.Index) -> Bool {
+    /// "3.5" and "9 p.m. tomorrow" stay whole (Gemini review G3), and never after a title or other abbreviation
+    /// (`abbreviations`), so "Dr. Lee" does not end one (Codex review, PR #62). The one rule for due dates, pieces
+    /// and the extractive engine's sentences.
+    public static func endsSentence(_ text: String, at index: String.Index) -> Bool {
         let character = text[index]
         if "!?。！？\n".contains(character) { return true }
         guard character == "." else { return false }
         var after = text.index(after: index)
         if after == text.endIndex { return true }
         guard text[after].isWhitespace else { return false }
+        var start = index
+        while start > text.startIndex, text[text.index(before: start)].isLetter { start = text.index(before: start) }
+        if start < index, abbreviations.contains(QueryTerms.words(String(text[start..<index])).joined()) { return false }
         while after < text.endIndex, text[after].isWhitespace { after = text.index(after: after) }
         return after == text.endIndex || !text[after].isLowercase
+    }
+
+    /// The sentences of `text` by `endsSentence`, each without the mark that ends it, runs of white space made single
+    /// spaces. The extractive engine reads a passage's sentences here (Codex review, PR #62), and judges each by the
+    /// daily notes' cues (`ExtractiveActionItems.isAction`).
+    public static func sentences(in text: String) -> [String] {
+        sentenceRanges(text).compactMap { range -> String? in
+            var sentence = text[range]
+            if let last = sentence.last, ".!?。！？".contains(last) { sentence = sentence.dropLast() }
+            let line = tidy(String(sentence))
+            return line.isEmpty ? nil : line
+        }
     }
 
     /// `text` in pieces of at most `budget` bytes, split at spaces where it can be, a word longer than `budget` at
@@ -358,6 +382,8 @@ public enum TodoExtraction {
     /// the shortest run of consecutive pieces holding the whole quote, the first when two are as short: a day named
     /// in the next sentence is never its due date (review round 1, C6).
     static func sentence(of quote: String, in text: String) -> String {
+        let wanted = QueryTerms.words(quote)
+        guard !wanted.isEmpty else { return text }
         var pieces: [Range<String.Index>] = []
         var start = text.startIndex
         for index in text.indices where endsSentence(text, at: index) {
@@ -365,18 +391,25 @@ public enum TodoExtraction {
             start = text.index(after: index)
         }
         if start < text.endIndex { pieces.append(start..<text.endIndex) }
-        var best: (range: Range<String.Index>, span: Int)?
-        for first in pieces.indices {
-            for last in first..<pieces.count {
-                if let best, last - first >= best.span { break }
-                let range = pieces[first].lowerBound..<pieces[last].upperBound
-                if AskCitations.contains(String(text[range]), quote: quote) {
-                    best = (range, last - first)
-                    break
-                }
+        // Each piece's words once, with the piece each is in (a sentence end is never a letter or digit, so these are
+        // the text's words), then every place the quote's words are said: linear in the text, where trying every run
+        // of pieces was cubic (Codex review, PR #62).
+        var words: [String] = []
+        var piece: [Int] = []
+        for (number, range) in pieces.enumerated() {
+            for word in QueryTerms.words(String(text[range])) {
+                words.append(word)
+                piece.append(number)
             }
         }
-        return best.map { String(text[$0.range]) } ?? text
+        guard wanted.count <= words.count else { return text }
+        var best: (first: Int, last: Int)?
+        for place in 0...(words.count - wanted.count) where words[place] == wanted[0] {
+            guard words[place..<(place + wanted.count)].elementsEqual(wanted) else { continue }
+            let found = (first: piece[place], last: piece[place + wanted.count - 1])
+            if best.map({ found.last - found.first < $0.last - $0.first }) ?? true { best = found }
+        }
+        return best.map { String(text[pieces[$0.first].lowerBound..<pieces[$0.last].upperBound]) } ?? text
     }
 
     /// One line: runs of white space made single spaces.
