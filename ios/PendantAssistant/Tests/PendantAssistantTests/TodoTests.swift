@@ -1146,3 +1146,28 @@ func todoItem(_ id: String, _ state: TodoState, due: String? = nil, day: String 
         #expect(!TodoDedupe.key(list).contains("|"), "\(list)")
     }
 }
+
+/// An article, a person's name or a noun modifier can open the rest of a list.
+@Test func anotherListEntryKeepsTheOriginalDecision() {
+    for (title, sentence) in [
+        ("Call Alice and the plumber", "I need to call Alice and a plumber"),
+        ("Buy milk and bread", "I need to buy milk and a loaf of bread"),
+        ("Call Alice and Lee", "I need to call Alice and Lee about the party"),
+        ("Buy batteries and chargers", "I need to buy batteries and phone chargers"),
+    ] {
+        let passage = todoPassage(31, sentence)
+        let candidate = TodoCandidate(text: sentence, due: nil, sources: [passage.source(quote: sentence)])
+        let marker = Todo(id: "d", text: "", state: .dismissed, origin: .extracted,
+                          day: "2026-12-02", created: todoDate(), updated: todoDate(),
+                          dedupeKey: TodoDedupe.key(title), sources: [passage.source(quote: "")])
+        #expect(!candidate.dedupeKey.contains("|"), "\(sentence)")
+        #expect(TodoDedupe.suppresses(marker, candidate), "\(sentence)")
+    }
+    for word in ["a", "e", "o", "en", "es"] {
+        #expect(TodoDedupe.actionByForm[word] == nil, "\(word)")
+    }
+    for action in ["Call Alice and phone Bob", "Buy batteries and phone the plumber",
+                   "Llamar a Ana y leer el contrato", "Comprar pan y luego ir a casa"] {
+        #expect(TodoDedupe.key(action).contains("|"), "\(action)")
+    }
+}
