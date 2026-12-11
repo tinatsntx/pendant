@@ -1,4 +1,5 @@
 import Foundation
+import PendantModels
 import PendantTranscripts
 
 /// A topic row: a few words, and the passage where the topic first comes up, so a tap plays from there.
@@ -244,6 +245,10 @@ public actor ConversationCache {
             for day in stale { try deleteDay(day, in: db) }
         }
     }
+
+    /// Removes every cached card that draws on a recording the marks now judge Private, as soon as the owner
+    /// marks it. Review round 2 seam: empty until the fix commit.
+    public func removeCards(nowPrivateUnder marks: any PrivacyMarks) async throws {}
 
     // MARK: Opening
 

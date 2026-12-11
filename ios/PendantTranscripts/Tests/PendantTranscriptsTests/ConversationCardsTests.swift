@@ -56,10 +56,11 @@ struct CardsWorld {
 
     func generator(writer: ConversationWriter = .extractiveOnly, marks: any PrivacyMarks = TestMarks(),
                    activity: ConversationActivity = ConversationActivity(),
+                   progress: ConversationProgress = ConversationProgress(),
                    sync: @escaping @Sendable () async -> Bool = { false },
                    now: @escaping @Sendable () -> Date = { cardsDate(cardsDay2, "23:00:00") }) -> ConversationGenerator {
         ConversationGenerator(store: store, cache: cache, marks: marks, writer: writer, activity: activity,
-                              isSyncBatchRunning: sync, now: now)
+                              progress: progress, isSyncBatchRunning: sync, now: now)
     }
 
     func reader(marks: any PrivacyMarks = TestMarks(), activity: ConversationActivity = ConversationActivity()) -> ConversationCardReader {
