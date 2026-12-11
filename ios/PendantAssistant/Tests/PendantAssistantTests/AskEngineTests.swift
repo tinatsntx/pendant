@@ -754,3 +754,177 @@ final class EventBox: @unchecked Sendable {
     #expect(answer.notices.contains(.notGrounded))
     #expect(!answer.isGrounded)
 }
+
+// MARK: Review round 2 of PR #58
+
+/// C1: a follow-up of stop words only ("What did they say about it?", "Tell me more") carries on the earlier
+/// question's one word. Phrase search must still search it, as the opening question's did: an allowed
+/// recording carried over from an older index holds it, so Ask offers it and never claims every match is
+/// Private.
+@Test func aStopWordFollowUpStillPhraseSearchesTheEarlierWord() async throws {
+    let world = AskWorld()
+    world.index.add(askID(10), day: "2026-11-29", ["Synthetic lease terms."])
+    world.marks.set([askID(10)])
+    let phrases = ExactPhrases(hits: [PhraseHit(recordingID: askID(10), offset: 0, snippet: "Synthetic lease terms."),
+                                      PhraseHit(recordingID: askID(30), offset: 0, snippet: "Older lease words.")])
+    let engine = try world.engine(apple: [.text("unused"), .finish], phrases: phrases)
+    let opening = try #require(await collect(engine.ask("What about the lease?")).turn)
+    #expect(opening.answer?.results.map(\.recordingID) == [askID(30)])
+    for question in ["What did they say about it?", "Tell me more"] {
+        let answer = try #require(await collect(engine.ask(question, chatID: opening.chatID)).turn?.answer)
+        #expect(answer.kind != .allMatchesPrivate, "\(question)")
+        #expect(answer.results.map(\.recordingID) == [askID(30)], "\(question)")
+        #expect(answer.notices.contains(.privateLeftOut), "\(question)")
+        #expect(!String(describing: answer).contains("Synthetic lease"))
+    }
+    #expect(world.probes.apple.requests.isEmpty)
+}
+
+/// C1 with no Private match: the stop-word follow-up finds the carried-over recording as the opening did.
+@Test func aStopWordFollowUpFindsTheCarriedOverRecordingWithNoPrivateMatch() async throws {
+    let world = AskWorld()
+    world.index.add(askID(10), day: "2026-11-29", ["The kite is blue."])
+    let phrases = ExactPhrases(hits: [PhraseHit(recordingID: askID(30), offset: 0, snippet: "Older lease words.")])
+    let engine = try world.engine(apple: [.text("unused"), .finish], phrases: phrases)
+    let opening = try #require(await collect(engine.ask("What about the lease?")).turn)
+    #expect(opening.answer?.results.map(\.recordingID) == [askID(30)])
+    let answer = try #require(await collect(engine.ask("Tell me more", chatID: opening.chatID)).turn?.answer)
+    #expect(answer.results.map(\.recordingID) == [askID(30)])
+    #expect(world.probes.apple.requests.isEmpty)
+}
+
+/// Phrase search that, when first asked, finds the marks able to judge again: the archive index became
+/// current while Ask was searching.
+struct SettlingPhrases: PhraseSearching {
+    let inner: ExactPhrases
+    let marks: SwitchableMarks
+    func hasIndexOnlyRecordings() async throws -> Bool { try await inner.hasIndexOnlyRecordings() }
+    func phrase(_ text: String, limit: Int) async throws -> [PhraseHit] {
+        marks.setUnavailable(nil)
+        return try await inner.phrase(text, limit: limit)
+    }
+}
+
+/// C2: retrieval could not judge (a day marked, the archive index not current), so it counted every match
+/// as Private. The marks can judge again by the time phrase search ends, but what retrieval left out was
+/// never judged: Ask never claims every match is Private.
+@Test func marksThatCouldNotJudgeDuringRetrievalNeverGiveAnAllPrivateClaim() async throws {
+    let world = AskWorld()
+    world.index.add(askID(10), day: "2026-11-29", ["Synthetic amber lantern."])
+    world.marks.set([askID(10)])
+    let reason = "Keeper is still checking new recordings. Try again in a moment."
+    world.marks.setUnavailable(reason)
+    let phrases = SettlingPhrases(inner: ExactPhrases(hits: [PhraseHit(recordingID: askID(10), offset: 0,
+                                                                        snippet: "Synthetic amber lantern.")]),
+                                  marks: world.marks)
+    let engine = try world.engine(apple: [.text("unused"), .finish], phrases: phrases)
+    let answer = try #require(await collect(engine.ask("amber lantern")).turn?.answer)
+    #expect(answer.kind != .allMatchesPrivate)
+    #expect(answer.text != AskWording.allMatchesPrivate)
+    #expect(answer.notices.contains(.marksUnavailable(reason)))
+    #expect(answer.results.isEmpty)
+    #expect(world.probes.apple.requests.isEmpty)
+}
+
+/// Marks over page ranges, judged as `StoredPrivacyMarks` judges them: a recording by its transcript as the
+/// index holds it now, or by the snapshot read with the text.
+final class RangeMarks: PrivacyMarks, @unchecked Sendable {
+    private let lock = NSLock()
+    private var marks = PrivateMarkSet()
+    let index: AskIndex
+
+    init(index: AskIndex) { self.index = index }
+
+    func mark(_ range: RecordingRange) { lock.withLock { marks.mark(range) } }
+
+    func privateRecordings(among ids: Set<String>) async -> Set<String> {
+        StoredPrivacyMarks.privateRecordings(among: ids, marks: lock.withLock { marks }, sources: index.sources(of: ids),
+                                             clock: nil)
+    }
+
+    func privateRecordings(among ids: Set<String>, snapshots: [String: TranscriptSource]) async -> Set<String> {
+        StoredPrivacyMarks.privateRecordings(among: ids, marks: lock.withLock { marks }, sources: snapshots, clock: nil)
+    }
+}
+
+/// C3: an earlier answer was drawn from recording 10's transcript of pages 10-15. A re-transcription now
+/// covers pages 10-12 only, and pages 13-15 are marked Private. Judged by the transcript as it is now,
+/// recording 10 is allowed, but the earlier answer came from Private pages: its text never reaches the
+/// model.
+@Test func anEarlierAnswerIsJudgedByTheTranscriptItCameFrom() async throws {
+    let world = AskWorld()
+    world.index.add(askID(10), day: "2026-11-28", ["The canoe budget is ninety."])
+    world.index.setRevision(askID(10), "10:15:6")
+    world.index.add(askID(50), day: "2026-11-29", ["The kite is blue."])
+    let marks = RangeMarks(index: world.index)
+    let now = askNoon(world.today)
+    let ids = world.ids
+    func engine(_ script: [ScriptStep]) throws -> AskEngine {
+        AskEngine(retriever: PassageRetriever(index: world.index, marks: marks, now: { now }),
+                  model: OnDeviceAskModel(router: try askRouter(apple: script, probes: world.probes)),
+                  history: world.store, now: { now }, makeID: { ids.id() })
+    }
+    let first = try engine([.text(#"SECRET-CANOE ninety [1 "canoe budget"]."#), .finish])
+    let opening = try #require(await collect(first.ask("What is the canoe budget?")).turn)
+    #expect(opening.answer?.kind == .model)
+    #expect(sentText(world.probes.apple.requests.last).contains("canoe budget"))
+
+    world.index.setRevision(askID(10), "10:12:3")
+    marks.mark(RecordingRange(device: "dev", session: 1, epoch: "e1", start: PagePosition(page: 13, packet: 0),
+                              end: PagePosition(page: 15, packet: PagePosition.endOfPage)))
+    let later = try engine([.text(#"Blue [1 "kite is blue"]."#), .finish])
+    _ = await collect(later.ask("And the kite colour?", chatID: opening.chatID))
+    let request = try #require(world.probes.apple.requests.last)
+    #expect(world.probes.apple.requests.count == 2)
+    #expect(!sentText(request).contains("SECRET-CANOE"))
+    #expect(sentText(request).contains(AskPromptText.answerLeftOut))
+    #expect(sentText(request).contains("What is the canoe budget?"))
+}
+
+/// A model whose status check runs `onStatus` first: something that happens between retrieval and request
+/// assembly, as `KeeperAsk` awaits the model's status there.
+struct StatusHookModel: AskModelSource {
+    let inner: OnDeviceAskModel
+    let onStatus: @Sendable () -> Void
+    func status() async -> AskModelStatus {
+        onStatus()
+        return await inner.status()
+    }
+    func stream(_ request: ModelRequest) -> AsyncThrowingStream<RoutedEvent, Error> { inner.stream(request) }
+}
+
+/// M1: a recording marked Private after retrieval but before the request is assembled never reaches the
+/// model: assembly's own source check leaves it out.
+@Test func aRecordingMarkedPrivateBeforeAssemblyIsNeverSent() async throws {
+    let world = AskWorld()
+    world.index.add(askID(10), day: "2026-11-29", ["The kite is blue."])
+    let now = askNoon(world.today)
+    let marks = world.marks
+    let model = StatusHookModel(inner: OnDeviceAskModel(router: try askRouter(apple: [.text(#"Blue [1 "kite is blue"]."#), .finish],
+                                                                             probes: world.probes)),
+                                onStatus: { marks.set([askID(10)]) })
+    let engine = AskEngine(retriever: PassageRetriever(index: world.index, marks: marks, now: { now }), model: model,
+                           history: world.store, now: { now })
+    let answer = try #require(await collect(engine.ask("What colour is the kite?")).turn?.answer)
+    #expect(world.probes.apple.requests.isEmpty)
+    #expect(!sentText(world.probes.apple.requests.last).contains("kite is blue"))
+    #expect(answer.kind == .nothingUsable)
+    #expect(!String(describing: answer).contains("kite is blue"))
+}
+
+/// M2: with phrase search on, as Keeper runs Ask, a phrase hit on the Private recording is never listed with
+/// the "nothing outside your Private recordings" reply.
+@Test func onlyPrivateMatchesWithPhraseSearchListNoPrivateHit() async throws {
+    let world = AskWorld()
+    world.index.add(askID(10), day: "2026-11-29", ["The secret orchard plan is ready."])
+    world.marks.set([askID(10)])
+    let phrases = ExactPhrases(hits: [PhraseHit(recordingID: askID(10), offset: 0, snippet: "The secret orchard plan is ready.")])
+    let engine = try world.engine(apple: [.text("should never run"), .finish], phrases: phrases)
+    let (events, turn) = await collect(engine.ask("What about the orchard plan?"))
+    let answer = try #require(turn?.answer)
+    #expect(answer.kind == .allMatchesPrivate)
+    #expect(answer.results.isEmpty && answer.citations.isEmpty && answer.sources.isEmpty)
+    #expect(!answer.results.contains { $0.recordingID == askID(10) })
+    #expect(!String(describing: events).contains("secret orchard"))
+    #expect(world.probes.apple.requests.isEmpty)
+}

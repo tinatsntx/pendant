@@ -64,6 +64,33 @@ final class AskIndex: PassageIndexReading, @unchecked Sendable {
         }
     }
 
+    /// A re-transcription that changes the recording's pages: every passage gets the new revision, and the
+    /// recording's version moves on.
+    func setRevision(_ id: String, _ revision: String) {
+        lock.withLock {
+            generation += 1
+            saved[id, default: 1] += 1
+            for row in rows.indices where rows[row].recordingID == id {
+                rows[row].sourceRevision = revision
+                rows[row].version = "v\(saved[id, default: 1])"
+            }
+        }
+    }
+
+    /// Each recording's transcript source as the index holds it now.
+    func sources(of ids: Set<String>) -> [String: TranscriptSource] {
+        lock.withLock {
+            var result: [String: TranscriptSource] = [:]
+            for id in ids {
+                guard let row = rows.first(where: { $0.recordingID == id }),
+                      let source = TranscriptSource.checked(recordingID: id, audio: nil, revision: row.sourceRevision,
+                                                            span: row.span, version: row.version) else { continue }
+                result[id] = source
+            }
+            return result
+        }
+    }
+
     func timeZone() async -> TimeZone { askZone }
 
     func passages(matchingAny terms: [String], days: ClosedRange<String>?, offset: Int,
