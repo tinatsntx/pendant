@@ -1,5 +1,5 @@
 import Foundation
-import PendantAssistant
+@testable import PendantAssistant
 import PendantModels
 import Testing
 

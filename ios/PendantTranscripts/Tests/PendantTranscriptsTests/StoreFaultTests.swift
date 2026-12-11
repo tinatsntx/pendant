@@ -335,10 +335,11 @@ func expectOnlyStoreFiles(in library: URL, _ label: Comment) throws {
 
 /// Ask's passage index (phase 3a) against the JSON. When the index reports itself complete, every record
 /// that decodes under its own name has exactly its passages (offsets, days, starts and words, so no stale
-/// offsets after a replacement), each is found by its words, and no other recording has any: words
-/// carried over from an older index stay in phrase search only. With `requireComplete`, the index must
-/// be complete.
-func expectPassagesMatchJSON(_ library: URL, in store: TranscriptStore, requireComplete: Bool,
+/// offsets after a replacement), and each is found by its words. A recording whose JSON went missing
+/// at rest keeps its passages until the next rebuild, as it keeps its words; after a rebuild (`exact`)
+/// no other recording has any, so words carried over stay in phrase search only. With
+/// `requireComplete`, the index must be complete.
+func expectPassagesMatchJSON(_ library: URL, in store: TranscriptStore, requireComplete: Bool, exact: Bool = false,
                              _ label: Comment) async throws {
     let probe = try await store.passages(ofRecording: "", ordinals: 0...0)
     if requireComplete { #expect(probe.complete, "\(label): the passage index is not complete") }
@@ -351,7 +352,13 @@ func expectPassagesMatchJSON(_ library: URL, in store: TranscriptStore, requireC
               recordFile(library, transcript.recordingID).lastPathComponent == url.lastPathComponent else { continue }
         expected[transcript.recordingID] = await store.passageRows(in: transcript)
     }
-    #expect(try await store.passageRecordingIDs() == Set(expected.filter { !$0.value.isEmpty }.keys), label)
+    let withPassages = try await store.passageRecordingIDs()
+    let fromJSON = Set(expected.filter { !$0.value.isEmpty }.keys)
+    if exact {
+        #expect(withPassages == fromJSON, "\(label): passages for \(withPassages), JSON for \(fromJSON)")
+    } else {
+        #expect(fromJSON.isSubset(of: withPassages), "\(label): passages for \(withPassages), JSON for \(fromJSON)")
+    }
     for (id, rows) in expected {
         let read = try await store.passages(ofRecording: id, ordinals: 0...Int.max)
         #expect(read.passages.map {
@@ -385,7 +392,7 @@ func expectRecovered(_ operation: StoreOperation, at library: URL, succeeded: Bo
     // Search rebuilds from the JSON and keeps every committed word, including those only in the index.
     try await store.rebuild()
     try await expectCommittedWords(operation, in: store, succeeded: succeeded, label)
-    try await expectPassagesMatchJSON(library, in: store, requireComplete: true, label)
+    try await expectPassagesMatchJSON(library, in: store, requireComplete: true, exact: true, label)
     #expect(try await store.carriedOverRecordings() == operation.carriedOver(succeeded: succeeded), label)
     if operation == .restoreDamaged {
         // The damaged bytes are kept unchanged wherever the record went.
@@ -403,7 +410,7 @@ func expectRecovered(_ operation: StoreOperation, at library: URL, succeeded: Bo
 
     // Relaunched again, the passage index is current with no rebuild.
     let again = try TranscriptStore(directory: library, timeZone: .gmt)
-    try await expectPassagesMatchJSON(library, in: again, requireComplete: true, label)
+    try await expectPassagesMatchJSON(library, in: again, requireComplete: true, exact: true, label)
     #expect(await again.rebuildAttempts == 0, label)
 
     // The JSON alone holds every committed word that has a record.

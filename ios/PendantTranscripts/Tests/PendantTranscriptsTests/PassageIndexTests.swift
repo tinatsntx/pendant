@@ -55,7 +55,7 @@ private func seedPhaseZeroLibrary(_ library: URL) async throws {
     let amber = try await store.passages(matchingAny: ["amber"])
     #expect(amber.complete)
     #expect(amber.passages.map(\.recordingID) == ["alpha"])
-    try await expectPassagesMatchJSON(library, in: store, requireComplete: true, "stamp 3")
+    try await expectPassagesMatchJSON(library, in: store, requireComplete: true, exact: true, "stamp 3")
     // Relaunched, still there, with no further rebuild.
     let reopened = try TranscriptStore(directory: library, timeZone: .gmt)
     #expect(try await reopened.search("ghostly orchard").map(\.recordingID) == ["ghost"])
@@ -73,7 +73,7 @@ private func seedPhaseZeroLibrary(_ library: URL) async throws {
     #expect(try await store.search("ghostly orchard").map(\.recordingID) == ["ghost"])
     #expect(stamp(library) == "5 GMT")
     #expect(try await store.carriedOverRecordings() == ["ghost"])
-    try await expectPassagesMatchJSON(library, in: store, requireComplete: true, "stamp 4")
+    try await expectPassagesMatchJSON(library, in: store, requireComplete: true, exact: true, "stamp 4")
     #expect(try await store.passages(matchingAny: ["ghostly"]).passages.isEmpty)
 }
 
@@ -103,7 +103,7 @@ private func seedPhaseZeroLibrary(_ library: URL) async throws {
     #expect(stamp(library) == "5 GMT")
     #expect(try await store.search("ghostly orchard").map(\.recordingID) == ["ghost"])
     #expect(try await store.carriedOverRecordings() == ["ghost"])
-    try await expectPassagesMatchJSON(library, in: store, requireComplete: true, "after the deferred upgrade")
+    try await expectPassagesMatchJSON(library, in: store, requireComplete: true, exact: true, "after the deferred upgrade")
 }
 
 // MARK: Passage rows follow the JSON
@@ -134,9 +134,9 @@ private func seedPhaseZeroLibrary(_ library: URL) async throws {
     #expect(shorter.map(\.ordinal) == [0, 1])
     #expect(shorter.map(\.startOffset) == [0, 20])
     #expect(try await store.passages(matchingAny: ["topaz"]).passages.isEmpty)
-    try await expectPassagesMatchJSON(library, in: store, requireComplete: true, "replaced")
+    try await expectPassagesMatchJSON(library, in: store, requireComplete: true, exact: true, "replaced")
     try await store.rebuild()
-    try await expectPassagesMatchJSON(library, in: store, requireComplete: true, "rebuilt")
+    try await expectPassagesMatchJSON(library, in: store, requireComplete: true, exact: true, "rebuilt")
 }
 
 /// A passage's day is the day it starts on in the store's zone, by Today's rule, and a recording that
