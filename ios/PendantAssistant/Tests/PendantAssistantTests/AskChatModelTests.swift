@@ -1052,3 +1052,72 @@ actor StarRaceStore: AskHistoryStore {
     #expect(state.acceptsQuestions && !state.runOpen)
     #expect(state.turns.map(\.id) == ["id-2"])
 }
+
+/// A history whose next single-turn read throws, as an I/O error or a store that can't open does.
+actor FlakyTurnStore: AskHistoryStore {
+    let inner: MemoryAskStore
+    private var failsNextTurnRead = false
+
+    init(_ inner: MemoryAskStore) { self.inner = inner }
+
+    func failNextTurnRead() { failsNextTurnRead = true }
+
+    func chats() async throws -> [AskChat] { await inner.chats() }
+    func turns(inChat chatID: String) async throws -> [AskTurn] { await inner.turns(inChat: chatID) }
+    func turn(_ id: String) async throws -> AskTurn? {
+        if failsNextTurnRead {
+            failsNextTurnRead = false
+            throw MemoryAskStore.Full()
+        }
+        return await inner.turn(id)
+    }
+    @discardableResult
+    func addQuestion(_ turn: AskTurn, newChat: AskChat?) async throws -> AskTurn { try await inner.addQuestion(turn, newChat: newChat) }
+    func saveAnswer(_ answer: AskAnswer, forTurn turnID: String) async throws { try await inner.saveAnswer(answer, forTurn: turnID) }
+    func deleteChat(_ chatID: String) async throws { try await inner.deleteChat(chatID) }
+    func star(_ star: StarredPassage) async throws { try await inner.star(star) }
+    func unstar(recordingID: String, offset: TimeInterval) async throws { try await inner.unstar(recordingID: recordingID, offset: offset) }
+    func toggleStar(_ star: StarredPassage) async throws -> Bool { try await inner.toggleStar(star) }
+    func stars() async throws -> [StarredPassage] { await inner.stars() }
+}
+
+/// Z3 (codex review of ce95b76): a Retry whose read of the stored question fails is not taken for "never
+/// stored": nothing is asked or stored, the turn stays as it was with an inline error and Retry, and the chat
+/// takes questions. A later Retry with a working read retries the same question.
+@Test @MainActor func aRetryWhoseHistoryReadFailsAsksNothingAndCanBeRetried() async throws {
+    let world = AskWorld()
+    world.index.add(askID(10), day: "2026-11-29", ["The kite is blue."])
+    let flaky = FlakyTurnStore(world.store)
+    var engine = try world.engine(apple: [.text("Half an answer"), .fail(.server(status: 500))])
+    engine.history = flaky
+    let session = AskChatSession(engine: engine)
+    #expect(session.ask("What colour is the kite?"))
+    await session.idle()
+    let failed = try #require(session.state.turns.first)
+    #expect(failed.canRetry && failed.text == "Half an answer")
+    let chatID = try #require(session.storedChatID)
+    #expect(world.probes.apple.requests.count == 1)
+
+    // Retry, and Stop while its read of the stored question is still waiting; the read fails.
+    await flaky.failNextTurnRead()
+    session.retry(failed.id)
+    session.stop()
+    await session.idle()
+    #expect(await world.store.turns(inChat: chatID).map(\.id) == [failed.id], "a failed read stored the question again")
+    #expect(world.probes.apple.requests.count == 1, "a failed read asked the model")
+    #expect(session.state.turns.map(\.id) == [failed.id], "the turn was replaced")
+    let kept = try #require(session.state.turns.first)
+    #expect(kept.question == failed.question && kept.text == "Half an answer")
+    #expect(kept.inlineError != nil && kept.inlineError != failed.inlineError, "the failed read wasn't said")
+    #expect(kept.canRetry && !kept.isRunning)
+    #expect(session.state.acceptsQuestions && !session.state.isRunning)
+
+    // A Stop tapped while that read waited isn't kept for the next run; Retry, with the history readable,
+    // retries the same stored question.
+    session.retry(failed.id)
+    await session.idle()
+    #expect(world.probes.apple.requests.count == 2, "the second Retry didn't reach the model")
+    #expect(await world.store.turns(inChat: chatID).map(\.id) == [failed.id])
+    #expect(session.state.turns.map(\.id) == [failed.id])
+    #expect(session.state.turns.first?.text == "Half an answer")
+}
