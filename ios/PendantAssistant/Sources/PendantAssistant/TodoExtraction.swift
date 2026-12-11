@@ -528,7 +528,8 @@ public enum TodoExtraction {
 /// words are of three kinds: framing (`framingWords`: "need", "must", "tengo"), the time it is due (`timeWords`:
 /// "tomorrow", "Friday", "mañana", numbers), and its content; its object words are its content without the
 /// common to-do verbs (`actionVerbs`: "call", "email", "llamar"). Framing and time words are left out of the
-/// comparison. Different known actions stay separate even when a long name dominates both quotes.
+/// comparison. Different known actions stay separate unless matching quotes identify a single
+/// spoken action rephrased in the title.
 ///
 /// A candidate is the same item as a stored to-do when their keys are equal and hold an object word, or when
 /// they share a source passage (the same recording, with passage times that overlap within `overlapSlack`) and
@@ -610,10 +611,10 @@ public enum TodoDedupe {
         ]
         for (verb, spellings) in irregular { register(verb, spellings) }
         let spanishAr = ["llamar", "comprar", "enviar", "mandar", "pagar", "llevar", "reservar", "arreglar", "preguntar",
-                         "terminar", "limpiar", "lavar", "cocinar", "visitar", "renovar", "firmar", "imprimir", "cancelar",
+                         "terminar", "limpiar", "lavar", "cocinar", "visitar", "renovar", "firmar", "cancelar",
                          "regar", "sacar", "buscar", "contestar", "avisar", "recordar", "entregar", "revisar", "hablar",
                          "llamarle", "llamarla", "comprarle", "mandarle", "enviarle", "escribirle"]
-        let spanishErIr = ["escribir", "traer", "recoger", "pedir", "decir", "hacer", "ver", "devolver", "leer", "responder",
+        let spanishErIr = ["escribir", "imprimir", "traer", "recoger", "pedir", "decir", "hacer", "ver", "devolver", "leer", "responder",
                            "recibir", "abrir", "poner", "ir", "venir"]
         for verb in spanishAr where verb.hasSuffix("ar") {
             let stem = String(verb.dropLast(2))
@@ -686,10 +687,21 @@ public enum TodoDedupe {
         if !key.isEmpty, key == otherKey { return true }
         // Both the object ratio and the quote marks can match just "Alice Smith".
         // A shared word can itself look like a verb ("Lee" is a form of Spanish "leer").
-        // If each title has an action absent from the other, those actions conflict.
         let actions = Set(words.compactMap { actionByForm[$0] })
         let otherActions = Set(others.compactMap { actionByForm[$0] })
-        if !actions.isSubset(of: otherActions), !otherActions.isSubset(of: actions) { return false }
+        if !actions.isSubset(of: otherActions), !otherActions.isSubset(of: actions) {
+            // A model can say "Message Ana" while quoting "text Ana". Require identical
+            // nonempty marks and evidence for just one side of the conflict. A broader
+            // quote that names both actions cannot tell us which one the owner meant.
+            // Deleted markers keep the marks, so the new quote alone can supply the verb.
+            guard !marks.isEmpty, marks == otherMarks else { return false }
+            let spoken = Set((sources + otherSources).flatMap { source in
+                QueryTerms.words(source.quote).compactMap { actionByForm[$0] }
+            })
+            let firstSpoken = !spoken.isDisjoint(with: actions.subtracting(otherActions))
+            let secondSpoken = !spoken.isDisjoint(with: otherActions.subtracting(actions))
+            return firstSpoken != secondSpoken
+        }
         if !shared.isEmpty {
             if Double(shared.count) / Double(words.union(others).count) >= sharedWords { return true }
             if min(words.count, others.count) >= 2, words.isSubset(of: others) || others.isSubset(of: words) { return true }
@@ -697,8 +709,10 @@ public enum TodoDedupe {
         // A short model title can omit "back" from "call him back". Keep other particles
         // significant ("put on" and "put off") and never match a subset like "schedule the call".
         if objects(words).isEmpty, objects(others).isEmpty, !words.isEmpty {
-            if words == others { return true }
-            if words.union(others) == ["call", "back"], words.contains("call"), others.contains("call") { return true }
+            let first = Set(words.map { actionByForm[$0] ?? $0 })
+            let second = Set(others.map { actionByForm[$0] ?? $0 })
+            if first == second { return true }
+            if first.union(second) == ["call", "back"], first.contains("call"), second.contains("call") { return true }
         }
         let pairs = Set(marks.split(separator: " ")), otherPairs = Set(otherMarks.split(separator: " "))
         guard !pairs.isEmpty, !otherPairs.isEmpty else { return false }

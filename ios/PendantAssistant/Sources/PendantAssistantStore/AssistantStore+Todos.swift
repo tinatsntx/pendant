@@ -305,21 +305,26 @@ extension AssistantStore: TodoStore {
                 let recordings = Set(todo.sources.map(\.recordingID))
                 return everything || recordings.isEmpty || !recordings.isSubset(of: judged) || !recordings.isDisjoint(with: marked)
             }
-            // Remove all direct matches first. The cascade then counts only additional rows,
-            // even if a dependent chunk contained suggestions that were themselves marked.
+            // Read every dependency before removing any chunk record. A marked chunk may itself
+            // depend on another marked chunk, regardless of the order their suggestions sort in.
+            let roots = Set(gone.compactMap { todo in
+                todo.sourceFingerprint.map { ChunkRef(day: todo.day, chunk: $0) }
+            })
+            var dependents: Set<ChunkRef> = []
+            for root in roots {
+                let closure = try leaningClosure(of: [root], sparing: root, in: db)
+                dependents.formUnion(closure.subtracting([root]))
+            }
+            // Delete direct matches first so the cascade counts only additional rows.
             for todo in gone { try deleteTodoRow(todo.id, in: db) }
             removed = gone.count
-            for todo in gone {
-                // The day is pulled again from its allowed passages, without the Private ones.
-                try db.execute("DELETE FROM todo_chunks WHERE day = ? AND chunk = ?", [.text(todo.day), .optional(todo.sourceFingerprint)])
-                try db.execute("DELETE FROM todo_days WHERE day = ?", [.text(todo.day)])
-                // A chunk that leaned on this suggestion's chunk is pulled again too, as the item it left out may have
-                // been this one (C3). The chunk's other suggestions, from recordings still allowed, stay listed: a
-                // later run that finds their chunk gone drops them with every chunk leaning on them
-                // (`beginTodoDay`), so their items are listed again from where they are still said.
-                if let chunk = todo.sourceFingerprint {
-                    removed += try dropChunks(leaningOn: ChunkRef(day: todo.day, chunk: chunk), in: db).removed
-                }
+            removed += try drop(dependents, in: db).removed
+            // Preserve allowed suggestions in independent roots until their day is pulled again.
+            for root in roots.subtracting(dependents) {
+                try db.execute("DELETE FROM todo_chunks WHERE day = ? AND chunk = ?", [.text(root.day), .text(root.chunk)])
+            }
+            for day in Set(gone.map(\.day)) {
+                try db.execute("DELETE FROM todo_days WHERE day = ?", [.text(day)])
             }
         }
         return removed
