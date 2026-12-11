@@ -137,7 +137,8 @@ actor MemoryAskStore: AskHistoryStore {
         return turn
     }
 
-    func addQuestion(_ turn: AskTurn, newChat: AskChat?) throws {
+    @discardableResult
+    func addQuestion(_ turn: AskTurn, newChat: AskChat?) throws -> AskTurn {
         if failsWrites { throw Full() }
         if let newChat {
             chatList[newChat.id] = newChat
@@ -147,7 +148,10 @@ actor MemoryAskStore: AskHistoryStore {
         }
         var stored = turn
         stored.answer = nil
+        // The next position in the chat, in the same actor step as the insert, as `AssistantStore` does.
+        stored.position = (questions.values.filter { $0.chatID == turn.chatID }.map(\.position).max() ?? -1) + 1
         questions[turn.id] = stored
+        return stored
     }
 
     func saveAnswer(_ answer: AskAnswer, forTurn turnID: String) throws {
@@ -192,7 +196,53 @@ struct FixedPhrases: PhraseSearching {
     var hits: [PhraseHit]
     func phrase(_ text: String, limit: Int) async throws -> [PhraseHit] {
         let words = Set(QueryTerms.words(text))
-        return hits.filter { !words.isDisjoint(with: QueryTerms.words($0.snippet)) }
+        return Array(hits.filter { !words.isDisjoint(with: QueryTerms.words($0.snippet)) }.prefix(limit))
+    }
+}
+
+/// A history whose chat reads wait until `parties` readers have arrived, so concurrent follow-ups all read
+/// the chat before any of them stores its question: the race a store-allocated position must survive.
+actor BarrierAskStore: AskHistoryStore {
+    let inner = MemoryAskStore()
+    private let parties: Int
+    private var arrived = 0
+    private var waiting: [CheckedContinuation<Void, Never>] = []
+
+    init(parties: Int) { self.parties = parties }
+
+    func chats() async throws -> [AskChat] { try await inner.chats() }
+    func turns(inChat chatID: String) async throws -> [AskTurn] {
+        let turns = try await inner.turns(inChat: chatID)
+        arrived += 1
+        if arrived >= parties {
+            for continuation in waiting { continuation.resume() }
+            waiting = []
+        } else {
+            await withCheckedContinuation { waiting.append($0) }
+        }
+        return turns
+    }
+    func turn(_ id: String) async throws -> AskTurn? { try await inner.turn(id) }
+    @discardableResult
+    func addQuestion(_ turn: AskTurn, newChat: AskChat?) async throws -> AskTurn { try await inner.addQuestion(turn, newChat: newChat) }
+    func saveAnswer(_ answer: AskAnswer, forTurn turnID: String) async throws { try await inner.saveAnswer(answer, forTurn: turnID) }
+    func deleteChat(_ chatID: String) async throws { try await inner.deleteChat(chatID) }
+    func star(_ star: StarredPassage) async throws { try await inner.star(star) }
+    func unstar(recordingID: String, offset: TimeInterval) async throws { try await inner.unstar(recordingID: recordingID, offset: offset) }
+    func stars() async throws -> [StarredPassage] { try await inner.stars() }
+}
+
+/// Phrase search over many fixed hits, honouring the limit, recording each limit asked for.
+final class PagedPhrases: PhraseSearching, @unchecked Sendable {
+    private let lock = NSLock()
+    private let hits: [PhraseHit]
+    private var asked: [Int] = []
+    init(_ hits: [PhraseHit]) { self.hits = hits }
+    var limits: [Int] { lock.withLock { asked } }
+    func phrase(_ text: String, limit: Int) async throws -> [PhraseHit] {
+        lock.withLock { asked.append(limit) }
+        let words = Set(QueryTerms.words(text))
+        return Array(hits.filter { !words.isDisjoint(with: QueryTerms.words($0.snippet)) }.prefix(limit))
     }
 }
 

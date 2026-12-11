@@ -12,8 +12,11 @@ public protocol AskHistoryStore: Sendable {
     /// One turn with its answer, or nil when it is not stored.
     func turn(_ id: String) async throws -> AskTurn?
     /// Stores a question (its `answer` is ignored), and `newChat` with it in the same write when given.
-    /// Without `newChat`, the turn's chat must exist.
-    func addQuestion(_ turn: AskTurn, newChat: AskChat?) async throws
+    /// Without `newChat`, the turn's chat must exist. The store gives the question its position, the next
+    /// one in its chat, in the same write, so two questions asked at once in one chat never share one; the
+    /// turn's own `position` is ignored. Returns the turn as stored.
+    @discardableResult
+    func addQuestion(_ turn: AskTurn, newChat: AskChat?) async throws -> AskTurn
     /// Stores the answer to a stored question, replacing any earlier answer to it (Retry) in the same write.
     func saveAnswer(_ answer: AskAnswer, forTurn turnID: String) async throws
     /// Deletes a chat with its questions, answers and citations, in one write.

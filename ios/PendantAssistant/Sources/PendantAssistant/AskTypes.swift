@@ -176,12 +176,15 @@ public enum AskNotice: Sendable, Equatable, Hashable, Codable {
     case marksUnavailable(String)
     /// The model wrote an answer with no citation Keeper could check.
     case notGrounded
+    /// Phrase search found matches in Private recordings and left them out. Which ones is never said.
+    case privateLeftOut
 
     public var text: String {
         switch self {
         case .searchIncomplete: AskWording.searchIncomplete
         case .marksUnavailable(let reason): AskWording.marksUnavailable(reason)
         case .notGrounded: AskWording.notGrounded
+        case .privateLeftOut: AskWording.privateLeftOut
         }
     }
 }
@@ -338,6 +341,7 @@ public enum AskWording {
     public static let searchIncomplete = "The search isn't complete yet, so some matches may have been left out."
     public static let notGrounded = "Not grounded in your recordings"
     public static let phraseResults = "These passages hold your words, found by phrase search."
+    public static let privateLeftOut = "Matches in your Private recordings were left out."
     public static let stopped = "Stopped."
     public static let refused = "The model declined to answer this question."
 

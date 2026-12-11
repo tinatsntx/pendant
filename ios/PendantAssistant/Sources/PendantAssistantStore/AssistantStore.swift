@@ -172,9 +172,12 @@ public actor AssistantStore: AskHistoryStore {
 
     // MARK: Writing
 
-    public func addQuestion(_ turn: AskTurn, newChat: AskChat?) throws {
+    @discardableResult
+    public func addQuestion(_ turn: AskTurn, newChat: AskChat?) throws -> AskTurn {
         let db = try requireOpen()
         let scope = try Self.json(turn.scope)
+        var stored = turn
+        stored.answer = nil
         try transaction(db, step: "assistant.question.commit") {
             if let newChat {
                 try db.execute("INSERT INTO chats (id, title, created, updated) VALUES (?, ?, ?, ?)",
@@ -187,12 +190,19 @@ public actor AssistantStore: AskHistoryStore {
                 try db.execute("UPDATE chats SET updated = ? WHERE id = ?",
                                [.real(turn.asked.timeIntervalSinceReferenceDate), .text(turn.chatID)])
             }
+            // The next position in the chat, read in the question's own write transaction, so two questions
+            // asked at once never share one (codex review of PR #58, P2). A unique index backs it.
+            var next: Int64 = 0
+            try db.query("SELECT coalesce(max(position) + 1, 0) FROM messages WHERE chat_id = ? AND role = 'question'",
+                         [.text(turn.chatID)]) { next = $0.integer(0) }
+            stored.position = Int(next)
             try db.execute("""
                 INSERT INTO messages (id, chat_id, position, role, question_id, text, scope, search_text, created)
                 VALUES (?, ?, ?, 'question', NULL, ?, ?, ?, ?)
-                """, [.text(turn.id), .text(turn.chatID), .integer(Int64(turn.position)), .text(turn.question), .text(scope),
+                """, [.text(turn.id), .text(turn.chatID), .integer(next), .text(turn.question), .text(scope),
                       .optional(turn.searchText), .real(turn.asked.timeIntervalSinceReferenceDate)])
         }
+        return stored
     }
 
     public func saveAnswer(_ answer: AskAnswer, forTurn turnID: String) throws {
@@ -488,6 +498,7 @@ public actor AssistantStore: AskHistoryStore {
                     """)
                 try db.execute("CREATE INDEX messages_by_chat ON messages (chat_id, position)")
                 try db.execute("CREATE UNIQUE INDEX one_answer_per_question ON messages (question_id) WHERE role = 'answer'")
+                try db.execute("CREATE UNIQUE INDEX one_question_per_position ON messages (chat_id, position) WHERE role = 'question'")
                 try db.execute("""
                     CREATE TABLE citations (
                         message_id TEXT NOT NULL,

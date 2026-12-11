@@ -486,3 +486,81 @@ private let packageRoot = URL(fileURLWithPath: #filePath)
     let engine = try String(contentsOf: packageRoot.appending(path: "Sources/PendantAssistant/AskEngine.swift"), encoding: .utf8)
     #expect(engine.contains("includesPrivateMaterial: true"))
 }
+
+// MARK: Codex review of PR #58
+
+/// Private phrase hits never take the places of allowed ones: ten Private hits ahead of an allowed one
+/// still leave the allowed one found, and the answer says Private matches were left out.
+@Test func privatePhraseHitsNeverCrowdOutAnAllowedOne() async throws {
+    let world = AskWorld()
+    world.index.add(askID(10), day: "2026-11-29", ["The kite is blue."])
+    let hidden = (0..<10).map { PhraseHit(recordingID: askID(100), offset: Double($0), snippet: "Ghostly orchard private words \($0).") }
+    let phrases = PagedPhrases(hidden + [PhraseHit(recordingID: askID(200), offset: 5, snippet: "Ghostly orchard allowed words.")])
+    world.marks.set([askID(100)])
+    let engine = try world.engine(apple: [.text("unused"), .finish], phrases: phrases)
+    let answer = try #require(await collect(engine.ask("ghostly orchard")).turn?.answer)
+    #expect(answer.kind == .nothingFound)
+    #expect(answer.results == [AskSearchResult(recordingID: askID(200), offset: 5, date: nil, text: "Ghostly orchard allowed words.")])
+    #expect(answer.notices.contains(.privateLeftOut))
+    #expect(!answer.notices.contains(.searchIncomplete))
+    #expect(phrases.limits.contains { $0 > AskEngine.phraseResults }, "phrase search was not read past its first page")
+    #expect(!String(describing: answer).contains("private words"))
+    #expect(world.probes.apple.requests.isEmpty)
+}
+
+/// Every phrase hit read and every one Private: the same claim as retrieval's `allMatchesPrivate`, with no
+/// source listed.
+@Test func onlyPrivatePhraseHitsAnswerNothingOutsidePrivate() async throws {
+    let world = AskWorld()
+    world.index.add(askID(10), day: "2026-11-29", ["The kite is blue."])
+    let phrases = PagedPhrases((0..<12).map { PhraseHit(recordingID: askID(100), offset: Double($0), snippet: "Ghostly orchard \($0).") })
+    world.marks.set([askID(100)])
+    let engine = try world.engine(apple: [.text("unused"), .finish], phrases: phrases)
+    let answer = try #require(await collect(engine.ask("ghostly orchard")).turn?.answer)
+    #expect(answer.kind == .allMatchesPrivate)
+    #expect(answer.text == AskWording.allMatchesPrivate)
+    #expect(answer.results.isEmpty && answer.sources.isEmpty)
+}
+
+/// More Private phrase hits than phrase search reads: Ask doesn't claim every match is Private. It says
+/// Private matches were left out and that the search isn't complete.
+@Test func aPhraseScanThatStopsEarlyNeverClaimsAllPrivate() async throws {
+    let world = AskWorld()
+    world.index.add(askID(10), day: "2026-11-29", ["The kite is blue."])
+    let count = AskEngine.phraseScanLimit + 1
+    let phrases = PagedPhrases((0..<count).map { PhraseHit(recordingID: askID(100), offset: Double($0), snippet: "Ghostly orchard \($0).") })
+    world.marks.set([askID(100)])
+    let engine = try world.engine(apple: [.text("unused"), .finish], phrases: phrases)
+    let answer = try #require(await collect(engine.ask("ghostly orchard")).turn?.answer)
+    #expect(answer.kind == .nothingFound)
+    #expect(answer.results.isEmpty)
+    #expect(answer.notices.contains(.privateLeftOut))
+    #expect(answer.notices.contains(.searchIncomplete))
+    #expect(phrases.limits.max() == AskEngine.phraseScanLimit)
+}
+
+/// Two follow-ups asked at once in one chat, both reading the chat before either is stored, still get
+/// their own positions: the store gives each its position in the same write as the question.
+@Test func concurrentFollowUpsGetTheirOwnPositions() async throws {
+    let world = AskWorld()
+    world.index.add(askID(10), day: "2026-11-29", ["The kite is blue."])
+    let history = BarrierAskStore(parties: 2)
+    let chat = AskChat(id: "chat", title: "Kite", created: askNoon("2026-11-29"), updated: askNoon("2026-11-29"))
+    try await history.addQuestion(AskTurn(id: "q0", chatID: "chat", position: 0, question: "Kite?", scope: AskScope(),
+                                          asked: askNoon("2026-11-29")), newChat: chat)
+    let now = askNoon(world.today)
+    let ids = world.ids
+    let engine = AskEngine(retriever: PassageRetriever(index: world.index, marks: world.marks, now: { now }),
+                           model: OnDeviceAskModel(router: try askRouter(apple: [.text(#"Blue [1 "kite is blue"]."#), .finish],
+                                                                         probes: world.probes)),
+                           history: history, now: { now }, makeID: { ids.id() })
+    async let first = collect(engine.ask("What colour is the kite?", chatID: "chat"))
+    async let second = collect(engine.ask("And the kite again?", chatID: "chat"))
+    let (a, b) = await (first, second)
+    let positions = [a.turn?.position, b.turn?.position].compactMap { $0 }
+    #expect(Set(positions) == [1, 2])
+    let stored = try await history.turns(inChat: "chat")
+    #expect(stored.map(\.position) == [0, 1, 2])
+    #expect(Set(stored.map(\.id)).count == 3)
+    #expect(stored.allSatisfy { $0.answer != nil || $0.id == "q0" })
+}

@@ -199,6 +199,8 @@ private func finished(_ run: AskRun) async -> AskTurn? {
     try world.library.setPrivate(true, recording: askPage(30))
     let hidden = try #require(await finished(engine.ask("ghostly orchard")).flatMap(\.answer))
     #expect(hidden.results.isEmpty)
+    // Every phrase match was read and is Private now.
+    #expect(hidden.kind == .allMatchesPrivate)
     #expect(!String(describing: hidden).contains("orchard synthetic"))
 }
 

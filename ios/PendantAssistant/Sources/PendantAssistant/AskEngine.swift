@@ -159,6 +159,8 @@ public struct AskEngine: Sendable {
     public static let phraseResults = 10
     /// Words of a question phrase-searched alone when its words together find nothing more.
     public static let phraseWords = 4
+    /// The most hits phrase search reads for one query, Private ones included, before it stops looking.
+    public static let phraseScanLimit = 1_000
 
     public init(retriever: PassageRetriever, model: any AskModelSource, history: any AskHistoryStore,
                 phrases: (any PhraseSearching)? = nil, now: @escaping @Sendable () -> Date = { Date() },
@@ -242,7 +244,8 @@ public struct AskEngine: Sendable {
             turn = AskTurn(id: makeID(), chatID: chat, position: (earlier.map(\.position).max() ?? -1) + 1, question: text,
                            scope: scope, searchText: searchText, asked: asked)
             do {
-                try await history.addQuestion(turn, newChat: newChat)
+                // The store allocates the position in the same write as the question.
+                turn = try await history.addQuestion(turn, newChat: newChat)
             } catch {
                 notSaved = AskWording.notSaved(error)
             }
@@ -301,11 +304,23 @@ public struct AskEngine: Sendable {
         let passages = Array(result.passages.prefix(Self.passagesOnDevice))
         if passages.isEmpty {
             let found = await phraseResults(for: turn)
-            if result.nothingMatched {
-                let text = found.isEmpty ? AskWording.nothingFound : AskWording.nothingFound + " " + AskWording.phraseResults
-                return reply(.nothingFound, text, notices: notices, results: found)
+            if found.privateLeftOut {
+                // Every phrase match was read and each one is Private: the same claim as retrieval's
+                // `allMatchesPrivate`, and only then. No source is listed.
+                if result.nothingMatched, result.indexComplete, found.results.isEmpty, found.exhaustive {
+                    return reply(.allMatchesPrivate, AskWording.allMatchesPrivate, notices: notices)
+                }
+                notices.append(.privateLeftOut)
             }
-            return reply(.nothingUsable, AskWording.nothingUsable, notices: notices, results: found)
+            if !found.exhaustive, found.results.count < Self.phraseResults, !notices.contains(.searchIncomplete) {
+                notices.append(.searchIncomplete)
+            }
+            if result.nothingMatched {
+                let text = found.results.isEmpty ? AskWording.nothingFound
+                    : AskWording.nothingFound + " " + AskWording.phraseResults
+                return reply(.nothingFound, text, notices: notices, results: found.results)
+            }
+            return reply(.nothingUsable, AskWording.nothingUsable, notices: notices, results: found.results)
         }
 
         let destination: AskDestination
@@ -459,30 +474,57 @@ public struct AskEngine: Sendable {
         return Assembled(numbered: numbered, messages: messages, sources: sources)
     }
 
+    /// What phrase search found for a question.
+    struct PhraseFound: Sendable, Equatable {
+        /// Allowed hits, at most `phraseResults`.
+        var results: [AskSearchResult] = []
+        /// At least one hit was left out as Private (or its source could not be judged).
+        var privateLeftOut = false
+        /// Every hit of every query was read: no query failed or reached `phraseScanLimit`.
+        var exhaustive = true
+    }
+
     /// Phrase search for a question whose words matched no passage: finds words only an older index holds.
     /// Only for questions over every day with no person, since phrase search has no scopes. Each hit goes
-    /// through the shared source check by its recording as it is now.
-    func phraseResults(for turn: AskTurn) async -> [AskSearchResult] {
-        guard let phrases = self.phrases, turn.scope.dates == .allDays, turn.scope.person == nil else { return [] }
+    /// through the shared source check by its recording as it is now, before it may take one of the
+    /// `phraseResults` places, so Private hits never crowd out allowed ones: each query is read again with
+    /// a larger limit until the places are filled with allowed hits, its hits run out, or `phraseScanLimit`
+    /// hits were read (codex review of PR #58, P2).
+    func phraseResults(for turn: AskTurn) async -> PhraseFound {
+        var found = PhraseFound()
+        guard let phrases = self.phrases, turn.scope.dates == .allDays, turn.scope.person == nil else { return found }
         let words = QueryTerms.searchWords(turn.searchQuestion)
-        guard !words.isEmpty else { return [] }
+        guard !words.isEmpty else { return found }
         // Phrase search matches words next to each other: the question's words together first, then each
         // of its first few words alone.
         var queries = [words.joined(separator: " ")]
         if words.count > 1 { queries += words.prefix(Self.phraseWords) }
-        var hits: [PhraseHit] = []
-        for query in queries where hits.count < Self.phraseResults {
-            guard let found = try? await phrases.phrase(query, limit: Self.phraseResults) else { continue }
-            for hit in found where hits.count < Self.phraseResults
-                && !hits.contains(where: { $0.recordingID == hit.recordingID && $0.offset == hit.offset }) {
-                hits.append(hit)
+        var judged: Set<PassageLink> = []
+        for query in queries where found.results.count < Self.phraseResults {
+            var limit = Self.phraseResults
+            while found.results.count < Self.phraseResults {
+                guard let hits = try? await phrases.phrase(query, limit: limit) else {
+                    found.exhaustive = false
+                    break
+                }
+                // A larger read returns the earlier hits again; each hit is judged once.
+                let fresh = hits.filter { judged.insert(PassageLink(recordingID: $0.recordingID, offset: $0.offset)).inserted }
+                let checked = await SourceCheck.filter(fresh.map { SourcedItem(sources: [$0.recordingID], value: $0) },
+                                                       marks: marks)
+                if checked.leftOut > 0 { found.privateLeftOut = true }
+                for item in checked.allowed where found.results.count < Self.phraseResults {
+                    found.results.append(AskSearchResult(recordingID: item.value.recordingID, offset: item.value.offset, date: nil,
+                                                         text: item.value.snippet))
+                }
+                if hits.count < limit { break }
+                guard limit < Self.phraseScanLimit else {
+                    if found.results.count < Self.phraseResults { found.exhaustive = false }
+                    break
+                }
+                limit = min(limit * 4, Self.phraseScanLimit)
             }
         }
-        guard !hits.isEmpty else { return [] }
-        let checked = await SourceCheck.filter(hits.map { SourcedItem(sources: [$0.recordingID], value: $0) }, marks: marks)
-        return checked.allowed.map {
-            AskSearchResult(recordingID: $0.value.recordingID, offset: $0.value.offset, date: nil, text: $0.value.snippet)
-        }
+        return found
     }
 
     static func capped(_ text: String, _ limit: Int) -> String {

@@ -310,6 +310,31 @@ enum StoreSeed {
     #expect(FileManager.default.fileExists(atPath: storeFile(target).path))
 }
 
+/// Two follow-ups stored at once in one chat get their own positions, allocated in each question's own write
+/// (codex review of PR #58, P2); a duplicate position is refused by the schema too.
+@Test func concurrentQuestionsInOneChatGetTheirOwnPositions() async throws {
+    let support = try storeTemporaryDirectory()
+    let store = AssistantStore(support: support)
+    try await StoreSeed.fill(store)
+    let first = AskTurn(id: "q5", chatID: "chat-1", position: 2, question: "First at once?", scope: AskScope(), asked: storeDate(500))
+    let second = AskTurn(id: "q6", chatID: "chat-1", position: 2, question: "Second at once?", scope: AskScope(), asked: storeDate(501))
+    async let a = store.addQuestion(first, newChat: nil)
+    async let b = store.addQuestion(second, newChat: nil)
+    let stored = try await [a, b]
+    #expect(Set(stored.map(\.position)) == [2, 3])
+    #expect(try await store.turns(inChat: "chat-1").map(\.position) == [0, 1, 2, 3])
+    // A new chat's first question is at 0, whatever position it was given.
+    let opened = try await store.addQuestion(AskTurn(id: "q7", chatID: "chat-7", position: 9, question: "New?", scope: AskScope(),
+                                                     asked: storeDate(600)),
+                                             newChat: AskChat(id: "chat-7", title: "New", created: storeDate(600), updated: storeDate(600)))
+    #expect(opened.position == 0)
+    await #expect(throws: (any Error).self) {
+        try await store.executeForTests("""
+            INSERT INTO messages (id, chat_id, position, role, text, created) VALUES ('dup', 'chat-1', 0, 'question', 'x', 0)
+            """)
+    }
+}
+
 @Test func storeErrorsReadAsKeeperSentences() {
     #expect(AssistantStoreError.full.errorDescription?.contains("out of space") == true)
     #expect(AskWording.notSaved(AssistantStoreError.full).hasPrefix("Not saved to your Ask history: "))
