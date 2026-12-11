@@ -428,6 +428,32 @@ extension RemindersRead where Value == RemindersSnapshot {
     }
 }
 
+/// The to-do an open detail sheet last showed, kept by the tab (Codex's review of 0518cf5, P2): while a read can't
+/// say whether it is still there (`RemindersSheetContent.waiting`: its marks couldn't judge, so they left the
+/// suggestion out), the sheet stays mounted with it, words hidden, so the owner's draft survives until a read
+/// shows the to-do again or a read under the current marks says it is gone.
+public struct RemindersSheetMemory: Sendable, Equatable {
+    public private(set) var last: Todo?
+
+    public init() {}
+
+    /// Notes what the open sheet's read says now (nil: no sheet is open).
+    public mutating func remember(_ content: RemindersSheetContent?) {
+        switch content {
+        case .todo(let todo, _)?: last = todo
+        case .waiting?: break
+        case .gone?, nil: last = nil
+        }
+    }
+
+    /// What the sheet for `id` shows: the read's answer, or while it waits, the to-do it last showed, hidden.
+    public func content(for id: String, in read: RemindersRead<RemindersSnapshot>, revision: Int) -> RemindersSheetContent {
+        let now = read.sheet(for: id, revision: revision)
+        if now == .waiting, let last, last.id == id { return .todo(last, hidden: true) }
+        return now
+    }
+}
+
 /// The detail sheet's edits (Gemini's review of PR #63, GM3): the text, the list and the due date as the owner
 /// changes them. A field the owner left alone follows the to-do as it is read again (a charging run may update a
 /// suggestion's text, due date or sources while its sheet is open), and is never written back over it.
@@ -546,6 +572,11 @@ extension RemindersRead where Value == [RemindersSourceRow] {
     public func shown(revision current: Int) -> [RemindersSourceRow]? {
         guard let value else { return nil }
         return isStale(revision: current) ? value.map(\.timeOnly) : value
+    }
+
+    /// As `shown(revision:)`, and time only too while the sheet's to-do is `hidden` (its words wait for the marks).
+    public func shown(revision current: Int, hidden: Bool) -> [RemindersSourceRow]? {
+        hidden ? value?.map(\.timeOnly) : shown(revision: current)
     }
 }
 

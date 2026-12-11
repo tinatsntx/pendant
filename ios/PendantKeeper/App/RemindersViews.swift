@@ -121,6 +121,9 @@ struct RemindersTab: View {
     /// The phone's day (`RemindersCalendar.dayName`), named again on every read and at a significant time change.
     @State private var today = RemindersCalendar.dayName(Date(), in: .current)
     @State private var selected: RemindersSelection?
+    /// The to-do the open sheet last showed, so a read that can't say whether it is still there never unmounts the
+    /// sheet and its draft (`RemindersSheetMemory`).
+    @State private var sheetMemory = RemindersSheetMemory()
     @State private var adding = false
     @State private var managingLists = false
     @State private var showsDone = false
@@ -154,9 +157,10 @@ struct RemindersTab: View {
                 }
         }
         // The to-do is looked up in the whole read, not the filtered board, so a list filter or a mark asked for
-        // never closes its sheet or loses its edits.
+        // never closes its sheet or loses its edits; while a read can't say whether it is still there, the sheet
+        // keeps the to-do it last showed, its words hidden.
         .sheet(item: $selected, onDismiss: openPendingRoute) { selection in
-            switch read.sheet(for: selection.id, revision: aiState.privacyRevision) {
+            switch sheetMemory.content(for: selection.id, in: read, revision: aiState.privacyRevision) {
             case let .todo(todo, hidden):
                 RemindersDetailSheet(todo: todo, hidden: hidden, lists: read.value?.lists ?? [], privacyRevision: aiState.privacyRevision,
                                      play: { pendingRoute = $0 }, changed: changed)
@@ -180,6 +184,9 @@ struct RemindersTab: View {
         // run, or Private now) closes its sheet.
         .onChange(of: selectionGone) { _, gone in
             if gone { selected = nil }
+        }
+        .onChange(of: sheetNow, initial: true) { _, now in
+            sheetMemory.remember(now)
         }
         // A list deleted while it was chosen: the picker follows the board back to All.
         .onChange(of: board?.filter) { _, shown in
@@ -209,6 +216,11 @@ struct RemindersTab: View {
         let privacy: Int
         let active: Bool
         let archive: Int?
+    }
+
+    /// What a read says of the open sheet's to-do now; nil with no sheet open.
+    private var sheetNow: RemindersSheetContent? {
+        selected.map { read.sheet(for: $0.id, revision: aiState.privacyRevision) }
     }
 
     private var selectionGone: Bool {

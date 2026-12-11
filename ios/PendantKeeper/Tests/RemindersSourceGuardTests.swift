@@ -120,7 +120,7 @@ final class RemindersSourceGuardTests: XCTestCase {
         XCTAssertTrue(load.contains("let snapshot = try await todos.book.remindersSnapshot(refreshingIndex: KeeperTodos.refreshPrivacyIndex)"))
         XCTAssertLessThan(offset(of: "remindersSnapshot(refreshingIndex:", in: load), offset(of: "if read.loaded(snapshot, token: token, revision: revision) {", in: load))
         let sheets = try code("RemindersSheets.swift")
-        XCTAssertTrue(sheets.contains("} else if let rows = sources.shown(revision: privacyRevision) {"))
+        XCTAssertTrue(sheets.contains("} else if let rows = sources.shown(revision: privacyRevision, hidden: hidden) {"))
         XCTAssertTrue(sheets.contains(".task(id: SourceReload(privacy: privacyRevision, revision: service.revision, sources: todo.sources, active: scenePhase == .active)) {\n                guard scenePhase == .active else { return }\n                await loadSources()\n            }"))
         XCTAssertEqual(occurrences(of: "source.quote", in: sheets), 0)
         XCTAssertEqual(occurrences(of: ".quote", in: sheets), 1)
@@ -249,7 +249,7 @@ final class RemindersSourceGuardTests: XCTestCase {
     /// and its sources are read again when the to-do's sources change.
     func testTheDetailSheetOutlivesStaleReadsFiltersAndChargingRuns() throws {
         let views = try code("RemindersViews.swift")
-        XCTAssertTrue(views.contains("switch read.sheet(for: selection.id, revision: aiState.privacyRevision) {"))
+        XCTAssertTrue(views.contains("switch sheetMemory.content(for: selection.id, in: read, revision: aiState.privacyRevision) {"))
         XCTAssertTrue(views.contains("RemindersDetailSheet(todo: todo, hidden: hidden, lists: read.value?.lists ?? [], privacyRevision: aiState.privacyRevision,"))
         XCTAssertTrue(views.contains(".onChange(of: selectionGone) { _, gone in\n            if gone { selected = nil }"))
         XCTAssertTrue(views.contains("selected.map { read.sheet(for: $0.id, revision: aiState.privacyRevision) == .gone } ?? false"))

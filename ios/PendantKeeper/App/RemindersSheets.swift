@@ -138,7 +138,7 @@ struct RemindersDetailSheet: View {
         Section {
             if todo.origin == .manual {
                 Text(RemindersWording.noSource).foregroundStyle(.secondary)
-            } else if let rows = sources.shown(revision: privacyRevision) {
+            } else if let rows = sources.shown(revision: privacyRevision, hidden: hidden) {
                 ForEach(Array(rows.enumerated()), id: \.offset) { _, row in
                     Button {
                         play(row.route)

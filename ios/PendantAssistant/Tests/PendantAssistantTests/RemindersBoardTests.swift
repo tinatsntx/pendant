@@ -664,3 +664,45 @@ private actor RefreshCounter {
     try await book.apply(.dismiss, to: suggestion.id)
     #expect(await store.todo("forms")?.state == .dismissed)
 }
+
+// MARK: Codex's review of 0518cf5
+
+/// P2 (r4892752235): an edited suggestion's sheet is open across a foreground read whose marks couldn't judge, so
+/// the read leaves the suggestion out. The sheet keeps the to-do it last showed, words and quotes hidden, instead
+/// of a progress view that would unmount it and drop the draft; when the suggestion reads again it shows again,
+/// and only a read under the current marks without it closes the sheet.
+@Test func theSheetKeepsItsToDoWhileAReadCantJudgeIt() {
+    let suggestion = pulled("s")
+    let mine = todoItem("mine", .accepted)
+    var read = RemindersRead<RemindersSnapshot>()
+    var memory = RemindersSheetMemory()
+    read.loaded(RemindersSnapshot(lists: lists, todos: [suggestion, mine]), token: read.beginRead(), revision: 1)
+    memory.remember(read.sheet(for: "s", revision: 1))
+    #expect(memory.content(for: "s", in: read, revision: 1) == .todo(suggestion, hidden: false))
+    // The foreground read can't judge: the suggestion is left out.
+    read.loaded(RemindersSnapshot(lists: lists, todos: [mine], heldBack: 1, privacyKnown: false), token: read.beginRead(), revision: 1)
+    #expect(read.sheet(for: "s", revision: 1) == .waiting)
+    memory.remember(read.sheet(for: "s", revision: 1))
+    #expect(memory.content(for: "s", in: read, revision: 1) == .todo(suggestion, hidden: true))
+    // Its sources show their time only meanwhile.
+    var sources = RemindersRead<[RemindersSourceRow]>()
+    let quoted = RemindersSourceRow(TodoSourceListing(source: suggestion.sources[0], content: .quote("s")))
+    sources.loaded([quoted], token: sources.beginRead(), revision: 1)
+    #expect(sources.shown(revision: 1, hidden: false)?.map(\.quote) == ["s"])
+    #expect(sources.shown(revision: 1, hidden: true)?.map(\.quote) == [nil])
+    // Another to-do's sheet never borrows it.
+    #expect(memory.content(for: "other", in: read, revision: 1) == .waiting)
+    // It reads again: shown again.
+    read.loaded(RemindersSnapshot(lists: lists, todos: [suggestion, mine]), token: read.beginRead(), revision: 1)
+    memory.remember(read.sheet(for: "s", revision: 1))
+    #expect(memory.content(for: "s", in: read, revision: 1) == .todo(suggestion, hidden: false))
+    // A read under the current marks without it: gone, and forgotten.
+    read.loaded(RemindersSnapshot(lists: lists, todos: [mine], heldBack: 1), token: read.beginRead(), revision: 1)
+    #expect(memory.content(for: "s", in: read, revision: 1) == .gone)
+    memory.remember(read.sheet(for: "s", revision: 1))
+    #expect(memory.last == nil)
+    // Closing the sheet forgets it too.
+    memory.remember(.todo(mine, hidden: false))
+    memory.remember(nil)
+    #expect(memory.last == nil)
+}
