@@ -61,6 +61,13 @@ final class RemindersSourceGuardTests: XCTestCase {
         for text in [views, sheets] {
             XCTAssertFalse(text.contains("AttributedString(markdown"))
             XCTAssertFalse(text.contains("LocalizedStringKey(todo"))
+            // A string literal is a localized key, read as Markdown: never interpolate to-do, list or source text
+            // into one (Gemini's review of PR #63, nit).
+            for line in text.components(separatedBy: "\n") where line.contains("Text(\"") && line.contains("\\(") {
+                for value in ["todo.", "list.", "quote", "row.", "name", ".text"] {
+                    XCTAssertFalse(line.contains(value), "a localized Text interpolates \(value): \(line)")
+                }
+            }
         }
     }
 
@@ -68,7 +75,8 @@ final class RemindersSourceGuardTests: XCTestCase {
     /// Tools off.
     func testTheEditorIsNeverAWayOut() throws {
         let sheets = try code("RemindersSheets.swift")
-        XCTAssertEqual(occurrences(of: "RemindersTextEditor(text: $text)", in: sheets), 1)
+        XCTAssertEqual(occurrences(of: "RemindersTextEditor(", in: sheets), 1)
+        XCTAssertEqual(occurrences(of: "RemindersTextEditor(text: $draft.text)", in: sheets), 1)
         XCTAssertTrue(sheets.contains("editMenuForTextIn range: NSRange, suggestedActions: [UIMenuElement]) -> UIMenu? {\n            UIMenu(children: [])\n        }"))
         XCTAssertTrue(sheets.contains("view.textDragInteraction?.isEnabled = false"))
         XCTAssertTrue(sheets.contains("view.writingToolsBehavior = .none"))
@@ -108,7 +116,7 @@ final class RemindersSourceGuardTests: XCTestCase {
         XCTAssertTrue(views.contains("read.shown(revision: aiState.privacyRevision).map { RemindersBoard.make($0, today: today, filter: filter) }"))
         XCTAssertTrue(views.contains(".task(id: Reload(revision: service.revision, privacy: aiState.privacyRevision, active: scenePhase == .active))"))
         XCTAssertTrue(views.contains("if read.loaded(snapshot, token: token, revision: revision) {"))
-        XCTAssertTrue(views.contains("try await todos.book.remindersSnapshot()"))
+        XCTAssertTrue(views.contains("let snapshot = try await todos.book.remindersSnapshot(refreshingIndex: KeeperTodos.refreshPrivacyIndex)\n            // A read the privacy revision moved past is dropped"))
         let sheets = try code("RemindersSheets.swift")
         XCTAssertTrue(sheets.contains("} else if let rows = sources.shown(revision: privacyRevision) {"))
         XCTAssertTrue(sheets.contains(".task(id: SourceReload(privacy: privacyRevision, revision: service.revision, active: scenePhase == .active)) {\n                guard scenePhase == .active else { return }\n                await loadSources()\n            }"))
@@ -145,7 +153,9 @@ final class RemindersSourceGuardTests: XCTestCase {
     func testDeletionsAskFirst() throws {
         let sheets = try code("RemindersSheets.swift")
         XCTAssertTrue(sheets.contains("Text(RemindersWording.deleteMessage(todo))"))
-        XCTAssertTrue(sheets.contains("Text(RemindersWording.deleteListMessage(list, defaultList: defaultList))"))
+        XCTAssertTrue(sheets.contains("Text(RemindersWording.deleteListMessage(list, defaultList: currentDefault))"))
+        // The confirmation names Keeper's own list as last read in the sheet, so after a rename made there too.
+        XCTAssertTrue(sheets.contains("private var currentDefault: TodoList { shown.first(where: \\.isDefault) ?? defaultList }"))
         XCTAssertTrue(sheets.contains("if !list.isDefault {\n                                Button(\"Delete\", systemImage: \"trash\", role: .destructive) { deleting = list }"))
         XCTAssertTrue(sheets.contains("guard !list.isDefault, let todos = await service.open() else { return }"))
         XCTAssertEqual(occurrences(of: "apply(.delete,", in: sheets), 1)
@@ -209,6 +219,97 @@ final class RemindersSourceGuardTests: XCTestCase {
         XCTAssertTrue(views.contains("play: { pendingRoute = $0 }"))
         XCTAssertTrue(views.contains("private func openPendingRoute() {\n        guard let route = pendingRoute else { return }\n        pendingRoute = nil\n        path.append(route)\n    }"))
         XCTAssertEqual(occurrences(of: "openPendingRoute", in: views), 2)
+    }
+
+    // MARK: Gemini's review of PR #63
+
+    /// GM2: the tab, its badge and the detail sheet's sources read through `TodoBook`'s refreshing reads, which bring
+    /// the privacy index up to date first while the marks can't judge (as Today's cards, a hand-off, a Shortcut and
+    /// the Private-suggestion removal do), through the refresh Today's pages share; and while the last read's marks
+    /// couldn't judge, the tab reads again when the archive opens or changes.
+    func testTheTabBringsThePrivacyIndexUpToDateBeforeItReads() throws {
+        let views = try code("RemindersViews.swift")
+        let sheets = try code("RemindersSheets.swift")
+        XCTAssertEqual(occurrences(of: "try await todos.book.remindersSnapshot(refreshingIndex: KeeperTodos.refreshPrivacyIndex)", in: views), 2)
+        XCTAssertTrue(sheets.contains("let rows = await todos.book.remindersSources(of: todo, refreshingIndex: KeeperTodos.refreshPrivacyIndex)"))
+        for text in [views, sheets] {
+            XCTAssertEqual(occurrences(of: "remindersSnapshot()", in: text), 0)
+            XCTAssertEqual(occurrences(of: ".sources(of:", in: text), 0)
+        }
+        let todos = try code("KeeperTodos.swift")
+        XCTAssertTrue(todos.contains("static let refreshPrivacyIndex: @Sendable () async -> Void = { await KeeperAutomation.todayPrivacyRefresh.run() }"))
+        XCTAssertTrue(views.contains("archive: read.value?.privacyKnown == false ? automation.media.map(\\.refreshID) ?? -1 : nil)) {"))
+    }
+
+    /// GM3: the detail sheet finds its to-do in the whole read, not the filtered board; a stale read hides a
+    /// suggestion's words but keeps the sheet and its edits; it closes only when a read under the current marks no
+    /// longer lists the to-do; untouched fields follow a charging run's update and are never written back over it;
+    /// and its sources are read again when the to-do's sources change.
+    func testTheDetailSheetOutlivesStaleReadsFiltersAndChargingRuns() throws {
+        let views = try code("RemindersViews.swift")
+        XCTAssertTrue(views.contains("switch read.sheet(for: selection.id, revision: aiState.privacyRevision) {"))
+        XCTAssertTrue(views.contains("RemindersDetailSheet(todo: todo, hidden: hidden, lists: read.value?.lists ?? [], privacyRevision: aiState.privacyRevision,"))
+        XCTAssertTrue(views.contains(".onChange(of: selectionGone) { _, gone in\n            if gone { selected = nil }"))
+        XCTAssertTrue(views.contains("selected.map { read.sheet(for: $0.id, revision: aiState.privacyRevision) == .gone } ?? false"))
+        XCTAssertEqual(occurrences(of: "board.todo(", in: views), 0)
+        XCTAssertEqual(occurrences(of: "board?.todos.map(", in: views), 0)
+        let sheets = try code("RemindersSheets.swift")
+        let detail = section(sheets, from: "struct RemindersDetailSheet: View {", to: "\n}\n")
+        XCTAssertTrue(detail.contains("@State private var draft: RemindersDraft"))
+        XCTAssertFalse(detail.contains("@State private var text: String"))
+        XCTAssertTrue(detail.contains("try await todos.book.save(draft, onto: todo, in: .current)"))
+        XCTAssertEqual(occurrences(of: ".save(", in: detail), 1)
+        XCTAssertTrue(detail.contains(".onChange(of: todo) { _, latest in draft.follow(latest, in: .current) }"))
+        XCTAssertTrue(detail.contains(".task(id: SourceReload(privacy: privacyRevision, revision: service.revision, sources: todo.sources, active: scenePhase == .active)) {"))
+        XCTAssertTrue(detail.contains(".onChange(of: todo.sources) { sources.invalidate() }"))
+        XCTAssertTrue(detail.contains("if hidden {\n                        Text(RemindersWording.checkingSuggestion).foregroundStyle(.secondary)\n                    } else {\n                        RemindersTextEditor(text: $draft.text)"))
+        XCTAssertTrue(detail.contains("private var canSave: Bool { !hidden && "))
+    }
+
+    /// GM5: the badge shows only a count read under the current Private marks, hides after a read that failed,
+    /// and drops a read whose task was cancelled.
+    func testTheBadgeHidesWhileItsCountIsStale() throws {
+        let views = try code("RemindersViews.swift")
+        XCTAssertTrue(views.contains("var badge: Int { badgeRead.current(revision: KeeperAIState.shared.privacyRevision) ?? 0 }"))
+        XCTAssertFalse(views.contains("private(set) var badge = 0"))
+        let refresh = section(views, from: "func refreshBadge() async {", to: "\n    }\n")
+        XCTAssertTrue(refresh.contains("let revision = KeeperAIState.shared.privacyRevision"))
+        XCTAssertTrue(refresh.contains("guard !Task.isCancelled else { return }\n            badgeRead.loaded(RemindersBoard.badge(snapshot), token: token, revision: revision)"))
+        XCTAssertTrue(refresh.contains("if !Task.isCancelled, badgeRead.isCurrent(token) { badgeRead.invalidate() }"))
+        XCTAssertTrue(views.contains("service.showBadge(RemindersBoard.badge(snapshot), readUnder: revision)"))
+    }
+
+    /// GM6: a time-only source and the held-back note say Private only as far as the marks could tell; the words
+    /// are the model's (`RemindersSourceRow.note`, `RemindersBoard.heldBackNote`).
+    func testTimeOnlyRowsSayPrivateOnlyAsFarAsTheMarksTell() throws {
+        let views = try code("RemindersViews.swift")
+        let sheets = try code("RemindersSheets.swift")
+        XCTAssertEqual(occurrences(of: "RemindersWording.privateSource", in: sheets), 0)
+        XCTAssertEqual(occurrences(of: "RemindersWording.heldBack", in: views), 0)
+        XCTAssertTrue(sheets.contains("if let note = row.note {\n                                    Text(note).font(.footnote).foregroundStyle(.secondary)"))
+        XCTAssertEqual(occurrences(of: "board.heldBackNote", in: views), 2)
+    }
+
+    /// GM7: the list picker shows the board's filter, which falls back to All when its list is deleted, and the tab's
+    /// filter follows it.
+    func testThePickerFollowsTheBoardsFilter() throws {
+        let views = try code("RemindersViews.swift")
+        XCTAssertTrue(views.contains("filter: Binding(get: { board.filter }, set: { filter = $0 }),"))
+        XCTAssertTrue(views.contains(".onChange(of: board?.filter) { _, shown in\n            if let shown, shown != filter { filter = shown }"))
+        XCTAssertEqual(occurrences(of: "filter: $filter", in: views), 0)
+    }
+
+    /// GM8: Dismiss in the detail sheet saves no edit first and is disabled only while a write runs; Delete waits for
+    /// a write under way.
+    func testDismissSavesNothingFirst() throws {
+        let sheets = try code("RemindersSheets.swift")
+        XCTAssertTrue(sheets.contains(".disabled(action.savesEditsFirst ? !canSave : working)"))
+        XCTAssertTrue(sheets.contains("if action.savesEditsFirst {\n            await saveThen(action)\n        } else {\n            await applyOnly(action)\n        }"))
+        let only = section(sheets, from: "private func applyOnly(_ action: RemindersAction) async {", to: "\n    }\n")
+        XCTAssertTrue(only.contains("try await todos.book.apply(action, to: todo.id)"))
+        XCTAssertFalse(only.contains("save("))
+        let delete = section(sheets, from: "private func delete() async {", to: "\n    }\n")
+        XCTAssertTrue(delete.contains("guard !working else { return }\n        working = true\n        defer { working = false }"))
     }
 
     private func section(_ text: String, from start: String, to end: String,

@@ -447,3 +447,50 @@ private actor PulledDaysStore: TodoStore {
     #expect(nothing.pulledDays == 2)
     #expect(RemindersBoard.make(nothing, today: "2026-12-02", filter: .all).empty == .nothingYet)
 }
+
+// MARK: Gemini's review of PR #63
+
+/// Nit: suggestions held back by the Private marks are there, only not listed, so the board says so with its
+/// held-back note and shows no "no to-dos yet" or "arrive after a charge" state.
+@Test func heldBackSuggestionsAreNotCalledNothingYet() {
+    let lists = [TodoList(id: TodoList.defaultID, name: TodoList.defaultName, position: 0, created: Date(timeIntervalSinceReferenceDate: 0))]
+    let held = RemindersBoard.make(RemindersSnapshot(lists: lists, todos: [], heldBack: 2, pulledDays: 3), today: "2026-12-02", filter: .all)
+    #expect(held.empty == nil)
+    let first = RemindersBoard.make(RemindersSnapshot(lists: lists, todos: [], heldBack: 1, pulledDays: 0), today: "2026-12-02", filter: .all)
+    #expect(first.empty == nil)
+    let none = RemindersBoard.make(RemindersSnapshot(lists: lists, todos: [], heldBack: 0, pulledDays: 3), today: "2026-12-02", filter: .all)
+    #expect(none.empty == .nothingYet)
+}
+
+/// Nit (with R5): the phone-day arithmetic around daylight-saving changes and on names that are no day or time.
+@Test func theCalendarHandlesDaylightSavingAndInvalidNames() throws {
+    // Spring forward (02:00 to 03:00 on 2027-03-14 in Chicago): the skipped 02:30 can only be drawn as 03:00, on
+    // the same day, which is why the editor saves the stored value back untouched (R5).
+    let gap = try #require(RemindersCalendar.date(of: TodoDue(day: "2027-03-14", time: "02:30"), in: phone))
+    #expect(RemindersCalendar.dayName(gap, in: phone) == "2027-03-14")
+    #expect(RemindersCalendar.due(from: gap, withTime: true, in: phone) == TodoDue(day: "2027-03-14", time: "03:00"))
+    // Times either side of the gap round-trip.
+    for time in ["01:59", "03:00", "23:59", "00:00"] {
+        let due = TodoDue(day: "2027-03-14", time: time)
+        let date = try #require(RemindersCalendar.date(of: due, in: phone))
+        #expect(RemindersCalendar.due(from: date, withTime: true, in: phone) == due)
+    }
+    // Fall back (01:00 to 01:59 happens twice on 2026-11-01): the repeated time round-trips.
+    let twice = TodoDue(day: "2026-11-01", time: "01:30")
+    let repeated = try #require(RemindersCalendar.date(of: twice, in: phone))
+    #expect(RemindersCalendar.due(from: repeated, withTime: true, in: phone) == twice)
+    // Each changeover day is one day: noon names it, and a whole-day due date keeps no time.
+    for day in ["2027-03-14", "2026-11-01"] {
+        let noon = try #require(RemindersCalendar.date(ofDay: day, in: phone))
+        #expect(RemindersCalendar.dayName(noon, in: phone) == day)
+        #expect(RemindersCalendar.due(from: noon, withTime: false, in: phone) == TodoDue(day: day))
+    }
+    // Names that are no day or no time give no date.
+    for day in ["2026-02-30", "2026-13-01", "2026-1-01", "26-01-01", ""] {
+        #expect(RemindersCalendar.date(ofDay: day, in: phone) == nil, "\(day)")
+        #expect(RemindersCalendar.date(of: TodoDue(day: day), in: phone) == nil, "\(day)")
+    }
+    for time in ["24:00", "09:60", "9:00", "ab:cd", "09:00:00", ""] {
+        #expect(RemindersCalendar.date(of: TodoDue(day: "2026-12-02", time: time), in: phone) == nil, "\(time)")
+    }
+}
