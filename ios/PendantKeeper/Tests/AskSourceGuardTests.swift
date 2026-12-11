@@ -212,6 +212,33 @@ final class AskSourceGuardTests: XCTestCase {
         XCTAssertEqual(occurrences(of: "draft = ", in: views), 3)
     }
 
+    /// Review round 2 of PR #60, H1: the permission alerts of the first mic tap make the scene inactive, and that
+    /// never cancels the start waiting on them. Whether a scene change cancels dictation is
+    /// `AskDictationState.shouldCancel(for:)` (tested in PendantAssistant): an open mic stops when the app is
+    /// interrupted, locked or sent to the background.
+    func testAPermissionPromptNeverCancelsTheFirstDictation() throws {
+        let views = try code("AskViews.swift")
+        XCTAssertTrue(views.contains(".onChange(of: scenePhase) { _, phase in dictation.sceneChanged(phase) }"))
+        // Only sending the question and closing the field cancel dictation outright.
+        XCTAssertEqual(occurrences(of: "dictation.cancel()", in: views), 2)
+        let dictation = try code("AskDictation.swift")
+        XCTAssertTrue(dictation.contains("if state.shouldCancel(for: AskScenePhase(phase)) { cancel() }"))
+        XCTAssertTrue(dictation.contains("if phase == .active { refresh() }"))
+    }
+
+    /// Review round 2 of PR #60, T2 (Gemini G4): a recording's Stars section reads its passages again after this
+    /// screen saves a transcript of it, and each time the section is opened.
+    func testRecordingStarsReloadAfterATranscriptSave() throws {
+        let tab = try code("RecordingsTab.swift")
+        XCTAssertTrue(tab.contains("@State private var transcriptSaves = 0"))
+        XCTAssertTrue(tab.contains("saved: { transcriptSaves += 1 })"))
+        XCTAssertTrue(tab.contains("RecordingStarsSection(recordingID: recording.id, seek: seek, transcriptSaves: transcriptSaves)"))
+        XCTAssertTrue(tab.contains("loadError = nil\n            self.saved()"))
+        let views = try code("AskViews.swift")
+        XCTAssertTrue(views.contains(".task(id: Reload(recordingID: recordingID, revision: service.revision, transcriptSaves: transcriptSaves,\n                         expanded: expanded)) { await load() }"))
+        XCTAssertTrue(views.contains("let revision: Int\n        let transcriptSaves: Int\n        let expanded: Bool"))
+    }
+
     /// Ask text is drawn verbatim: never as Markdown, which could turn model text into a link.
     func testAskTextIsDrawnVerbatim() throws {
         let views = try code("AskViews.swift")

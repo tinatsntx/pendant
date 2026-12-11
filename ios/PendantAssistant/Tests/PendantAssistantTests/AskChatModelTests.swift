@@ -736,3 +736,155 @@ private final class Ended {
     #expect(state.model == .unavailable("Apple Intelligence is off"))
     #expect(state.chip == "On device · No model here")
 }
+
+// MARK: Review round 2 of PR #60
+
+/// A history whose answer writes fail as a full disk does, and whose single-turn reads wait until released: a
+/// run that couldn't save its answer is held while it files the question it stored.
+actor FilingAskStore: AskHistoryStore {
+    let inner: MemoryAskStore
+    private var open = false
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    init(_ inner: MemoryAskStore) { self.inner = inner }
+
+    var waiting: Int { waiters.count }
+
+    func release() {
+        open = true
+        let resumed = waiters
+        waiters = []
+        for waiter in resumed { waiter.resume() }
+    }
+
+    func chats() async throws -> [AskChat] { await inner.chats() }
+    func turns(inChat chatID: String) async throws -> [AskTurn] { await inner.turns(inChat: chatID) }
+    func turn(_ id: String) async throws -> AskTurn? {
+        if !open { await withCheckedContinuation { waiters.append($0) } }
+        return await inner.turn(id)
+    }
+    @discardableResult
+    func addQuestion(_ turn: AskTurn, newChat: AskChat?) async throws -> AskTurn { try await inner.addQuestion(turn, newChat: newChat) }
+    func saveAnswer(_ answer: AskAnswer, forTurn turnID: String) async throws { throw MemoryAskStore.Full() }
+    func deleteChat(_ chatID: String) async throws { try await inner.deleteChat(chatID) }
+    func star(_ star: StarredPassage) async throws { try await inner.star(star) }
+    func unstar(recordingID: String, offset: TimeInterval) async throws { try await inner.unstar(recordingID: recordingID, offset: offset) }
+    func stars() async throws -> [StarredPassage] { await inner.stars() }
+}
+
+/// H2: a run whose answer couldn't be saved is still filing its question when its turn shows as answered. A
+/// follow-up can't be asked in that window, so the run's cleanup never touches it; once filed, the follow-up is
+/// asked in the same chat and its Stop works.
+@Test @MainActor func aFollowUpAskedWhileAnAnswerIsFiledIsNeverClobbered() async throws {
+    let world = AskWorld()
+    world.index.add(askID(10), day: "2026-11-29", ["The kite is blue.", "The canoe is red."])
+    let filing = FilingAskStore(world.store)
+    var engine = try world.engine(apple: [.text(#"Blue [1 "kite is blue"]."#), .finish])
+    engine.history = filing
+    let session = AskChatSession(engine: engine)
+    #expect(session.ask("What colour is the kite?"))
+    var held = false
+    for _ in 0..<300 where !held {
+        held = await filing.waiting == 1
+        if !held { try? await Task.sleep(nanoseconds: 10_000_000) }
+    }
+    #expect(held, "the run never filed its question")
+    let shown = try #require(session.state.turns.first)
+    #expect(shown.notSaved != nil && !shown.isRunning)
+
+    let early = session.ask("And the canoe?")
+    #expect(!early, "a follow-up was taken while the last answer was still being filed")
+    await filing.release()
+    await session.idle()
+    #expect(session.state.turns.map(\.question).first == "What colour is the kite?")
+    let chatID = try #require(session.storedChatID, "the stored question's chat was lost")
+    #expect(shown.chatID == chatID)
+
+    if !early { #expect(session.ask("And the canoe?")) }
+    session.stop()
+    await session.idle()
+    #expect(session.state.turns.map(\.question) == ["What colour is the kite?", "And the canoe?"])
+    let followUp = try #require(session.state.turns.last)
+    #expect(followUp.phase == .stopped, "Stop on the follow-up was lost")
+    #expect(followUp.chatID == chatID, "the follow-up started a chat of its own")
+    #expect(world.probes.apple.requests.count == 1)
+    #expect(await world.store.turns(inChat: chatID).map(\.question) == ["What colour is the kite?", "And the canoe?"])
+}
+
+/// A history whose first two star reads wait for each other, so two star taps both read before either writes.
+actor StarRaceStore: AskHistoryStore {
+    let inner = MemoryAskStore()
+    private var arrived = 0
+    private var waiting: [CheckedContinuation<Void, Never>] = []
+
+    func chats() async throws -> [AskChat] { await inner.chats() }
+    func turns(inChat chatID: String) async throws -> [AskTurn] { await inner.turns(inChat: chatID) }
+    func turn(_ id: String) async throws -> AskTurn? { await inner.turn(id) }
+    @discardableResult
+    func addQuestion(_ turn: AskTurn, newChat: AskChat?) async throws -> AskTurn { try await inner.addQuestion(turn, newChat: newChat) }
+    func saveAnswer(_ answer: AskAnswer, forTurn turnID: String) async throws { try await inner.saveAnswer(answer, forTurn: turnID) }
+    func deleteChat(_ chatID: String) async throws { try await inner.deleteChat(chatID) }
+    func star(_ star: StarredPassage) async throws { try await inner.star(star) }
+    func unstar(recordingID: String, offset: TimeInterval) async throws { try await inner.unstar(recordingID: recordingID, offset: offset) }
+    func stars() async throws -> [StarredPassage] {
+        let read = await inner.stars()
+        arrived += 1
+        if arrived == 2 {
+            for continuation in waiting { continuation.resume() }
+            waiting = []
+        } else if arrived < 2 {
+            await withCheckedContinuation { waiting.append($0) }
+        }
+        return read
+    }
+}
+
+/// H3: two quick taps on one star leave it as it was, from a citation or from the recording view: a tap reads
+/// and flips the star in one step, so two taps can't both read "not starred" and both star.
+@Test func twoQuickStarTapsOnOnePassageCancelOut() async throws {
+    let world = AskWorld()
+    world.index.add(askID(10), day: "2026-11-29", ["Intro.", "Then the canoe is red."])
+    let engine = try world.engine(apple: [.text(#"Red [1 "canoe is red"]."#), .finish])
+    let citation = try #require(await collect(engine.ask("What colour is the canoe?")).turn?.answer?.citations.first)
+    let passage = try #require(try await world.index.passages(ofRecording: askID(10), ordinals: 1...1).passages.first)
+    for startsStarred in [false, true] {
+        for fromCitation in [false, true] {
+            let race = StarRaceStore()
+            if startsStarred {
+                try await AskStars(history: race.inner, index: world.index, marks: world.marks).star(passage)
+            }
+            let stars = AskStars(history: race, index: world.index, marks: world.marks, now: { askNoon("2026-11-30") })
+            @Sendable func tap() async throws -> Bool {
+                if fromCitation { return try await stars.toggle(citation) }
+                return try await stars.toggle(passage)
+            }
+            async let one = tap()
+            async let two = tap()
+            let taps = try await [one, two]
+            let starred = await race.inner.stars().contains { $0.recordingID == askID(10) && $0.offset == passage.startOffset }
+            #expect(starred == startsStarred, "two taps from \(fromCitation ? "a citation" : "the recording view") on a star \(startsStarred ? "on" : "off") left it \(starred ? "on" : "off")")
+            #expect(Set(taps) == [true, false])
+        }
+    }
+}
+
+/// T1: deleting a chat while its answer is written stops that run: the answer stops where it was, and the model
+/// is asked nothing more.
+@Test @MainActor func forgettingAChatStopsItsRunningAnswer() async throws {
+    let world = AskWorld()
+    world.index.add(askID(10), day: "2026-11-29", ["The kite is blue."])
+    let engine = try world.engine(apple: [.text("Still writing"), .hang])
+    let sessions = AskChatSessions(engine: engine)
+    let session = sessions.session(chatID: nil)
+    #expect(session.ask("What colour is the kite?"))
+    #expect(await waitFor { session.state.turns.first?.text == "Still writing" })
+    let chatID = try #require(session.state.turns.first?.chatID)
+
+    sessions.forget(chatID)
+    #expect(await waitFor { session.state.turns.first?.phase == .stopped }, "a deleted chat's answer kept running")
+    session.stop()
+    await session.idle()
+    #expect(session.state.turns.first?.text == "Still writing")
+    #expect(world.probes.apple.requests.count == 1)
+    #expect(engine.running.snapshot.isEmpty)
+}
