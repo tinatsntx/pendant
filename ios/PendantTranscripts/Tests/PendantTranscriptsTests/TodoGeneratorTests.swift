@@ -723,6 +723,49 @@ func drawn(from id: String, _ list: [Todo]) -> [Todo] { list.filter { $0.sources
     #expect(again.committed == 0)
 }
 
+// MARK: A suggestion whose chunk record went
+
+/// Codex review (PR #62, P2): a Private mark on one recording of a mixed chunk removes that recording's
+/// suggestions and the chunk's record; the other recording's suggestions stay listed. When that recording is then
+/// re-transcribed without one of them, the next run finds their chunk gone by their own fingerprint, not by a
+/// chunk record, and the suggestion no longer said goes; the ones still said are listed again.
+@Test func aSuggestionLeftByAPurgedChunkGoesWhenItsPassageNoLongerSaysIt() async throws {
+    let world = try await makeTodoWorld()
+    defer { try? FileManager.default.removeItem(at: world.cards.root) }
+    #expect(try await world.generator().run(until: .distantFuture) == .finished)
+    let day1 = try await world.todos.todos().filter { $0.day == cardsDay1 }
+    // One chunk holds both of day 1's recordings.
+    #expect(Set(day1.compactMap(\.sourceFingerprint)).count == 1)
+    #expect(day1.contains { $0.text.contains("passport") } && day1.contains { $0.text.contains("plumber") })
+    let marks = TestMarks([todoSecret])
+    try await TodoPrivacy.removeSuggestionsNowPrivate(from: world.todos, marks: marks)
+    #expect(try await world.todos.todoChunks(onDay: cardsDay1).isEmpty)
+    #expect(try await world.todos.todos().contains { $0.text.contains("plumber") })
+    // The home recording is re-transcribed without the plumber.
+    try await world.store.save(todoHomeTranscript(plumber: "The weather was lovely all morning."))
+    #expect(try await world.generator(marks: marks).run(until: .distantFuture) == .finished)
+    let left = try await world.todos.todos()
+    #expect(!left.contains { $0.text.contains("plumber") })
+    #expect(!left.contains { $0.text.contains("passport") })
+    #expect(left.contains { $0.text.contains("fence") } && left.contains { $0.text.contains("ladder") })
+    #expect(try await world.generator(marks: marks).needsWork() == false)
+}
+
+// MARK: Sentences across pieces
+
+/// Codex review (PR #62, P2): a passage longer than a chunk's budget is cut between its sentences, so the
+/// extractive engine reads an action sentence whole, never the half before the cut.
+@Test func theExtractiveEngineReadsAWholeSentenceFromAPassageCutInPieces() {
+    let text = "We talked about the garden for a while. I must book the vet for the cat tomorrow."
+    let passage = TodoPassage(recordingID: cardsID(65), ordinal: 0, startOffset: 0, endOffset: 30,
+                              date: cardsDate(cardsDay1, "10:00:00"), text: text, hash: "h", recordingRevision: nil, sourceVersion: "v")
+    let chunks = TodoExtraction.chunks([passage], budget: 48, digest: { $0 })
+    #expect(chunks.flatMap(\.entries).count == 2)
+    let found = chunks.flatMap { TodoGenerator.extractive($0, passages: [passage], timeZone: .gmt) }
+    #expect(found.map(\.text) == ["I must book the vet for the cat tomorrow"])
+    #expect(found.first?.due == TodoDue(day: cardsDay2))
+}
+
 // MARK: A long day
 
 @Test func aLongDaysLastPassageIsRead() async throws {

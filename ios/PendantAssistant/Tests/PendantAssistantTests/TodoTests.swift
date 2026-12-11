@@ -334,6 +334,42 @@ func noDueDateUnlessOneIsStated(_ sentence: String) {
     #expect(merged.count == 2)
 }
 
+/// Codex review (PR #62, P2): two actions said in one passage share only framing ("I need to ..."). Framing and
+/// stop words make no quote mark, so they are two items: both are kept, and dismissing one never hides the other.
+@Test func actionsThatShareOnlyTheirFramingAreTwoItems() {
+    let passage = todoPassage(7, "I need to call Alice and I need to email Bob.")
+    func candidate(_ text: String, quote: String) -> TodoCandidate {
+        TodoCandidate(text: text, due: nil, sources: [passage.source(quote: quote)])
+    }
+    let alice = candidate("Call Alice", quote: "I need to call Alice")
+    let bob = candidate("Email Bob", quote: "I need to email Bob")
+    #expect(TodoExtraction.merge([alice, bob]).map(\.text) == ["Call Alice", "Email Bob"])
+    let dismissed = Todo(id: "d", text: "Email Bob", state: .dismissed, origin: .extracted, day: "2026-12-02", created: todoDate(),
+                         updated: todoDate(), dedupeKey: bob.dedupeKey, quoteMarks: bob.quoteMarks, sources: bob.sources)
+    #expect(!TodoDedupe.suppresses(dismissed, alice))
+    #expect(TodoDedupe.suppresses(dismissed, candidate("Send Bob an email", quote: "need to email Bob")))
+    // Spanish framing too.
+    let spanish = todoPassage(8, "Tengo que llamar a Ana y tengo que escribir a Luis.")
+    let ana = TodoCandidate(text: "Llamar a Ana", due: nil, sources: [spanish.source(quote: "Tengo que llamar a Ana")])
+    let luis = TodoCandidate(text: "Escribir a Luis", due: nil, sources: [spanish.source(quote: "tengo que escribir a Luis")])
+    #expect(TodoExtraction.merge([ana, luis]).count == 2)
+}
+
+/// Codex review (PR #62, P2): a passage longer than the budget is cut between its sentences, so an action
+/// sentence reaches the engines whole. Only a single sentence longer than the budget is still cut at spaces.
+@Test func aPassageLongerThanTheBudgetIsCutBetweenSentences() {
+    let text = "We talked about the garden for a while. I must book the vet for the cat tomorrow."
+    #expect(TodoExtraction.pieces(text, budget: 48) == ["We talked about the garden for a while.",
+                                                         "I must book the vet for the cat tomorrow."])
+    let three = "Good morning. " + text
+    #expect(TodoExtraction.pieces(three, budget: 60) == ["Good morning. We talked about the garden for a while.",
+                                                          "I must book the vet for the cat tomorrow."])
+    // A sentence longer than the budget on its own is still cut at spaces.
+    let pieces = TodoExtraction.pieces("Short one. " + String(repeating: "word ", count: 30) + "end.", budget: 40)
+    #expect(pieces.first == "Short one.")
+    #expect(pieces.allSatisfy { $0.utf8.count <= 40 })
+}
+
 @Test func writerKeysFollowTheCardsRules() {
     let apple = ModelRef(provider: "apple", model: "system")
     let model = TodoWriterKey.model(apple)
