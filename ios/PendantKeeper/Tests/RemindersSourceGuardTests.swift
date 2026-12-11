@@ -314,6 +314,21 @@ final class RemindersSourceGuardTests: XCTestCase {
         XCTAssertTrue(delete.contains("guard !working else { return }\n        working = true\n        defer { working = false }"))
     }
 
+    // MARK: Codex's review of 0518cf5
+
+    /// P2 (r4892752235): while a read can't say whether the open sheet's suggestion is still there (its marks
+    /// couldn't judge, so it left the suggestion out), the sheet stays mounted with the to-do it last showed, its
+    /// words and its sources' quotes hidden, so its draft survives; it never swaps to another view meanwhile.
+    func testTheDetailSheetKeepsItsDraftWhileItsToDoIsWithheld() throws {
+        let views = try code("RemindersViews.swift")
+        XCTAssertTrue(views.contains("switch sheetMemory.content(for: selection.id, in: read, revision: aiState.privacyRevision) {"))
+        XCTAssertTrue(views.contains(".onChange(of: sheetNow, initial: true) { _, now in\n            sheetMemory.remember(now)\n        }"))
+        XCTAssertTrue(views.contains("selected.map { read.sheet(for: $0.id, revision: aiState.privacyRevision) }"))
+        XCTAssertEqual(occurrences(of: "switch read.sheet(for:", in: views), 0)
+        let sheets = try code("RemindersSheets.swift")
+        XCTAssertTrue(sheets.contains("} else if let rows = sources.shown(revision: privacyRevision, hidden: hidden) {"))
+    }
+
     private func section(_ text: String, from start: String, to end: String,
                          file: StaticString = #filePath, line: UInt = #line) -> String {
         guard let lower = text.range(of: start) else {
