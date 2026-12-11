@@ -50,4 +50,8 @@ struct KeeperPhraseSearch: PhraseSearching {
             PhraseHit(recordingID: $0.recordingID, offset: $0.offsetSeconds, snippet: $0.snippet)
         }
     }
+
+    func hasIndexOnlyRecordings() async throws -> Bool {
+        try await store.hasCarriedOverRecordings()
+    }
 }

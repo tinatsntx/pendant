@@ -35,7 +35,8 @@ public enum AskCitations {
         for marker in markers(in: answer) {
             var before = String(answer[cursor..<marker.range.lowerBound])
             cursor = marker.range.upperBound
-            guard let passage = passages[marker.number], let quote = marker.quote, contains(passage.text, quote: quote) else {
+            guard let passage = passages[marker.number], let quote = marker.quote, hasContentWord(quote, in: passage.text),
+                  contains(passage.text, quote: quote) else {
                 dropped += 1
                 // A removed marker takes the space before it, so "said [9 "x"]." reads "said.".
                 let next = answer[cursor...].first
@@ -56,6 +57,14 @@ public enum AskCitations {
         }
         text += answer[cursor...]
         return Checked(text: text, citations: citations, dropped: dropped)
+    }
+
+    /// Whether a quote holds a word worth grounding on: one that retrieval would search for, not a stop word
+    /// of the passage's language and two or more characters unless a number. "the" or "is the" grounds
+    /// nothing (review round 1 of PR #58, B6).
+    public static func hasContentWord(_ quote: String, in passage: String) -> Bool {
+        let stop = QueryTerms.stopWords(for: QueryTerms.language(of: passage))
+        return QueryTerms.words(quote).contains { !stop.contains($0) && ($0.count > 1 || $0.allSatisfy(\.isNumber)) }
     }
 
     /// Whether `quote`'s words appear, in order and next to each other, among `passage`'s words, both folded

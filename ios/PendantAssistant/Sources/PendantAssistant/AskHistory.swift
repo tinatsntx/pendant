@@ -52,4 +52,8 @@ public struct PhraseHit: Sendable, Equatable {
 /// Keeper's phrase search, read only.
 public protocol PhraseSearching: Sendable {
     func phrase(_ text: String, limit: Int) async throws -> [PhraseHit]
+    /// Whether the index holds recordings carried over from an older index: words with no passages or
+    /// days, which only phrase search reads. Ask never says a scoped question's matches are all Private
+    /// while there are some, or when this can't be read.
+    func hasIndexOnlyRecordings() async throws -> Bool
 }

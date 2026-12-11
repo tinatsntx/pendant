@@ -366,6 +366,59 @@ enum StoreSeed {
     }
 }
 
+/// Fails the first checkpoint it sees, then passes every later one.
+final class FailOnce: @unchecked Sendable {
+    private let lock = NSLock()
+    private var failed = false
+    func check(_ step: String) throws {
+        try lock.withLock {
+            guard !failed else { return }
+            failed = true
+            throw CocoaError(.fileWriteUnknown)
+        }
+    }
+}
+
+/// B3 (review round 1 of PR #58): a write fails and so does its ROLLBACK. The store drops that connection,
+/// so its open transaction is rolled back on close: the failed write never shows, and the next write runs
+/// on a new connection instead of failing inside the old transaction.
+@Test func aFailedRollbackDropsTheConnection() async throws {
+    let support = try storeTemporaryDirectory()
+    let store = AssistantStore(support: support, now: { storeDate(0) })
+    try await StoreSeed.fill(store)
+    let before = try await snapshot(of: store)
+    let fault = FailOnce()
+    await store.setCheckpoint { try fault.check($0) }
+    await store.setFailsRollback(true)
+    let failed = AskTurn(id: "q5", chatID: "chat-1", position: 2, question: "Never stored?", scope: AskScope(), asked: storeDate(500))
+    await #expect(throws: (any Error).self) { try await store.addQuestion(failed, newChat: nil) }
+    await store.setFailsRollback(false)
+    #expect(try await snapshot(of: store) == before)
+    let next = AskTurn(id: "q6", chatID: "chat-1", position: 2, question: "Stored?", scope: AskScope(), asked: storeDate(501))
+    let stored = try await store.addQuestion(next, newChat: nil)
+    #expect(stored.position == 2)
+    #expect(try await store.turns(inChat: "chat-1").map(\.id) == ["q1", "q2", "q6"])
+    #expect(try await snapshot(support).turns.map(\.id).contains("q5") == false)
+}
+
+/// B4 (review round 1 of PR #58): a file's tables are checked against its own schema version, so a later
+/// version's new table is never required of an older file, and a version's own tables always are.
+@Test func requiredTablesFollowTheFilesOwnVersion() {
+    let first: Set<String> = ["chats", "messages", "citations", "stars"]
+    let second = first.union(["folders"])
+    let required = [1: first, 2: second]
+    #expect(AssistantStore.verdict(version: 1, tables: first, required: required, newest: 2) == .older(1))
+    #expect(AssistantStore.verdict(version: 2, tables: first, required: required, newest: 2) == .unusable)
+    #expect(AssistantStore.verdict(version: 2, tables: second, required: required, newest: 2) == .current)
+    #expect(AssistantStore.verdict(version: 1, tables: first.subtracting(["stars"]), required: required, newest: 2) == .unusable)
+    #expect(AssistantStore.verdict(version: 3, tables: second, required: required, newest: 2) == .unusable)
+    #expect(AssistantStore.verdict(version: 0, tables: [], required: required, newest: 2) == .empty)
+    #expect(AssistantStore.verdict(version: 0, tables: first, required: required, newest: 2) == .unusable)
+    // This build's table list covers every version it can write.
+    #expect(AssistantStore.verdict(version: Int64(AssistantStore.schemaVersion), tables: first) == .current)
+    #expect(AssistantStore.requiredTables.keys.sorted() == Array(1...AssistantStore.schemaVersion))
+}
+
 @Test func storeErrorsReadAsKeeperSentences() {
     #expect(AssistantStoreError.full.errorDescription?.contains("out of space") == true)
     #expect(AskWording.notSaved(AssistantStoreError.full).hasPrefix("Not saved to your Ask history: "))

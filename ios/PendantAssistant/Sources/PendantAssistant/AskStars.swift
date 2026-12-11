@@ -82,11 +82,18 @@ public struct AskStars: Sendable {
                   passage.hash == star.passageHash, saved[star.recordingID] == passage.version else { continue }
             read[position] = passage
         }
+        // One snapshot per recording, as retrieval and request assembly build it: starred passages of one
+        // recording that disagree on version, revision or span make it untrusted, so Private (review
+        // round 1 of PR #58, B5).
         var snapshots: [String: TranscriptSource] = [:]
-        for passage in read.values {
-            if let source = TranscriptSource.checked(recordingID: passage.recordingID, audio: nil, revision: passage.sourceRevision,
-                                                     span: passage.span, version: passage.version, untrusted: false) {
-                snapshots[passage.recordingID] = source
+        for (id, group) in Dictionary(grouping: read.values, by: \.recordingID) {
+            let first = group[0]
+            let agrees = group.allSatisfy {
+                $0.version == first.version && $0.sourceRevision == first.sourceRevision && $0.span == first.span
+            }
+            if let source = TranscriptSource.checked(recordingID: id, audio: nil, revision: first.sourceRevision,
+                                                     span: first.span, version: first.version, untrusted: !agrees) {
+                snapshots[id] = source
             }
         }
         let withText = await SourceCheck.filter(read.map { SourcedItem(sources: [$0.value.recordingID], value: $0.key) },

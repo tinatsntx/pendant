@@ -302,7 +302,7 @@ public struct AskEngine: Sendable {
         var notices = Self.notices(for: result)
         let passages = Array(result.passages.prefix(Self.passagesOnDevice))
         if result.allMatchesPrivate || passages.isEmpty {
-            return await fallback(for: turn, result: result, notices: notices, reply: reply)
+            return await fallback(for: turn, earlier: earlier, result: result, notices: notices, reply: reply)
         }
 
         let destination: AskDestination
@@ -318,6 +318,8 @@ public struct AskEngine: Sendable {
 
         let assembled = await assemble(turn, earlier: earlier, passages: passages)
         guard !assembled.numbered.isEmpty else { return reply(.nothingUsable, AskWording.nothingUsable, notices: notices) }
+        // Assembly awaits the marks: a Stop that came meanwhile sends nothing (review round 1 of PR #58, B1).
+        if control.isStopped { return reply(.model, "", state: .stopped) }
         emit(.answering(destination))
         let modelRequest = ModelRequest(model: destination.model.model, system: AskPromptText.system, messages: assembled.messages,
                                         output: .text, maxOutputTokens: Self.maxOutputTokens, feature: .ask, background: false,
@@ -326,6 +328,8 @@ public struct AskEngine: Sendable {
         let source = self.model
         let streaming = Task<StreamOutcome, Never> {
             var answeredBy: ModelRef?
+            // A Stop between the check above and `attach` below cancels this task: it opens no stream.
+            if Task.isCancelled || control.isStopped { return .stopped(answeredBy: nil) }
             do {
                 var reason = StopReason.complete
                 for try await event in source.stream(modelRequest) {
@@ -384,10 +388,12 @@ public struct AskEngine: Sendable {
     /// retrieval and phrase search both read every match they could, found nothing allowed, left something
     /// out as Private, and the marks could judge (review round 1 of PR #58: P1-P3). Otherwise Ask offers
     /// what phrase search found, says what was left out, and says when the search or the marks fell short.
-    func fallback(for turn: AskTurn, result: RetrievalResult, notices: [AskNotice],
+    /// A question phrase search can't serve (a date or person scope) never makes the claim while the index
+    /// holds carried-over recordings, which only phrase search reads (round 1, P4).
+    func fallback(for turn: AskTurn, earlier: [AskTurn], result: RetrievalResult, notices: [AskNotice],
                   reply: (AskAnswerKind, String, AskAnswerState, [AskNotice], [AskSearchResult]) -> AskAnswer) async -> AskAnswer {
         var notices = notices
-        let found = await phraseResults(for: turn)
+        var found = await phraseResults(for: turn, earlier: earlier)
         let leftOutPrivate = result.allMatchesPrivate || found.privateLeftOut
         // Marks that can't judge make everything Private: say so, never claim it.
         var cantJudge: String?
@@ -397,6 +403,10 @@ public struct AskEngine: Sendable {
         }
         let retrievalAllPrivate = result.allMatchesPrivate
             || (result.nothingMatched && result.indexComplete && found.privateLeftOut)
+        if retrievalAllPrivate, let phrases = self.phrases, !Self.phraseSearchable(turn) {
+            // Unknown counts as "some exist": the claim is never made on a failed read.
+            if (try? await phrases.hasIndexOnlyRecordings()) ?? true { found.exhaustive = false }
+        }
         if retrievalAllPrivate, found.results.isEmpty, found.exhaustive, cantJudge == nil {
             return reply(.allMatchesPrivate, AskWording.allMatchesPrivate, .complete, notices, [])
         }
@@ -502,21 +512,32 @@ public struct AskEngine: Sendable {
         var exhaustive = true
     }
 
+    /// Phrase search has no scopes: it serves only questions over every day with no person.
+    static func phraseSearchable(_ turn: AskTurn) -> Bool {
+        turn.scope.dates == .allDays && turn.scope.person == nil
+    }
+
     /// Phrase search for a question whose words matched no passage: finds words only an older index holds.
     /// Only for questions over every day with no person, since phrase search has no scopes. Each hit goes
     /// through the shared source check by its recording as it is now, before it may take one of the
     /// `phraseResults` places, so Private hits never crowd out allowed ones: each query is read again with
     /// a larger limit until the places are filled with allowed hits, its hits run out, or `phraseScanLimit`
-    /// hits were read (codex review of PR #58, P2).
-    func phraseResults(for turn: AskTurn) async -> PhraseFound {
+    /// hits were read (codex review of PR #58, P2). A follow-up's earlier words are searched too.
+    func phraseResults(for turn: AskTurn, earlier: [AskTurn]) async -> PhraseFound {
         var found = PhraseFound()
-        guard let phrases = self.phrases, turn.scope.dates == .allDays, turn.scope.person == nil else { return found }
-        let words = QueryTerms.searchWords(turn.searchQuestion)
+        guard let phrases = self.phrases, Self.phraseSearchable(turn) else { return found }
+        // The words retrieval searched: the question's own, then those a follow-up carries on from the
+        // earlier questions (round 1, P1 addition).
+        let plan = QueryTerms.plan(question: turn.searchQuestion, previous: earlier.map(\.searchQuestion))
+        let words = plan.all
         guard !words.isEmpty else { return found }
         // Phrase search matches words next to each other: the question's words together first, then each
-        // of its first few words alone.
-        var queries = [words.joined(separator: " ")]
-        if words.count > 1 { queries += words.prefix(Self.phraseWords) }
+        // of the first few words alone.
+        var queries: [String] = []
+        if !plan.current.isEmpty { queries.append(plan.current.joined(separator: " ")) }
+        if words.count > 1 {
+            for word in words.prefix(Self.phraseWords) where !queries.contains(word) { queries.append(word) }
+        }
         // A word never searched alone may be in an allowed recording: the scan is then not exhaustive, so
         // Ask never claims every match is Private (review round 1 of PR #58, P1).
         if words.count > Self.phraseWords { found.exhaustive = false }

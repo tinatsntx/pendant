@@ -114,6 +114,8 @@ final class StoreDatabase {
 
     /// Writes the open transaction's changed pages into the file now (tests use it to leave a hot journal).
     func flushCache() throws { try check(sqlite3_db_cacheflush(connection)) }
+    /// Whether the connection is outside any transaction.
+    var isAutocommit: Bool { sqlite3_get_autocommit(connection) != 0 }
 
     private func check(_ code: Int32) throws {
         guard code == SQLITE_OK else { throw failure(code) }

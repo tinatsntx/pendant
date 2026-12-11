@@ -56,6 +56,8 @@ public actor AssistantStore: AskHistoryStore {
     /// Tests only: write the open transaction's pages into the file before the commit step, so a kill
     /// there leaves a hot journal.
     private var spillsBeforeCommit = false
+    /// Tests only: every ROLLBACK fails, as one can on a damaged file or a failing disk.
+    private var failsRollback = false
     private let now: @Sendable () -> Date
 
     /// `support` is the app's support folder, the parent of `Assistant Library`.
@@ -68,6 +70,7 @@ public actor AssistantStore: AskHistoryStore {
 
     func setCheckpoint(_ checkpoint: @escaping @Sendable (String) throws -> Void) { self.checkpoint = checkpoint }
     func setSpillsBeforeCommit(_ spills: Bool) { spillsBeforeCommit = spills }
+    func setFailsRollback(_ fails: Bool) { failsRollback = fails }
     /// Tests only: closes the connection, as a relaunch would.
     func close() { database = nil }
     /// Tests only: runs SQL on the open file.
@@ -290,7 +293,7 @@ public actor AssistantStore: AskHistoryStore {
             try checkpoint(step)
             try db.execute("COMMIT")
         } catch {
-            try? db.execute("ROLLBACK")
+            rollBack(db)
             throw mapped(error)
         }
     }
@@ -306,9 +309,17 @@ public actor AssistantStore: AskHistoryStore {
             try body()
             try db.execute("COMMIT")
         } catch {
-            try? db.execute("ROLLBACK")
+            rollBack(db)
             throw mapped(error)
         }
+    }
+
+    /// Ends a failed transaction. A ROLLBACK that fails, or leaves the connection inside a transaction,
+    /// drops the connection: closing it rolls back what was left, and the next call opens the file again,
+    /// so no later write runs inside the failed one's transaction (review round 1 of PR #58, B3).
+    private func rollBack(_ db: StoreDatabase) {
+        let rolledBack = !failsRollback && (try? db.execute("ROLLBACK")) != nil
+        if !rolledBack || !db.isAutocommit { database = nil }
     }
 
     private func exists(_ db: StoreDatabase, _ sql: String, _ arguments: [StoreValue]) throws -> Bool {
@@ -419,7 +430,7 @@ public actor AssistantStore: AskHistoryStore {
         }
     }
 
-    private enum FileState { case current, empty, older(Int), unusable }
+    enum FileState: Equatable { case current, empty, older(Int), unusable }
 
     private func state(of db: StoreDatabase) throws -> FileState {
         do {
@@ -427,18 +438,37 @@ public actor AssistantStore: AskHistoryStore {
             try db.query("PRAGMA user_version") { version = $0.integer(0) }
             var tables: Set<String> = []
             try db.query("SELECT name FROM sqlite_master WHERE type = 'table'") { tables.insert($0.text(0)) }
-            if version == 0 && tables.isEmpty { return .empty }
-            guard version >= 1, version <= Int64(Self.schemaVersion), tables.isSuperset(of: Self.tables) else { return .unusable }
+            let verdict = Self.verdict(version: version, tables: tables)
+            switch verdict {
+            case .empty, .unusable: return verdict
+            case .current, .older: break
+            }
             var check = ""
             try db.query("PRAGMA quick_check") { if check.isEmpty { check = $0.text(0) } }
             guard check == "ok" else { return .unusable }
-            return version == Int64(Self.schemaVersion) ? .current : .older(Int(version))
+            return verdict
         } catch let failure as StoreSQLiteFailure where failure.meansDamaged {
             return .unusable
         }
     }
 
-    private static let tables: Set<String> = ["chats", "messages", "citations", "stars"]
+    /// The names SQLite pairs with a database file.
+    private static let journalSuffixes = ["-journal", "-wal", "-shm"]
+    private static let setAsideSuffixes = [""] + journalSuffixes
+
+    /// The tables each schema version must hold (review round 1 of PR #58, B4: checked for the file's own
+    /// version, so a later version's new table is never required of an older file).
+    static let requiredTables: [Int: Set<String>] = [1: ["chats", "messages", "citations", "stars"]]
+
+    /// What a file with this `user_version` and these tables is, before its contents are checked: empty,
+    /// a version this build reads with every table that version has, or unusable.
+    static func verdict(version: Int64, tables: Set<String>,
+                        required: [Int: Set<String>] = requiredTables, newest: Int = schemaVersion) -> FileState {
+        if version == 0 && tables.isEmpty { return .empty }
+        guard version >= 1, version <= Int64(newest), let needed = required[Int(version)],
+              tables.isSuperset(of: needed) else { return .unusable }
+        return version == Int64(newest) ? .current : .older(Int(version))
+    }
 
     /// Moves the file and any journal beside it to a new name with the same suffixes, so SQLite pairs them
     /// again if the set-aside copy is ever opened. Never deletes.
@@ -449,12 +479,16 @@ public actor AssistantStore: AskHistoryStore {
         formatter.dateFormat = "yyyyMMdd'T'HHmmss"
         var base = "assistant-set-aside-\(formatter.string(from: now()))"
         var attempt = 1
-        while FileManager.default.fileExists(atPath: folder.appending(path: base + ".sqlite3").path) {
+        // A name is free only when the file and every journal name beside it are: a journal already there
+        // would be played into, or overwritten by, the file set aside (review round 1 of PR #58, B2).
+        while Self.setAsideSuffixes.contains(where: {
+            FileManager.default.fileExists(atPath: folder.appending(path: base + ".sqlite3" + $0).path)
+        }) {
             attempt += 1
             base = "assistant-set-aside-\(formatter.string(from: now()))-\(attempt)"
         }
         // Journals first: a journal left beside a new database would be played into it.
-        for suffix in ["-journal", "-wal", "-shm"] {
+        for suffix in Self.journalSuffixes {
             let companion = folder.appending(path: Self.fileName + suffix)
             guard FileManager.default.fileExists(atPath: companion.path) else { continue }
             try checkpoint("assistant.setAside.journal")

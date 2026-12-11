@@ -164,6 +164,13 @@ struct TranscriptIndex {
         return result
     }
 
+    /// Whether any recording's words were carried over from a previous index.
+    func hasCarriedOver() throws -> Bool {
+        var found = false
+        try db.query("SELECT 1 FROM carried_over LIMIT 1") { _ in found = true }
+        return found
+    }
+
     /// Throws unless every table the reads use can be read.
     func checkReadable() throws {
         for table in ["recordings", "transcript_days", "transcript_fts", "summary_fts"] {

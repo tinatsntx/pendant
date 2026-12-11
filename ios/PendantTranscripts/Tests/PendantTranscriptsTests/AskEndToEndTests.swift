@@ -73,6 +73,10 @@ private struct AskStorePhrases: PhraseSearching {
             PhraseHit(recordingID: $0.recordingID, offset: $0.offsetSeconds, snippet: $0.snippet)
         }
     }
+
+    func hasIndexOnlyRecordings() async throws -> Bool {
+        try await store.hasCarriedOverRecordings()
+    }
 }
 
 private func askPage(_ number: UInt32) -> String { "dev:1:e1:\(number):0" }
