@@ -305,8 +305,11 @@ extension AssistantStore: TodoStore {
                 let recordings = Set(todo.sources.map(\.recordingID))
                 return everything || recordings.isEmpty || !recordings.isSubset(of: judged) || !recordings.isDisjoint(with: marked)
             }
+            // Remove all direct matches first. The cascade then counts only additional rows,
+            // even if a dependent chunk contained suggestions that were themselves marked.
+            for todo in gone { try deleteTodoRow(todo.id, in: db) }
+            removed = gone.count
             for todo in gone {
-                try deleteTodoRow(todo.id, in: db)
                 // The day is pulled again from its allowed passages, without the Private ones.
                 try db.execute("DELETE FROM todo_chunks WHERE day = ? AND chunk = ?", [.text(todo.day), .optional(todo.sourceFingerprint)])
                 try db.execute("DELETE FROM todo_days WHERE day = ?", [.text(todo.day)])
@@ -318,7 +321,6 @@ extension AssistantStore: TodoStore {
                     removed += try dropChunks(leaningOn: ChunkRef(day: todo.day, chunk: chunk), in: db).removed
                 }
             }
-            removed += gone.count
         }
         return removed
     }

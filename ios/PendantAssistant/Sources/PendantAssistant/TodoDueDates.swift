@@ -184,6 +184,7 @@ public enum TodoDueDates {
             for suffix in ["am", "pm"] where text.hasSuffix(suffix) && text.count > suffix.count {
                 text.removeLast(suffix.count)
                 meridiem = suffix
+                break
             }
             guard let clock = clock(text) else { continue }
             if meridiem == nil {

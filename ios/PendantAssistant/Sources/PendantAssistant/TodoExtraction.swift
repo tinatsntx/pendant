@@ -414,24 +414,15 @@ public enum TodoExtraction {
             piece += Array(repeating: number, count: pieceWords.count)
         }
         guard wanted.count <= words.count else { return text }
-        // Whether the speaker's own obligation or intention is said earlier in the same piece, for each word.
-        var ownBefore = Array(repeating: false, count: words.count)
-        var said = false
-        for index in words.indices {
-            if index == starts[piece[index]] { said = false }
-            ownBefore[index] = said
-            let number = piece[index]
-            let end = number + 1 < starts.count ? starts[number + 1] : words.count
-            if speakersCue(words, at: index, start: starts[number], open: opens[number], end: end) { said = true }
-        }
-        let subjects: Set<String> = ["i", "we", "you", "he", "she", "they", "it"]
+        let nonVocatives: Set<String> = ["i", "we", "you", "he", "she", "they", "it", "never", "not", "no", "nunca", "dont", "cannot"]
         var best: (first: Int, last: Int, counts: Bool)?
         for place in 0...(words.count - wanted.count) where words[place] == wanted[0] {
             guard words[place..<(place + wanted.count)].elementsEqual(wanted) else { continue }
             let first = piece[place], last = piece[place + wanted.count - 1]
             let open = opens[first]
-            let instruction = place == open || (place == open + 1 && !subjects.contains(words[open]))
-            let found = (first: first, last: last, counts: instruction || ownBefore[place])
+            let instruction = place == open || (place == open + 1 && !nonVocatives.contains(words[open]))
+            let own = speakersCue(words, before: place, open: open)
+            let found = (first: first, last: last, counts: instruction || own)
             guard let current = best else {
                 best = found
                 continue
@@ -460,31 +451,33 @@ public enum TodoExtraction {
         return index
     }
 
-    /// Whether the word at `index` of the piece `start..<end` (its filler ending at `open`) says the speaker's own
-    /// obligation or intention: "need to", "have to", "has to", "got to", "going to", "want to", "remember to",
-    /// "must", "should", "will", "'ll", "gotta", "gonna", "wanna", "let's", or the Spanish "tengo que", "tenemos que",
-    /// "hay que", "voy a", "vamos a", "necesito", "debo", "quiero". An English one counts only with "I" or "we" up to
-    /// three words before it, or with no subject at the sentence's start; none counts after a negation ("not", "don't",
-    /// "never", "no", "nunca"). Constant work per word.
-    static func speakersCue(_ words: [String], at index: Int, start: Int, open: Int, end: Int) -> Bool {
-        let word = words[index]
-        let next = index + 1 < end ? words[index + 1] : nil
-        let negations: Set<String> = ["not", "never", "no", "don", "doesn", "didn", "won", "t", "cannot", "dont", "doesnt",
-                                      "wont", "nunca"]
-        let spanishSingle: Set<String> = ["necesito", "necesitamos", "debo", "debemos", "quiero", "queremos"]
-        let spanishPairs: [String: Set<String>] = ["que": ["tengo", "tenemos", "hay"], "a": ["voy", "vamos"]]
-        if spanishSingle.contains(word) || next.map({ spanishPairs[$0]?.contains(word) ?? false }) == true {
-            return !(max(start, index - 2)..<index).contains { negations.contains(words[$0]) }
+    /// Only a cue attached to this occurrence can break a tie. In "I need to tell Mom she
+    /// should call Alice", "need to" belongs to "tell", and "should" belongs to Mom.
+    static func speakersCue(_ words: [String], before place: Int, open: Int) -> Bool {
+        guard place > open else { return false }
+        let last = words[place - 1]
+        let previous = place >= open + 2 ? words[place - 2] : nil
+        let spanishPair = (last == "que" && ["tengo", "tenemos", "hay"].contains(previous ?? ""))
+            || (last == "a" && ["voy", "vamos"].contains(previous ?? ""))
+        if spanishPair || ["necesito", "necesitamos", "debo", "debemos", "quiero", "queremos"].contains(last) {
+            let cue = place - (spanishPair ? 2 : 1)
+            return !words[max(open, cue - 2)..<cue].contains { $0 == "no" || $0 == "nunca" }
         }
-        if word == "let", next == "s" { return true }
-        let englishSingle: Set<String> = ["must", "should", "will", "ll", "gotta", "gonna", "wanna", "shall"]
-        let englishHeads: Set<String> = ["need", "needs", "have", "has", "got", "going", "want", "remember"]
-        guard englishSingle.contains(word) || (englishHeads.contains(word) && next == "to") else { return false }
-        if index == open { return true }
-        for subject in stride(from: index - 1, through: max(start, index - 3), by: -1) where ["i", "we"].contains(words[subject]) {
-            return !((subject + 1)..<index).contains { negations.contains(words[$0]) }
+        if last == "s" && previous == "let" { return true }
+        let cue: Int
+        if last == "to", let previous, ["need", "needs", "have", "has", "got", "going", "want", "remember"].contains(previous) {
+            cue = place - 2
+        } else if ["must", "should", "will", "ll", "gotta", "gonna", "wanna", "shall"].contains(last) {
+            cue = place - 1
+        } else {
+            return false
         }
-        return false
+        if cue == open { return true }
+        // Allow first-person contractions and modifiers, without looking past another subject.
+        var subject = cue - 1
+        let modifiers = ["am", "m", "are", "re", "ve", "really", "still", "also", "just"]
+        while subject > open, cue - subject < 3, modifiers.contains(words[subject]) { subject -= 1 }
+        return words[subject] == "i" || words[subject] == "we"
     }
 
     /// One line: runs of white space made single spaces.
@@ -535,7 +528,7 @@ public enum TodoExtraction {
 /// words are of three kinds: framing (`framingWords`: "need", "must", "tengo"), the time it is due (`timeWords`:
 /// "tomorrow", "Friday", "mañana", numbers), and its content; its object words are its content without the
 /// common to-do verbs (`actionVerbs`: "call", "email", "llamar"). Framing and time words are left out of the
-/// comparison, and verbs never count as shared.
+/// comparison. Different known actions stay separate even when a long name dominates both quotes.
 ///
 /// A candidate is the same item as a stored to-do when their keys are equal and hold an object word, or when
 /// they share a source passage (the same recording, with passage times that overlap within `overlapSlack`) and
@@ -545,8 +538,7 @@ public enum TodoExtraction {
 ///   every one of the other's (two at least), an object word among them: a re-transcription that moved the
 ///   passage's times or changed a word, the model's short instruction ("Call the plumber") against the extractive
 ///   engine's whole sentence ("I need to call the plumber tomorrow about the leak");
-/// - neither has an object word, and their content words are the same ("I need to call him tomorrow", "Call him
-///   tomorrow"; not "Schedule the call"); or
+/// - neither has an object word, and their content words match after allowing "call back" for "call"; or
 /// - their quotes say the same words: at least half of the shorter quote's marks (one at least) are in the
 ///   other's, as when the model words an item anew ("Phone the plumber") from the words it was said in. A mark
 ///   is a pair of words said one after the other, an object word one of them.
@@ -591,7 +583,7 @@ public enum TodoDedupe {
 
     /// Common to-do verbs, folded, in the forms said: what an action does, not what it is about. Words that are as
     /// often things ("book", "water", "file", "order") are left out: they stay object words.
-    static let actionVerbs: Set<String> = {
+    static let actionByForm: [String: String] = {
         let english = [
             "call", "phone", "ring", "email", "send", "write", "buy", "get", "pick", "drop", "bring", "take", "pay",
             "fix", "repair", "ask", "tell", "remind", "finish", "start", "make", "do", "clean", "wash", "cook", "visit",
@@ -599,17 +591,24 @@ public enum TodoDedupe {
             "sort", "pack", "feed", "collect", "deliver", "move", "reply", "answer", "contact", "follow", "go", "come",
             "put", "set", "look", "find", "give", "talk", "speak", "message", "text",
         ]
-        var forms: Set<String> = []
-        for verb in english {
-            forms.formUnion([verb, verb + "s", verb + "ed", verb + "ing", verb + "d"])
-            if verb.hasSuffix("e") { forms.insert(String(verb.dropLast()) + "ing") }
+        var forms: [String: String] = [:]
+        func register(_ verb: String, _ spellings: [String]) {
+            for spelling in spellings { forms[spelling] = verb }
         }
-        forms.formUnion(particles)
+        for verb in english {
+            let action = ["phone", "ring"].contains(verb) ? "call" : verb
+            register(action, [verb, verb + "s", verb + "ed", verb + "ing", verb + "d"])
+            if verb.hasSuffix("e") { forms[String(verb.dropLast()) + "ing"] = action }
+        }
         // Gerunds that are as often things ("the meeting", "the dry cleaning") stay object words.
-        forms.subtract(["meeting", "cleaning", "washing", "cooking", "reading", "finding", "setting"])
-        forms.formUnion(["bought", "sent", "took", "taken", "brought", "paid", "made", "did", "done", "wrote", "written",
-                         "got", "gotten", "told", "saw", "seen", "met", "went", "gone", "came", "gave", "given", "found",
-                         "spoke", "spoken", "picking", "dropping", "putting", "emailing", "emailed"])
+        for word in ["meeting", "cleaning", "washing", "cooking", "reading", "finding", "setting"] { forms[word] = nil }
+        let irregular = [
+            "buy": ["bought"], "send": ["sent"], "take": ["took", "taken"], "bring": ["brought"], "pay": ["paid"],
+            "make": ["made"], "do": ["did", "done"], "write": ["wrote", "written"], "get": ["got", "gotten"],
+            "tell": ["told"], "see": ["saw", "seen"], "meet": ["met"], "go": ["went", "gone"], "come": ["came"],
+            "give": ["gave", "given"], "find": ["found"], "speak": ["spoke", "spoken"], "drop": ["dropping"], "put": ["putting"],
+        ]
+        for (verb, spellings) in irregular { register(verb, spellings) }
         let spanishAr = ["llamar", "comprar", "enviar", "mandar", "pagar", "llevar", "reservar", "arreglar", "preguntar",
                          "terminar", "limpiar", "lavar", "cocinar", "visitar", "renovar", "firmar", "imprimir", "cancelar",
                          "regar", "sacar", "buscar", "contestar", "avisar", "recordar", "entregar", "revisar", "hablar",
@@ -618,21 +617,30 @@ public enum TodoDedupe {
                            "recibir", "abrir", "poner", "ir", "venir"]
         for verb in spanishAr where verb.hasSuffix("ar") {
             let stem = String(verb.dropLast(2))
-            forms.formUnion([verb, stem + "o", stem + "a", stem + "as", stem + "amos", stem + "an", stem + "e", stem + "ado",
-                             stem + "ando"])
+            register(verb, [verb, stem + "o", stem + "a", stem + "as", stem + "amos", stem + "an", stem + "e", stem + "ado",
+                            stem + "ando"])
         }
-        for verb in spanishAr where !verb.hasSuffix("ar") { forms.insert(verb) }
+        for verb in spanishAr where !verb.hasSuffix("ar") { forms[verb] = String(verb.dropLast(2)) }
         for verb in spanishErIr {
             let stem = String(verb.dropLast(2))
-            forms.formUnion([verb, stem + "o", stem + "e", stem + "es", stem + "emos", stem + "imos", stem + "en", stem + "a",
-                             stem + "ido", stem + "iendo"])
+            register(verb, [verb, stem + "o", stem + "e", stem + "es", stem + "emos", stem + "imos", stem + "en", stem + "a",
+                            stem + "ido", stem + "iendo"])
         }
         return forms
     }()
+    static let actionVerbs = Set(actionByForm.keys).union(particles)
+
+    /// Use the same time exclusions for key comparisons and adjacent quote words.
+    static func isContentWord(_ word: String) -> Bool {
+        if framingWords.contains(word) || timeWords.contains(word) { return false }
+        guard word.first?.isNumber == true else { return true }
+        let suffix = word.drop(while: { $0.isNumber })
+        return !suffix.isEmpty && !["am", "pm", "st", "nd", "rd", "th"].contains(String(suffix))
+    }
 
     /// A key's (or a quote's) words that frame nothing and say no time: what the action does and what it is about.
     static func content(_ words: [String]) -> Set<String> {
-        Set(words.filter { !framingWords.contains($0) && !timeWords.contains($0) && !$0.allSatisfy(\.isNumber) })
+        Set(words.filter(isContentWord))
     }
 
     /// What the action is about: content words that are not a common verb.
@@ -649,11 +657,10 @@ public enum TodoDedupe {
         for quote in quotes {
             let stop = QueryTerms.stopWords(for: QueryTerms.language(of: quote))
             let words = QueryTerms.words(quote).filter { word in
-                !stop.contains(word) && !framingWords.contains(word) && !timeWords.contains(word) && !particles.contains(word)
-                    && (word.count > 1 || word.allSatisfy(\.isNumber))
+                word.count > 1 && !stop.contains(word) && !particles.contains(word) && isContentWord(word)
             }
             guard words.count > 1 else { continue }
-            for index in 1..<words.count where !objects(content([words[index - 1], words[index]])).isEmpty {
+            for index in 1..<words.count where !actionVerbs.contains(words[index - 1]) || !actionVerbs.contains(words[index]) {
                 marks.insert(digest(words[index - 1] + " " + words[index]))
             }
         }
@@ -677,14 +684,22 @@ public enum TodoDedupe {
         if !key.isEmpty, key == otherKey, !objects(words).isEmpty { return true }
         guard sources.contains(where: { one in otherSources.contains { overlaps(one, $0) } }) else { return false }
         if !key.isEmpty, key == otherKey { return true }
+        // Both the object ratio and the quote marks can match just "Alice Smith".
+        // A shared word can itself look like a verb ("Lee" is a form of Spanish "leer").
+        // If each title has an action absent from the other, those actions conflict.
+        let actions = Set(words.compactMap { actionByForm[$0] })
+        let otherActions = Set(others.compactMap { actionByForm[$0] })
+        if !actions.isSubset(of: otherActions), !otherActions.isSubset(of: actions) { return false }
         if !shared.isEmpty {
             if Double(shared.count) / Double(words.union(others).count) >= sharedWords { return true }
             if min(words.count, others.count) >= 2, words.isSubset(of: others) || others.isSubset(of: words) { return true }
         }
-        // Two wordings with no object word ("I need to call him tomorrow", "Call him tomorrow"): one item when they
-        // say the same, never when one only holds the other's verb ("Schedule the call"; review of the round 3 delta,
-        // A; re-check of c82665a, E).
-        if objects(words).isEmpty, objects(others).isEmpty, !words.isEmpty, words == others { return true }
+        // A short model title can omit "back" from "call him back". Keep other particles
+        // significant ("put on" and "put off") and never match a subset like "schedule the call".
+        if objects(words).isEmpty, objects(others).isEmpty, !words.isEmpty {
+            if words == others { return true }
+            if words.union(others) == ["call", "back"], words.contains("call"), others.contains("call") { return true }
+        }
         let pairs = Set(marks.split(separator: " ")), otherPairs = Set(otherMarks.split(separator: " "))
         guard !pairs.isEmpty, !otherPairs.isEmpty else { return false }
         return pairs.intersection(otherPairs).count >= max(1, (min(pairs.count, otherPairs.count) + 1) / 2)
