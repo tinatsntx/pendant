@@ -631,16 +631,24 @@ final class SyncEngine {
     /// The owner's Sync now is kept until the running export finishes. Read-only.
     var syncWaitsForExport: Bool { syncAfterExport && exporting }
 
+    /// The owner's kept tap was dropped because Keeper left the foreground, so nothing will start for it. Only a
+    /// report for Today's pull (#48): nothing in the engine reads it. Cleared when a tap is kept again.
+    private(set) var keptTapDropped = false
+
     @discardableResult
     func syncNow() -> SyncNowResult {
         guard phase == .idle else { return .running }
         reloadJournal()
-        if requestReconciliation() { return syncNowResult(storageCheckQueued: reconciliationRequested) }
+        // The owner's storage check is requested first, as before, so it stays queued through a journal problem; but
+        // nothing runs until Retry, so that problem is what this tap reports (#48).
+        let checking = requestReconciliation()
         if let journalProblem { return .notStarted(journalProblem) }
+        if checking { return syncNowResult(storageCheckQueued: reconciliationRequested) }
         // A stopped record waits for the export to end before it is retired, and nothing syncs before then. The tap
         // is kept: the export's end retires the record and starts one ordinary attempt for it.
         if retirementWaitsForExport {
             syncAfterExport = true
+            keptTapDropped = false
             message = Self.keptForExportMessage
             return .keptForExport
         }
@@ -1572,7 +1580,10 @@ final class SyncEngine {
     func setStorageForeground(_ active: Bool) {
         foreground = active
         if active, let current = progress { setProgress(current, forceDisplay: true) }
-        if !active { syncAfterExport = false }
+        if !active {
+            if syncAfterExport { keptTapDropped = true }
+            syncAfterExport = false
+        }
         if !active, trialRecorder != nil { suspendFreeing() }
     }
 

@@ -66,7 +66,9 @@ struct TodayPullTracker: Equatable {
     }
 
     /// Right after `syncNow`, with what it reports it did.
-    mutating func afterSyncNow(_ result: SyncEngine.SyncNowResult) {
+    /// `journalProblem` is the engine's after the call: `syncNow` reports one before anything else, so a
+    /// `.notStarted` while it is set is that problem, which blocks syncing only until Retry (#48).
+    mutating func afterSyncNow(_ result: SyncEngine.SyncNowResult, journalProblem: String?) {
         switch result {
         case .running:
             joinedRunningSync()
@@ -77,7 +79,13 @@ struct TodayPullTracker: Equatable {
             // A storage check the owner asked for, which can't start yet; it runs (and reports) when it can.
             awaitingOutcome = true
             note = .outcome(TodayPullToSync.storageCheckNote)
-        case .notStarted(let message):
+        case .notStarted:
+            if let journalProblem {
+                // Shown while it blocks syncing; it goes once Retry fixes it (`canSync` true again).
+                couldNotStart(journalProblem)
+                return
+            }
+            guard case .notStarted(let message) = result else { return }
             // Refused, or begun and ended inside `syncNow` (Bluetooth off or not allowed), so no phase change will
             // report it. Kept like any outcome: `canSync` doesn't look at Bluetooth, so it must not hide with it.
             awaitingOutcome = false
@@ -98,16 +106,18 @@ struct TodayPullTracker: Equatable {
     }
 
     /// The engine stopped keeping the pull for the export (`SyncEngine.syncWaitsForExport` turned false). A sync it
-    /// started reports through `phaseChanged`. Otherwise, with the engine idle, it was dropped (the owner left
-    /// Keeper, so nothing will start), held by a journal problem (kept for Retry), or begun and ended at once.
-    mutating func exportWaitEnded(idle: Bool, journalProblem: String?, message: String) {
+    /// started reports through `phaseChanged`. Otherwise, with the engine idle, it was held by a journal problem
+    /// (kept for Retry; shown only while it blocks syncing), dropped (`SyncEngine.keptTapDropped`: the owner left
+    /// Keeper, so nothing will start), or begun and ended at once (`message` says how).
+    mutating func exportWaitEnded(idle: Bool, journalProblem: String?, dropped: Bool, message: String) {
         guard note == .waitingForExport, idle else { return }
-        awaitingOutcome = false
         if let journalProblem {
-            note = .outcome(journalProblem)
-        } else if message == SyncEngine.keptForExportMessage {
+            couldNotStart(journalProblem)
+        } else if dropped {
+            awaitingOutcome = false
             note = nil
         } else {
+            awaitingOutcome = false
             note = .outcome(TodayPullToSync.outcome(message))
         }
     }
