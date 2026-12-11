@@ -942,6 +942,10 @@ func todoItem(_ id: String, _ state: TodoState, due: String? = nil, day: String 
         ("I need to buy milk, 2 gallons", "Buy milk"),
         ("I need to call Alice by 5", "Call Alice"),
         ("I need to email Bob in 2 days", "Email Bob"),
+        ("I need to log out of the account in 5 minutes", "Log out of the account"),
+        ("I need to check out the library books in two weeks", "Check out the library books"),
+        ("I need to clock out in 10 minutes", "Clock out"),
+        ("I need to turn off notifications on Slack", "Turn off notifications"),
     ] {
         let passage = todoPassage(30, spoken)
         let a = TodoCandidate(text: spoken, due: nil, sources: [passage.source(quote: spoken)])
