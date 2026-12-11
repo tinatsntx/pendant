@@ -177,7 +177,10 @@ struct RemindersDetailSheet: View {
         guard todo.origin != .manual else { return }
         let token = sources.beginRead()
         let revision = privacyRevision
-        guard let todos = await service.open() else { return }
+        guard let todos = await service.open() else {
+            if !Task.isCancelled, sources.isCurrent(token) { sourcesProblem = service.problem ?? RemindersWording.couldNotRead }
+            return
+        }
         let rows = await todos.book.sources(of: todo).map(RemindersSourceRow.init)
         guard !Task.isCancelled else { return }
         if sources.loaded(rows, token: token, revision: revision) { sourcesProblem = nil }
