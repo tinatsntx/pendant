@@ -62,7 +62,10 @@ public struct TranscriptPassage: Sendable, Equatable, Hashable {
 /// place, as phrase search does, which may hold few passages or none.
 public struct TranscriptPassageResults: Sendable, Equatable {
     public let passages: [TranscriptPassage]
+    /// False also when a row was damaged at rest and left out.
     public let complete: Bool
+    /// `TranscriptStore.indexGeneration` when read: a caller reading in several steps compares them.
+    public let generation: UInt64
 }
 
 /// A mention of a name: one passage holding its words in order, or two neighbouring passages of one
@@ -75,6 +78,23 @@ public struct TranscriptMention: Sendable, Equatable, Hashable {
 public struct TranscriptMentionResults: Sendable, Equatable {
     public let mentions: [TranscriptMention]
     public let complete: Bool
+    public let generation: UInt64
+}
+
+/// Counts passage rows a connection could not read back.
+final class PassageReadDamage: @unchecked Sendable {
+    private let lock = NSLock()
+    private var count = 0
+    var skipped: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return count
+    }
+    func record() {
+        lock.lock()
+        defer { lock.unlock() }
+        count += 1
+    }
 }
 
 /// What the passage index records about the transcript a recording's rows were made from.
@@ -153,10 +173,18 @@ extension TranscriptIndex {
     /// dates are stored as Swift's shortest round-trip text, so they read back exactly.
     func replacePassages(of recordingID: String, with rows: [PassageRow], source: PassageSource) throws {
         try removePassages(of: recordingID)
-        try db.execute("""
-            INSERT INTO passage_sources (recording_id, version, revision, span_start, span_end) VALUES (?, ?, ?, ?, ?)
-            """, [recordingID, source.version, source.revision ?? "", String(source.span.start.timeIntervalSinceReferenceDate),
-                  String(source.span.end.timeIntervalSinceReferenceDate)])
+        // No revision is SQL NULL and any revision, the empty string included, is stored as it is, so the
+        // two read back apart: an empty revision is untrusted, no revision is an older transcript (G2).
+        let span = [String(source.span.start.timeIntervalSinceReferenceDate), String(source.span.end.timeIntervalSinceReferenceDate)]
+        if let revision = source.revision {
+            try db.execute("""
+                INSERT INTO passage_sources (recording_id, version, revision, span_start, span_end) VALUES (?, ?, ?, ?, ?)
+                """, [recordingID, source.version, revision] + span)
+        } else {
+            try db.execute("""
+                INSERT INTO passage_sources (recording_id, version, revision, span_start, span_end) VALUES (?, ?, NULL, ?, ?)
+                """, [recordingID, source.version] + span)
+        }
         for row in rows {
             try db.execute("""
                 INSERT INTO passages (recording_id, ordinal, start_offset, end_offset, day, start_date)
@@ -180,7 +208,7 @@ extension TranscriptIndex {
     /// The columns `readPassages` reads, from `passages p`, `passage_fts f` and `passage_sources s`.
     private static let passageColumns = """
         p.recording_id, p.ordinal, p.start_offset, p.end_offset, p.day, p.start_date, f.body, s.version, s.revision,
-        s.span_start, s.span_end
+        s.span_start, s.span_end, s.revision IS NULL
         """
 
     /// Passages whose words match the FTS5 `match` expression, best first by bm25, then latest day
@@ -260,21 +288,25 @@ extension TranscriptIndex {
         return result
     }
 
-    /// Rows of `passageColumns`. A row whose numbers or source do not read back is skipped.
+    /// Rows of `passageColumns`. A row whose numbers or source do not read back (damaged at rest) is
+    /// skipped and counted in `passageDamage`, so the read is reported as not complete (review round 2,
+    /// F-b). A stored empty revision reads back as the empty string, never as no revision.
     private func readPassages(_ sql: String, _ arguments: [String]) throws -> [TranscriptPassage] {
         var result: [TranscriptPassage] = []
         try db.query(sql, arguments) { row in
             try Task.checkCancellation()
-            guard let start = Double(SQLiteDatabase.text(row, 2)), let end = Double(SQLiteDatabase.text(row, 3)),
-                  let date = Double(SQLiteDatabase.text(row, 5)), let spanStart = Double(SQLiteDatabase.text(row, 9)),
-                  let spanEnd = Double(SQLiteDatabase.text(row, 10)), spanStart <= spanEnd else { return }
+            func number(_ column: Int32) -> Double? { Double(SQLiteDatabase.text(row, column)).flatMap { $0.isFinite ? $0 : nil } }
             let version = SQLiteDatabase.text(row, 7)
-            let revision = SQLiteDatabase.text(row, 8)
-            guard !version.isEmpty else { return }
+            guard let start = number(2), let end = number(3), let date = number(5), let spanStart = number(9),
+                  let spanEnd = number(10), spanStart <= spanEnd, !version.isEmpty else {
+                passageDamage.record()
+                return
+            }
+            let revision: String? = SQLiteDatabase.int64(row, 11) != 0 ? nil : SQLiteDatabase.text(row, 8)
             result.append(TranscriptPassage(
                 recordingID: SQLiteDatabase.text(row, 0), ordinal: Int(SQLiteDatabase.int64(row, 1)), startOffset: start,
                 endOffset: end, day: SQLiteDatabase.text(row, 4), date: Date(timeIntervalSinceReferenceDate: date),
-                text: SQLiteDatabase.text(row, 6), sourceRevision: revision.isEmpty ? nil : revision, version: version,
+                text: SQLiteDatabase.text(row, 6), sourceRevision: revision, version: version,
                 span: DateInterval(start: Date(timeIntervalSinceReferenceDate: spanStart),
                                    end: Date(timeIntervalSinceReferenceDate: spanEnd))))
         }
@@ -338,10 +370,10 @@ extension TranscriptStore {
     public func passages(matchingAny terms: [String], days: ClosedRange<String>? = nil, offset: Int = 0,
                          limit: Int = 50) throws -> TranscriptPassageResults {
         guard limit > 0, offset >= 0, let match = TranscriptIndex.anyOf(Array(terms.prefix(Self.maximumPassageTerms))) else {
-            return TranscriptPassageResults(passages: [], complete: true)
+            return TranscriptPassageResults(passages: [], complete: true, generation: indexGeneration)
         }
         let read = try readPassageIndex { try $0.passages(matching: match, days: days, offset: offset, limit: limit) }
-        return TranscriptPassageResults(passages: read.value, complete: read.complete)
+        return TranscriptPassageResults(passages: read.value, complete: read.complete, generation: read.generation)
     }
 
     /// Mentions of `name`, at most `limit`: each passage holding its words in order, as phrase search
@@ -355,7 +387,7 @@ extension TranscriptStore {
     public func mentions(of name: String, days: ClosedRange<String>? = nil, limit: Int = 5_000) throws -> TranscriptMentionResults {
         let words = Self.indexWords(name)
         guard limit > 0, let phrase = TranscriptIndex.anyOf([words.joined(separator: " ")]) else {
-            return TranscriptMentionResults(mentions: [], complete: true)
+            return TranscriptMentionResults(mentions: [], complete: true, generation: indexGeneration)
         }
         var capped = false
         let read = try readPassageIndex { index -> [TranscriptMention] in
@@ -392,7 +424,7 @@ extension TranscriptStore {
             }
             return mentions
         }
-        return TranscriptMentionResults(mentions: read.value, complete: read.complete && !capped)
+        return TranscriptMentionResults(mentions: read.value, complete: read.complete && !capped, generation: read.generation)
     }
 
     /// Passages holding `phrase` as consecutive words, as phrase search matches it, best first, on days
@@ -400,27 +432,28 @@ extension TranscriptStore {
     public func passages(mentioning phrase: String, days: ClosedRange<String>? = nil,
                          limit: Int = 500) throws -> TranscriptPassageResults {
         guard limit > 0, let match = TranscriptIndex.anyOf([phrase]) else {
-            return TranscriptPassageResults(passages: [], complete: true)
+            return TranscriptPassageResults(passages: [], complete: true, generation: indexGeneration)
         }
         let read = try readPassageIndex { try $0.passages(matching: match, days: days, limit: limit) }
-        return TranscriptPassageResults(passages: read.value, complete: read.complete)
+        return TranscriptPassageResults(passages: read.value, complete: read.complete, generation: read.generation)
     }
 
     /// A recording's passages with ordinals in `ordinals`, in order: a hit's neighbours.
     public func passages(ofRecording recordingID: String, ordinals: ClosedRange<Int>) throws -> TranscriptPassageResults {
         let read = try readPassageIndex { try $0.passages(ofRecording: recordingID, ordinals: ordinals) }
-        return TranscriptPassageResults(passages: read.value, complete: read.complete)
+        return TranscriptPassageResults(passages: read.value, complete: read.complete, generation: read.generation)
     }
 
     /// Bring the projections up to date as every read does, then read the passage index. With the
     /// projections not current, read the index in place and report it may be incomplete.
     private func readPassageIndex<Value: RangeReplaceableCollection>(
-        _ read: (TranscriptIndex) throws -> Value) throws -> (value: Value, complete: Bool) {
+        _ read: (TranscriptIndex) throws -> Value) throws -> (value: Value, complete: Bool, generation: UInt64) {
         try Task.checkCancellation()
         let current = try ensureProjections()
         let index = try TranscriptIndex(url: database, create: false)
-        guard try index.hasPassageTables() else { return (Value(), false) }
-        return (try read(index), current)
+        guard try index.hasPassageTables() else { return (Value(), false, indexGeneration) }
+        let value = try read(index)
+        return (value, current && index.passageDamage.skipped == 0, indexGeneration)
     }
 
     /// Recordings that have passages in the index, for tests.

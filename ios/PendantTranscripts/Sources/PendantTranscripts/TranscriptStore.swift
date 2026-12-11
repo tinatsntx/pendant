@@ -87,6 +87,10 @@ public actor TranscriptStore {
     private var checksRoomBeforeRebuild = true
     /// How many rebuilds this store has started, for tests.
     private(set) var rebuildAttempts = 0
+    /// Moves on with every committed change to the index (a save, a summary, a rebuild's swap), so a
+    /// caller reading the passage index in several steps can tell whether it changed in between: paging
+    /// by offset over a changed index may skip a match (review round 2, G3).
+    private(set) var indexGeneration: UInt64 = 0
 
     private struct DeferredRebuild {
         let at: ContinuousClock.Instant
@@ -220,6 +224,7 @@ public actor TranscriptStore {
         }
         try checkpoint("save.index.commit")
         try index.commitUpdates()
+        indexGeneration &+= 1
         for day in affected {
             try export(day, removingStaleSummary: true)
         }
@@ -457,6 +462,7 @@ public actor TranscriptStore {
         let projected = try project(current.day, using: index)
         try checkpoint("summary.index.commit")
         try index.commitUpdates()
+        indexGeneration &+= 1
         try export(projected, removingStaleSummary: true)
         if fresh { try writeStamp("summary.stamp.write") }
         notifyObservers()
@@ -515,6 +521,7 @@ public actor TranscriptStore {
             throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
         }
         swapped = true
+        indexGeneration &+= 1
         var allDays: Set<String> = []
         for day in projected {
             try Task.checkCancellation()

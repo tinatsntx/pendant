@@ -18,7 +18,7 @@ struct KeeperPassageIndex: PassageIndexReading {
     func mentions(of name: String, days: ClosedRange<String>?, limit: Int) async throws -> IndexedMentionRead {
         let read = try await store.mentions(of: name, days: days, limit: limit)
         return IndexedMentionRead(mentions: read.mentions.map { IndexedMention(passages: $0.passages.map(Self.passage)) },
-                                  complete: read.complete)
+                                  complete: read.complete, generation: read.generation)
     }
 
     func passages(ofRecording id: String, ordinals: ClosedRange<Int>) async throws -> IndexedPassageRead {
@@ -30,7 +30,7 @@ struct KeeperPassageIndex: PassageIndexReading {
     }
 
     static func read(_ results: TranscriptPassageResults) -> IndexedPassageRead {
-        IndexedPassageRead(passages: results.passages.map(passage), complete: results.complete)
+        IndexedPassageRead(passages: results.passages.map(passage), complete: results.complete, generation: results.generation)
     }
 
     /// A passage with the provenance the index stored with it, which retrieval's source check judges.

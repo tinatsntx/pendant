@@ -23,6 +23,8 @@ private final class MemoryIndex: PassageIndexReading, @unchecked Sendable {
     private let lock = NSLock()
     private var rows: [IndexedPassage] = []
     private var saved: [String: Int] = [:]
+    /// Moves on with every change, as `TranscriptStore.indexGeneration` does with every commit.
+    private var generation: UInt64 = 0
     var complete = true
     let zone: TimeZone
     private(set) var mentionReads = 0
@@ -37,6 +39,7 @@ private final class MemoryIndex: PassageIndexReading, @unchecked Sendable {
         let parts = id.split(separator: ":")
         let revision = revision ?? (parts.count == 5 ? "\(parts[3]):\(parts[3]):1" : nil)
         lock.withLock {
+            generation += 1
             let version = "v\(saved[id, default: 1])"
             saved[id] = saved[id, default: 1]
             for (offset, text) in texts.enumerated() {
@@ -53,6 +56,7 @@ private final class MemoryIndex: PassageIndexReading, @unchecked Sendable {
     func replace(_ id: String, ordinal: Int, text: String) {
         lock.withLock {
             guard let index = rows.firstIndex(where: { $0.recordingID == id && $0.ordinal == ordinal }) else { return }
+            generation += 1
             rows[index].text = text
             rows[index].hash = "\(id)#\(ordinal)#\(text)"
             saved[id, default: 1] += 1
@@ -63,6 +67,7 @@ private final class MemoryIndex: PassageIndexReading, @unchecked Sendable {
     /// Deletes a recording's passages, as a save that drops them would.
     func remove(_ id: String) {
         lock.withLock {
+            generation += 1
             rows.removeAll { $0.recordingID == id }
             saved[id] = nil
         }
@@ -73,12 +78,14 @@ private final class MemoryIndex: PassageIndexReading, @unchecked Sendable {
     func passages(matchingAny terms: [String], days: ClosedRange<String>?, offset: Int,
                   limit: Int) async throws -> IndexedPassageRead {
         let wanted = Set(terms.flatMap(QueryTerms.words))
-        let scored = lock.withLock { rows }
+        let (all, generation) = lock.withLock { (rows, self.generation) }
+        let scored = all
             .filter { days?.contains($0.day) ?? true }
             .map { ($0, Set(QueryTerms.words($0.text)).intersection(wanted).count) }
             .filter { $0.1 > 0 }
             .sorted { ($0.1, $0.0.day, $1.0.recordingID, -$0.0.ordinal) > ($1.1, $1.0.day, $0.0.recordingID, -$1.0.ordinal) }
-        return IndexedPassageRead(passages: Array(scored.dropFirst(offset).prefix(limit).map(\.0)), complete: complete)
+        return IndexedPassageRead(passages: Array(scored.dropFirst(offset).prefix(limit).map(\.0)), complete: complete,
+                                  generation: generation)
     }
 
     /// One passage holding the name's words in order, or a passage ending with its first words and the
@@ -89,7 +96,7 @@ private final class MemoryIndex: PassageIndexReading, @unchecked Sendable {
             mentionDays.append(days)
         }
         let wanted = QueryTerms.words(name)
-        let all = lock.withLock { rows }
+        let (all, generation) = lock.withLock { (rows, self.generation) }
         var found: [IndexedMention] = []
         for row in all where days?.contains(row.day) ?? true {
             let words = QueryTerms.words(row.text)
@@ -106,13 +113,14 @@ private final class MemoryIndex: PassageIndexReading, @unchecked Sendable {
                 found.append(IndexedMention(passages: [row, next]))
             }
         }
-        return IndexedMentionRead(mentions: Array(found.prefix(limit)), complete: complete)
+        return IndexedMentionRead(mentions: Array(found.prefix(limit)), complete: complete, generation: generation)
     }
 
     func passages(ofRecording id: String, ordinals: ClosedRange<Int>) async throws -> IndexedPassageRead {
-        let found = lock.withLock { rows }.filter { $0.recordingID == id && ordinals.contains($0.ordinal) }
+        let (all, generation) = lock.withLock { (rows, self.generation) }
+        let found = all.filter { $0.recordingID == id && ordinals.contains($0.ordinal) }
             .sorted { $0.ordinal < $1.ordinal }
-        return IndexedPassageRead(passages: found, complete: complete)
+        return IndexedPassageRead(passages: found, complete: complete, generation: generation)
     }
 
     func versions(of recordingIDs: Set<String>) async -> [String: String] {

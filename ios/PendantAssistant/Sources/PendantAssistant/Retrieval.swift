@@ -59,25 +59,34 @@ public struct IndexedMention: Sendable, Equatable, Hashable {
     }
 }
 
-/// Mentions read from the index, and whether the index held every transcript's passages then.
+/// Mentions read from the index, whether the index held every transcript's passages then, and the
+/// index's generation when read.
 public struct IndexedMentionRead: Sendable, Equatable {
     public var mentions: [IndexedMention]
     public var complete: Bool
+    /// Moves on with every committed change to the index (`TranscriptStore.indexGeneration`); nil when the
+    /// index does not say. Reads of one retrieval with different generations saw the index change.
+    public var generation: UInt64?
 
-    public init(mentions: [IndexedMention], complete: Bool) {
+    public init(mentions: [IndexedMention], complete: Bool, generation: UInt64? = nil) {
         self.mentions = mentions
         self.complete = complete
+        self.generation = generation
     }
 }
 
-/// Passages read from the index, and whether the index held every transcript's passages then.
+/// Passages read from the index, whether the index held every transcript's passages then, and the
+/// index's generation when read.
 public struct IndexedPassageRead: Sendable, Equatable {
     public var passages: [IndexedPassage]
     public var complete: Bool
+    /// As `IndexedMentionRead.generation`.
+    public var generation: UInt64?
 
-    public init(passages: [IndexedPassage], complete: Bool) {
+    public init(passages: [IndexedPassage], complete: Bool, generation: UInt64? = nil) {
         self.passages = passages
         self.complete = complete
+        self.generation = generation
     }
 }
 
@@ -328,8 +337,8 @@ public struct RetrievalResult: Sendable, Equatable {
     /// The days searched, or nil for every day.
     public var days: ClosedRange<String>?
     /// Matches were found and every one was left out as Private (a Private recording or day, or a source
-    /// Keeper cannot judge), and every match was looked at. Ask then answers that nothing outside
-    /// Private recordings matched. Nothing else about them is returned.
+    /// Keeper cannot judge), every match was looked at and the index did not change meanwhile. Ask then
+    /// answers that nothing outside Private recordings matched. Nothing else about them is returned.
     public var allMatchesPrivate: Bool
     /// At least one match was left out as Private. Which ones is never returned.
     public var privateMatchesLeftOut: Bool
@@ -339,9 +348,10 @@ public struct RetrievalResult: Sendable, Equatable {
     public var changedMatchesLeftOut: Bool
     /// False when the passage index did not yet hold every transcript (an upgrade waiting for room to
     /// rebuild), held passages of an older version of a transcript or changed while read (left out:
-    /// `changedMatchesLeftOut`), or had more matches than
-    /// retrieval reads (`PassageRetriever.maximumScanned`, `mentionLimit`), so a missing answer may only
-    /// mean "not found yet".
+    /// `changedMatchesLeftOut`), changed between two reads of one retrieval (paging may then skip a
+    /// match), had a passage it could not read back, or had more matches than retrieval reads
+    /// (`PassageRetriever.maximumScanned`, `mentionLimit`, or `limit` reached and a kept match then
+    /// left out as Private), so a missing answer may only mean "not found yet".
     public var indexComplete: Bool
     /// Why the Private marks cannot judge recordings now (`PrivacyMarks.unavailable`), when matches were
     /// left out as Private meanwhile.
@@ -349,9 +359,9 @@ public struct RetrievalResult: Sendable, Equatable {
 
     /// Every passage, in excerpt order.
     public var passages: [RetrievedPassage] { excerpts.flatMap(\.passages) }
-    /// Whether nothing matched at all, Private or not: false when a match was left out because it
-    /// changed meanwhile.
-    public var nothingMatched: Bool { excerpts.isEmpty && !allMatchesPrivate && !changedMatchesLeftOut }
+    /// Whether nothing matched at all, Private or not: false when any match was left out, as Private or
+    /// because it changed meanwhile.
+    public var nothingMatched: Bool { excerpts.isEmpty && !privateMatchesLeftOut && !changedMatchesLeftOut }
 
     static func empty(terms: [String], days: ClosedRange<String>?, complete: Bool) -> RetrievalResult {
         RetrievalResult(excerpts: [], terms: terms, days: days, allMatchesPrivate: false, privateMatchesLeftOut: false,
@@ -438,6 +448,17 @@ public struct PassageRetriever: Sendable {
         var conflicting: Set<String> = []
         var currentVersions: [String: String] = [:]
         var versionChecked: Set<String> = []
+        // The index's generation at each read. Reads that disagree saw it change: paging by offset may
+        // then have skipped a match, so the result is neither complete nor exhaustive (review round 2, G3).
+        var generations: Set<UInt64?> = []
+        func noteRead(_ isComplete: Bool, at generation: UInt64?) {
+            complete = complete && isComplete
+            generations.insert(generation)
+            if generations.count > 1 {
+                complete = false
+                exhaustive = false
+            }
+        }
 
         // Each recording's sources as the index stored them with the passages read. Two reads of one
         // recording that disagree make it untrusted, so it is Private.
@@ -498,13 +519,15 @@ public struct PassageRetriever: Sendable {
             }
         }
 
-        // The person's mentions, read whole, so the person scope is applied to every page of matches. On
-        // every day: a mention just before the date scope still qualifies an in-scope match beside it in
-        // the same recording (one running past midnight). Only matches in the scope are returned.
+        // The person's mentions, read whole, so the person scope is applied to every page of matches. With
+        // question words, on every day: a mention just before the date scope still qualifies an in-scope
+        // match beside it in the same recording (one running past midnight). Without, the mentions are
+        // the matches, so only those in the scope are read (review round 2, F-c). Only matches in the
+        // scope are returned.
         var mentions: [IndexedMention] = []
         if let person {
-            let read = try await index.mentions(of: person, days: nil, limit: Self.mentionLimit)
-            complete = complete && read.complete
+            let read = try await index.mentions(of: person, days: terms.isEmpty ? days : nil, limit: Self.mentionLimit)
+            noteRead(read.complete, at: read.generation)
             mentions = read.mentions.filter { !$0.passages.isEmpty }
             if read.mentions.count >= Self.mentionLimit {
                 complete = false
@@ -542,8 +565,10 @@ public struct PassageRetriever: Sendable {
                         exhaustive = false
                         break
                     }
-                    let read = try await index.passages(matchingAny: words, days: days, offset: offset, limit: page)
-                    complete = complete && read.complete
+                    // Never past the cap (review round 2, F-a).
+                    let requested = min(page, Self.maximumScanned - offset)
+                    let read = try await index.passages(matchingAny: words, days: days, offset: offset, limit: requested)
+                    noteRead(read.complete, at: read.generation)
                     offset += read.passages.count
                     var found: [Hit] = []
                     for passage in read.passages {
@@ -554,7 +579,8 @@ public struct PassageRetriever: Sendable {
                         }
                     }
                     await take(found)
-                    guard read.passages.count == page else { break }
+                    // Fewer than asked for: no match is left.
+                    guard read.passages.count == requested else { break }
                     page = min(page * 4, Self.maximumPage)
                 }
             }
@@ -580,7 +606,7 @@ public struct PassageRetriever: Sendable {
             let lower = min(window.ordinals.lowerBound, kept.map(\.ordinal).min() ?? window.ordinals.lowerBound)
             let upper = max(window.ordinals.upperBound, kept.map(\.ordinal).max() ?? window.ordinals.upperBound)
             let read = try await index.passages(ofRecording: window.recordingID, ordinals: lower...upper)
-            complete = complete && read.complete
+            noteRead(read.complete, at: read.generation)
             note(read.passages)
             let current = Dictionary(read.passages.map { ($0.ordinal, $0) }, uniquingKeysWith: { first, _ in first })
             // A match or mention whose passage changed since it was found (a save in between), or a read
@@ -609,6 +635,9 @@ public struct PassageRetriever: Sendable {
         let recheck = await SourceCheck.filter(excerpts.map { SourcedItem(sources: [$0.recordingID], value: $0) }, marks: marks,
                                                snapshots: snapshots(Set(excerpts.map(\.recordingID))))
         leftOut = leftOut || recheck.leftOut > 0
+        // Matches past the `limit`th were never read; with a kept one now left out, one of them might
+        // have been returned instead (review round 2, G1).
+        if recheck.leftOut > 0 && !exhaustive { complete = false }
         let returned = recheck.allowed.map(\.value)
         var unavailable: String?
         if leftOut { unavailable = await marks.unavailable() }
