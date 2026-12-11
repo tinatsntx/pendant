@@ -333,8 +333,13 @@ public struct RetrievalResult: Sendable, Equatable {
     public var allMatchesPrivate: Bool
     /// At least one match was left out as Private. Which ones is never returned.
     public var privateMatchesLeftOut: Bool
+    /// At least one match was left out because its transcript changed while it was read (a save in
+    /// between) or the index held an older version of it. The result is then not complete either, and
+    /// neither `allMatchesPrivate` nor `nothingMatched` is claimed; asking again may find it.
+    public var changedMatchesLeftOut: Bool
     /// False when the passage index did not yet hold every transcript (an upgrade waiting for room to
-    /// rebuild), held passages of an older version of a transcript (left out), or had more matches than
+    /// rebuild), held passages of an older version of a transcript or changed while read (left out:
+    /// `changedMatchesLeftOut`), or had more matches than
     /// retrieval reads (`PassageRetriever.maximumScanned`, `mentionLimit`), so a missing answer may only
     /// mean "not found yet".
     public var indexComplete: Bool
@@ -344,12 +349,13 @@ public struct RetrievalResult: Sendable, Equatable {
 
     /// Every passage, in excerpt order.
     public var passages: [RetrievedPassage] { excerpts.flatMap(\.passages) }
-    /// Whether nothing matched at all, Private or not.
-    public var nothingMatched: Bool { excerpts.isEmpty && !allMatchesPrivate }
+    /// Whether nothing matched at all, Private or not: false when a match was left out because it
+    /// changed meanwhile.
+    public var nothingMatched: Bool { excerpts.isEmpty && !allMatchesPrivate && !changedMatchesLeftOut }
 
     static func empty(terms: [String], days: ClosedRange<String>?, complete: Bool) -> RetrievalResult {
         RetrievalResult(excerpts: [], terms: terms, days: days, allMatchesPrivate: false, privateMatchesLeftOut: false,
-                        indexComplete: complete, marksUnavailable: nil)
+                        changedMatchesLeftOut: false, indexComplete: complete, marksUnavailable: nil)
     }
 }
 
@@ -555,6 +561,7 @@ public struct PassageRetriever: Sendable {
             var result = RetrievalResult.empty(terms: terms, days: days, complete: complete)
             result.allMatchesPrivate = leftOut && exhaustive && !droppedOtherwise
             result.privateMatchesLeftOut = leftOut
+            result.changedMatchesLeftOut = droppedOtherwise
             if leftOut { result.marksUnavailable = await marks.unavailable() }
             return result
         }
@@ -577,6 +584,7 @@ public struct PassageRetriever: Sendable {
             guard kept.allSatisfy({ current[$0.ordinal]?.hash == $0.hash && current[$0.ordinal]?.version == $0.version }),
                   Set(read.passages.map(\.version)).count <= 1 else {
                 droppedOtherwise = true
+                complete = false
                 continue
             }
             let matchOrdinals = Set(window.matches.map(\.ordinal))
@@ -586,6 +594,7 @@ public struct PassageRetriever: Sendable {
             // A window whose matches all moved out of the date scope meanwhile adds nothing.
             guard passages.contains(where: \.isMatch) else {
                 droppedOtherwise = true
+                complete = false
                 continue
             }
             excerpts.append(RetrievedExcerpt(recordingID: window.recordingID, passages: passages))
@@ -601,7 +610,8 @@ public struct PassageRetriever: Sendable {
         if leftOut { unavailable = await marks.unavailable() }
         return RetrievalResult(excerpts: returned, terms: terms, days: days,
                                allMatchesPrivate: returned.isEmpty && leftOut && exhaustive && !droppedOtherwise,
-                               privateMatchesLeftOut: leftOut, indexComplete: complete, marksUnavailable: unavailable)
+                               privateMatchesLeftOut: leftOut, changedMatchesLeftOut: droppedOtherwise, indexComplete: complete,
+                               marksUnavailable: unavailable)
     }
 
     struct Window: Equatable {
