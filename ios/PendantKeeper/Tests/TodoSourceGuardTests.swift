@@ -71,6 +71,9 @@ final class TodoSourceGuardTests: XCTestCase {
         let step = section(try source("KeeperTodos.swift"), from: "static func chargeStep(", to: "\n    }\n")
         XCTAssertTrue(step.contains("isSyncBatchRunning: { await MainActor.run { engine.isBusy } }"))
         XCTAssertTrue(step.contains("TodoChargeRun.perform("))
+        // Review round 1, C10: the run gets the step's progress, so a run that stored something resets the count.
+        XCTAssertTrue(step.contains("model: onDevice, progress: progress,"))
+        XCTAssertTrue(step.contains("run: { progress in\n            let running = generator(progress)"))
         XCTAssertTrue(try source("KeeperTodos.swift").contains("private static let retriesKey = \"keeper.todos.retries.v1\""))
     }
 

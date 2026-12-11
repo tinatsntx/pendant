@@ -59,6 +59,8 @@ final class TodoTestModel: TodoModelSource, @unchecked Sendable {
     private var sent: [ModelRequest] = []
     var mode: Mode
     let cues: [String]
+    /// Runs before each answer, with its request: a test changes the world while the model answers.
+    var beforeAnswer: (@Sendable (ModelRequest) async -> Void)?
 
     init(_ mode: Mode = .answer, cues: [String] = ["need to", "will", "must", "remember to"]) {
         self.mode = mode
@@ -70,26 +72,33 @@ final class TodoTestModel: TodoModelSource, @unchecked Sendable {
     func model() async -> ModelRef? { ModelRef(provider: "apple", model: "system") }
 
     func stream(_ request: ModelRequest) -> AsyncThrowingStream<RoutedEvent, Error> {
-        let mode = lock.withLock { sent.append(request); return self.mode }
+        let (mode, hook) = lock.withLock { () -> (Mode, (@Sendable (ModelRequest) async -> Void)?) in
+            sent.append(request)
+            return (self.mode, beforeAnswer)
+        }
         let reply = Self.reply(to: request, cues: cues)
         return AsyncThrowingStream { continuation in
-            continuation.yield(.answeredBy(ModelRef(provider: "apple", model: "system"), .onDevice))
-            switch mode {
-            case .answer:
-                continuation.yield(.event(.text(reply)))
-                continuation.yield(.event(.finished(.complete)))
-                continuation.finish()
-            case .refuse:
-                continuation.yield(.event(.text("I can't help with that.")))
-                continuation.yield(.event(.finished(.refused)))
-                continuation.finish()
-            case .busy:
-                continuation.finish(throwing: ModelError.unavailable("Model assets are not ready"))
-            case .garbage:
-                continuation.yield(.event(.text("Sure, here are some to-dos")))
-                continuation.yield(.event(.finished(.complete)))
-                continuation.finish()
+            let answering = Task {
+                if let hook { await hook(request) }
+                continuation.yield(.answeredBy(ModelRef(provider: "apple", model: "system"), .onDevice))
+                switch mode {
+                case .answer:
+                    continuation.yield(.event(.text(reply)))
+                    continuation.yield(.event(.finished(.complete)))
+                    continuation.finish()
+                case .refuse:
+                    continuation.yield(.event(.text("I can't help with that.")))
+                    continuation.yield(.event(.finished(.refused)))
+                    continuation.finish()
+                case .busy:
+                    continuation.finish(throwing: ModelError.unavailable("Model assets are not ready"))
+                case .garbage:
+                    continuation.yield(.event(.text("Sure, here are some to-dos")))
+                    continuation.yield(.event(.finished(.complete)))
+                    continuation.finish()
+                }
             }
+            continuation.onTermination = { _ in answering.cancel() }
         }
     }
 
@@ -120,10 +129,11 @@ struct TodoWorld {
 
     func generator(model: (any TodoModelSource)? = nil, marks: any PrivacyMarks = TestMarks(),
                    progress: ConversationProgress = ConversationProgress(), sync: @escaping @Sendable () async -> Bool = { false },
-                   now: @escaping @Sendable () -> Date = { cardsDate(cardsDay2, "23:00:00") }) -> TodoGenerator {
+                   now: @escaping @Sendable () -> Date = { cardsDate(cardsDay2, "23:00:00") },
+                   epoch: PrivacyEpoch? = nil) -> TodoGenerator {
         let ids = ids
         return TodoGenerator(store: store, todos: todos, marks: marks, model: model, activity: ConversationActivity(),
-                             progress: progress, isSyncBatchRunning: sync, now: now, makeID: { ids.next() })
+                             progress: progress, isSyncBatchRunning: sync, now: now, makeID: { ids.next() }, privacyEpoch: epoch)
     }
 
     func book(marks: any PrivacyMarks = TestMarks()) async -> TodoBook {
@@ -159,6 +169,39 @@ func todoHomeTranscript(plumber: String = "I need to call the plumber tomorrow a
 }
 
 func todoTexts(_ todos: [Todo]) -> [String] { todos.map(\.text).sorted() }
+
+/// Marks that answer "not Private" for `id` the first time they are asked about it and "Private" every time
+/// after: the owner saves a mark on it while its day is being read.
+final class MarkSavedWhileReadMarks: PrivacyMarks, @unchecked Sendable {
+    private let lock = NSLock()
+    private let id: String
+    private var asked = 0
+    init(_ id: String) { self.id = id }
+    func privateRecordings(among ids: Set<String>) async -> Set<String> {
+        lock.withLock { () -> Set<String> in
+            guard ids.contains(id) else { return [] }
+            asked += 1
+            return asked == 1 ? [] : [id]
+        }
+    }
+}
+
+/// Marks with nothing Private that, once armed, move their privacy epoch every time they are asked, as a mark
+/// saved and cleared again does: every answer is the same, but a commit checked against the epoch read before it
+/// must not go through.
+final class EpochMovingMarks: PrivacyMarks, @unchecked Sendable {
+    let epoch = PrivacyEpoch()
+    private let lock = NSLock()
+    private var armed = false
+    func arm() { lock.withLock { armed = true } }
+    func privateRecordings(among ids: Set<String>) async -> Set<String> {
+        if lock.withLock({ armed }) { epoch.advance() }
+        return []
+    }
+}
+
+/// Every to-do in `list` drawn from recording `id`.
+func drawn(from id: String, _ list: [Todo]) -> [Todo] { list.filter { $0.sources.contains { $0.recordingID == id } } }
 
 // MARK: Pulling
 
@@ -300,6 +343,45 @@ func todoTexts(_ todos: [Todo]) -> [String] { todos.map(\.text).sorted() }
     }
 }
 
+/// Review round 1, C7 and C8: a model that stays busy is asked again on later runs, but a run in which it is still
+/// busy stores nothing new and counts as no progress, so the charging step asks again at most `retryLimit` times;
+/// and the suggestions the extractive engine stood in with keep their IDs.
+@MainActor
+@Test func aModelThatStaysBusyIsAskedAFewTimesThenWaitsAndKeepsItsSuggestions() async throws {
+    let world = try await makeTodoWorld()
+    defer { try? FileManager.default.removeItem(at: world.cards.root) }
+    let busy = TodoTestModel(.busy)
+    #expect(try await world.generator(model: busy).run(until: .distantFuture) == .modelBusy)
+    let first = try await world.todos.todos()
+    #expect(!first.isEmpty)
+    let again = ConversationProgress()
+    #expect(try await world.generator(model: busy, progress: again).run(until: .distantFuture) == .modelBusy)
+    #expect(again.committed == 0)
+    let second = try await world.todos.todos()
+    #expect(second.map(\.id) == first.map(\.id))
+    #expect(second.map(\.created) == first.map(\.created))
+    #expect(second.map(\.text) == first.map(\.text))
+
+    let box = RetryBox(), requests = CallCount()
+    for _ in 0..<(TodoChargeRun.retryLimit + 2) {
+        await TodoChargeRun.perform(afterTranscription: nil, deadline: .distantFuture, store: world.store, retries: box.retries,
+                                    todosOutOfDate: { true },
+                                    run: { progress in try await world.generator(model: busy, progress: progress).run(until: .distantFuture) },
+                                    request: { requests.call() })
+    }
+    #expect(requests.value == TodoChargeRun.retryLimit)
+    #expect(try await world.todos.todos().map(\.id) == first.map(\.id))
+    // Once the model answers, its to-dos replace the stand-ins and the count starts again.
+    busy.mode = .answer
+    let answered = await TodoChargeRun.perform(afterTranscription: nil, deadline: .distantFuture, store: world.store, retries: box.retries,
+                                               todosOutOfDate: { true },
+                                               run: { progress in try await world.generator(model: busy, progress: progress).run(until: .distantFuture) },
+                                               request: { requests.call() })
+    #expect(answered == .finished)
+    #expect(box.value == 0)
+    #expect(try await world.todos.todos().contains { $0.text.hasPrefix("Model: ") })
+}
+
 // MARK: Private recordings
 
 @Test func aPrivateRecordingNeverReachesARequestOrASuggestion() async throws {
@@ -360,6 +442,90 @@ func todoTexts(_ todos: [Todo]) -> [String] { todos.map(\.text).sorted() }
     #expect(try await world.todos.todos().map(\.id) == [kept.id])
 }
 
+/// Review round 1, C1: a mark saved while a day is read (between the passages' check and the answer every later
+/// check compares with) never lets the recording's passages through: the day is judged by one read of the marks,
+/// and the next check sees the mark.
+@Test func aMarkSavedWhileTheDayIsReadNeverLetsItsPassagesThrough() async throws {
+    for useModel in [true, false] {
+        let world = try await makeTodoWorld()
+        defer { try? FileManager.default.removeItem(at: world.cards.root) }
+        let model = TodoTestModel()
+        let marks = MarkSavedWhileReadMarks(todoSecret)
+        let outcome = try await world.generator(model: useModel ? model : nil, marks: marks).run(until: .distantFuture)
+        #expect(outcome == .privacyChanged, "model \(useModel)")
+        let stored = try await world.todos.todos()
+        #expect(drawn(from: todoSecret, stored).isEmpty, "model \(useModel)")
+        #expect(!stored.contains { $0.text.contains("passport") }, "model \(useModel)")
+        #expect(!model.requests.contains { requestText($0).contains("passport") }, "model \(useModel)")
+    }
+}
+
+// MARK: Stops part way (review round 1, C9)
+
+/// The privacy epoch moved between the run's last check and a chunk's commit: the commit is refused inside its
+/// transaction and nothing of the chunk is stored.
+@Test func aChunkCommitAfterThePrivacyEpochMovedWritesNothing() async throws {
+    let world = try await makeTodoWorld()
+    defer { try? FileManager.default.removeItem(at: world.cards.root) }
+    let marks = EpochMovingMarks()
+    let model = TodoTestModel()
+    model.beforeAnswer = { _ in marks.arm() }
+    let outcome = try await world.generator(model: model, marks: marks, epoch: marks.epoch).run(until: .distantFuture)
+    #expect(outcome == .privacyChanged)
+    #expect(model.requests.count == 1)
+    let stored = try await world.todos.todos()
+    #expect(stored.isEmpty)
+    #expect(try await world.todos.todoChunks(onDay: cardsDay2).isEmpty)
+}
+
+/// A recording marked Private while the model answers for its chunk: the check before the commit sees the mark and
+/// the day stops; the day already pulled keeps its to-dos.
+@Test func aMarkSavedWhileTheModelAnswersStopsTheDayBeforeItsCommit() async throws {
+    let world = try await makeTodoWorld()
+    defer { try? FileManager.default.removeItem(at: world.cards.root) }
+    let marks = TestMarks()
+    let model = TodoTestModel()
+    model.beforeAnswer = { request in if requestText(request).contains("plumber") { marks.mark(todoHome) } }
+    #expect(try await world.generator(model: model, marks: marks).run(until: .distantFuture) == .privacyChanged)
+    let stored = try await world.todos.todos()
+    #expect(drawn(from: todoHome, stored).isEmpty)
+    #expect(!drawn(from: todoGarden, stored).isEmpty)
+    #expect(try await world.todos.todoChunks(onDay: cardsDay1).isEmpty)
+}
+
+/// A sync batch that starts while the model answers stops the run before the chunk's commit.
+@Test func aSyncBatchStartedWhileTheModelAnswersStopsTheRun() async throws {
+    let world = try await makeTodoWorld()
+    defer { try? FileManager.default.removeItem(at: world.cards.root) }
+    let flag = TestFlag(false)
+    let model = TodoTestModel()
+    model.beforeAnswer = { request in if requestText(request).contains("plumber") { flag.set(true) } }
+    #expect(try await world.generator(model: model, sync: { flag.read() }).run(until: .distantFuture) == .stoppedForSync)
+    let stored = try await world.todos.todos()
+    #expect(drawn(from: todoHome, stored).isEmpty)
+    #expect(!drawn(from: todoGarden, stored).isEmpty)
+    #expect(try await world.todos.todoChunks(onDay: cardsDay1).isEmpty)
+}
+
+/// A recording re-transcribed while the model answers for its chunk: the answer is not stored, the day is left for
+/// the next run, and the run says the transcripts changed.
+@Test func aRecordingReTranscribedWhileTheModelAnswersIsNotStored() async throws {
+    let world = try await makeTodoWorld()
+    defer { try? FileManager.default.removeItem(at: world.cards.root) }
+    let store = world.store
+    let model = TodoTestModel()
+    model.beforeAnswer = { request in
+        guard requestText(request).contains("plumber") else { return }
+        try? await store.save(todoHomeTranscript(plumber: "I need to call the plumber on Monday about the leak."))
+    }
+    #expect(try await world.generator(model: model).run(until: .distantFuture) == .transcriptsChanged)
+    let stored = try await world.todos.todos()
+    #expect(drawn(from: todoHome, stored).isEmpty)
+    #expect(!drawn(from: todoGarden, stored).isEmpty)
+    #expect(try await world.todos.todoChunks(onDay: cardsDay1).isEmpty)
+    #expect(try await world.generator(model: model).needsWork())
+}
+
 // MARK: Locked wakes and sync batches
 
 @Test func aLockedWakeOrASyncBatchWritesNothing() async throws {
@@ -378,7 +544,7 @@ func todoTexts(_ todos: [Todo]) -> [String] { todos.map(\.text).sorted() }
     let flag = TestFlag(true)
     #expect(try await world.generator(sync: { flag.read() }).run(until: .distantFuture) == .stoppedForSync)
     #expect(!FileManager.default.fileExists(atPath: world.todos.url.path))
-    // A batch that starts part way stops the run before its next commit.
+    // Once the batch is over, the run goes on. (A batch that starts part way: `aSyncBatchStartedWhileTheModelAnswersStopsTheRun`.)
     flag.set(false)
     #expect(try await world.generator().run(until: .distantFuture) == .finished)
     #expect(!(try await world.todos.todos()).isEmpty)
@@ -465,4 +631,80 @@ func todoTexts(_ todos: [Todo]) -> [String] { todos.map(\.text).sorted() }
                                            request: { requests.call() })
     #expect(step == .finished)
     #expect(!(try await world.todos.todos()).isEmpty)
+}
+
+/// Review round 1, C10: while the transcript store waits for space (#36), the to-do step does no work and asks for
+/// no charging run.
+@MainActor
+@Test func theToDoStepWaitsWhileTheTranscriptStoreWaitsForSpace() async throws {
+    let world = try await makeTodoWorld()
+    defer { try? FileManager.default.removeItem(at: world.cards.root) }
+    _ = await stubbedSpace(world.store, 64 << 20)
+    await world.store.setCheckpoint { step in if step == "save.record.write" { throw POSIXError(.ENOSPC) } }
+    await #expect(throws: POSIXError.self) {
+        try await world.store.save(cardsTranscript(cardsID(90), start: cardsDate(cardsDay1, "20:00:00"), [(0, 10, "Full disk.")]))
+    }
+    #expect(await world.store.isWaitingForSpace())
+    let runs = CallCount(), requests = CallCount()
+    let step = await TodoChargeRun.perform(afterTranscription: nil, deadline: .distantFuture, store: world.store,
+                                           retries: RetryBox().retries, todosOutOfDate: { true },
+                                           run: { _ in runs.call(); return .finished }, request: { requests.call() })
+    #expect(step == .skipped)
+    #expect(runs.value == 0 && requests.value == 0)
+}
+
+/// Review round 1, C10: a step during which the transcript store started waiting for space asks for no charging run,
+/// though it needs more.
+@MainActor
+@Test func aToDoStepThatEndsWaitingForSpaceAsksForNoChargingRun() async throws {
+    let world = try await makeTodoWorld()
+    defer { try? FileManager.default.removeItem(at: world.cards.root) }
+    _ = await stubbedSpace(world.store, 64 << 20)
+    let store = world.store
+    let requests = CallCount()
+    let step = await TodoChargeRun.perform(afterTranscription: nil, deadline: .distantFuture, store: store, retries: RetryBox().retries,
+                                           todosOutOfDate: { true }, run: { _ in
+        await store.setCheckpoint { step in if step == "save.record.write" { throw POSIXError(.ENOSPC) } }
+        do {
+            try await store.save(cardsTranscript(cardsID(90), start: cardsDate(cardsDay1, "20:00:00"), [(0, 10, "Full disk.")]))
+        } catch {}
+        return .deadlineReached
+    }, request: { requests.call() })
+    #expect(await store.isWaitingForSpace())
+    #expect(step == .waiting)
+    #expect(requests.value == 0)
+}
+
+/// Review round 1, C10: a step that stores something and still needs more asks for another charging run every
+/// time, its count staying at 0, so a backlog is worked through charge by charge; the step hands its progress to
+/// the real run.
+@MainActor
+@Test func aToDoStepThatStoresSomethingKeepsAskingWhileThereIsMore() async throws {
+    let world = try await makeTodoWorld()
+    defer { try? FileManager.default.removeItem(at: world.cards.root) }
+    let box = RetryBox(), requests = CallCount()
+    for _ in 0..<(TodoChargeRun.retryLimit + 2) {
+        let step = await TodoChargeRun.perform(afterTranscription: nil, deadline: .distantFuture, store: world.store, retries: box.retries,
+                                               todosOutOfDate: { true },
+                                               run: { progress in progress.recordCommit(); return .deadlineReached },
+                                               request: { requests.call() })
+        #expect(step == .rescheduled)
+    }
+    #expect(requests.value == TodoChargeRun.retryLimit + 2)
+    #expect(box.value == 0)
+    // A real run that stores the newest day, then reaches its deadline before the next.
+    box.value = TodoChargeRun.retryLimit - 1
+    let clock = SendCounter()
+    let deadline = cardsDate(cardsDay2, "23:00:00")
+    let real = await TodoChargeRun.perform(afterTranscription: nil, deadline: deadline, now: deadline.addingTimeInterval(-60),
+                                           store: world.store, retries: box.retries, todosOutOfDate: { true },
+                                           run: { progress in
+        try await world.generator(progress: progress, now: { clock.next() > 3 ? deadline : deadline.addingTimeInterval(-60) })
+            .run(until: deadline)
+    }, request: { requests.call() })
+    #expect(real == .rescheduled)
+    #expect(box.value == 0)
+    let stored = try await world.todos.todos()
+    #expect(!drawn(from: todoGarden, stored).isEmpty)
+    #expect(drawn(from: todoHome, stored).isEmpty)
 }

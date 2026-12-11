@@ -152,19 +152,43 @@ func todoReply(_ items: [(text: String, passage: Int, quote: String)]) -> String
 }
 
 @Test func theQuoteIsCheckedAgainstThePieceThatWasSent() throws {
-    let long = (0..<400).map { "filler\($0)" }.joined(separator: " ") + " I need to fix the gate"
-    let passages = [todoPassage(0, long)]
-    let chunks = TodoExtraction.chunks(passages, budget: 1_000, digest: todoDigest)
-    let chunk = try #require(chunks.first { $0.entries.contains { $0.text.contains("fix the gate") } })
-    let number = try #require(chunk.entries.firstIndex { $0.text.contains("fix the gate") }) + 1
-    let found = TodoExtraction.candidates(fromReply: todoReply([("Fix the gate", number, "fix the gate")]), chunk: chunk,
+    // Review round 1, C11: one passage sent as two pieces in one chunk. The quote is in the passage and in the
+    // second piece, never in the first, so an item citing piece 1 for it is dropped and one citing piece 2 kept.
+    let first = (0..<40).map { "filler\($0)" }.joined(separator: " ")
+    let passages = [todoPassage(0, first + " I need to fix the gate")]
+    let chunk = TodoChunk(entries: [.init(passage: 0, text: first), .init(passage: 0, text: "I need to fix the gate")],
+                          fingerprint: "pieces")
+    #expect(AskCitations.contains(passages[0].text, quote: "fix the gate"))
+    #expect(!AskCitations.contains(chunk.entries[0].text, quote: "fix the gate"))
+    let found = TodoExtraction.candidates(fromReply: todoReply([("Fix the gate", 2, "fix the gate")]), chunk: chunk,
                                           passages: passages, timeZone: todoZone)
     #expect(found?.map(\.text) == ["Fix the gate"])
-    if number > 1 {
-        let wrong = TodoExtraction.candidates(fromReply: todoReply([("Fix the gate", 1, "fix the gate")]), chunk: chunk,
-                                              passages: passages, timeZone: todoZone)
-        #expect(wrong?.isEmpty == true)
-    }
+    let wrong = TodoExtraction.candidates(fromReply: todoReply([("Fix the gate", 1, "fix the gate")]), chunk: chunk,
+                                          passages: passages, timeZone: todoZone)
+    #expect(wrong?.isEmpty == true)
+    // Pieces made by `chunks` from a long passage map back to it the same way.
+    let long = (0..<400).map { "filler\($0)" }.joined(separator: " ") + " I need to fix the gate"
+    let pieces = TodoExtraction.chunks([todoPassage(0, long)], budget: 1_000, digest: todoDigest).flatMap(\.entries)
+    #expect(pieces.count > 1 && pieces.allSatisfy { $0.passage == 0 })
+    #expect(pieces.filter { AskCitations.contains($0.text, quote: "fix the gate") }.count == 1)
+}
+
+/// Review round 1, C6: the sentence a due date is read from is the one the quote was said in, even when the quote
+/// holds an abbreviation's or a time's period; a day named in the next sentence is not its due date.
+@Test func aQuoteWithAPeriodTakesItsDueDateOnlyFromItsOwnSentence() throws {
+    let doctor = todoPassage(1, "Ask Dr. Lee about the refill. The clinic is closed on Monday.")
+    let refill = try #require(TodoExtraction.candidate(text: "Ask Dr. Lee about the refill", quote: "Ask Dr. Lee about the refill",
+                                                       in: doctor.text, passage: doctor, timeZone: todoZone))
+    #expect(refill.due == nil)
+    let cleaning = todoPassage(2, "Pick up the dry cleaning by 5 p.m. The party is Saturday.")
+    let pickUp = try #require(TodoExtraction.candidate(text: "Pick up the dry cleaning", quote: "pick up the dry cleaning by 5 p.m",
+                                                       in: cleaning.text, passage: cleaning, timeZone: todoZone))
+    #expect(pickUp.due == nil)
+    // A day in the quote's own sentence still counts.
+    let monday = todoPassage(3, "Ask Mr. Reyes about the gutter on Monday. It rained a lot.")
+    let gutter = try #require(TodoExtraction.candidate(text: "Ask Mr. Reyes about the gutter", quote: "ask Mr. Reyes about the gutter",
+                                                       in: monday.text, passage: monday, timeZone: todoZone))
+    #expect(gutter.due == TodoDue(day: "2026-12-07"))
 }
 
 @Test func extractiveItemsCiteTheirPassageAndClipLongSentences() throws {
@@ -200,6 +224,8 @@ func todoReply(_ items: [(text: String, passage: Int, quote: String)]) -> String
     ("Entregar pasado mañana", "2026-12-04", nil),
     ("Comprar pan hoy", "2026-12-02", nil),
     ("La cita es el 12 de diciembre de 2026 al mediodía", "2026-12-12", "12:00"),
+    // Review round 1, C4: "esta mañana" is this morning, the day it was said.
+    ("Tengo que mandar el correo esta mañana", "2026-12-02", nil),
 ] as [(String, String, String?)])
 func aStatedDueDateResolvesAgainstTheDayItWasSaid(_ sentence: String, _ day: String, _ time: String?) {
     #expect(TodoDueDates.resolve(sentence, spokenAt: todoDate(), timeZone: todoZone) == TodoDue(day: day, time: time))
@@ -208,6 +234,9 @@ func aStatedDueDateResolvesAgainstTheDayItWasSaid(_ sentence: String, _ day: Str
 @Test(arguments: [
     "Call the plumber soon", "Do it next week", "Pay on 12/05", "Meet at 3", "Walk in the morning", "Llámame por la mañana",
     "Book May trip ideas", "May I borrow the ladder", "Sail across the mar 3 times", "We have 2 dogs and 31 cats",
+    // Review round 1, C5: a weekday that has passed is not a due date.
+    "Follow up on the email from last Friday", "Check what we said this past Monday", "Reply to the note from the previous Tuesday",
+    "Revisar lo que hablamos el viernes pasado", "Lo vimos el pasado lunes",
 ])
 func noDueDateUnlessOneIsStated(_ sentence: String) {
     #expect(TodoDueDates.resolve(sentence, spokenAt: todoDate(), timeZone: todoZone) == nil)
@@ -244,6 +273,36 @@ func noDueDateUnlessOneIsStated(_ sentence: String) {
     let marker = Todo(id: "t", text: "", state: .dismissed, origin: .extracted, day: "2026-12-02", created: todoDate(), updated: todoDate(),
                       dedupeKey: TodoDedupe.key("Pack an umbrella"), sources: [source])
     #expect(TodoDedupe.suppresses(marker, TodoCandidate(text: "pack an umbrella", due: nil, sources: [elsewhere])))
+}
+
+/// Review round 1, C2: an item the owner decided is the same item when it is pulled again from its passage by the
+/// other engine (the extractive engine's whole sentence, the model's short instruction) or worded anew by the
+/// model; another item said in the same passage is not.
+@Test func aDecidedItemIsRecognisedWhicheverEngineWordsItAgain() {
+    let passage = todoPassage(6, "I need to call the plumber tomorrow about the leak, and email Sarah the report.")
+    func decided(_ text: String, quote: String) -> Todo {
+        Todo(id: "d", text: text, state: .dismissed, origin: .extracted, day: "2026-12-02", created: todoDate(), updated: todoDate(),
+             dedupeKey: TodoDedupe.key(text), sources: [passage.source(quote: quote)])
+    }
+    func candidate(_ text: String, quote: String) -> TodoCandidate {
+        TodoCandidate(text: text, due: nil, sources: [passage.source(quote: quote)])
+    }
+    let sentence = "I need to call the plumber tomorrow about the leak"
+    let extractive = decided(sentence, quote: sentence)
+    // The model's wording of the extractive item.
+    #expect(TodoDedupe.suppresses(extractive, candidate("Call the plumber", quote: "call the plumber tomorrow")))
+    #expect(TodoDedupe.suppresses(extractive, candidate("Phone the plumber about the leak", quote: "call the plumber tomorrow about the leak")))
+    // The extractive item after the model's.
+    let model = decided("Call the plumber about the leak", quote: "call the plumber tomorrow about the leak")
+    #expect(TodoDedupe.suppresses(model, candidate(sentence, quote: sentence)))
+    // The model worded it anew.
+    #expect(TodoDedupe.suppresses(model, candidate("Phone the plumber", quote: "need to call the plumber")))
+    // Another item in the same passage is not the same.
+    #expect(!TodoDedupe.suppresses(extractive, candidate("Email Sarah the report", quote: "email Sarah the report")))
+    #expect(!TodoDedupe.suppresses(model, candidate("Email Sarah the report", quote: "email Sarah the report")))
+    let merged = TodoExtraction.merge([candidate("Call the plumber", quote: "call the plumber tomorrow"),
+                                       candidate("Email Sarah the report", quote: "email Sarah the report")])
+    #expect(merged.count == 2)
 }
 
 @Test func writerKeysFollowTheCardsRules() {

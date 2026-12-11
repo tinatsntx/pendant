@@ -200,6 +200,110 @@ func tableNames(_ support: URL) throws -> Set<String> {
                                            makeID: TodoSeed.ids(), stillCurrent: { true }) == 1)
 }
 
+/// Review round 1, C2: a decision on an item the extractive engine pulled holds once the model pulls its chunk
+/// again (and the other way round), however differently the two word it: the whole spoken sentence, or a short
+/// instruction quoting part of it. It holds for every decision, a deleted item's marker included.
+@Test(arguments: ["dismiss", "accept", "done", "delete"])
+func aDecisionHoldsWhicheverEngineWordsTheItemAgain(_ decision: String) async throws {
+    let store = AssistantStore(support: try storeTemporaryDirectory(), now: { storeDate(0) })
+    let day = TodoSeed.day
+    let sentence = "I need to call the plumber tomorrow about the leak"
+    let pulled = TodoCandidate(text: sentence, due: nil, sources: [TodoSeed.source(TodoSeed.recording1, 7, sentence)])
+    let modelWording = TodoCandidate(text: "Call the plumber", due: nil,
+                                     sources: [TodoSeed.source(TodoSeed.recording1, 7, "call the plumber tomorrow")])
+    let modelAnew = TodoCandidate(text: "Phone the plumber", due: nil,
+                                  sources: [TodoSeed.source(TodoSeed.recording1, 7, "need to call the plumber")])
+    func decide(_ id: String) async throws {
+        switch decision {
+        case "dismiss": try await store.setTodoState(id, to: .dismissed, at: storeDate(600))
+        case "accept": try await store.setTodoState(id, to: .accepted, at: storeDate(600))
+        case "done": try await store.setTodoState(id, to: .done, at: storeDate(600))
+        default: try await store.deleteTodo(id, at: storeDate(600))
+        }
+    }
+    let ids = TodoSeed.ids()
+    func pull(_ candidate: TodoCandidate, writer: String, made: Double) async throws -> Int {
+        try await store.beginTodoDay(day, keeping: [], stillCurrent: { true })
+        var chunk = TodoSeed.chunk("chunk-plumber", [candidate], made: made)
+        chunk.writer = writer
+        return try await store.storeTodoChunk(chunk, makeID: ids, stillCurrent: { true })
+    }
+    // Extractive first, then the model.
+    #expect(try await pull(pulled, writer: TodoWriterKey.extractive, made: 510) == 1)
+    let first = try #require(try await store.todos().first)
+    try await decide(first.id)
+    #expect(try await pull(modelWording, writer: TodoSeed.writer, made: 700) == 0, "\(decision)")
+    #expect(try await pull(modelAnew, writer: TodoSeed.writer, made: 710) == 0, "\(decision)")
+    #expect(try await store.todos().map(\.id) == [first.id], "\(decision)")
+
+    // The model first, then the extractive engine, on another day's chunk of another recording.
+    let other = AssistantStore(support: try storeTemporaryDirectory(), now: { storeDate(0) })
+    func pullOther(_ candidate: TodoCandidate, writer: String, made: Double) async throws -> Int {
+        try await other.beginTodoDay(day, keeping: [], stillCurrent: { true })
+        var chunk = TodoSeed.chunk("chunk-plumber", [candidate], made: made)
+        chunk.writer = writer
+        return try await other.storeTodoChunk(chunk, makeID: ids, stillCurrent: { true })
+    }
+    let model = TodoCandidate(text: "Call the plumber about the leak", due: nil,
+                              sources: [TodoSeed.source(TodoSeed.recording1, 7, "call the plumber tomorrow about the leak")])
+    #expect(try await pullOther(model, writer: TodoSeed.writer, made: 510) == 1)
+    let kept = try #require(try await other.todos().first)
+    switch decision {
+    case "dismiss": try await other.setTodoState(kept.id, to: .dismissed, at: storeDate(600))
+    case "accept": try await other.setTodoState(kept.id, to: .accepted, at: storeDate(600))
+    case "done": try await other.setTodoState(kept.id, to: .done, at: storeDate(600))
+    default: try await other.deleteTodo(kept.id, at: storeDate(600))
+    }
+    #expect(try await pullOther(pulled, writer: TodoWriterKey.extractive, made: 700) == 0, "\(decision)")
+    #expect(try await pullOther(modelAnew, writer: TodoSeed.writer, made: 710) == 0, "\(decision)")
+    #expect(try await other.todos().map(\.id) == [kept.id], "\(decision)")
+    // Another item said in the same passage is still listed.
+    let sarah = TodoCandidate(text: "Email Sarah the report", due: nil, sources: [TodoSeed.source(TodoSeed.recording1, 7, "email Sarah the report")])
+    #expect(try await pullOther(sarah, writer: TodoSeed.writer, made: 720) == 1, "\(decision)")
+}
+
+/// Review round 1, C3: an item said in two chunks is listed once, from the first. When that suggestion goes with
+/// its chunk (the chunk changed, or a Private mark removed it), the other chunk is pulled again, so the item is
+/// listed from where it is still said.
+@Test func anItemListedFromAnotherChunkIsPulledAgainWhenThatChunkGoes() async throws {
+    let store = AssistantStore(support: try storeTemporaryDirectory(), now: { storeDate(0) })
+    let day = TodoSeed.day
+    let first = TodoCandidate(text: "Call the landlord", due: nil, sources: [TodoSeed.source(TodoSeed.recording1, 1, "call the landlord")])
+    let again = TodoCandidate(text: "Call the landlord", due: nil, sources: [TodoSeed.source(TodoSeed.recording2, 8, "call the landlord")])
+    try await store.storeTodoChunk(TodoSeed.chunk("chunk-a", [first], made: 510), makeID: TodoSeed.ids(["s-a"]), stillCurrent: { true })
+    #expect(try await store.storeTodoChunk(TodoSeed.chunk("chunk-b", [again], made: 511), makeID: TodoSeed.ids(), stillCurrent: { true }) == 0)
+    #expect(Set(try await store.todoChunks(onDay: day).keys) == ["chunk-a", "chunk-b"])
+    // Chunk A changed and chunk B did not: A's suggestion goes, and B is no longer counted as pulled.
+    try await store.beginTodoDay(day, keeping: ["chunk-b"], stillCurrent: { true })
+    #expect(try await store.todos().isEmpty)
+    #expect(try await store.todoChunks(onDay: day)["chunk-b"] == nil)
+
+    // The same through a Private mark on A's recording.
+    let marked = AssistantStore(support: try storeTemporaryDirectory(), now: { storeDate(0) })
+    try await marked.storeTodoChunk(TodoSeed.chunk("chunk-a", [first], made: 510), makeID: TodoSeed.ids(["s-a"]), stillCurrent: { true })
+    try await marked.storeTodoChunk(TodoSeed.chunk("chunk-b", [again], made: 511), makeID: TodoSeed.ids(), stillCurrent: { true })
+    try await marked.removeUndecidedSuggestions(judged: [TodoSeed.recording1, TodoSeed.recording2], marked: [TodoSeed.recording1],
+                                                everything: false)
+    #expect(try await marked.todos().isEmpty)
+    #expect(try await marked.todoChunks(onDay: day).isEmpty)
+}
+
+/// Review round 1, C3: a Private mark that removes one suggestion of a chunk removes the chunk's other undecided
+/// suggestions too, so none is left behind without its chunk's record to keep or replace it.
+@Test func aPrivateMarkLeavesNoSuggestionWithoutItsChunk() async throws {
+    let store = AssistantStore(support: try storeTemporaryDirectory(), now: { storeDate(0) })
+    let secret = TodoCandidate(text: "Renew the passport", due: nil, sources: [TodoSeed.source(TodoSeed.recording1, 1, "renew the passport")])
+    let open = TodoCandidate(text: "Water the garden", due: nil, sources: [TodoSeed.source(TodoSeed.recording2, 2, "water the garden")])
+    try await store.storeTodoChunk(TodoSeed.chunk("chunk-mixed", [secret, open], made: 510), makeID: TodoSeed.ids(), stillCurrent: { true })
+    try await store.finishTodoDay(TodoDayRecord(day: TodoSeed.day, fingerprint: "day-1", writer: TodoSeed.writer, updated: storeDate(520)),
+                                  stillCurrent: { true })
+    try await store.removeUndecidedSuggestions(judged: [TodoSeed.recording1, TodoSeed.recording2], marked: [TodoSeed.recording1],
+                                               everything: false)
+    #expect(try await store.todoChunks(onDay: TodoSeed.day).isEmpty)
+    #expect(try await store.todoDays().isEmpty)
+    #expect(!(try await store.todos()).contains { $0.isUndecided && $0.sourceFingerprint == "chunk-mixed" })
+}
+
 @Test func aDeletedPulledToDoLeavesAMarkerWithNoTextAndNeverComesBack() async throws {
     let support = try storeTemporaryDirectory()
     let store = try await todoStore(support)
