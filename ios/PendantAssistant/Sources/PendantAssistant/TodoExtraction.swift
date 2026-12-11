@@ -475,7 +475,7 @@ public enum TodoExtraction {
         return String(sentence[lower..<upper])
     }
 
-    private static func followedByDate(_ tail: ArraySlice<String>) -> Bool {
+    fileprivate static func followedByDate(_ tail: ArraySlice<String>) -> Bool {
         let lead = tail.prefix(5).drop(while: { ["on", "by", "next", "el", "para", "este"].contains($0) })
         guard let word = lead.first else { return false }
         if TodoDueDates.dayOfMonth(word) != nil {
@@ -587,7 +587,7 @@ public enum TodoExtraction {
 /// How Keeper recognises the same to-do again (the dedupe key, §16).
 ///
 /// A to-do's key is its text's content words: folded as the passage index folds words (no case, accents or
-/// punctuation), retaining directional particles, each once, sorted within each directional action.
+/// punctuation), retaining directional particles, each once, sorted within each recognized action.
 /// "Call the landlord by Friday"
 /// and "call landlord, by friday!" share a key. The key of a pulled to-do is fixed when it is first stored and
 /// kept when the owner edits it. Its quote marks (`quoteMarks`) are fixed with it: each pair of words its
@@ -625,23 +625,25 @@ public enum TodoDedupe {
     public static func key(_ text: String, sources: [TodoSource] = []) -> String {
         let stop = QueryTerms.stopWords(for: QueryTerms.language(of: text))
         let words = QueryTerms.words(text)
-        // Keep each direction with its object in a whole-sentence fallback. A flat set
-        // cannot distinguish "lights off, alarm on" from "lights on, alarm off".
-        if words.filter({ directions.contains($0) }).count > 1 {
+        // Keep each action with its object. Otherwise "Call Alice" can hide
+        // "Call Alice and email Bob" through the subset rule (PR #62, r4895215395).
+        if words.contains(where: TodoExtraction.joins.contains) {
             var actions: [[String]] = []
-            var count = 0
             // Keep 3:30 intact until each action has classified its own numbers.
-            for part in TodoDueDates.tokens(text).split(whereSeparator: { TodoExtraction.joins.contains($0) }) {
+            let tokens = TodoDueDates.tokens(text)
+            for part in tokens.split(whereSeparator: TodoExtraction.joins.contains) {
+                // A lone name or object can look like a verb ("Alice and Lee",
+                // "apples and water on Friday"). An explicit cue or object disambiguates it.
+                let listEnd = part.startIndex > 0 && ["and", "y"].contains(tokens[part.startIndex - 1])
+                    && (part.count == 1 || TodoExtraction.followedByDate(part.dropFirst()))
                 let clause = Array(part)
-                let directional = !actionDirections(clause).isEmpty
-                if directional { count += 1 }
-                if actions.isEmpty || directional || TodoExtraction.startsAction(part) {
+                if actions.isEmpty || !actionDirections(clause).isEmpty || (!listEnd && TodoExtraction.startsAction(part)) {
                     actions.append(clause)
                 } else {
                     actions[actions.count - 1] += clause
                 }
             }
-            if count > 1 {
+            if actions.count > 1 {
                 return actions.map {
                     let clause = $0.joined(separator: " ")
                     return singleKey(QueryTerms.words(clause), stop: stop, sources: [], text: clause)
