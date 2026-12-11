@@ -255,6 +255,13 @@ func aMeridiemsPeriodsStayInTheQuotesSentence(_ text: String, _ quote: String, _
     // Gemini review G6: a meridiem needs an hour from 1 to 12; another is no time.
     ("Do it tomorrow at 0pm", "2026-12-03", nil),
     ("Do it tomorrow at 13pm", "2026-12-03", nil),
+    // Codex review (PR #62, P2): February 29 with no year is its next occurrence, however many years away.
+    ("I need to renew the permit on February 29", "2028-02-29", nil),
+    ("Renovar el permiso el 29 de febrero", "2028-02-29", nil),
+    // Codex review (PR #62, P2): a weekday followed by a calendar date is that date.
+    ("I must renew the permit on Friday, December 11", "2026-12-11", nil),
+    ("Renew it Friday 11 December at 3pm", "2026-12-11", "15:00"),
+    ("Renovar el permiso el viernes 11 de diciembre", "2026-12-11", nil),
 ] as [(String, String, String?)])
 func aStatedDueDateResolvesAgainstTheDayItWasSaid(_ sentence: String, _ day: String, _ time: String?) {
     #expect(TodoDueDates.resolve(sentence, spokenAt: todoDate(), timeZone: todoZone) == TodoDue(day: day, time: time))
@@ -266,6 +273,8 @@ func aStatedDueDateResolvesAgainstTheDayItWasSaid(_ sentence: String, _ day: Str
     // Review round 1, C5: a weekday that has passed is not a due date.
     "Follow up on the email from last Friday", "Check what we said this past Monday", "Reply to the note from the previous Tuesday",
     "Revisar lo que hablamos el viernes pasado", "Lo vimos el pasado lunes",
+    // A February 29 in a year that has none is no date.
+    "Renew it on February 29 2027",
 ])
 func noDueDateUnlessOneIsStated(_ sentence: String) {
     #expect(TodoDueDates.resolve(sentence, spokenAt: todoDate(), timeZone: todoZone) == nil)
@@ -353,6 +362,71 @@ func noDueDateUnlessOneIsStated(_ sentence: String) {
     let ana = TodoCandidate(text: "Llamar a Ana", due: nil, sources: [spanish.source(quote: "Tengo que llamar a Ana")])
     let luis = TodoCandidate(text: "Escribir a Luis", due: nil, sources: [spanish.source(quote: "tengo que escribir a Luis")])
     #expect(TodoExtraction.merge([ana, luis]).count == 2)
+}
+
+/// Codex review (PR #62, P2, r4892750363): two actions that share their framing and their verb ("I need to call ...")
+/// are two items unless they share what they act on. Shared verbs or a shared day are not what an action is about
+/// either, in the key or in the quote marks; and a key that holds nothing else is one item only within its passage.
+@Test func onlyWhatAnActionIsAboutMakesTwoWordingsOneItem() {
+    let passage = todoPassage(9, "I need to call Alice. I need to call Bob. Call and email Ana tomorrow, call and email Luis tomorrow.")
+    func candidate(_ text: String, quote: String, from source: TodoPassage? = nil) -> TodoCandidate {
+        TodoCandidate(text: text, due: nil, sources: [(source ?? passage).source(quote: quote)])
+    }
+    func dismissed(_ item: TodoCandidate) -> Todo {
+        Todo(id: "d", text: item.text, state: .dismissed, origin: .extracted, day: "2026-12-02", created: todoDate(),
+             updated: todoDate(), dedupeKey: item.dedupeKey, quoteMarks: item.quoteMarks, sources: item.sources)
+    }
+    let alice = candidate("I need to call Alice", quote: "I need to call Alice")
+    let bob = candidate("I need to call Bob", quote: "I need to call Bob")
+    #expect(TodoExtraction.merge([alice, bob]).map(\.text) == ["I need to call Alice", "I need to call Bob"])
+    #expect(!TodoDedupe.suppresses(dismissed(alice), bob))
+    // Shared verbs and a shared day.
+    let ana = candidate("Call and email Ana tomorrow", quote: "Call and email Ana tomorrow")
+    let luis = candidate("Call and email Luis tomorrow", quote: "call and email Luis tomorrow")
+    #expect(TodoExtraction.merge([ana, luis]).count == 2)
+    #expect(!TodoDedupe.suppresses(dismissed(ana), luis))
+    // Spanish.
+    let spanish = todoPassage(10, "Tengo que llamar a Ana mañana. Tengo que llamar a Luis mañana.")
+    let llamarAna = candidate("Tengo que llamar a Ana mañana", quote: "Tengo que llamar a Ana mañana", from: spanish)
+    let llamarLuis = candidate("Tengo que llamar a Luis mañana", quote: "Tengo que llamar a Luis mañana", from: spanish)
+    #expect(TodoExtraction.merge([llamarAna, llamarLuis]).count == 2)
+    #expect(!TodoDedupe.suppresses(dismissed(llamarAna), llamarLuis))
+    // The same item worded again still is one.
+    #expect(TodoDedupe.suppresses(dismissed(alice), candidate("Call Alice", quote: "call Alice")))
+    #expect(TodoExtraction.merge([alice, candidate("Phone Alice back", quote: "need to call Alice")]).count == 1)
+    // A key of framing, a verb and a day only: the same item in its own passage, never from another one.
+    let vague = todoPassage(11, "I need to call tomorrow.")
+    let later = todoPassage(40, "I need to call tomorrow.")
+    let first = candidate("I need to call tomorrow", quote: "I need to call tomorrow", from: vague)
+    #expect(TodoDedupe.suppresses(dismissed(first), candidate("I need to call tomorrow", quote: "need to call tomorrow", from: vague)))
+    #expect(!TodoDedupe.suppresses(dismissed(first), candidate("I need to call tomorrow", quote: "I need to call tomorrow", from: later)))
+}
+
+/// Codex review (PR #62, P2, r4892750373): a quote said twice in a long passage takes its due date from the piece that
+/// was sent, never from an earlier piece; within one piece, from the sentence that frames an action. The extractive
+/// engine's due date is its own sentence's, even when the quote, clipped, also opens an earlier sentence.
+@Test func aRepeatedQuoteTakesItsDueDateFromTheSentenceThatWasSent() throws {
+    let earlier = "I used to call Alice on Monday."
+    let sent = "I must call Alice on Friday."
+    let passage = todoPassage(12, earlier + " " + sent)
+    let fromPiece = try #require(TodoExtraction.candidate(text: "Call Alice", quote: "call Alice", in: sent, passage: passage,
+                                                          timeZone: todoZone))
+    #expect(fromPiece.due == TodoDue(day: "2026-12-04"))
+    let fromWhole = try #require(TodoExtraction.candidate(text: "Call Alice", quote: "call Alice", in: passage.text, passage: passage,
+                                                          timeZone: todoZone))
+    #expect(fromWhole.due == TodoDue(day: "2026-12-04"))
+    // Through the chunks and a model reply: the passage is sent in two pieces, in two chunks.
+    let chunks = TodoExtraction.chunks([passage], budget: earlier.utf8.count + 4, digest: todoDigest)
+    #expect(chunks.map { $0.entries.map(\.text) } == [[earlier], [sent]])
+    let found = try #require(TodoExtraction.candidates(fromReply: todoReply([("Call Alice", 1, "call Alice")]), chunk: chunks[1],
+                                                       passages: [passage], timeZone: todoZone))
+    #expect(found.map(\.due) == [TodoDue(day: "2026-12-04")])
+    // The extractive engine.
+    let opening = "I need to call Alice about " + (0..<30).map { "topic\($0)" }.joined(separator: " ")
+    #expect(opening.count > TodoExtraction.maximumQuote)
+    let long = todoPassage(13, opening + " on Monday. " + opening + " on Friday.")
+    let item = try #require(TodoExtraction.extractive(sentence: opening + " on Friday", passage: long, timeZone: todoZone))
+    #expect(item.due == TodoDue(day: "2026-12-04"))
 }
 
 /// Codex review (PR #62, P2): a passage longer than the budget is cut between its sentences, so an action
