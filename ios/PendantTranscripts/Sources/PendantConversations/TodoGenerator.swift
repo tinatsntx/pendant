@@ -164,6 +164,16 @@ public struct TodoGenerator: Sendable {
         let writer = ref.map(TodoWriterKey.model) ?? TodoWriterKey.extractive
         let days = Set(try await store.daysWithSummaries()).union(try await store.daysNeedingSummary())
         var outcome = ConversationRunOutcome.finished
+        // First, the days the to-do store still holds work on that the transcript store lists no more (a
+        // re-transcription moved their last passage to another day, or left it with no words): each is cleared as an
+        // empty day, so their undecided suggestions do not stay for good. Before the other days, as clearing one
+        // drops the chunks leaning on it, which are then pulled again below.
+        for day in try await leftDays(listed: days) {
+            try Task.checkCancellation()
+            if now() >= deadline { return .deadlineReached }
+            if await isSyncBatchRunning() { return .stoppedForSync }
+            if let stop = try await clearLeft(day) { return stop }
+        }
         // A chunk may lean on a suggestion of another day (a recording that spans midnight says a thing on both), so
         // pulling one day can drop a day already pulled in this run (`AssistantStore.dropChunks`, review round 1,
         // C3). Each pass pulls again every day that ended pulled and has lost its record since; a day still open
@@ -198,6 +208,44 @@ public struct TodoGenerator: Sendable {
     /// Passes over the days one run makes at most: each after the first pulls again the days the one before reopened.
     static let maximumDayPasses = 3
 
+    /// Days with to-do work stored (a day record, or an undecided suggestion) that are not among `listed`, the days
+    /// the transcript store lists, newest first.
+    private func leftDays(listed: Set<String>) async throws -> [String] {
+        var held = Set(try await todos.todoDays().map(\.day))
+        for todo in try await todos.todos() where todo.isUndecided { held.insert(todo.day) }
+        return held.subtracting(listed).sorted(by: >)
+    }
+
+    /// Whether `day`, which the transcript store no longer lists, reads as gone: a read of its own that succeeds
+    /// and finds no passage. A read that fails (a locked iPhone, a file that can't be read now) never counts.
+    private func isGone(_ day: String) async throws -> Bool {
+        do {
+            return try await store.daySnapshot(day).day.passages.isEmpty
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            AILog.notice(.todos, "to-do day skipped", .error(AILog.ErrorKind(error)))
+            return false
+        }
+    }
+
+    /// Clears a day the transcript store lists no more as an empty day (Codex review, PR #62): its undecided
+    /// suggestions, its chunks' records and its record go, with every chunk leaning on them, in one transaction
+    /// checked against the privacy epoch; the owner's decisions stay as they are. Nil when it went through or the
+    /// day was not gone after all.
+    private func clearLeft(_ day: String) async throws -> ConversationRunOutcome? {
+        guard try await isGone(day) else { return nil }
+        let seen = privacyEpoch?.value
+        if await isSyncBatchRunning() { return .stoppedForSync }
+        do {
+            let start = try await todos.beginTodoDay(day, keeping: [], stillCurrent: unchanged(since: seen))
+            if start.removed > 0 { progress.recordCommit() }
+        } catch is TodoPrivacyChanged {
+            return .privacyChanged
+        }
+        return nil
+    }
+
     /// Whether any day still needs pulling, newest first. It writes and generates nothing: the charging step asks
     /// it when the deadline passed before to-do work could start. Privacy that cannot be judged counts as work.
     public func needsWork() async throws -> Bool {
@@ -206,6 +254,9 @@ public struct TodoGenerator: Sendable {
         let writer = ref.map(TodoWriterKey.model) ?? TodoWriterKey.extractive
         let records = Dictionary(try await todos.todoDays().map { ($0.day, $0) }, uniquingKeysWith: { first, _ in first })
         let days = Set(try await store.daysWithSummaries()).union(try await store.daysNeedingSummary())
+        for key in try await leftDays(listed: days) {
+            if try await isGone(key) { return true }
+        }
         for key in days.sorted(by: >) {
             try Task.checkCancellation()
             let day: TodoDay
