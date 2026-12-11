@@ -215,7 +215,7 @@ final class AISettingsModel {
             case .server(let status): return "The provider returned an error (HTTP \(status))."
             case .invalidResponse: return "The provider sent a reply Keeper could not read."
             case .responseTooLarge: return "The reply was too large to hold, so Keeper stopped it."
-            case .unavailable(let reason): return reason
+            case .unavailable(let reason), .unsupportedLanguage(let reason): return reason
             case .blocked(let refusal): return refusal.explanation + "."
             }
         default:

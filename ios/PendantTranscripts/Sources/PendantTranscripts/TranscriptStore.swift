@@ -657,8 +657,9 @@ public actor TranscriptStore {
     /// file, or a rebuild partway through) and free space has not grown by `retryGrowth` since, so a
     /// charging run could not make progress (#36). The wait ends on free space, never on the clock; a
     /// save or rebuild that succeeds also ends it. A rebuild refused up front for lack of room does not
-    /// start a wait: smaller writes may still fit. Writes no file.
-    func isWaitingForSpace() -> Bool {
+    /// start a wait: smaller writes may still fit. Writes no file. `package` so the conversation cards'
+    /// charging step (`ConversationChargeRun`) waits too.
+    package func isWaitingForSpace() -> Bool {
         guard let spaceWait else { return false }
         guard let now = realFreeSpace(), now < spaceWait + Self.retryGrowth else {
             self.spaceWait = nil

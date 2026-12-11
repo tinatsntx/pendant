@@ -356,7 +356,8 @@ final class KeeperAIState {
     /// file shows it (or the owner turns it off). A failed write keeps the hold for the rest of this
     /// process, the switch goes back to what the file holds, and its message says the mark was not
     /// saved and is protected only until Keeper closes. Holds are never written anywhere else, so a
-    /// full disk cannot fail a second time. Turning a switch off drops its holds at once.
+    /// full disk cannot fail a second time. Turning a switch off drops its holds at once. Turning one on
+    /// then removes the conversation cards it makes Private (the hold counts even if the write failed).
     private func changeMark(_ subject: PrivateSwitches.Subject, value: Bool, hold: PrivateMarkSet?,
                             _ edit: @escaping @Sendable (AssistantLibrary) throws -> Void) {
         guard let services else { return }
@@ -373,6 +374,7 @@ final class KeeperAIState {
             let failure = await Self.write(edit, to: library)
             switches.written(number, value, subject, failure: failure)
             reload()
+            if value { KeeperAutomation.removeConversationCardsNowPrivate() }
         }
     }
 

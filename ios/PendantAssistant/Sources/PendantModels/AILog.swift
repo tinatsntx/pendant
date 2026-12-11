@@ -9,7 +9,7 @@ import os
 /// provider error body or host can reach `os_log`. A source test checks that nothing else in these
 /// targets logs.
 public enum AILog {
-    public enum Category: String, Sendable { case transport, ledger, keys, gate }
+    public enum Category: String, Sendable { case transport, ledger, keys, gate, cards }
 
     /// One value to log. Each case carries a number or a closed enum, never free text.
     public enum Value: Sendable, Equatable, CustomStringConvertible {
@@ -50,7 +50,8 @@ public enum AILog {
             case .server: self = .server
             case .invalidResponse: self = .invalidResponse
             case .responseTooLarge: self = .responseTooLarge
-            case .unavailable: self = .unavailable
+            // Logged as the model being unavailable, as before it had a case of its own.
+            case .unavailable, .unsupportedLanguage: self = .unavailable
             case .blocked: self = .blocked
             }
         }

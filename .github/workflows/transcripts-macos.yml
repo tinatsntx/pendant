@@ -1,12 +1,15 @@
 name: PendantTranscripts
 # Runs the PendantTranscripts package tests on macOS: the transcript store, search index, automatic
-# transcription queue and daily notes, including the full-disk and kill fault harness (issue #37).
+# transcription queue and daily notes, including the full-disk and kill fault harness (issue #37), and the
+# Phase 2a conversation cards with their Assistant Cache store and its own fault adapter.
 # The package needs Apple frameworks (CryptoKit, Speech), so the Linux job can't run it, and the Keeper IPA
 # job only archives the app. Synthetic data only.
 on:
   pull_request:
     branches: [main]
-    paths: ['ios/PendantTranscripts/**', '.github/workflows/transcripts-macos.yml']
+    # PendantConversations builds on the model layer, so its sources trigger this job too.
+    paths: ['ios/PendantTranscripts/**', 'ios/PendantAssistant/Package.swift', 'ios/PendantAssistant/Sources/PendantModels/**',
+            'ios/PendantAssistant/Sources/PendantModelsTesting/**', '.github/workflows/transcripts-macos.yml']
   workflow_dispatch:
 
 permissions:
@@ -42,9 +45,24 @@ jobs:
           df -k "$volume"
           echo "PENDANT_TRANSCRIPTS_SMALL_VOLUME=$volume" >> "$GITHUB_ENV"
 
+      # A second one for the conversation cache's full-disk tests, so they never share space with the
+      # transcript store's (Swift Testing runs the two suites in parallel).
+      - name: Attach a small volume for the conversation cache
+        run: |
+          image="$RUNNER_TEMP/pendant-cards-volume.dmg"
+          volume="$RUNNER_TEMP/pendant-cards-volume"
+          hdiutil create -size 16m -fs HFS+ -volname PendantCards "$image"
+          mkdir -p "$volume"
+          hdiutil attach -nobrowse -mountpoint "$volume" "$image"
+          df -k "$volume"
+          echo "PENDANT_CONVERSATIONS_SMALL_VOLUME=$volume" >> "$GITHUB_ENV"
+
       - name: Test the package (synthetic data only)
         run: swift test
 
-      - name: Detach the small volume
+      - name: Detach the small volumes
         if: always()
-        run: hdiutil detach "$RUNNER_TEMP/pendant-small-volume" || hdiutil detach -force "$RUNNER_TEMP/pendant-small-volume" || true
+        run: |
+          for volume in "$RUNNER_TEMP/pendant-small-volume" "$RUNNER_TEMP/pendant-cards-volume"; do
+            hdiutil detach "$volume" || hdiutil detach -force "$volume" || true
+          done
