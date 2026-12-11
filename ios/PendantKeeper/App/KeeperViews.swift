@@ -11,27 +11,31 @@ struct SyncTab: View {
             List {
                 if engine.phase == .idle, engine.recoveryNeeded || engine.journalProblem != nil {
                     Section {
-                        Label(engine.journalProblem ?? "The last sync was interrupted. The Pendant may still be sending pages. Stop it before syncing again.",
+                        Label(engine.journalProblem ?? "The last sync was interrupted. Stop it on your Pendant before syncing again.",
                               systemImage: "exclamationmark.triangle.fill")
                             .foregroundStyle(.orange)
                         if engine.journalProblem != nil {
                             Button("Retry") { engine.reloadJournal(); engine.launch() }
                         } else {
                             Button("Stop interrupted sync") { engine.stopInterruptedSync() }
-                            Button("Check on a fresh connection") { engine.checkOnFreshConnection() }
+                            Button("Check connection") { engine.checkOnFreshConnection() }
                         }
                     }
                 }
 
-                Section("Pendant") {
+                Section("Your Pendant") {
                     if let pendant = engine.pendant {
                         LabeledContent(pendant.name, value: "…" + pendant.id.uuidString.suffix(6))
                         PendantStatusRows()
+                        if let auto = engine.automation {
+                            LabeledContent("Storage used", value: AutoSyncScheduler.storageUsedLabel(
+                                fraction: auto.state.storageFraction, observed: auto.state.storageObserved))
+                        }
                     } else {
-                        Text("No Pendant chosen yet.").foregroundStyle(.secondary)
+                        Text("No Pendant connected yet.").foregroundStyle(.secondary)
                     }
                     if engine.phase == .choosing {
-                        if engine.recoveryNeeded { Text("Identify the original recorder").bold() }
+                        if engine.recoveryNeeded { Text("Select the original Pendant").bold() }
                         if engine.candidates.isEmpty {
                             HStack { ProgressView(); Text("Searching…") }
                         }
@@ -45,51 +49,8 @@ struct SyncTab: View {
                             }
                         }
                     } else if engine.phase == .idle, engine.pendant != nil {
-                        Button("Choose a different Pendant") { engine.chooseDifferentPendant() }
+                        Button("Switch Pendant") { engine.chooseDifferentPendant() }
                             .disabled(engine.recoveryNeeded || engine.storagePending || !engine.canSync)
-                    }
-                }
-
-                if let auto = engine.automation {
-                    Section {
-                        Toggle("Automatic sync: \(auto.state.enabled ? "On" : "Off")", isOn: Binding(
-                            get: { auto.state.enabled }, set: { engine.setAutomaticEnabled($0) }))
-                            .disabled(!auto.state.qualified)
-                        if !auto.state.qualified {
-                            Text("Complete a manual sync to turn on automatic sync.").font(.footnote)
-                        }
-                        LabeledContent("Last automatic sync", value: auto.state.lastAutomatic?.formatted() ?? "None yet")
-                        if auto.state.enabled, let missed = auto.state.lastUnreachable {
-                            LabeledContent("Pendant not in range", value: missed.formatted())
-                        }
-                        if auto.state.enabled {
-                            LabeledContent("Next expected", value: engine.automaticExpectation)
-                        }
-                        Toggle("Remind me to reopen Keeper", isOn: Binding(
-                            get: { auto.state.reopenReminderEnabled == true }, set: { auto.setReopenReminderEnabled($0) }))
-                        if auto.state.reopenReminderEnabled == true {
-                            Text("Get a notification after \(AutoSyncScheduler.reopenReminderHours) hours away from Keeper without a confirmed sync.")
-                                .font(.footnote)
-                        }
-                        LabeledContent("Pendant storage used", value: AutoSyncScheduler.storageUsedLabel(
-                            fraction: auto.state.storageFraction, observed: auto.state.storageObserved))
-                        Toggle("Automatic storage freeing", isOn: Binding(
-                            get: { engine.autoFreeAfterSync },
-                            set: { next in
-                                if next { confirmingAutoFree = true } else { engine.setAutoFreeAfterSync(false) }
-                            }
-                        ))
-                        .disabled(!engine.canToggleAutoFreeAfterSync)
-                        .confirmationDialog("Turn on automatic storage freeing?", isPresented: $confirmingAutoFree) {
-                            Button("Turn on automatic freeing", role: .destructive) { engine.setAutoFreeAfterSync(true) }
-                        } message: {
-                            Text("After each complete sync saves recordings to this iPhone, Keeper will automatically free older archived pages on your Pendant, always keeping the newest 64 pages.")
-                        }
-                        Toggle("Daily audio summary", isOn: Binding(get: { auto.state.dailyEnabled },
-                            set: { auto.setDailyEnabled($0, now: Date()) }))
-                            .disabled(!auto.state.qualified)
-                    } footer: {
-                        Text("Keep Keeper installed and leave Limitless closed. If you force-quit Keeper from the app switcher, open it again to resume automatic sync. iOS chooses background wake times.")
                     }
                 }
 
@@ -101,8 +62,8 @@ struct SyncTab: View {
                     if let freeing = engine.backlogFreeingProgress {
                         VStack(alignment: .leading, spacing: 6) {
                             ProgressView(value: Double(min(freeing.freed, max(1, freeing.target))), total: Double(max(1, freeing.target)))
-                            Text("Freeing archived pages: \(freeing.freed.formatted()) of \(freeing.target.formatted())"
-                                 + (freeing.percentFree.map { " (\($0)% free on Pendant)" } ?? ""))
+                            Text("Freeing space: \(freeing.freed.formatted()) of \(freeing.target.formatted()) pages"
+                                 + (freeing.percentFree.map { " (\($0)% free)" } ?? ""))
                                 .font(.caption.monospacedDigit())
                                 .foregroundStyle(.secondary)
                         }
@@ -117,12 +78,12 @@ struct SyncTab: View {
                             } else {
                                 HStack {
                                     ProgressView()
-                                    Text(engine.exportProgress?.stage ?? "Exporting archive…")
+                                    Text(engine.exportProgress?.stage ?? "Saving backup…")
                                         .font(.caption)
                                         .foregroundStyle(.secondary)
                                 }
                             }
-                            Button("Cancel export", role: .destructive) { engine.cancelExport() }
+                            Button("Cancel backup", role: .destructive) { engine.cancelExport() }
                                 .font(.caption)
                         }
                     }
@@ -130,21 +91,22 @@ struct SyncTab: View {
                         Button {
                             engine.syncNow()
                         } label: {
-                            Label("Sync now", systemImage: "arrow.down.circle.fill").font(.headline)
+                            Label("Sync now", systemImage: "arrow.down.circle.fill")
+                                .font(.headline)
                         }
+                        .buttonStyle(.borderedProminent)
                         .disabled(!engine.canSync)
                         if engine.summary.pages > 64 {
                             Button {
                                 confirmingBacklogFree = true
                             } label: {
-                                Label("Free archived pages on Pendant", systemImage: "trash.circle.fill")
+                                Label("Free space on Pendant", systemImage: "trash.circle")
                             }
-                            .buttonStyle(.borderedProminent)
                             .disabled(!engine.canFreeArchivedBacklog)
-                            .confirmationDialog("Free archived pages on Pendant?", isPresented: $confirmingBacklogFree) {
-                                Button("Free archived pages", role: .destructive) { engine.freeArchivedPendantStorage() }
+                            .confirmationDialog("Free space on Pendant?", isPresented: $confirmingBacklogFree) {
+                                Button("Free space on Pendant", role: .destructive) { engine.freeArchivedPendantStorage() }
                             } message: {
-                                Text("Deletes pages on your Pendant that are already saved in this iPhone’s archive, keeping the newest 64 pages on the Pendant. Runs in safe chunks and reconnects automatically if Bluetooth pauses.")
+                                Text("Deletes older recordings from your Pendant that are already saved on this iPhone, while keeping the newest 64 pages on your Pendant.")
                             }
                         }
                     } else if [.choosing, .finding, .connecting, .checkingStatus, .receiving].contains(engine.phase)
@@ -154,52 +116,88 @@ struct SyncTab: View {
                         HStack { ProgressView(); Text("Finishing safely…").foregroundStyle(.secondary) }
                     }
                     if engine.diskFull && engine.phase == .idle {
-                        Button("Retry after freeing space") { engine.retryAfterFreeingSpace() }
+                        Button("Retry after freeing iPhone space") { engine.retryAfterFreeingSpace() }
                     }
                     if engine.ioFaulted && engine.phase == .idle {
                         if engine.recoveringArchive {
-                            HStack { ProgressView(); Text("Recovering archive…").foregroundStyle(.secondary) }
+                            HStack { ProgressView(); Text("Recovering library…").foregroundStyle(.secondary) }
                         } else {
-                            Button("Recover archive") { engine.retryAfterIOFault() }
+                            Button("Recover library") { engine.retryAfterIOFault() }
                         }
                     }
                     if let problem = engine.libraryProblem, problem != engine.syncStatusMessage {
                         Text(problem).foregroundStyle(.red)
                     }
                     if (engine.libraryProblem != nil || engine.archivePausedUnlocked), engine.phase == .idle {
-                        Button("Retry opening archive") { engine.retryArchivePreparation() }
+                        Button("Retry opening library") { engine.retryArchivePreparation() }
                     }
                 }
 
-                if !engine.outstanding.isEmpty {
-                    Section("Outstanding pages from saved windows") {
-                        ForEach(engine.outstanding) { saved in
-                            Text("Recorder …\(saved.peripheral.uuidString.suffix(6)), session \(saved.window.session): "
-                                 + saved.gaps.map(\.label).joined(separator: ", "))
-                        }
-                    }
-                }
                 if let last = engine.lastOutcome {
                     Section("Last sync") {
                         LabeledContent("Finished", value: last.finished.formatted(date: .abbreviated, time: .shortened))
-                        LabeledContent("Result", value: last.result.label)
-                        if let window = last.window {
-                            LabeledContent("Pendant pages", value: "\(window.oldest)–\(window.newest)")
-                        }
+                        LabeledContent("Status", value: last.result.label)
                         if last.result != .interrupted {
-                            LabeledContent("New pages", value: last.newPages.formatted())
-                            LabeledContent("Already archived", value: last.replayed.formatted())
-                            if last.missing > 0 { LabeledContent("Still to download", value: last.missing.formatted()) }
-                            if last.conflicts > 0 { LabeledContent("Kept for review", value: last.conflicts.formatted()) }
-                            if last.unverified > 0 { LabeledContent("Unverified", value: last.unverified.formatted()) }
+                            LabeledContent("New", value: "\(last.newPages.formatted()) pages")
+                            LabeledContent("Already saved", value: "\(last.replayed.formatted()) pages")
+                            if last.missing > 0 {
+                                LabeledContent("Remaining", value: "\(last.missing.formatted()) pages")
+                            }
+                            let skipped = last.conflicts + last.unverified
+                            if skipped > 0 {
+                                LabeledContent("Skipped", value: "\(skipped.formatted()) pages")
+                            }
                         }
-                        if !last.note.isEmpty { Text(last.note).font(.footnote).foregroundStyle(.secondary) }
+                        if !last.note.isEmpty {
+                            Text(last.note).font(.footnote).foregroundStyle(.secondary)
+                        }
                     }
                 }
 
-                Section {
-                    Text("Sync copies recordings to this iPhone. Archive shows whether storage freeing is enabled.")
-                        .font(.footnote).foregroundStyle(.secondary)
+                if let auto = engine.automation {
+                    Section {
+                        Toggle("Automatic sync", isOn: Binding(
+                            get: { auto.state.enabled }, set: { engine.setAutomaticEnabled($0) }))
+                            .disabled(!auto.state.qualified)
+                        if !auto.state.qualified {
+                            Text("Complete one manual sync to turn on automatic sync.")
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
+                        }
+                        if auto.state.enabled {
+                            LabeledContent("Last auto-sync", value: auto.state.lastAutomatic?.formatted(date: .abbreviated, time: .shortened) ?? "None yet")
+                            if let missed = auto.state.lastUnreachable {
+                                LabeledContent("Not in range", value: missed.formatted(date: .abbreviated, time: .shortened))
+                            }
+                            LabeledContent("Next check", value: engine.automaticExpectation)
+                        }
+                        Toggle("Auto-free Pendant space", isOn: Binding(
+                            get: { engine.autoFreeAfterSync },
+                            set: { next in
+                                if next { confirmingAutoFree = true } else { engine.setAutoFreeAfterSync(false) }
+                            }
+                        ))
+                        .disabled(!engine.canToggleAutoFreeAfterSync)
+                        .confirmationDialog("Turn on auto-free?", isPresented: $confirmingAutoFree) {
+                            Button("Turn on auto-free", role: .destructive) { engine.setAutoFreeAfterSync(true) }
+                        } message: {
+                            Text("After each complete sync saves recordings to this iPhone, Keeper will automatically clear older saved pages from your Pendant, keeping the newest 64 pages.")
+                        }
+                        Toggle("Reopen reminder", isOn: Binding(
+                            get: { auto.state.reopenReminderEnabled == true }, set: { auto.setReopenReminderEnabled($0) }))
+                        if auto.state.reopenReminderEnabled == true {
+                            Text("Reminds you if Keeper hasn’t synced in \(AutoSyncScheduler.reopenReminderHours) hours.")
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
+                        }
+                        Toggle("Daily audio summary", isOn: Binding(get: { auto.state.dailyEnabled },
+                            set: { auto.setDailyEnabled($0, now: Date()) }))
+                            .disabled(!auto.state.qualified)
+                    } header: {
+                        Text("Automatic sync")
+                    } footer: {
+                        Text("Leave the Limitless app closed so Keeper can sync in the background. If you swipe Keeper closed, reopen it to resume background sync.")
+                    }
                 }
             }
             .navigationTitle(KeeperAppName.display)
@@ -262,9 +260,8 @@ private struct ProgressRows: View {
             }
             .font(.caption.monospacedDigit())
             .foregroundStyle(.secondary)
-            Text("\(progress.newPages.formatted()) new · \(progress.replayed.formatted()) already archived"
-                 + (progress.conflicts > 0 ? " · \(progress.conflicts) kept for review" : "")
-                 + (progress.unverified > 0 ? " · \(progress.unverified) unverified" : ""))
+            Text("\(progress.newPages.formatted()) new · \(progress.replayed.formatted()) already saved"
+                 + (progress.conflicts + progress.unverified > 0 ? " · \((progress.conflicts + progress.unverified).formatted()) skipped" : ""))
                 .font(.caption)
                 .foregroundStyle(.secondary)
         }
@@ -277,36 +274,47 @@ struct ArchiveTab: View {
     @Environment(KeeperAutomation.self) private var automation
     @AppStorage("keeper.transcription.minimumDurationSeconds") private var minTranscriptionSeconds: Double = 3
 
+    private var skippedFileCount: Int {
+        engine.summary.unverifiedFiles + engine.summary.conflictFiles +
+            engine.summary.quarantinedFiles + engine.summary.recoveredPendingFiles
+    }
+
     var body: some View {
         NavigationStack {
             List {
-                Section("On this iPhone") {
-                    LabeledContent("Pages archived", value: engine.summary.pages.formatted())
-                    LabeledContent("Days covered", value: engine.summary.days.count.formatted())
-                    LabeledContent("Hours (approx.)", value: String(format: "%.1f", Double(engine.summary.pages) * 1.4 / 3600))
-                    LabeledContent("Archive", value: engine.libraryProblem == nil
-                                   ? engine.archiveSetupMessage ?? engine.summary.state : "Unavailable")
+                Section("Your library") {
+                    LabeledContent("Audio saved", value: String(format: "%.1f hrs", Double(engine.summary.pages) * 1.4 / 3600))
+                    if !engine.summary.days.isEmpty {
+                        NavigationLink {
+                            ArchiveDaysView(days: engine.summary.days)
+                        } label: {
+                            LabeledContent("Days recorded", value: engine.summary.days.count.formatted())
+                        }
+                    } else {
+                        LabeledContent("Days recorded", value: "0")
+                    }
+                    LabeledContent("Saved pages", value: engine.summary.pages.formatted())
+                    if engine.libraryProblem != nil || !engine.archiveReady {
+                        LabeledContent("Library status", value: engine.libraryProblem == nil
+                                       ? (engine.archiveSetupMessage ?? engine.summary.state) : "Unavailable")
+                    }
                     if engine.ioFaulted && engine.phase == .idle {
                         if engine.recoveringArchive {
-                            HStack { ProgressView(); Text("Recovering archive…").foregroundStyle(.secondary) }
+                            HStack { ProgressView(); Text("Recovering library…").foregroundStyle(.secondary) }
                         } else {
-                            Button("Recover archive") { engine.retryAfterIOFault() }
+                            Button("Recover library") { engine.retryAfterIOFault() }
                         }
                         if let detail = engine.lastFaultDetail {
                             Text(detail).font(.caption2).foregroundStyle(.secondary)
                         }
                     } else if engine.archivePausedUnlocked && engine.phase == .idle {
-                        Button("Retry opening archive") { engine.retryArchivePreparation() }
+                        Button("Retry opening library") { engine.retryArchivePreparation() }
                         if let detail = engine.lastFaultDetail {
                             Text(detail).font(.caption2).foregroundStyle(.secondary)
                         }
                     }
                 }
-                if let storage = engine.storage {
-                    StorageOffloadSection(storage: storage, revision: engine.storageRevision) {
-                        engine.exportArchive(documents: .documentsDirectory, complete: true)
-                    }
-                }
+
                 StorageFreeingSettings(autoFreeAfterSync: engine.autoFreeAfterSync,
                                        canToggleAutoFree: engine.canToggleAutoFreeAfterSync,
                                        hasPassedTrial: engine.storageTrialPassed, pending: engine.storagePending,
@@ -323,35 +331,28 @@ struct ArchiveTab: View {
                                        startTrial: engine.startStorageTrial,
                                        startBacklogFree: engine.freeArchivedPendantStorage,
                                        stopBacklogFree: engine.cancel)
+
+                if let storage = engine.storage {
+                    StorageOffloadSection(storage: storage, revision: engine.storageRevision) {
+                        engine.exportArchive(documents: .documentsDirectory, complete: true)
+                    }
+                }
+
                 if engine.summary.hasEvidence {
-                    Section("Needs review") {
-                        if engine.summary.conflictFiles > 0 {
-                            LabeledContent("Differing replays", value: engine.summary.conflictFiles.formatted())
-                        }
-                        if engine.summary.unverifiedFiles > 0 {
-                            LabeledContent("Unverified pages", value: engine.summary.unverifiedFiles.formatted())
-                        }
-                        if engine.summary.quarantinedFiles > 0 {
-                            LabeledContent("Quarantined", value: engine.summary.quarantinedFiles.formatted())
-                        }
-                        if engine.summary.recoveredPendingFiles > 0 {
-                            LabeledContent("Interrupted writes", value: engine.summary.recoveredPendingFiles.formatted())
-                        }
-                        NavigationLink("Inspect & manage review files") {
+                    Section {
+                        NavigationLink {
                             EvidenceReviewView()
+                        } label: {
+                            LabeledContent("Review skipped files", value: skippedFileCount.formatted())
                         }
-                        Text("Exports include interrupted writes under recovery/pending/ and review pages under evidence/.")
-                            .font(.footnote).foregroundStyle(.secondary)
+                    } header: {
+                        Text("Skipped files")
+                    } footer: {
+                        Text("Unreadable or extra packets saved during earlier syncs. Your saved recordings are unaffected.")
                     }
                 }
-                if !engine.summary.days.isEmpty {
-                    Section("Days") {
-                        ForEach(engine.summary.days.reversed()) { day in
-                            LabeledContent(day.day, value: "\(day.pages.formatted()) pages")
-                        }
-                    }
-                }
-                Section("Automatic transcription") {
+
+                Section("Transcription") {
                     if let store = automation.media?.transcripts {
                         AutoTranscriptionStatusView(store: store)
                     }
@@ -375,8 +376,10 @@ struct ArchiveTab: View {
                         ProgressView(engine.archiveSetupMessage ?? "Opening transcript library")
                     }
                 }
+
                 KeeperSpeechLanguageSection()
-                Section("Export") {
+
+                Section {
                     if engine.exporting {
                         VStack(alignment: .leading, spacing: 6) {
                             if let exp = engine.exportProgress, exp.total > 0 {
@@ -387,12 +390,12 @@ struct ArchiveTab: View {
                             } else {
                                 HStack {
                                     ProgressView()
-                                    Text(engine.exportProgress?.stage ?? "Exporting archive…")
+                                    Text(engine.exportProgress?.stage ?? "Saving backup…")
                                         .foregroundStyle(.secondary)
                                 }
                             }
                         }
-                        Button("Cancel export", role: .destructive) { engine.cancelExport() }
+                        Button("Cancel backup", role: .destructive) { engine.cancelExport() }
                     } else {
                         Button(exportLabel) {
                             engine.exportArchive(documents: .documentsDirectory)
@@ -405,9 +408,12 @@ struct ArchiveTab: View {
                             .font(.footnote)
                             .foregroundStyle(message.hasPrefix("Export failed") ? Color.red : Color.secondary)
                     }
-                    Text("Copies local pages, the ledger and manifests to Files › On My iPhone › \(KeeperAppName.display) › Exports. The manifest lists originals held in iCloud Drive.")
-                        .font(.footnote).foregroundStyle(.secondary)
+                } header: {
+                    Text("Backup & Export")
+                } footer: {
+                    Text("Saves a full copy of your recordings to Files › On My iPhone › \(KeeperAppName.display) › Exports.")
                 }
+
                 Section {
                     NavigationLink("AI settings") { AISettingsDestination() }
                     NavigationLink("Diagnostics") { DiagnosticsView() }
@@ -422,7 +428,31 @@ struct ArchiveTab: View {
 
     private var exportLabel: String {
         if engine.summary.hasOnlyReceipts { return "Export receipt report" }
-        return engine.summary.pages == 0 && engine.summary.hasEvidence ? "Export evidence only" : "Export archive"
+        return engine.summary.pages == 0 && engine.summary.hasEvidence ? "Export skipped files" : "Save backup to Files"
+    }
+}
+
+private struct ArchiveDaysView: View {
+    let days: [ArchiveSummary.Day]
+
+    var body: some View {
+        List {
+            ForEach(days.reversed()) { day in
+                LabeledContent(day.day, value: durationLabel(pages: day.pages))
+            }
+        }
+        .navigationTitle("Days recorded")
+    }
+
+    private func durationLabel(pages: Int) -> String {
+        let minutes = Int((Double(pages) * 1.4 / 60).rounded())
+        if minutes >= 60 {
+            return String(format: "%.1f hrs", Double(pages) * 1.4 / 3600)
+        }
+        if minutes >= 1 {
+            return "\(minutes) min"
+        }
+        return "\(pages.formatted()) pages"
     }
 }
 
@@ -430,8 +460,8 @@ extension SyncOutcome.Result {
     var label: String {
         switch self {
         case .complete: "Complete"
-        case .incomplete: "Partial — sync again to continue"
-        case .interrupted: "Interrupted, then stopped safely"
+        case .incomplete: "Incomplete — tap Sync now to finish"
+        case .interrupted: "Stopped safely"
         }
     }
 }
@@ -450,9 +480,36 @@ private struct EvidenceReviewView: View {
 
     var body: some View {
         List {
-            Section("Summary") {
-                LabeledContent("Unverified pages", value: (review?.unverifiedCount ?? engine.summary.unverifiedFiles).formatted())
-                LabeledContent("Differing replays", value: (review?.conflictCount ?? engine.summary.conflictFiles).formatted())
+            Section {
+                if engine.clearingReviewEvidence {
+                    HStack {
+                        ProgressView()
+                        Text("Clearing skipped files…")
+                            .foregroundStyle(.secondary)
+                    }
+                } else {
+                    Button("Clear skipped files", role: .destructive) { confirmingClear = true }
+                        .disabled(!engine.canClearReviewEvidence)
+                        .confirmationDialog("Clear skipped files from this iPhone?", isPresented: $confirmingClear) {
+                            Button("Clear skipped files", role: .destructive) {
+                                engine.clearReviewEvidence()
+                            }
+                        } message: {
+                            Text("Removes unreadable and extra packets from earlier syncs. Your saved recordings are not touched.")
+                        }
+                }
+                if let message = engine.reviewEvidenceMessage {
+                    Text(message)
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+            } footer: {
+                Text("Clearing these files is safe — your verified recordings stay untouched.")
+            }
+
+            Section("Counts") {
+                LabeledContent("Unverified packets", value: (review?.unverifiedCount ?? engine.summary.unverifiedFiles).formatted())
+                LabeledContent("Differing copies", value: (review?.conflictCount ?? engine.summary.conflictFiles).formatted())
                 LabeledContent("Quarantined", value: (review?.quarantineCount ?? engine.summary.quarantinedFiles).formatted())
                 LabeledContent("Interrupted writes", value: (review?.pendingCount ?? engine.summary.recoveredPendingFiles).formatted())
             }
@@ -471,7 +528,7 @@ private struct EvidenceReviewView: View {
                         }
                     }
                 } header: {
-                    Text("Why unverified pages failed (\(review.sampledUnverified) of \(review.unverifiedCount) sampled)")
+                    Text("Technical details (\(review.sampledUnverified) of \(review.unverifiedCount) sampled)")
                 } footer: {
                     Text("Structure only (protobuf field numbers and wire types). No audio bytes or transcripts.")
                 }
@@ -479,41 +536,13 @@ private struct EvidenceReviewView: View {
                 Section {
                     HStack {
                         ProgressView()
-                        Text("Inspecting review files…")
+                        Text("Checking skipped files…")
                             .foregroundStyle(.secondary)
                     }
                 }
-            }
-
-            Section {
-                if engine.clearingReviewEvidence {
-                    HStack {
-                        ProgressView()
-                        Text("Clearing review files…")
-                            .foregroundStyle(.secondary)
-                    }
-                } else {
-                    Button("Clear review files", role: .destructive) { confirmingClear = true }
-                        .disabled(!engine.canClearReviewEvidence)
-                        .confirmationDialog("Clear review files from this iPhone?", isPresented: $confirmingClear) {
-                            Button("Clear review files", role: .destructive) {
-                                engine.clearReviewEvidence()
-                            }
-                        } message: {
-                            Text("Removes files from unverified, conflicts, and quarantine on this iPhone. Your verified archived recordings are untouched, and cloud offload will no longer be blocked by these review files.")
-                        }
-                }
-                if let message = engine.reviewEvidenceMessage {
-                    Text(message)
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                }
-                Text("Archive exports already include these files under evidence/. Copy a diagnostic report from Archive › Diagnostics if you want to share the structural breakdown above.")
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
             }
         }
-        .navigationTitle("Needs review")
+        .navigationTitle("Skipped files")
         .task(id: engine.storageRevision) {
             review = await engine.inspectReviewEvidence()
         }

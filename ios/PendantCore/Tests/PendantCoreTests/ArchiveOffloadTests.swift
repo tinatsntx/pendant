@@ -200,4 +200,30 @@ final class ArchiveOffloadTests: XCTestCase {
         let diagEmpty = FlashPage.diagnoseFailure(storageBuffer: buf)
         XCTAssertTrue(diagEmpty.hasPrefix("emptyAudioRecordNoPacket"), diagEmpty)
     }
+
+    func testFlashPageErasedHeaderRecognizesHeaderOnlyAndRejectsPayloads() throws {
+        // Observed real Pendant erased-slot shapes: [1,2,3,4,5,7], [1,4,5,7], and [1,5,7] without field 6.
+        let withSession = Data([0x08, 0x01, 0x10, 0x03, 0x18, 0x01, 0x20, 0x01, 0x28, 0x2a, 0x38, 0x01])
+        let h1 = try XCTUnwrap(FlashPage.erasedHeader(storageBuffer: withSession))
+        XCTAssertEqual(h1.index, 42)
+        XCTAssertEqual(h1.session, 3)
+
+        let omittedSession = Data([0x08, 0x01, 0x20, 0x01, 0x28, 0x2b, 0x38, 0x02])
+        let h2 = try XCTUnwrap(FlashPage.erasedHeader(storageBuffer: omittedSession))
+        XCTAssertEqual(h2.index, 43)
+        XCTAssertNil(h2.session)
+
+        let minimalHeader = Data([0x08, 0x01, 0x28, 0x2c, 0x38, 0x01])
+        let h3 = try XCTUnwrap(FlashPage.erasedHeader(storageBuffer: minimalHeader))
+        XCTAssertEqual(h3.index, 44)
+        XCTAssertNil(h3.session)
+
+        // Rejects empty data, truncated varints, envelopes carrying field 6 (even empty/corrupt), unknown fields, and missing index.
+        XCTAssertNil(FlashPage.erasedHeader(storageBuffer: Data()))
+        XCTAssertNil(FlashPage.erasedHeader(storageBuffer: Data([0x28, 0x80])))
+        XCTAssertNil(FlashPage.erasedHeader(storageBuffer: Data([0x10, 0x03, 0x28, 0x2a, 0x32, 0x00])))
+        XCTAssertNil(FlashPage.erasedHeader(storageBuffer: Data([0x10, 0x03, 0x28, 0x2a, 0x32, 0x02, 0x08, 0x01])))
+        XCTAssertNil(FlashPage.erasedHeader(storageBuffer: Data([0x10, 0x03, 0x28, 0x2a, 0x48, 0x01]))) // field 9 unknown
+        XCTAssertNil(FlashPage.erasedHeader(storageBuffer: Data([0x08, 0x01, 0x10, 0x03, 0x38, 0x01]))) // missing field 5
+    }
 }
