@@ -155,6 +155,27 @@ func tableNames(_ support: URL) throws -> Set<String> {
     #expect(try await store.todo("m1") == TodoSeed.manual)
 }
 
+/// Codex review (PR #62, P2, r4893885483): one chunk lists two suggestions with the same key from two recordings ("I
+/// need to call tomorrow" said in each). Pulling the chunk again, as after a busy model, keeps both with their IDs: an
+/// earlier ID is reused only for a candidate from the same passage, and only once.
+@Test func aChunkWithTwoSuggestionsOfOneKeyIsPulledAgainWithTheirIDs() async throws {
+    let store = AssistantStore(support: try storeTemporaryDirectory(), now: { storeDate(0) })
+    let said = "I need to call tomorrow"
+    let one = TodoCandidate(text: said, due: nil, sources: [TodoSeed.source(TodoSeed.recording1, 7, said)])
+    let two = TodoCandidate(text: said, due: nil, sources: [TodoSeed.source(TodoSeed.recording2, 7, said)])
+    let first = try await store.storeTodoChunk(TodoSeed.chunk("chunk-9", [one, two], made: 600), makeID: TodoSeed.ids(["c1", "c2"]),
+                                               stillCurrent: { true })
+    #expect(first == 2)
+    let again = try? await store.storeTodoChunk(TodoSeed.chunk("chunk-9", [one, two], made: 700), makeID: TodoSeed.ids(["c3", "c4"]),
+                                                stillCurrent: { true })
+    #expect(again == 2)
+    let todos = try await store.todos()
+    #expect(todos.count == 2)
+    #expect(todos.first { $0.sources.first?.recordingID == TodoSeed.recording1 }?.id == "c1")
+    #expect(todos.first { $0.sources.first?.recordingID == TodoSeed.recording2 }?.id == "c2")
+    #expect(todos.allSatisfy { $0.updated == storeDate(700) })
+}
+
 @Test func anEditedSuggestionIsNeverOverwrittenOrListedAgain() async throws {
     let store = try await todoStore(try storeTemporaryDirectory())
     try await store.editTodoText("s1", to: "Buy the red kite instead", at: storeDate(600))

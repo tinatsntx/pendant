@@ -529,6 +529,29 @@ func noDueDateUnlessOneIsStated(_ sentence: String) {
     #expect(try due("Antes solía llamar a Alice el lunes. Tengo que llamar a Alice el viernes.", quote: "llamar a Alice") == friday)
 }
 
+/// Codex review (PR #62, P2, r4893885474): a shared recipient and day ("call Alice tomorrow", "email Alice
+/// tomorrow"), or a shared recipient and particle ("call Alice back", "email Alice back"), make no shared quote mark, so
+/// the two actions are two items. A true duplicate still is one.
+@Test func aSharedRecipientAndDayAreNotOneItem() {
+    let passage = todoPassage(20, "Call Alice tomorrow and email Alice tomorrow. Call Alice back, email Alice back. "
+                                  + "Llamar a Ana mañana y escribir a Ana mañana. I need to call Alice tomorrow.")
+    func candidate(_ text: String) -> TodoCandidate {
+        TodoCandidate(text: text, due: nil, sources: [passage.source(quote: text.lowercased())])
+    }
+    func dismissed(_ text: String) -> Todo {
+        let item = candidate(text)
+        return Todo(id: "d", text: item.text, state: .dismissed, origin: .extracted, day: "2026-12-02", created: todoDate(),
+                    updated: todoDate(), dedupeKey: item.dedupeKey, quoteMarks: item.quoteMarks, sources: item.sources)
+    }
+    for (one, other) in [("Call Alice tomorrow", "Email Alice tomorrow"), ("Call Alice back", "Email Alice back"),
+                         ("Llamar a Ana mañana", "Escribir a Ana mañana")] {
+        #expect(TodoExtraction.merge([candidate(one), candidate(other)]).count == 2, "\(one) / \(other)")
+        #expect(!TodoDedupe.suppresses(dismissed(one), candidate(other)), "\(one) / \(other)")
+    }
+    #expect(TodoExtraction.merge([candidate("I need to call Alice tomorrow"), candidate("Call Alice tomorrow")]).count == 1)
+    #expect(TodoDedupe.suppresses(dismissed("I need to call Alice tomorrow"), candidate("Call Alice tomorrow")))
+}
+
 /// Codex review (PR #62, P2, r4892750373): a quote said twice in a long passage takes its due date from the piece that
 /// was sent, never from an earlier piece; within one piece, from the sentence that frames an action. The extractive
 /// engine's due date is its own sentence's, even when the quote, clipped, also opens an earlier sentence.
