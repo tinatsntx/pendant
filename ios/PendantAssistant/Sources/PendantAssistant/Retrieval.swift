@@ -498,10 +498,12 @@ public struct PassageRetriever: Sendable {
             }
         }
 
-        // The person's mentions, read whole, so the person scope is applied to every page of matches.
+        // The person's mentions, read whole, so the person scope is applied to every page of matches. On
+        // every day: a mention just before the date scope still qualifies an in-scope match beside it in
+        // the same recording (one running past midnight). Only matches in the scope are returned.
         var mentions: [IndexedMention] = []
         if let person {
-            let read = try await index.mentions(of: person, days: days, limit: Self.mentionLimit)
+            let read = try await index.mentions(of: person, days: nil, limit: Self.mentionLimit)
             complete = complete && read.complete
             mentions = read.mentions.filter { !$0.passages.isEmpty }
             if read.mentions.count >= Self.mentionLimit {
@@ -522,8 +524,10 @@ public struct PassageRetriever: Sendable {
         if person != nil && mentions.isEmpty {
             // Nobody by that name: no match can be near a mention.
         } else if terms.isEmpty {
-            // No question words: the mentions themselves, best first.
-            await take(mentions.flatMap { mention in mention.passages.map { Hit(passage: $0, mention: mention.passages) } })
+            // No question words: the mentions themselves, best first, those in the date scope.
+            await take(mentions.flatMap { mention in
+                mention.passages.filter { days?.contains($0.day) ?? true }.map { Hit(passage: $0, mention: mention.passages) }
+            })
         } else {
             // The question's own words first, then filling from the earlier questions' too.
             var passes: [[String]] = []
