@@ -138,6 +138,12 @@ public enum TodoExtraction {
                     used += scalar.utf8.count
                     rest = word.unicodeScalars.index(after: index)
                 }
+                if head.isEmpty {
+                    // A scalar wider than the whole budget (a 4-byte emoji with a budget under 4): it goes alone,
+                    // over the budget, so the loop always moves on (Gemini review G6).
+                    head.unicodeScalars.append(word.unicodeScalars[rest])
+                    rest = word.unicodeScalars.index(after: rest)
+                }
                 pieces.append(head)
                 word = Substring(word.unicodeScalars[rest...])
             }
@@ -280,12 +286,42 @@ public enum TodoExtraction {
         return candidate(text: text, quote: quote, in: passage.text, passage: passage, timeZone: timeZone)
     }
 
-    /// The sentence of `text` holding `quote`, or the whole text when no one sentence does.
+    /// The sentence of `text` holding `quote`, or the whole text when none does. A period ends a sentence only
+    /// at the end of the text or before white space and a character that is not lower case, so "p.m.", "a.m.",
+    /// "3.5" and "9 p.m. tomorrow" stay whole (Gemini review G3); "!", "?", "。", "！", "？" and a line break always end
+    /// one. A quote with a period of its own that does cut ("Dr. Lee") spans the pieces it cuts, so the sentence is
+    /// the shortest run of consecutive pieces holding the whole quote, the first when two are as short: a day named
+    /// in the next sentence is never its due date (review round 1, C6).
     static func sentence(of quote: String, in text: String) -> String {
-        for part in text.split(whereSeparator: { ".!?。！？\n".contains($0) }) where AskCitations.contains(String(part), quote: quote) {
-            return String(part)
+        func ends(at index: String.Index) -> Bool {
+            let character = text[index]
+            if "!?。！？\n".contains(character) { return true }
+            guard character == "." else { return false }
+            var after = text.index(after: index)
+            if after == text.endIndex { return true }
+            guard text[after].isWhitespace else { return false }
+            while after < text.endIndex, text[after].isWhitespace { after = text.index(after: after) }
+            return after == text.endIndex || !text[after].isLowercase
         }
-        return text
+        var pieces: [Range<String.Index>] = []
+        var start = text.startIndex
+        for index in text.indices where ends(at: index) {
+            if start < index { pieces.append(start..<index) }
+            start = text.index(after: index)
+        }
+        if start < text.endIndex { pieces.append(start..<text.endIndex) }
+        var best: (range: Range<String.Index>, span: Int)?
+        for first in pieces.indices {
+            for last in first..<pieces.count {
+                if let best, last - first >= best.span { break }
+                let range = pieces[first].lowerBound..<pieces[last].upperBound
+                if AskCitations.contains(String(text[range]), quote: quote) {
+                    best = (range, last - first)
+                    break
+                }
+            }
+        }
+        return best.map { String(text[$0.range]) } ?? text
     }
 
     /// One line: runs of white space made single spaces.
@@ -307,8 +343,9 @@ public enum TodoExtraction {
     public static func merge(_ candidates: [TodoCandidate]) -> [TodoCandidate] {
         var kept: [TodoCandidate] = []
         for candidate in candidates {
-            if let index = kept.firstIndex(where: { TodoDedupe.sameItem(key: $0.dedupeKey, sources: $0.sources,
-                                                                            as: candidate.dedupeKey, sources: candidate.sources) }) {
+            if let index = kept.firstIndex(where: { TodoDedupe.sameItem(key: $0.dedupeKey, marks: $0.quoteMarks, sources: $0.sources,
+                                                                            as: candidate.dedupeKey, marks: candidate.quoteMarks,
+                                                                            sources: candidate.sources) }) {
                 for source in candidate.sources where !kept[index].sources.contains(where: {
                     $0.recordingID == source.recordingID && $0.ordinal == source.ordinal
                 }) {
@@ -328,13 +365,21 @@ public enum TodoExtraction {
 /// A to-do's key is its text's content words: folded as the passage index folds words (no case, accents or
 /// punctuation), without the stop words of its language, each once, sorted. "Call the landlord by Friday"
 /// and "call landlord, by friday!" share a key. The key of a pulled to-do is fixed when it is first stored and
-/// kept when the owner edits it.
+/// kept when the owner edits it. Its quote marks (`quoteMarks`) are fixed with it: each pair of words its
+/// quotes say one after the other, as a short digest, so a deleted to-do keeps them with no quote.
 ///
 /// A candidate is the same item as a stored to-do when their keys are equal, or when they share a source
-/// passage (the same recording, with passage times that overlap within `overlapSlack`) and at least half of
-/// their key words are shared. The second rule is what keeps a dismissed item from coming back after a
-/// re-transcription that moved its passage's times or changed a word, or a model that words it a little
-/// differently.
+/// passage (the same recording, with passage times that overlap within `overlapSlack`) and either
+/// - at least half of their key words are shared, or one key holds every word of the other (of two words at
+///   least): a re-transcription that moved the passage's times or changed a word, the model's short
+///   instruction ("Call the plumber") against the extractive engine's whole sentence ("I need to call the
+///   plumber tomorrow about the leak"); or
+/// - their quotes say the same words: at least half of the shorter quote's word pairs (one at least) are in the
+///   other's, as when the model words an item anew ("Phone the plumber") from the words it was said in.
+///
+/// So an item the owner decided never comes back from its passage, whichever engine pulls it again and however
+/// it is worded (review round 1, C2), while another item said in the same passage, in other words, is still
+/// listed.
 public enum TodoDedupe {
     /// Passage times this close still overlap: a re-transcription can move a passage's edges.
     public static let overlapSlack: TimeInterval = 2
@@ -348,12 +393,39 @@ public enum TodoDedupe {
         return (content.isEmpty ? Set(words) : content).sorted().joined(separator: " ")
     }
 
-    public static func sameItem(key: String, sources: [TodoSource], as otherKey: String, sources otherSources: [TodoSource]) -> Bool {
+    /// The marks of `quotes`: each pair of words said one after the other, folded as the key's words are, as a
+    /// 64-bit FNV-1a digest in hex, each once, sorted, space-separated. Empty when no quote has two words.
+    public static func quoteMarks(_ quotes: [String]) -> String {
+        var marks: Set<String> = []
+        for quote in quotes {
+            let words = QueryTerms.words(quote)
+            guard words.count > 1 else { continue }
+            for index in 1..<words.count { marks.insert(digest(words[index - 1] + " " + words[index])) }
+        }
+        return marks.sorted().joined(separator: " ")
+    }
+
+    static func digest(_ text: String) -> String {
+        var hash: UInt64 = 0xcbf2_9ce4_8422_2325
+        for byte in text.utf8 {
+            hash ^= UInt64(byte)
+            hash = hash &* 0x0000_0100_0000_01b3
+        }
+        return String(hash, radix: 16)
+    }
+
+    public static func sameItem(key: String, marks: String = "", sources: [TodoSource],
+                                as otherKey: String, marks otherMarks: String = "", sources otherSources: [TodoSource]) -> Bool {
         if !key.isEmpty, key == otherKey { return true }
         guard sources.contains(where: { one in otherSources.contains { overlaps(one, $0) } }) else { return false }
         let words = Set(key.split(separator: " ")), others = Set(otherKey.split(separator: " "))
-        guard !words.isEmpty, !others.isEmpty else { return false }
-        return Double(words.intersection(others).count) / Double(words.union(others).count) >= sharedWords
+        if !words.isEmpty, !others.isEmpty {
+            if Double(words.intersection(others).count) / Double(words.union(others).count) >= sharedWords { return true }
+            if min(words.count, others.count) >= 2, words.isSubset(of: others) || others.isSubset(of: words) { return true }
+        }
+        let pairs = Set(marks.split(separator: " ")), otherPairs = Set(otherMarks.split(separator: " "))
+        guard !pairs.isEmpty, !otherPairs.isEmpty else { return false }
+        return pairs.intersection(otherPairs).count >= max(1, (min(pairs.count, otherPairs.count) + 1) / 2)
     }
 
     static func overlaps(_ one: TodoSource, _ other: TodoSource) -> Bool {
@@ -364,6 +436,7 @@ public enum TodoDedupe {
     /// Whether the store should leave `candidate` out: the same item as a to-do the owner decided (accepted,
     /// dismissed, done, edited or deleted) or one already listed.
     public static func suppresses(_ todo: Todo, _ candidate: TodoCandidate) -> Bool {
-        sameItem(key: todo.dedupeKey ?? key(todo.text), sources: todo.sources, as: candidate.dedupeKey, sources: candidate.sources)
+        sameItem(key: todo.dedupeKey ?? key(todo.text), marks: todo.quoteMarks ?? quoteMarks(todo.sources.map(\.quote)),
+                 sources: todo.sources, as: candidate.dedupeKey, marks: candidate.quoteMarks, sources: candidate.sources)
     }
 }

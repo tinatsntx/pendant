@@ -11,10 +11,11 @@ import PendantModels
 // - `todo_lists`: Keeper's own list (`TodoList.defaultID`, made by the migration) and the owner's.
 // - `todos`: one row per to-do: its list, text, state, due day and time, origin, the day it was said or made,
 //   when it was made and changed, the chunk fingerprint it was pulled from, the model and prompt version, the
-//   edited flag and the dedupe key.
+//   edited flag, the dedupe key and the quote marks (`TodoDedupe.quoteMarks`).
 // - `todo_sources`: a pulled to-do's passages: recording ID, ordinal, start and end offsets, the passage's
 //   time, the quote, the passage hash, the recording revision and the transcript version.
-// - `todo_chunks`: per day, each chunk of its allowed passages already pulled, with the writer.
+// - `todo_chunks`: per day, each chunk of its allowed passages already pulled, with the writer and the chunks it
+//   leans on: those whose undecided suggestion left one of its candidates out as already listed.
 // - `todo_days`: per day pulled whole, the fingerprint of its allowed passages and the writer.
 
 extension AssistantStore: TodoStore {
@@ -46,7 +47,8 @@ extension AssistantStore: TodoStore {
                 model_id TEXT,
                 prompt_version TEXT,
                 edited INTEGER NOT NULL DEFAULT 0,
-                dedupe_key TEXT
+                dedupe_key TEXT,
+                quote_marks TEXT
             )
             """)
         try db.execute("CREATE INDEX todos_by_day ON todos (day, source_fingerprint)")
@@ -74,6 +76,7 @@ extension AssistantStore: TodoStore {
                 chunk TEXT NOT NULL,
                 writer TEXT NOT NULL,
                 updated REAL NOT NULL,
+                leans_on TEXT NOT NULL DEFAULT '',
                 PRIMARY KEY (day, chunk)
             )
             """)
@@ -142,7 +145,7 @@ extension AssistantStore: TodoStore {
         var todos: [Todo] = []
         try db.query("""
             SELECT id, list_id, text, state, due_day, due_time, origin, day, created, updated, source_fingerprint, model_id,
-                   prompt_version, edited, dedupe_key
+                   prompt_version, edited, dedupe_key, quote_marks
             FROM todos WHERE \(condition) ORDER BY created, id
             """, arguments) { row in
             let due = row.optionalText(4).map { TodoDue(day: $0, time: row.optionalText(5)) }
@@ -152,7 +155,8 @@ extension AssistantStore: TodoStore {
                               created: Date(timeIntervalSinceReferenceDate: row.real(8)),
                               updated: Date(timeIntervalSinceReferenceDate: row.real(9)),
                               sourceFingerprint: row.optionalText(10), modelID: row.optionalText(11),
-                              promptVersion: row.optionalText(12), edited: row.integer(13) != 0, dedupeKey: row.optionalText(14)))
+                              promptVersion: row.optionalText(12), edited: row.integer(13) != 0, dedupeKey: row.optionalText(14),
+                              quoteMarks: row.optionalText(15)))
         }
         guard !todos.isEmpty else { return [] }
         var sources: [String: [TodoSource]] = [:]
@@ -175,24 +179,28 @@ extension AssistantStore: TodoStore {
 
     // MARK: The charging run
 
-    public func beginTodoDay(_ day: String, keeping chunks: Set<String>, stillCurrent: @escaping @Sendable () -> Bool) throws {
+    @discardableResult
+    public func beginTodoDay(_ day: String, keeping chunks: Set<String>,
+                             stillCurrent: @escaping @Sendable () -> Bool) throws -> TodoDayStart {
         let db = try requireOpen()
+        var start = TodoDayStart(kept: chunks, removed: 0)
         try transaction(db, step: "assistant.todo.day.begin.commit", stillCurrent: stillCurrent) {
-            var stale: [String] = []
+            var stale: Set<ChunkRef> = []
             try db.query("SELECT chunk FROM todo_chunks WHERE day = ?", [.text(day)]) { row in
-                if !chunks.contains(row.text(0)) { stale.append(row.text(0)) }
+                if !chunks.contains(row.text(0)) { stale.insert(ChunkRef(day: day, chunk: row.text(0))) }
             }
-            var gone: [String] = []
-            try db.query("""
-                SELECT id, source_fingerprint FROM todos
-                WHERE day = ? AND origin = 'extracted' AND state = 'suggested' AND edited = 0
-                """, [.text(day)]) { row in
-                if !chunks.contains(row.optionalText(1) ?? "") { gone.append(row.text(0)) }
+            var unchunked: [String] = []
+            try db.query("SELECT id, source_fingerprint FROM todos WHERE day = ? AND \(Self.undecided)", [.text(day)]) { row in
+                guard let chunk = row.optionalText(1) else { return unchunked.append(row.text(0)) }
+                if !chunks.contains(chunk) { stale.insert(ChunkRef(day: day, chunk: chunk)) }
             }
-            for id in gone { try deleteTodoRow(id, in: db) }
-            for chunk in stale { try db.execute("DELETE FROM todo_chunks WHERE day = ? AND chunk = ?", [.text(day), .text(chunk)]) }
+            for id in unchunked { try deleteTodoRow(id, in: db) }
+            let dropped = try dropChunks(stale, in: db)
             try db.execute("DELETE FROM todo_days WHERE day = ?", [.text(day)])
+            start = TodoDayStart(kept: chunks.subtracting(dropped.chunks.filter { $0.day == day }.map(\.chunk)),
+                                 removed: unchunked.count + dropped.removed)
         }
+        return start
     }
 
     @discardableResult
@@ -201,9 +209,10 @@ extension AssistantStore: TodoStore {
         let db = try requireOpen()
         var added = 0
         try transaction(db, step: "assistant.todo.chunk.commit", stillCurrent: stillCurrent) {
-            // The chunk's earlier undecided suggestions go; one the new answer repeats keeps its ID and list.
+            // The chunk's earlier undecided suggestions go; one the new answer repeats keeps its ID, list and when it
+            // was first suggested, so pulling a chunk again to the same answer changes no ID.
             let earlier = try readTodos(db, where: """
-                day = ? AND source_fingerprint = ? AND origin = 'extracted' AND state = 'suggested' AND edited = 0
+                day = ? AND source_fingerprint = ? AND \(Self.undecided)
                 """, [.text(suggestions.day), .text(suggestions.chunk)])
             for todo in earlier { try deleteTodoRow(todo.id, in: db) }
             // Everything else that could be the same item: the day's other to-dos, and any to-do drawing on the
@@ -217,21 +226,41 @@ extension AssistantStore: TodoStore {
                     """, [.text(suggestions.day)] + recordings.sorted().map(StoreValue.text))
                 others += near
             }
+            let this = ChunkRef(day: suggestions.day, chunk: suggestions.chunk)
+            var leansOn: Set<ChunkRef> = []
+            var listed: Set<String> = []
             for candidate in suggestions.candidates {
-                guard !others.contains(where: { TodoDedupe.suppresses($0, candidate) }) else { continue }
+                let same = others.filter { TodoDedupe.suppresses($0, candidate) }
+                guard same.isEmpty else {
+                    // Left out. When only undecided suggestions of other chunks list it, this chunk leans on theirs:
+                    // should one go with its chunk, this chunk is pulled again (`dropChunks`), so the item is listed
+                    // from here. The owner's decisions are for good.
+                    if same.allSatisfy(\.isUndecided) {
+                        leansOn.formUnion(same.compactMap { todo in todo.sourceFingerprint.map { ChunkRef(day: todo.day, chunk: $0) } })
+                    }
+                    continue
+                }
                 let previous = earlier.first { $0.dedupeKey == candidate.dedupeKey }
                 let todo = Todo(id: previous?.id ?? makeID(), listID: previous?.listID ?? TodoList.defaultID, text: candidate.text,
                                 state: .suggested, due: candidate.due, origin: .extracted, day: suggestions.day,
                                 created: previous?.created ?? suggestions.made, updated: suggestions.made,
                                 sourceFingerprint: suggestions.chunk, modelID: suggestions.modelID,
-                                promptVersion: suggestions.promptVersion, dedupeKey: candidate.dedupeKey, sources: candidate.sources)
+                                promptVersion: suggestions.promptVersion, dedupeKey: candidate.dedupeKey,
+                                quoteMarks: candidate.quoteMarks, sources: candidate.sources)
                 try insertTodo(todo, in: db)
                 others.append(todo)
+                listed.insert(candidate.dedupeKey)
                 added += 1
             }
-            try db.execute("INSERT OR REPLACE INTO todo_chunks (day, chunk, writer, updated) VALUES (?, ?, ?, ?)",
+            leansOn.remove(this)
+            try db.execute("INSERT OR REPLACE INTO todo_chunks (day, chunk, writer, updated, leans_on) VALUES (?, ?, ?, ?, ?)",
                            [.text(suggestions.day), .text(suggestions.chunk), .text(suggestions.writer),
-                            .real(suggestions.made.timeIntervalSinceReferenceDate)])
+                            .real(suggestions.made.timeIntervalSinceReferenceDate), .text(ChunkRef.encode(leansOn))])
+            // A suggestion this chunk listed before and lists no more: every chunk leaning on this one is pulled
+            // again, as when a chunk goes (C3).
+            if earlier.contains(where: { !listed.contains($0.dedupeKey ?? "") }) {
+                try dropChunks(leaningOn: this, in: db)
+            }
         }
         return added
     }
@@ -272,13 +301,89 @@ extension AssistantStore: TodoStore {
                 // The day is pulled again from its allowed passages, without the Private ones.
                 try db.execute("DELETE FROM todo_chunks WHERE day = ? AND chunk = ?", [.text(todo.day), .optional(todo.sourceFingerprint)])
                 try db.execute("DELETE FROM todo_days WHERE day = ?", [.text(todo.day)])
+                // A chunk that leaned on this suggestion's chunk is pulled again too, as the item it left out may have
+                // been this one (C3). The chunk's other suggestions, from recordings still allowed, stay listed: a
+                // later run that finds their chunk gone drops them with every chunk leaning on them
+                // (`beginTodoDay`), so their items are listed again from where they are still said.
+                if let chunk = todo.sourceFingerprint {
+                    removed += try dropChunks(leaningOn: ChunkRef(day: todo.day, chunk: chunk), in: db).removed
+                }
             }
-            removed = gone.count
+            removed += gone.count
         }
         return removed
     }
 
     static let undecided = "origin = 'extracted' AND state = 'suggested' AND edited = 0"
+
+    /// One chunk of one day, as `todo_chunks` keys it.
+    struct ChunkRef: Hashable {
+        let day: String
+        let chunk: String
+
+        /// As `todo_chunks.leans_on` keeps a set of them: one `day chunk` per line, sorted.
+        static func encode(_ refs: Set<ChunkRef>) -> String {
+            refs.map { "\($0.day) \($0.chunk)" }.sorted().joined(separator: "\n")
+        }
+
+        static func decode(_ text: String) -> Set<ChunkRef> {
+            Set(text.split(separator: "\n").compactMap { line -> ChunkRef? in
+                guard let space = line.firstIndex(of: " ") else { return nil }
+                return ChunkRef(day: String(line[..<space]), chunk: String(line[line.index(after: space)...]))
+            })
+        }
+    }
+
+    /// Drops `chunks` and every chunk leaning on one dropped, however many steps away (review round 1, C3): their
+    /// undecided suggestions, their records and their days' records go, in the caller's transaction, so each is
+    /// pulled again. A chunk leans on another when one of its candidates was left out as already listed by an
+    /// undecided suggestion of the other (`storeTodoChunk`). Returns the chunks dropped and how many suggestions
+    /// went.
+    @discardableResult
+    func dropChunks(_ chunks: Set<ChunkRef>, in db: StoreDatabase) throws -> (chunks: Set<ChunkRef>, removed: Int) {
+        guard !chunks.isEmpty else { return ([], 0) }
+        return try drop(leaningClosure(of: chunks, sparing: nil, in: db), in: db)
+    }
+
+    /// Drops every chunk leaning on `chunk`, however many steps away, as `dropChunks` does, but never `chunk`.
+    @discardableResult
+    func dropChunks(leaningOn chunk: ChunkRef, in db: StoreDatabase) throws -> (chunks: Set<ChunkRef>, removed: Int) {
+        var dropped = try leaningClosure(of: [chunk], sparing: chunk, in: db)
+        dropped.remove(chunk)
+        return try drop(dropped, in: db)
+    }
+
+    /// `chunks` and every chunk leaning on one of them, however many steps away, except `spared`.
+    private func leaningClosure(of chunks: Set<ChunkRef>, sparing spared: ChunkRef?, in db: StoreDatabase) throws -> Set<ChunkRef> {
+        var leaning: [(chunk: ChunkRef, on: Set<ChunkRef>)] = []
+        try db.query("SELECT day, chunk, leans_on FROM todo_chunks WHERE leans_on <> ''") { row in
+            leaning.append((ChunkRef(day: row.text(0), chunk: row.text(1)), ChunkRef.decode(row.text(2))))
+        }
+        var dropped = chunks
+        var grew = true
+        while grew {
+            grew = false
+            for entry in leaning where entry.chunk != spared && !dropped.contains(entry.chunk) && !entry.on.isDisjoint(with: dropped) {
+                dropped.insert(entry.chunk)
+                grew = true
+            }
+        }
+        return dropped
+    }
+
+    private func drop(_ dropped: Set<ChunkRef>, in db: StoreDatabase) throws -> (chunks: Set<ChunkRef>, removed: Int) {
+        var removed = 0
+        for chunk in dropped {
+            var ids: [String] = []
+            try db.query("SELECT id FROM todos WHERE day = ? AND source_fingerprint = ? AND \(Self.undecided)",
+                         [.text(chunk.day), .text(chunk.chunk)]) { ids.append($0.text(0)) }
+            for id in ids { try deleteTodoRow(id, in: db) }
+            removed += ids.count
+            try db.execute("DELETE FROM todo_chunks WHERE day = ? AND chunk = ?", [.text(chunk.day), .text(chunk.chunk)])
+            try db.execute("DELETE FROM todo_days WHERE day = ?", [.text(chunk.day)])
+        }
+        return (dropped, removed)
+    }
 
     // MARK: The owner
 
@@ -320,8 +425,8 @@ extension AssistantStore: TodoStore {
             if todo.origin == .manual {
                 try deleteTodoRow(id, in: db)
             } else {
-                // A dismissed marker with no text and no quote: its dedupe key and passage times keep the same
-                // item from coming back.
+                // A dismissed marker with no text and no quote: its dedupe key, quote marks and passage times keep
+                // the same item from coming back.
                 try db.execute("UPDATE todos SET text = '', state = 'dismissed', due_day = NULL, due_time = NULL, updated = ? WHERE id = ?",
                                [.real(date.timeIntervalSinceReferenceDate), .text(id)])
                 try db.execute("UPDATE todo_sources SET quote = '' WHERE todo_id = ?", [.text(id)])
@@ -376,13 +481,13 @@ extension AssistantStore: TodoStore {
     private func insertTodo(_ todo: Todo, in db: StoreDatabase) throws {
         try db.execute("""
             INSERT INTO todos (id, list_id, text, state, due_day, due_time, origin, day, created, updated, source_fingerprint,
-                               model_id, prompt_version, edited, dedupe_key)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                               model_id, prompt_version, edited, dedupe_key, quote_marks)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """, [.text(todo.id), .text(todo.listID), .text(todo.text), .text(todo.state.rawValue), .optional(todo.due?.day),
                   .optional(todo.due?.time), .text(todo.origin.rawValue), .text(todo.day),
                   .real(todo.created.timeIntervalSinceReferenceDate), .real(todo.updated.timeIntervalSinceReferenceDate),
                   .optional(todo.sourceFingerprint), .optional(todo.modelID), .optional(todo.promptVersion),
-                  .integer(todo.edited ? 1 : 0), .optional(todo.dedupeKey)])
+                  .integer(todo.edited ? 1 : 0), .optional(todo.dedupeKey), .optional(todo.quoteMarks)])
         for (position, source) in todo.sources.enumerated() {
             try db.execute("""
                 INSERT INTO todo_sources (todo_id, position, recording_id, ordinal, start_offset, end_offset, passage_date, quote,

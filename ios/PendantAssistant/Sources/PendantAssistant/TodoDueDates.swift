@@ -3,11 +3,13 @@ import Foundation
 /// A to-do's due date, read from the words it was said in, never guessed (§16). Keeper sets one only when
 /// the sentence states a day explicitly, in English or Spanish (decision 5):
 ///
-/// - "today", "tonight", "hoy", "esta noche": the day the passage was said.
+/// - "today", "tonight", "hoy", "esta noche", "esta mañana" (this morning): the day the passage was said.
 /// - "tomorrow", "mañana" (not "la mañana", the morning): the next day; "the day after tomorrow",
 ///   "pasado mañana": the day after.
 /// - A weekday ("Friday", "on Friday", "by next Friday", "el viernes"): the first such day after the day it
-///   was said, so "Friday" said on a Friday is a week later. "next" does not add a week.
+///   was said, so "Friday" said on a Friday is a week later. "next" does not add a week. A weekday that has
+///   passed ("last Friday", "this past Monday", "the previous Tuesday", "el viernes pasado", "el pasado lunes",
+///   "el lunes anterior") is no due date.
 /// - A month and a day ("December 12", "12 December", "Dec 12th", "12 de diciembre"), with a year when one
 ///   follows: that date, or, without a year, its next occurrence on or after the day it was said.
 /// - With a day, a time: "at 3", "at 3:30 pm", "at 15:00", "3pm", "noon", "a las 5", "a las 17:30",
@@ -83,11 +85,18 @@ public enum TodoDueDates {
                 if previous == "pasado" { return adding(2) }
                 // "la mañana", "de la mañana", "por la mañana": the morning, not tomorrow.
                 if previous == "la" || previous == "las" { continue }
+                // "esta mañana": this morning, the day it was said.
+                if previous == "esta" { return today }
                 return adding(1)
             default:
                 break
             }
             if let weekday = weekdays[word] {
+                // A weekday that has passed is no due date: "last Friday", "el viernes pasado".
+                if ["last", "past", "previous", "pasado", "pasada"].contains(previous ?? "")
+                    || ["pasado", "pasada", "anterior"].contains(next ?? "") {
+                    continue
+                }
                 let current = calendar.component(.weekday, from: today)
                 let ahead = (weekday - current + 7) % 7
                 return adding(ahead == 0 ? 7 : ahead)
@@ -96,7 +105,11 @@ public enum TodoDueDates {
             // transcribed "March". "may" does not after a pronoun ("may I", "we may 2 ..." are not dates).
             if let month = months[word], word != "mar", let next, let day = dayOfMonth(next),
                word != "may" || index == 0 || !["i", "you", "we", "they", "he", "she", "it"].contains(previous ?? "") {
-                return occurrence(month: month, day: day, year: year(after: index + 1, in: words), from: today, calendar: calendar)
+                // An impossible date ("April 31") is no due date, but a real one later in the sentence still is (G6).
+                if let found = occurrence(month: month, day: day, year: year(after: index + 1, in: words), from: today, calendar: calendar) {
+                    return found
+                }
+                continue
             }
             // "12 December", "12 de diciembre", optionally with a year.
             if let day = dayOfMonth(word), next != nil {
@@ -105,7 +118,10 @@ public enum TodoDueDates {
                 guard monthIndex < words.count, let month = months[words[monthIndex]] else { continue }
                 // Month names that are also everyday words ("may", "mar", the sea) count only after "of" or "de".
                 if ["may", "mar"].contains(words[monthIndex]), !joined { continue }
-                return occurrence(month: month, day: day, year: year(after: monthIndex, in: words), from: today, calendar: calendar)
+                if let found = occurrence(month: month, day: day, year: year(after: monthIndex, in: words), from: today, calendar: calendar) {
+                    return found
+                }
+                continue
             }
         }
         return nil
@@ -153,6 +169,8 @@ public enum TodoDueDates {
                 if next == "am" || next == "pm" { meridiem = next }
                 else if (next == "a" || next == "p"), afterNext == "m" { meridiem = next! + "m" }
             }
+            // With "am" or "pm" the hour is 1 to 12: "0pm" and "13pm" are no time (Gemini review G6).
+            if meridiem != nil, !(1...12).contains(clock.hour) { continue }
             let introduced = previous == "at" || (previous == "las" && beforePrevious == "a") || (previous == "la" && beforePrevious == "a")
             guard meridiem != nil || introduced || text.contains(":") else { continue }
             var hour = clock.hour

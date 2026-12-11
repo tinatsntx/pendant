@@ -146,13 +146,16 @@ public struct Todo: Codable, Sendable, Equatable, Identifiable {
     /// What it was first pulled as, folded (`TodoDedupe.key`). Kept when the owner edits it, so the same item
     /// is recognised on every regeneration. Nil for New.
     public var dedupeKey: String?
+    /// Its quotes' marks when it was first pulled (`TodoDedupe.quoteMarks`). Kept when the owner edits or deletes it,
+    /// with no quote, so the item is recognised again however it is worded. Nil for New.
+    public var quoteMarks: String?
     /// Its source passages, in order. Empty for New.
     public var sources: [TodoSource]
 
     public init(id: String, listID: String = TodoList.defaultID, text: String, state: TodoState, due: TodoDue? = nil,
                 origin: TodoOrigin, day: String, created: Date, updated: Date, sourceFingerprint: String? = nil,
                 modelID: String? = nil, promptVersion: String? = nil, edited: Bool = false, dedupeKey: String? = nil,
-                sources: [TodoSource] = []) {
+                quoteMarks: String? = nil, sources: [TodoSource] = []) {
         self.id = id
         self.listID = listID
         self.text = text
@@ -167,6 +170,7 @@ public struct Todo: Codable, Sendable, Equatable, Identifiable {
         self.promptVersion = promptVersion
         self.edited = edited
         self.dedupeKey = dedupeKey
+        self.quoteMarks = quoteMarks
         self.sources = sources
     }
 
@@ -188,6 +192,8 @@ public struct TodoCandidate: Codable, Sendable, Equatable {
     }
 
     public var dedupeKey: String { TodoDedupe.key(text) }
+    /// Its quotes' marks (`TodoDedupe.quoteMarks`).
+    public var quoteMarks: String { TodoDedupe.quoteMarks(sources.map(\.quote)) }
 }
 
 /// What a charging run pulled from one chunk of a day, stored in one transaction.
@@ -211,6 +217,20 @@ public struct TodoChunkSuggestions: Sendable, Equatable {
         self.promptVersion = promptVersion
         self.candidates = candidates
         self.made = made
+    }
+}
+
+/// What starting a changed day did (`TodoStore.beginTodoDay`).
+public struct TodoDayStart: Sendable, Equatable {
+    /// The chunks of `keeping` still counted as pulled. A chunk that leaned on a chunk that went is not: it is
+    /// pulled again.
+    public var kept: Set<String>
+    /// How many undecided suggestions went.
+    public var removed: Int
+
+    public init(kept: Set<String>, removed: Int) {
+        self.kept = kept
+        self.removed = removed
     }
 }
 
@@ -277,12 +297,16 @@ public protocol TodoStore: Sendable {
     // MARK: The charging run
 
     /// A day's allowed passages changed: removes, in one transaction, the undecided suggestions of every chunk
-    /// not in `keeping`, those chunks' records and the day's record, so the day is pulled again.
-    /// `stillCurrent` is asked right before the commit; no means `TodoPrivacyChanged`, rolled back.
-    func beginTodoDay(_ day: String, keeping chunks: Set<String>, stillCurrent: @escaping @Sendable () -> Bool) async throws
+    /// not in `keeping`, those chunks' records and the day's record, so the day is pulled again; and so every
+    /// chunk, of any day, that leaned on one of them (its item was left out as already listed there), so that
+    /// chunk is pulled again too. `stillCurrent` is asked right before the commit; no means `TodoPrivacyChanged`,
+    /// rolled back.
+    @discardableResult
+    func beginTodoDay(_ day: String, keeping chunks: Set<String>, stillCurrent: @escaping @Sendable () -> Bool) async throws -> TodoDayStart
     /// Stores one chunk's suggestions in one transaction: the chunk's earlier undecided suggestions go, and each
-    /// candidate is added unless the owner already decided it or it is already listed (`TodoDedupe`). Returns
-    /// how many were added.
+    /// candidate is added unless the owner already decided it or it is already listed (`TodoDedupe`); one the
+    /// chunk listed before keeps its ID. A candidate left out only because another chunk's undecided suggestion
+    /// lists it makes this chunk lean on that one. Returns how many were added.
     @discardableResult
     func storeTodoChunk(_ suggestions: TodoChunkSuggestions, makeID: @escaping @Sendable () -> String,
                         stillCurrent: @escaping @Sendable () -> Bool) async throws -> Int
@@ -291,8 +315,9 @@ public protocol TodoStore: Sendable {
     /// Every recording named by an undecided suggestion's sources, and whether any has none.
     func undecidedSuggestionRecordings() async throws -> (recordings: Set<String>, unsourced: Bool)
     /// After a Private mark: removes every undecided suggestion with a source not in `judged`, a source in
-    /// `marked`, or no source (`everything`: all of them), with its chunk's and day's records so the day is
-    /// pulled again. The rows are read again inside the write. Returns how many went.
+    /// `marked`, or no source (`everything`: all of them), with its chunk's and day's records and every chunk
+    /// leaning on its chunk, so the days are pulled again. The rows are read again inside the write. Returns how
+    /// many went.
     @discardableResult
     func removeUndecidedSuggestions(judged: Set<String>, marked: Set<String>, everything: Bool) async throws -> Int
 
