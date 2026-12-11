@@ -444,13 +444,15 @@ func aDecisionHoldsWhicheverEngineWordsTheItemAgain(_ decision: String) async th
 
 // MARK: Private marks
 
-@Test func aPurgeCountsEachSuggestionOnceAcrossDependentChunks() async throws {
+@Test(arguments: [false, true])
+func aPurgeCountsEachSuggestionOnceAcrossDependentChunks(dependentFirst: Bool) async throws {
     for everything in [false, true] {
         let store = AssistantStore(support: try storeTemporaryDirectory(), now: { storeDate(0) })
+        // A charging run can give both chunks the same timestamp. The ID then decides the read order.
         try await store.storeTodoChunk(TodoSeed.chunk("a", [TodoSeed.kite], made: 510),
-                                       makeID: TodoSeed.ids(["kite"]), stillCurrent: { true })
+                                       makeID: TodoSeed.ids([dependentFirst ? "z-kite" : "kite"]), stillCurrent: { true })
         // B depends on A for the kite. Its lantern is also marked, its garden is removed only by the cascade.
-        try await store.storeTodoChunk(TodoSeed.chunk("b", [TodoSeed.kite, TodoSeed.lantern, TodoSeed.garden], made: 511),
+        try await store.storeTodoChunk(TodoSeed.chunk("b", [TodoSeed.kite, TodoSeed.lantern, TodoSeed.garden], made: dependentFirst ? 510 : 511),
                                        makeID: TodoSeed.ids(["lantern", "garden"]), stillCurrent: { true })
         try await store.addTodo(TodoSeed.newManual)
         let removed = try await store.removeUndecidedSuggestions(judged: [TodoSeed.recording1, TodoSeed.recording2],

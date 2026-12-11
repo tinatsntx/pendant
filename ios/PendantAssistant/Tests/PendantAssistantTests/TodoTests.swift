@@ -892,3 +892,53 @@ func todoItem(_ id: String, _ state: TodoState, due: String? = nil, day: String 
     // A New to-do has no sources.
     #expect(await book.sources(of: todoItem("m", .accepted)).isEmpty)
 }
+
+/// A model can paraphrase the action while citing exactly what the owner said.
+/// The stored marks must also work after deletion clears the quotes.
+@Test func aRewordedActionKeepsTheDecisionFromItsSpokenWords() {
+    func decided(_ item: TodoCandidate, deleted: Bool) -> Todo {
+        var sources = item.sources
+        if deleted { sources[0].quote = "" }
+        return Todo(id: "d", text: deleted ? "" : item.text, state: .dismissed, origin: .extracted,
+                    day: "2026-12-02", created: todoDate(), updated: todoDate(),
+                    dedupeKey: item.dedupeKey, quoteMarks: item.quoteMarks, sources: sources)
+    }
+    for (spoken, title) in [
+        ("speak to Bob about the budget", "Talk to Bob about the budget"),
+        ("pick up the prescription", "Get the prescription"),
+        ("buy milk", "Get milk"),
+        ("contact Alice Smith", "Call Alice Smith"),
+        ("reply to Rowan", "Answer Rowan"),
+        ("text Ana", "Message Ana"),
+        ("phone him back", "Call him"),
+        ("fix the kitchen sink", "Repair the kitchen sink"),
+        ("call him", "Phone him"),
+        ("llamarle mañana", "Llamar mañana"),
+        ("mandar el contrato a Ana", "Enviar el contrato a Ana"),
+        ("contestar a Ana", "Responder a Ana"),
+    ] {
+        let spanish = ["llamarle", "mandar", "contestar"].contains { spoken.hasPrefix($0) }
+        let sentence = (spanish ? "Tengo que " : "I need to ") + spoken
+        let passage = todoPassage(21, sentence)
+        let a = TodoCandidate(text: sentence, due: nil, sources: [passage.source(quote: sentence)])
+        let b = TodoCandidate(text: title, due: nil, sources: [passage.source(quote: spoken)])
+        #expect(TodoExtraction.merge([a, b]).count == 1, "\(spoken) / \(title)")
+        for deleted in [false, true] {
+            #expect(TodoDedupe.suppresses(decided(a, deleted: deleted), b), "\(spoken) / \(title)")
+            #expect(TodoDedupe.suppresses(decided(b, deleted: deleted), a), "\(title) / \(spoken)")
+        }
+    }
+    // A single broad quote can contain both tasks. Its shared words cannot settle which one was meant.
+    let both = "Call Alice Smith and email Alice Smith"
+    let source = todoPassage(22, both).source(quote: both)
+    let call = TodoCandidate(text: "Call Alice Smith", due: nil, sources: [source])
+    let email = TodoCandidate(text: "Email Alice Smith", due: nil, sources: [source])
+    #expect(TodoExtraction.merge([call, email]).count == 2)
+    #expect(!TodoDedupe.suppresses(decided(call, deleted: true), email))
+}
+
+@Test func imprimirHasTheSameActionAcrossForms() {
+    for verb in ["imprimir", "imprimo", "imprime", "imprimido"] {
+        #expect(TodoDedupe.actionByForm[verb] == "imprimir")
+    }
+}
