@@ -254,3 +254,31 @@ func shownText(_ page: TodayCardFeed.Page) -> String {
     #expect(shownText(page).isEmpty)
     #expect(page.passages == .listed && page.notice == TodayCardFeed.notReadyNotice)
 }
+
+/// Codex review of d0c153c: Today, with every card already holding notes, sees a charge run that replaces the
+/// extractive notes with the model's: the loader's runs show a run ended since the read, and the next read shows
+/// the model's notes and attribution.
+@Test func todaysLoaderSeesAChargeRunRewriteCompleteCards() async throws {
+    let world = try makeCardsWorld()
+    defer { try? FileManager.default.removeItem(at: world.root) }
+    try await seedCardsLibrary(world.store)
+    let activity = ConversationActivity()
+    #expect(try await world.generator(activity: activity).run(until: .distantFuture) == .finished)
+    let reader = world.reader(activity: activity)
+    let loader = TodayCardsLoader(reader: { reader }, activity: activity)
+    let first = await loader.load(cardsDay1)
+    let before = TodayCardFeed.page(first.source, privacy: .current)
+    #expect(before.rows.allSatisfy { $0.status == TodayCardFeed.extractiveStatus } && before.notice == nil)
+    #expect(!TodayCardFeed.cardsMayHaveChanged(since: first.writes, now: loader.writes()))
+
+    let writer = ConversationWriter(provider: replyProvider())
+    #expect(try await world.generator(writer: writer, activity: activity).run(until: .distantFuture) == .finished)
+    #expect(TodayCardFeed.cardsMayHaveChanged(since: first.writes, now: loader.writes()))
+    #expect(TodayCardFeed.readsAgain(before, privacy: .current, hasRead: true,
+                                     cardsWritten: TodayCardFeed.cardsMayHaveChanged(since: first.writes, now: loader.writes())))
+    let second = await loader.load(cardsDay1)
+    let after = TodayCardFeed.page(second.source, privacy: .current)
+    #expect(after.rows.first?.title == "Synthetic planning talk")
+    #expect(after.rows.allSatisfy { $0.status == TodayCardFeed.modelStatus })
+    #expect(!TodayCardFeed.cardsMayHaveChanged(since: second.writes, now: loader.writes()))
+}

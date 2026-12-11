@@ -116,7 +116,9 @@ public enum TodayCardFeed {
     }
 
     public static let modelStatus = "Written on this iPhone by Apple’s on-device model."
-    public static let extractiveStatus = "Picked from the transcript. No on-device model was available."
+    /// Where the notes came from, and nothing more: a phone with the model gets these too when the model's answer
+    /// could not be used (review round 1 of PR #56).
+    public static let extractiveStatus = "Picked from the transcript."
     public static let writingStatus = "Notes are being written."
     public static let notWrittenStatus = "Notes are written while this iPhone charges."
     public static let privateStatus = "Private: time and duration only."
@@ -124,6 +126,40 @@ public enum TodayCardFeed {
     public static let unknownStatus = "Private marks can’t be read right now: time and duration only."
     public static let unavailableNotice = "Conversation cards aren’t available right now. The day’s passages are below."
     public static let notReadyNotice = "Some conversations don’t have notes yet. The day’s passages are below."
+
+    /// How far the cards on screen can be trusted. `readable`: the host could read its Private marks. `judged`:
+    /// the marks could judge the read that is shown (`TodayCardsLoader`). `readUnder`: the host's privacy
+    /// revision when that read started, nil before the first read; `current`: the revision now. Anything but a
+    /// readable, judged read under the current revision shows time and duration only.
+    public static func privacy(readable: Bool, judged: Bool, readUnder: Int?, current: Int) -> Privacy {
+        guard readable, judged, readUnder != nil else { return .unknown }
+        return readUnder == current ? .current : .changing
+    }
+
+    /// The charge runs as Today last saw them: how many had ended, and whether one was running.
+    public struct CardWrites: Equatable, Sendable {
+        public let finishedRuns: Int
+        public let running: Bool
+
+        public init(finishedRuns: Int, running: Bool) {
+            self.finishedRuns = finishedRuns
+            self.running = running
+        }
+    }
+
+    /// Whether a charge run may have written cards since `since` (the runs when the cards shown were read): one is
+    /// running, or one ended since. Reading the runs costs nothing, so Today checks this every 30 seconds.
+    public static func cardsMayHaveChanged(since: CardWrites?, now: CardWrites) -> Bool {
+        guard let since else { return true }
+        return now.running || now.finishedRuns != since.finishedRuns
+    }
+
+    /// Whether Today should read the cards again now (checked every 30 seconds, in the foreground): after a read,
+    /// while some cards have no notes yet, the marks could not judge them, or a charge run may have rewritten them
+    /// (an extractive card replaced by the model's notes, review round 1 of PR #56).
+    public static func readsAgain(_ page: Page, privacy: Privacy, hasRead: Bool, cardsWritten: Bool) -> Bool {
+        hasRead && (page.notice != nil || privacy == .unknown || cardsWritten)
+    }
 
     public static func page(_ source: Source, privacy: Privacy) -> Page {
         switch source {
@@ -186,5 +222,13 @@ public enum TodayCardFeed {
         else if let title = row.title { what = title }
         else { what = "Conversation without notes" }
         return "\(timeRange), \(what), \(row.duration)"
+    }
+
+    /// What VoiceOver reads after the label: a card's summary, then its status line. Empty for a Private card,
+    /// whose label says all it shows. A card shown with time and duration only has no summary, so it reads its
+    /// status alone and no card text.
+    public static func accessibilityValue(_ row: Row) -> String {
+        guard !row.isPrivate else { return "" }
+        return [row.summary, row.status].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " ")
     }
 }

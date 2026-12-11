@@ -198,11 +198,27 @@ public actor ConversationCache {
     /// Every card stored for `day`, whether or not the day is whole, in order. Empty when there are none or
     /// the file is missing or unreadable. The read API shows a card only when its fingerprint matches.
     public func conversations(on day: String) throws -> [StoredConversation] {
+        try conversations(on: day, readFailureThrows: false)
+    }
+
+    /// As `conversations(on:)`, for Today (Phase 2b): a read that fails after the file opened for any reason but
+    /// the file being unreadable as this cache (a lock held past the timeout, an I/O error) throws
+    /// `ConversationCacheError.unavailable`, so Today falls back to its content from before cards rather than
+    /// showing every card as not written. The charge run keeps `conversations(on:)`.
+    public func conversationsOrUnavailable(on day: String) throws -> [StoredConversation] {
+        try conversations(on: day, readFailureThrows: true)
+    }
+
+    private func conversations(on day: String, readFailureThrows: Bool) throws -> [StoredConversation] {
         guard let db = try open(create: false) else { return [] }
         do {
             return try reading(db) { () -> [StoredConversation]? in try readRows(day, in: db) } ?? []
         } catch let failure as SQLiteFailure {
-            if failure.meansUnreadableIndex { database = nil }
+            if failure.meansUnreadableIndex {
+                database = nil
+                return []
+            }
+            if readFailureThrows { throw ConversationCacheError.unavailable(failure.detail) }
             return []
         }
     }

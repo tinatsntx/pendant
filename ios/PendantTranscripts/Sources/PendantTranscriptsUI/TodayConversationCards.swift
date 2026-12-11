@@ -13,43 +13,67 @@ public struct TodayCardsLoader: Sendable {
     struct Read: Equatable, Sendable {
         let source: TodayCardFeed.Source
         let privacyKnown: Bool
+        /// The charge runs as they stood when the read started.
+        var writes = TodayCardFeed.CardWrites(finishedRuns: 0, running: false)
     }
 
     let load: @Sendable (String) async -> Read
+    /// The charge runs now (`ConversationActivity`): no I/O.
+    let writes: @Sendable () -> TodayCardFeed.CardWrites
 
-    init(_ load: @escaping @Sendable (String) async -> Read) { self.load = load }
+    init(_ load: @escaping @Sendable (String) async -> Read,
+         writes: @escaping @Sendable () -> TodayCardFeed.CardWrites = { TodayCardFeed.CardWrites(finishedRuns: 0, running: false) }) {
+        self.load = load
+        self.writes = writes
+    }
 
-    /// Cards through the read API, which splits the day again and judges privacy on every read. `reader` is
-    /// called for each read, so a host can open the cache afresh and bring its privacy index up to date
-    /// first. `privacyKnown` says whether the host's marks can judge now; it is asked once `reader` has returned
-    /// and again after the read, and the read counts as judged only if both say yes.
+    /// Cards through the read API, which splits the day again and judges privacy on every read, and reports
+    /// whether the marks could judge it (`ConversationCardReader.cardsAndCacheState`). `reader` is called for
+    /// each read, so a host can open the cache afresh and bring its privacy index up to date first.
+    /// `privacyKnown`, when given, is a check of the host's own, asked once `reader` has returned and again after
+    /// the read; the read counts as judged only if the reader and both checks say so. `activity` is the charge
+    /// runs' (the one the host's generator reports to), so Today reads again once a run has rewritten cards.
     public init(reader: @escaping @Sendable () async -> ConversationCardReader,
-                privacyKnown: @escaping @Sendable () async -> Bool = { true }) {
-        self.init { day in
+                privacyKnown: @escaping @Sendable () async -> Bool = { true },
+                activity: ConversationActivity = .shared) {
+        let writes: @Sendable () -> TodayCardFeed.CardWrites = {
+            TodayCardFeed.CardWrites(finishedRuns: activity.finishedRuns, running: activity.isRunning)
+        }
+        self.init({ day in
+            let started = writes()
             let cards = await reader()
             let before = await privacyKnown()
-            let source = await Self.source(cards, day: day)
+            let read = await Self.read(cards, day: day)
             let after = await privacyKnown()
-            return Read(source: source, privacyKnown: before && after)
-        }
+            return Read(source: read.source, privacyKnown: read.privacyKnown && before && after, writes: started)
+        }, writes: writes)
     }
 
     /// For a host that cannot read cards now (its Private marks are not set up): Today shows its content
     /// from before cards.
     public static let unavailable = TodayCardsLoader({ _ in Read(source: .unavailable, privacyKnown: true) })
 
-    /// `.unavailable` when the day cannot be read now, or when the cache file exists but cannot be opened (a
-    /// locked iPhone). A day with no cache yet reads as cards without notes.
+    /// `.unavailable` when the day cannot be read now, or when the cache file exists but cannot be opened or read
+    /// (a locked iPhone). A day with no cache yet reads as cards without notes.
     static func source(_ reader: ConversationCardReader, day: String) async -> TodayCardFeed.Source {
+        await read(reader, day: day).source
+    }
+
+    /// The source, and whether the marks could judge it (a day that cannot be read is judged: it shows nothing).
+    static func read(_ reader: ConversationCardReader, day: String) async -> Read {
         do {
             let read = try await reader.cardsAndCacheState(for: day)
-            guard read.cacheOpened else { return .unavailable }
-            return .cards(read.cards.cards.map { TodayCard($0) })
+            guard read.cacheOpened else { return Read(source: .unavailable, privacyKnown: read.privacyKnown) }
+            return Read(source: .cards(read.cards.cards.map { TodayCard($0) }), privacyKnown: read.privacyKnown)
         } catch {
-            return .unavailable
+            return Read(source: .unavailable, privacyKnown: true)
         }
     }
 }
+
+/// One refresh shared by Today's day pages (`TodaySharedRun`), for a host whose app code reaches the pure Today
+/// logic only through this module.
+public typealias TodayCardsRefresh = TodaySharedRun
 
 /// What a host gives Today for its cards: how to read them, and the Private marks' state now. `privacyRevision`
 /// must change as soon as a mark is asked for, before it is saved: cards read before then show their time
@@ -121,7 +145,8 @@ struct ConversationCardRow: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             card
-            ForEach(row.topics, id: \.self) { topic in
+            // By position: a topic the notes name twice is two rows, never two views with one ID.
+            ForEach(Array(row.topics.enumerated()), id: \.offset) { _, topic in
                 Button { onSelectPassage(topic.passage.recordingID, topic.passage.offset) } label: {
                     Label { Text(verbatim: topic.title) } icon: { Image(systemName: "play.circle") }
                         .font(.subheadline)
@@ -164,5 +189,6 @@ struct ConversationCardRow: View {
         }
         .accessibilityElement(children: .combine)
         .accessibilityLabel(TodayCardFeed.accessibilityLabel(row, timeRange: timeRange))
+        .accessibilityValue(TodayCardFeed.accessibilityValue(row))
     }
 }

@@ -46,19 +46,23 @@ final class TodayCardsSourceGuardTests: XCTestCase {
     }
 
     /// B2 and B9b: Today reads cards only in the foreground: on a transcript change, and every 30 seconds while
-    /// `TodayCardFeed.readsAgain` says so.
+    /// `TodayCardFeed.readsAgain` says so, which includes a charge run that may have rewritten the cards (Codex
+    /// review of d0c153c). The check between reads costs no I/O; the reads share `readCards`.
     func testCardReadsRunOnlyInTheForeground() throws {
         let today = try todayView
         let reload = section(today, from: ".task(id: CardReload(day: day, revision: cards?.privacyRevision, active: scenePhase == .active)) {",
                              to: "for await _ in await store.updates() {")
         XCTAssertTrue(reload.contains("guard let loader = cards?.loader, let revision = cards?.privacyRevision, scenePhase == .active else { return }"))
 
-        XCTAssertTrue(today.contains(".task(id: CardPoll(day: day, revision: cards?.privacyRevision, waiting: cardsWaiting, active: scenePhase == .active)) {"))
+        XCTAssertTrue(today.contains(".task(id: CardPoll(day: day, revision: cards?.privacyRevision, active: scenePhase == .active)) {"))
         let poll = section(today, from: ".task(id: CardPoll(", to: "\n        }\n")
-        XCTAssertTrue(poll.contains("guard let loader = cards?.loader, let revision = cards?.privacyRevision, scenePhase == .active,\n                  cardsWaiting else { return }"))
-        XCTAssertTrue(poll.contains("try? await Task.sleep(for: .seconds(30))\n                guard !Task.isCancelled else { return }\n                await readCards(loader, under: revision)"))
-        let waiting = section(today, from: "private var cardsWaiting: Bool {", to: "\n    }\n")
-        XCTAssertTrue(waiting.contains("TodayCardFeed.readsAgain("))
+        XCTAssertTrue(poll.contains("guard let loader = cards?.loader, let revision = cards?.privacyRevision, scenePhase == .active else { return }"))
+        XCTAssertTrue(poll.contains("try? await Task.sleep(for: .seconds(30))\n                guard !Task.isCancelled else { return }\n                if cardsWaiting(loader) { await readCards(loader, under: revision) }"))
+        let waiting = section(today, from: "private func cardsWaiting(_ loader: TodayCardsLoader) -> Bool {", to: "\n    }\n")
+        XCTAssertTrue(waiting.contains("TodayCardFeed.cardsMayHaveChanged(since: cardsReadAt, now: loader.writes())"))
+        XCTAssertTrue(waiting.contains("TodayCardFeed.readsAgain(page, privacy: cardPrivacy(cards), hasRead: cardsReadUnder != nil, cardsWritten: written)"))
+        let read = section(today, from: "private func readCards(_ loader: TodayCardsLoader, under revision: Int) async {", to: "\n    }\n")
+        XCTAssertTrue(read.contains("cardsReadAt = read.writes"))
     }
 
     /// B9a: the page's privacy comes from the Linux-tested `TodayCardFeed.privacy`.

@@ -143,6 +143,105 @@ final class TodayCardFeedTests: XCTestCase {
                        "10:00 AM to 10:20 AM, Private conversation, 20 minutes")
         XCTAssertEqual(TodayCardFeed.accessibilityLabel(rows[2], timeRange: "11:00 AM to 11:20 AM"),
                        "11:00 AM to 11:20 AM, Conversation without notes, 20 minutes")
+        // Review round 1 of PR #56 (B8): the value reads a card's summary and status; a Private card's is empty.
+        XCTAssertEqual(TodayCardFeed.accessibilityValue(rows[0]), "Lanterns summary. " + TodayCardFeed.modelStatus)
+        XCTAssertEqual(TodayCardFeed.accessibilityValue(rows[1]), "")
+        XCTAssertEqual(TodayCardFeed.accessibilityValue(rows[2]), TodayCardFeed.notWrittenStatus)
+    }
+
+    /// B8: a card shown with time and duration only (marks changing or unable to judge) reads no card text:
+    /// neither its label nor its value holds its title, summary or topics, whatever the card holds.
+    func testVoiceOverReadsNoCardTextUnlessTheMarksAreCurrent() {
+        let topic = TodayCardTopic(title: "Ferry timetable", passage: TodayPassageLink(recordingID: "rec-0", offset: 5))
+        let cards = [card(0, written("Lanterns", topics: [topic])), card(1, .private), card(2, .notWritten)]
+        for (privacy, status) in [(TodayCardFeed.Privacy.changing, TodayCardFeed.changingStatus),
+                                  (.unknown, TodayCardFeed.unknownStatus)] {
+            for row in TodayCardFeed.page(.cards(cards), privacy: privacy).rows {
+                let label = TodayCardFeed.accessibilityLabel(row, timeRange: "9:00 AM to 9:20 AM")
+                let value = TodayCardFeed.accessibilityValue(row)
+                XCTAssertEqual(label, "9:00 AM to 9:20 AM, Conversation without notes, \(row.duration)", "\(privacy)")
+                XCTAssertEqual(value, status, "\(privacy)")
+                for word in ["Lanterns", "summary", "Ferry"] {
+                    XCTAssertFalse(label.contains(word) || value.contains(word), "\(privacy): \(word)")
+                }
+            }
+        }
+    }
+
+    /// B9a: the cards are trusted only when the host's marks could be read, the read was judged, and it was
+    /// made under the current privacy revision; every other combination shows time and duration only.
+    func testThePageIsTrustedOnlyForAJudgedReadUnderTheMarksNow() {
+        for readable in [false, true] {
+            for judged in [false, true] {
+                for readUnder in [nil, 3, 4] as [Int?] {
+                    let privacy = TodayCardFeed.privacy(readable: readable, judged: judged, readUnder: readUnder, current: 4)
+                    let expected: TodayCardFeed.Privacy
+                    if !readable || !judged || readUnder == nil { expected = .unknown }
+                    else { expected = readUnder == 4 ? .current : .changing }
+                    XCTAssertEqual(privacy, expected, "readable \(readable), judged \(judged), read under \(String(describing: readUnder))")
+                }
+            }
+        }
+    }
+
+    /// B9b: Today reads again (checked every 30 seconds in the foreground) after a read while some cards have no
+    /// notes, the cards are unavailable, the marks could not judge them, or a charge run may have rewritten them;
+    /// never before the first read, and not while every card has notes under the marks now and no run has
+    /// written since.
+    func testTodayReadsAgainOnlyWhileTheCardsAreIncomplete() {
+        let done = TodayCardFeed.page(.cards([card(0, written("A")), card(1, .private)]), privacy: .current)
+        let waiting = TodayCardFeed.page(.cards([card(0, written("A")), card(1, .notWritten)]), privacy: .current)
+        let unavailable = TodayCardFeed.page(.unavailable, privacy: .current)
+        let unjudged = TodayCardFeed.page(.cards([card(0, .private)]), privacy: .unknown)
+        XCTAssertFalse(TodayCardFeed.readsAgain(done, privacy: .current, hasRead: true, cardsWritten: false))
+        XCTAssertTrue(TodayCardFeed.readsAgain(waiting, privacy: .current, hasRead: true, cardsWritten: false))
+        XCTAssertTrue(TodayCardFeed.readsAgain(unavailable, privacy: .current, hasRead: true, cardsWritten: false))
+        XCTAssertTrue(TodayCardFeed.readsAgain(unjudged, privacy: .unknown, hasRead: true, cardsWritten: false))
+        for page in [done, waiting, unavailable, unjudged] {
+            for written in [false, true] {
+                XCTAssertFalse(TodayCardFeed.readsAgain(page, privacy: .unknown, hasRead: false, cardsWritten: written))
+            }
+        }
+        // A read under an older revision is replaced by the read the revision change starts, not by the poll.
+        XCTAssertFalse(TodayCardFeed.readsAgain(TodayCardFeed.page(.cards([card(0, written("A"))]), privacy: .changing),
+                                                privacy: .changing, hasRead: true, cardsWritten: false))
+    }
+
+    /// Codex review of d0c153c: a day whose cards all have notes is read again once a charge run may have
+    /// rewritten them (an extractive card upgraded to the model's notes): while a run is running, and once
+    /// after another run has ended. Nothing while no run has run since the read.
+    func testCompleteCardsAreReadAgainAfterAChargeRunWrites() {
+        let done = TodayCardFeed.page(.cards([card(0, written("A", byModel: false))]), privacy: .current)
+        let read = TodayCardFeed.CardWrites(finishedRuns: 4, running: false)
+        let same = TodayCardFeed.CardWrites(finishedRuns: 4, running: false)
+        let running = TodayCardFeed.CardWrites(finishedRuns: 4, running: true)
+        let ended = TodayCardFeed.CardWrites(finishedRuns: 5, running: false)
+        XCTAssertFalse(TodayCardFeed.cardsMayHaveChanged(since: read, now: same))
+        XCTAssertTrue(TodayCardFeed.cardsMayHaveChanged(since: read, now: running))
+        XCTAssertTrue(TodayCardFeed.cardsMayHaveChanged(since: read, now: ended))
+        XCTAssertTrue(TodayCardFeed.cardsMayHaveChanged(since: nil, now: same))
+        XCTAssertFalse(TodayCardFeed.readsAgain(done, privacy: .current, hasRead: true,
+                                                cardsWritten: TodayCardFeed.cardsMayHaveChanged(since: read, now: same)))
+        XCTAssertTrue(TodayCardFeed.readsAgain(done, privacy: .current, hasRead: true,
+                                               cardsWritten: TodayCardFeed.cardsMayHaveChanged(since: read, now: ended)))
+    }
+
+    /// B6: callers that arrive while the shared run is under way wait for it; a caller after it ends starts another.
+    func testASharedRunServesEveryCallerThatArrivesWhileItRuns() async {
+        let counter = RunCounter()
+        // Each run lasts a second, far longer than eight callers take to arrive.
+        let shared = TodaySharedRun {
+            await counter.started()
+            try? await Task.sleep(nanoseconds: 1_000_000_000)
+        }
+        await withTaskGroup(of: Void.self) { group in
+            for _ in 0..<8 { group.addTask { await shared.run() } }
+        }
+        let first = await counter.runs
+        XCTAssertEqual(first, 1)
+        await shared.run()
+        let second = await counter.runs
+        XCTAssertEqual(second, 2)
     }
 
     /// Clean-room: the card wording is Keeper's own, with no other product's names.
@@ -152,4 +251,10 @@ final class TodayCardFeedTests: XCTestCase {
                        TodayCardFeed.unknownStatus, TodayCardFeed.unavailableNotice, TodayCardFeed.notReadyNotice]
         for text in strings { XCTAssertFalse(text.localizedCaseInsensitiveContains("limitless"), text) }
     }
+}
+
+/// Counts the shared run's runs.
+private actor RunCounter {
+    private(set) var runs = 0
+    func started() { runs += 1 }
 }

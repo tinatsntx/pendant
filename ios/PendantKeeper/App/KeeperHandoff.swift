@@ -256,6 +256,7 @@ final class KeeperAIState {
     }
 
     private func apply(_ loaded: Loaded, written: Int) {
+        let wasLoaded = marksLoaded, previousMarks = self.marks, previousProblem = marksProblem
         switches.loaded(written: written)
         if let marks = loaded.marks {
             self.marks = marks
@@ -268,7 +269,9 @@ final class KeeperAIState {
         notesProblem = loaded.notesProblem
         marksLoaded = true
         revision += 1
-        privacyRevision += 1
+        // Only when what Today's cards are judged by changed: a read of the same marks (every return to the
+        // foreground) leaves the cards shown. A mark request moves it in `changeMark`.
+        if !wasLoaded || self.marks != previousMarks || marksProblem != previousProblem { privacyRevision += 1 }
     }
 
     /// Whether the switch for the day as it is listed (`shown`, the interval its passages were grouped
