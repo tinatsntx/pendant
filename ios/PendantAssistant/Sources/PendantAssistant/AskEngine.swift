@@ -157,8 +157,9 @@ public struct AskEngine: Sendable {
     public static let questionCharacters = 1_000
     public static let maxOutputTokens = 512
     public static let phraseResults = 10
-    /// Words of a question phrase-searched alone when its words together find nothing more.
-    public static let phraseWords = 4
+    /// Words of a question phrase-searched alone when its words together find nothing more. A question with
+    /// more words is searched in part, so its result is never "every match is Private".
+    public static let phraseWords = 8
     /// The most hits phrase search reads for one query, Private ones included, before it stops looking.
     public static let phraseScanLimit = 1_000
 
@@ -299,28 +300,9 @@ public struct AskEngine: Sendable {
             return reply(.model, "", state: .failed(AskWording.searchFailed(error)))
         }
         var notices = Self.notices(for: result)
-        // Only Private matches: say so, call no model, list no source.
-        if result.allMatchesPrivate { return reply(.allMatchesPrivate, AskWording.allMatchesPrivate, notices: notices) }
         let passages = Array(result.passages.prefix(Self.passagesOnDevice))
-        if passages.isEmpty {
-            let found = await phraseResults(for: turn)
-            if found.privateLeftOut {
-                // Every phrase match was read and each one is Private: the same claim as retrieval's
-                // `allMatchesPrivate`, and only then. No source is listed.
-                if result.nothingMatched, result.indexComplete, found.results.isEmpty, found.exhaustive {
-                    return reply(.allMatchesPrivate, AskWording.allMatchesPrivate, notices: notices)
-                }
-                notices.append(.privateLeftOut)
-            }
-            if !found.exhaustive, found.results.count < Self.phraseResults, !notices.contains(.searchIncomplete) {
-                notices.append(.searchIncomplete)
-            }
-            if result.nothingMatched {
-                let text = found.results.isEmpty ? AskWording.nothingFound
-                    : AskWording.nothingFound + " " + AskWording.phraseResults
-                return reply(.nothingFound, text, notices: notices, results: found.results)
-            }
-            return reply(.nothingUsable, AskWording.nothingUsable, notices: notices, results: found.results)
+        if result.allMatchesPrivate || passages.isEmpty {
+            return await fallback(for: turn, result: result, notices: notices, reply: reply)
         }
 
         let destination: AskDestination
@@ -394,6 +376,42 @@ public struct AskEngine: Sendable {
         }
         return AskAnswer(id: id, text: checked.text, kind: .model, state: state, citations: checked.citations, notices: notices,
                          destination: shown, sources: assembled.sources, answered: now())
+    }
+
+    /// The reply when no passage can be sent: every passage match is Private, or none could be used.
+    /// Phrase search runs first, since recordings carried over from an older index (issue #37) have no
+    /// passages and only it can see them. "Nothing outside your Private recordings" is claimed only when
+    /// retrieval and phrase search both read every match they could, found nothing allowed, left something
+    /// out as Private, and the marks could judge (review round 1 of PR #58: P1-P3). Otherwise Ask offers
+    /// what phrase search found, says what was left out, and says when the search or the marks fell short.
+    func fallback(for turn: AskTurn, result: RetrievalResult, notices: [AskNotice],
+                  reply: (AskAnswerKind, String, AskAnswerState, [AskNotice], [AskSearchResult]) -> AskAnswer) async -> AskAnswer {
+        var notices = notices
+        let found = await phraseResults(for: turn)
+        let leftOutPrivate = result.allMatchesPrivate || found.privateLeftOut
+        // Marks that can't judge make everything Private: say so, never claim it.
+        var cantJudge: String?
+        if leftOutPrivate, let reason = await marks.unavailable() {
+            cantJudge = reason
+            if !notices.contains(.marksUnavailable(reason)) { notices.append(.marksUnavailable(reason)) }
+        }
+        let retrievalAllPrivate = result.allMatchesPrivate
+            || (result.nothingMatched && result.indexComplete && found.privateLeftOut)
+        if retrievalAllPrivate, found.results.isEmpty, found.exhaustive, cantJudge == nil {
+            return reply(.allMatchesPrivate, AskWording.allMatchesPrivate, .complete, notices, [])
+        }
+        if leftOutPrivate, !notices.contains(.privateLeftOut) { notices.append(.privateLeftOut) }
+        if !found.exhaustive, found.results.count < Self.phraseResults, !notices.contains(.searchIncomplete) {
+            notices.append(.searchIncomplete)
+        }
+        if !found.results.isEmpty {
+            return reply(.nothingFound, AskWording.nothingFound + " " + AskWording.phraseResults, .complete, notices, found.results)
+        }
+        if let cantJudge { return reply(.nothingUsable, AskWording.marksUnavailable(cantJudge), .complete, notices, []) }
+        if result.nothingMatched || result.allMatchesPrivate {
+            return reply(.nothingFound, AskWording.nothingFound, .complete, notices, [])
+        }
+        return reply(.nothingUsable, AskWording.nothingUsable, .complete, notices, [])
     }
 
     static func notices(for result: RetrievalResult) -> [AskNotice] {
@@ -499,6 +517,9 @@ public struct AskEngine: Sendable {
         // of its first few words alone.
         var queries = [words.joined(separator: " ")]
         if words.count > 1 { queries += words.prefix(Self.phraseWords) }
+        // A word never searched alone may be in an allowed recording: the scan is then not exhaustive, so
+        // Ask never claims every match is Private (review round 1 of PR #58, P1).
+        if words.count > Self.phraseWords { found.exhaustive = false }
         var judged: Set<PassageLink> = []
         for query in queries where found.results.count < Self.phraseResults {
             var limit = Self.phraseResults
