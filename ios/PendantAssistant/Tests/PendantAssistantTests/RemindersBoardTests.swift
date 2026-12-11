@@ -280,7 +280,8 @@ private func board(_ book: TodoBook, filter: RemindersFilter = .all) async throw
     sources.loaded(rows, token: sourceToken, revision: 1)
     #expect(sources.shown(revision: 1)?.map(\.quote) == ["Call the bank", nil])
     #expect(sources.shown(revision: 2)?.map(\.quote) == [nil, nil])
-    #expect(sources.shown(revision: 2)?.map(\.note) == [nil, nil])
+    // GM6: while stale they say they wait for the marks, not that the recording is Private.
+    #expect(sources.shown(revision: 2)?.map(\.note) == [RemindersWording.checkingSource, RemindersWording.checkingSource])
 }
 
 @Test func changedAndPrivateSourceRowsNeverShowWords() {
@@ -292,7 +293,11 @@ private func board(_ book: TodoBook, filter: RemindersFilter = .all) async throw
     #expect(changed.note == RemindersWording.sourceChanged)
     #expect(!changed.note!.contains("passport"))
     let timeOnly = RemindersSourceRow(TodoSourceListing(source: source, content: .timeOnly))
-    #expect(timeOnly.quote == nil && timeOnly.note == nil && !timeOnly.changed)
+    #expect(timeOnly.quote == nil && !timeOnly.changed)
+    // GM6: why only its time shows, as far as the marks could tell, and never its words.
+    #expect(timeOnly.note == RemindersWording.timeOnlySource)
+    #expect(RemindersSourceRow(TodoSourceListing(source: source, content: .timeOnly), privacyKnown: false).note == RemindersWording.checkingSource)
+    for row in [changed, timeOnly] { #expect(!(row.note ?? "").contains("passport")) }
     #expect(timeOnly.date == source.date)
     // Each still plays from its passage.
     for row in [quoted, changed, timeOnly] { #expect(row.route == .passage(recordingID: source.recordingID, offset: source.startOffset)) }
@@ -493,4 +498,169 @@ private actor PulledDaysStore: TodoStore {
     for time in ["24:00", "09:60", "9:00", "ab:cd", "09:00:00", ""] {
         #expect(RemindersCalendar.date(of: TodoDue(day: "2026-12-02", time: time), in: phone) == nil, "\(time)")
     }
+}
+
+/// GM2: while the marks can't judge (a day marked and the privacy index stale), the tab's read brings the index up to
+/// date first, so a suggestion from a recording that isn't Private shows and its sources show their quotes; with the
+/// marks able to judge, nothing is refreshed; and a refresh that can't help leaves the read saying the marks
+/// couldn't judge rather than that the recordings are Private.
+@Test func theTabsReadsBringThePrivacyIndexUpToDateFirst() async throws {
+    let index = AskIndex()
+    let id = askID(40)
+    index.add(id, day: "2026-12-02", ["I must post the forms today."])
+    let passage = try #require(try await index.passages(ofRecording: id, ordinals: 0...0).passages.first)
+    let source = TodoSource(recordingID: id, ordinal: 0, startOffset: passage.startOffset, endOffset: passage.endOffset, date: passage.date,
+                            quote: "post the forms", passageHash: passage.hash, recordingRevision: passage.sourceRevision,
+                            sourceVersion: passage.version)
+    let todo = todoItem("forms", .suggested, sources: [source])
+    let store = MemoryTodoStore()
+    await store.seed([todo])
+    // A stale index with a day marked: the marks judge every recording Private and say they can't judge.
+    let marks = SwitchableMarks([id])
+    marks.setUnavailable("still checking")
+    let refreshes = RefreshCounter()
+    let current: @Sendable () async -> Void = {
+        await refreshes.add()
+        marks.set([])
+        marks.setUnavailable(nil)
+    }
+    let book = book(store, marks: marks, index: index)
+    let snapshot = try await book.remindersSnapshot(refreshingIndex: current)
+    #expect(await refreshes.count == 1)
+    #expect(snapshot.todos.map(\.id) == ["forms"] && snapshot.heldBack == 0 && snapshot.privacyKnown)
+    #expect(RemindersBoard.badge(snapshot) == 1)
+    // The sheet's sources, likewise.
+    marks.set([id])
+    marks.setUnavailable("still checking")
+    let rows = await book.remindersSources(of: todo, refreshingIndex: current)
+    #expect(await refreshes.count == 2)
+    #expect(rows.map(\.quote) == ["post the forms"])
+    // Marks that can judge: no refresh.
+    _ = try await book.remindersSnapshot(refreshingIndex: current)
+    _ = await book.remindersSources(of: todo, refreshingIndex: current)
+    #expect(await refreshes.count == 2)
+    // A refresh that can't bring the index up to date (a locked iPhone): held back, waiting for the marks.
+    marks.set([id])
+    marks.setUnavailable("still checking")
+    let stuck = try await book.remindersSnapshot(refreshingIndex: { await refreshes.add() })
+    #expect(stuck.todos.isEmpty && stuck.heldBack == 1 && !stuck.privacyKnown)
+    let waiting = RemindersBoard.make(stuck, today: "2026-12-02", filter: .all)
+    #expect(waiting.heldBackNote == RemindersWording.heldBackNote(known: false))
+    #expect(waiting.empty == nil)
+    let stuckRows = await book.remindersSources(of: todo, refreshingIndex: { await refreshes.add() })
+    #expect(stuckRows.map(\.quote) == [nil])
+    #expect(stuckRows.map(\.note) == [RemindersWording.checkingSource])
+}
+
+private actor RefreshCounter {
+    private(set) var count = 0
+    func add() { count += 1 }
+}
+
+/// GM6: the held-back note says Private only as far as the marks could tell, and a stale read's hidden suggestions
+/// count as waiting for the marks.
+@Test func theHeldBackNoteSaysPrivateOnlyWhenTheMarksJudged() {
+    let judged = RemindersBoard.make(RemindersSnapshot(lists: lists, todos: [todoItem("mine", .accepted)], heldBack: 1), today: "2026-12-02", filter: .all)
+    #expect(judged.heldBackNote == RemindersWording.heldBackNote(known: true))
+    let none = RemindersBoard.make(RemindersSnapshot(lists: lists, todos: [todoItem("mine", .accepted)]), today: "2026-12-02", filter: .all)
+    #expect(none.heldBackNote == nil)
+    let stale = RemindersSnapshot(lists: lists, todos: [pulled("s"), todoItem("mine", .accepted)]).withoutSuggestions
+    #expect(stale.heldBack == 1 && !stale.privacyKnown)
+    #expect(RemindersBoard.make(stale, today: "2026-12-02", filter: .all).heldBackNote == RemindersWording.heldBackNote(known: false))
+    #expect(RemindersWording.heldBackNote(known: false) != RemindersWording.heldBackNote(known: true))
+    #expect(!RemindersWording.heldBackNote(known: false).contains("Private now"))
+    #expect(!RemindersWording.checkingSource.contains("Private now"))
+}
+
+/// GM3: an open sheet finds its to-do in the whole read, whatever the list filter; a stale read hides a
+/// suggestion's words but keeps the sheet; only a read under the current marks that no longer lists the to-do
+/// closes it.
+@Test func theDetailSheetClosesOnlyWhenACurrentReadLacksItsToDo() {
+    var read = RemindersRead<RemindersSnapshot>()
+    #expect(read.sheet(for: "s", revision: 1) == .waiting)
+    let suggestion = pulled("s", list: "home")
+    let mine = todoItem("mine", .accepted)
+    read.loaded(RemindersSnapshot(lists: lists, todos: [suggestion, mine]), token: read.beginRead(), revision: 1)
+    // Under a filter that doesn't list it, it is still found (a failed partial save that moved it, GM3 c).
+    #expect(RemindersBoard.make(read.value!, today: "2026-12-02", filter: .list(TodoList.defaultID)).todo("s") == nil)
+    #expect(read.sheet(for: "s", revision: 1) == .todo(suggestion, hidden: false))
+    // A mark asked for since (GM3 a): its words wait, the sheet stays.
+    #expect(read.sheet(for: "s", revision: 2) == .todo(suggestion, hidden: true))
+    #expect(read.sheet(for: "mine", revision: 2) == .todo(mine, hidden: false))
+    // A read under the new marks without it: gone. One with it: shown again.
+    read.loaded(RemindersSnapshot(lists: lists, todos: [mine], heldBack: 1), token: read.beginRead(), revision: 2)
+    #expect(read.sheet(for: "s", revision: 2) == .gone)
+    // A stale read without it never closes it.
+    #expect(read.sheet(for: "s", revision: 3) == .waiting)
+    // Nor does a read whose marks couldn't judge, which leaves every suggestion out.
+    read.loaded(RemindersSnapshot(lists: lists, todos: [mine], heldBack: 1, privacyKnown: false), token: read.beginRead(), revision: 2)
+    #expect(read.sheet(for: "s", revision: 2) == .waiting)
+    // A dismissed to-do is gone.
+    var dismissed = mine
+    dismissed.state = .dismissed
+    read.loaded(RemindersSnapshot(lists: lists, todos: [dismissed]), token: read.beginRead(), revision: 3)
+    #expect(read.sheet(for: "mine", revision: 3) == .gone)
+}
+
+/// GM3 b: a charging run updates an open suggestion's text and due date. Fields the owner left alone follow the
+/// update and are never written back over it, so Accept keeps the run's words and doesn't mark the to-do edited;
+/// a field the owner changed is saved as they left it.
+@Test func untouchedFieldsFollowAChargingRunAndAreNeverWrittenBack() async throws {
+    let store = MemoryTodoStore()
+    let opened = pulled("forms", due: "2026-12-03")
+    await store.seed([opened])
+    let book = book(store)
+    var draft = RemindersDraft(opened, in: phone)
+    // The charging run rewrites the suggestion while the sheet is open.
+    var latest = opened
+    latest.text = "Post the forms before noon"
+    latest.due = TodoDue(day: "2026-12-04", time: "11:00")
+    await store.seed([latest])
+    // Untouched: nothing is written, whether or not the sheet saw the update yet.
+    #expect(draft.edits(onto: latest, in: phone) == RemindersEdits(text: latest.text, listID: latest.listID, due: latest.due))
+    try await book.save(draft, onto: latest, in: phone)
+    try await book.apply(.accept, to: latest.id)
+    let accepted = try #require(await store.todo("forms"))
+    #expect(accepted.text == "Post the forms before noon" && accepted.due == latest.due && !accepted.edited)
+    #expect(accepted.state == .accepted)
+    // The sheet follows the update for every untouched field.
+    draft.follow(latest, in: phone)
+    #expect(draft.text == latest.text && draft.due.due(in: phone) == latest.due && !draft.due.touched)
+    // A field the owner changed is kept through an update and saved; the others still follow.
+    draft.listID = "home"
+    var again = accepted
+    again.text = "Post the forms by noon"
+    draft.follow(again, in: phone)
+    #expect(draft.listID == "home" && draft.text == "Post the forms by noon")
+    #expect(draft.edits(onto: again, in: phone) == RemindersEdits(text: again.text, listID: "home", due: again.due))
+    draft.text = "Post the forms"
+    #expect(draft.edits(onto: again, in: phone).text == "Post the forms")
+}
+
+/// GM5: a count shows only while it was read under the current Private marks, and not after it was set aside.
+@Test func theBadgeShowsOnlyACountReadUnderTheCurrentMarks() {
+    var badge = RemindersRead<Int>()
+    #expect(badge.current(revision: 0) == nil)
+    badge.loaded(3, token: badge.beginRead(), revision: 4)
+    #expect(badge.current(revision: 4) == 3)
+    #expect(badge.current(revision: 5) == nil)
+    badge.invalidate()
+    #expect(badge.current(revision: 4) == nil)
+    badge.loaded(2, token: badge.beginRead(), revision: 5)
+    #expect(badge.current(revision: 5) == 2)
+}
+
+/// GM8: Dismiss (and Delete) save no edit first; Accept, Done and Undo save the edits, then act.
+@Test func dismissSavesNoEditFirst() async throws {
+    #expect(RemindersAction.allCases.filter(\.savesEditsFirst) == [.accept, .done, .undo])
+    // Text too long to save never blocks turning the suggestion down.
+    let store = MemoryTodoStore()
+    let suggestion = pulled("forms")
+    await store.seed([suggestion])
+    let book = book(store)
+    var draft = RemindersDraft(suggestion, in: phone)
+    draft.text = String(repeating: "x", count: TodoExtraction.maximumText + 1)
+    await #expect(throws: TodoTextInvalid.self) { try await book.save(draft, onto: suggestion, in: phone) }
+    try await book.apply(.dismiss, to: suggestion.id)
+    #expect(await store.todo("forms")?.state == .dismissed)
 }

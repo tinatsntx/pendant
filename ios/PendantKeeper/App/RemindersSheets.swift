@@ -12,7 +12,10 @@ import UIKit
 
 /// A to-do's details: edit its text, list and due date, act on it, delete it, and play its sources.
 struct RemindersDetailSheet: View {
+    /// The to-do as last read: it follows the tab's reads while the sheet is open.
     let todo: Todo
+    /// A suggestion whose words wait for a read under the current Private marks (`RemindersSheetContent`).
+    let hidden: Bool
     let lists: [TodoList]
     let privacyRevision: Int
     /// Opens a source's recording once the sheet has closed.
@@ -21,36 +24,36 @@ struct RemindersDetailSheet: View {
     @Environment(KeeperRemindersService.self) private var service
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scenePhase
-    @State private var text: String
-    @State private var listID: String
-    /// The due-date pickers; the stored due date is saved back untouched unless the owner changes them.
-    @State private var editor: RemindersDueEditor
+    /// The owner's edits: a field left alone follows the to-do as it is read again and is never written back over
+    /// it; the due date is saved back as stored unless its pickers are changed.
+    @State private var draft: RemindersDraft
     @State private var sources = RemindersRead<[RemindersSourceRow]>()
     @State private var sourcesProblem: String?
     @State private var problem: String?
     @State private var confirmingDelete = false
     @State private var working = false
 
-    init(todo: Todo, lists: [TodoList], privacyRevision: Int, play: @escaping (RemindersRoute) -> Void, changed: @escaping () -> Void) {
+    init(todo: Todo, hidden: Bool, lists: [TodoList], privacyRevision: Int, play: @escaping (RemindersRoute) -> Void,
+         changed: @escaping () -> Void) {
         self.todo = todo
+        self.hidden = hidden
         self.lists = lists
         self.privacyRevision = privacyRevision
         self.play = play
         self.changed = changed
-        _text = State(initialValue: todo.text)
-        _listID = State(initialValue: todo.listID)
-        _editor = State(initialValue: RemindersDueEditor(todo.due, in: .current))
+        _draft = State(initialValue: RemindersDraft(todo, in: .current))
     }
 
     /// What the sources are read under: the Private marks, the to-dos (a charging run may have re-transcribed a
-    /// source), and whether Keeper is in the foreground.
+    /// source), the to-do's own sources, and whether Keeper is in the foreground.
     private struct SourceReload: Hashable {
         let privacy: Int
         let revision: Int
+        let sources: [TodoSource]
         let active: Bool
     }
 
-    private var canSave: Bool { !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !working }
+    private var canSave: Bool { !hidden && !draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !working }
 
     var body: some View {
         NavigationStack {
@@ -59,33 +62,39 @@ struct RemindersDetailSheet: View {
                     Label(problem, systemImage: "exclamationmark.triangle").foregroundStyle(.secondary)
                 }
                 Section {
-                    RemindersTextEditor(text: $text)
+                    if hidden {
+                        Text(RemindersWording.checkingSuggestion).foregroundStyle(.secondary)
+                    } else {
+                        RemindersTextEditor(text: $draft.text)
+                    }
                 } header: {
                     Text("To-do")
                 } footer: {
                     Text(stateNote)
                 }
                 Section("Details") {
-                    Picker("List", selection: $listID) {
+                    Picker("List", selection: $draft.listID) {
                         ForEach(lists) { list in
                             Text(verbatim: list.name).tag(list.id)
                         }
                     }
-                    Toggle("Due date", isOn: $editor.hasDue.animation())
-                    if editor.hasDue {
-                        DatePicker("Day", selection: $editor.date, displayedComponents: .date)
-                        Toggle("Time", isOn: $editor.hasTime.animation())
-                        if editor.hasTime {
-                            DatePicker("Time", selection: $editor.date, displayedComponents: .hourAndMinute)
+                    Toggle("Due date", isOn: $draft.due.hasDue.animation())
+                    if draft.due.hasDue {
+                        DatePicker("Day", selection: $draft.due.date, displayedComponents: .date)
+                        Toggle("Time", isOn: $draft.due.hasTime.animation())
+                        if draft.due.hasTime {
+                            DatePicker("Time", selection: $draft.due.date, displayedComponents: .hourAndMinute)
                         }
                     }
                 }
                 Section {
+                    // Dismiss turns the suggestion down as it is: it saves nothing first, so text that can't be saved
+                    // never blocks it.
                     ForEach(RemindersAction.available(for: todo).filter { $0 != .delete }, id: \.self) { action in
-                        Button { Task { await saveThen(action) } } label: {
+                        Button { Task { await run(action) } } label: {
                             Label(RemindersWording.action(action), systemImage: Self.symbol(action))
                         }
-                        .disabled(!canSave)
+                        .disabled(action.savesEditsFirst ? !canSave : working)
                     }
                     Button(role: .destructive) { confirmingDelete = true } label: {
                         Label(RemindersWording.action(.delete), systemImage: "trash")
@@ -111,11 +120,14 @@ struct RemindersDetailSheet: View {
             // to-dos change (a charging run may have re-transcribed a source) or Keeper comes back to the
             // foreground. Until that read lands they show their time only, so the sheet never shows a quote
             // TodoBook would now withhold.
-            .task(id: SourceReload(privacy: privacyRevision, revision: service.revision, active: scenePhase == .active)) {
+            .task(id: SourceReload(privacy: privacyRevision, revision: service.revision, sources: todo.sources, active: scenePhase == .active)) {
                 guard scenePhase == .active else { return }
                 await loadSources()
             }
             .onChange(of: service.revision) { sources.invalidate() }
+            .onChange(of: todo.sources) { sources.invalidate() }
+            // A field the owner left alone follows the to-do as a charging run updates it.
+            .onChange(of: todo) { _, latest in draft.follow(latest, in: .current) }
             .onChange(of: scenePhase) { _, phase in
                 if phase != .active { sources.invalidate() }
             }
@@ -140,10 +152,10 @@ struct RemindersDetailSheet: View {
                                 if let quote = row.quote {
                                     Text(verbatim: "\u{201C}\(quote)\u{201D}")
                                         .multilineTextAlignment(.leading)
-                                } else if let note = row.note {
+                                }
+                                // Why only its time shows, saying Private only as far as the marks could tell.
+                                if let note = row.note {
                                     Text(note).font(.footnote).foregroundStyle(.secondary)
-                                } else {
-                                    Text(RemindersWording.privateSource).font(.footnote).foregroundStyle(.secondary)
                                 }
                             }
                         } icon: {
@@ -190,7 +202,7 @@ struct RemindersDetailSheet: View {
             if !Task.isCancelled, sources.isCurrent(token) { sourcesProblem = service.problem ?? RemindersWording.couldNotRead }
             return
         }
-        let rows = await todos.book.sources(of: todo).map(RemindersSourceRow.init)
+        let rows = await todos.book.remindersSources(of: todo, refreshingIndex: KeeperTodos.refreshPrivacyIndex)
         guard !Task.isCancelled else { return }
         if sources.loaded(rows, token: token, revision: revision) { sourcesProblem = nil }
     }
@@ -201,7 +213,7 @@ struct RemindersDetailSheet: View {
         working = true
         defer { working = false }
         do {
-            try await todos.book.save(todo, text: text, listID: listID, due: editor.due(in: .current))
+            try await todos.book.save(draft, onto: todo, in: .current)
             if let action { try await todos.book.apply(action, to: todo.id) }
             changed()
             dismiss()
@@ -214,7 +226,37 @@ struct RemindersDetailSheet: View {
         }
     }
 
+    private func run(_ action: RemindersAction) async {
+        if action.savesEditsFirst {
+            await saveThen(action)
+        } else {
+            await applyOnly(action)
+        }
+    }
+
+    /// Applies `action` as it is, saving no edit first (Dismiss), then closes.
+    private func applyOnly(_ action: RemindersAction) async {
+        guard !working else { return }
+        working = true
+        defer { working = false }
+        guard let todos = await service.open() else {
+            problem = service.problem ?? RemindersWording.couldNotSave
+            return
+        }
+        do {
+            try await todos.book.apply(action, to: todo.id)
+            changed()
+            dismiss()
+        } catch {
+            problem = RemindersWording.couldNotSave
+            changed()
+        }
+    }
+
     private func delete() async {
+        guard !working else { return }
+        working = true
+        defer { working = false }
         guard let todos = await service.open() else { return }
         do {
             try await todos.book.apply(.delete, to: todo.id)
@@ -387,10 +429,13 @@ struct RemindersListsSheet: View {
                                 titleVisibility: .visible, presenting: deleting) { list in
                 Button("Delete List", role: .destructive) { Task { await delete(list) } }
             } message: { list in
-                Text(RemindersWording.deleteListMessage(list, defaultList: defaultList))
+                Text(RemindersWording.deleteListMessage(list, defaultList: currentDefault))
             }
         }
     }
+
+    /// Keeper's own list as last read here, so a rename made in this sheet shows in the delete confirmation.
+    private var currentDefault: TodoList { shown.first(where: \.isDefault) ?? defaultList }
 
     private var alertTitle: String { naming == .new ? "New List" : "Rename List" }
     private var alertButton: String { naming == .new ? "Create" : "Rename" }

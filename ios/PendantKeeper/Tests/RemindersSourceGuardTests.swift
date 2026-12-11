@@ -114,12 +114,14 @@ final class RemindersSourceGuardTests: XCTestCase {
     func testPrivateMarksHideSuggestionsAndQuotesAtOnce() throws {
         let views = try code("RemindersViews.swift")
         XCTAssertTrue(views.contains("read.shown(revision: aiState.privacyRevision).map { RemindersBoard.make($0, today: today, filter: filter) }"))
-        XCTAssertTrue(views.contains(".task(id: Reload(revision: service.revision, privacy: aiState.privacyRevision, active: scenePhase == .active))"))
+        XCTAssertTrue(views.contains(".task(id: Reload(revision: service.revision, privacy: aiState.privacyRevision, active: scenePhase == .active,"))
         XCTAssertTrue(views.contains("if read.loaded(snapshot, token: token, revision: revision) {"))
-        XCTAssertTrue(views.contains("let snapshot = try await todos.book.remindersSnapshot(refreshingIndex: KeeperTodos.refreshPrivacyIndex)\n            // A read the privacy revision moved past is dropped"))
+        let load = section(views, from: "private func load() async {", to: "\n    }\n")
+        XCTAssertTrue(load.contains("let snapshot = try await todos.book.remindersSnapshot(refreshingIndex: KeeperTodos.refreshPrivacyIndex)"))
+        XCTAssertLessThan(offset(of: "remindersSnapshot(refreshingIndex:", in: load), offset(of: "if read.loaded(snapshot, token: token, revision: revision) {", in: load))
         let sheets = try code("RemindersSheets.swift")
         XCTAssertTrue(sheets.contains("} else if let rows = sources.shown(revision: privacyRevision) {"))
-        XCTAssertTrue(sheets.contains(".task(id: SourceReload(privacy: privacyRevision, revision: service.revision, active: scenePhase == .active)) {\n                guard scenePhase == .active else { return }\n                await loadSources()\n            }"))
+        XCTAssertTrue(sheets.contains(".task(id: SourceReload(privacy: privacyRevision, revision: service.revision, sources: todo.sources, active: scenePhase == .active)) {\n                guard scenePhase == .active else { return }\n                await loadSources()\n            }"))
         XCTAssertEqual(occurrences(of: "source.quote", in: sheets), 0)
         XCTAssertEqual(occurrences(of: ".quote", in: sheets), 1)
         XCTAssertTrue(sheets.contains("if let quote = row.quote {"))
@@ -197,7 +199,7 @@ final class RemindersSourceGuardTests: XCTestCase {
     /// comes back to the foreground, and shows them with their time only from the moment either happens until then.
     func testAnOpenDetailSheetReadsItsSourcesAgain() throws {
         let sheets = try code("RemindersSheets.swift")
-        XCTAssertTrue(sheets.contains(".task(id: SourceReload(privacy: privacyRevision, revision: service.revision, active: scenePhase == .active)) {"))
+        XCTAssertTrue(sheets.contains(".task(id: SourceReload(privacy: privacyRevision, revision: service.revision, sources: todo.sources, active: scenePhase == .active)) {"))
         XCTAssertTrue(sheets.contains(".onChange(of: service.revision) { sources.invalidate() }"))
         XCTAssertTrue(sheets.contains(".onChange(of: scenePhase) { _, phase in\n                if phase != .active { sources.invalidate() }"))
         XCTAssertEqual(occurrences(of: ".task(id: privacyRevision)", in: sheets), 0)
@@ -238,7 +240,7 @@ final class RemindersSourceGuardTests: XCTestCase {
         }
         let todos = try code("KeeperTodos.swift")
         XCTAssertTrue(todos.contains("static let refreshPrivacyIndex: @Sendable () async -> Void = { await KeeperAutomation.todayPrivacyRefresh.run() }"))
-        XCTAssertTrue(views.contains("archive: read.value?.privacyKnown == false ? automation.media.map(\\.refreshID) ?? -1 : nil)) {"))
+        XCTAssertTrue(views.contains("archive: read.value?.privacyKnown == false ? automation.media?.refreshID ?? -1 : nil)) {"))
     }
 
     /// GM3: the detail sheet finds its to-do in the whole read, not the filtered board; a stale read hides a

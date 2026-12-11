@@ -26,12 +26,12 @@ final class KeeperRemindersService {
     private(set) var problem: String?
     /// Moves after a to-do or list changes here or in a charging run, so the tab and its badge read again.
     private(set) var revision = 0
-    /// Suggestions waiting for a decision (`RemindersBoard.badge`). Zero hides the badge.
-    private(set) var badge = 0
+    /// Suggestions waiting for a decision (`RemindersBoard.badge`), tagged with the privacy revision they were read
+    /// under (Gemini's review of PR #63, GM5).
+    private(set) var badgeRead = RemindersRead<Int>()
     /// Whether no on-device model can pull to-dos now, so the extractive engine does. Nil until read.
     private(set) var simplerExtraction: Bool?
     @ObservationIgnored private var opening: Task<KeeperTodos?, Never>?
-    @ObservationIgnored private var badgeReads = 0
 
     private init() {}
 
@@ -63,24 +63,33 @@ final class KeeperRemindersService {
 
     func changed() { revision += 1 }
 
-    /// The badge from a read the tab just made.
-    func showBadge(_ count: Int) {
-        badgeReads += 1
-        badge = count
+    /// The tab's badge: shown only while it was read under the current Private marks, so it hides as soon as a
+    /// mark is asked for, and after a read that failed, until a read under the current marks lands. Zero hides it.
+    var badge: Int { badgeRead.current(revision: KeeperAIState.shared.privacyRevision) ?? 0 }
+
+    /// The badge from a read the tab just made, under privacy revision `revision`.
+    func showBadge(_ count: Int, readUnder revision: Int) {
+        let token = badgeRead.beginRead()
+        badgeRead.loaded(count, token: token, revision: revision)
     }
 
     /// Reads the badge, only once the to-dos' file exists (drawing the tab bar never creates it). A read that a
-    /// later one overtook is dropped.
+    /// later one overtook, or whose task was cancelled, is dropped; one that failed hides the badge.
     func refreshBadge() async {
-        badgeReads += 1
-        let token = badgeReads
+        let token = badgeRead.beginRead()
+        let revision = KeeperAIState.shared.privacyRevision
         let exists = await Task.detached(priority: .utility) { KeeperTodos.storeExists() }.value
         guard exists, let todos = await open() else {
-            if token == badgeReads { badge = 0 }
+            if !Task.isCancelled { badgeRead.loaded(0, token: token, revision: revision) }
             return
         }
-        guard let snapshot = try? await todos.book.remindersSnapshot(), token == badgeReads else { return }
-        badge = RemindersBoard.badge(snapshot)
+        do {
+            let snapshot = try await todos.book.remindersSnapshot(refreshingIndex: KeeperTodos.refreshPrivacyIndex)
+            guard !Task.isCancelled else { return }
+            badgeRead.loaded(RemindersBoard.badge(snapshot), token: token, revision: revision)
+        } catch {
+            if !Task.isCancelled, badgeRead.isCurrent(token) { badgeRead.invalidate() }
+        }
     }
 
     /// Whether Apple's on-device model can pull to-dos now (the same router the charging run uses).
@@ -98,6 +107,7 @@ final class KeeperRemindersService {
 /// and the recording a source opens.
 struct RemindersTab: View {
     @Environment(KeeperRemindersService.self) private var service
+    @Environment(KeeperAutomation.self) private var automation
     @Environment(\.scenePhase) private var scenePhase
     @State private var aiState = KeeperAIState.shared
     /// The pages shown (`RemindersRoute`; a passage's page is built only by `RemindersRoute.playing`).
@@ -143,11 +153,16 @@ struct RemindersTab: View {
                     }
                 }
         }
+        // The to-do is looked up in the whole read, not the filtered board, so a list filter or a mark asked for
+        // never closes its sheet or loses its edits.
         .sheet(item: $selected, onDismiss: openPendingRoute) { selection in
-            if let board, let todo = board.todo(selection.id) {
-                RemindersDetailSheet(todo: todo, lists: board.lists, privacyRevision: aiState.privacyRevision,
+            switch read.sheet(for: selection.id, revision: aiState.privacyRevision) {
+            case let .todo(todo, hidden):
+                RemindersDetailSheet(todo: todo, hidden: hidden, lists: read.value?.lists ?? [], privacyRevision: aiState.privacyRevision,
                                      play: { pendingRoute = $0 }, changed: changed)
-            } else {
+            case .waiting:
+                ProgressView()
+            case .gone:
                 ContentUnavailableView("To-Do Not Listed", systemImage: "checklist")
             }
         }
@@ -161,14 +176,21 @@ struct RemindersTab: View {
                 RemindersListsSheet(lists: board.lists, defaultList: board.defaultList, changed: changed)
             }
         }
-        // A to-do that leaves the board while its sheet is open (dismissed elsewhere, or hidden by a Private mark)
-        // closes the sheet.
-        .onChange(of: board?.todos.map(\.id)) { _, shown in
-            if let id = selected?.id, let shown, !shown.contains(id) { selected = nil }
+        // A to-do that a read under the current marks no longer lists (dismissed, deleted, replaced by a charging
+        // run, or Private now) closes its sheet.
+        .onChange(of: selectionGone) { _, gone in
+            if gone { selected = nil }
+        }
+        // A list deleted while it was chosen: the picker follows the board back to All.
+        .onChange(of: board?.filter) { _, shown in
+            if let shown, shown != filter { filter = shown }
         }
         // Read again when the tab appears, when Keeper comes to the foreground, after a change here or in a
-        // charging run, and as soon as a Private mark is asked for and once it is saved. No polling.
-        .task(id: Reload(revision: service.revision, privacy: aiState.privacyRevision, active: scenePhase == .active)) {
+        // charging run, and as soon as a Private mark is asked for and once it is saved. While the last read's marks
+        // couldn't judge, also when the archive opens or changes, so the next read brings the privacy index up to
+        // date (`refreshingIndex:`). No polling.
+        .task(id: Reload(revision: service.revision, privacy: aiState.privacyRevision, active: scenePhase == .active,
+                         archive: read.value?.privacyKnown == false ? automation.media?.refreshID ?? -1 : nil)) {
             guard scenePhase == .active else { return }
             await load()
         }
@@ -186,13 +208,18 @@ struct RemindersTab: View {
         let revision: Int
         let privacy: Int
         let active: Bool
+        let archive: Int?
+    }
+
+    private var selectionGone: Bool {
+        selected.map { read.sheet(for: $0.id, revision: aiState.privacyRevision) == .gone } ?? false
     }
 
     @ViewBuilder private var content: some View {
         if let board {
-            RemindersBoardList(board: board, filter: $filter, showsDone: $showsDone, problem: problems.shown,
+            RemindersBoardList(board: board, filter: Binding(get: { board.filter }, set: { filter = $0 }),
+                               showsDone: $showsDone, problem: problems.shown,
                                simplerExtraction: service.simplerExtraction == true,
-                               heldBack: read.value?.heldBack ?? 0,
                                open: { selected = RemindersSelection(id: $0.id) },
                                act: { action, todo in Task { await apply(action, to: todo) } })
                 .refreshable { await load() }
@@ -213,12 +240,12 @@ struct RemindersTab: View {
             return
         }
         do {
-            let snapshot = try await todos.book.remindersSnapshot()
+            let snapshot = try await todos.book.remindersSnapshot(refreshingIndex: KeeperTodos.refreshPrivacyIndex)
             // A read the privacy revision moved past is dropped: a later one follows (`task(id:)`).
             guard !Task.isCancelled else { return }
             if read.loaded(snapshot, token: token, revision: revision) {
                 problems.readSucceeded()
-                service.showBadge(RemindersBoard.badge(snapshot))
+                service.showBadge(RemindersBoard.badge(snapshot), readUnder: revision)
             }
         } catch {
             guard !Task.isCancelled, read.isCurrent(token) else { return }
@@ -261,7 +288,6 @@ private struct RemindersBoardList: View {
     @Binding var showsDone: Bool
     let problem: String?
     let simplerExtraction: Bool
-    let heldBack: Int
     let open: (Todo) -> Void
     let act: (RemindersAction, Todo) -> Void
 
@@ -292,10 +318,10 @@ private struct RemindersBoardList: View {
                 } header: {
                     Text("\(RemindersWording.suggestedHeader) (\(board.suggested.count))")
                 } footer: {
-                    Text(heldBack > 0 ? RemindersWording.suggestedFooter + " " + RemindersWording.heldBack : RemindersWording.suggestedFooter)
+                    Text(board.heldBackNote.map { RemindersWording.suggestedFooter + " " + $0 } ?? RemindersWording.suggestedFooter)
                 }
-            } else if heldBack > 0 {
-                Text(RemindersWording.heldBack).font(.footnote).foregroundStyle(.secondary)
+            } else if let note = board.heldBackNote {
+                Text(note).font(.footnote).foregroundStyle(.secondary)
             }
             ForEach(board.groups) { group in
                 Section {

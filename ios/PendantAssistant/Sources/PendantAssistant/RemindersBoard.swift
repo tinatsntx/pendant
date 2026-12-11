@@ -85,19 +85,28 @@ public struct RemindersSnapshot: Sendable, Equatable {
     public var heldBack: Int
     /// Days the charging run has pulled to-dos from, whole. Zero before the first one.
     public var pulledDays: Int
+    /// Whether the Private marks could judge the read (Gemini's review of PR #63, GM2/GM6): false while they could
+    /// not (a stale privacy index with a day marked, a locked iPhone), when every suggestion is held back and the
+    /// tab says it is waiting for the marks rather than that the recordings are Private.
+    public var privacyKnown: Bool
 
-    public init(lists: [TodoList], todos: [Todo], heldBack: Int = 0, pulledDays: Int = 0) {
+    public init(lists: [TodoList], todos: [Todo], heldBack: Int = 0, pulledDays: Int = 0, privacyKnown: Bool = true) {
         self.lists = lists
         self.todos = todos
         self.heldBack = heldBack
         self.pulledDays = pulledDays
+        self.privacyKnown = privacyKnown
     }
 
     /// The snapshot without any suggestion: what may show while the Private marks have moved past the ones it was
-    /// read under (a mark asked for since), until a read under the current marks lands.
+    /// read under (a mark asked for since), until a read under the current marks lands. The suggestions it hides
+    /// count as held back until the marks are checked.
     public var withoutSuggestions: RemindersSnapshot {
         var copy = self
+        let suggestions = copy.todos.filter { $0.state == .suggested }.count
         copy.todos.removeAll { $0.state == .suggested }
+        copy.heldBack += suggestions
+        copy.privacyKnown = false
         return copy
     }
 }
@@ -118,6 +127,36 @@ extension TodoBook {
         let shown = all.filter { !$0.isUndecided || allowed.contains($0.id) }
         let pulled = try await store.todoDays().count
         return RemindersSnapshot(lists: lists, todos: shown, heldBack: undecided.count - allowed.count, pulledDays: pulled)
+    }
+
+    /// `remindersSnapshot()` as the Reminders tab and its badge read it (Gemini's review of PR #63, GM2): while the
+    /// marks can't judge (a day marked and the privacy index stale: a cold launch, just after unlocking, after a
+    /// page synced), `refresh` brings the index up to date first, as every other reader of the marks does, so
+    /// the marks don't judge every recording Private. Whether they could judge, before and after the read, is
+    /// `privacyKnown`.
+    public func remindersSnapshot(refreshingIndex refresh: @Sendable () async -> Void) async throws -> RemindersSnapshot {
+        let before = await judgedAfterRefreshing(refresh)
+        var snapshot = try await remindersSnapshot()
+        let after = await marks.unavailable() == nil
+        snapshot.privacyKnown = before && after
+        return snapshot
+    }
+
+    /// The to-do's sources as its detail sheet shows them (`sources(of:)`), the privacy index brought up to date
+    /// first as for `remindersSnapshot(refreshingIndex:)`. A source shown with its time only says why only as far
+    /// as the marks could tell.
+    public func remindersSources(of todo: Todo, refreshingIndex refresh: @Sendable () async -> Void) async -> [RemindersSourceRow] {
+        let before = await judgedAfterRefreshing(refresh)
+        let listings = await sources(of: todo)
+        let after = await marks.unavailable() == nil
+        let known = before && after
+        return listings.map { RemindersSourceRow($0, privacyKnown: known) }
+    }
+
+    private func judgedAfterRefreshing(_ refresh: @Sendable () async -> Void) async -> Bool {
+        guard await marks.unavailable() != nil else { return true }
+        await refresh()
+        return await marks.unavailable() == nil
     }
 }
 
@@ -146,6 +185,8 @@ public struct RemindersBoard: Sendable, Equatable {
     /// The tab's badge: suggestions still waiting for a decision, in every list. Zero hides it.
     public var badge: Int
     public var empty: Empty?
+    /// Why some suggestions aren't listed, when some aren't: Private now or not judged, or waiting for the marks.
+    public var heldBackNote: String?
 
     /// The board for `filter` on the phone's day `today` (`RemindersCalendar.dayName`).
     public static func make(_ snapshot: RemindersSnapshot, today: String, filter: RemindersFilter) -> RemindersBoard {
@@ -164,12 +205,17 @@ public struct RemindersBoard: Sendable, Equatable {
         }
         let badge = snapshot.todos.filter { $0.state == .suggested }.count
         var empty: Empty?
-        if snapshot.todos.isEmpty {
+        // Suggestions held back are there, only not listed: the held-back note says so, not "no to-dos yet".
+        if snapshot.heldBack > 0 {
+            empty = nil
+        } else if snapshot.todos.isEmpty {
             empty = snapshot.pulledDays == 0 ? .waitingForCharge : .nothingYet
         } else if suggested.isEmpty, groups.isEmpty, done.isEmpty {
             empty = .emptyList
         }
-        return RemindersBoard(lists: lists, filter: shownFilter, suggested: suggested, groups: groups, done: done, badge: badge, empty: empty)
+        let note = snapshot.heldBack > 0 ? RemindersWording.heldBackNote(known: snapshot.privacyKnown) : nil
+        return RemindersBoard(lists: lists, filter: shownFilter, suggested: suggested, groups: groups, done: done, badge: badge,
+                              empty: empty, heldBackNote: note)
     }
 
     /// The badge alone, as the tab bar shows it before the tab is opened.
@@ -206,6 +252,10 @@ public enum RemindersAction: String, Sendable, Equatable, CaseIterable {
         }
     }
 
+    /// Whether the detail sheet saves its edits before the action (Gemini's review of PR #63, GM8): not before
+    /// Dismiss, which turns the suggestion down as it is, so text it could not save never blocks it.
+    public var savesEditsFirst: Bool { self != .dismiss && self != .delete }
+
     /// The state the action leaves the to-do in (nil: delete, which removes it or leaves a dismissed marker).
     public var resultingState: TodoState? {
         switch self {
@@ -229,6 +279,14 @@ extension TodoBook {
         }
     }
 
+    /// Saves the detail sheet's `draft` onto `latest`, the to-do as last read (Gemini's review of PR #63, GM3): only
+    /// the fields the owner changed are written, so a field a charging run updated while the sheet was open keeps
+    /// the run's value.
+    public func save(_ draft: RemindersDraft, onto latest: Todo, in calendar: Calendar) async throws {
+        let edits = draft.edits(onto: latest, in: calendar)
+        try await save(latest, text: edits.text, listID: edits.listID, due: edits.due)
+    }
+
     /// Saves the editor's changes to the to-do `before`, writing only what changed. Text, list and due date are
     /// separate writes in the store, each its own transaction, in that order.
     public func save(_ before: Todo, text: String, listID: String, due: TodoDue?) async throws {
@@ -248,10 +306,25 @@ public struct RemindersSourceRow: Sendable, Equatable {
     /// The passage changed since (re-transcribed, grown or gone): no quote, and a note saying so.
     public var changed: Bool
     public var route: RemindersRoute
+    /// Why it shows its time only, when it does (Gemini's review of PR #63, GM6).
+    public var timeOnlyReason: TimeOnlyReason
 
-    public init(_ listing: TodoSourceListing) {
+    /// Why a source shows its time only.
+    public enum TimeOnlyReason: Sendable, Equatable {
+        /// The marks judged it: its recording is Private now, or its privacy can't be told (no known source).
+        case marks
+        /// The marks couldn't judge, or have changed since it was read: it waits for them.
+        case checking
+    }
+
+    /// A row read while the marks could judge.
+    public init(_ listing: TodoSourceListing) { self.init(listing, privacyKnown: true) }
+
+    /// `privacyKnown`: whether the marks could judge when it was read (`TodoBook.remindersSources`).
+    public init(_ listing: TodoSourceListing, privacyKnown: Bool) {
         date = listing.date
         route = .playing(listing.link)
+        timeOnlyReason = privacyKnown ? .marks : .checking
         switch listing.content {
         case .quote(let text):
             quote = text
@@ -271,11 +344,17 @@ public struct RemindersSourceRow: Sendable, Equatable {
         var row = self
         row.quote = nil
         row.changed = false
+        row.timeOnlyReason = .checking
         return row
     }
 
-    /// The note under the time, if any.
-    public var note: String? { changed ? RemindersWording.sourceChanged : nil }
+    /// The note under the time: none beside a quote; "Source changed"; or why only its time shows, saying Private
+    /// only as far as the marks could tell (as Ask's starred passages never label a time-only row Private).
+    public var note: String? {
+        if quote != nil { return nil }
+        if changed { return RemindersWording.sourceChanged }
+        return timeOnlyReason == .marks ? RemindersWording.timeOnlySource : RemindersWording.checkingSource
+    }
 }
 
 /// A read tagged with the privacy revision it was made under (as `AskStarredList` tags the Starred list): only
@@ -317,6 +396,85 @@ public struct RemindersRead<Value: Sendable & Equatable>: Sendable, Equatable {
     public mutating func invalidate() {
         readRevision = nil
     }
+
+    /// The value, only while it was read under privacy revision `current` (Gemini's review of PR #63, GM5: the
+    /// tab's badge hides while its count is stale).
+    public func current(revision current: Int) -> Value? {
+        isStale(revision: current) ? nil : value
+    }
+}
+
+/// What an open detail sheet shows (Gemini's review of PR #63, GM3). The to-do is looked up in the whole read, not
+/// the filtered board, and the sheet closes only when a read under the current marks no longer has it.
+public enum RemindersSheetContent: Sendable, Equatable {
+    /// The to-do as last read. `hidden`: a suggestion while the marks have moved past the read, whose words wait
+    /// for a read under the current marks; the sheet stays open and keeps its edits meanwhile.
+    case todo(Todo, hidden: Bool)
+    /// Nothing read yet, or a stale read or one whose marks couldn't judge without it: wait for the next.
+    case waiting
+    /// A read under the current marks no longer lists it (dismissed, deleted, replaced, or Private now): close.
+    case gone
+}
+
+extension RemindersRead where Value == RemindersSnapshot {
+    public func sheet(for id: String, revision current: Int) -> RemindersSheetContent {
+        guard let value else { return .waiting }
+        let stale = isStale(revision: current)
+        if let todo = value.todos.first(where: { $0.id == id && $0.state != .dismissed }) {
+            return .todo(todo, hidden: stale && todo.state == .suggested)
+        }
+        // A stale read, or one whose marks couldn't judge (which leaves out every suggestion), can't say it's gone.
+        return stale || !value.privacyKnown ? .waiting : .gone
+    }
+}
+
+/// The detail sheet's edits (Gemini's review of PR #63, GM3): the text, the list and the due date as the owner
+/// changes them. A field the owner left alone follows the to-do as it is read again (a charging run may update a
+/// suggestion's text, due date or sources while its sheet is open), and is never written back over it.
+public struct RemindersDraft: Sendable, Equatable {
+    public var text: String
+    public var listID: String
+    public var due: RemindersDueEditor
+    private var seedText: String
+    private var seedList: String
+
+    public init(_ todo: Todo, in calendar: Calendar, now: Date = Date()) {
+        text = todo.text
+        listID = todo.listID
+        due = RemindersDueEditor(todo.due, in: calendar, now: now)
+        seedText = todo.text
+        seedList = todo.listID
+    }
+
+    public var textTouched: Bool { text != seedText }
+    public var listTouched: Bool { listID != seedList }
+
+    /// Takes `latest`'s value for every field the owner hasn't changed.
+    public mutating func follow(_ latest: Todo, in calendar: Calendar, now: Date = Date()) {
+        if !textTouched {
+            text = latest.text
+            seedText = latest.text
+        }
+        if !listTouched {
+            listID = latest.listID
+            seedList = latest.listID
+        }
+        if !due.touched { due = RemindersDueEditor(latest.due, in: calendar, now: now) }
+    }
+
+    /// What to save onto `latest`: the owner's changes, and `latest`'s own values for every other field.
+    public func edits(onto latest: Todo, in calendar: Calendar) -> RemindersEdits {
+        RemindersEdits(text: textTouched ? text : latest.text,
+                       listID: listTouched ? listID : latest.listID,
+                       due: due.touched ? due.due(in: calendar) : latest.due)
+    }
+}
+
+/// The fields a detail sheet saves.
+public struct RemindersEdits: Sendable, Equatable {
+    public var text: String
+    public var listID: String
+    public var due: TodoDue?
 }
 
 /// What the Reminders tab says went wrong, kept apart (review round 1 of PR #63, R3): a read's problem, which the
@@ -398,7 +556,12 @@ public enum RemindersWording {
     public static let suggestedFooter = "Found in your recordings on this iPhone. Accept keeps one; Dismiss turns it down for good."
     public static let doneHeader = "Done"
     public static let sourceChanged = "Source changed: this part of the recording was transcribed again, so its words aren't shown."
-    public static let privateSource = "From a recording that's Private now. Only its time is shown."
+    /// A source shown with its time only, as the marks judged it: Private now, or no source Keeper can check.
+    public static let timeOnlySource = "Only its time is shown: its recording is Private now, or Keeper can't check it."
+    /// A source shown with its time only while the marks can't judge or have changed since it was read.
+    public static let checkingSource = "Only its time is shown until Keeper has checked your Private marks."
+    /// A suggestion's words while the marks have changed since it was read.
+    public static let checkingSuggestion = "This suggestion's words show again once Keeper has checked your Private marks."
     public static let noSource = "Added by you."
     public static let noLibrary = "Reminders open once Keeper has transcribed a recording."
     public static let couldNotOpen = "Reminders couldn't open just now. Try again in a moment."
@@ -413,7 +576,12 @@ public enum RemindersWording {
     public static let emptyListMessage = "Add a to-do with New, or move one here from its details."
     /// Shown when no on-device model can pull to-dos now.
     public static let simplerExtraction = "Apple's on-device model isn't available on this iPhone, so Keeper uses a simpler method: it picks sentences that sound like a to-do."
-    public static let heldBack = "Some suggestions are hidden because their recording is Private."
+    /// Why some suggestions aren't listed: as the marks judged (Private now, or not checkable), or waiting for them.
+    public static func heldBackNote(known: Bool) -> String {
+        known
+            ? "Some suggestions are hidden: their recording is Private now, or Keeper can't check it."
+            : "Some suggestions are hidden until Keeper has checked your Private marks."
+    }
 
     public static func groupTitle(_ kind: TodoGroup.Kind) -> String? {
         switch kind {

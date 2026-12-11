@@ -38,6 +38,12 @@ struct KeeperTodos: Sendable {
         return FileManager.default.fileExists(atPath: AssistantStore(support: privacy.library.support).url.path)
     }
 
+    /// Brings the privacy index up to date before the Reminders tab, its badge or a detail sheet reads while a day is
+    /// marked (phase 4a-2, Gemini's review of PR #63, GM2), through the one refresh Today's day pages share, so they
+    /// never scan side by side. `TodoBook.remindersSnapshot(refreshingIndex:)` calls it only while the marks can't
+    /// judge.
+    static let refreshPrivacyIndex: @Sendable () async -> Void = { await KeeperAutomation.todayPrivacyRefresh.run() }
+
     /// The on-device model to-dos are pulled with, or nil when the model list can't be read (the extractive
     /// engine pulls them then).
     static func model(library: AssistantLibrary) -> OnDeviceTodoModel? {
