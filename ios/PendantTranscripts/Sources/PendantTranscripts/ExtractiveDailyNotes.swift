@@ -31,7 +31,8 @@ enum ExtractiveDailyNotes {
                 if [" decided ", " agreed ", " approved ", " chose ", " decision "].contains(where: padded.contains) {
                     append(sentence, to: &decisions)
                 }
-                if [" will ", " need to ", " follow up ", " action item ", " todo ", " must "].contains(where: padded.contains) {
+                // The same rule the to-dos pull their extractive action items by.
+                if ExtractiveActionItems.isAction(words: words) {
                     append(sentence, to: &actions)
                 }
                 if people.count < 5 {

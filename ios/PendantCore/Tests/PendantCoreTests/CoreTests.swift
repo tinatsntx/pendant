@@ -748,6 +748,10 @@ final class FormatAndSafetyTests: XCTestCase {
             // Ask's history store (phase 3b-1, Assistant Library/assistant.sqlite3) is reached from Ask's adapter only.
             // PendantAssistantStore holds no network code (PendantAssistant's BoundaryTests) and no path to raw pages.
             if keeperFile == "KeeperAsk.swift" { permitted.append("PendantAssistantStore") }
+            // The to-dos (phase 4a-1) keep their state in the same store and are pulled by the charging run's to-do
+            // step, from this one adapter: PendantConversations and PendantAssistantStore hold no network code (their
+            // own source and boundary tests) and no path to raw pages.
+            if keeperFile == "KeeperTodos.swift" { permitted += ["PendantAssistantStore", "PendantConversations"] }
             // Ask's mic (phase 3b-2) dictates on this iPhone only (requiresOnDeviceRecognition), from this one file.
             if keeperFile == "AskDictation.swift" { permitted += ["AVFoundation", "Speech"] }
             // The Shortcuts actions (keeper-ai-design.md §2.2) are the only App Intents.

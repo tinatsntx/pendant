@@ -85,6 +85,31 @@ enum StoreOperation: String, CaseIterable, Sendable {
     case setAsideDamaged
     /// The file comes from a newer Keeper: it is set aside and a new store started.
     case setAsideNewer
+    /// Phase 4a-1: a genuine version 1 file (no to-do tables) is upgraded to version 2 when it opens, then the
+    /// owner's first to-do is stored.
+    case migrateFromV1
+    /// A charging run starts a changed day: stale chunks' undecided suggestions go.
+    case todoBeginDay
+    /// A charging run stores a new chunk's suggestions.
+    case todoChunk
+    /// A charging run stores a chunk again: its undecided suggestions are replaced, decided ones stay.
+    case todoChunkAgain
+    /// A charging run marks a day pulled whole.
+    case todoFinishDay
+    /// A Private mark removes undecided suggestions from a now-Private recording.
+    case todoPurge
+    case todoAdd
+    case todoAccept
+    case todoEdit
+    case todoDue
+    case todoMove
+    case todoDeleteManual
+    /// A pulled to-do deleted: a dismissed marker with no text stays.
+    case todoDeleteExtracted
+    case listCreate
+    case listRename
+    /// A list deleted: its to-dos move to Keeper's own list.
+    case listDelete
 
     static let newChat = AskChat(id: "chat-9", title: "Canoe", created: storeDate(900), updated: storeDate(900))
     static let newQuestion = AskTurn(id: "q9", chatID: "chat-9", position: 0, question: "What colour is the canoe?",
@@ -110,7 +135,12 @@ enum StoreOperation: String, CaseIterable, Sendable {
         guard self != .firstQuestion else { return }
         let store = AssistantStore(support: support, now: { storeDate(0) })
         try await StoreSeed.fill(store)
-        if self == .setAsideNewer { try await store.executeForTests("PRAGMA user_version = 2") }
+        if self == .migrateFromV1 {
+            try await TodoSeed.makeVersionOne(store)
+        } else {
+            try await TodoSeed.fill(store)
+        }
+        if self == .setAsideNewer { try await store.executeForTests("PRAGMA user_version = \(AssistantStore.schemaVersion + 1)") }
         await store.close()
         if self == .setAsideDamaged {
             try Self.damagedBytes.write(to: storeFile(support))
@@ -124,6 +154,12 @@ enum StoreOperation: String, CaseIterable, Sendable {
         switch self {
         case .firstQuestion, .setAsideDamaged, .setAsideNewer:
             return .empty
+        case .migrateFromV1:
+            // Opening a version 1 file upgrades it, so it is read from a copy.
+            let copy = try storeTemporaryDirectory().appending(path: "support", directoryHint: .isDirectory)
+            defer { try? FileManager.default.removeItem(at: copy.deletingLastPathComponent()) }
+            try FileManager.default.copyItem(at: support, to: copy)
+            return try await snapshot(copy)
         default:
             return try await snapshot(support)
         }
@@ -141,6 +177,24 @@ enum StoreOperation: String, CaseIterable, Sendable {
         case .unstar: try await store.unstar(recordingID: "dev:1:e1:10:0", offset: 10)
         case .toggleStarOn: _ = try await store.toggleStar(Self.newStar)
         case .toggleStarOff: _ = try await store.toggleStar(StoreSeed.star1)
+        case .migrateFromV1, .todoAdd: try await store.addTodo(TodoSeed.newManual)
+        case .todoBeginDay: try await store.beginTodoDay(TodoSeed.day, keeping: [TodoSeed.chunk2], stillCurrent: { true })
+        case .todoChunk: try await store.storeTodoChunk(TodoSeed.newChunk, makeID: TodoSeed.ids(), stillCurrent: { true })
+        case .todoChunkAgain: try await store.storeTodoChunk(TodoSeed.chunk1Again, makeID: TodoSeed.ids(), stillCurrent: { true })
+        case .todoFinishDay: try await store.finishTodoDay(TodoSeed.finished, stillCurrent: { true })
+        case .todoPurge:
+            try await store.removeUndecidedSuggestions(judged: [TodoSeed.recording1, TodoSeed.recording2], marked: [TodoSeed.recording1],
+                                                       everything: false)
+        case .todoAccept: try await store.setTodoState("s1", to: .accepted, at: storeDate(600))
+        case .todoEdit: try await store.editTodoText("s1", to: "Bring the blue kite", at: storeDate(600))
+        case .todoDue: try await store.setTodoDue("s1", to: TodoDue(day: "2026-12-05", time: "09:30"), at: storeDate(600))
+        case .todoMove: try await store.moveTodo("a1", toList: "home", at: storeDate(600))
+        case .todoDeleteManual: try await store.deleteTodo("m1", at: storeDate(600))
+        case .todoDeleteExtracted: try await store.deleteTodo("a1", at: storeDate(600))
+        case .listCreate:
+            try await store.createTodoList(TodoList(id: "garden", name: "Garden", position: 2, created: storeDate(600)))
+        case .listRename: try await store.renameTodoList("home", to: "House")
+        case .listDelete: try await store.deleteTodoList("home")
         }
     }
 
@@ -273,7 +327,7 @@ func everyAskStoreWriteStepSurvivesAFullDiskAndAKill(_ operation: StoreOperation
     for operation in StoreOperation.allCases {
         steps[operation] = try await runStoreFaultCase(operation, target: nil, fault: .fullDisk).steps
     }
-    let start = ["assistant.create", "assistant.migrate.1.commit", "assistant.question.commit"]
+    let start = ["assistant.create", "assistant.migrate.1.commit", "assistant.migrate.2.commit", "assistant.question.commit"]
     #expect(steps[.firstQuestion] == ["assistant.directory.create"] + start)
     #expect(steps[.followUp] == ["assistant.question.commit"])
     #expect(steps[.answer] == ["assistant.answer.commit"])
@@ -286,6 +340,23 @@ func everyAskStoreWriteStepSurvivesAFullDiskAndAKill(_ operation: StoreOperation
     // A file beside the damaged one is moved first, so it is never played into the new store.
     #expect(steps[.setAsideDamaged] == ["assistant.setAside.journal", "assistant.setAside"] + start)
     #expect(steps[.setAsideNewer] == ["assistant.setAside"] + start)
+    // Phase 4a-1: the upgrade of a version 1 file is one transaction of its own, then the first to-do.
+    #expect(steps[.migrateFromV1] == ["assistant.migrate.2.commit", "assistant.todo.add.commit"])
+    #expect(steps[.todoBeginDay] == ["assistant.todo.day.begin.commit"])
+    #expect(steps[.todoChunk] == ["assistant.todo.chunk.commit"])
+    #expect(steps[.todoChunkAgain] == ["assistant.todo.chunk.commit"])
+    #expect(steps[.todoFinishDay] == ["assistant.todo.day.finish.commit"])
+    #expect(steps[.todoPurge] == ["assistant.todo.purge.commit"])
+    #expect(steps[.todoAdd] == ["assistant.todo.add.commit"])
+    #expect(steps[.todoAccept] == ["assistant.todo.state.commit"])
+    #expect(steps[.todoEdit] == ["assistant.todo.edit.commit"])
+    #expect(steps[.todoDue] == ["assistant.todo.due.commit"])
+    #expect(steps[.todoMove] == ["assistant.todo.move.commit"])
+    #expect(steps[.todoDeleteManual] == ["assistant.todo.delete.commit"])
+    #expect(steps[.todoDeleteExtracted] == ["assistant.todo.delete.commit"])
+    #expect(steps[.listCreate] == ["assistant.list.create.commit"])
+    #expect(steps[.listRename] == ["assistant.list.rename.commit"])
+    #expect(steps[.listDelete] == ["assistant.list.delete.commit"])
 }
 
 /// A kill in the middle of an answer's transaction, with its pages already in the file, rolls back on the
@@ -337,9 +408,12 @@ func fillAskVolume(_ volume: URL, leaving slack: Int) throws {
 
 /// The same operations on a real, small volume that runs out of space (CI attaches one for these). While the
 /// disk is full the store shows what it held or what was written; after space is freed and Keeper relaunched,
-/// the operation runs again and lands whole.
+/// the operation runs again and lands whole. Issue #61 added the star tap that removes a star; phase 4a-1 added
+/// every to-do write and the version 1 upgrade.
 @Test(.serialized, .enabled(if: askStoreVolume != nil),
-      arguments: [StoreOperation.firstQuestion, .followUp, .answer, .retryAnswer, .deleteChat, .star, .toggleStarOn])
+      arguments: [StoreOperation.firstQuestion, .followUp, .answer, .retryAnswer, .deleteChat, .star, .toggleStarOn, .toggleStarOff,
+                  .migrateFromV1, .todoBeginDay, .todoChunk, .todoChunkAgain, .todoFinishDay, .todoPurge, .todoAdd, .todoAccept,
+                  .todoEdit, .todoDue, .todoMove, .todoDeleteManual, .todoDeleteExtracted, .listCreate, .listRename, .listDelete])
 func aRealFullDiskLeavesAskHistoryWhole(_ operation: StoreOperation) async throws {
     let volume = URL(fileURLWithPath: try #require(askStoreVolume), isDirectory: true)
     let real = try #require(realpath(volume.path, nil))

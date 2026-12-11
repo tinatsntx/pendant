@@ -38,12 +38,15 @@ let conversationForbidden: [(pattern: String, reason: String)] = [
     try #require(sources.count >= 5)
     let allowedImports: Set<String> = ["Foundation", "CryptoKit", "PendantTranscripts", "PendantModels", "FoundationModels"]
     for (name, code) in sources {
+        // Phase 4a-1: the to-do files also reach PendantAssistant, for the `TodoStore` protocol and the pure
+        // extraction core. Never its store module: the to-dos are written through the protocol Keeper hands in.
+        let imports = name.hasPrefix("Todo") ? allowedImports.union(["PendantAssistant"]) : allowedImports
         for (number, line) in code.enumerated() {
             for rule in conversationForbidden where line.range(of: rule.pattern, options: .regularExpression) != nil {
                 Issue.record("\(name): \(rule.reason): \(line.trimmingCharacters(in: .whitespaces)) (code line \(number + 1))")
             }
             if let match = line.firstMatch(of: /^\s*(?:@\w+\s+)*import\s+(\w+)/) {
-                #expect(allowedImports.contains(String(match.1)), "\(name) imports \(match.1)")
+                #expect(imports.contains(String(match.1)), "\(name) imports \(match.1)")
             }
             // Only the cache removes files: its own, when rebuilding.
             if line.contains("removeItem") { #expect(name == "ConversationCache.swift", "\(name) removes a file") }
@@ -53,6 +56,32 @@ let conversationForbidden: [(pattern: String, reason: String)] = [
     let manifest = try String(contentsOf: URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
         .deletingLastPathComponent().appending(path: "Package.swift"), encoding: .utf8)
     #expect(!manifest.contains("PendantCore") && !manifest.contains("PendantAudio"))
+}
+
+/// Phase 4a-1: the to-dos are pulled from passages only. Their files never read a day's daily note or summary,
+/// and never open Ask's store themselves.
+let todoForbidden: [(pattern: String, reason: String)] = [
+    (#"\.summary\b|\bDailySummary\b|\bdailyNote\b|\bsummaries\b"#, "the daily notes"),
+    (#"\bAssistantStore\b|import\s+PendantAssistantStore\b"#, "Ask's store, other than through `TodoStore`"),
+]
+
+@Test func toDosReadOnlyPassagesAndWriteOnlyThroughTheirStore() throws {
+    let sources = try conversationSources().filter { $0.name.hasPrefix("Todo") }
+    try #require(sources.count >= 2)
+    for (name, code) in sources {
+        for (number, line) in code.enumerated() {
+            for rule in todoForbidden where line.range(of: rule.pattern, options: .regularExpression) != nil {
+                Issue.record("\(name): \(rule.reason): \(line.trimmingCharacters(in: .whitespaces)) (code line \(number + 1))")
+            }
+        }
+    }
+    for line in ["let notes = snapshot.day.summary", "let s: DailySummary? = nil", "import PendantAssistantStore",
+                 "let store = AssistantStore(support: support)"] {
+        #expect(todoForbidden.contains { line.range(of: $0.pattern, options: .regularExpression) != nil }, "\(line)")
+    }
+    for line in ["let snapshot = try await store.daySnapshot(day)", "try await todos.storeTodoChunk(suggestions)"] {
+        #expect(!todoForbidden.contains { line.range(of: $0.pattern, options: .regularExpression) != nil }, "\(line)")
+    }
 }
 
 /// The scan catches what it is meant to catch.

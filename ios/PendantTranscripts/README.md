@@ -155,6 +155,10 @@ Today shows each listed day's conversation cards above the day's existing conten
 - `PendantTranscriptsUI.TodayCardsLoader` reads the cards through `ConversationCardReader.cardsAndCacheState(for:)`. A cache that exists but cannot be opened or read (a locked iPhone, a lock held past the timeout) gives no cards, and Today shows its content from before cards. Today never writes cards and never asks for a charging run.
 - Tapping a card plays from its first passage; a topic row plays from the passage where its topic first comes up. `TodayCardsTests` runs the feed end to end against the cache.
 
+## To-dos (Phase 4a-1)
+
+`PendantConversations` also pulls to-dos on charge, after the cards (`TodoGenerator`, `TodoChargeRun`). It reads each day as the cards do, keeps only the passages the shared source check allows now, sends all of them in chunks to Apple's on-device model (or, without one, takes the action-item sentences of the extractive engine the daily notes use, `ExtractiveActionItems`), checks every item by hand, and stores the suggestions through PendantAssistant's `TodoStore` (`assistant.sqlite3` in Keeper). It never reads the daily notes and never writes transcripts. `TodoPrivacy.removeSuggestionsNowPrivate` removes undecided suggestions from a recording marked Private. `TodoGeneratorTests` runs it end to end over a real store; see §16 of [keeper-ai-design.md](../../docs/keeper-ai-design.md).
+
 ## Keeper app integration
 
 The app delegate owns `KeeperAutomation`, which shares one `KeeperMedia`, transcript store and transcription coordinator for the open archive across foreground and background launches. The coordinator checks the index on archive open, unlock, each committed sync, and each manual transcript save. The manual button uses `KeeperAutoTranscription.input(recording).source` to mark the same recording revision as the queue. Its `onCommitted` callback schedules follow-up even if the user leaves the recording during the save.
