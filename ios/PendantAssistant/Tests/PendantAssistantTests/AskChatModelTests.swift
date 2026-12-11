@@ -145,6 +145,18 @@ private func observed(_ session: AskChatSession) -> Published {
     #expect(turn.notGrounded)
     #expect(!turn.notices.contains(.notGrounded))
     #expect(AskNotice.notGrounded.text == "Not grounded in your recordings")
+    // What the screen draws (Mac verify V2): the warning, once, and not as a notice.
+    #expect(turn.content.notGrounded == "Not grounded in your recordings")
+    #expect(turn.content.notices.isEmpty)
+
+    // A grounded answer shows no warning.
+    let grounded = try world.engine(apple: [.text(#"Blue [1 "kite is blue"]."#), .finish])
+    let checked = AskChatSession(engine: grounded)
+    checked.ask("What colour is the kite?")
+    await checked.idle()
+    let answer = try #require(checked.state.turns.first)
+    #expect(answer.content.notGrounded == nil)
+    #expect(answer.content.citations.count == 1)
 }
 
 /// Notices show in Keeper's wording: the search isn't complete, marks can't be checked (and why), and
@@ -165,6 +177,10 @@ private func observed(_ session: AskChatSession) -> Published {
     #expect(turn.notices.contains(.marksUnavailable("Keeper is still checking new recordings.")))
     #expect(turn.notices.map(\.text).contains(AskWording.searchIncomplete))
     #expect(turn.notices.map(\.text).contains(AskWording.marksUnavailable("Keeper is still checking new recordings.")))
+    // What the screen draws (Mac verify V3): every notice, in order, in Keeper's wording.
+    #expect(turn.content.notices == turn.notices)
+    #expect(turn.content.notices.map(\.text) == [AskWording.searchIncomplete,
+                                                 AskWording.marksUnavailable("Keeper is still checking new recordings.")])
 }
 
 /// Review round 1 of PR #60, F11: "Matches in your Private recordings were left out." reaches the turn, from a
@@ -203,6 +219,10 @@ private func observed(_ session: AskChatSession) -> Published {
     #expect(turn.text == AskWording.noModel("Needs iOS 26 or later"))
     #expect(turn.results.map(\.text) == ["The lantern budget is ninety coins."])
     #expect(turn.results.map(\.link) == [PassageLink(recordingID: askID(10), offset: 10)])
+    // Each offered passage plays at its own passage (Mac verify V1).
+    #expect(turn.content.results.map(\.link) == [PassageLink(recordingID: askID(10), offset: 10)])
+    #expect(turn.content.results.map(\.result) == turn.results)
+    #expect(turn.content.results.map { AskRoute.playing($0.link) } == [.passage(recordingID: askID(10), offset: 10)])
     #expect(turn.phase == .complete && !turn.canRetry)
     #expect(world.probes.apple.requests.isEmpty && world.probes.offPhoneRequests == 0)
 }
@@ -225,6 +245,19 @@ private func observed(_ session: AskChatSession) -> Published {
     #expect(turn.link(forCitation: 1) == citation.link)
     #expect(turn.link(forCitation: 1)?.offset == 20)
     #expect(turn.link(forCitation: 2) == nil)
+    // The tap path the chat screen uses (Mac verify V1): its row's link, then the Ask tab's route.
+    let row = try #require(turn.content.citations.first)
+    #expect(turn.content.citations.count == 1)
+    #expect(row.citation == citation)
+    #expect(row.link == PassageLink(recordingID: askID(10), offset: 20))
+    #expect(AskRoute.playing(row.link) == .passage(recordingID: askID(10), offset: 20))
+}
+
+/// Mac verify V1: every route to a passage keeps its exact recording and offset.
+@Test func aPassageRouteKeepsItsRecordingAndOffset() {
+    let link = PassageLink(recordingID: askID(12), offset: 1234.5)
+    #expect(AskRoute.playing(link) == .passage(recordingID: askID(12), offset: 1234.5))
+    #expect(AskRoute.playing(link) != .passage(recordingID: askID(12), offset: 0))
 }
 
 // MARK: Starters and templates

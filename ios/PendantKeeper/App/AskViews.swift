@@ -85,20 +85,14 @@ final class KeeperAskService {
 
 /// The Ask tab: chats, newest first; a chat; and the recording a citation opens.
 struct AskTab: View {
-    enum Route: Hashable {
-        case newChat(UUID)
-        case chat(String)
-        /// `Destination.passage(recordingID:offset:)`, through the same recording view as Today and Search.
-        case passage(recordingID: String, offset: TimeInterval)
-    }
-
     @Environment(KeeperNavigation.self) private var navigation
-    @State private var path: [Route] = []
+    /// The pages shown (`AskRoute`; a passage's page is built only by `AskRoute.playing`).
+    @State private var path: [AskRoute] = []
 
     var body: some View {
         NavigationStack(path: $path) {
             AskChatsList(open: { path.append(.chat($0)) }, newChat: { path.append(.newChat(UUID())) })
-                .navigationDestination(for: Route.self) { route in
+                .navigationDestination(for: AskRoute.self) { route in
                     switch route {
                     case .newChat:
                         AskChatScreen(chatID: nil, play: play)
@@ -120,7 +114,7 @@ struct AskTab: View {
     }
 
     private func play(_ link: PassageLink) {
-        path.append(.passage(recordingID: link.recordingID, offset: link.offset))
+        path.append(AskRoute.playing(link))
     }
 }
 
@@ -383,6 +377,8 @@ private struct AskTurnView: View {
     let star: (AskCitation) -> Void
     let retry: () -> Void
 
+    private var content: AskTurnContent { turn.content }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             VStack(alignment: .trailing, spacing: 2) {
@@ -418,23 +414,24 @@ private struct AskTurnView: View {
                     .font(.footnote)
                     .foregroundStyle(.red)
             }
-            if turn.notGrounded {
-                Label(AskWording.notGrounded, systemImage: "questionmark.circle")
+            // What shows under the answer, and where each tap goes, is `AskTurnContent` (tested in PendantAssistant).
+            if let warning = content.notGrounded {
+                Label(warning, systemImage: "questionmark.circle")
                     .font(.footnote.weight(.semibold))
                     .foregroundStyle(.orange)
             }
-            ForEach(turn.notices, id: \.self) { notice in
+            ForEach(content.notices, id: \.self) { notice in
                 Label(notice.text, systemImage: "info.circle")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
             }
-            if !turn.citations.isEmpty {
+            if !content.citations.isEmpty {
                 VStack(alignment: .leading, spacing: 6) {
-                    ForEach(turn.citations, id: \.self) { citation in
+                    ForEach(content.citations, id: \.self) { row in
                         HStack(spacing: 8) {
-                            Button { play(citation.link) } label: {
+                            Button { play(row.link) } label: {
                                 Label {
-                                    Text(verbatim: "[\(citation.number)] \(Self.time(citation.date)) · \u{201C}\(citation.quote)\u{201D}")
+                                    Text(verbatim: "[\(row.citation.number)] \(Self.time(row.citation.date)) · \u{201C}\(row.citation.quote)\u{201D}")
                                         .lineLimit(2)
                                         .multilineTextAlignment(.leading)
                                 } icon: {
@@ -444,25 +441,25 @@ private struct AskTurnView: View {
                             }
                             .buttonStyle(.bordered)
                             .accessibilityHint("Plays the recording from this passage")
-                            Button { star(citation) } label: {
-                                Image(systemName: starred.contains(citation.link) ? "star.fill" : "star")
+                            Button { star(row.citation) } label: {
+                                Image(systemName: starred.contains(row.link) ? "star.fill" : "star")
                             }
                             .buttonStyle(.borderless)
-                            .accessibilityLabel(starred.contains(citation.link) ? "Unstar this passage" : "Star this passage")
+                            .accessibilityLabel(starred.contains(row.link) ? "Unstar this passage" : "Star this passage")
                         }
                     }
                 }
             }
-            if !turn.results.isEmpty {
+            if !content.results.isEmpty {
                 VStack(alignment: .leading, spacing: 6) {
-                    ForEach(turn.results, id: \.self) { result in
-                        Button { play(PassageLink(recordingID: result.recordingID, offset: result.offset)) } label: {
+                    ForEach(content.results, id: \.self) { row in
+                        Button { play(row.link) } label: {
                             Label {
                                 VStack(alignment: .leading, spacing: 2) {
-                                    if let date = result.date {
+                                    if let date = row.result.date {
                                         Text(verbatim: Self.time(date)).font(.caption).foregroundStyle(.secondary)
                                     }
-                                    Text(verbatim: result.text).lineLimit(4).multilineTextAlignment(.leading)
+                                    Text(verbatim: row.result.text).lineLimit(4).multilineTextAlignment(.leading)
                                 }
                             } icon: {
                                 Image(systemName: "play.circle")

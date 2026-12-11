@@ -119,8 +119,13 @@ final class AskSourceGuardTests: XCTestCase {
     /// recording view, the one Today and Search use.
     func testCitationsAndStarsOpenTheirPassage() throws {
         let views = try code("AskViews.swift")
-        XCTAssertTrue(views.contains("Button { play(citation.link) }"))
-        XCTAssertTrue(views.contains("Button { play(PassageLink(recordingID: result.recordingID, offset: result.offset)) }"))
+        // Every play button plays its `AskTurnContent` row's link, and the Ask tab builds a passage's page only
+        // with `AskRoute.playing` (both tested in PendantAssistant; review round 1 of PR #60, Mac verify V1).
+        XCTAssertEqual(occurrences(of: "Button { play(row.link) }", in: views), 2)
+        XCTAssertEqual(occurrences(of: "play(", in: views), occurrences(of: "play(row.link)", in: views) + 1)
+        XCTAssertTrue(views.contains("private func play(_ link: PassageLink) {\n        path.append(AskRoute.playing(link))\n    }"))
+        XCTAssertEqual(occurrences(of: ".passage(recordingID:", in: views), 0)
+        XCTAssertEqual(occurrences(of: "path.append(", in: views), 3)
         XCTAssertTrue(views.contains("KeeperPassageDestination(recordingID: id, offset: offset)"))
         XCTAssertTrue(views.contains("Button { onSelect(row.link.recordingID, row.link.offset) }"))
         let tab = try code("RecordingsTab.swift")
@@ -188,12 +193,31 @@ final class AskSourceGuardTests: XCTestCase {
         XCTAssertFalse(views.contains(".submitLabel(.send)"))
     }
 
+    /// Review round 1 of PR #60, Mac verify V2–V4: a turn draws its `AskTurnContent` (the "Not grounded" warning
+    /// and the notices, tested in PendantAssistant) and nothing else under its answer, and a starter or template
+    /// asks at once through the session, as a typed question does, rather than only filling the field.
+    func testATurnDrawsItsContentAndStartersAsk() throws {
+        let views = try code("AskViews.swift")
+        XCTAssertTrue(views.contains("private var content: AskTurnContent { turn.content }"))
+        XCTAssertTrue(views.contains("if let warning = content.notGrounded {\n                Label(warning, systemImage: \"questionmark.circle\")"))
+        XCTAssertTrue(views.contains("ForEach(content.notices, id: \\.self) { notice in\n                Label(notice.text, systemImage: \"info.circle\")"))
+        XCTAssertTrue(views.contains("ForEach(content.citations, id: \\.self) { row in"))
+        XCTAssertTrue(views.contains("ForEach(content.results, id: \\.self) { row in"))
+        for field in ["turn.notGrounded", "turn.notices", "turn.citations", "turn.results", "AskWording.notGrounded"] {
+            XCTAssertEqual(occurrences(of: field, in: views), 0, field)
+        }
+        XCTAssertEqual(occurrences(of: "AskStarters {", in: views), 1)
+        XCTAssertTrue(views.contains("AskStarters { model.session.ask($0) }"))
+        XCTAssertEqual(occurrences(of: "{ ask(prompt) }", in: views), 2)
+        XCTAssertEqual(occurrences(of: "draft = ", in: views), 3)
+    }
+
     /// Ask text is drawn verbatim: never as Markdown, which could turn model text into a link.
     func testAskTextIsDrawnVerbatim() throws {
         let views = try code("AskViews.swift")
         XCTAssertTrue(views.contains("Text(verbatim: turn.text)"))
         XCTAssertTrue(views.contains("Text(verbatim: turn.question)"))
-        XCTAssertTrue(views.contains("Text(verbatim: result.text)"))
+        XCTAssertTrue(views.contains("Text(verbatim: row.result.text)"))
         XCTAssertTrue(views.contains("Text(verbatim: text)"))
         XCTAssertFalse(views.contains("Text(turn.text)"))
         XCTAssertFalse(views.contains("AttributedString(markdown"))

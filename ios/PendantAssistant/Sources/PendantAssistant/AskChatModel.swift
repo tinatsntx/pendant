@@ -161,6 +161,54 @@ public struct AskTurnDisplay: Sendable, Equatable, Identifiable {
     public func link(forCitation number: Int) -> PassageLink? {
         citations.first { $0.number == number }?.link
     }
+
+    /// What the turn shows under its answer; the chat screen draws exactly this.
+    public var content: AskTurnContent { AskTurnContent(self) }
+}
+
+/// What one turn shows under its answer, in order: the "Not grounded" warning, the notices, the citations and
+/// the passages offered instead of an answer, each with the passage its tap plays. `AskTurnView` draws exactly
+/// this, so what it shows and where a tap goes are tested here (review round 1 of PR #60, Mac verify V1–V3).
+public struct AskTurnContent: Sendable, Equatable {
+    /// A citation and the passage its tap plays (`AskTurnDisplay.link(forCitation:)`).
+    public struct Citation: Sendable, Equatable, Hashable {
+        public var citation: AskCitation
+        public var link: PassageLink
+    }
+
+    /// A passage offered instead of an answer, and the passage its tap plays.
+    public struct Result: Sendable, Equatable, Hashable {
+        public var result: AskSearchResult
+        public var link: PassageLink
+    }
+
+    /// "Not grounded in your recordings", when the answer cites nothing Keeper could check.
+    public var notGrounded: String?
+    public var notices: [AskNotice]
+    public var citations: [Citation]
+    public var results: [Result]
+
+    public init(_ turn: AskTurnDisplay) {
+        notGrounded = turn.notGrounded ? AskWording.notGrounded : nil
+        notices = turn.notices
+        citations = turn.citations.compactMap { citation in
+            turn.link(forCitation: citation.number).map { Citation(citation: citation, link: $0) }
+        }
+        results = turn.results.map { Result(result: $0, link: $0.link) }
+    }
+}
+
+/// A page in the Ask tab's navigation stack.
+public enum AskRoute: Hashable, Sendable {
+    case newChat(UUID)
+    case chat(String)
+    /// `Destination.passage(recordingID:offset:)`, through the same recording view as Today and Search.
+    case passage(recordingID: String, offset: TimeInterval)
+
+    /// The recording opened at `link`'s passage: every play button in Ask goes here.
+    public static func playing(_ link: PassageLink) -> AskRoute {
+        .passage(recordingID: link.recordingID, offset: link.offset)
+    }
 }
 
 /// One chat as its screen shows it. Pure: `apply` takes the engine's events in order.
