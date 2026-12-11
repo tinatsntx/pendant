@@ -586,6 +586,9 @@ public enum TodoDedupe {
         "proxima", "luego", "pronto", "ahora", "dia", "dias", "hora", "horas", "minutos", "pasado",
     ])
 
+    /// The particles of phrasal verbs ("pick up", "call back", "drop off"): the verb's, not what it acts on.
+    static let particles: Set<String> = ["up", "back", "off", "out", "over", "down", "in", "on"]
+
     /// Common to-do verbs, folded, in the forms said: what an action does, not what it is about. Words that are as
     /// often things ("book", "water", "file", "order") are left out: they stay object words.
     static let actionVerbs: Set<String> = {
@@ -596,8 +599,6 @@ public enum TodoDedupe {
             "sort", "pack", "feed", "collect", "deliver", "move", "reply", "answer", "contact", "follow", "go", "come",
             "put", "set", "look", "find", "give", "talk", "speak", "message", "text",
         ]
-        // The particles of phrasal verbs ("pick up", "call back", "drop off") are the verb's too.
-        let particles = ["up", "back", "off", "out", "over", "down", "in", "on"]
         var forms: Set<String> = []
         for verb in english {
             forms.formUnion([verb, verb + "s", verb + "ed", verb + "ing", verb + "d"])
@@ -637,16 +638,19 @@ public enum TodoDedupe {
     /// What the action is about: content words that are not a common verb.
     static func objects(_ content: Set<String>) -> Set<String> { content.subtracting(actionVerbs) }
 
-    /// The marks of `quotes`: each pair of words said one after the other (stop words, framing words and one-letter
-    /// words left out, as the key leaves out stop words) with an object word among the two, so neither framing nor
-    /// a verb and a day decide identity ("call email", "call tomorrow" make none), folded as the key's words are, as
-    /// a 64-bit FNV-1a digest in hex, each once, sorted, space-separated. Empty when no quote has such a pair.
+    /// The marks of `quotes`: each pair of words said one after the other (stop words, framing words, time words,
+    /// particles and one-letter words left out, as the key leaves out stop words) with an object word among the two,
+    /// so neither framing nor a verb decides identity ("call email" makes none) and a shared recipient with a shared
+    /// day or particle does not either ("call Alice tomorrow" and "email Alice tomorrow" share no mark; Codex review,
+    /// PR #62, r4893885474), folded as the key's words are, as a 64-bit FNV-1a digest in hex, each once, sorted,
+    /// space-separated. Empty when no quote has such a pair.
     public static func quoteMarks(_ quotes: [String]) -> String {
         var marks: Set<String> = []
         for quote in quotes {
             let stop = QueryTerms.stopWords(for: QueryTerms.language(of: quote))
             let words = QueryTerms.words(quote).filter { word in
-                !stop.contains(word) && !framingWords.contains(word) && (word.count > 1 || word.allSatisfy(\.isNumber))
+                !stop.contains(word) && !framingWords.contains(word) && !timeWords.contains(word) && !particles.contains(word)
+                    && (word.count > 1 || word.allSatisfy(\.isNumber))
             }
             guard words.count > 1 else { continue }
             for index in 1..<words.count where !objects(content([words[index - 1], words[index]])).isEmpty {
@@ -686,7 +690,8 @@ public enum TodoDedupe {
         return pairs.intersection(otherPairs).count >= max(1, (min(pairs.count, otherPairs.count) + 1) / 2)
     }
 
-    static func overlaps(_ one: TodoSource, _ other: TodoSource) -> Bool {
+    /// Whether two sources are the same passage: the same recording, with times that overlap within `overlapSlack`.
+    public static func overlaps(_ one: TodoSource, _ other: TodoSource) -> Bool {
         one.recordingID == other.recordingID
             && one.startOffset <= other.endOffset + overlapSlack && other.startOffset <= one.endOffset + overlapSlack
     }

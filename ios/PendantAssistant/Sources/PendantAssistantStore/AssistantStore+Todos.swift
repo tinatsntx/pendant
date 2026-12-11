@@ -231,7 +231,8 @@ extension AssistantStore: TodoStore {
             }
             let this = ChunkRef(day: suggestions.day, chunk: suggestions.chunk)
             var leansOn: Set<ChunkRef> = []
-            var listed: Set<String> = []
+            // Earlier suggestions whose ID a candidate took: each at most once (Codex review, PR #62, r4893885483).
+            var reused: Set<String> = []
             for candidate in suggestions.candidates {
                 let same = others.filter { TodoDedupe.suppresses($0, candidate) }
                 guard same.isEmpty else {
@@ -243,7 +244,13 @@ extension AssistantStore: TodoStore {
                     }
                     continue
                 }
-                let previous = earlier.first { $0.dedupeKey == candidate.dedupeKey }
+                // One the new answer repeats: the same key from the same passage, not yet taken. Two candidates with one
+                // key from two recordings each keep their own.
+                let previous = earlier.first { todo in
+                    !reused.contains(todo.id) && todo.dedupeKey == candidate.dedupeKey
+                        && todo.sources.contains { one in candidate.sources.contains { TodoDedupe.overlaps(one, $0) } }
+                }
+                if let previous { reused.insert(previous.id) }
                 let todo = Todo(id: previous?.id ?? makeID(), listID: previous?.listID ?? TodoList.defaultID, text: candidate.text,
                                 state: .suggested, due: candidate.due, origin: .extracted, day: suggestions.day,
                                 created: previous?.created ?? suggestions.made, updated: suggestions.made,
@@ -252,7 +259,6 @@ extension AssistantStore: TodoStore {
                                 quoteMarks: candidate.quoteMarks, sources: candidate.sources)
                 try insertTodo(todo, in: db)
                 others.append(todo)
-                listed.insert(candidate.dedupeKey)
                 added += 1
             }
             leansOn.remove(this)
@@ -261,7 +267,7 @@ extension AssistantStore: TodoStore {
                             .real(suggestions.made.timeIntervalSinceReferenceDate), .text(ChunkRef.encode(leansOn))])
             // A suggestion this chunk listed before and lists no more: every chunk leaning on this one is pulled
             // again, as when a chunk goes (C3).
-            if earlier.contains(where: { !listed.contains($0.dedupeKey ?? "") }) {
+            if earlier.contains(where: { !reused.contains($0.id) }) {
                 try dropChunks(leaningOn: this, in: db)
             }
         }
