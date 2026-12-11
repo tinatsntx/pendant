@@ -144,6 +144,28 @@ public struct ConversationGenerator: Sendable {
         return outcome
     }
 
+    /// Whether any day's cards are missing or out of date, newest day first, stopping at the first one. It
+    /// writes nothing and generates nothing: the charging step asks it when the deadline has passed before
+    /// card work could start (`ConversationChargeRun`). Privacy that cannot be judged now counts as out of
+    /// date; a day that cannot be read does not (the run skips it too).
+    public func needsWork() async throws -> Bool {
+        if await ConversationPrivacy.isUnknown(marks) { return true }
+        let days = Set(try await store.daysWithSummaries()).union(try await store.daysNeedingSummary())
+        let whole = try await cache.days()
+        guard whole.isSubset(of: days), days.isSubset(of: whole) else { return true }
+        let writer = await self.writer.prepared()
+        for key in days.sorted(by: >) {
+            try Task.checkCancellation()
+            guard let cached = try await cache.day(key) else { return true }
+            guard let day = try? await ConversationDay.read(key, store: store, marks: marks, rules: rules) else { continue }
+            if cached.fingerprint != day.fingerprint || cached.timeZone != day.timeZone
+                || !cached.conversations.allSatisfy({ Self.isReusable($0, by: writer) }) {
+                return true
+            }
+        }
+        return false
+    }
+
     private enum DayResult {
         case written, unchanged, skipped, transcriptsChanged
         case stopped(ConversationRunOutcome)

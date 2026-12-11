@@ -108,11 +108,15 @@ final class KeeperAutomation {
         let marks = privacy.marks
         let retries = ConversationRetries(count: { UserDefaults.standard.integer(forKey: Self.cardRetriesKey) },
                                           setCount: { UserDefaults.standard.set($0, forKey: Self.cardRetriesKey) })
+        func generator(_ progress: ConversationProgress = ConversationProgress()) -> ConversationGenerator {
+            ConversationGenerator(store: store, cache: cache, marks: marks, writer: ConversationWriter(provider: apple),
+                                  progress: progress, isSyncBatchRunning: { await MainActor.run { engine.isBusy } })
+        }
         await ConversationChargeRun.perform(afterTranscription: transcription, deadline: deadline, store: store, retries: retries,
+                                            cardsOutOfDate: { try await generator().needsWork() },
                                             run: { progress in
-            let generator = ConversationGenerator(store: store, cache: cache, marks: marks, writer: ConversationWriter(provider: apple),
-                                                  progress: progress, isSyncBatchRunning: { await MainActor.run { engine.isBusy } })
-            return try await withTranscriptionDeadline(deadline) { try await generator.run(until: deadline) }
+            let running = generator(progress)
+            return try await withTranscriptionDeadline(deadline) { try await running.run(until: deadline) }
         }, request: requestCharging)
     }
 }

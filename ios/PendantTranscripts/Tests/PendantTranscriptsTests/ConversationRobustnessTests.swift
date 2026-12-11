@@ -150,7 +150,7 @@ func requestText(_ request: ModelRequest) -> String { request.messages.map(\.tex
     #expect(await world.store.isWaitingForSpace())
     let runs = CallCount(), requests = CallCount()
     let step = await ConversationChargeRun.perform(afterTranscription: nil, deadline: .distantFuture, store: world.store,
-                                                   retries: RetryBox().retries,
+                                                   retries: RetryBox().retries, cardsOutOfDate: { true },
                                                    run: { _ in runs.call(); return .finished }, request: { requests.call() })
     #expect(step == .skipped)
     #expect(runs.value == 0 && requests.value == 0)
@@ -166,7 +166,7 @@ func requestText(_ request: ModelRequest) -> String { request.messages.map(\.tex
     let box = RetryBox(), requests = CallCount()
     for error in [ConversationCacheError.unavailable("locked"), .unavailable("full"), .unavailable("locked"),
                   .unavailable("locked"), .unavailable("locked")] {
-        await ConversationChargeRun.perform(afterTranscription: nil, deadline: .distantFuture, store: world.store, retries: box.retries,
+        await ConversationChargeRun.perform(afterTranscription: nil, deadline: .distantFuture, store: world.store, retries: box.retries, cardsOutOfDate: { true },
                                             run: { _ in throw error }, request: { requests.call() })
     }
     #expect(requests.value == ConversationChargeRun.retryLimit)
@@ -180,7 +180,7 @@ func requestText(_ request: ModelRequest) -> String { request.messages.map(\.tex
     let box = RetryBox(), requests = CallCount()
     for _ in 0..<6 {
         let step = await ConversationChargeRun.perform(afterTranscription: nil, deadline: .distantFuture, store: world.store,
-                                                       retries: box.retries,
+                                                       retries: box.retries, cardsOutOfDate: { true },
                                                        run: { progress in progress.recordCommit(); return .deadlineReached },
                                                        request: { requests.call() })
         #expect(step == .rescheduled)
@@ -200,16 +200,17 @@ func requestText(_ request: ModelRequest) -> String { request.messages.map(\.tex
     let runs = CallCount(), requests = CallCount()
     for failure in failures {
         let step = await ConversationChargeRun.perform(afterTranscription: failure, deadline: .distantFuture, store: world.store,
-                                                       retries: RetryBox().retries,
+                                                       retries: RetryBox().retries, cardsOutOfDate: { true },
                                                        run: { _ in runs.call(); return .finished }, request: { requests.call() })
         #expect(step == .skipped, "\(failure)")
     }
+    // Past the deadline nothing is generated; with every card up to date, nothing is asked for either.
     let now = cardsDate(cardsDay2, "23:00:00")
     for deadline in [now, now.addingTimeInterval(-1)] {
         let step = await ConversationChargeRun.perform(afterTranscription: nil, deadline: deadline, now: now, store: world.store,
-                                                       retries: RetryBox().retries,
+                                                       retries: RetryBox().retries, cardsOutOfDate: { false },
                                                        run: { _ in runs.call(); return .finished }, request: { requests.call() })
-        #expect(step == .skipped)
+        #expect(step == .finished)
     }
     #expect(runs.value == 0 && requests.value == 0)
 }
@@ -222,14 +223,14 @@ func requestText(_ request: ModelRequest) -> String { request.messages.map(\.tex
     defer { try? FileManager.default.removeItem(at: world.root) }
     let box = RetryBox(), requests = CallCount()
     let step = await ConversationChargeRun.perform(afterTranscription: nil, deadline: .distantFuture, store: world.store,
-                                                   retries: box.retries,
+                                                   retries: box.retries, cardsOutOfDate: { true },
                                                    run: { progress in progress.recordCommit(); throw CancellationError() },
                                                    request: { requests.call() })
     #expect(step == .rescheduled)
     #expect(requests.value == 1)
     // Expiring every time before storing anything stops asking after the limit.
     for _ in 0..<5 {
-        await ConversationChargeRun.perform(afterTranscription: nil, deadline: .distantFuture, store: world.store, retries: box.retries,
+        await ConversationChargeRun.perform(afterTranscription: nil, deadline: .distantFuture, store: world.store, retries: box.retries, cardsOutOfDate: { true },
                                             run: { _ in throw CancellationError() }, request: { requests.call() })
     }
     #expect(requests.value == 1 + ConversationChargeRun.retryLimit)
@@ -482,14 +483,23 @@ func requestText(_ request: ModelRequest) -> String { request.messages.map(\.tex
     let now = cardsDate(cardsDay2, "23:00:00")
     let box = RetryBox(), runs = CallCount(), requests = CallCount()
     let step = await ConversationChargeRun.perform(afterTranscription: nil, deadline: now.addingTimeInterval(-1), now: now,
-                                                   store: world.store, retries: box.retries,
+                                                   store: world.store, retries: box.retries, cardsOutOfDate: { try await world.generator().needsWork() },
                                                    run: { _ in runs.call(); return .finished }, request: { requests.call() })
     #expect(step == .rescheduled)
     #expect(runs.value == 0 && requests.value == 1)
     for _ in 0..<4 {
-        await ConversationChargeRun.perform(afterTranscription: nil, deadline: now, now: now, store: world.store, retries: box.retries,
+        await ConversationChargeRun.perform(afterTranscription: nil, deadline: now, now: now, store: world.store, retries: box.retries, cardsOutOfDate: { try await world.generator().needsWork() },
                                             run: { _ in runs.call(); return .finished }, request: { requests.call() })
     }
     #expect(runs.value == 0)
+    #expect(requests.value == ConversationChargeRun.retryLimit)
+    // Once the cards are up to date, a deadline passed before card work asks for nothing.
+    #expect(try await world.generator().run(until: .distantFuture) == .finished)
+    #expect(try await world.generator().needsWork() == false)
+    let upToDate = await ConversationChargeRun.perform(afterTranscription: nil, deadline: now, now: now, store: world.store,
+                                                       retries: RetryBox().retries,
+                                                       cardsOutOfDate: { try await world.generator().needsWork() },
+                                                       run: { _ in runs.call(); return .finished }, request: { requests.call() })
+    #expect(upToDate == .finished)
     #expect(requests.value == ConversationChargeRun.retryLimit)
 }
