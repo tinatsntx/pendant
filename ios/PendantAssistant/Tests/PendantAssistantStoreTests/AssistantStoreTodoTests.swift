@@ -444,6 +444,23 @@ func aDecisionHoldsWhicheverEngineWordsTheItemAgain(_ decision: String) async th
 
 // MARK: Private marks
 
+@Test func aPurgeCountsEachSuggestionOnceAcrossDependentChunks() async throws {
+    for everything in [false, true] {
+        let store = AssistantStore(support: try storeTemporaryDirectory(), now: { storeDate(0) })
+        try await store.storeTodoChunk(TodoSeed.chunk("a", [TodoSeed.kite], made: 510),
+                                       makeID: TodoSeed.ids(["kite"]), stillCurrent: { true })
+        // B depends on A for the kite. Its lantern is also marked, its garden is removed only by the cascade.
+        try await store.storeTodoChunk(TodoSeed.chunk("b", [TodoSeed.kite, TodoSeed.lantern, TodoSeed.garden], made: 511),
+                                       makeID: TodoSeed.ids(["lantern", "garden"]), stillCurrent: { true })
+        try await store.addTodo(TodoSeed.newManual)
+        let removed = try await store.removeUndecidedSuggestions(judged: [TodoSeed.recording1, TodoSeed.recording2],
+                                                                marked: [TodoSeed.recording1], everything: everything)
+        #expect(removed == 3)
+        #expect(try await store.todos().map(\.id) == [TodoSeed.newManual.id])
+        #expect(try await store.todoChunks(onDay: TodoSeed.day).isEmpty)
+    }
+}
+
 @Test func aPrivateMarkRemovesOnlyUndecidedSuggestionsFromThatRecording() async throws {
     let support = try storeTemporaryDirectory()
     let store = try await todoStore(support)

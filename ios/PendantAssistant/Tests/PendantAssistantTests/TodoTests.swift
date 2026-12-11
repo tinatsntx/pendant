@@ -255,6 +255,7 @@ func aMeridiemsPeriodsStayInTheQuotesSentence(_ text: String, _ quote: String, _
     // Gemini review G6: a meridiem needs an hour from 1 to 12; another is no time.
     ("Do it tomorrow at 0pm", "2026-12-03", nil),
     ("Do it tomorrow at 13pm", "2026-12-03", nil),
+    ("Do it tomorrow at 3pmam", "2026-12-03", nil),
     // Codex review (PR #62, P2): February 29 with no year is its next occurrence, however many years away.
     ("I need to renew the permit on February 29", "2028-02-29", nil),
     ("Renovar el permiso el 29 de febrero", "2028-02-29", nil),
@@ -418,6 +419,7 @@ func noDueDateUnlessOneIsStated(_ sentence: String) {
     }
     let pairs = [
         ("I need to call him tomorrow", "Call him tomorrow"),
+        ("I need to call him back", "Call him"),
         ("I need to cancel the meeting tomorrow", "Cancel the meeting"),
         ("I need to finish the review by Friday", "Finish the review"),
         ("I have to send the email", "Send the email"),
@@ -522,6 +524,14 @@ func noDueDateUnlessOneIsStated(_ sentence: String) {
         "I used to call Alice on Monday. I need to call Alice on Friday.",
         // H: a third person's "will" never wins.
         "I used to call Alice on Friday. Mom will call Alice on Monday.",
+        "I used to call Alice on Friday. Will Mom call Alice on Monday?",
+        "I used to call Alice on Friday. Should Bob call Alice on Monday?",
+        "I used to call Alice on Friday. Never call Alice on Monday.",
+        "I used to call Alice on Friday. I must not call Alice on Monday.",
+        "I used to call Alice on Friday. I will not call Alice on Monday.",
+        "I used to call Alice on Friday. Let's not call Alice on Monday.",
+        "I used to call Alice on Friday. I think Mom will call Alice on Monday.",
+        "I used to call Alice on Friday. I need to tell Mom she should call Alice on Monday.",
     ] {
         #expect(try due(text) == friday, "\(text)")
     }
@@ -529,12 +539,24 @@ func noDueDateUnlessOneIsStated(_ sentence: String) {
     #expect(try due("Antes solía llamar a Alice el lunes. Tengo que llamar a Alice el viernes.", quote: "llamar a Alice") == friday)
 }
 
-/// Codex review (PR #62, P2, r4893885474): a shared recipient and day ("call Alice tomorrow", "email Alice
-/// tomorrow"), or a shared recipient and particle ("call Alice back", "email Alice back"), make no shared quote mark, so
-/// the two actions are two items. A true duplicate still is one.
+/// A name or deadline can supply several matching words even when the actions differ.
 @Test func aSharedRecipientAndDayAreNotOneItem() {
-    let passage = todoPassage(20, "Call Alice tomorrow and email Alice tomorrow. Call Alice back, email Alice back. "
-                                  + "Llamar a Ana mañana y escribir a Ana mañana. I need to call Alice tomorrow.")
+    let pairs = [
+        ("Call Alice tomorrow", "Email Alice tomorrow"),
+        ("Call Alice back", "Email Alice back"),
+        ("Call Alice Smith tomorrow", "Email Alice Smith tomorrow"),
+        ("Call Alice Smith back", "Email Alice Smith back"),
+        ("Call Dr. Lee", "Email Dr. Lee"),
+        ("Call Alice on December 12", "Email Alice on December 12"),
+        ("Call Alice on Dec 12th", "Email Alice on Dec 12th"),
+        ("Call Alice at 3 pm", "Email Alice at 3 pm"),
+        ("Call Alice at 3:30", "Email Alice at 3:30"),
+        ("Call Alice at 3pm", "Email Alice at 3pm"),
+        ("Llamar a Ana mañana", "Escribir a Ana mañana"),
+        ("Llamar a Ana Ruiz mañana", "Escribir a Ana Ruiz mañana"),
+        ("Llamar a Ana el 12 de diciembre", "Escribir a Ana el 12 de diciembre"),
+    ]
+    let passage = todoPassage(20, pairs.map { "\($0.0). \($0.1)." }.joined(separator: " ") + " I need to call Alice tomorrow.")
     func candidate(_ text: String) -> TodoCandidate {
         TodoCandidate(text: text, due: nil, sources: [passage.source(quote: text.lowercased())])
     }
@@ -543,11 +565,15 @@ func noDueDateUnlessOneIsStated(_ sentence: String) {
         return Todo(id: "d", text: item.text, state: .dismissed, origin: .extracted, day: "2026-12-02", created: todoDate(),
                     updated: todoDate(), dedupeKey: item.dedupeKey, quoteMarks: item.quoteMarks, sources: item.sources)
     }
-    for (one, other) in [("Call Alice tomorrow", "Email Alice tomorrow"), ("Call Alice back", "Email Alice back"),
-                         ("Llamar a Ana mañana", "Escribir a Ana mañana")] {
-        #expect(TodoExtraction.merge([candidate(one), candidate(other)]).count == 2, "\(one) / \(other)")
-        #expect(!TodoDedupe.suppresses(dismissed(one), candidate(other)), "\(one) / \(other)")
+    for (one, other) in pairs {
+        let a = candidate(one), b = candidate(other)
+        #expect(TodoExtraction.merge([a, b]).count == 2, "\(one) / \(other)")
+        #expect(!TodoDedupe.suppresses(dismissed(one), b), "\(one) / \(other)")
+        #expect(!TodoDedupe.suppresses(dismissed(other), a), "\(other) / \(one)")
+        #expect(!TodoDedupe.sameItem(key: a.dedupeKey, sources: a.sources, as: b.dedupeKey, sources: b.sources), "\(one) / \(other)")
     }
+    let reworded = TodoCandidate(text: "Phone Alice Smith", due: nil, sources: [passage.source(quote: "call Alice Smith tomorrow")])
+    #expect(TodoDedupe.suppresses(dismissed("Call Alice Smith tomorrow"), reworded))
     #expect(TodoExtraction.merge([candidate("I need to call Alice tomorrow"), candidate("Call Alice tomorrow")]).count == 1)
     #expect(TodoDedupe.suppresses(dismissed("I need to call Alice tomorrow"), candidate("Call Alice tomorrow")))
 }
