@@ -706,3 +706,14 @@ private actor RefreshCounter {
     memory.remember(nil)
     #expect(memory.last == nil)
 }
+
+// MARK: Review round 2 of PR #63
+
+/// S9: suggestions held back elsewhere never hide another list's empty state, nor put the held-back note on it.
+@Test func aListFilterSpeaksOnlyOfItsOwnHeldBackSuggestions() {
+    let home = RemindersBoard.make(RemindersSnapshot(lists: lists, todos: [], heldBack: 1, pulledDays: 3), today: "2026-12-02", filter: .list("home"))
+    #expect(home.empty == .emptyList)
+    #expect(home.heldBackNote == nil)
+    let all = RemindersBoard.make(RemindersSnapshot(lists: lists, todos: [], heldBack: 1, pulledDays: 3), today: "2026-12-02", filter: .all)
+    #expect(all.empty == nil && all.heldBackNote != nil)
+}

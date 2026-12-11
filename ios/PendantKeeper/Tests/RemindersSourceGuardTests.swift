@@ -121,7 +121,7 @@ final class RemindersSourceGuardTests: XCTestCase {
         XCTAssertLessThan(offset(of: "remindersSnapshot(refreshingIndex:", in: load), offset(of: "if read.loaded(snapshot, token: token, revision: revision) {", in: load))
         let sheets = try code("RemindersSheets.swift")
         XCTAssertTrue(sheets.contains("} else if let rows = sources.shown(revision: privacyRevision, hidden: hidden) {"))
-        XCTAssertTrue(sheets.contains(".task(id: SourceReload(privacy: privacyRevision, revision: service.revision, sources: todo.sources, active: scenePhase == .active)) {\n                guard scenePhase == .active else { return }\n                await loadSources()\n            }"))
+        XCTAssertTrue(sheets.contains(".task(id: SourceReload(privacy: privacyRevision, revision: service.revision, sources: todo.sources, active: scenePhase == .active,\n                guard scenePhase == .active else { return }\n                await loadSources()\n            }"))
         XCTAssertEqual(occurrences(of: "source.quote", in: sheets), 0)
         XCTAssertEqual(occurrences(of: ".quote", in: sheets), 1)
         XCTAssertTrue(sheets.contains("if let quote = row.quote {"))
@@ -199,7 +199,7 @@ final class RemindersSourceGuardTests: XCTestCase {
     /// comes back to the foreground, and shows them with their time only from the moment either happens until then.
     func testAnOpenDetailSheetReadsItsSourcesAgain() throws {
         let sheets = try code("RemindersSheets.swift")
-        XCTAssertTrue(sheets.contains(".task(id: SourceReload(privacy: privacyRevision, revision: service.revision, sources: todo.sources, active: scenePhase == .active)) {"))
+        XCTAssertTrue(sheets.contains(".task(id: SourceReload(privacy: privacyRevision, revision: service.revision, sources: todo.sources, active: scenePhase == .active,"))
         XCTAssertTrue(sheets.contains(".onChange(of: service.revision) { sources.invalidate() }"))
         XCTAssertTrue(sheets.contains(".onChange(of: scenePhase) { _, phase in\n                if phase != .active { sources.invalidate() }"))
         XCTAssertEqual(occurrences(of: ".task(id: privacyRevision)", in: sheets), 0)
@@ -262,7 +262,7 @@ final class RemindersSourceGuardTests: XCTestCase {
         XCTAssertTrue(detail.contains("try await todos.book.save(draft, onto: todo, in: .current)"))
         XCTAssertEqual(occurrences(of: ".save(", in: detail), 1)
         XCTAssertTrue(detail.contains(".onChange(of: todo) { _, latest in draft.follow(latest, in: .current) }"))
-        XCTAssertTrue(detail.contains(".task(id: SourceReload(privacy: privacyRevision, revision: service.revision, sources: todo.sources, active: scenePhase == .active)) {"))
+        XCTAssertTrue(detail.contains(".task(id: SourceReload(privacy: privacyRevision, revision: service.revision, sources: todo.sources, active: scenePhase == .active,"))
         XCTAssertTrue(detail.contains(".onChange(of: todo.sources) { sources.invalidate() }"))
         XCTAssertTrue(detail.contains("if hidden {\n                        Text(RemindersWording.checkingSuggestion).foregroundStyle(.secondary)\n                    } else {\n                        RemindersTextEditor(text: $draft.text)"))
         XCTAssertTrue(detail.contains("private var canSave: Bool { !hidden && "))
@@ -272,13 +272,13 @@ final class RemindersSourceGuardTests: XCTestCase {
     /// and drops a read whose task was cancelled.
     func testTheBadgeHidesWhileItsCountIsStale() throws {
         let views = try code("RemindersViews.swift")
-        XCTAssertTrue(views.contains("var badge: Int { badgeRead.current(revision: KeeperAIState.shared.privacyRevision) ?? 0 }"))
+        XCTAssertTrue(views.contains("var badge: Int { badgeRead.badge(revision: KeeperAIState.shared.privacyRevision) }"))
         XCTAssertFalse(views.contains("private(set) var badge = 0"))
         let refresh = section(views, from: "func refreshBadge() async {", to: "\n    }\n")
         XCTAssertTrue(refresh.contains("let revision = KeeperAIState.shared.privacyRevision"))
-        XCTAssertTrue(refresh.contains("guard !Task.isCancelled else { return }\n            badgeRead.loaded(RemindersBoard.badge(snapshot), token: token, revision: revision)"))
+        XCTAssertTrue(refresh.contains("guard !Task.isCancelled else { return }\n            badgeRead.loaded(RemindersBoard.badgeRead(snapshot), token: token, revision: revision)"))
         XCTAssertTrue(refresh.contains("if !Task.isCancelled, badgeRead.isCurrent(token) { badgeRead.invalidate() }"))
-        XCTAssertTrue(views.contains("service.showBadge(RemindersBoard.badge(snapshot), readUnder: revision)"))
+        XCTAssertTrue(views.contains("service.showBadge(RemindersBoard.badgeRead(snapshot), readUnder: revision)"))
     }
 
     /// GM6: a time-only source and the held-back note say Private only as far as the marks could tell; the words
@@ -327,6 +327,35 @@ final class RemindersSourceGuardTests: XCTestCase {
         XCTAssertEqual(occurrences(of: "switch read.sheet(for:", in: views), 0)
         let sheets = try code("RemindersSheets.swift")
         XCTAssertTrue(sheets.contains("} else if let rows = sources.shown(revision: privacyRevision, hidden: hidden) {"))
+    }
+
+    // MARK: Review round 2 of PR #63
+
+    /// S1/S3/S5/S6: an open sheet's sources read while the marks couldn't judge are read again when the archive
+    /// opens or changes (as the tab is), and when its to-do's words show again, so they don't stay time-only once
+    /// the marks can judge.
+    func testAnOpenSheetsSourcesReadAgainOnceTheMarksCanJudge() throws {
+        let sheets = try code("RemindersSheets.swift")
+        XCTAssertTrue(sheets.contains(".task(id: SourceReload(privacy: privacyRevision, revision: service.revision, sources: todo.sources, active: scenePhase == .active,\n                                   hidden: hidden, archive: sources.waitsForMarks ? automation.media?.refreshID ?? -1 : nil)) {"))
+        XCTAssertTrue(sheets.contains("@Environment(KeeperAutomation.self) private var automation"))
+    }
+
+    /// S2/S4/S7: a badge read whose marks couldn't judge is no count at all (hidden, not a real zero), and the badge
+    /// reads again when the archive opens or changes, whichever tab is shown.
+    func testTheBadgeReadsAgainOnceTheMarksCanJudge() throws {
+        let views = try code("RemindersViews.swift")
+        XCTAssertEqual(occurrences(of: "RemindersBoard.badge(snapshot)", in: views), 0)
+        XCTAssertEqual(occurrences(of: "RemindersBoard.badgeRead(snapshot)", in: views), 2)
+        XCTAssertTrue(views.contains("var badgeWaitsForMarks: Bool { badgeRead.waitsForMarks }"))
+        let app = try code("PendantKeeperApp.swift")
+        XCTAssertTrue(app.contains("archive: reminders.badgeWaitsForMarks ? automation.media?.refreshID ?? -1 : nil)) {"))
+    }
+
+    /// S8: an action's failure line, which reads and other screens' writes leave alone, has a dismiss control.
+    func testAnActionsFailureLineCanBeDismissed() throws {
+        let views = try code("RemindersViews.swift")
+        XCTAssertTrue(views.contains("dismissProblem: problems.action == nil ? nil : { problems.dismissAction() },"))
+        XCTAssertTrue(views.contains("Button(\"Dismiss\", systemImage: \"xmark.circle.fill\", action: dismissProblem)"))
     }
 
     private func section(_ text: String, from start: String, to end: String,
