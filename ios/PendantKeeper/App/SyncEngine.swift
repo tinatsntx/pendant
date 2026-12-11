@@ -1380,6 +1380,10 @@ final class SyncEngine {
         maintenanceProgress?.cancel()
     }
 
+    func recordCloudFolderDiagnostic(_ detail: String) {
+        recordBluetoothDiagnostic(detail: detail)
+    }
+
     #if os(iOS)
     @discardableResult
     func chooseCloudFolder(_ url: URL) throws -> String {

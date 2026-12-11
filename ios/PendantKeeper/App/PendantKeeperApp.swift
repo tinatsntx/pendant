@@ -72,6 +72,8 @@ private struct KeeperRootView: View {
                 delegate.setEngineKeepAwake(engine.shouldKeepScreenAwake, resetTimer: true)
                 engine.automation?.setReminderForeground(true)
                 engine.returnToForeground(protectedDataAvailable: UIApplication.shared.isProtectedDataAvailable)
+                // A dictation language or speech model added in Settings may unblock queued recordings.
+                automation.transcriptionEnginesChanged()
             } else if next == .background {
                 engine.automation?.setReminderForeground(false)
             }
@@ -87,7 +89,7 @@ final class KeeperAppDelegate: NSObject, UIApplicationDelegate {
     private var engineKeepAwake = false
     private var libraryKeepAwake = false
     private var keepAwakeTimer: Timer?
-    lazy var automation = KeeperAutomation(requestCharging: services.submitChargingRequest)
+    lazy var automation = KeeperAutomation(requestCharging: services.submitChargingRequest(earliest:))
     lazy var engine = SyncEngine.live(protectedDataAvailable: UIApplication.shared.isProtectedDataAvailable,
                                       radio: radio, services: services)
     /// The Pendant card's battery and signal, read on the radio's open link.

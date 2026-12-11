@@ -375,9 +375,7 @@ struct ArchiveTab: View {
                         ProgressView(engine.archiveSetupMessage ?? "Opening transcript library")
                     }
                 }
-                if #available(iOS 26, *) {
-                    Section("Speech model") { SpeechModelStatusView() }
-                }
+                KeeperSpeechLanguageSection()
                 Section("Export") {
                     if engine.exporting {
                         VStack(alignment: .leading, spacing: 6) {

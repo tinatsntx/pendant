@@ -390,9 +390,14 @@ private struct KeeperTranscript: View {
     @Environment(KeeperAutomation.self) private var automation
     @State private var transcript: Transcript?
     @State private var loadError: String?
+    @State private var speechBusy = false
 
     var body: some View {
-        TranscribeButton(recordingID: recording.id, recordingStart: recording.start, store: store,
+        KeeperRecordingLanguagePicker(recordingID: recording.id, busy: speechBusy)
+        // Resolved now, so the next (re)transcription of this recording uses its override or the default.
+        let language = KeeperTranscriptionLanguage.shared.choice(for: recording.id)
+        TranscribeButton(recordingID: recording.id, recordingStart: recording.start,
+                         transcriber: OnDeviceTranscriber(language.transcriptionLocale), store: store,
                          sourceRevision: KeeperAutoTranscription.input(recording).source,
                          wallClockAt: { [recording] in recording.transcriptDate(at: $0) },
                          onCommitted: automation.manualTranscriptSaved) {
@@ -409,6 +414,12 @@ private struct KeeperTranscript: View {
             transcript = saved
             loadError = nil
         }
+        // The picker is disabled while this button works, so a rebuild for a new language never cancels it.
+        .id(language)
+        .onPreferenceChange(SpeechWorkInProgressKey.self) { busy in MainActor.assumeIsolated { speechBusy = busy } }
+        // The button cancels its work when it leaves; it may unmount before reporting false.
+        .onDisappear { speechBusy = false }
+        .onChange(of: speechBusy) { _, busy in if !busy { automation.transcriptionEnginesChanged() } }
         .task(id: recording.id) {
             for await _ in await store.updates() {
                 do {
@@ -425,8 +436,17 @@ private struct KeeperTranscript: View {
             Label(loadError, systemImage: "exclamationmark.triangle")
         }
         if let transcript {
+            LabeledContent("Transcribed in", value: Self.languageLabel(transcript.localeIdentifier))
+                .font(.footnote)
             TranscriptView(recordingID: recording.id, transcript: transcript, embeddedInList: true, seek: seek)
         }
+    }
+
+    private static func languageLabel(_ identifier: String) -> String {
+        let locale = Locale(identifier: identifier)
+        let code = locale.language.languageCode?.identifier ?? identifier
+        let name = Locale(identifier: "en").localizedString(forLanguageCode: code) ?? identifier
+        return "\(name) (\(identifier))"
     }
 }
 
