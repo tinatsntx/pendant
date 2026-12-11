@@ -25,6 +25,10 @@ public protocol AskHistoryStore: Sendable {
     func star(_ star: StarredPassage) async throws
     /// Removes the star on that recording and offset, if any.
     func unstar(recordingID: String, offset: TimeInterval) async throws
+    /// A star button's tap, in one write: removes the star on `star`'s recording and offset if there is one, else
+    /// stores `star`. Returns whether the passage is starred afterwards. Two taps at once can't both read "not
+    /// starred" and both star (review round 2 of PR #60, H3).
+    func toggleStar(_ star: StarredPassage) async throws -> Bool
     /// Every star, newest first.
     func stars() async throws -> [StarredPassage]
 }

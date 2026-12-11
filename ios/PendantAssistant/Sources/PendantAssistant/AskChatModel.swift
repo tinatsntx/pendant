@@ -229,6 +229,11 @@ public struct AskChatState: Sendable, Equatable {
     public private(set) var runningID: String?
     /// The running turn's ID while it is still a placeholder, before the engine reports it asked.
     private var placeholderID: String?
+    /// A run is open: from its question until its events have ended and the session has filed what it stored.
+    /// Its turn can show as answered before then (an answer that couldn't be saved, while the session checks
+    /// whether the question was), and no question is taken until it closes, so the run's cleanup never touches
+    /// the next one (review round 2 of PR #60, H2).
+    public private(set) var runOpen = false
 
     public init(chatID: String? = nil) {
         self.chatID = chatID
@@ -237,9 +242,9 @@ public struct AskChatState: Sendable, Equatable {
 
     public var isRunning: Bool { runningID != nil }
     /// An empty chat shows the starter chips and the "Summarize…" templates.
-    public var showsStarters: Bool { ready && turns.isEmpty && !isRunning }
+    public var showsStarters: Bool { ready && turns.isEmpty && !runOpen }
     /// Whether a question can be sent now.
-    public var acceptsQuestions: Bool { ready && !isRunning }
+    public var acceptsQuestions: Bool { ready && !runOpen }
 
     /// The destination chip, always shown: "On device · <model name>". Gate 3c is off, so it never names
     /// anywhere off this iPhone.
@@ -271,6 +276,7 @@ public struct AskChatState: Sendable, Equatable {
         turns.append(AskTurnDisplay(id: id, chatID: chatID ?? "", question: question, scope: scope, searchText: searchText))
         runningID = id
         placeholderID = id
+        runOpen = true
     }
 
     /// Retry: the turn shows as asked again, its old answer gone until the new one arrives. `replaced` says the
@@ -280,6 +286,7 @@ public struct AskChatState: Sendable, Equatable {
         turns[index].reset()
         runningID = id
         placeholderID = replaced ? id : nil
+        runOpen = true
     }
 
     public mutating func apply(_ event: AskEvent) {
@@ -315,6 +322,7 @@ public struct AskChatState: Sendable, Equatable {
     /// The run's events ended. A run that asked nothing (an empty question) leaves its placeholder, which is
     /// removed; a turn left running (a Retry of a question no longer stored) shows as unanswered, with Retry.
     public mutating func ended() {
+        runOpen = false
         guard let running = runningID else { return }
         runningID = nil
         guard let index = turns.firstIndex(where: { $0.id == running }), turns[index].isRunning else { return }
@@ -380,13 +388,13 @@ public final class AskChatSession {
     public func load() async {
         state.model = await engine.destination()
         defer { state.ready = true }
-        guard let chatID = storedChatID, !state.isRunning else { return }
+        guard let chatID = storedChatID, !state.runOpen else { return }
         // Read before the turns: a run that ends meanwhile has stored its answer by the time they are read.
         let answering = engine.running.snapshot
         do {
             let stored = try await engine.turns(inChat: chatID)
             // A question asked meanwhile (a screen opened again on a chat already shown) keeps what is shown.
-            guard !state.isRunning else { return }
+            guard !state.runOpen else { return }
             let elsewhere = Set(stored.filter { $0.answer == nil && answering.contains($0.id) }.map(\.id))
             state.load(stored, answering: elsewhere)
             for id in elsewhere { follow(id) }
@@ -508,9 +516,12 @@ public final class AskChatSession {
             }
         }
         _ = await run.finished()
+        // The question's chat is filed above, before the session takes the next question (H2).
         state.ended()
-        self.run = nil
-        stopRequested = false
+        if self.run === run {
+            self.run = nil
+            stopRequested = false
+        }
         onRunActivity?()
     }
 }
@@ -746,6 +757,11 @@ public enum AskDictationAvailability: Sendable, Equatable {
     }
 }
 
+/// The app's scene, as SwiftUI's `ScenePhase` reports it, for `AskDictationState.shouldCancel(for:)`.
+public enum AskScenePhase: Sendable, Equatable {
+    case active, inactive, background
+}
+
 /// Which dictation the mic's callbacks belong to (review round 1 of PR #60, F2 and F3). Every tap on the mic
 /// and every cancel moves the generation; a start still waiting on a permission prompt, and a late result from
 /// an earlier dictation, no longer belong to the current one and are ignored.
@@ -787,6 +803,18 @@ public struct AskDictationState: Sendable, Equatable {
     public mutating func startFailed(_ token: Int) {
         guard token == generation else { return }
         starting = false
+    }
+
+    /// Whether the app's scene moving to `phase` cancels dictation (review round 2 of PR #60, H1). Going to the
+    /// background (or locking) always does. An interruption (the scene inactive: Control Center, a call) stops
+    /// an open mic, but never a start waiting on the permission alerts: those alerts make the scene inactive
+    /// themselves, and cancelling there would drop the owner's first tap.
+    public func shouldCancel(for phase: AskScenePhase) -> Bool {
+        switch phase {
+        case .active: false
+        case .inactive: listening
+        case .background: true
+        }
     }
 
     /// Stop listening: the words already heard still arrive.

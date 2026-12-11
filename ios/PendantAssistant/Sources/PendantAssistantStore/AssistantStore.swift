@@ -273,6 +273,30 @@ public actor AssistantStore: AskHistoryStore {
         }
     }
 
+    public func toggleStar(_ star: StarredPassage) throws -> Bool {
+        let db = try requireOpen()
+        var starred = false
+        // Read and flip in one write transaction (review round 2 of PR #60, H3).
+        try transaction(db, step: "assistant.star.toggle.commit") {
+            var stored = false
+            try db.query("SELECT 1 FROM stars WHERE recording_id = ? AND start_offset = ?",
+                         [.text(star.recordingID), .real(star.offset)]) { _ in stored = true }
+            if stored {
+                try db.execute("DELETE FROM stars WHERE recording_id = ? AND start_offset = ?",
+                               [.text(star.recordingID), .real(star.offset)])
+            } else {
+                try db.execute("""
+                    INSERT INTO stars (recording_id, start_offset, end_offset, ordinal, passage_hash, passage_date, created)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """, [.text(star.recordingID), .real(star.offset), .real(star.endOffset), .integer(Int64(star.ordinal)),
+                          .text(star.passageHash), .real(star.date.timeIntervalSinceReferenceDate),
+                          .real(star.created.timeIntervalSinceReferenceDate)])
+            }
+            starred = !stored
+        }
+        return starred
+    }
+
     public func unstar(recordingID: String, offset: TimeInterval) throws {
         let db = try requireOpen()
         try transaction(db, step: "assistant.unstar.commit") {

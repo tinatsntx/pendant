@@ -451,6 +451,7 @@ actor GatedAskStore: AskHistoryStore {
     func deleteChat(_ chatID: String) async throws { try await inner.deleteChat(chatID) }
     func star(_ star: StarredPassage) async throws { try await inner.star(star) }
     func unstar(recordingID: String, offset: TimeInterval) async throws { try await inner.unstar(recordingID: recordingID, offset: offset) }
+    func toggleStar(_ star: StarredPassage) async throws -> Bool { try await inner.toggleStar(star) }
     func stars() async throws -> [StarredPassage] { try await inner.stars() }
 }
 
@@ -769,6 +770,7 @@ actor FilingAskStore: AskHistoryStore {
     func deleteChat(_ chatID: String) async throws { try await inner.deleteChat(chatID) }
     func star(_ star: StarredPassage) async throws { try await inner.star(star) }
     func unstar(recordingID: String, offset: TimeInterval) async throws { try await inner.unstar(recordingID: recordingID, offset: offset) }
+    func toggleStar(_ star: StarredPassage) async throws -> Bool { try await inner.toggleStar(star) }
     func stars() async throws -> [StarredPassage] { await inner.stars() }
 }
 
@@ -826,6 +828,7 @@ actor StarRaceStore: AskHistoryStore {
     func deleteChat(_ chatID: String) async throws { try await inner.deleteChat(chatID) }
     func star(_ star: StarredPassage) async throws { try await inner.star(star) }
     func unstar(recordingID: String, offset: TimeInterval) async throws { try await inner.unstar(recordingID: recordingID, offset: offset) }
+    func toggleStar(_ star: StarredPassage) async throws -> Bool { try await inner.toggleStar(star) }
     func stars() async throws -> [StarredPassage] {
         let read = await inner.stars()
         arrived += 1
@@ -887,4 +890,51 @@ actor StarRaceStore: AskHistoryStore {
     #expect(session.state.turns.first?.text == "Still writing")
     #expect(world.probes.apple.requests.count == 1)
     #expect(engine.running.snapshot.isEmpty)
+}
+
+/// H1: the permission alerts of the first mic tap make the scene inactive; that never cancels the start waiting
+/// on them, so the first tap dictates once the owner allows it. An open mic still stops when the app is
+/// interrupted, and going to the background or locking always stops dictation.
+@Test func aPermissionAlertNeverCancelsTheFirstDictation() {
+    var state = AskDictationState()
+    #expect(!state.shouldCancel(for: .inactive) && !state.shouldCancel(for: .active))
+    #expect(state.shouldCancel(for: .background))
+
+    // The first tap: the speech and microphone alerts come up while the start waits on them.
+    let token = state.beginStart()
+    #expect(!state.shouldCancel(for: .inactive), "a permission alert cancelled the first dictation")
+    #expect(!state.shouldCancel(for: .active))
+    let opened = state.started(token)
+    #expect(opened, "the first tap never started dictating")
+
+    // Listening: an interruption, a lock or the background stops the mic.
+    #expect(state.shouldCancel(for: .inactive))
+    #expect(state.shouldCancel(for: .background))
+    #expect(!state.shouldCancel(for: .active))
+
+    // A start sent to the background while an alert is up is cancelled, and never opens the mic.
+    let second = state.beginStart()
+    #expect(state.shouldCancel(for: .background))
+    state.cancel()
+    let reopened = state.started(second)
+    #expect(!reopened)
+}
+
+/// H2: the chat takes no question from the moment one is sent until its run has ended and filed what it stored,
+/// even once the turn shows as answered.
+@Test func aChatTakesNoQuestionUntilTheLastRunHasClosed() {
+    var state = AskChatState()
+    #expect(state.acceptsQuestions)
+    state.began(placeholder: "pending-1", question: "What colour is the kite?", scope: AskScope())
+    #expect(!state.acceptsQuestions && state.runOpen)
+    let turn = AskTurn(id: "id-2", chatID: "id-1", position: 0, question: "What colour is the kite?", scope: AskScope(),
+                       asked: askNoon("2026-11-30"))
+    state.apply(.asked(turn))
+    state.apply(.notSaved(turn, "Not saved"))
+    #expect(!state.isRunning, "the turn shows as answered")
+    #expect(!state.acceptsQuestions, "a question was taken before the run closed")
+    #expect(!state.showsStarters)
+    state.ended()
+    #expect(state.acceptsQuestions && !state.runOpen)
+    #expect(state.turns.map(\.id) == ["id-2"])
 }

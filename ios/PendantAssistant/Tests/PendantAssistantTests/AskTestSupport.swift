@@ -223,6 +223,16 @@ actor MemoryAskStore: AskHistoryStore {
         starList.removeAll { $0.recordingID == recordingID && $0.offset == offset }
     }
 
+    func toggleStar(_ star: StarredPassage) throws -> Bool {
+        if failsWrites { throw Full() }
+        if starList.contains(where: { $0.recordingID == star.recordingID && $0.offset == star.offset }) {
+            starList.removeAll { $0.recordingID == star.recordingID && $0.offset == star.offset }
+            return false
+        }
+        starList.append(star)
+        return true
+    }
+
     func stars() -> [StarredPassage] { starList.sorted { $0.created > $1.created } }
 }
 
@@ -274,6 +284,7 @@ actor BarrierAskStore: AskHistoryStore {
     func deleteChat(_ chatID: String) async throws { try await inner.deleteChat(chatID) }
     func star(_ star: StarredPassage) async throws { try await inner.star(star) }
     func unstar(recordingID: String, offset: TimeInterval) async throws { try await inner.unstar(recordingID: recordingID, offset: offset) }
+    func toggleStar(_ star: StarredPassage) async throws -> Bool { try await inner.toggleStar(star) }
     func stars() async throws -> [StarredPassage] { await inner.stars() }
 }
 

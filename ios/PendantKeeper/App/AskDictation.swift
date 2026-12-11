@@ -3,6 +3,7 @@ import Foundation
 import Observation
 import PendantAssistant
 @preconcurrency import Speech
+import SwiftUI
 
 // Phase 3b-2 (docs/keeper-ai-design.md §15): the Ask field's mic. Speech is recognized on this iPhone only
 // (`requiresOnDeviceRecognition = true`), in Keeper's transcription language, with the same speech-recognition
@@ -79,6 +80,15 @@ final class KeeperDictation {
         }
     }
 
+    /// The scene changed: coming back reads the permissions again (one turned on in Settings meanwhile turns the
+    /// mic on), and `AskDictationState.shouldCancel(for:)` says whether dictation stops: an open mic stops when
+    /// the app is interrupted, locked or sent to the background, but the permission alerts of the first tap
+    /// never cancel the start waiting on them (review round 2 of PR #60, H1).
+    func sceneChanged(_ phase: ScenePhase) {
+        if phase == .active { refresh() }
+        if state.shouldCancel(for: AskScenePhase(phase)) { cancel() }
+    }
+
     /// Stops listening; the words heard so far stay in the field, and the last ones still arrive.
     func finish() {
         guard state.listening else { return }
@@ -147,6 +157,16 @@ final class KeeperDictation {
         let target = WeakDictation(dictation)
         return { text, isFinal, failed in
             Task { @MainActor in target.value?.received(token, text: text, isFinal: isFinal, failed: failed) }
+        }
+    }
+}
+
+extension AskScenePhase {
+    init(_ phase: ScenePhase) {
+        switch phase {
+        case .active: self = .active
+        case .inactive: self = .inactive
+        default: self = .background
         }
     }
 }

@@ -186,9 +186,10 @@ final class AskSourceGuardTests: XCTestCase {
         let check = try XCTUnwrap(dictation.range(of: "guard format.sampleRate > 0, format.channelCount > 0 else {"))
         let tap = try XCTUnwrap(dictation.range(of: "input.installTap("))
         XCTAssertLessThan(check.lowerBound, tap.lowerBound)
-        // Leaving the foreground cancels dictation; coming back reads the permissions again (Gemini G2).
+        // A scene change goes through `AskDictationState.shouldCancel(for:)`; coming back reads the permissions
+        // again (Gemini G2, as amended by review round 2, H1: `testAPermissionPromptNeverCancelsTheFirstDictation`).
         let views = try code("AskViews.swift")
-        XCTAssertTrue(views.contains("if phase == .active {\n                dictation.refresh()\n            } else {\n                dictation.cancel()"))
+        XCTAssertTrue(views.contains(".onChange(of: scenePhase) { _, phase in dictation.sceneChanged(phase) }"))
         // Return adds a line; the Ask button sends (Gemini G6).
         XCTAssertFalse(views.contains(".submitLabel(.send)"))
     }

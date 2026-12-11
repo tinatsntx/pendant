@@ -554,15 +554,10 @@ private struct AskQuestionField: View {
         .background(.bar)
         .onAppear { dictation.refresh() }
         .onDisappear { dictation.cancel() }
-        // Leaving the foreground (or locking) stops dictation; coming back reads the permissions again, so one
-        // turned on in Settings meanwhile turns the mic on (review round 1 of PR #60, Gemini G2).
-        .onChange(of: scenePhase) { _, phase in
-            if phase == .active {
-                dictation.refresh()
-            } else {
-                dictation.cancel()
-            }
-        }
+        // Going to the background (or locking) stops dictation, and so does an interruption while the mic is
+        // open, but never the permission alerts of the first tap; coming back reads the permissions again
+        // (Gemini G2; review round 2 of PR #60, H1).
+        .onChange(of: scenePhase) { _, phase in dictation.sceneChanged(phase) }
     }
 
     private func toggleDictation() {

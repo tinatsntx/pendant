@@ -213,6 +213,28 @@ enum StoreSeed {
     #expect(try await store.stars() == [StoreSeed.star2])
 }
 
+/// Review round 2 of PR #60, H3: a star tap reads and flips the star in one write, so it survives a relaunch and
+/// two taps at once leave the star as it was.
+@Test func toggleStarFlipsInOneWriteAndTwoTapsCancelOut() async throws {
+    let support = try storeTemporaryDirectory()
+    let store = AssistantStore(support: support)
+    try await StoreSeed.fill(store)
+    #expect(try await store.toggleStar(StoreSeed.star1) == false)
+    #expect(try await store.stars() == [StoreSeed.star2])
+    #expect(try await store.toggleStar(StoreSeed.star1))
+    #expect(try await AssistantStore(support: support).stars() == [StoreSeed.star2, StoreSeed.star1])
+
+    for startsStarred in [true, false] {
+        async let one = store.toggleStar(StoreSeed.star1)
+        async let two = store.toggleStar(StoreSeed.star1)
+        let taps = try await [one, two]
+        #expect(Set(taps) == [true, false])
+        #expect(try await store.stars().contains(StoreSeed.star1) == startsStarred)
+        if !startsStarred { break }
+        try await store.unstar(recordingID: StoreSeed.star1.recordingID, offset: StoreSeed.star1.offset)
+    }
+}
+
 // MARK: Never deleted
 
 @Test func aDamagedFileIsSetAsideNotDeleted() async throws {
