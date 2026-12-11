@@ -365,7 +365,7 @@ func noDueDateUnlessOneIsStated(_ sentence: String) {
     #expect(TodoExtraction.pieces(three, budget: 60) == ["Good morning. We talked about the garden for a while.",
                                                           "I must book the vet for the cat tomorrow."])
     // A sentence longer than the budget on its own is still cut at spaces.
-    let pieces = TodoExtraction.pieces("Short one. " + String(repeating: "word ", count: 30) + "end.", budget: 40)
+    let pieces = TodoExtraction.pieces("Short one. Word " + String(repeating: "word ", count: 30) + "end.", budget: 40)
     #expect(pieces.first == "Short one.")
     #expect(pieces.allSatisfy { $0.utf8.count <= 40 })
 }

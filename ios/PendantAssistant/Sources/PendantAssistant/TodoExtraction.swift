@@ -115,8 +115,73 @@ public enum TodoExtraction {
         }
     }
 
-    /// `text` in pieces of at most `budget` bytes, split at spaces where it can be.
+    /// `text` in pieces of at most `budget` bytes, cut between sentences (`endsSentence`), so an action sentence
+    /// reaches the engines whole (Codex review, PR #62); each piece is the text as said from its first sentence to
+    /// its last. Only a sentence longer than `budget` on its own is cut further, at spaces where it can be
+    /// (`wordPieces`); an item said across that cut can be missed by either engine.
     static func pieces(_ text: String, budget: Int) -> [String] {
+        guard text.utf8.count > budget, budget > 0 else { return [text] }
+        var pieces: [String] = []
+        var run: Range<String.Index>?
+        for sentence in sentenceRanges(text) {
+            if text[sentence].utf8.count > budget {
+                if let current = run { pieces.append(String(text[current])) }
+                run = nil
+                pieces += wordPieces(String(text[sentence]), budget: budget)
+                continue
+            }
+            guard let current = run else {
+                run = sentence
+                continue
+            }
+            if text[current.lowerBound..<sentence.upperBound].utf8.count > budget {
+                pieces.append(String(text[current]))
+                run = sentence
+            } else {
+                run = current.lowerBound..<sentence.upperBound
+            }
+        }
+        if let current = run { pieces.append(String(text[current])) }
+        return pieces.isEmpty ? [text] : pieces
+    }
+
+    /// Each sentence of `text` with the mark that ends it, without the white space around it.
+    static func sentenceRanges(_ text: String) -> [Range<String.Index>] {
+        var ranges: [Range<String.Index>] = []
+        var start = text.startIndex
+        func close(_ end: String.Index) {
+            var lower = start
+            while lower < end, text[lower].isWhitespace { lower = text.index(after: lower) }
+            var upper = end
+            while upper > lower, text[text.index(before: upper)].isWhitespace { upper = text.index(before: upper) }
+            if lower < upper { ranges.append(lower..<upper) }
+        }
+        for index in text.indices where endsSentence(text, at: index) {
+            let after = text.index(after: index)
+            close(after)
+            start = after
+        }
+        close(text.endIndex)
+        return ranges
+    }
+
+    /// Whether the character at `index` ends a sentence: "!", "?", "。", "！", "？" and a line break always do; a period
+    /// only at the end of the text or before white space and a character that is not lower case, so "p.m.", "a.m.",
+    /// "3.5" and "9 p.m. tomorrow" stay whole (Gemini review G3).
+    static func endsSentence(_ text: String, at index: String.Index) -> Bool {
+        let character = text[index]
+        if "!?。！？\n".contains(character) { return true }
+        guard character == "." else { return false }
+        var after = text.index(after: index)
+        if after == text.endIndex { return true }
+        guard text[after].isWhitespace else { return false }
+        while after < text.endIndex, text[after].isWhitespace { after = text.index(after: after) }
+        return after == text.endIndex || !text[after].isLowercase
+    }
+
+    /// `text` in pieces of at most `budget` bytes, split at spaces where it can be, a word longer than `budget` at
+    /// scalar boundaries.
+    static func wordPieces(_ text: String, budget: Int) -> [String] {
         guard text.utf8.count > budget, budget > 0 else { return [text] }
         var pieces: [String] = []
         var current = ""
@@ -293,19 +358,9 @@ public enum TodoExtraction {
     /// the shortest run of consecutive pieces holding the whole quote, the first when two are as short: a day named
     /// in the next sentence is never its due date (review round 1, C6).
     static func sentence(of quote: String, in text: String) -> String {
-        func ends(at index: String.Index) -> Bool {
-            let character = text[index]
-            if "!?。！？\n".contains(character) { return true }
-            guard character == "." else { return false }
-            var after = text.index(after: index)
-            if after == text.endIndex { return true }
-            guard text[after].isWhitespace else { return false }
-            while after < text.endIndex, text[after].isWhitespace { after = text.index(after: after) }
-            return after == text.endIndex || !text[after].isLowercase
-        }
         var pieces: [Range<String.Index>] = []
         var start = text.startIndex
-        for index in text.indices where ends(at: index) {
+        for index in text.indices where endsSentence(text, at: index) {
             if start < index { pieces.append(start..<index) }
             start = text.index(after: index)
         }
@@ -393,12 +448,26 @@ public enum TodoDedupe {
         return (content.isEmpty ? Set(words) : content).sorted().joined(separator: " ")
     }
 
-    /// The marks of `quotes`: each pair of words said one after the other, folded as the key's words are, as a
-    /// 64-bit FNV-1a digest in hex, each once, sorted, space-separated. Empty when no quote has two words.
+    /// Words that frame an action rather than say it ("I need to", "remember to", "tengo que"), folded. They make
+    /// no quote mark, so two actions said with the same framing are never one item (Codex review, PR #62).
+    static let framingWords: Set<String> = [
+        "need", "needs", "needed", "must", "have", "has", "got", "gotta", "gonna", "going", "should", "will", "would",
+        "want", "wanna", "remember", "forget", "let", "lets", "try", "please",
+        "tengo", "tienes", "tiene", "tenemos", "tienen", "hay", "debo", "debes", "debe", "debemos", "deben",
+        "necesito", "necesitas", "necesita", "necesitamos", "voy", "vas", "vamos", "van", "quiero", "queremos",
+        "acordarme", "acuerdate", "recordar", "recuerda", "olvidar", "olvides", "porfa", "favor",
+    ]
+
+    /// The marks of `quotes`: each pair of action words said one after the other (stop words, framing words and
+    /// one-letter words left out, as the key leaves out stop words), folded as the key's words are, as a 64-bit
+    /// FNV-1a digest in hex, each once, sorted, space-separated. Empty when no quote has two such words.
     public static func quoteMarks(_ quotes: [String]) -> String {
         var marks: Set<String> = []
         for quote in quotes {
-            let words = QueryTerms.words(quote)
+            let stop = QueryTerms.stopWords(for: QueryTerms.language(of: quote))
+            let words = QueryTerms.words(quote).filter { word in
+                !stop.contains(word) && !framingWords.contains(word) && (word.count > 1 || word.allSatisfy(\.isNumber))
+            }
             guard words.count > 1 else { continue }
             for index in 1..<words.count { marks.insert(digest(words[index - 1] + " " + words[index])) }
         }

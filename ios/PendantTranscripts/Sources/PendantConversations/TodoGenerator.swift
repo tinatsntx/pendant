@@ -305,12 +305,14 @@ public struct TodoGenerator: Sendable {
         var keep = Set(chunks.map(\.fingerprint).filter { stored[$0].map { TodoWriterKey.isReusable($0, by: writer, hasModel: hasModel) } ?? false })
         let started = now()
 
-        // First, when a chunk pulled before is gone (the day's passages changed): its undecided suggestions, its record
-        // and the day's record go, in one transaction, so the day never keeps them while the rest is pulled; so do
-        // those of every chunk leaning on it, pulled again below (review round 1, C3). A chunk still there keeps its
-        // suggestions until it is pulled again: its new answer replaces them, keeping the IDs of those it repeats,
-        // so a run that only asks a busy model again changes nothing and is no progress (C7, C8).
-        if !Set(stored.keys).isSubset(of: current) {
+        // First, every chunk pulled before that is gone (the day's passages changed), known by its record or by an
+        // undecided suggestion's own fingerprint (a Private mark removes a mixed chunk's record and leaves its other
+        // suggestions, Codex review of PR #62): its undecided suggestions, its record and the day's record go, in one
+        // transaction, so the day never keeps them while the rest is pulled; so do those of every chunk leaning on
+        // it, pulled again below (review round 1, C3). A chunk still there keeps its suggestions until it is pulled
+        // again: its new answer replaces them, keeping the IDs of those it repeats, so a run that only asks a busy
+        // model again changes nothing and is no progress (C7, C8): only a removal counts.
+        do {
             let seen = privacyEpoch?.value
             if let stop = await check(day, recordings: nil) { return stop }
             let start: TodoDayStart
