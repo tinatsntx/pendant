@@ -583,11 +583,41 @@ public enum TodoDedupe {
     /// The share of key words two wordings of one item have in common at least.
     public static let sharedWords = 0.5
 
-    public static func key(_ text: String) -> String {
+    public static func key(_ text: String, sources: [TodoSource] = []) -> String {
         let stop = QueryTerms.stopWords(for: QueryTerms.language(of: text))
         let words = QueryTerms.words(text)
-        let content = Set(words.filter { !stop.contains($0) && ($0.count > 1 || $0.allSatisfy(\.isNumber)) })
+        var content = Set(words.filter { !stop.contains($0) && ($0.count > 1 || $0.allSatisfy(\.isNumber)) })
+        // A short model title can omit the direction. Keep it in the original key even
+        // after deletion clears the quote. An explicit title wins over a broader quote.
+        if let direction = actionDirection(words) {
+            content.insert(direction)
+        } else {
+            let directions = Set(sources.compactMap { actionDirection(QueryTerms.words($0.quote)) })
+            if directions.count == 1 { content.formUnion(directions) }
+        }
         return (content.isEmpty ? Set(words) : content).sorted().joined(separator: " ")
+    }
+
+    static let directions: Set<String> = ["on", "off", "up", "down", "in", "out"]
+
+    /// Search normally ignores these words. For a directional verb the particle can
+    /// precede or follow its object ("turn on the heater", "turn the heater on").
+    static func actionDirection(_ words: [String]) -> String? {
+        var allowed: Set<String> = []
+        for (index, word) in words.enumerated() {
+            switch word {
+            case "turn", "switch", "power", "put": allowed = ["on", "off", "up", "down"]
+            case "log", "sign", "check", "plug", "clock": allowed = ["in", "out"]
+            default:
+                guard allowed.contains(word) else { continue }
+                if (word == "on" || word == "in"), index + 1 < words.count {
+                    let next = words[index + 1]
+                    if TodoDueDates.weekdays[next] != nil || TodoDueDates.months[next] != nil { continue }
+                }
+                return word
+            }
+        }
+        return nil
     }
 
     /// Words that frame an action rather than say it ("I need to", "remember to", "tengo que"), folded. They make
@@ -711,6 +741,10 @@ public enum TodoDedupe {
                                 as otherKey: String, marks otherMarks: String = "", sources otherSources: [TodoSource]) -> Bool {
         let words = content(key.split(separator: " ").map(String.init))
         let others = content(otherKey.split(separator: " ").map(String.init))
+        // Shared objects and quote marks cannot override opposite actions.
+        let firstDirection = words.intersection(directions)
+        let secondDirection = others.intersection(directions)
+        if !firstDirection.isEmpty, !secondDirection.isEmpty, firstDirection != secondDirection { return false }
         let shared = objects(words).intersection(objects(others))
         if !key.isEmpty, key == otherKey, !objects(words).isEmpty { return true }
         guard sources.contains(where: { one in otherSources.contains { overlaps(one, $0) } }) else { return false }
@@ -758,7 +792,7 @@ public enum TodoDedupe {
     /// Whether the store should leave `candidate` out: the same item as a to-do the owner decided (accepted,
     /// dismissed, done, edited or deleted) or one already listed.
     public static func suppresses(_ todo: Todo, _ candidate: TodoCandidate) -> Bool {
-        sameItem(key: todo.dedupeKey ?? key(todo.text), marks: todo.quoteMarks ?? quoteMarks(todo.sources.map(\.quote)),
+        sameItem(key: todo.dedupeKey ?? key(todo.text, sources: todo.sources), marks: todo.quoteMarks ?? quoteMarks(todo.sources.map(\.quote)),
                  sources: todo.sources, as: candidate.dedupeKey, marks: candidate.quoteMarks, sources: candidate.sources)
     }
 }

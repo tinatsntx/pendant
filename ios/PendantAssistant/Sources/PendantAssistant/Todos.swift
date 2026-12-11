@@ -191,7 +191,7 @@ public struct TodoCandidate: Codable, Sendable, Equatable {
         self.sources = sources
     }
 
-    public var dedupeKey: String { TodoDedupe.key(text) }
+    public var dedupeKey: String { TodoDedupe.key(text, sources: sources) }
     /// Its quotes' marks (`TodoDedupe.quoteMarks`).
     public var quoteMarks: String { TodoDedupe.quoteMarks(sources.map(\.quote)) }
 }
