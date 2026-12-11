@@ -44,7 +44,10 @@ struct TranscriptIndex {
 
     private static let opening: Character = "\u{1}"
     private static let closing: Character = "\u{2}"
-    private let db: SQLiteDatabase
+    let db: SQLiteDatabase
+    /// Passage rows this connection could not read back (damaged at rest), so a read can say it is not
+    /// complete rather than look like the end of the matches.
+    let passageDamage = PassageReadDamage()
 
     /// With `create` false, a missing index is an error and no file is created.
     init(url: URL, create: Bool = true) throws {

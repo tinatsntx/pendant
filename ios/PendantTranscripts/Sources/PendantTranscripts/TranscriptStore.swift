@@ -41,6 +41,8 @@ public struct TranscriptDaySnapshot: Sendable {
 /// - While a rebuild cannot finish, reads and saves use the index in place, and the stamp stays absent.
 /// - Automatic transcription replaces a damaged record only after moving it, unchanged, to
 ///   `recordings-damaged/`, which nothing else reads.
+/// - Ask's passage index (`PassageIndex.swift`) changes in the same transactions as the words, so it
+///   needs no write step of its own.
 public actor TranscriptStore {
     private let records: URL
     /// Damaged records that automatic transcription replaced, kept unchanged. No rebuild, listing or
@@ -48,13 +50,13 @@ public actor TranscriptStore {
     private let quarantine: URL
     private let markdown: URL
     private let summaries: URL
-    private let database: URL
+    let database: URL
     /// Where a rebuild fills the new index before swapping it in.
     private let staging: URL
     private let projectionStamp: URL
     private let stampContents: Data
     private let queueStatusFile: URL
-    private let dayFormat: DateFormatter
+    let dayFormat: DateFormatter
     private let timeFormat: DateFormatter
     /// The zone days and times are named in, fixed for the life of the store.
     public let timeZone: TimeZone
@@ -85,6 +87,10 @@ public actor TranscriptStore {
     private var checksRoomBeforeRebuild = true
     /// How many rebuilds this store has started, for tests.
     private(set) var rebuildAttempts = 0
+    /// Moves on with every committed change to the index (a save, a summary, a rebuild's swap), so a
+    /// caller reading the passage index in several steps can tell whether it changed in between: paging
+    /// by offset over a changed index may skip a match (review round 2, G3).
+    private(set) var indexGeneration: UInt64 = 0
 
     private struct DeferredRebuild {
         let at: ContinuousClock.Instant
@@ -114,7 +120,9 @@ public actor TranscriptStore {
         projectionStamp = directory.appending(path: ".transcript-projections")
         // 4: the index keeps carried-over words. An index written by an earlier version is rebuilt once,
         // keeping every word it holds.
-        stampContents = Data(("4 " + timeZone.identifier).utf8)
+        // 5: the index holds passages for Ask (phase 3a, `PassageIndex.swift`). The same rebuild adds them
+        // from the JSON and keeps the words of an index written by 3 or 4, carried-over words included.
+        stampContents = Data(("5 " + timeZone.identifier).utf8)
         queueStatusFile = directory.appending(path: "auto-transcription.json")
         dayFormat = Self.formatter("yyyy-MM-dd", timeZone: timeZone)
         timeFormat = Self.formatter("HH:mm:ss", timeZone: timeZone)
@@ -206,13 +214,17 @@ public actor TranscriptStore {
         // this connection and rolls it back. The stamp stays absent so the next operation rebuilds from
         // the JSON.
         try index.beginUpdates()
+        try index.createPassageSchema()
         try index.update(transcript, days: newDays)
+        try index.replacePassages(of: transcript.recordingID, with: passageRows(in: transcript),
+                                  source: passageSource(of: transcript, savedAs: data))
         var affected: [TranscriptDay] = []
         for day in oldDays.union(newDays).sorted() {
             affected.append(try project(day, using: index))
         }
         try checkpoint("save.index.commit")
         try index.commitUpdates()
+        indexGeneration &+= 1
         for day in affected {
             try export(day, removingStaleSummary: true)
         }
@@ -450,6 +462,7 @@ public actor TranscriptStore {
         let projected = try project(current.day, using: index)
         try checkpoint("summary.index.commit")
         try index.commitUpdates()
+        indexGeneration &+= 1
         try export(projected, removingStaleSummary: true)
         if fresh { try writeStamp("summary.stamp.write") }
         notifyObservers()
@@ -508,6 +521,7 @@ public actor TranscriptStore {
             throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
         }
         swapped = true
+        indexGeneration &+= 1
         var allDays: Set<String> = []
         for day in projected {
             try Task.checkCancellation()
@@ -533,7 +547,10 @@ public actor TranscriptStore {
         try checkpoint("rebuild.staging.write")
         let index = try TranscriptIndex(url: staging)
         try index.createSchema()
+        try index.createPassageSchema()
         try index.beginUpdates()
+        // In the same transaction as the rows: only a rebuild writes every transcript's passages.
+        try index.markPassagesComplete()
         var indexed: Set<String> = []
         var allDays: Set<String> = []
         let files = try FileManager.default.contentsOfDirectory(at: records, includingPropertiesForKeys: nil)
@@ -549,6 +566,8 @@ public actor TranscriptStore {
                   file(for: transcript.recordingID).lastPathComponent == url.lastPathComponent else { continue }
             let days = days(in: transcript)
             try index.update(transcript, days: days)
+            try index.replacePassages(of: transcript.recordingID, with: passageRows(in: transcript),
+                                      source: passageSource(of: transcript, savedAs: data))
             indexed.insert(transcript.recordingID)
             allDays.formUnion(days)
         }
@@ -573,7 +592,11 @@ public actor TranscriptStore {
     private func requireRoomForRebuild() throws {
         guard checksRoomBeforeRebuild, let free = freeSpace(), indexInPlaceIsReadable() else { return }
         let size = (try? FileManager.default.attributesOfItem(atPath: database.path))?[.size] as? Int64 ?? 0
-        if free < size + Self.rebuildReserve { throw RebuildDoesNotFit() }
+        // An index a rebuild has not yet filled with passages (written before phase 3a, perhaps with one
+        // save's passages since) will hold each word about twice. Only a rebuild marks the passages
+        // complete, so a save's few rows never lower this (review round 1, F2).
+        let hasPassages = (try? TranscriptIndex(url: database, create: false).passagesComplete()) == true
+        if free < size * (hasPassages ? 1 : 2) + Self.rebuildReserve { throw RebuildDoesNotFit() }
     }
 
     /// The index in place's words for each recording it holds that is not in `indexed`. Read-only,
@@ -619,7 +642,7 @@ public actor TranscriptStore {
     /// free space grows by `retryGrowth` (an explicit `rebuild()` always tries). With no readable index in
     /// place, it always tries.
     @discardableResult
-    private func ensureProjections() throws -> Bool {
+    func ensureProjections() throws -> Bool {
         if (try? Data(contentsOf: projectionStamp)) == stampContents && exists(database) { return true }
         if let deferredRebuild, !shouldRetry(deferredRebuild), indexInPlaceIsReadable() { return false }
         do {
