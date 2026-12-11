@@ -399,15 +399,23 @@ public struct AskEngine: Sendable {
                   reply: (AskAnswerKind, String, AskAnswerState, [AskNotice], [AskSearchResult]) -> AskAnswer) async -> AskAnswer {
         var notices = notices
         var found = await phraseResults(for: turn, earlier: earlier)
-        if !found.results.isEmpty {
-            // Hits from earlier queries are judged again with the last ones, right before any is shown: a
-            // mark made while Ask searched keeps its hits out (round 2, G5).
+        // Hits are judged again right before any is shown: a mark made while Ask searched keeps its hits out
+        // (round 2, G5). A scan stops reading once its places are full, so dropping a hit leaves hits it
+        // never read: it searches once more with the marks as they are now, and if that scan's hits change
+        // again before they are shown, the search counts as incomplete (review round 3 of PR #58, R1).
+        for pass in 0..<2 where !found.results.isEmpty {
             let again = await SourceCheck.filter(found.results.map { SourcedItem(sources: [$0.recordingID], value: $0) },
                                                  marks: marks)
-            if again.leftOut > 0 {
+            guard again.leftOut > 0 else { break }
+            if pass == 0 {
+                let seen = found.marksUnavailable
+                found = await phraseResults(for: turn, earlier: earlier)
+                found.marksUnavailable = seen ?? found.marksUnavailable
+            } else {
                 found.results = again.allowed.map(\.value)
-                found.privateLeftOut = true
+                found.exhaustive = false
             }
+            found.privateLeftOut = true
         }
         let leftOutPrivate = result.allMatchesPrivate || found.privateLeftOut
         // Marks that can't judge make everything Private: say so, never claim it. The first reason seen
