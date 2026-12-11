@@ -1245,3 +1245,57 @@ final class UnavailableWhilePhrasing: PhraseSearching, @unchecked Sendable {
     #expect(answer.notices.contains(.marksUnavailable(reason)))
     #expect(answer.results.isEmpty)
 }
+
+/// Marks that count each of `late` Private from the second time they are asked about it, each on its own
+/// count: phrase search judges it allowed once, and it has turned Private by the next judging.
+final class StagedMarks: PrivacyMarks, @unchecked Sendable {
+    private let lock = NSLock()
+    private let marked: Set<String>
+    private let late: Set<String>
+    private var asked: [String: Int] = [:]
+
+    init(marked: Set<String>, late: Set<String>) {
+        self.marked = marked
+        self.late = late
+    }
+
+    func privateRecordings(among ids: Set<String>) async -> Set<String> {
+        lock.withLock {
+            var result = ids.intersection(marked)
+            for id in ids.intersection(late) {
+                asked[id, default: 0] += 1
+                if asked[id, default: 0] > 1 { result.insert(id) }
+            }
+            return result
+        }
+    }
+}
+
+/// T5 (round 3 follow-up): R1's second pass. The first scan fills its places from recording 40, which turns
+/// Private before the hits are judged again; the scan run again fills them from allowed recording 41 and
+/// stops before reading allowed recording 42; 41 turns Private before that scan's hits are judged again.
+/// Its hits are dropped, never shown or saved, and the search counts as incomplete, so the passage match
+/// being Private never becomes "nothing outside your Private recordings".
+@Test func aSecondLateMarkLeavesTheRescanIncompleteAndHidden() async throws {
+    let world = AskWorld()
+    world.index.add(askID(10), day: "2026-11-29", ["Synthetic lantern talk."])
+    let first = (0..<10).map { PhraseHit(recordingID: askID(40), offset: Double($0) * 10, snippet: "Older lantern words \($0).") }
+    let second = (0..<10).map { PhraseHit(recordingID: askID(41), offset: Double($0) * 10, snippet: "Second lantern words \($0).") }
+    let phrases = ExactPhrases(hits: first + second + [PhraseHit(recordingID: askID(42), offset: 0, snippet: "Third lantern here.")])
+    let marks = StagedMarks(marked: [askID(10)], late: [askID(40), askID(41)])
+    let now = askNoon(world.today)
+    let engine = AskEngine(retriever: PassageRetriever(index: world.index, marks: marks, now: { now }),
+                           model: OnDeviceAskModel(router: try askRouter(apple: [.text("unused"), .finish], probes: world.probes)),
+                           history: world.store, phrases: phrases, now: { now })
+    let turn = try #require(await collect(engine.ask("lantern")).turn)
+    let answer = try #require(turn.answer)
+    #expect(answer.kind != .allMatchesPrivate)
+    #expect(!answer.results.contains { $0.recordingID == askID(41) || $0.recordingID == askID(40) }, "\(answer.results)")
+    #expect(answer.notices.contains(.searchIncomplete))
+    #expect(answer.notices.contains(.privateLeftOut))
+    #expect(!String(describing: answer).contains("Second lantern"))
+    let saved = try #require(await world.store.turn(turn.id)?.answer)
+    #expect(!String(describing: saved).contains("Second lantern"))
+    #expect(!String(describing: saved).contains("Older lantern"))
+    #expect(world.probes.apple.requests.isEmpty)
+}
