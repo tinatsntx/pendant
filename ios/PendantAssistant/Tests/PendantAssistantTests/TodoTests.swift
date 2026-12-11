@@ -1004,6 +1004,7 @@ func todoItem(_ id: String, _ state: TodoState, due: String? = nil, day: String 
 
 /// Opposite actions cannot share a decision, even if their quoted object is identical.
 @Test func oppositeParticlesKeepActionsSeparate() {
+    #expect(TodoDedupe.actionDirections(["turn", "on", "and", "off"]) == ["on", "off"])
     for (one, other) in [
         ("Turn on the heater", "Turn off the heater"),
         ("Switch the hall light on", "Switch the hall light off"),

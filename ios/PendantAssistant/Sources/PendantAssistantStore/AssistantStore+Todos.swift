@@ -234,13 +234,10 @@ extension AssistantStore: TodoStore {
             // Earlier suggestions whose ID a candidate took: each at most once (Codex review, PR #62, r4893885483).
             var reused: Set<String> = []
             for candidate in suggestions.candidates {
-                let same = others.filter { TodoDedupe.suppresses($0, candidate) }
-                guard same.isEmpty else {
-                    // Left out. When only undecided suggestions of other chunks list it, this chunk leans on theirs:
-                    // should one go with its chunk, this chunk is pulled again (`dropChunks`), so the item is listed
-                    // from here. The owner's decisions are for good.
-                    if same.allSatisfy(\.isUndecided) {
-                        leansOn.formUnion(same.compactMap { todo in todo.sourceFingerprint.map { ChunkRef(day: todo.day, chunk: $0) } })
+                if let dependencies = TodoDedupe.suppressionDependencies(for: candidate, among: others) {
+                    // A compound reminder may depend on a suggestion for only one of its actions.
+                    for todo in dependencies {
+                        if let chunk = todo.sourceFingerprint { leansOn.insert(ChunkRef(day: todo.day, chunk: chunk)) }
                     }
                     continue
                 }

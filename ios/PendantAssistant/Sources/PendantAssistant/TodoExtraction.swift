@@ -630,7 +630,8 @@ public enum TodoDedupe {
         if words.filter({ directions.contains($0) }).count > 1 {
             var actions: [[String]] = []
             var count = 0
-            for part in words.split(whereSeparator: { TodoExtraction.joins.contains($0) }) {
+            // Keep 3:30 intact until each action has classified its own numbers.
+            for part in TodoDueDates.tokens(text).split(whereSeparator: { TodoExtraction.joins.contains($0) }) {
                 let clause = Array(part)
                 let directional = !actionDirections(clause).isEmpty
                 if directional { count += 1 }
@@ -641,16 +642,19 @@ public enum TodoDedupe {
                 }
             }
             if count > 1 {
-                return actions.map { singleKey($0, stop: stop, sources: []) }.sorted().joined(separator: "|")
+                return actions.map {
+                    let clause = $0.joined(separator: " ")
+                    return singleKey(QueryTerms.words(clause), stop: stop, sources: [], text: clause)
+                }.sorted().joined(separator: "|")
             }
         }
         return singleKey(words, stop: stop, sources: sources, text: text)
     }
 
-    private static func singleKey(_ words: [String], stop: Set<String>, sources: [TodoSource], text: String? = nil) -> String {
+    private static func singleKey(_ words: [String], stop: Set<String>, sources: [TodoSource], text: String) -> String {
         var content = Set(words.filter { !stop.contains($0) && ($0.count > 1 || $0.allSatisfy(\.isNumber)) })
         // Mark identifiers before sorting loses the distinction between "invoice 12" and "December 12".
-        var numbers = identifiers(in: text ?? words.joined(separator: " "))
+        var numbers = identifiers(in: text)
         if numbers.isEmpty {
             let quoted = Set(sources.flatMap { identifiers(in: $0.quote) })
             if quoted.count == 1 { numbers = quoted }
@@ -668,6 +672,13 @@ public enum TodoDedupe {
         return (content.isEmpty ? Set(words) : content).sorted().joined(separator: " ")
     }
 
+    private static let durationUnits: Set<String> = [
+        "second", "seconds", "minute", "minutes", "min", "mins", "hour", "hours", "hr", "hrs",
+        "day", "days", "week", "weeks", "month", "months", "year", "years",
+        "segundo", "segundos", "minuto", "minutos", "hora", "horas", "dia", "dias",
+        "semana", "semanas", "mes", "meses", "ano", "anos",
+    ]
+
     /// Keep clock tokens intact so neither half of "3:30" is an identifier.
     private static func identifiers(in text: String) -> Set<String> {
         guard text.contains(where: \.isNumber) else { return [] }
@@ -678,7 +689,7 @@ public enum TodoDedupe {
         var result: Set<String> = []
         for (i, number) in words.enumerated() where number.allSatisfy(\.isNumber) {
             // A repetition count describes the action, not a numbered object.
-            if ["time", "times", "vez", "veces"].contains(word(i + 1)) { continue }
+            if durationUnits.contains(word(i + 1)) || ["time", "times", "vez", "veces"].contains(word(i + 1)) { continue }
             if TodoDueDates.dayOfMonth(number) != nil,
                month(i - 1) || month(i + 1) || (link(i + 1) && month(i + 2)) { continue }
             if number.count == 4 {
@@ -716,14 +727,21 @@ public enum TodoDedupe {
     static func actionDirections(_ words: [String]) -> Set<String> {
         var found: Set<String> = []
         var verb: Int?
+        var hasParticle = false
         for (index, word) in words.enumerated() {
-            if directionalVerbs[word] != nil { verb = index; continue }
+            if directionalVerbs[word] != nil {
+                verb = index
+                hasParticle = false
+                continue
+            }
             guard let start = verb else { continue }
             if TodoExtraction.joins.contains(word), index + 1 < words.count, !directions.contains(words[index + 1]) {
                 verb = nil
                 continue
             }
             guard directionalVerbs[words[start]]?.contains(word) == true else { continue }
+            // "Log out in five minutes" has one particle. "Turn on and off" has two.
+            if hasParticle, !TodoExtraction.joins.contains(words[index - 1]) { continue }
             if (word == "on" || word == "in"), index + 1 < words.count {
                 let next = words[index + 1]
                 if TodoDueDates.weekdays[next] != nil || TodoDueDates.months[next] != nil { continue }
@@ -733,6 +751,7 @@ public enum TodoDedupe {
                    ["a", "an", "the", "this", "that", "my", "your", "our", "their"].contains(next) { continue }
             }
             found.insert(word)
+            hasParticle = true
         }
         return found
     }
@@ -923,6 +942,28 @@ public enum TodoDedupe {
     public static func overlaps(_ one: TodoSource, _ other: TodoSource) -> Bool {
         one.recordingID == other.recordingID
             && one.startOffset <= other.endOffset + overlapSlack && other.startOffset <= one.endOffset + overlapSlack
+    }
+
+    /// Nil means at least one action still needs listing. Otherwise return only suggestions
+    /// the store must track in case they disappear. Decided actions need no dependency.
+    package static func suppressionDependencies(for candidate: TodoCandidate, among todos: [Todo]) -> [Todo]? {
+        let whole = todos.filter { suppresses($0, candidate) }
+        if !whole.isEmpty { return whole.allSatisfy(\.isUndecided) ? whole : [] }
+        let parts = candidate.dedupeKey.split(separator: "|")
+        guard parts.count > 1 else { return nil }
+        let nearby = todos.filter { todo in
+            todo.sources.contains { source in candidate.sources.contains { overlaps(source, $0) } }
+        }
+        var dependencies: [Todo] = []
+        for part in parts {
+            let matches = nearby.filter { todo in
+                sameItem(key: todo.dedupeKey ?? key(todo.text, sources: todo.sources),
+                         sources: todo.sources, as: String(part), sources: candidate.sources)
+            }
+            guard !matches.isEmpty else { return nil }
+            if matches.allSatisfy(\.isUndecided) { dependencies += matches }
+        }
+        return dependencies
     }
 
     /// Whether the store should leave `candidate` out: the same item as a to-do the owner decided (accepted,
