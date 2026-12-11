@@ -50,7 +50,8 @@ public enum AILog {
             case .server: self = .server
             case .invalidResponse: self = .invalidResponse
             case .responseTooLarge: self = .responseTooLarge
-            case .unavailable: self = .unavailable
+            // Logged as the model being unavailable, as before it had a case of its own.
+            case .unavailable, .unsupportedLanguage: self = .unavailable
             case .blocked: self = .blocked
             }
         }

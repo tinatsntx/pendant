@@ -100,6 +100,9 @@ public enum ConversationCacheError: Error, Equatable, Sendable {
     /// The file cannot be opened or written now (locked iPhone, full disk, an I/O error). It is kept and
     /// tried again on a later run.
     case unavailable(String)
+    /// A Private mark changed after the write's last check: the write was rolled back, so text written from
+    /// passages that may now be Private never reaches the file (`ConversationGenerator`).
+    case privacyChanged
 }
 
 /// `Assistant Cache/conversations.sqlite3`: the conversation cards, rebuildable from the transcripts at
@@ -121,6 +124,13 @@ public enum ConversationCacheError: Error, Equatable, Sendable {
 ///   is removed and rebuilt: it is a cache. A file that cannot be opened for now is kept.
 /// - Cards are shown only when their source fingerprint matches the transcripts read now
 ///   (`ConversationCardReader`), so a cache left behind by any fault can never show wrong cards.
+///
+/// The charge run and the removal at a Private mark (`removeCards(nowPrivateUnder:)`) may use separate
+/// instances and connections. SQLite's locks order their transactions, and neither can leave text from a
+/// now-Private recording behind: a card or day write checks, inside its transaction and right before its
+/// commit, that the Private marks have not changed since the run last checked them (`stillCurrent`, the
+/// privacy epoch), and rolls back if they have; the removal takes its write lock before it reads the rows it
+/// removes, so it also sees a write that committed after it judged the marks.
 public actor ConversationCache {
     public static let folderName = "Assistant Cache"
     public static let fileName = "conversations.sqlite3"
@@ -211,22 +221,25 @@ public actor ConversationCache {
     }
 
     /// Stores one card in one transaction, replacing the card with its ID. The day is no longer whole until
-    /// `replaceDay` finishes it.
-    public func storeConversation(_ conversation: StoredConversation, position: Int) async throws {
+    /// `replaceDay` finishes it. `stillCurrent` is asked inside the transaction right before the commit; when
+    /// it says no, the transaction is rolled back and `ConversationCacheError.privacyChanged` thrown.
+    public func storeConversation(_ conversation: StoredConversation, position: Int,
+                                  stillCurrent: @escaping @Sendable () -> Bool = { true }) async throws {
         await beforeWrite("cache.conversation.commit")
         let db = try requireOpen()
-        try transaction(db, step: "cache.conversation.commit") {
+        try transaction(db, step: "cache.conversation.commit", stillCurrent: stillCurrent) {
             try db.execute("DELETE FROM days WHERE day = ?", [conversation.day])
             try deleteConversation(conversation.id, in: db)
             try insert(conversation, position: position, in: db)
         }
     }
 
-    /// Replaces a day's cards in one transaction and marks the day whole.
-    public func replaceDay(_ stored: StoredDay) async throws {
+    /// Replaces a day's cards in one transaction and marks the day whole. `stillCurrent` as for
+    /// `storeConversation`.
+    public func replaceDay(_ stored: StoredDay, stillCurrent: @escaping @Sendable () -> Bool = { true }) async throws {
         await beforeWrite("cache.day.commit")
         let db = try requireOpen()
-        try transaction(db, step: "cache.day.commit") {
+        try transaction(db, step: "cache.day.commit", stillCurrent: stillCurrent) {
             try deleteDay(stored.day, in: db)
             try db.execute("INSERT INTO days (day, time_zone, fingerprint, generated_at) VALUES (?, ?, ?, ?)",
                            [stored.day, stored.timeZone, stored.fingerprint, Self.text(stored.generatedAt)])
@@ -269,33 +282,48 @@ public actor ConversationCache {
     /// Removes every cached card that draws on a recording the marks now judge Private, with its day's whole
     /// mark, in one transaction. Keeper calls it as soon as the owner marks a day or a recording Private, so
     /// text written from it does not wait in the file for the next charge run, which may be a locked one that
-    /// cannot judge the marks. Marks that cannot judge now count every recording as Private, so then every
-    /// card goes: it is a cache, and the next charge run writes the cards again. Nothing is created: without
-    /// a cache file there is nothing to remove.
+    /// cannot judge the marks. Marks that cannot judge now (`ConversationPrivacy.isUnknown`) count every
+    /// recording as Private without looking any up, so then every card with text goes: it is a cache, and the
+    /// next charge run writes the cards again. Keeper refreshes the privacy index first, so that happens only
+    /// when the refresh cannot help. A card whose sources do not read back, or name no recording, goes too:
+    /// nothing vouches for it. Nothing is created: without a cache file there is nothing to remove.
+    ///
+    /// The marks are judged on the recordings the cards name, read first. The rows are then read again inside
+    /// the write transaction, after its lock is taken, and a card naming a recording that was not judged goes
+    /// as well: a card a charge run committed in between (after the run's own last check passed) never stays.
     public func removeCards(nowPrivateUnder marks: any PrivacyMarks) async throws {
         guard let db = try open(create: false) else { return }
-        // Nil recordings: the card's sources do not read back, so nothing vouches for it and it goes.
-        var cards: [(id: String, day: String, recordings: Set<String>?)] = []
+        let judged: Set<String>
         do {
-            try db.query("SELECT id, day, sources FROM conversations WHERE is_private = 0") { row in
-                let sources = try? JSONDecoder().decode([ConversationSource].self, from: Data(SQLiteDatabase.text(row, 2).utf8))
-                cards.append((SQLiteDatabase.text(row, 0), SQLiteDatabase.text(row, 1), sources.map { Set($0.map(\.recordingID)) }))
-            }
+            judged = try Self.textCards(in: db).reduce(into: Set<String>()) { $0.formUnion($1.recordings ?? []) }
         } catch let failure as SQLiteFailure {
             if failure.meansUnreadableIndex { database = nil }
             throw ConversationCacheError.unavailable(failure.detail)
         }
-        let recordings = cards.reduce(into: Set<String>()) { $0.formUnion($1.recordings ?? []) }
+        let everything = await ConversationPrivacy.isUnknown(marks)
         var marked: Set<String> = []
-        if !recordings.isEmpty { marked = await marks.privateRecordings(among: recordings) }
-        let gone = cards.filter { $0.recordings.map { !$0.isDisjoint(with: marked) } ?? true }
-        guard !gone.isEmpty else { return }
+        if !everything && !judged.isEmpty { marked = await marks.privateRecordings(among: judged) }
         // The marks were awaited: take the connection again, as it may have been dropped meanwhile.
         guard let current = try open(create: false) else { return }
         try transaction(current, step: "cache.purge.commit") {
-            for day in Set(gone.map { $0.day }).sorted() { try current.execute("DELETE FROM days WHERE day = ?", [day]) }
+            let gone = try Self.textCards(in: current).filter { card in
+                guard let recordings = card.recordings else { return true }
+                return everything || !recordings.isSubset(of: judged) || !recordings.isDisjoint(with: marked)
+            }
+            for day in Set(gone.map(\.day)).sorted() { try current.execute("DELETE FROM days WHERE day = ?", [day]) }
             for card in gone { try deleteConversation(card.id, in: current) }
         }
+    }
+
+    /// Every card with text, with the recordings its sources name: nil when they do not read back or name none.
+    private static func textCards(in db: SQLiteDatabase) throws -> [(id: String, day: String, recordings: Set<String>?)] {
+        var cards: [(id: String, day: String, recordings: Set<String>?)] = []
+        try db.query("SELECT id, day, sources FROM conversations WHERE is_private = 0") { row in
+            let sources = try? JSONDecoder().decode([ConversationSource].self, from: Data(SQLiteDatabase.text(row, 2).utf8))
+            let recordings = sources.map { Set($0.map(\.recordingID)) }
+            cards.append((SQLiteDatabase.text(row, 0), SQLiteDatabase.text(row, 1), recordings?.isEmpty == false ? recordings : nil))
+        }
+        return cards
     }
 
     // MARK: Opening
@@ -473,8 +501,10 @@ public actor ConversationCache {
     // MARK: Writing
 
     /// Runs `body` in one transaction, then the commit step. Any failure rolls the transaction back, so the
-    /// file keeps exactly what it held before.
-    private func transaction(_ db: SQLiteDatabase, step: String, _ body: () throws -> Void) throws {
+    /// file keeps exactly what it held before. `stillCurrent` is asked last, right before the commit, with
+    /// the write lock held: no means `ConversationCacheError.privacyChanged`, rolled back.
+    private func transaction(_ db: SQLiteDatabase, step: String, stillCurrent: () -> Bool = { true },
+                             _ body: () throws -> Void) throws {
         do {
             try db.execute("BEGIN IMMEDIATE")
         } catch let failure as SQLiteFailure {
@@ -485,6 +515,7 @@ public actor ConversationCache {
             try body()
             if spillsBeforeCommit { try db.flushCache() }
             try checkpoint(step)
+            guard stillCurrent() else { throw ConversationCacheError.privacyChanged }
             try db.execute("COMMIT")
         } catch {
             try? db.execute("ROLLBACK")

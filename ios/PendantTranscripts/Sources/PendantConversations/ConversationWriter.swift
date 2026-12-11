@@ -100,12 +100,14 @@ struct PreparedWriter: Sendable {
     /// Whether a request that failed may well succeed on a later run: the model busy or rate limited
     /// (FoundationModels' `rateLimited` and `concurrentRequests`), not ready or its assets unavailable, offline,
     /// or a server error; and any error a provider does not name. A reply refused or not usable
-    /// (`invalidResponse`), a context too long, or a request refused before sending is final for these passages.
+    /// (`invalidResponse`), a context too long, a language the model does not support (`unsupportedLanguage`),
+    /// or a request refused before sending is final for these passages: a later run would meet it again.
     static func isTransient(_ error: any Error) -> Bool {
         guard let error = error as? ModelError else { return true }
         switch error {
         case .rateLimited, .unavailable, .offline, .server: return true
-        case .notConfigured, .unauthorized, .overBudget, .contextTooLong, .invalidResponse, .responseTooLarge, .blocked: return false
+        case .notConfigured, .unauthorized, .overBudget, .contextTooLong, .invalidResponse, .responseTooLarge, .unsupportedLanguage,
+             .blocked: return false
         }
     }
 

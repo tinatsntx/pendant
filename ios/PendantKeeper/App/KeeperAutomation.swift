@@ -123,11 +123,14 @@ final class KeeperAutomation {
     /// Phase 2a: right after the owner marks a day or a recording Private, removes every conversation card
     /// drawn from a recording the marks now judge Private, so its text does not wait in `Assistant Cache` for
     /// the next charging run (`ConversationCache.removeCards(nowPrivateUnder:)`). Best effort, off the main
-    /// actor: a failure is logged without text, and that next run removes the text instead.
+    /// actor: a failure is logged without text, and that next run removes the text instead. While a day is
+    /// marked the marks need a current privacy index, so it is refreshed first, as before a hand-off or a
+    /// Shortcut; marks that still cannot judge (a locked iPhone) remove every card with text.
     nonisolated static func removeConversationCardsNowPrivate() {
         guard let privacy = KeeperPrivacy.shared, let support = try? SyncJournalStore.defaultDirectory() else { return }
         let marks = privacy.marks
         Task.detached(priority: .utility) {
+            if await marks.unavailable() != nil { await KeeperMedia.ensurePrivacyIndex() }
             do {
                 try await ConversationCache(support: support).removeCards(nowPrivateUnder: marks)
             } catch {

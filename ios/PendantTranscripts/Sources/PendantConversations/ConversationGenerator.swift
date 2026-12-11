@@ -102,6 +102,13 @@ public final class ConversationProgress: @unchecked Sendable {
 /// (before each commit) that the transcripts still read as they did. It stops at the first change, at the
 /// deadline and on cancellation; a card it was writing then is not stored, and cards stored earlier stay.
 ///
+/// That last check is asynchronous, so a mark can still be saved, and Keeper's removal at the mark run, after
+/// it and before the commit. Each card and day commit therefore also compares the privacy epoch
+/// (`PrivacyEpoch`, which every Private-mark write and hold advances synchronously) with its value before that
+/// check, inside the cache transaction right before `COMMIT`; any change rolls the write back and stops the
+/// day with `privacyChanged`. Keeper's marks carry the epoch (`StoredPrivacyMarks.epoch`); other marks give
+/// none unless one is passed.
+///
 /// Privacy that cannot be judged now (a locked iPhone with a day marked, or a marks file that cannot be read)
 /// reads every recording as Private. That is not a decision that they are Private, so the run then stops
 /// before it touches the cache (`privacyUnknown`); the read API meanwhile shows every card as Private. A day
@@ -118,11 +125,16 @@ public struct ConversationGenerator: Sendable {
     let progress: ConversationProgress
     let isSyncBatchRunning: @Sendable () async -> Bool
     let now: @Sendable () -> Date
+    /// The epoch every Private-mark write advances, compared right before each commit. Nil when the marks
+    /// carry none and none was passed: then only the checks before the commit guard it.
+    let privacyEpoch: PrivacyEpoch?
 
+    /// `privacyEpoch` defaults to the marks' own (`StoredPrivacyMarks.epoch`).
     public init(store: TranscriptStore, cache: ConversationCache, marks: any PrivacyMarks, writer: ConversationWriter,
                 rules: ConversationRules = .standard, activity: ConversationActivity = .shared,
                 progress: ConversationProgress = ConversationProgress(),
-                isSyncBatchRunning: @escaping @Sendable () async -> Bool, now: @escaping @Sendable () -> Date = { Date() }) {
+                isSyncBatchRunning: @escaping @Sendable () async -> Bool, now: @escaping @Sendable () -> Date = { Date() },
+                privacyEpoch: PrivacyEpoch? = nil) {
         self.store = store
         self.cache = cache
         self.marks = marks
@@ -132,6 +144,7 @@ public struct ConversationGenerator: Sendable {
         self.progress = progress
         self.isSyncBatchRunning = isSyncBatchRunning
         self.now = now
+        self.privacyEpoch = privacyEpoch ?? (marks as? StoredPrivacyMarks)?.epoch
     }
 
     public func run(until deadline: Date) async throws -> ConversationRunOutcome {
@@ -274,14 +287,25 @@ public struct ConversationGenerator: Sendable {
             // with the model writes the card; they are not progress (`ConversationChargeRun` bounds the retries).
             let row = Self.row(for: span, notes: written, writer: written.retryLater ? PreparedWriter.extractiveKey : writer.key,
                                generatedAt: started)
+            let seen = privacyEpoch?.value
             if let stop = await check(day, recordings: Set(span.sources.map(\.recordingID))) { return stop }
-            try await cache.storeConversation(row, position: position)
+            do {
+                try await cache.storeConversation(row, position: position, stillCurrent: unchanged(since: seen))
+            } catch ConversationCacheError.privacyChanged {
+                return .stopped(.privacyChanged)
+            }
             if written.retryLater { modelBusy = true } else { progress.recordCommit() }
             rows.append(row)
         }
+        let seen = privacyEpoch?.value
         if let stop = await check(day, recordings: Set(day.versions.keys)) { return stop }
-        try await cache.replaceDay(StoredDay(day: key, timeZone: day.timeZone, fingerprint: day.fingerprint,
-                                             generatedAt: started, conversations: rows))
+        do {
+            try await cache.replaceDay(StoredDay(day: key, timeZone: day.timeZone, fingerprint: day.fingerprint,
+                                                 generatedAt: started, conversations: rows),
+                                       stillCurrent: unchanged(since: seen))
+        } catch ConversationCacheError.privacyChanged {
+            return .stopped(.privacyChanged)
+        }
         if modelBusy { return .writtenModelBusy }
         progress.recordCommit()
         return .written
@@ -301,6 +325,13 @@ public struct ConversationGenerator: Sendable {
             return .transcriptsChanged
         }
         return nil
+    }
+
+    /// Asked inside a commit's transaction: whether the privacy epoch still has the value read before the
+    /// commit's last check, so no Private mark was written or held since. Always yes without an epoch.
+    private func unchanged(since seen: UInt64?) -> @Sendable () -> Bool {
+        let epoch = privacyEpoch
+        return { epoch?.value == seen }
     }
 
     /// A cached card is kept when it was made by the writer this run would use, when it is Private (it has

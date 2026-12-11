@@ -76,18 +76,22 @@ struct ConversationDay: Sendable {
     /// Each recording's own start and end on the wall clock, where its transcript knows the audio it was made
     /// from. The audio's duration leaves out the gaps between its pages, while passage times include them, so
     /// the end is the latest of: the start plus the duration plus the gaps known by the last words (how far
-    /// their wall-clock time runs past their audio offset), and the end of every instant the transcript covers.
+    /// the wall-clock time of the last segment that has one runs past its audio offset), the start plus the
+    /// duration, and the end of every instant the transcript covers. Only the last words' drift counts: an
+    /// earlier drift that a later page corrected (a clock set right part way through) says nothing about the
+    /// end. Gaps after the last words are not known here.
     static func recordings(in snapshot: TranscriptDaySnapshot) -> [String: DateInterval] {
         snapshot.transcripts.compactMapValues { read in
             let transcript = read.transcript
             guard let source = transcript.sourceRevision else { return nil }
-            let gaps = transcript.segments.reduce(0.0) { gaps, segment in
-                guard let wall = segment.wallClockStart else { return gaps }
+            let drifts = transcript.segments.compactMap { segment -> (offset: TimeInterval, drift: TimeInterval)? in
+                guard let wall = segment.wallClockStart else { return nil }
                 let drift = wall.timeIntervalSince(transcript.recordingStart.addingTimeInterval(segment.startOffset))
-                return drift.isFinite ? max(gaps, drift) : gaps
+                return drift.isFinite ? (segment.startOffset, drift) : nil
             }
-            let audioEnd = source.start.addingTimeInterval(max(0, source.duration) + gaps)
-            let end = max(audioEnd, transcript.coveredSpan.end)
+            let gaps = drifts.max { $0.offset < $1.offset }?.drift ?? 0
+            let audioEnd = source.start.addingTimeInterval(max(0, source.duration))
+            let end = max(audioEnd, audioEnd.addingTimeInterval(gaps), transcript.coveredSpan.end)
             return DateInterval(start: source.start, end: max(source.start, end))
         }
     }
