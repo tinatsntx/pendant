@@ -13,9 +13,27 @@ final class AskSourceGuardTests: XCTestCase {
 
     /// The source with its comments removed, so a comment naming what is forbidden can't hide or fake a use.
     private func code(_ name: String) throws -> String {
-        try source(name).components(separatedBy: "\n").map { line in
+        Self.strip(try source(name))
+    }
+
+    /// Removes comments from Swift source.
+    static func strip(_ source: String) -> String {
+        source.components(separatedBy: "\n").map { line in
             line.range(of: "//").map { String(line[..<$0.lowerBound]) } ?? line
         }.joined(separator: "\n")
+    }
+
+    /// What the Ask screens must never name: copy, share, drag, text selection, links out, hand-off and
+    /// Shortcuts paths, and anything that reaches the network (#32 is off, Gate 3c is off).
+    static let askScreenForbidden = ["UIPasteboard", "NSPasteboard", "ShareLink", "UIActivityViewController", "textSelection",
+                                     "contextMenu", "HandoffComposer", "composer", "ShortcutHandlers", "AskAppsSection",
+                                     "AskAppsMenu", "presentHandoff", "openURL", "URLSession", "NetworkAdapters",
+                                     "PendantModelsTransport", "KEEPER_AI_NETWORK", "AIServices", ".registry()", "allowCloud",
+                                     "allowHomeNetwork", "cloudAsk", "import Network", "http://", "https://"]
+
+    /// Every forbidden name in `code` (comments already removed).
+    static func forbidden(in code: String) -> [String] {
+        askScreenForbidden.filter(code.contains)
     }
 
     func testAskUsesTheOnDeviceAdaptersOnly() throws {
@@ -52,14 +70,31 @@ final class AskSourceGuardTests: XCTestCase {
     /// nothing that reaches the network, the network adapters or the transport module (#32 is off, Gate 3c is off).
     func testAskScreensHaveNoCopyShareOrNetworkPath() throws {
         for name in ["AskViews.swift", "AskDictation.swift", "KeeperTabs.swift"] {
-            let screen = try code(name)
-            for forbidden in ["UIPasteboard", "NSPasteboard", "ShareLink", "UIActivityViewController", "textSelection",
-                              "contextMenu", "HandoffComposer", "composer", "ShortcutHandlers", "AskAppsSection", "AskAppsMenu",
-                              "presentHandoff", "openURL", "URLSession", "NetworkAdapters", "PendantModelsTransport",
-                              "KEEPER_AI_NETWORK", "AIServices", ".registry()", "allowCloud", "allowHomeNetwork", "cloudAsk",
-                              "import Network", "http://", "https://"] {
-                XCTAssertFalse(screen.contains(forbidden), "\(name) uses \(forbidden)")
-            }
+            XCTAssertEqual(Self.forbidden(in: try code(name)), [], name)
+        }
+    }
+
+    /// Review round 1 of PR #60, F10: the guard reads past string literals (a URL can't hide what follows it,
+    /// and is itself caught), and catches every way out of the screen: links, opening URLs, drag and copy.
+    func testTheGuardSeesPastStringsAndCatchesEveryWayOut() {
+        let planted = #"let page = "https://example.invalid"; UIPasteboard.general.string = page // a comment"#
+        let code = Self.strip(planted)
+        XCTAssertTrue(code.contains("https://"), "a URL literal was taken for a comment")
+        XCTAssertTrue(code.contains("UIPasteboard"), "code after a URL literal was hidden")
+        XCTAssertFalse(code.contains("a comment"))
+        // An escaped quote doesn't end the string; a comment after the string is still removed.
+        XCTAssertTrue(Self.strip(#"let quote = "a \" // still a string""#).contains("still a string"))
+        XCTAssertFalse(Self.strip(#"let quote = "a \" b" // a comment"#).contains("a comment"))
+        // Raw strings and block and doc comments.
+        XCTAssertTrue(Self.strip(##"let raw = #"x "// still raw" y"#; ShareLink(item: raw)"##).contains("ShareLink"))
+        XCTAssertFalse(Self.strip("/* UIPasteboard */ let a = 1").contains("UIPasteboard"))
+        XCTAssertFalse(Self.strip("/// UIPasteboard\nlet a = 1").contains("UIPasteboard"))
+        XCTAssertTrue(Self.strip("/* a */ UIPasteboard").contains("UIPasteboard"))
+        for plant in [#"Link("Open", destination: page)"#, "UIApplication.shared.open(page)", "Text(answer).draggable(answer)",
+                      "Text(answer).onDrag { NSItemProvider() }", "Text(answer).copyable([answer])", #"let page = "http://x""#,
+                      #"let page = "https://x""#, "UIPasteboard.general.string = answer", "ShareLink(item: answer)",
+                      "Text(answer).textSelection(.enabled)"] {
+            XCTAssertFalse(Self.forbidden(in: Self.strip(plant)).isEmpty, "the guard missed \(plant)")
         }
     }
 

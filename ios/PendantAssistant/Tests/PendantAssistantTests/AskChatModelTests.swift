@@ -165,7 +165,25 @@ private func observed(_ session: AskChatSession) -> Published {
     #expect(turn.notices.contains(.marksUnavailable("Keeper is still checking new recordings.")))
     #expect(turn.notices.map(\.text).contains(AskWording.searchIncomplete))
     #expect(turn.notices.map(\.text).contains(AskWording.marksUnavailable("Keeper is still checking new recordings.")))
-    #expect(AskNotice.privateLeftOut.text == AskWording.privateLeftOut)
+}
+
+/// Review round 1 of PR #60, F11: "Matches in your Private recordings were left out." reaches the turn, from a
+/// real Private match the marks could judge.
+@Test @MainActor func aPrivateMatchLeftOutIsSaidUnderTheAnswer() async throws {
+    let world = AskWorld()
+    world.index.add(askID(10), day: "2026-11-29", ["The kite is blue."])
+    let phrases = PagedPhrases([PhraseHit(recordingID: askID(100), offset: 1, snippet: "Ghostly orchard private words."),
+                                PhraseHit(recordingID: askID(200), offset: 5, snippet: "Ghostly orchard allowed words.")])
+    world.marks.set([askID(100)])
+    let engine = try world.engine(apple: [.text("unused"), .finish], phrases: phrases)
+    let session = AskChatSession(engine: engine)
+    session.ask("ghostly orchard")
+    await session.idle()
+    let turn = try #require(session.state.turns.first)
+    #expect(turn.notices.contains(.privateLeftOut))
+    #expect(turn.notices.map(\.text).contains(AskWording.privateLeftOut))
+    #expect(turn.results.map(\.recordingID) == [askID(200)])
+    #expect(!String(describing: turn).contains("private words"))
 }
 
 /// With no model the chat explains why, the chip says so, and the matching passages are listed, each
@@ -354,4 +372,152 @@ private func observed(_ session: AskChatSession) -> Published {
                                             language: "English").reason?.contains("Speech recognition is off") == true)
     #expect(AskDictationAvailability.decide(speech: .allowed, microphone: .denied, recognizerExists: true, onDevice: true,
                                             language: "English").reason?.contains("Microphone access is off") == true)
+}
+
+// MARK: Review round 1 of PR #60
+
+/// A history whose reads wait until released, to hold a screen mid-load or a Retry mid-read.
+actor GatedAskStore: AskHistoryStore {
+    enum Gate: Sendable { case turn, turnsInChat }
+    let inner: MemoryAskStore
+    let gate: Gate
+    private var open = false
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    init(_ inner: MemoryAskStore, gating gate: Gate) {
+        self.inner = inner
+        self.gate = gate
+    }
+
+    var waiting: Int { waiters.count }
+
+    func release() {
+        open = true
+        let resumed = waiters
+        waiters = []
+        for waiter in resumed { waiter.resume() }
+    }
+
+    private func pass(_ read: Gate) async {
+        guard read == gate, !open else { return }
+        await withCheckedContinuation { waiters.append($0) }
+    }
+
+    func chats() async throws -> [AskChat] { try await inner.chats() }
+    func turns(inChat chatID: String) async throws -> [AskTurn] {
+        await pass(.turnsInChat)
+        return try await inner.turns(inChat: chatID)
+    }
+    func turn(_ id: String) async throws -> AskTurn? {
+        await pass(.turn)
+        return try await inner.turn(id)
+    }
+    @discardableResult
+    func addQuestion(_ turn: AskTurn, newChat: AskChat?) async throws -> AskTurn { try await inner.addQuestion(turn, newChat: newChat) }
+    func saveAnswer(_ answer: AskAnswer, forTurn turnID: String) async throws { try await inner.saveAnswer(answer, forTurn: turnID) }
+    func deleteChat(_ chatID: String) async throws { try await inner.deleteChat(chatID) }
+    func star(_ star: StarredPassage) async throws { try await inner.star(star) }
+    func unstar(recordingID: String, offset: TimeInterval) async throws { try await inner.unstar(recordingID: recordingID, offset: offset) }
+    func stars() async throws -> [StarredPassage] { try await inner.stars() }
+}
+
+/// Whether a run's events have ended.
+@MainActor
+private final class Ended {
+    var done = false
+}
+
+/// F1: a chat opened again while its answer is still being written never shows that question as unanswered
+/// with Retry, and the engine refuses a second run of a question already running.
+@Test @MainActor func aChatReopenedWhileAnsweringNeverOffersASecondRun() async throws {
+    let world = AskWorld()
+    world.index.add(askID(10), day: "2026-11-29", ["The kite is blue."])
+    let engine = try world.engine(apple: [.text("Still writing"), .hang])
+    let first = AskChatSession(engine: engine)
+    #expect(first.ask("What colour is the kite?"))
+    #expect(await waitFor { first.state.turns.first?.phase == .writing })
+    let running = try #require(first.state.turns.first)
+
+    // The chat is opened again while the answer is written.
+    let reopened = AskChatSession(engine: engine, chatID: running.chatID)
+    await reopened.load()
+    let shown = try #require(reopened.state.turn(running.id))
+    #expect(!shown.canRetry, "a question still being answered offers Retry")
+    #expect(shown.inlineError == nil, "a question still being answered shows as unanswered")
+    // The engine itself refuses a second run of the same question: it ends at once, asking nothing.
+    let second = engine.retry(running.id)
+    let ended = Ended()
+    let collecting = Task { @MainActor in
+        let result = await collect(second)
+        ended.done = true
+        return result
+    }
+    #expect(await waitFor { ended.done || world.probes.apple.requests.count > 1 })
+    #expect(world.probes.apple.requests.count == 1, "a second run of a running question reached the model")
+    second.stop()
+    #expect(await collecting.value.turn == nil, "a second run of a running question was started")
+
+    first.stop()
+    await first.idle()
+    #expect(first.state.turns.first?.phase == .stopped)
+    // The reopened chat shows the answer once it is stored.
+    #expect(await waitFor { reopened.state.turn(running.id)?.phase == .stopped }, "the reopened chat never showed the stored answer")
+    reopened.stop()
+}
+
+/// F4: Stop right after a question is asked, or while Retry reads the stored question, is kept: the model is
+/// never asked, and the turn shows as stopped.
+@Test @MainActor func stopRightAfterAskOrRetryStopsBeforeTheModelIsAsked() async throws {
+    let world = AskWorld()
+    world.index.add(askID(10), day: "2026-11-29", ["The kite is blue."])
+    let engine = try world.engine(apple: [.text(#"Blue [1 "kite is blue"]."#), .finish])
+    let session = AskChatSession(engine: engine)
+    #expect(session.ask("What colour is the kite?"))
+    session.stop()
+    await session.idle()
+    let asked = try #require(session.state.turns.first)
+    #expect(asked.phase == .stopped, "Stop right after asking was lost")
+    #expect(world.probes.apple.requests.isEmpty, "Stop right after asking was lost")
+
+    // Retry with a history slow to read the stored question: Stop while it reads is kept.
+    let gated = GatedAskStore(world.store, gating: .turn)
+    var slow = engine
+    slow.history = gated
+    let again = AskChatSession(engine: slow, chatID: asked.chatID)
+    await again.load()
+    #expect(again.state.turn(asked.id)?.canRetry == true)
+    again.retry(asked.id)
+    again.stop()
+    await gated.release()
+    await again.idle()
+    #expect(again.state.turns.first?.phase == .stopped, "Stop during Retry's read was lost")
+    #expect(world.probes.apple.requests.isEmpty, "Stop during Retry's read was lost")
+}
+
+/// F5: a question can't be sent before the chat's history is shown, so a stored chat's earlier turns never
+/// vanish behind it.
+@Test @MainActor func aChatsEarlierTurnsShowEvenWhenAQuestionComesBeforeTheyLoad() async throws {
+    let world = AskWorld()
+    world.index.add(askID(10), day: "2026-11-29", ["The kite is blue.", "The canoe is red."])
+    let engine = try world.engine(apple: [.text(#"Blue [1 "kite is blue"]."#), .finish])
+    let first = try #require(await collect(engine.ask("What colour is the kite?")).turn)
+
+    let gated = GatedAskStore(world.store, gating: .turnsInChat)
+    var slow = engine
+    slow.history = gated
+    let session = AskChatSession(engine: slow, chatID: first.chatID)
+    let loading = Task { await session.load() }
+    let accepted = session.ask("And the canoe?")
+    await gated.release()
+    await loading.value
+    await session.idle()
+    #expect(session.state.turns.first?.question == "What colour is the kite?", "the chat's earlier turns vanished")
+    if accepted {
+        #expect(session.state.turns.map(\.question) == ["What colour is the kite?", "And the canoe?"])
+    } else {
+        #expect(session.state.turns.map(\.question) == ["What colour is the kite?"])
+        #expect(session.ask("And the canoe?"))
+        await session.idle()
+        #expect(session.state.turns.map(\.question) == ["What colour is the kite?", "And the canoe?"])
+    }
 }
