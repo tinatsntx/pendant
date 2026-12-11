@@ -658,6 +658,25 @@ private func callArguments(of name: String, in code: String) -> [String] {
     #expect(!both.allMatchesPrivate && !both.nothingMatched)
 }
 
+/// Codex r4882815995: in a recording that runs past midnight, a mention just before the date scope
+/// still makes an in-scope match next to it count; only the match is returned. With no question words,
+/// a mention outside the scope is not returned.
+@Test func aMentionJustBeforeTheScopeStillCounts() async throws {
+    let index = MemoryIndex()
+    index.add(rid(5), day: "2026-11-28", ["Maria Lopez said goodnight."])
+    index.add(rid(5), day: "2026-11-29", ["The synthetic budget is final."], from: 1)
+    let scope = DateScope.custom(from: "2026-11-29", through: "2026-11-29")
+    let result = try await retriever(index).retrieve(RetrievalRequest(question: "budget", scope: scope, person: "Maria Lopez",
+                                                                      contextRadius: 0))
+    #expect(result.passages.map { "\($0.recordingID)/\($0.ordinal)/\($0.day)" } == ["\(rid(5))/1/2026-11-29"])
+    let wide = try await retriever(index).retrieve(RetrievalRequest(question: "budget", scope: scope, person: "Maria Lopez",
+                                                                    contextRadius: 2))
+    #expect(wide.passages.map(\.ordinal) == [1])
+    let mentionsOnly = try await retriever(index).retrieve(RetrievalRequest(question: "what about", scope: scope,
+                                                                            person: "Maria Lopez"))
+    #expect(mentionsOnly.excerpts.isEmpty)
+}
+
 /// Removes the name from the mention passage when a match's context is first read.
 private final class MentionRemovingIndex: PassageIndexReading, @unchecked Sendable {
     let base = MemoryIndex()
