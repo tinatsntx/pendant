@@ -383,9 +383,10 @@ public enum TodoExtraction {
     /// "3.5" and "9 p.m. tomorrow" stay whole (Gemini review G3); "!", "?", "。", "！", "？" and a line break always end
     /// one. A quote with a period of its own that does cut ("Dr. Lee") spans the pieces it cuts, so the sentence is
     /// the shortest run of consecutive pieces holding the whole quote: a day named in the next sentence is never its
-    /// due date (review round 1, C6). Of runs as short, the first that frames an action ("I must call Alice on
-    /// Friday" over "I used to call Alice on Monday", `TodoDedupe.framingWords`), else the first (Codex review,
-    /// PR #62, r4892750373).
+    /// due date (review round 1, C6). Of runs as short, the first, unless it does not open with the quote (an
+    /// instruction, "Call Alice on Friday") and a later one says an obligation (`obliges`: "I must call Alice on
+    /// Friday" over "I used to call Alice on Monday"); then the first of those (Codex review, PR #62, r4892750373;
+    /// a plain "will" or "have" is no obligation, review of the round 3 delta, B).
     static func sentence(of quote: String, in text: String) -> String {
         let wanted = QueryTerms.words(quote)
         guard !wanted.isEmpty else { return text }
@@ -401,28 +402,46 @@ public enum TodoExtraction {
         // of pieces was cubic (Codex review, PR #62).
         var words: [String] = []
         var piece: [Int] = []
-        var frames = Array(repeating: false, count: pieces.count)
+        var obligation = Array(repeating: false, count: pieces.count)
+        var opens: [Int] = []
         for (number, range) in pieces.enumerated() {
-            for word in QueryTerms.words(String(text[range])) {
-                words.append(word)
-                piece.append(number)
-                if TodoDedupe.framingWords.contains(word) { frames[number] = true }
-            }
+            let pieceWords = QueryTerms.words(String(text[range]))
+            opens.append(words.count)
+            words += pieceWords
+            piece += Array(repeating: number, count: pieceWords.count)
+            obligation[number] = obliges(pieceWords)
         }
         guard wanted.count <= words.count else { return text }
-        var best: (first: Int, last: Int, frames: Bool)?
+        var best: (first: Int, last: Int, obliges: Bool, instruction: Bool)?
         for place in 0...(words.count - wanted.count) where words[place] == wanted[0] {
             guard words[place..<(place + wanted.count)].elementsEqual(wanted) else { continue }
             let first = piece[place], last = piece[place + wanted.count - 1]
-            let found = (first: first, last: last, frames: frames[first...last].contains(true))
+            let found = (first: first, last: last, obliges: obligation[first...last].contains(true), instruction: opens[first] == place)
             guard let current = best else {
                 best = found
                 continue
             }
             let span = found.last - found.first, bestSpan = current.last - current.first
-            if span < bestSpan || (span == bestSpan && found.frames && !current.frames) { best = found }
+            if span < bestSpan || (span == bestSpan && found.obliges && !current.obliges && !current.instruction) { best = found }
         }
         return best.map { String(text[pieces[$0.first].lowerBound..<pieces[$0.last].upperBound]) } ?? text
+    }
+
+    /// Whether `words` (folded) say an obligation or an intention to act: "need to", "have to", "has to", "got to",
+    /// "must", "gotta", "should", "remember to", "tengo que", "hay que", "debo", "necesito". A plain auxiliary ("will",
+    /// "would", "have", "going") is not one.
+    static func obliges(_ words: [String]) -> Bool {
+        let single: Set<String> = ["must", "gotta", "should", "debo", "debes", "debe", "debemos", "deben", "necesito",
+                                   "necesitas", "necesita", "necesitamos", "necesitan"]
+        let before: [String: Set<String>] = [
+            "to": ["need", "needs", "have", "has", "got", "remember", "forget"],
+            "que": ["tengo", "tienes", "tiene", "tenemos", "tienen", "hay"],
+        ]
+        for (index, word) in words.enumerated() {
+            if single.contains(word) { return true }
+            if index > 0, let heads = before[word], heads.contains(words[index - 1]) { return true }
+        }
+        return false
     }
 
     /// One line: runs of white space made single spaces.
@@ -482,7 +501,9 @@ public enum TodoExtraction {
 /// - their shared object words are at least half of their content words together, or one's content words hold
 ///   every one of the other's (two at least), an object word among them: a re-transcription that moved the
 ///   passage's times or changed a word, the model's short instruction ("Call the plumber") against the extractive
-///   engine's whole sentence ("I need to call the plumber tomorrow about the leak"); or
+///   engine's whole sentence ("I need to call the plumber tomorrow about the leak");
+/// - neither has an object word, and one's content words hold the other's ("I need to call him tomorrow", "Call
+///   him tomorrow"); or
 /// - their quotes say the same words: at least half of the shorter quote's marks (one at least) are in the
 ///   other's, as when the model words an item anew ("Phone the plumber") from the words it was said in. A mark
 ///   is a pair of words said one after the other, an object word one of them.
@@ -540,6 +561,8 @@ public enum TodoDedupe {
             if verb.hasSuffix("e") { forms.insert(String(verb.dropLast()) + "ing") }
         }
         forms.formUnion(particles)
+        // Gerunds that are as often things ("the meeting", "the dry cleaning") stay object words.
+        forms.subtract(["meeting", "cleaning", "washing", "cooking", "reading", "finding", "setting"])
         forms.formUnion(["bought", "sent", "took", "taken", "brought", "paid", "made", "did", "done", "wrote", "written",
                          "got", "gotten", "told", "saw", "seen", "met", "went", "gone", "came", "gave", "given", "found",
                          "spoke", "spoken", "picking", "dropping", "setting", "putting", "emailing", "emailed"])
@@ -610,6 +633,12 @@ public enum TodoDedupe {
         if !shared.isEmpty {
             if Double(shared.count) / Double(words.union(others).count) >= sharedWords { return true }
             if min(words.count, others.count) >= 2, words.isSubset(of: others) || others.isSubset(of: words) { return true }
+        }
+        // Two wordings with no object word ("I need to call him tomorrow", "Call him tomorrow"): one item when one's
+        // content holds the other's, as before object words (review of the round 3 delta, A).
+        if objects(words).isEmpty, objects(others).isEmpty, !words.isEmpty, !others.isEmpty,
+           words.isSubset(of: others) || others.isSubset(of: words) {
+            return true
         }
         let pairs = Set(marks.split(separator: " ")), otherPairs = Set(otherMarks.split(separator: " "))
         guard !pairs.isEmpty, !otherPairs.isEmpty else { return false }
