@@ -460,6 +460,11 @@ public enum TodoExtraction {
             let gap = sentence[tokens[local - 1].endIndex..<tokens[local].startIndex]
             guard joins.contains(words[index - 1]) || gap.contains(",") || gap.contains(";") else { continue }
             guard startsAction(words[index...], quoteStart: quote.lowerBound) else { continue }
+            // A lone word before the date can finish a list ("apples and water",
+            // "Alice and Lee"). A new object, an explicit cue, or a quoted second
+            // action supplies stronger evidence than a verb spelling alone.
+            if index >= quote.upperBound, ["and", "y"].contains(words[index - 1]),
+               followedByDate(words[(index + 1)...]) { continue }
             if index <= quote.lowerBound {
                 lower = tokens[local].startIndex
             } else if index >= quote.upperBound {
@@ -468,6 +473,18 @@ public enum TodoExtraction {
             }
         }
         return String(sentence[lower..<upper])
+    }
+
+    private static func followedByDate(_ tail: ArraySlice<String>) -> Bool {
+        let lead = tail.prefix(5).drop(while: { ["on", "by", "next", "el", "para", "este"].contains($0) })
+        guard let word = lead.first else { return false }
+        if TodoDueDates.dayOfMonth(word) != nil {
+            return lead.dropFirst().prefix(2).contains { TodoDueDates.months[$0] != nil }
+        }
+        if TodoDueDates.months[word] != nil {
+            return lead.dropFirst().first.flatMap(TodoDueDates.dayOfMonth) != nil
+        }
+        return TodoDueDates.weekdays[word] != nil || ["today", "tonight", "tomorrow", "hoy", "manana"].contains(word)
     }
 
     /// A join may introduce "I need to email" or "tengo que escribir". Look only
@@ -681,8 +698,15 @@ public enum TodoDedupe {
 
     static let directionalVerbs: [String: Set<String>] = {
         var verbs: [String: Set<String>] = [:]
-        for word in ["turn", "switch", "power", "put"] { verbs[word] = ["on", "off", "up", "down"] }
-        for word in ["log", "sign", "check", "plug", "clock"] { verbs[word] = ["in", "out"] }
+        func register(_ base: String, _ particles: Set<String>) {
+            let stem = ["put", "log", "plug"].contains(base) ? base + String(base.suffix(1)) : base
+            verbs[base] = particles
+            verbs[base + (base == "switch" ? "es" : "s")] = particles
+            verbs[stem + "ing"] = particles
+            if base != "put" { verbs[stem + "ed"] = particles }
+        }
+        for word in ["turn", "switch", "power", "put"] { register(word, ["on", "off", "up", "down"]) }
+        for word in ["log", "sign", "check", "plug", "clock"] { register(word, ["in", "out"]) }
         return verbs
     }()
     static let directions = Set(directionalVerbs.values.flatMap { $0 })
