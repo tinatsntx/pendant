@@ -353,8 +353,8 @@ public enum TodoExtraction {
 
     /// A checked to-do, or nil: `quote` must hold a word worth grounding on and appear in `checkedText` (the
     /// passage, or the piece of it that was sent), and `text` must be one non-empty line with a letter, at most
-    /// `maximumText` characters. Its due date comes from the sentence the quote was said in, only when that
-    /// sentence states one (`TodoDueDates`), resolved against when the passage was said. That sentence is looked
+    /// `maximumText` characters. Its due date comes from the quoted action's clause, only when that clause
+    /// states one (`TodoDueDates`), resolved against when the passage was said. The sentence is looked
     /// for in `checkedText`, never in the rest of the passage, so a quote said again in a piece that was not sent
     /// never lends it that piece's day (Codex review, PR #62, r4892750373); `said`, when given, is the sentence.
     public static func candidate(text: String, quote: String, in checkedText: String, passage: TodoPassage,
@@ -415,14 +415,14 @@ public enum TodoExtraction {
         }
         guard wanted.count <= words.count else { return text }
         let nonVocatives: Set<String> = ["i", "we", "you", "he", "she", "they", "it", "never", "not", "no", "nunca", "dont", "cannot"]
-        var best: (first: Int, last: Int, counts: Bool)?
+        var best: (first: Int, last: Int, counts: Bool, place: Int)?
         for place in 0...(words.count - wanted.count) where words[place] == wanted[0] {
             guard words[place..<(place + wanted.count)].elementsEqual(wanted) else { continue }
             let first = piece[place], last = piece[place + wanted.count - 1]
             let open = opens[first]
             let instruction = place == open || (place == open + 1 && !nonVocatives.contains(words[open]))
             let own = speakersCue(words, before: place, open: open)
-            let found = (first: first, last: last, counts: instruction || own)
+            let found = (first: first, last: last, counts: instruction || own, place: place)
             guard let current = best else {
                 best = found
                 continue
@@ -430,7 +430,37 @@ public enum TodoExtraction {
             let span = found.last - found.first, bestSpan = current.last - current.first
             if span < bestSpan || (span == bestSpan && found.counts && !current.counts) { best = found }
         }
-        return best.map { String(text[pieces[$0.first].lowerBound..<pieces[$0.last].upperBound]) } ?? text
+        guard let best else { return text }
+        let run = text[pieces[best.first].lowerBound..<pieces[best.last].upperBound]
+        let startWord = starts[best.first]
+        let endWord = best.last + 1 < starts.count ? starts[best.last + 1] : words.count
+        return actionClause(in: run, words: words[startWord..<endWord], quote: best.place..<(best.place + wanted.count))
+    }
+
+    /// Bound the matched occurrence at adjacent actions, keeping the original punctuation
+    /// for clock times. A join between two names ("Alice and Bob") is not a new action.
+    static func actionClause(in sentence: Substring, words: ArraySlice<String>, quote: Range<Int>) -> String {
+        let tokens = sentence.split { !$0.isLetter && !$0.isNumber }
+        guard tokens.count == words.count else { return String(sentence) }
+        var lower = sentence.startIndex, upper = sentence.endIndex
+        let joins: Set<String> = ["and", "then", "but", "y", "luego", "pero"]
+        var sawAction = false
+        for index in words.indices.dropFirst() {
+            if TodoDedupe.actionByForm[words[index - 1]] != nil || index > quote.lowerBound { sawAction = true }
+            // Preserve a leading date such as "On Monday, call Alice".
+            guard sawAction else { continue }
+            let local = index - words.startIndex
+            let gap = sentence[tokens[local - 1].endIndex..<tokens[local].startIndex]
+            guard joins.contains(words[index - 1]) || gap.contains(",") || gap.contains(";") else { continue }
+            guard TodoDedupe.actionByForm[words[index]] != nil || index == quote.lowerBound else { continue }
+            if index <= quote.lowerBound {
+                lower = tokens[local].startIndex
+            } else if index >= quote.upperBound {
+                upper = tokens[local].startIndex
+                break
+            }
+        }
+        return String(sentence[lower..<upper])
     }
 
     /// How many of `words` (folded) open a sentence as filler before an instruction: "okay", "ok", "so", "please",
