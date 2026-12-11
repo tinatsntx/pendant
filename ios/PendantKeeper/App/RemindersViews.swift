@@ -399,8 +399,12 @@ private struct RemindersEmptyView: View {
     var body: some View {
         switch empty {
         case .waitingForCharge:
-            ContentUnavailableView(RemindersWording.waitingTitle, systemImage: "battery.100.bolt",
-                                   description: Text(RemindersWording.waitingMessage))
+            // The title wraps rather than truncating at larger text sizes.
+            ContentUnavailableView {
+                Label(RemindersWording.waitingTitle, systemImage: "battery.100.bolt").lineLimit(nil)
+            } description: {
+                Text(RemindersWording.waitingMessage)
+            }
         case .nothingYet:
             ContentUnavailableView(RemindersWording.nothingTitle, systemImage: "checklist",
                                    description: Text(RemindersWording.nothingMessage))
@@ -428,12 +432,14 @@ private struct RemindersSuggestionRow: View {
             }
             .buttonStyle(.plain)
             .accessibilityHint("Shows this suggestion's details and where it was heard")
+            // Both with their symbol, as a pair (the prominent style otherwise drops Accept's on some layouts).
             HStack(spacing: 8) {
                 Button { act(.accept) } label: { Label(RemindersWording.action(.accept), systemImage: "checkmark") }
                     .buttonStyle(.borderedProminent)
                 Button { act(.dismiss) } label: { Label(RemindersWording.action(.dismiss), systemImage: "xmark") }
                     .buttonStyle(.bordered)
             }
+            .labelStyle(.titleAndIcon)
             .controlSize(.small)
         }
         .padding(.vertical, 2)

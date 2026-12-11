@@ -178,6 +178,8 @@ final class RemindersSourceGuardTests: XCTestCase {
         XCTAssertTrue(save.hasPrefix("private func saveName(_ request: Naming, name: String) async {"))
         XCTAssertFalse(save.contains("guard let naming"))
         XCTAssertFalse(save.contains("self.naming"))
+        // Nor the state's name in any form, such as `naming ?? request` (the Mac's mutation M10).
+        XCTAssertNil(save.range(of: "\\bnaming\\b", options: .regularExpression), "saveName reads naming")
         XCTAssertEqual(occurrences(of: "saveName(", in: lists), 2)
     }
 

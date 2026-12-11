@@ -211,13 +211,13 @@ private func board(_ book: TodoBook, filter: RemindersFilter = .all) async throw
     let before = try #require(await store.todo("fix the fence"))
     // Nothing changed: nothing is written, and the suggestion stays undecided.
     try await book.save(before, text: " Item  fix the fence ", listID: before.listID, due: nil)
-    #expect(try await store.todo(before.id)?.edited == false)
+    #expect(await store.todo(before.id)?.edited == false)
     try await book.save(before, text: "Mend the fence", listID: list.id, due: TodoDue(day: "2026-12-04", time: "10:00"))
     let after = try #require(await store.todo(before.id))
     #expect(after.text == "Mend the fence" && after.listID == list.id && after.due == TodoDue(day: "2026-12-04", time: "10:00"))
     // Clearing the due date.
     try await book.save(after, text: after.text, listID: after.listID, due: nil)
-    #expect(try await store.todo(before.id)?.due == nil)
+    #expect(await store.todo(before.id)?.due == nil)
     await #expect(throws: TodoTextInvalid.self) { try await book.save(after, text: "   ", listID: after.listID, due: nil) }
 }
 
@@ -407,26 +407,26 @@ private actor PulledDaysStore: TodoStore {
 
     init(days: [TodoDayRecord]) { self.days = days }
 
-    func todoLists() async throws -> [TodoList] { try await base.todoLists() }
-    func todos() async throws -> [Todo] { try await base.todos() }
-    func todo(_ id: String) async throws -> Todo? { try await base.todo(id) }
+    func todoLists() async throws -> [TodoList] { await base.todoLists() }
+    func todos() async throws -> [Todo] { await base.todos() }
+    func todo(_ id: String) async throws -> Todo? { await base.todo(id) }
     func todoDays() async throws -> [TodoDayRecord] { days }
-    func todoChunks(onDay day: String) async throws -> [String: String] { try await base.todoChunks(onDay: day) }
+    func todoChunks(onDay day: String) async throws -> [String: String] { await base.todoChunks(onDay: day) }
     func beginTodoDay(_ day: String, keeping chunks: Set<String>, stillCurrent: @escaping @Sendable () -> Bool) async throws -> TodoDayStart {
-        try await base.beginTodoDay(day, keeping: chunks, stillCurrent: stillCurrent)
+        await base.beginTodoDay(day, keeping: chunks, stillCurrent: stillCurrent)
     }
     func storeTodoChunk(_ suggestions: TodoChunkSuggestions, makeID: @escaping @Sendable () -> String,
                         stillCurrent: @escaping @Sendable () -> Bool) async throws -> Int {
-        try await base.storeTodoChunk(suggestions, makeID: makeID, stillCurrent: stillCurrent)
+        await base.storeTodoChunk(suggestions, makeID: makeID, stillCurrent: stillCurrent)
     }
     func finishTodoDay(_ record: TodoDayRecord, stillCurrent: @escaping @Sendable () -> Bool) async throws {
-        try await base.finishTodoDay(record, stillCurrent: stillCurrent)
+        await base.finishTodoDay(record, stillCurrent: stillCurrent)
     }
     func undecidedSuggestionRecordings() async throws -> (recordings: Set<String>, unsourced: Bool) {
-        try await base.undecidedSuggestionRecordings()
+        await base.undecidedSuggestionRecordings()
     }
     func removeUndecidedSuggestions(judged: Set<String>, marked: Set<String>, everything: Bool) async throws -> Int {
-        try await base.removeUndecidedSuggestions(judged: judged, marked: marked, everything: everything)
+        await base.removeUndecidedSuggestions(judged: judged, marked: marked, everything: everything)
     }
     func addTodo(_ todo: Todo) async throws { try await base.addTodo(todo) }
     func setTodoState(_ id: String, to state: TodoState, at date: Date) async throws { try await base.setTodoState(id, to: state, at: date) }
@@ -434,7 +434,7 @@ private actor PulledDaysStore: TodoStore {
     func setTodoDue(_ id: String, to due: TodoDue?, at date: Date) async throws { try await base.setTodoDue(id, to: due, at: date) }
     func moveTodo(_ id: String, toList listID: String, at date: Date) async throws { try await base.moveTodo(id, toList: listID, at: date) }
     func deleteTodo(_ id: String, at date: Date) async throws { try await base.deleteTodo(id, at: date) }
-    func createTodoList(_ list: TodoList) async throws { try await base.createTodoList(list) }
+    func createTodoList(_ list: TodoList) async throws { await base.createTodoList(list) }
     func renameTodoList(_ id: String, to name: String) async throws { try await base.renameTodoList(id, to: name) }
     func deleteTodoList(_ id: String) async throws { try await base.deleteTodoList(id) }
 }

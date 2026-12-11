@@ -640,7 +640,7 @@ public enum RemindersWording {
     public static let couldNotRead = "Your to-dos couldn't be read just now."
     public static let couldNotSave = "That change couldn't be saved. Try again."
 
-    public static let waitingTitle = "To-Dos Arrive After a Charge"
+    public static let waitingTitle = "Waiting for a Charge"
     public static let waitingMessage = "While your iPhone charges, Keeper reads the day's recordings on this iPhone and lists what sounds like a to-do here for you to accept or dismiss. You can add your own with New."
     public static let nothingTitle = "No To-Dos Yet"
     public static let nothingMessage = "Nothing in your recordings sounded like a to-do so far. Add your own with New."
