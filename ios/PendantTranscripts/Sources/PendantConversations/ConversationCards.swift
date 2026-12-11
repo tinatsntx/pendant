@@ -80,8 +80,21 @@ public struct ConversationCardReader: Sendable {
 
     /// Throws where `TranscriptStore.daySnapshot` throws. A missing or unreadable cache only means no notes.
     public func cards(for day: String) async throws -> DayConversations {
+        try await cardsAndCacheState(for: day).cards
+    }
+
+    /// The day's cards, and whether the cache could be opened for them (Phase 2b: Today falls back to its
+    /// content from before cards when it could not). `cacheOpened` is false when the cache file exists but
+    /// cannot be opened now (a locked iPhone, an I/O error): every card then has no notes, though some may be
+    /// written. A missing or damaged file opens as empty. Throws where `cards(for:)` throws.
+    public func cardsAndCacheState(for day: String) async throws -> (cards: DayConversations, cacheOpened: Bool) {
         let read = try await ConversationDay.read(day, store: store, marks: marks, rules: rules)
-        let cached = (try? await cache.conversations(on: day)) ?? []
+        let cached: [StoredConversation]
+        var cacheOpened = true
+        do { cached = try await cache.conversations(on: day) } catch {
+            cached = []
+            cacheOpened = false
+        }
         let byID = Dictionary(cached.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         let generating = activity.generatingDay == day
         let cards = read.spans.map { span -> ConversationCard in
@@ -97,6 +110,6 @@ public struct ConversationCardReader: Sendable {
             return ConversationCard(id: span.id, day: day, start: span.start, end: span.end, firstPassage: span.firstPassage,
                                     sources: span.sources, state: state)
         }
-        return DayConversations(day: day, cards: cards)
+        return (DayConversations(day: day, cards: cards), cacheOpened)
     }
 }

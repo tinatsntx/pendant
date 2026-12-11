@@ -4,6 +4,7 @@ import Observation
 import PendantConversations
 import PendantModels
 import PendantTranscripts
+import PendantTranscriptsUI
 import UIKit
 @preconcurrency import UserNotifications
 
@@ -121,6 +122,20 @@ final class KeeperAutomation {
             // Card work does not wait on the speech recognizer, so it has no earliest start of its own (#41):
             // nil lets the system start it whenever it allows, replacing a retry spaced only for transcription.
             try self.requestCharging(nil)
+        })
+    }
+
+    /// Phase 2b: how Today reads a day's conversation cards, through the cards' read API with Keeper's own
+    /// Private marks (held marks included, so a card turns Private as soon as its mark is asked for). Reading
+    /// only: cards are written by the charging run. Without Keeper's Private marks, no card is read and Today
+    /// shows its content from before cards.
+    nonisolated static func todayCards(store: TranscriptStore) -> TodayCardsLoader {
+        guard let privacy = KeeperPrivacy.shared, let support = try? SyncJournalStore.defaultDirectory() else { return .unavailable }
+        let marks = privacy.marks
+        // A cache of its own for each read, so a cache the charging run rebuilt is never read through an old
+        // connection.
+        return TodayCardsLoader(reader: {
+            ConversationCardReader(store: store, cache: ConversationCache(support: support), marks: marks)
         })
     }
 

@@ -147,6 +147,14 @@ Each generated `transcripts/YYYY-MM-DD.md` starts with a `## Summary` section, t
 - `ConversationCardReader.cards(for:)` returns a day's cards in time order, each `.ready`, `.generating`, `.notGenerated` or `.private`. Notes are shown only for passages that match their fingerprint now, and a Private conversation never returns text.
 - The cache is rebuildable: another version or a damaged file is rebuilt, a deleted one is rebuilt on the next run. `ConversationCacheFaultTests` runs the issue #37 full-disk and kill faults against it; the workflow attaches a second small volume for its real full-disk test.
 
+## Conversation cards on Today (Phase 2b)
+
+Today shows each listed day's conversation cards above the day's existing content (Keeper's AI notes and Private control, the daily note and the passages), in the same pager, with pull-to-sync, the date picker and the day swipe unchanged.
+
+- `PendantTodayListing.TodayCardFeed` (pure, tested on Linux in `PendantKeeper/Tests/TodayCardFeedTests.swift`) decides what a day page shows: one row per card with its time range and duration; a written card's title, summary and topic rows, with a plain line saying whether Apple's on-device model wrote the notes or they were picked from the transcript; a Private card's time and duration only. While a Private mark is being changed, or the marks cannot be read, every row shows time and duration only. The day's passages stay listed until every card has notes, then fold behind an "All passages" row; they are never removed.
+- `PendantTranscriptsUI.TodayCardsLoader` reads the cards through `ConversationCardReader.cardsAndCacheState(for:)`. A cache that exists but cannot be opened (a locked iPhone) gives no cards, and Today shows its content from before cards. Today never writes cards and never asks for a charging run.
+- Tapping a card plays from its first passage; a topic row plays from the passage where its topic first comes up. `TodayCardsTests` runs the feed end to end against the cache.
+
 ## Keeper app integration
 
 The app delegate owns `KeeperAutomation`, which shares one `KeeperMedia`, transcript store and transcription coordinator for the open archive across foreground and background launches. The coordinator checks the index on archive open, unlock, each committed sync, and each manual transcript save. The manual button uses `KeeperAutoTranscription.input(recording).source` to mark the same recording revision as the queue. Its `onCommitted` callback schedules follow-up even if the user leaves the recording during the save.

@@ -183,6 +183,12 @@ final class KeeperAIState {
     /// Why the last AI-note deletion failed.
     private(set) var noteChangeProblem: String?
     private(set) var revision = 0
+    /// Changes as soon as a Private mark is asked for (once it is held, before it is written) and after every
+    /// read of the marks, so Today's conversation cards read before then show their time and duration only
+    /// until they are read again (Phase 2b, `TodayCards`).
+    private(set) var privacyRevision = 0
+    /// Whether the marks have been read and can be judged: until then Today's cards show time and duration only.
+    var privacyReadable: Bool { marksLoaded && marksProblem == nil }
 
     init(services: KeeperPrivacy?) {
         self.services = services
@@ -262,6 +268,7 @@ final class KeeperAIState {
         notesProblem = loaded.notesProblem
         marksLoaded = true
         revision += 1
+        privacyRevision += 1
     }
 
     /// Whether the switch for the day as it is listed (`shown`, the interval its passages were grouped
@@ -368,6 +375,7 @@ final class KeeperAIState {
         } else {
             services.pendingMarks.release(key: subject.key)
         }
+        privacyRevision += 1
         let previous = lastMarkChange
         lastMarkChange = Task {
             await previous?.value

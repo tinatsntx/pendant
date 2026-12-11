@@ -13,7 +13,9 @@ import SwiftUI
 /// Go to Date button opens any day directly. A day reached that way that Today doesn't list says plainly
 /// that it has no recordings, or that its note isn't ready yet. With `pullToSync`, pulling the list down
 /// runs it (the host's sync); `syncStatus`, when set, shows under the list. With `openDay`, a day chosen in
-/// Go to Date is pushed onto the host's own navigation path, as a listed row is.
+/// Go to Date is pushed onto the host's own navigation path, as a listed row is. With `cards`, a listed day's
+/// page starts with its conversation cards (Phase 2b, `TodayCardFeed`), above the host's sections, the daily
+/// note and the passages.
 public struct TodayView<DayAccessory: View, NotesOnlyDay: View>: View {
     private struct Reload: Hashable { let query: String; let revision: Int }
     private let store: TranscriptStore
@@ -23,6 +25,7 @@ public struct TodayView<DayAccessory: View, NotesOnlyDay: View>: View {
     private let pullToSync: (@MainActor () async -> Void)?
     private let syncStatus: String?
     private let openDay: ((TodayDaySelection) -> Void)?
+    private let cards: TodayCards?
     private let dayAccessory: (TranscriptDay) -> DayAccessory
     private let notesOnlyDay: (String) -> NotesOnlyDay
     @State private var query = ""
@@ -43,18 +46,18 @@ public struct TodayView<DayAccessory: View, NotesOnlyDay: View>: View {
     public init(store: TranscriptStore, onSelectPassage: @escaping (String, TimeInterval) -> Void,
                 extraDays: @escaping @Sendable (String) async -> [String], extrasRevision: Int = 0,
                 pullToSync: (@MainActor () async -> Void)? = nil, syncStatus: String? = nil,
-                openDay: ((TodayDaySelection) -> Void)? = nil,
+                openDay: ((TodayDaySelection) -> Void)? = nil, cards: TodayCards? = nil,
                 @ViewBuilder dayAccessory: @escaping (String) -> DayAccessory,
                 @ViewBuilder notesOnlyDay: @escaping (String) -> NotesOnlyDay) {
         self.init(store: store, onSelectPassage: onSelectPassage, extraDays: extraDays, extrasRevision: extrasRevision,
-                  pullToSync: pullToSync, syncStatus: syncStatus, openDay: openDay,
+                  pullToSync: pullToSync, syncStatus: syncStatus, openDay: openDay, cards: cards,
                   listedDayAccessory: { dayAccessory($0.day) }, notesOnlyDay: notesOnlyDay)
     }
 
     public init(store: TranscriptStore, onSelectPassage: @escaping (String, TimeInterval) -> Void,
                 extraDays: @escaping @Sendable (String) async -> [String], extrasRevision: Int = 0,
                 pullToSync: (@MainActor () async -> Void)? = nil, syncStatus: String? = nil,
-                openDay: ((TodayDaySelection) -> Void)? = nil,
+                openDay: ((TodayDaySelection) -> Void)? = nil, cards: TodayCards? = nil,
                 @ViewBuilder listedDayAccessory: @escaping (TranscriptDay) -> DayAccessory,
                 @ViewBuilder notesOnlyDay: @escaping (String) -> NotesOnlyDay) {
         self.store = store
@@ -64,6 +67,7 @@ public struct TodayView<DayAccessory: View, NotesOnlyDay: View>: View {
         self.pullToSync = pullToSync
         self.syncStatus = syncStatus
         self.openDay = openDay
+        self.cards = cards
         self.dayAccessory = listedDayAccessory
         self.notesOnlyDay = notesOnlyDay
     }
@@ -172,6 +176,7 @@ public struct TodayView<DayAccessory: View, NotesOnlyDay: View>: View {
             // The pager sets the one title; a prefetched neighbour page must not set its own.
             DailySummaryView(day: day, store: store, onSelectPassage: onSelectPassage, listedAccessory: dayAccessory)
                 .withoutNavigationTitle()
+                .withCards(cards)
                 .id(day)
         case .listed(.notesOnly):
             // Listed only for the host's notes: no transcript or summary is read for this day.
@@ -376,7 +381,9 @@ private struct TodayDatePicker: View {
     }
 }
 
-/// One day's summary and passages, with the host's `accessory` sections first.
+/// One day's summary and passages, with the host's `accessory` sections first. In Today's pager with the host's
+/// `cards`, the day's conversation cards come before them, and the passages are folded behind a row once the
+/// cards cover the whole day (`TodayCardFeed`); they are never removed.
 public struct DailySummaryView<Accessory: View>: View {
     private let day: String
     private let store: TranscriptStore
@@ -384,8 +391,22 @@ public struct DailySummaryView<Accessory: View>: View {
     private let accessory: (TranscriptDay) -> Accessory
     /// False inside Today's day pager, which sets the one title itself (`withoutNavigationTitle`).
     var showsNavigationTitle = true
+    /// Set only inside Today's pager (`withCards`).
+    var cards: TodayCards?
     @State private var detail: TranscriptDay?
     @State private var problem: String?
+    @State private var cardSource = TodayCardFeed.Source.loading
+    /// `cards.privacyRevision` when `cardSource` was read.
+    @State private var cardsReadUnder: Int?
+    @Environment(\.scenePhase) private var scenePhase
+
+    private var cardPage: TodayCardFeed.Page? {
+        guard let cards else { return nil }
+        let privacy: TodayCardFeed.Privacy
+        if !cards.privacyReadable { privacy = .unknown }
+        else { privacy = cardsReadUnder == cards.privacyRevision ? .current : .changing }
+        return TodayCardFeed.page(cardSource, privacy: privacy)
+    }
 
     public init(day: String, store: TranscriptStore, onSelectPassage: @escaping (String, TimeInterval) -> Void,
                 @ViewBuilder accessory: @escaping (String) -> Accessory) {
@@ -407,7 +428,9 @@ public struct DailySummaryView<Accessory: View>: View {
                 ContentUnavailableView("Daily Note Unavailable", systemImage: "exclamationmark.circle",
                                        description: Text(problem))
             } else if let detail {
+                let page = cardPage
                 List {
+                    if let page { ConversationCardsSection(page: page, onSelectPassage: onSelectPassage) }
                     accessory(detail)
                     if detail.summary != nil || !detail.passages.isEmpty {
                         Section("Summary") {
@@ -419,15 +442,10 @@ public struct DailySummaryView<Accessory: View>: View {
                             }
                         }
                         Section("Passages") {
-                            ForEach(detail.passages.indices, id: \.self) { index in
-                                let passage = detail.passages[index]
-                                Button { onSelectPassage(passage.recordingID, passage.offset) } label: {
-                                    VStack(alignment: .leading) {
-                                        Text(passage.date, style: .time).font(.caption).foregroundStyle(.secondary)
-                                        Text(passage.text)
-                                    }
-                                }
-                                .buttonStyle(.plain)
+                            if page?.passages == .folded {
+                                DisclosureGroup("All passages (\(detail.passages.count))") { passages(detail) }
+                            } else {
+                                passages(detail)
                             }
                         }
                     }
@@ -437,6 +455,31 @@ public struct DailySummaryView<Accessory: View>: View {
             }
         }
         .modifier(NavigationTitleIfShown(title: showsNavigationTitle ? day : nil))
+        // Read again when the transcripts change and as soon as a mark is asked for; meanwhile cards read under
+        // the old marks show time and duration only (`TodayCardFeed.Privacy.changing`).
+        .task(id: CardReload(day: day, revision: cards?.privacyRevision, active: scenePhase == .active)) {
+            guard let loader = cards?.loader, let revision = cards?.privacyRevision else { return }
+            for await _ in await store.updates() {
+                let source = await loader.load(day)
+                if Task.isCancelled { return }
+                cardSource = source
+                cardsReadUnder = revision
+            }
+        }
+        // While the charge run may still be writing this day's cards, look again every 30 seconds (reading only).
+        .task(id: CardPoll(day: day, revision: cards?.privacyRevision, waiting: cardPage.map { $0.notice != nil } ?? false,
+                           active: scenePhase == .active)) {
+            guard let loader = cards?.loader, let revision = cards?.privacyRevision, scenePhase == .active,
+                  cardPage?.notice != nil else { return }
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(30))
+                guard !Task.isCancelled else { return }
+                let source = await loader.load(day)
+                if Task.isCancelled { return }
+                cardSource = source
+                cardsReadUnder = revision
+            }
+        }
         .task(id: day) {
             for await _ in await store.updates() {
                 do {
@@ -468,6 +511,39 @@ extension DailySummaryView {
         copy.showsNavigationTitle = false
         return copy
     }
+
+    /// For Today's day pager: the host's conversation cards, if any.
+    func withCards(_ cards: TodayCards?) -> Self {
+        var copy = self
+        copy.cards = cards
+        return copy
+    }
+
+    @ViewBuilder private func passages(_ detail: TranscriptDay) -> some View {
+        ForEach(detail.passages.indices, id: \.self) { index in
+            let passage = detail.passages[index]
+            Button { onSelectPassage(passage.recordingID, passage.offset) } label: {
+                VStack(alignment: .leading) {
+                    Text(passage.date, style: .time).font(.caption).foregroundStyle(.secondary)
+                    Text(passage.text)
+                }
+            }
+            .buttonStyle(.plain)
+        }
+    }
+}
+
+private struct CardReload: Hashable {
+    let day: String
+    let revision: Int?
+    let active: Bool
+}
+
+private struct CardPoll: Hashable {
+    let day: String
+    let revision: Int?
+    let waiting: Bool
+    let active: Bool
 }
 
 /// Sets the title only when there is one, so a page hosted in a pager leaves the bar's title to the pager.

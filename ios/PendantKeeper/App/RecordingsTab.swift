@@ -302,7 +302,10 @@ struct KeeperLibraryTab: View {
             if let store = media.transcripts {
                 TodayView(store: store, onSelectPassage: openPassage, extraDays: { await KeeperAIState.noteDays($0) },
                           extrasRevision: aiState.revision, pullToSync: pullToSync, syncStatus: todaySyncStatus,
-                          openDay: { path.append($0) }, listedDayAccessory: { listed in
+                          openDay: { path.append($0) },
+                          cards: TodayCards(loader: KeeperAutomation.todayCards(store: store),
+                                            privacyRevision: aiState.privacyRevision, privacyReadable: aiState.privacyReadable),
+                          listedDayAccessory: { listed in
                     KeeperDayAccessory(listed: listed)
                 }, notesOnlyDay: { day in
                     // A day listed only for its AI notes shows just them (`TodayListing.content`).

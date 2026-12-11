@@ -80,4 +80,37 @@ final class ConversationCardsSourceGuardTests: XCTestCase {
         XCTAssertGreaterThan(refresh, offset(of: "Task.detached(", in: body))
         XCTAssertLessThan(refresh, offset(of: ".removeCards(nowPrivateUnder: marks)", in: body))
     }
+
+    // MARK: Phase 2b: Today's cards
+
+    /// Today reads its cards through Keeper's stored marks (pending holds included), never asks for a charging
+    /// run, and is handed the privacy revision and readability that make a card show time only while a mark
+    /// is being changed or the marks cannot be read.
+    func testTodayReadsCardsUnderKeepersMarksWithoutRequestingCharging() throws {
+        let automation = try source("KeeperAutomation.swift")
+        let loader = section(automation, from: "nonisolated static func todayCards(store: TranscriptStore)", to: "\n    }\n")
+        XCTAssertTrue(loader.contains("let marks = privacy.marks"))
+        XCTAssertTrue(loader.contains("ConversationCardReader(store: store, cache: ConversationCache(support: support), marks: marks)"))
+        XCTAssertTrue(loader.contains("return .unavailable"))
+        XCTAssertFalse(loader.contains("requestCharging"))
+        XCTAssertFalse(loader.contains("ConversationGenerator"))
+
+        let tab = try source("RecordingsTab.swift")
+        XCTAssertTrue(tab.contains("cards: TodayCards(loader: KeeperAutomation.todayCards(store: store),"))
+        XCTAssertTrue(tab.contains("privacyRevision: aiState.privacyRevision, privacyReadable: aiState.privacyReadable)"))
+    }
+
+    /// A mark request bumps the privacy revision right after the hold (or release) and before the write is
+    /// queued, so cards read before it show time and duration only until they are read again.
+    func testAMarkRequestBumpsThePrivacyRevisionAtOnce() throws {
+        let handoff = try source("KeeperHandoff.swift")
+        XCTAssertTrue(handoff.contains("var privacyReadable: Bool { marksLoaded && marksProblem == nil }"))
+        let change = section(handoff, from: "private func changeMark(", to: "\n    }\n")
+        let bump = offset(of: "privacyRevision += 1", in: change)
+        XCTAssertGreaterThan(bump, offset(of: "services.pendingMarks.hold(hold, key: subject.key)", in: change))
+        XCTAssertGreaterThan(bump, offset(of: "services.pendingMarks.release(key: subject.key)", in: change))
+        XCTAssertLessThan(bump, offset(of: "lastMarkChange = Task {", in: change))
+        let apply = section(handoff, from: "private func apply(_ loaded: Loaded, written: Int)", to: "\n    }\n")
+        XCTAssertTrue(apply.contains("privacyRevision += 1"))
+    }
 }
