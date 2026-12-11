@@ -642,6 +642,39 @@ func drawn(from id: String, _ list: [Todo]) -> [Todo] { list.filter { $0.sources
     #expect(source.passageHash == indexed.hash)
 }
 
+// MARK: A chunk leaning on another day
+
+/// Codex review of 8c9cc02 (PR #62, P2): a recording that spans midnight says the same thing on both days. The
+/// newer day's chunk leaves it out as listed by the older day's suggestion, so it leans on the older day's chunk.
+/// When the older day is re-transcribed without it, the newer day has already passed as unchanged in that run; the
+/// older day's new start drops the newer day's chunk and record, and the run pulls the newer day again before it
+/// ends, so the thing to do is listed from where it is still said.
+@Test func aDayDroppedByAnOlderDayLaterInTheRunIsPulledAgainInThatRun() async throws {
+    let cards = try makeCardsWorld()
+    defer { try? FileManager.default.removeItem(at: cards.root) }
+    let id = cardsID(63)
+    let plumber = "I need to call the plumber tomorrow about the leak."
+    let start = cardsDate(cardsDay1, "23:59:00")
+    let world = TodoWorld(cards: cards, todos: AssistantStore(support: cards.support))
+    // Only the older day is transcribed yet: it lists the plumber.
+    try await cards.store.save(cardsTranscript(id, start: start, [(0, 20, plumber)]))
+    #expect(try await world.generator().run(until: .distantFuture) == .finished)
+    // The rest of the recording, after midnight, says it again: the newer day leans on the older day's suggestion.
+    try await cards.store.save(cardsTranscript(id, start: start, [(0, 20, plumber), (120, 140, plumber)]))
+    #expect(try await world.generator().run(until: .distantFuture) == .finished)
+    #expect(try await world.todos.todos().filter { $0.text.contains("plumber") }.map(\.day) == [cardsDay1])
+    #expect(Set(try await world.todos.todoDays().map(\.day)) == [cardsDay1, cardsDay2])
+    // The older day is re-transcribed without it; the newer day's passage is as it was.
+    try await cards.store.save(cardsTranscript(id, start: start, [(0, 20, "Good night."), (120, 140, plumber)]))
+    #expect(try await world.generator().run(until: .distantFuture) == .finished)
+    let todos = try await world.todos.todos()
+    let listed = try #require(todos.first { $0.text.contains("plumber") })
+    #expect(listed.day == cardsDay2)
+    #expect(listed.sources.first?.startOffset == 120)
+    #expect(Set(try await world.todos.todoDays().map(\.day)) == [cardsDay1, cardsDay2])
+    #expect(try await world.generator().needsWork() == false)
+}
+
 // MARK: A long day
 
 @Test func aLongDaysLastPassageIsRead() async throws {

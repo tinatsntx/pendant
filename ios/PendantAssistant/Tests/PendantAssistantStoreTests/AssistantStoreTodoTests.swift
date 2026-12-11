@@ -308,6 +308,49 @@ func aDecisionHoldsWhicheverEngineWordsTheItemAgain(_ decision: String) async th
     #expect(Set(try await repulled.todoChunks(onDay: day).keys) == ["chunk-a", "chunk-b", "chunk-c"])
 }
 
+/// Codex review of 8c9cc02: leaning crosses days and chains. Chunk C (third day) leans on chunk B (second day),
+/// which leans on chunk A (first day); A going drops B and C with their suggestions and their days' records. Two
+/// chunks leaning on each other drop together, and the drop ends.
+@Test func leaningChainsAcrossDaysAndACycleEnds() async throws {
+    let store = AssistantStore(support: try storeTemporaryDirectory(), now: { storeDate(0) })
+    let days = ["2026-12-01", "2026-12-02", "2026-12-03"]
+    let landlord = TodoCandidate(text: "Call the landlord", due: nil, sources: [TodoSeed.source(TodoSeed.recording1, 1, "call the landlord")])
+    let garden = TodoCandidate(text: "Water the garden", due: nil, sources: [TodoSeed.source(TodoSeed.recording1, 2, "water the garden")])
+    try await store.storeTodoChunk(TodoSeed.chunk("chunk-a", [landlord], made: 510, day: days[0]), makeID: TodoSeed.ids(["s-a"]),
+                                   stillCurrent: { true })
+    try await store.storeTodoChunk(TodoSeed.chunk("chunk-b", [landlord, garden], made: 511, day: days[1]), makeID: TodoSeed.ids(["g-b"]),
+                                   stillCurrent: { true })
+    try await store.storeTodoChunk(TodoSeed.chunk("chunk-c", [garden], made: 512, day: days[2]), makeID: TodoSeed.ids(),
+                                   stillCurrent: { true })
+    for day in days {
+        try await store.finishTodoDay(TodoDayRecord(day: day, fingerprint: "fp-\(day)", writer: TodoSeed.writer, updated: storeDate(520)),
+                                      stillCurrent: { true })
+    }
+    #expect(Set(try await store.todos().map(\.id)) == ["s-a", "g-b"])
+    // Chunk A changed: B and C go with it, however many days away.
+    let start = try await store.beginTodoDay(days[0], keeping: ["chunk-a2"], stillCurrent: { true })
+    #expect(start.removed == 2)
+    #expect(try await store.todos().isEmpty)
+    for day in days { #expect(try await store.todoChunks(onDay: day).isEmpty, "\(day)") }
+    #expect(try await store.todoDays().isEmpty)
+
+    // A cycle: X lists the landlord; Y leans on X for it and lists the garden; X pulled again to both leans on Y.
+    let cycle = AssistantStore(support: try storeTemporaryDirectory(), now: { storeDate(0) })
+    try await cycle.storeTodoChunk(TodoSeed.chunk("chunk-x", [landlord], made: 510, day: days[0]), makeID: TodoSeed.ids(["x-l"]),
+                                   stillCurrent: { true })
+    try await cycle.storeTodoChunk(TodoSeed.chunk("chunk-y", [landlord, garden], made: 511, day: days[1]), makeID: TodoSeed.ids(["y-g"]),
+                                   stillCurrent: { true })
+    try await cycle.storeTodoChunk(TodoSeed.chunk("chunk-x", [landlord, garden], made: 512, day: days[0]), makeID: TodoSeed.ids(),
+                                   stillCurrent: { true })
+    #expect(Set(try await cycle.todos().map(\.id)) == ["x-l", "y-g"])
+    #expect(Set(try await cycle.todoChunks(onDay: days[0]).keys) == ["chunk-x"])
+    #expect(Set(try await cycle.todoChunks(onDay: days[1]).keys) == ["chunk-y"])
+    let ended = try await cycle.beginTodoDay(days[0], keeping: [], stillCurrent: { true })
+    #expect(ended.removed == 2)
+    #expect(try await cycle.todos().isEmpty)
+    #expect(try await cycle.todoChunks(onDay: days[1]).isEmpty)
+}
+
 /// Review round 1, C3: a Private mark removes one suggestion of a chunk and the chunk's record; the chunk's other
 /// suggestion, from a recording still allowed, stays listed. Pulled again, the chunk leans on it for that item, and
 /// when a later run finds its old chunk gone and drops it, the item is listed again from the new chunk: never lost.
