@@ -108,9 +108,6 @@ public actor AutoTranscriptionQueue {
     /// snapshot predates that request (an engine may have been installed since), so the run refreshes
     /// again with them when it ends.
     private var refreshAfterRun: [TranscriptionRecording]?
-    /// `countEpoch` when the latest run started, and of the latest refresh that published its counts.
-    private var runStartEpoch = 0
-    private var publishedEpoch = 0
 
     public init(store: TranscriptStore, transcriber: any Transcriber,
                 minimumDuration: @escaping @Sendable () -> TimeInterval = { 0 },
@@ -172,21 +169,7 @@ public actor AutoTranscriptionQueue {
         let servable = try await servable(work)
         try Task.checkCancellation()
         // A newer refresh or run has fresher counts; this one's snapshot is stale.
-        guard epoch == countEpoch, !running else {
-            // The newest refresh from before the latest run began. The run's engine checks are newer, but
-            // this list may hold recordings the run's own scan never saw (one synced since), so the list is
-            // checked again rather than dropped: when the run ends, or now if it already has and no refresh
-            // since has published. Older refreshes are superseded by it.
-            if epoch == runStartEpoch - 1 {
-                if running {
-                    refreshAfterRun = refreshAfterRun ?? recordings
-                } else if publishedEpoch < runStartEpoch {
-                    return try await refresh(recordings)
-                }
-            }
-            return work.count
-        }
-        publishedEpoch = epoch
+        guard epoch == countEpoch, !running else { return work.count }
         publish(servable: servable.servable, ready: servable.ready)
         try await store.updateQueuedCount(work.count)
         return work.count
@@ -232,7 +215,6 @@ public actor AutoTranscriptionQueue {
         running = true
         // Refreshes that started before this run are older than its engine checks and never publish.
         countEpoch += 1
-        runStartEpoch = countEpoch
         refreshAfterRun = nil
         do {
             try await withTranscriptionDeadline(deadline) {
