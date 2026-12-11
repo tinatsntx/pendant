@@ -942,3 +942,24 @@ func todoItem(_ id: String, _ state: TodoState, due: String? = nil, day: String 
         #expect(TodoDedupe.actionByForm[verb] == "imprimir")
     }
 }
+
+/// Two actions in a single sentence can have independent deadlines.
+@Test func eachQuotedActionUsesItsOwnDeadline() throws {
+    func dates(_ sentence: String, _ first: String, _ second: String) throws -> [TodoDue?] {
+        let passage = todoPassage(23, sentence)
+        let chunk = try #require(TodoExtraction.chunks([passage], budget: 1000, digest: todoDigest).first)
+        let reply = todoReply([("Call Alice", 1, first), ("Email Bob", 1, second)])
+        let items = try #require(TodoExtraction.candidates(fromReply: reply, chunk: chunk, passages: [passage], timeZone: todoZone))
+        return items.map(\.due)
+    }
+    let monday = TodoDue(day: "2026-12-07"), friday = TodoDue(day: "2026-12-04")
+    let sentence = "I need to call Alice on Monday and email Bob on Friday."
+    #expect(try dates(sentence, "call Alice on Monday", "email Bob on Friday") == [monday, friday])
+    #expect(try dates(sentence, "call Alice", "email Bob") == [monday, friday])
+    #expect(try dates("Call Alice on Monday and email Bob.", "Call Alice", "email Bob") == [monday, nil])
+    #expect(try dates("Call Alice on Monday at 9:15 and email Bob on Friday at 3:30 pm.",
+                      "Call Alice on Monday", "email Bob on Friday") ==
+        [TodoDue(day: "2026-12-07", time: "09:15"), TodoDue(day: "2026-12-04", time: "15:30")])
+    #expect(try dates("Llamar a Alice el lunes y escribir a Bob el viernes.",
+                      "Llamar a Alice", "escribir a Bob") == [monday, friday])
+}
