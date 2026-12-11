@@ -106,7 +106,10 @@ final class TodayCardFeedTests: XCTestCase {
         XCTAssertTrue(page.rows.isEmpty)
         XCTAssertEqual(page.notice, TodayCardFeed.unavailableNotice)
         XCTAssertEqual(page.passages, .listed)
-        XCTAssertEqual(TodayCardFeed.page(.loading, privacy: .current), TodayCardFeed.Page(rows: [], notice: nil, passages: .listed))
+        let loading = TodayCardFeed.page(.loading, privacy: .current)
+        XCTAssertTrue(loading.rows.isEmpty)
+        XCTAssertNil(loading.notice)
+        XCTAssertEqual(loading.passages, .listed)
     }
 
     func testDurationText() {

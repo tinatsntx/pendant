@@ -18,8 +18,7 @@ func todayPage(_ world: CardsWorld, _ day: String, marks: any PrivacyMarks = Tes
 
 /// Every word of every row's text and topics, for checking that no text leaks.
 func shownText(_ page: TodayCardFeed.Page) -> String {
-    page.rows.map { ([$0.title, $0.summary].compactMap { $0 } + $0.topics.map(\.title)).joined(separator: " ") }
-        .joined(separator: " ")
+    page.rows.flatMap { [$0.title, $0.summary].compactMap { $0 } + $0.topics.map(\.title) }.joined(separator: " ")
 }
 
 /// Three internal gaps in a day are four cards on Today, each with its notes.
