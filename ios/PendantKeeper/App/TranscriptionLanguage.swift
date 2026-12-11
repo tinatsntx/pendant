@@ -255,7 +255,9 @@ struct KeeperSpeechLanguageSection: View {
             let request = model.choice(for: nil).transcriptionLocale
             Group {
                 if #available(iOS 26, *) {
-                    SpeechModelStatusView(locale: request.locale, allowsEnglishFallback: request.allowsEnglishFallback)
+                    SpeechModelStatusView(locale: request.locale, allowsEnglishFallback: request.allowsEnglishFallback) {
+                        automation.transcriptionEnginesChanged()
+                    }
                 } else {
                     OnDeviceRecognizerStatusView(locale: request.locale, allowsEnglishFallback: request.allowsEnglishFallback)
                 }

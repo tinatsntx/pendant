@@ -16,6 +16,14 @@ public enum SpeechModelStatus: Equatable, Sendable {
         return nil
     }
 
+    /// True when this observation is an installed model and the previous one, from the same view, was
+    /// not: a download finished while it was watched, whoever started it. False for a first observation.
+    public func isNewlyInstalled(after previous: SpeechModelStatus?) -> Bool {
+        guard case .installed = self, let previous else { return false }
+        if case .installed = previous { return false }
+        return true
+    }
+
     /// The model's own locale, or nil when no model is available.
     public var locale: Locale? {
         switch self {

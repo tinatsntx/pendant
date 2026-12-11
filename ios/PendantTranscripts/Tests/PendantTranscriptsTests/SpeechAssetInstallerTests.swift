@@ -220,3 +220,17 @@ private actor FakeSpeechInventory: SpeechAssetInventory {
     }
     #endif
 }
+
+/// Codex review on 17d9f7a: the Archive view re-arms automatic transcription when its status check sees the
+/// model become installed by a download it did not run. Only that transition counts: not a first look at an
+/// installed model, and not a check after this view's own download already showed `.installed`.
+@Test func aModelIsNewlyInstalledOnlyWhenAWatchedDownloadFinishes() {
+    let spanish = Locale(identifier: "es_US")
+    let installed = SpeechModelStatus.installed(spanish)
+    #expect(installed.isNewlyInstalled(after: .downloading(spanish)))
+    #expect(installed.isNewlyInstalled(after: .supported(spanish)))
+    #expect(!installed.isNewlyInstalled(after: nil))
+    #expect(!installed.isNewlyInstalled(after: installed))
+    #expect(!SpeechModelStatus.downloading(spanish).isNewlyInstalled(after: .supported(spanish)))
+    #expect(!SpeechModelStatus.supported(spanish).isNewlyInstalled(after: installed))
+}

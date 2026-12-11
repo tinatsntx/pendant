@@ -8,18 +8,26 @@ import SwiftUI
 public struct SpeechModelStatusView: View {
     private let request: TranscriptionLocale
     private let transcribe: (() -> Void)?
+    private let onObservedInstall: (@MainActor () -> Void)?
 
-    public init(locale: Locale = .current, allowsEnglishFallback: Bool = true) {
-        self.init(locale: locale, allowsEnglishFallback: allowsEnglishFallback, transcribe: nil)
+    /// `onObservedInstall` runs when the status check sees the model become installed by a download this view
+    /// did not run (another view, an earlier instance of this one, or the system). This view's own download
+    /// reports its end through `SpeechWorkInProgressKey` instead.
+    public init(locale: Locale = .current, allowsEnglishFallback: Bool = true,
+                onObservedInstall: (@MainActor () -> Void)? = nil) {
+        self.request = TranscriptionLocale(locale: locale, allowsEnglishFallback: allowsEnglishFallback)
+        self.transcribe = nil
+        self.onObservedInstall = onObservedInstall
     }
 
     init(locale: Locale, allowsEnglishFallback: Bool, transcribe: (() -> Void)?) {
         self.request = TranscriptionLocale(locale: locale, allowsEnglishFallback: allowsEnglishFallback)
         self.transcribe = transcribe
+        self.onObservedInstall = nil
     }
 
     public var body: some View {
-        ModelControls(request: request, transcribe: transcribe)
+        ModelControls(request: request, transcribe: transcribe, onObservedInstall: onObservedInstall)
             .id(request)
     }
 }
@@ -28,6 +36,7 @@ public struct SpeechModelStatusView: View {
 private struct ModelControls: View {
     let request: TranscriptionLocale
     let transcribe: (() -> Void)?
+    let onObservedInstall: (@MainActor () -> Void)?
     private var locale: Locale { request.locale }
 
     @Environment(\.scenePhase) private var scenePhase
@@ -38,9 +47,10 @@ private struct ModelControls: View {
     @State private var cancelling = false
     @State private var message: String?
 
-    init(request: TranscriptionLocale, transcribe: (() -> Void)?) {
+    init(request: TranscriptionLocale, transcribe: (() -> Void)?, onObservedInstall: (@MainActor () -> Void)?) {
         self.request = request
         self.transcribe = transcribe
+        self.onObservedInstall = onObservedInstall
     }
 
     private var shouldCheckStatus: Bool { scenePhase == .active && installation == nil }
@@ -79,6 +89,9 @@ private struct ModelControls: View {
                 let current = await installer.status()
                 guard !Task.isCancelled, shouldCheckStatus else { return }
                 fallbackAvailable = OnDeviceTranscriber(request).fallbackAvailable
+                // A download this view did not run just finished. Its own download sets `.installed` before
+                // this check runs again, so that one is reported only through `SpeechWorkInProgressKey`.
+                if current.isNewlyInstalled(after: status) { onObservedInstall?() }
                 status = current
                 if case .installed = current { message = nil }
                 // Another view or app may already have requested this model.
