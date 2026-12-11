@@ -1114,3 +1114,35 @@ func todoItem(_ id: String, _ state: TodoState, due: String? = nil, day: String 
         #expect(item.due == expected, "\(sentence) / \(quote)")
     }
 }
+
+/// A single decision must not hide a second action in a whole-sentence fallback (PR #62, r4895215395).
+@Test func ordinaryCompoundRemindersRequireEveryAction() {
+    for (first, second, sentence) in [
+        ("Call Alice", "Email Bob", "Call Alice and email Bob tomorrow"),
+        ("Call Alice", "Email Bob", "I need to call Alice and I need to email Bob tomorrow"),
+        ("Call Alice", "Call Bob", "Call Alice and then call Bob"),
+        ("Llamar a Ana", "Escribir a Luis", "Tengo que llamar a Ana y tengo que escribir a Luis"),
+        ("Turn off the lights", "Call Alice", "Turn off the lights and call Alice"),
+    ] {
+        let passage = todoPassage(30, sentence)
+        func item(_ title: String) -> TodoCandidate {
+            TodoCandidate(text: title, due: nil, sources: [passage.source(quote: title)])
+        }
+        func decision(_ candidate: TodoCandidate) -> Todo {
+            Todo(id: candidate.text, text: "", state: .dismissed, origin: .extracted,
+                 day: "2026-12-02", created: todoDate(), updated: todoDate(),
+                 dedupeKey: candidate.dedupeKey, quoteMarks: candidate.quoteMarks,
+                 sources: [passage.source(quote: "")])
+        }
+        let a = item(first), b = item(second), both = item(sentence)
+        for one in [a, b] {
+            #expect(!TodoDedupe.suppresses(decision(one), both), "\(sentence) / \(one.text)")
+            #expect(TodoExtraction.merge([one, both]).contains { $0.text == sentence }, "\(sentence)")
+            #expect(TodoDedupe.suppresses(decision(both), one), "\(sentence) / \(one.text)")
+        }
+        #expect(TodoDedupe.suppressionDependencies(for: both, among: [decision(a), decision(b)])?.isEmpty == true)
+    }
+    for list in ["Call Alice and Lee on Friday", "Buy apples and water", "Buy apples and water on Friday"] {
+        #expect(!TodoDedupe.key(list).contains("|"), "\(list)")
+    }
+}
