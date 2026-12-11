@@ -402,6 +402,75 @@ func noDueDateUnlessOneIsStated(_ sentence: String) {
     #expect(!TodoDedupe.suppresses(dismissed(first), candidate("I need to call tomorrow", quote: "I need to call tomorrow", from: later)))
 }
 
+/// Review of the round 3 delta (A): two wordings of one item with no object word ("I need to call him tomorrow",
+/// "Call him tomorrow") are still one item within their passage, and "meeting" is a thing, not a verb. Wordings with
+/// different content stay two.
+@Test func aRewordingWithNoObjectWordIsStillTheSameItem() {
+    let passage = todoPassage(14, "I need to call him tomorrow. I need to cancel the meeting tomorrow. I need to finish the review by "
+                                  + "Friday. I have to send the email. Tengo que llamarle mañana.")
+    func candidate(_ text: String, quote: String) -> TodoCandidate {
+        TodoCandidate(text: text, due: nil, sources: [passage.source(quote: quote)])
+    }
+    func decided(_ text: String) -> Todo {
+        let item = candidate(text, quote: text)
+        return Todo(id: "d", text: item.text, state: .dismissed, origin: .extracted, day: "2026-12-02", created: todoDate(),
+                    updated: todoDate(), dedupeKey: item.dedupeKey, quoteMarks: item.quoteMarks, sources: item.sources)
+    }
+    let pairs = [
+        ("I need to call him tomorrow", "Call him tomorrow"),
+        ("I need to cancel the meeting tomorrow", "Cancel the meeting"),
+        ("I need to finish the review by Friday", "Finish the review"),
+        ("I have to send the email", "Send the email"),
+        ("Tengo que llamarle mañana", "Llamarle mañana"),
+    ]
+    for (said, reworded) in pairs {
+        #expect(TodoDedupe.suppresses(decided(said), candidate(reworded, quote: reworded.lowercased())), "\(said) / \(reworded)")
+        #expect(TodoExtraction.merge([candidate(said, quote: said), candidate(reworded, quote: reworded.lowercased())]).count == 1,
+                "\(said) / \(reworded)")
+    }
+    // Different content in the same passage stays two.
+    #expect(!TodoDedupe.suppresses(decided("I have to send the email"), candidate("Finish the review", quote: "finish the review")))
+    #expect(!TodoDedupe.suppresses(decided("I need to cancel the meeting tomorrow"), candidate("Call him tomorrow", quote: "call him tomorrow")))
+}
+
+/// Review of the round 3 delta (D): a pair of verbs makes no quote mark, so two actions that share only their verbs
+/// ("call and email Ana", "call and email Luis") are two items even when each quote has just two marks.
+@Test func aPairOfVerbsMakesNoQuoteMark() {
+    #expect(TodoDedupe.quoteMarks(["call and email"]).isEmpty)
+    let passage = todoPassage(15, "Call and email Ana. Call and email Luis.")
+    func candidate(_ text: String) -> TodoCandidate {
+        TodoCandidate(text: text, due: nil, sources: [passage.source(quote: text.lowercased())])
+    }
+    let ana = candidate("Call and email Ana"), luis = candidate("Call and email Luis")
+    #expect(TodoExtraction.merge([ana, luis]).count == 2)
+    let dismissed = Todo(id: "d", text: ana.text, state: .dismissed, origin: .extracted, day: "2026-12-02", created: todoDate(),
+                         updated: todoDate(), dedupeKey: ana.dedupeKey, quoteMarks: ana.quoteMarks, sources: ana.sources)
+    #expect(!TodoDedupe.suppresses(dismissed, luis))
+}
+
+/// Review of the round 3 delta (B): a later sentence wins a quote's due date over an earlier one only when it says
+/// an obligation ("must", "need to", "tengo que"), never for a plain auxiliary ("will"), and never over an earlier
+/// sentence that opens with the quote. (C): both sentences framed alike, the unsent piece first: the sent one's day.
+@Test func aLaterSentenceWinsAQuotesDueDateOnlyWithAnObligation() throws {
+    func due(_ text: String, quote: String = "call Alice") throws -> TodoDue? {
+        let passage = todoPassage(16, text)
+        return try #require(TodoExtraction.candidate(text: "Call Alice", quote: quote, in: text, passage: passage,
+                                                     timeZone: todoZone)).due
+    }
+    #expect(try due("Call Alice on Friday. Mom will call Alice on Monday.") == TodoDue(day: "2026-12-04"))
+    #expect(try due("Call Alice tomorrow. Bob will call Alice too.") == TodoDue(day: "2026-12-03"))
+    #expect(try due("Call Alice on Friday. I must call Alice on Monday.") == TodoDue(day: "2026-12-04"))
+    #expect(try due("I used to call Alice on Monday. I must call Alice on Friday.") == TodoDue(day: "2026-12-04"))
+    // C: the passage in two chunks, both sentences framed; only the second was sent.
+    let unsent = "I must call Alice on Monday.", sent = "I must call Alice on Friday."
+    let passage = todoPassage(17, unsent + " " + sent)
+    let chunks = TodoExtraction.chunks([passage], budget: unsent.utf8.count + 4, digest: todoDigest)
+    #expect(chunks.map { $0.entries.map(\.text) } == [[unsent], [sent]])
+    let found = try #require(TodoExtraction.candidates(fromReply: todoReply([("Call Alice", 1, "call Alice")]), chunk: chunks[1],
+                                                       passages: [passage], timeZone: todoZone))
+    #expect(found.map(\.due) == [TodoDue(day: "2026-12-04")])
+}
+
 /// Codex review (PR #62, P2, r4892750373): a quote said twice in a long passage takes its due date from the piece that
 /// was sent, never from an earlier piece; within one piece, from the sentence that frames an action. The extractive
 /// engine's due date is its own sentence's, even when the quote, clipped, also opens an earlier sentence.
