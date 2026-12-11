@@ -209,6 +209,19 @@ final class TranscriptionLanguageTests: XCTestCase {
             .contains("KeeperAutomation(requestCharging: services.submitChargingRequest(earliest:))"))
     }
 
+    /// Codex review on 17d9f7a: on iOS 26 a model download this view did not start (another view, an earlier
+    /// instance of it, or the system) ends with the status poll seeing `.installed`, while `downloading` never
+    /// changes. That must re-arm the queue as this view's own download does, and only on that transition.
+    func testAModelInstalledOutsideThisViewRefreshesTheQueue() throws {
+        let section = try source("PendantKeeper/App/TranscriptionLanguage.swift")
+        XCTAssertTrue(section.contains("SpeechModelStatusView(locale: request.locale, allowsEnglishFallback: request.allowsEnglishFallback) {\n"
+                                       + "                        automation.transcriptionEnginesChanged()\n"
+                                       + "                    }"))
+        let view = try source("PendantTranscripts/Sources/PendantTranscriptsUI/SpeechModelStatusView.swift")
+        XCTAssertTrue(view.contains("if current.isNewlyInstalled(after: status) { onObservedInstall?() }\n"
+                                    + "                status = current"))
+    }
+
     /// Review round 3, bug 3: the foreground re-check lives on the app root, not on a lazily built List row
     /// that may be off-screen or on another tab when the owner returns from Settings.
     func testReturningToTheForegroundRechecksEnginesFromTheAppRoot() throws {
