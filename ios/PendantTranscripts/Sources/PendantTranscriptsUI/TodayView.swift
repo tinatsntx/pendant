@@ -264,12 +264,24 @@ private struct TodayDayPager<Content: View>: View {
             .onAppear(perform: refreshPages)
             .onChange(of: selected) { refreshPages() }
             .onChange(of: scenePhase) { if scenePhase == .active { refreshPages() } }
-            .task {
+            // A newly earlier listed day is a page at once (#48).
+            .onChange(of: calendar.earliestDay) { refreshPages() }
+            // The minute check (it catches midnight) restarts with the calendar's earliest day and the app's activity,
+            // so it never refreshes against the calendar it started with; it stops in the background and does nothing
+            // once cancelled (#48).
+            .task(id: MinuteCheck(earliest: calendar.earliestDay, active: scenePhase == .active)) {
+                guard scenePhase == .active else { return }
                 while !Task.isCancelled {
                     try? await Task.sleep(for: .seconds(60))
+                    guard !Task.isCancelled else { return }
                     refreshPages()
                 }
             }
+    }
+
+    private struct MinuteCheck: Hashable {
+        let earliest: String?
+        let active: Bool
     }
 
     @ViewBuilder private func paged(_ days: [String]) -> some View {

@@ -275,7 +275,8 @@ struct KeeperLibraryTab: View {
         }
         .onChange(of: engine.syncWaitsForExport) { _, waiting in
             guard section == .today, !waiting else { return }
-            pull.exportWaitEnded(idle: engine.phase == .idle, journalProblem: engine.journalProblem, message: engine.message)
+            pull.exportWaitEnded(idle: engine.phase == .idle, journalProblem: engine.journalProblem,
+                                 dropped: engine.keptTapDropped, message: engine.message)
         }
         // Transcript export is off in this release: no hand-off can be presented, and the sheet would
         // only say so (`KeeperFeatures.transcriptExport`).
@@ -335,8 +336,9 @@ struct KeeperLibraryTab: View {
     private func pullToSync() async {
         switch TodayPullToSync.decide(idle: engine.phase == .idle, canSync: engine.canSync) {
         case .start:
-            // What `syncNow` reports it did, not engine state read afterwards.
-            pull.afterSyncNow(engine.syncNow())
+            // What `syncNow` reports it did. Arguments run in order: `syncNow` first, then the journal problem it
+            // reported, if any (it reports one before anything else).
+            pull.afterSyncNow(engine.syncNow(), journalProblem: engine.journalProblem)
         case .busy:
             pull.joinedRunningSync()
         case .unavailable:
