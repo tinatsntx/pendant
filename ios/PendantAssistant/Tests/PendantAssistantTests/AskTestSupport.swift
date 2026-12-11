@@ -324,3 +324,13 @@ func eventually(_ condition: () -> Bool) async -> Bool {
     }
     return condition()
 }
+
+/// Phrase search as the transcript index runs it: a hit only when the query's words appear next to each
+/// other, in order, in the snippet. Honours the limit.
+struct ExactPhrases: PhraseSearching {
+    var hits: [PhraseHit]
+    func phrase(_ text: String, limit: Int) async throws -> [PhraseHit] {
+        let wanted = QueryTerms.words(text)
+        return Array(hits.filter { AskCitations.contains($0.snippet, quote: text) && !wanted.isEmpty }.prefix(limit))
+    }
+}

@@ -564,3 +564,70 @@ private let packageRoot = URL(fileURLWithPath: #filePath)
     #expect(Set(stored.map(\.id)).count == 3)
     #expect(stored.allSatisfy { $0.answer != nil || $0.id == "q0" })
 }
+
+// MARK: Review round 1 of PR #58 (part A): the "nothing outside Private" claim in the phrase fallback
+
+/// A five-word question whose fifth word is only in an allowed carried-over recording: phrase search must look
+/// for it, and Ask never claims every match is Private.
+@Test func aFifthWordOnlyInAnAllowedRecordingIsFoundNotClaimedPrivate() async throws {
+    let world = AskWorld()
+    world.index.add(askID(10), day: "2026-11-29", ["The kite is blue."])
+    let phrases = ExactPhrases(hits: [PhraseHit(recordingID: askID(100), offset: 0, snippet: "Synthetic budget words."),
+                                      PhraseHit(recordingID: askID(200), offset: 4, snippet: "Synthetic landlord words.")])
+    world.marks.set([askID(100)])
+    let engine = try world.engine(apple: [.text("unused"), .finish], phrases: phrases)
+    let answer = try #require(await collect(engine.ask("budget lease deposit repairs landlord")).turn?.answer)
+    #expect(answer.kind != .allMatchesPrivate)
+    #expect(answer.results.map(\.recordingID) == [askID(200)])
+    #expect(answer.notices.contains(.privateLeftOut))
+}
+
+/// More words than phrase search looks for alone: a word it never searched may be in an allowed recording,
+/// so Ask says the search isn't complete instead of claiming every match is Private.
+@Test func wordsPhraseSearchSkipsNeverAllowAnAllPrivateClaim() async throws {
+    let world = AskWorld()
+    world.index.add(askID(10), day: "2026-11-29", ["The kite is blue."])
+    let words = ["amber", "bramble", "copper", "dapple", "ember", "fennel", "garnet", "hazel", "indigo", "juniper", "kestrel",
+                 "lantern", "meadow", "nutmeg", "orchard", "pewter", "quartz", "russet", "saffron", "thistle", "umber",
+                 "velvet", "willow", "xylem", "yarrow", "zephyr", "acorn", "birch", "cobalt", "dune", "elm", "fjord", "grove"]
+    let phrases = ExactPhrases(hits: [PhraseHit(recordingID: askID(100), offset: 0, snippet: "Synthetic amber words.")])
+    world.marks.set([askID(100)])
+    let engine = try world.engine(apple: [.text("unused"), .finish], phrases: phrases)
+    let answer = try #require(await collect(engine.ask(words.joined(separator: " "))).turn?.answer)
+    #expect(answer.kind != .allMatchesPrivate)
+    #expect(answer.notices.contains(.privateLeftOut))
+    #expect(answer.notices.contains(.searchIncomplete))
+}
+
+/// Marks that can't judge (a day marked, no current archive index) make every phrase hit Private: Ask says
+/// the marks can't be checked, never "nothing outside your Private recordings".
+@Test func marksThatCantJudgeNeverGiveAnAllPrivateClaimFromPhraseSearch() async throws {
+    let world = AskWorld()
+    world.index.add(askID(10), day: "2026-11-29", ["The kite is blue."])
+    let phrases = ExactPhrases(hits: [PhraseHit(recordingID: askID(100), offset: 0, snippet: "Ghostly orchard words.")])
+    world.marks.set([askID(100)])
+    world.marks.setUnavailable("Keeper is still checking new recordings. Try again in a moment.")
+    let engine = try world.engine(apple: [.text("unused"), .finish], phrases: phrases)
+    let answer = try #require(await collect(engine.ask("ghostly orchard")).turn?.answer)
+    #expect(answer.kind != .allMatchesPrivate)
+    #expect(answer.text != AskWording.allMatchesPrivate)
+    #expect(answer.notices.contains(.marksUnavailable("Keeper is still checking new recordings. Try again in a moment.")))
+    #expect(answer.results.isEmpty)
+}
+
+/// The passage index's only match is Private, but a carried-over recording (no passages) that is allowed
+/// holds another of the question's words: Ask offers it, and never claims every match is Private.
+@Test func aPrivatePassageMatchDoesNotHideAnAllowedCarriedOverMatch() async throws {
+    let world = AskWorld()
+    world.index.add(askID(10), day: "2026-11-29", ["Synthetic amber lantern."])
+    let phrases = ExactPhrases(hits: [PhraseHit(recordingID: askID(10), offset: 0, snippet: "Synthetic amber lantern."),
+                                      PhraseHit(recordingID: askID(30), offset: 0, snippet: "Ghostly orchard words.")])
+    world.marks.set([askID(10)])
+    let engine = try world.engine(apple: [.text("unused"), .finish], phrases: phrases)
+    let answer = try #require(await collect(engine.ask("amber orchard")).turn?.answer)
+    #expect(answer.kind != .allMatchesPrivate)
+    #expect(answer.results.map(\.recordingID) == [askID(30)])
+    #expect(answer.notices.contains(.privateLeftOut))
+    #expect(world.probes.apple.requests.isEmpty)
+    #expect(!String(describing: answer).contains("amber lantern"))
+}

@@ -204,6 +204,24 @@ private func finished(_ run: AskRun) async -> AskTurn? {
     #expect(!String(describing: hidden).contains("orchard synthetic"))
 }
 
+/// Review round 1 of PR #58 (P3): the passage index's only match for "amber" is page 10, now Private; page 30
+/// was carried over (no passages) and holds "orchard". Ask offers page 30 and never claims every match is Private.
+@Test func aPrivatePassageMatchDoesNotHideAnAllowedCarriedOverRecording() async throws {
+    let folder = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: folder) }
+    try await seedMainLibraryWithKeeperIDs(folder.appending(path: "transcripts", directoryHint: .isDirectory))
+    let world = try AskWorld(folder: folder)
+    #expect(try await world.store.carriedOverRecordings() == [askPage(30)])
+    try world.library.setPrivate(true, recording: askPage(10))
+    let engine = try world.engine("unused", history: world.history())
+    let answer = try #require(await finished(engine.ask("amber orchard")).flatMap(\.answer))
+    #expect(answer.kind != .allMatchesPrivate)
+    #expect(answer.results.map(\.recordingID) == [askPage(30)])
+    #expect(answer.notices.contains(.privateLeftOut))
+    #expect(!String(describing: answer).contains("Amber lantern"))
+    #expect(world.probe.requests.isEmpty)
+}
+
 /// `seedMainLibrary` with Keeper recording IDs: alpha (page 10) and bravo (page 20) in JSON, and page 30's
 /// words only in `main`'s index.
 private func seedMainLibraryWithKeeperIDs(_ library: URL) async throws {
