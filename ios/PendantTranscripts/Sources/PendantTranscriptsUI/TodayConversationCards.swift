@@ -42,6 +42,9 @@ public struct TodayCardsLoader: Sendable {
         self.init({ day in
             let started = writes()
             let cards = await reader()
+            // A read cancelled during the host's refresh (Today left the foreground) does no more I/O: the result
+            // is never shown (review round 2, S1).
+            guard !Task.isCancelled else { return Read(source: .loading, privacyKnown: false, writes: started) }
             let before = await privacyKnown()
             let read = await Self.read(cards, day: day)
             let after = await privacyKnown()
