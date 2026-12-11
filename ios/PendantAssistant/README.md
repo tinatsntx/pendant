@@ -4,6 +4,8 @@ Keeper's AI model layer, phases 1a and 1b of [keeper-ai-design.md](../../docs/ke
 
 - **`PendantModels`** holds the `ModelProvider` protocol, the declarative provider config and its layered merge, the registry, the router, the Apple on-device provider and the `Assistant Library` file helper. Phase 1b adds the parts that hold no network code: the outbound gate (`OutboundGate`), API keys in the Keychain (`KeychainCredentialStore`), the usage ledger with worst-case reservations (`UsageLedger`), the text-free activity log (`ActivityLog`), the logging helper (`AILog`), and the wire formats: a byte-level SSE parser and request builders and stream decoders for Anthropic Messages and OpenAI-compatible Chat Completions.
 - **`PendantModelsTransport`** is the AI networking module, the only Keeper code allowed to make network requests (rule 4 of [iphone-app-plan.md](../../docs/iphone-app-plan.md)). Its sources live in `Sources/PendantModels/Transport`; see the README there. It holds the `URLSession` stream, the network provider with retries and budget reservations, and model listing and "Test key" for AI settings. Built with `KEEPER_AI_NETWORK_DISABLED` it compiles empty.
+- **`PendantAssistant`** holds what features build on the model layer, with no network code: the hand-off composer and Shortcuts handlers (phase 2b), passage retrieval (phase 3a), and Ask's engine (phase 3b-1): `AskEngine` (retrieval, the shared source check right before each request, the on-device model, streaming, Stop and Retry), `AskCitations` (citation checking), `AskPrompts` (starter prompts and "Summarize…" templates) and `AskStars`. See §14 of the design doc.
+- **`PendantAssistantStore`** is Ask's history, `Assistant Library/assistant.sqlite3`: chats, questions, answers with their citations, and stars. It is backed up and never deleted; a damaged or newer file is set aside. It builds on Apple platforms only (SQLite3) and ships inside the `PendantAssistant` product.
 - **`PendantModelsTesting`** holds `ScriptedModelProvider`, a fake provider that replays scripted events, errors, pauses and hangs. Tests and future feature code use it. The app does not link it.
 
 The package depends on no other package. It must never import `PendantCore` or `PendantAudio`. `BoundaryTests` enforces that, keeps `URLSession`, `Network` and sockets inside `Transport`, keeps every Transport file behind the build flag, and allows logging only through `AILog`, which takes static strings, numbers and enums.
@@ -47,6 +49,14 @@ swift test
 ```
 
 Tests use synthetic text only and never contact a provider: the transport tests answer every request with a `URLProtocol` stub and recorded synthetic SSE fixtures (`Tests/PendantModelsTransportTests/Fixtures`), and use made-up keys. They run on macOS and on Linux (`swift:6.0-noble` in CI). FoundationModels code is behind `#if canImport(FoundationModels)` and an iOS 26 / macOS 26 availability check; the Keychain store and its macOS test, which uses a temporary file keychain, are behind `#if canImport(Security)`.
+
+`PendantAssistantStore` and its tests are behind `#if canImport(SQLite3)`, so on Linux they compile empty. On macOS:
+
+```sh
+swift test --filter PendantAssistantStoreTests
+```
+
+Its fault harness injects a full disk and a kill at every write step; with `PENDANT_ASSISTANT_SMALL_VOLUME` set to a small mounted volume, it also fills a real disk (CI attaches a 16 MB one).
 
 To check that the package also builds without networking, as the app's build without `KEEPER_AI_NETWORK` does:
 

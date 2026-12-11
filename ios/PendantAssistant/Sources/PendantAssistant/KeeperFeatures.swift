@@ -22,6 +22,13 @@ public enum KeeperFeatures {
     /// in each `perform` while this is false.
     public static let shortcuts = false
 
+    /// Gate 3c of the parity plan: Ask on a cloud or Mac model, with its consent sheet. Off, and only a
+    /// hook in this release (phase 3b-1): Ask is built with `OnDeviceAskModel` alone, which routes with
+    /// every request counted as Private, so the router never picks a model off the phone. Turning this on
+    /// needs export (#32) or an owner-approved gate split, a consent sheet on first use and its own
+    /// review; nothing reads it yet.
+    public static let cloudAsk = false
+
     /// What a Shortcuts action says while `shortcuts` is off.
     public static let shortcutsOffMessage = "Shortcuts actions are turned off in this version of Keeper."
 

@@ -9,7 +9,9 @@ import PackageDescription
 // Transport/README.md. The PendantAssistant target holds what features build on the model layer: from
 // phase 2b the hand-off composer and the Shortcuts handlers; retrieval, Ask and suggestions follow in
 // phases 3-4. It depends on PendantModels only and holds no network code: hand-offs leave through
-// another app, never through Keeper.
+// another app, never through Keeper. PendantAssistantStore (phase 3b-1) is Ask's history,
+// Assistant Library/assistant.sqlite3, on Apple platforms only (SQLite3); it ships inside the PendantAssistant
+// product, so the Xcode project needs no change, and its tests run on macOS (transcripts-macos.yml).
 let package = Package(
     name: "PendantAssistant",
     platforms: [.iOS(.v18), .macOS(.v15)],
@@ -17,7 +19,7 @@ let package = Package(
         .library(name: "PendantModels", targets: ["PendantModels"]),
         .library(name: "PendantModelsTransport", targets: ["PendantModelsTransport"]),
         .library(name: "PendantModelsTesting", targets: ["PendantModelsTesting"]),
-        .library(name: "PendantAssistant", targets: ["PendantAssistant"]),
+        .library(name: "PendantAssistant", targets: ["PendantAssistant", "PendantAssistantStore"]),
     ],
     targets: [
         .target(name: "PendantModels", exclude: ["Transport"], resources: [.copy("Resources/providers.default.json")]),
@@ -25,8 +27,10 @@ let package = Package(
                 exclude: ["README.md"]),
         .target(name: "PendantModelsTesting", dependencies: ["PendantModels"]),
         .target(name: "PendantAssistant", dependencies: ["PendantModels"]),
+        .target(name: "PendantAssistantStore", dependencies: ["PendantAssistant", "PendantModels"]),
         .testTarget(name: "PendantModelsTests", dependencies: ["PendantModels", "PendantModelsTesting"]),
-        .testTarget(name: "PendantAssistantTests", dependencies: ["PendantAssistant", "PendantModels"]),
+        .testTarget(name: "PendantAssistantTests", dependencies: ["PendantAssistant", "PendantModels", "PendantModelsTesting"]),
+        .testTarget(name: "PendantAssistantStoreTests", dependencies: ["PendantAssistantStore", "PendantAssistant", "PendantModels"]),
         .testTarget(name: "PendantModelsTransportTests",
                     dependencies: ["PendantModels", "PendantModelsTransport", "PendantModelsTesting"],
                     resources: [.copy("Fixtures")]),

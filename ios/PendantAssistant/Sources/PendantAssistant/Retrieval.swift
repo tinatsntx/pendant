@@ -304,6 +304,9 @@ public struct RetrievedPassage: Sendable, Equatable, Hashable {
     public var recordingRevision: String?
     /// The version of the transcript JSON the passage comes from, for the same check.
     public var recordingVersion: String
+    /// The transcript's covered span the index stored with the passage, when known. Ask's request
+    /// assembly (phase 3b) judges the passage again with exactly the provenance retrieval judged.
+    public var recordingSpan: DateInterval?
     /// True for a passage that matched the question, false for one added as context.
     public var isMatch: Bool
 
@@ -318,6 +321,7 @@ public struct RetrievedPassage: Sendable, Equatable, Hashable {
         passageHash = passage.hash
         recordingRevision = passage.sourceRevision
         recordingVersion = passage.version
+        recordingSpan = passage.span
         self.isMatch = isMatch
     }
 }

@@ -634,6 +634,14 @@ public actor TranscriptStore {
         return try TranscriptIndex(url: database).carriedOver()
     }
 
+    /// Whether the index holds recordings whose words a rebuild carried over from the previous index:
+    /// they have no passages or days, so only `search` reads them. Ask asks before saying a scoped
+    /// question's matches are all Private.
+    public func hasCarriedOverRecordings() throws -> Bool {
+        try ensureProjections()
+        return try TranscriptIndex(url: database).hasCarriedOver()
+    }
+
     /// Whether the projections are current. When they are not, rebuild; when the rebuild fails, keep
     /// using the index in place if it can be read, so search and days keep working, and report false
     /// so no write marks the projections current.

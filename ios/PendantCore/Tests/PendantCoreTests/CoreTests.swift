@@ -745,6 +745,9 @@ final class FormatAndSafetyTests: XCTestCase {
             }
             // The AI networking module (rule 4, keeper-ai-design.md §4.1) is reached from one file only.
             if keeperFile == "AIServices.swift" { permitted.append("PendantModelsTransport") }
+            // Ask's history store (phase 3b-1, Assistant Library/assistant.sqlite3) is reached from Ask's adapter only.
+            // PendantAssistantStore holds no network code (PendantAssistant's BoundaryTests) and no path to raw pages.
+            if keeperFile == "KeeperAsk.swift" { permitted.append("PendantAssistantStore") }
             // The Shortcuts actions (keeper-ai-design.md §2.2) are the only App Intents.
             if keeperFile == "KeeperShortcuts.swift" { permitted.append("AppIntents") }
             if file.path == receiptKeyStore.path { permitted.append("Security") }

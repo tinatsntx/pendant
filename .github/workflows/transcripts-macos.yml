@@ -1,7 +1,9 @@
 name: PendantTranscripts
 # Runs the PendantTranscripts package tests on macOS: the transcript store, search index, automatic
 # transcription queue and daily notes, including the full-disk and kill fault harness (issue #37), and the
-# Phase 2a conversation cards with their Assistant Cache store and its own fault adapter.
+# Phase 2a conversation cards with their Assistant Cache store and its own fault adapter. It also runs the
+# Phase 3b-1 Ask history store (PendantAssistantStore, Assistant Library/assistant.sqlite3), which needs SQLite3
+# from the Apple SDK, with its own fault harness, and Ask end to end over a real transcript store.
 # The package needs Apple frameworks (CryptoKit, Speech), so the Linux job can't run it, and the Keeper IPA
 # job only archives the app. Synthetic data only.
 on:
@@ -9,7 +11,9 @@ on:
     branches: [main]
     # PendantConversations builds on the model layer, so its sources trigger this job too.
     paths: ['ios/PendantTranscripts/**', 'ios/PendantAssistant/Package.swift', 'ios/PendantAssistant/Sources/PendantModels/**',
-            'ios/PendantAssistant/Sources/PendantModelsTesting/**', '.github/workflows/transcripts-macos.yml']
+            'ios/PendantAssistant/Sources/PendantModelsTesting/**', 'ios/PendantAssistant/Sources/PendantAssistant/**',
+            'ios/PendantAssistant/Sources/PendantAssistantStore/**', 'ios/PendantAssistant/Tests/PendantAssistantStoreTests/**',
+            '.github/workflows/transcripts-macos.yml']
   workflow_dispatch:
 
 permissions:
@@ -57,12 +61,27 @@ jobs:
           df -k "$volume"
           echo "PENDANT_CONVERSATIONS_SMALL_VOLUME=$volume" >> "$GITHUB_ENV"
 
+      # A third one for the Ask history store's full-disk tests (Phase 3b-1).
+      - name: Attach a small volume for the Ask history store
+        run: |
+          image="$RUNNER_TEMP/pendant-ask-volume.dmg"
+          volume="$RUNNER_TEMP/pendant-ask-volume"
+          hdiutil create -size 16m -fs HFS+ -volname PendantAsk "$image"
+          mkdir -p "$volume"
+          hdiutil attach -nobrowse -mountpoint "$volume" "$image"
+          df -k "$volume"
+          echo "PENDANT_ASSISTANT_SMALL_VOLUME=$volume" >> "$GITHUB_ENV"
+
       - name: Test the package (synthetic data only)
         run: swift test
+
+      # The Ask history store builds on Apple platforms only, so the Linux job compiles it empty.
+      - name: Test the Ask history store (synthetic data only)
+        run: swift test --package-path ../PendantAssistant --filter PendantAssistantStoreTests
 
       - name: Detach the small volumes
         if: always()
         run: |
-          for volume in "$RUNNER_TEMP/pendant-small-volume" "$RUNNER_TEMP/pendant-cards-volume"; do
+          for volume in "$RUNNER_TEMP/pendant-small-volume" "$RUNNER_TEMP/pendant-cards-volume" "$RUNNER_TEMP/pendant-ask-volume"; do
             hdiutil detach "$volume" || hdiutil detach -force "$volume" || true
           done

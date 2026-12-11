@@ -41,8 +41,11 @@ private let networkPattern = #"\b(?:NS)?URLSession\w*\b|\bURLRequest\b|\bURLProt
         (try swiftFiles(under: "Sources/PendantModelsTesting"), ["Foundation", "PendantModels"]),
         // Hand-offs and Shortcuts leave through another app; this target has no network code (§2.2).
         (try swiftFiles(under: "Sources/PendantAssistant"), ["Foundation", "PendantModels"]),
+        // Ask's history (phase 3b-1): SQLite and nothing that reaches the network.
+        (try swiftFiles(under: "Sources/PendantAssistantStore"), ["Foundation", "PendantModels", "PendantAssistant", "SQLite3"]),
         (try swiftFiles(under: "Tests"), ["Foundation", "FoundationNetworking", "Security", "Testing", "PendantModels",
-                                          "PendantModelsTesting", "PendantModelsTransport", "PendantAssistant"]),
+                                          "PendantModelsTesting", "PendantModelsTransport", "PendantAssistant",
+                                          "PendantAssistantStore"]),
     ]
     for rule in rules {
         for file in rule.files {
@@ -58,7 +61,7 @@ private let networkPattern = #"\b(?:NS)?URLSession\w*\b|\bURLRequest\b|\bURLProt
 @Test func networkCodeIsOnlyInTransport() throws {
     let forbidden = try NSRegularExpression(pattern: networkPattern)
     for file in try sources(under: "Sources/PendantModels", excluding: "Transport") + swiftFiles(under: "Sources/PendantModelsTesting")
-        + swiftFiles(under: "Sources/PendantAssistant") {
+        + swiftFiles(under: "Sources/PendantAssistant") + swiftFiles(under: "Sources/PendantAssistantStore") {
         let source = try String(contentsOf: file, encoding: .utf8)
         let match = forbidden.firstMatch(in: source, range: NSRange(source.startIndex..., in: source))
         #expect(match == nil, "\(file.lastPathComponent) contains network code")
