@@ -935,6 +935,23 @@ func todoItem(_ id: String, _ state: TodoState, due: String? = nil, day: String 
     let email = TodoCandidate(text: "Email Alice Smith", due: nil, sources: [source])
     #expect(TodoExtraction.merge([call, email]).count == 2)
     #expect(!TodoDedupe.suppresses(decided(call, deleted: true), email))
+
+    // A shorter checked quote can omit an amount, quantity or time.
+    for (spoken, short) in [
+        ("I need to pay Bob 50 dollars tomorrow", "Pay Bob"),
+        ("I need to buy milk, 2 gallons", "Buy milk"),
+        ("I need to call Alice by 5", "Call Alice"),
+        ("I need to email Bob in 2 days", "Email Bob"),
+    ] {
+        let passage = todoPassage(30, spoken)
+        let a = TodoCandidate(text: spoken, due: nil, sources: [passage.source(quote: spoken)])
+        let b = TodoCandidate(text: short, due: nil, sources: [passage.source(quote: short)])
+        #expect(TodoExtraction.merge([a, b]).count == 1, "\(spoken)")
+        for deleted in [false, true] {
+            #expect(TodoDedupe.suppresses(decided(a, deleted: deleted), b), "\(spoken)")
+            #expect(TodoDedupe.suppresses(decided(b, deleted: deleted), a), "\(spoken)")
+        }
+    }
 }
 
 @Test func imprimirHasTheSameActionAcrossForms() {
@@ -996,6 +1013,10 @@ func todoItem(_ id: String, _ state: TodoState, due: String? = nil, day: String 
         ("Logging in to the account", "Logging out of the account"),
         ("I plugged it in", "I plugged it out"),
         ("Checking in", "Checking out"),
+        ("Turn the oven on when you get home", "Turn the oven off when you get home"),
+        ("Turn the porch light on when you get home", "Turn the porch light off when you leave"),
+        ("Check the guests in once they arrive", "Check the guests out once they arrive"),
+        ("Switch the lights on if needed", "Switch the lights off if needed"),
     ] {
         let passage = todoPassage(24, "\(one). \(other).")
         let a = TodoCandidate(text: one, due: nil, sources: [passage.source(quote: one)])
