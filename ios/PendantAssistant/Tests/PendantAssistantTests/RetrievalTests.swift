@@ -26,6 +26,8 @@ private final class MemoryIndex: PassageIndexReading, @unchecked Sendable {
     var complete = true
     let zone: TimeZone
     private(set) var mentionReads = 0
+    /// The date scope of each mention read, in order.
+    private(set) var mentionDays: [ClosedRange<String>?] = []
 
     init(zone: TimeZone = utc) { self.zone = zone }
 
@@ -58,6 +60,14 @@ private final class MemoryIndex: PassageIndexReading, @unchecked Sendable {
         }
     }
 
+    /// Deletes a recording's passages, as a save that drops them would.
+    func remove(_ id: String) {
+        lock.withLock {
+            rows.removeAll { $0.recordingID == id }
+            saved[id] = nil
+        }
+    }
+
     func timeZone() async -> TimeZone { zone }
 
     func passages(matchingAny terms: [String], days: ClosedRange<String>?, offset: Int,
@@ -74,7 +84,10 @@ private final class MemoryIndex: PassageIndexReading, @unchecked Sendable {
     /// One passage holding the name's words in order, or a passage ending with its first words and the
     /// next starting with the rest.
     func mentions(of name: String, days: ClosedRange<String>?, limit: Int) async throws -> IndexedMentionRead {
-        lock.withLock { mentionReads += 1 }
+        lock.withLock {
+            mentionReads += 1
+            mentionDays.append(days)
+        }
         let wanted = QueryTerms.words(name)
         let all = lock.withLock { rows }
         var found: [IndexedMention] = []
@@ -675,6 +688,110 @@ private func callArguments(of name: String, in code: String) -> [String] {
     let mentionsOnly = try await retriever(index).retrieve(RetrievalRequest(question: "what about", scope: scope,
                                                                             person: "Maria Lopez"))
     #expect(mentionsOnly.excerpts.isEmpty)
+}
+
+// MARK: Review round 2 (PR #53)
+
+/// G1: with `limit` reached, matches left unread, and the kept match marked Private before the final
+/// check, the result neither says nothing matched nor claims to be complete.
+@Test func aMatchMarkedPrivateAtTheRecheckWithMoreUnreadIsNotNothing() async throws {
+    let index = MemoryIndex()
+    index.add(rid(1), day: "2026-11-29", ["Synthetic onyx one."])
+    index.add(rid(2), day: "2026-11-28", ["Synthetic onyx two."])
+    let marks = MarkAfterFirstCheck(id: rid(1))
+    let result = try await PassageRetriever(index: index, marks: marks, now: { noon("2026-11-30") })
+        .retrieve(RetrievalRequest(question: "onyx", limit: 1, contextRadius: 0))
+    #expect(result.excerpts.isEmpty && result.privateMatchesLeftOut)
+    #expect(!result.nothingMatched)
+    #expect(!result.allMatchesPrivate)
+    #expect(!result.indexComplete)
+}
+
+/// G3: a save between two pages that shifts the order (here one recording's passages removed) makes
+/// OFFSET skip a match. The result may not then claim every match was Private, nor be complete.
+@Test func aChangeBetweenPagesIsNotAClaimOfAllPrivate() async throws {
+    let index = ShiftingIndex()
+    var hidden: Set<String> = []
+    for page in 1...UInt32(PassageRetriever.candidateLimit) {
+        index.base.add(rid(page), day: "2026-11-29", ["Synthetic topaz garnet secret."])
+        hidden.insert(rid(page))
+    }
+    index.base.add(rid(9_000), day: "2026-11-28", ["Synthetic topaz notes."])
+    let result = try await PassageRetriever(index: index, marks: PrivateIDs(ids: hidden), now: { noon("2026-11-30") })
+        .retrieve(RetrievalRequest(question: "topaz garnet", contextRadius: 0))
+    #expect(!result.allMatchesPrivate)
+    #expect(!result.indexComplete)
+}
+
+/// F-a: no page reads past `maximumScanned`; the search then stops as not complete.
+@Test func pagesNeverReadPastTheScanCap() async throws {
+    let index = EndlessIndex()
+    let result = try await PassageRetriever(index: index, marks: EveryRecordingPrivate(), now: { noon("2026-11-30") })
+        .retrieve(RetrievalRequest(question: "slate", contextRadius: 0))
+    let reads = index.reads
+    #expect(reads.allSatisfy { $0.offset + $0.limit <= PassageRetriever.maximumScanned }, "\(reads)")
+    #expect(reads.map { $0.offset + $0.limit }.max() == PassageRetriever.maximumScanned)
+    #expect(!result.indexComplete && !result.allMatchesPrivate)
+}
+
+/// F-c: with no question words, the mentions themselves are the matches, so they are read in the date
+/// scope; with question words they are read on every day (r4882815995).
+@Test func aMentionsOnlyQuestionReadsMentionsInTheScope() async throws {
+    let index = MemoryIndex()
+    index.add(rid(5), day: "2026-11-29", ["Maria Lopez said the synthetic budget is final."])
+    let scope = DateScope.custom(from: "2026-11-29", through: "2026-11-29")
+    _ = try await retriever(index).retrieve(RetrievalRequest(question: "what about", scope: scope, person: "Maria Lopez"))
+    _ = try await retriever(index).retrieve(RetrievalRequest(question: "budget", scope: scope, person: "Maria Lopez"))
+    #expect(index.mentionDays == ["2026-11-29"..."2026-11-29", nil])
+}
+
+/// Removes one Private recording's passages before the second page is read.
+private final class ShiftingIndex: PassageIndexReading, @unchecked Sendable {
+    let base = MemoryIndex()
+    private let lock = NSLock()
+    private var pages = 0
+    func timeZone() async -> TimeZone { utc }
+    func passages(matchingAny terms: [String], days: ClosedRange<String>?, offset: Int,
+                  limit: Int) async throws -> IndexedPassageRead {
+        let page = lock.withLock { () -> Int in pages += 1; return pages }
+        if page == 2 { base.remove(rid(1)) }
+        return try await base.passages(matchingAny: terms, days: days, offset: offset, limit: limit)
+    }
+    func mentions(of name: String, days: ClosedRange<String>?, limit: Int) async throws -> IndexedMentionRead {
+        try await base.mentions(of: name, days: days, limit: limit)
+    }
+    func passages(ofRecording id: String, ordinals: ClosedRange<Int>) async throws -> IndexedPassageRead {
+        try await base.passages(ofRecording: id, ordinals: ordinals)
+    }
+    func versions(of recordingIDs: Set<String>) async -> [String: String] { await base.versions(of: recordingIDs) }
+}
+
+/// Answers every page in full with new passages, and records what was asked.
+private final class EndlessIndex: PassageIndexReading, @unchecked Sendable {
+    private let lock = NSLock()
+    private var asked: [(offset: Int, limit: Int)] = []
+    var reads: [(offset: Int, limit: Int)] { lock.withLock { asked } }
+    func timeZone() async -> TimeZone { utc }
+    func passages(matchingAny terms: [String], days: ClosedRange<String>?, offset: Int,
+                  limit: Int) async throws -> IndexedPassageRead {
+        lock.withLock { asked.append((offset, limit)) }
+        let passages = (0..<limit).map { item -> IndexedPassage in
+            let id = rid(UInt32(offset + item + 1))
+            return IndexedPassage(recordingID: id, ordinal: 0, startOffset: 0, endOffset: 9, day: "2026-11-29",
+                                  date: noon("2026-11-29"), text: "Synthetic slate.", hash: id, sourceRevision: nil,
+                                  version: "v1")
+        }
+        return IndexedPassageRead(passages: passages, complete: true)
+    }
+    func mentions(of name: String, days: ClosedRange<String>?, limit: Int) async throws -> IndexedMentionRead {
+        IndexedMentionRead(mentions: [], complete: true)
+    }
+    func passages(ofRecording id: String, ordinals: ClosedRange<Int>) async throws -> IndexedPassageRead {
+        IndexedPassageRead(passages: [], complete: true)
+    }
+    func versions(of recordingIDs: Set<String>) async -> [String: String] {
+        Dictionary(uniqueKeysWithValues: recordingIDs.map { ($0, "v1") })
+    }
 }
 
 /// Removes the name from the mention passage when a match's context is first read.

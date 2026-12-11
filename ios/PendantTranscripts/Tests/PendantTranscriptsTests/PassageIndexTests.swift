@@ -234,6 +234,26 @@ private func seedPhaseZeroLibrary(_ library: URL) async throws {
     }
 }
 
+/// Review round 2, F-b: a passage row damaged at rest (an offset that does not read back, or an
+/// infinite span) is left out, and the read says it is not complete rather than looking like the end
+/// of the matches.
+@Test func aDamagedPassageRowMakesTheReadIncomplete() async throws {
+    let library = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: library) }
+    let store = try TranscriptStore(directory: library, timeZone: .gmt)
+    try await store.save(transcript("d", at: "2026-11-12T10:00:00Z", ["Synthetic cobalt one.", "Synthetic cobalt two."]))
+    let before = try await store.passages(matchingAny: ["cobalt"])
+    #expect(before.complete && before.passages.count == 2)
+    let db = try SQLiteDatabase(url: library.appending(path: "transcript-search.sqlite3"), create: false)
+    try db.execute("UPDATE passages SET start_offset = 'damaged' WHERE ordinal = 0")
+    let damaged = try await store.passages(matchingAny: ["cobalt"])
+    #expect(damaged.passages.map(\.ordinal) == [1])
+    #expect(!damaged.complete)
+    try db.execute("UPDATE passage_sources SET span_end = 'inf'")
+    let infinite = try await store.passages(matchingAny: ["cobalt"])
+    #expect(infinite.passages.isEmpty && !infinite.complete)
+}
+
 @Test func spanishAndEnglishMatchWithoutCaseOrAccents() async throws {
     let library = try temporaryDirectory()
     defer { try? FileManager.default.removeItem(at: library) }

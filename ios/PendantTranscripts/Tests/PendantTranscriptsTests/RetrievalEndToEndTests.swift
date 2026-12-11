@@ -233,3 +233,21 @@ private func allText(_ result: RetrievalResult) -> String { String(describing: r
     #expect(only.excerpts.isEmpty && only.allMatchesPrivate)
     for hidden in [page(90), page(91), "is secret", "for the day"] { #expect(!allText(all).contains(hidden) && !allText(only).contains(hidden)) }
 }
+
+// MARK: Review round 2 (PR #53)
+
+/// G2: a saved transcript whose source revision is the empty string (damaged at rest: saving and
+/// decoding accept it) is untrusted by Keeper's own check, so Private. Retrieval must refuse it too:
+/// the index must not read the empty revision back as "no revision", a trusted older transcript.
+@Test func anEmptySourceRevisionIsRefusedLikeKeepersCheck() async throws {
+    let world = try World()
+    defer { world.remove() }
+    let (transcript, _) = onePage(14, on: "2026-11-28", ["The synthetic amber ledger."])
+    try await world.store.save(transcript, sourceRevision: RecordingRevision(start: noonOn("2026-11-28"), duration: 300,
+                                                                             revision: ""), wallClockAt: nil)
+    let keeper = StoredPrivacyMarks(library: world.library, transcripts: StoreSources(store: world.store), archive: world.archive)
+    #expect(await keeper.privateRecordings(among: [page(14)]) == [page(14)])
+    let result = try await world.retriever().retrieve(RetrievalRequest(question: "amber ledger", contextRadius: 0))
+    #expect(result.excerpts.isEmpty && result.allMatchesPrivate)
+    #expect(!allText(result).contains("synthetic amber"))
+}
