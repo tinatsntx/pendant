@@ -59,12 +59,15 @@ public enum ConversationRunOutcome: Sendable, Equatable {
     /// The model could not take some cards now (busy, or its assets not ready). They were stored with
     /// extractive notes meanwhile, under the extractive writer, so a later run with the model writes them.
     case modelBusy
+    /// To-dos only: pulling a day reopened days already pulled in the run (a chunk leaning on a suggestion of
+    /// another day was dropped) more times than one run pulls again; they were left for the next run.
+    case todoDaysReopened
 
     /// Whether the owner should ask for another charging run.
     public var needsAnotherRun: Bool {
         switch self {
         case .finished, .alreadyRunning: false
-        case .stoppedForSync, .deadlineReached, .transcriptsChanged, .privacyUnknown, .privacyChanged, .modelBusy: true
+        case .stoppedForSync, .deadlineReached, .transcriptsChanged, .privacyUnknown, .privacyChanged, .modelBusy, .todoDaysReopened: true
         }
     }
 }

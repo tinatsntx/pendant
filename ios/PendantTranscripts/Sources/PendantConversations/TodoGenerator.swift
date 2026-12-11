@@ -164,19 +164,39 @@ public struct TodoGenerator: Sendable {
         let writer = ref.map(TodoWriterKey.model) ?? TodoWriterKey.extractive
         let days = Set(try await store.daysWithSummaries()).union(try await store.daysNeedingSummary())
         var outcome = ConversationRunOutcome.finished
-        for day in days.sorted(by: >) {
-            try Task.checkCancellation()
-            if now() >= deadline { return .deadlineReached }
-            if await isSyncBatchRunning() { return .stoppedForSync }
-            switch try await pull(day, model: ref, writer: writer, deadline: deadline) {
-            case .written, .unchanged, .skipped: break
-            case .writtenModelBusy: if outcome == .finished { outcome = .modelBusy }
-            case .transcriptsChanged: outcome = .transcriptsChanged
-            case .stopped(let reason): return reason
+        // A chunk may lean on a suggestion of another day (a recording that spans midnight says a thing on both), so
+        // pulling one day can drop a day already pulled in this run (`AssistantStore.dropChunks`, review round 1,
+        // C3). Each pass pulls again every day that ended pulled and has lost its record since; a day still open
+        // after `maximumDayPasses` is left for the next run, which the outcome asks for.
+        var visit = days.sorted(by: >)
+        var pulled: Set<String> = []
+        var passes = 0
+        while !visit.isEmpty {
+            passes += 1
+            for day in visit {
+                try Task.checkCancellation()
+                if now() >= deadline { return .deadlineReached }
+                if await isSyncBatchRunning() { return .stoppedForSync }
+                switch try await pull(day, model: ref, writer: writer, deadline: deadline) {
+                case .written, .unchanged: pulled.insert(day)
+                case .skipped: break
+                case .writtenModelBusy:
+                    pulled.insert(day)
+                    if outcome == .finished { outcome = .modelBusy }
+                case .transcriptsChanged: outcome = .transcriptsChanged
+                case .stopped(let reason): return reason
+                }
             }
+            let recorded = Set(try await todos.todoDays().map(\.day))
+            visit = pulled.subtracting(recorded).sorted(by: >)
+            pulled.subtract(visit)
+            if passes >= Self.maximumDayPasses, !visit.isEmpty { return .todoDaysReopened }
         }
         return outcome
     }
+
+    /// Passes over the days one run makes at most: each after the first pulls again the days the one before reopened.
+    static let maximumDayPasses = 3
 
     /// Whether any day still needs pulling, newest first. It writes and generates nothing: the charging step asks
     /// it when the deadline passed before to-do work could start. Privacy that cannot be judged counts as work.
