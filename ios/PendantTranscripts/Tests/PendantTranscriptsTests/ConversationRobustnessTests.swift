@@ -401,12 +401,12 @@ func requestText(_ request: ModelRequest) -> String { request.messages.map(\.tex
         let a = day == cardsDay1 ? cardsID(60) : cardsID(70)
         let b = day == cardsDay1 ? cardsID(61) : cardsID(71)
         try await world.store.save(cardsTranscript(a, start: first, segments),
-                                   sourceRevision: RecordingRevision(start: first, duration: 3_600, revision: "\(a)-r1"))
+                                   sourceRevision: RecordingRevision(start: first, duration: 3_600, revision: "\(a)-r1"), wallClockAt: nil)
         // The next recording starts when the first ends (or `gap` later); its first words come 160 s in.
         let second = first.addingTimeInterval(3_600 + gap)
         try await world.store.save(cardsTranscript(b, start: second, [(160, 190, "Walnut planning after the split."),
                                                                       (400, 430, "Walnut planning wraps up.")]),
-                                   sourceRevision: RecordingRevision(start: second, duration: 900, revision: "\(b)-r1"))
+                                   sourceRevision: RecordingRevision(start: second, duration: 900, revision: "\(b)-r1"), wallClockAt: nil)
     }
     let joined = try await world.reader().cards(for: cardsDay1).cards
     #expect(joined.count == 1)
