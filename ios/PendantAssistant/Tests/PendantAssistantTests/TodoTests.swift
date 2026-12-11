@@ -1102,6 +1102,10 @@ func todoItem(_ id: String, _ state: TodoState, due: String? = nil, day: String 
     let cases: [(String, String, TodoDue?)] = [
         ("I need to buy apples and water on Friday.", "buy apples", friday),
         ("I need to call Alice and Lee on Friday.", "call Alice", friday),
+        ("Call Alice and Leo about the party on Friday.", "Call Alice", friday),
+        ("Call Alice and Lea about the party on Friday.", "Call Alice", friday),
+        ("Llama a Ana y lee el contrato el viernes.", "Llama a Ana", nil),
+        ("Llama a Ana y lee el contrato el viernes.", "lee el contrato", friday),
         ("I need to call Alice and Bob on Friday.", "call Alice", friday),
         ("Buy apples and water the plants on Friday.", "Buy apples", nil),
         ("Buy apples and water the plants on Friday.", "water the plants", friday),
@@ -1153,6 +1157,8 @@ func todoItem(_ id: String, _ state: TodoState, due: String? = nil, day: String 
         ("Call Alice and the plumber", "I need to call Alice and a plumber"),
         ("Buy milk and bread", "I need to buy milk and a loaf of bread"),
         ("Call Alice and Lee", "I need to call Alice and Lee about the party"),
+        ("Call Alice and Leo", "I need to call Alice and Leo about the party"),
+        ("Call Alice and Lea", "I need to call Alice and Lea about the party"),
         ("Buy batteries and chargers", "I need to buy batteries and phone chargers"),
     ] {
         let passage = todoPassage(31, sentence)
@@ -1167,6 +1173,7 @@ func todoItem(_ id: String, _ state: TodoState, due: String? = nil, day: String 
         #expect(TodoDedupe.actionByForm[word] == nil, "\(word)")
     }
     for action in ["Call Alice and phone Bob", "Buy batteries and phone the plumber",
+                   "Llama a Ana y lee el contrato", "Call Alice and read the contract",
                    "Llamar a Ana y leer el contrato", "Comprar pan y luego ir a casa"] {
         #expect(TodoDedupe.key(action).contains("|"), "\(action)")
     }
