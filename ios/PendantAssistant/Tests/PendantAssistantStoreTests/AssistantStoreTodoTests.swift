@@ -580,4 +580,46 @@ func aLockedFileReadsAsUnavailableAndIsKept(_ code: Int32) async throws {
     await store.setStateReadFailure(nil)
     #expect(try await snapshot(of: store) == before)
 }
+
+/// Clock minutes and elapsed time are not invoice or device identifiers.
+@Test func timesDoNotBecomeIdentifiersInCompoundReminders() {
+    for text in [
+        "I need to turn off the lights at 3:30 pm and turn on the alarm at 5:30 pm",
+        "Check in at 3:15 and check out at 5:00",
+        "I need to call Alice in 15 minutes",
+        "Tengo que llamar a Alice en 2 horas",
+    ] {
+        #expect(!TodoDedupe.key(text).contains("#"), "\(text)")
+    }
+    let key = TodoDedupe.key("Turn off heater 101 at 3:30 and turn on heater 102 at 5:30")
+    #expect(key.contains("#101") && key.contains("#102"))
+    #expect(!key.contains("#30"))
+}
+
+@Test(arguments: ["both", "mixed", "partial", "other"])
+func aCombinedReminderUsesAllDecisionsFromItsPassage(_ mode: String) async throws {
+    let store = AssistantStore(support: try storeTemporaryDirectory(), now: { storeDate(0) })
+    func item(_ text: String, at ordinal: Int = 1) -> TodoCandidate {
+        TodoCandidate(text: text, due: nil, sources: [TodoSeed.source(TodoSeed.recording1, ordinal, text)])
+    }
+    let lights = item("Turn off the lights")
+    let alarm = item("Turn on the alarm", at: mode == "other" ? 8 : 1)
+    let both = item("I need to turn off the lights and turn on the alarm")
+    try await store.storeTodoChunk(TodoSeed.chunk("a", [lights], made: 510), makeID: TodoSeed.ids(["l"]), stillCurrent: { true })
+    try await store.deleteTodo("l", at: storeDate(511))
+    if mode != "partial" {
+        try await store.storeTodoChunk(TodoSeed.chunk("b", [alarm], made: 512), makeID: TodoSeed.ids(["s"]), stillCurrent: { true })
+        if mode != "mixed" { try await store.setTodoState("s", to: .accepted, at: storeDate(513)) }
+    }
+    let fallback = TodoSeed.chunk("c", [both], made: 514)
+    let added = try await store.storeTodoChunk(fallback, makeID: TodoSeed.ids(["combined"]), stillCurrent: { true })
+    #expect(added == (mode == "both" || mode == "mixed" ? 0 : 1))
+    try await store.beginTodoDay(TodoSeed.day, keeping: ["c"], stillCurrent: { true })
+    let remaining = try await store.todoChunks(onDay: TodoSeed.day)
+    #expect((remaining["c"] == nil) == (mode == "mixed"))
+    if mode == "mixed" {
+        #expect(try await store.storeTodoChunk(fallback, makeID: TodoSeed.ids(["new"]), stillCurrent: { true }) == 1)
+    }
+    await store.close()
+}
 #endif
