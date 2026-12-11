@@ -31,6 +31,13 @@ struct KeeperTodos: Sendable {
         return await make(privacy: privacy, transcripts: transcripts)
     }
 
+    /// Whether the store's file exists yet. Phase 4a-2's tab badge reads the to-dos only when it does, so drawing the
+    /// tab bar never creates the file.
+    static func storeExists() -> Bool {
+        guard let privacy = KeeperPrivacy.shared else { return false }
+        return FileManager.default.fileExists(atPath: AssistantStore(support: privacy.library.support).url.path)
+    }
+
     /// The on-device model to-dos are pulled with, or nil when the model list can't be read (the extractive
     /// engine pulls them then).
     static func model(library: AssistantLibrary) -> OnDeviceTodoModel? {
