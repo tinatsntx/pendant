@@ -32,15 +32,18 @@ public struct ConversationRetries {
 ///   failure for one recording in its own queue and goes on, so any error that reaches here is run-level
 ///   (the deadline, another run, a full disk, a locked iPhone's missing permission), and card work would
 ///   only meet it again: it skips without asking for a run.
+/// - When the charging task has expired by the time transcription finished, it does no card work but asks
+///   for another charging run within the retry limit below, as an expiry during card work does: the
+///   transcripts just saved still need their cards.
 /// - It generates nothing once the deadline has passed. If cards are still out of date then
 ///   (`cardsOutOfDate`, `ConversationGenerator.needsWork`), it asks for another charging run within the
 ///   retry limit below, since transcription no longer needs one.
 /// - It does no work and asks for no wake while the transcript store waits for space (#36).
 /// - A step that stores something and still needs more asks for another charging run every time, so a
 ///   large backlog is worked through charge by charge. A step that stores nothing (a failure, an expired
-///   BGProcessingTask, privacy that cannot be judged while locked, the deadline) asks at most `retryLimit`
-///   times in a row; after that it waits for a charging run asked for by something else, and the count
-///   starts again at the next step that stores something or finishes.
+///   BGProcessingTask, privacy that cannot be judged while locked, the deadline, a model that stays busy)
+///   asks at most `retryLimit` times in a row; after that it waits for a charging run asked for by
+///   something else, and the count starts again at the next step that stores something or finishes.
 public enum ConversationChargeRun {
     /// Charging runs asked for in a row by card steps that stored nothing.
     public static let retryLimit = 3
@@ -53,11 +56,14 @@ public enum ConversationChargeRun {
                                cardsOutOfDate: @MainActor () async throws -> Bool,
                                run: @MainActor (ConversationProgress) async throws -> ConversationRunOutcome,
                                request: @MainActor () throws -> Void) async -> ConversationChargeStep {
-        guard transcriptionError == nil, !Task.isCancelled else { return .skipped }
+        guard transcriptionError == nil else { return .skipped }
         guard !(await store.isWaitingForSpace()) else { return .skipped }
         let progress = ConversationProgress()
         let needsMore: Bool
-        if now >= deadline {
+        if Task.isCancelled {
+            // Expired right after transcription: no card work now, but the new transcripts need their cards.
+            needsMore = true
+        } else if now >= deadline {
             // No generation past the deadline. Cards that are still out of date ask for a run, bounded below.
             needsMore = (try? await cardsOutOfDate()) ?? true
         } else {

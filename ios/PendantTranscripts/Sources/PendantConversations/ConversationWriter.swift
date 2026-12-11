@@ -12,6 +12,9 @@ struct WrittenNotes: Sendable, Equatable {
     let engine: ConversationEngine
     let modelID: String?
     let promptVersion: String
+    /// Extractive notes written because the model could not take the card now (busy, or its assets not
+    /// ready). The model is asked again on a later run.
+    var retryLater = false
 }
 
 /// Writes a card's title, summary and topic rows: Apple's on-device model when it is available, and a
@@ -62,13 +65,20 @@ struct PreparedWriter: Sendable {
     /// model-written card is kept while no model is available.
     var key: String {
         if let model { return "\(model.ref)#\(ConversationWriter.promptVersion)" }
-        return "extractive#\(ConversationWriter.extractiveVersion)"
+        return Self.extractiveKey
     }
+
+    /// The extractive writer's key, also stored with notes written while the model was busy.
+    static let extractiveKey = "extractive#\(ConversationWriter.extractiveVersion)"
 
     var hasModel: Bool { model != nil }
 
+    /// The model's notes, or extractive notes when there is no model or its answer cannot be used. An answer
+    /// that came back unusable is final for this writer and these passages. A request that failed before an
+    /// answer for a reason that passes (`isTransient`) gives extractive notes marked `retryLater`.
     func write(_ span: ConversationSpan) async throws -> WrittenNotes {
         precondition(!span.isPrivate, "Private conversations are never written")
+        var retryLater = false
         if let model {
             do {
                 if let notes = try await Self.ask(model.provider, model: model.ref, span: span) {
@@ -79,11 +89,24 @@ struct PreparedWriter: Sendable {
                 throw CancellationError()
             } catch {
                 try Task.checkCancellation()
+                retryLater = Self.isTransient(error)
             }
         }
         try Task.checkCancellation()
         return WrittenNotes(notes: ExtractiveConversationNotes.write(span), engine: .extractive, modelID: nil,
-                            promptVersion: ConversationWriter.extractiveVersion)
+                            promptVersion: ConversationWriter.extractiveVersion, retryLater: retryLater)
+    }
+
+    /// Whether a request that failed may well succeed on a later run: the model busy or rate limited
+    /// (FoundationModels' `rateLimited` and `concurrentRequests`), not ready or its assets unavailable, offline,
+    /// or a server error; and any error a provider does not name. A reply refused or not usable
+    /// (`invalidResponse`), a context too long, or a request refused before sending is final for these passages.
+    static func isTransient(_ error: any Error) -> Bool {
+        guard let error = error as? ModelError else { return true }
+        switch error {
+        case .rateLimited, .unavailable, .offline, .server: return true
+        case .notConfigured, .unauthorized, .overBudget, .contextTooLong, .invalidResponse, .responseTooLarge, .blocked: return false
+        }
     }
 
     // MARK: The model

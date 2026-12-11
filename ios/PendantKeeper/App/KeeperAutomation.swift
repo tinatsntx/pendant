@@ -119,6 +119,22 @@ final class KeeperAutomation {
             return try await withTranscriptionDeadline(deadline) { try await running.run(until: deadline) }
         }, request: requestCharging)
     }
+
+    /// Phase 2a: right after the owner marks a day or a recording Private, removes every conversation card
+    /// drawn from a recording the marks now judge Private, so its text does not wait in `Assistant Cache` for
+    /// the next charging run (`ConversationCache.removeCards(nowPrivateUnder:)`). Best effort, off the main
+    /// actor: a failure is logged without text, and that next run removes the text instead.
+    nonisolated static func removeConversationCardsNowPrivate() {
+        guard let privacy = KeeperPrivacy.shared, let support = try? SyncJournalStore.defaultDirectory() else { return }
+        let marks = privacy.marks
+        Task.detached(priority: .utility) {
+            do {
+                try await ConversationCache(support: support).removeCards(nowPrivateUnder: marks)
+            } catch {
+                AILog.notice(.cards, "conversation cards could not drop Private text", .error(AILog.ErrorKind(error)))
+            }
+        }
+    }
 }
 
 @MainActor

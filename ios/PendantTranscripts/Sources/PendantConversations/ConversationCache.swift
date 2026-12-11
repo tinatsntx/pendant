@@ -212,8 +212,7 @@ public actor ConversationCache {
         let db = try requireOpen()
         try transaction(db, step: "cache.conversation.commit") {
             try db.execute("DELETE FROM days WHERE day = ?", [conversation.day])
-            try db.execute("DELETE FROM topics WHERE conversation_id = ?", [conversation.id])
-            try db.execute("DELETE FROM conversations WHERE id = ?", [conversation.id])
+            try deleteConversation(conversation.id, in: db)
             try insert(conversation, position: position, in: db)
         }
     }
@@ -246,9 +245,51 @@ public actor ConversationCache {
         }
     }
 
-    /// Removes every cached card that draws on a recording the marks now judge Private, as soon as the owner
-    /// marks it. Review round 2 seam: empty until the fix commit.
-    public func removeCards(nowPrivateUnder marks: any PrivacyMarks) async throws {}
+    /// The first step of a day's write (`ConversationGenerator`), in one transaction: removes `ids` (cards of
+    /// conversations that no longer exist, and cards holding text from a recording that is now Private) and
+    /// stores each Private conversation's card, which has no text. The day is no longer whole until
+    /// `replaceDay` finishes it.
+    func storePrivate(_ cards: [(position: Int, conversation: StoredConversation)], removing ids: Set<String>,
+                      on day: String) throws {
+        let db = try requireOpen()
+        try transaction(db, step: "cache.private.commit") {
+            try db.execute("DELETE FROM days WHERE day = ?", [day])
+            for id in ids.union(cards.map { $0.conversation.id }).sorted() { try deleteConversation(id, in: db) }
+            for card in cards { try insert(card.conversation, position: card.position, in: db) }
+        }
+    }
+
+    /// Removes every cached card that draws on a recording the marks now judge Private, with its day's whole
+    /// mark, in one transaction. Keeper calls it as soon as the owner marks a day or a recording Private, so
+    /// text written from it does not wait in the file for the next charge run, which may be a locked one that
+    /// cannot judge the marks. Marks that cannot judge now count every recording as Private, so then every
+    /// card goes: it is a cache, and the next charge run writes the cards again. Nothing is created: without
+    /// a cache file there is nothing to remove.
+    public func removeCards(nowPrivateUnder marks: any PrivacyMarks) async throws {
+        guard let db = try open(create: false) else { return }
+        // Nil recordings: the card's sources do not read back, so nothing vouches for it and it goes.
+        var cards: [(id: String, day: String, recordings: Set<String>?)] = []
+        do {
+            try db.query("SELECT id, day, sources FROM conversations WHERE is_private = 0") { row in
+                let sources = try? JSONDecoder().decode([ConversationSource].self, from: Data(SQLiteDatabase.text(row, 2).utf8))
+                cards.append((SQLiteDatabase.text(row, 0), SQLiteDatabase.text(row, 1), sources.map { Set($0.map(\.recordingID)) }))
+            }
+        } catch let failure as SQLiteFailure {
+            if failure.meansUnreadableIndex { database = nil }
+            throw ConversationCacheError.unavailable(failure.detail)
+        }
+        let recordings = cards.reduce(into: Set<String>()) { $0.formUnion($1.recordings ?? []) }
+        var marked: Set<String> = []
+        if !recordings.isEmpty { marked = await marks.privateRecordings(among: recordings) }
+        let gone = cards.filter { $0.recordings.map { !$0.isDisjoint(with: marked) } ?? true }
+        guard !gone.isEmpty else { return }
+        // The marks were awaited: take the connection again, as it may have been dropped meanwhile.
+        guard let current = try open(create: false) else { return }
+        try transaction(current, step: "cache.purge.commit") {
+            for day in Set(gone.map { $0.day }).sorted() { try current.execute("DELETE FROM days WHERE day = ?", [day]) }
+            for card in gone { try deleteConversation(card.id, in: current) }
+        }
+    }
 
     // MARK: Opening
 
@@ -452,6 +493,11 @@ public actor ConversationCache {
         try db.execute("DELETE FROM topics WHERE conversation_id IN (SELECT id FROM conversations WHERE day = ?)", [day])
         try db.execute("DELETE FROM conversations WHERE day = ?", [day])
         try db.execute("DELETE FROM days WHERE day = ?", [day])
+    }
+
+    private func deleteConversation(_ id: String, in db: SQLiteDatabase) throws {
+        try db.execute("DELETE FROM topics WHERE conversation_id = ?", [id])
+        try db.execute("DELETE FROM conversations WHERE id = ?", [id])
     }
 
     private func insert(_ conversation: StoredConversation, position: Int, in db: SQLiteDatabase) throws {

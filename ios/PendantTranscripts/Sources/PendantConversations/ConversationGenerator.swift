@@ -51,12 +51,15 @@ public enum ConversationRunOutcome: Sendable, Equatable {
     case privacyUnknown
     /// A Private mark changed while a day was being written. That day's unfinished work was dropped.
     case privacyChanged
+    /// The model could not take some cards now (busy, or its assets not ready). They were stored with
+    /// extractive notes meanwhile, under the extractive writer, so a later run with the model writes them.
+    case modelBusy
 
     /// Whether the owner should ask for another charging run.
     public var needsAnotherRun: Bool {
         switch self {
         case .finished, .alreadyRunning: false
-        case .stoppedForSync, .deadlineReached, .transcriptsChanged, .privacyUnknown, .privacyChanged: true
+        case .stoppedForSync, .deadlineReached, .transcriptsChanged, .privacyUnknown, .privacyChanged, .modelBusy: true
         }
     }
 }
@@ -82,6 +85,17 @@ public final class ConversationProgress: @unchecked Sendable {
 /// too busy for one run keeps what each run finished and the next run goes on from there; once the whole day
 /// is written it is stored whole and marked so (`ConversationCache.replaceDay`). Re-transcribing a recording or
 /// a recording that grows changes the fingerprint, so its cards are written again.
+///
+/// A day's first step, before anything goes to the writer, removes every card of conversations that no longer
+/// exist and every card holding text from a recording that is now Private, and stores each Private
+/// conversation's card (which has no text), in one transaction. So a recording marked Private later loses
+/// its cards' text on the next run even when that run stops part way through the day. Keeper also removes
+/// that text as the mark is saved (`ConversationCache.removeCards(nowPrivateUnder:)`).
+///
+/// A model that throws (busy, its assets not ready) is not an answer that could not be used: the card is
+/// stored with extractive notes under the extractive writer, so a later run with the model writes it, and
+/// the run ends `modelBusy`. Such a card is not counted as progress, so the charging step's retry limit
+/// bounds the runs asked for while the model stays busy.
 ///
 /// Before each card is given to the writer, and again right before each commit, it checks that no sync batch
 /// is running (`isSyncBatchRunning`), that the Private marks still give the answer the day was read with, and
@@ -137,6 +151,7 @@ public struct ConversationGenerator: Sendable {
             if await isSyncBatchRunning() { return .stoppedForSync }
             switch try await write(day, with: writer, deadline: deadline) {
             case .written, .unchanged, .skipped: break
+            case .writtenModelBusy: if outcome == .finished { outcome = .modelBusy }
             case .transcriptsChanged: outcome = .transcriptsChanged
             case .stopped(let reason): return reason
             }
@@ -147,17 +162,24 @@ public struct ConversationGenerator: Sendable {
     /// Whether any day's cards are missing or out of date, newest day first, stopping at the first one. It
     /// writes nothing and generates nothing: the charging step asks it when the deadline has passed before
     /// card work could start (`ConversationChargeRun`). Privacy that cannot be judged now counts as out of
-    /// date; a day that cannot be read does not (the run skips it too).
+    /// date; a day that cannot be read does not, whether or not it was ever cached (the run skips it too).
     public func needsWork() async throws -> Bool {
         if await ConversationPrivacy.isUnknown(marks) { return true }
         let days = Set(try await store.daysWithSummaries()).union(try await store.daysNeedingSummary())
-        let whole = try await cache.days()
-        guard whole.isSubset(of: days), days.isSubset(of: whole) else { return true }
+        // A cached day without transcripts any more is removed by the next run.
+        guard try await cache.days().isSubset(of: days) else { return true }
         let writer = await self.writer.prepared()
         for key in days.sorted(by: >) {
             try Task.checkCancellation()
+            let day: ConversationDay
+            do {
+                day = try await ConversationDay.read(key, store: store, marks: marks, rules: rules)
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                continue
+            }
             guard let cached = try await cache.day(key) else { return true }
-            guard let day = try? await ConversationDay.read(key, store: store, marks: marks, rules: rules) else { continue }
             if cached.fingerprint != day.fingerprint || cached.timeZone != day.timeZone
                 || !cached.conversations.allSatisfy({ Self.isReusable($0, by: writer) }) {
                 return true
@@ -167,7 +189,8 @@ public struct ConversationGenerator: Sendable {
     }
 
     private enum DayResult {
-        case written, unchanged, skipped, transcriptsChanged
+        /// `writtenModelBusy`: written whole, with some cards in extractive notes while the model was busy.
+        case written, writtenModelBusy, unchanged, skipped, transcriptsChanged
         case stopped(ConversationRunOutcome)
     }
 
@@ -191,7 +214,7 @@ public struct ConversationGenerator: Sendable {
         let whole = try await cache.day(key)
         let stored: [StoredConversation]
         if let whole { stored = whole.conversations } else { stored = try await cache.conversations(on: key) }
-        let byID = Dictionary(stored.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        var byID = Dictionary(stored.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         if let whole, whole.fingerprint == day.fingerprint, whole.timeZone == day.timeZone,
            whole.conversations.allSatisfy({ Self.isReusable($0, by: writer) }) {
             return .unchanged
@@ -199,15 +222,47 @@ public struct ConversationGenerator: Sendable {
         activity.generating(key)
         defer { activity.generating(nil) }
         let started = now()
+
+        // First, before any card goes to the writer: Private cards in, cards of conversations that no longer
+        // exist and cards with text from a now-Private recording out, in one transaction.
+        var privateCards: [String: StoredConversation] = [:]
+        var newPrivate: [(position: Int, conversation: StoredConversation)] = []
+        for (position, span) in day.spans.enumerated() where span.isPrivate {
+            if let row = byID[span.id], row.isPrivate, row.sourceFingerprint == span.fingerprint {
+                privateCards[span.id] = row
+            } else {
+                let row = Self.row(for: span, notes: nil, writer: "private", generatedAt: started)
+                privateCards[span.id] = row
+                newPrivate.append((position, row))
+            }
+        }
+        let current = Set(day.spans.map(\.id))
+        let stale = Set(stored.filter { row in
+            !current.contains(row.id)
+                || (!row.isPrivate && !Set(row.sources.map(\.recordingID)).isDisjoint(with: day.privateIDs))
+        }.map(\.id))
+        if !newPrivate.isEmpty || !stale.isEmpty {
+            // It only removes text and stores cards without any, so only the Private answer is checked again.
+            switch await day.privacyStillHolds(marks) {
+            case .unchanged: break
+            case .unknown: return .stopped(.privacyUnknown)
+            case .changed: return .stopped(.privacyChanged)
+            }
+            try await cache.storePrivate(newPrivate, removing: stale, on: key)
+            progress.recordCommit()
+            for id in stale { byID[id] = nil }
+        }
+
         var rows: [StoredConversation] = []
+        var modelBusy = false
         for (position, span) in day.spans.enumerated() {
-            if let row = byID[span.id], row.sourceFingerprint == span.fingerprint, row.isPrivate == span.isPrivate,
-               Self.isReusable(row, by: writer) {
+            if let row = privateCards[span.id] {
                 rows.append(row)
                 continue
             }
-            if span.isPrivate {
-                rows.append(Self.row(for: span, notes: nil, writer: "private", generatedAt: started))
+            if let row = byID[span.id], row.sourceFingerprint == span.fingerprint, !row.isPrivate,
+               Self.isReusable(row, by: writer) {
+                rows.append(row)
                 continue
             }
             try Task.checkCancellation()
@@ -215,15 +270,19 @@ public struct ConversationGenerator: Sendable {
             if let stop = await check(day, recordings: nil) { return stop }
             let written = try await writer.write(span)
             try Task.checkCancellation()
-            let row = Self.row(for: span, notes: written, writer: writer.key, generatedAt: started)
+            // Notes written because the model was busy are stored under the extractive writer, so a later run
+            // with the model writes the card; they are not progress (`ConversationChargeRun` bounds the retries).
+            let row = Self.row(for: span, notes: written, writer: written.retryLater ? PreparedWriter.extractiveKey : writer.key,
+                               generatedAt: started)
             if let stop = await check(day, recordings: Set(span.sources.map(\.recordingID))) { return stop }
             try await cache.storeConversation(row, position: position)
-            progress.recordCommit()
+            if written.retryLater { modelBusy = true } else { progress.recordCommit() }
             rows.append(row)
         }
         if let stop = await check(day, recordings: Set(day.versions.keys)) { return stop }
         try await cache.replaceDay(StoredDay(day: key, timeZone: day.timeZone, fingerprint: day.fingerprint,
                                              generatedAt: started, conversations: rows))
+        if modelBusy { return .writtenModelBusy }
         progress.recordCommit()
         return .written
     }

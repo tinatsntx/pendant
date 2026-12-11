@@ -73,10 +73,22 @@ struct ConversationDay: Sendable {
         }
     }
 
-    /// Each recording's own start and end, where its transcript knows the audio it was made from.
+    /// Each recording's own start and end on the wall clock, where its transcript knows the audio it was made
+    /// from. The audio's duration leaves out the gaps between its pages, while passage times include them, so
+    /// the end is the latest of: the start plus the duration plus the gaps known by the last words (how far
+    /// their wall-clock time runs past their audio offset), and the end of every instant the transcript covers.
     static func recordings(in snapshot: TranscriptDaySnapshot) -> [String: DateInterval] {
         snapshot.transcripts.compactMapValues { read in
-            read.transcript.sourceRevision.map { DateInterval(start: $0.start, duration: max(0, $0.duration)) }
+            let transcript = read.transcript
+            guard let source = transcript.sourceRevision else { return nil }
+            let gaps = transcript.segments.reduce(0.0) { gaps, segment in
+                guard let wall = segment.wallClockStart else { return gaps }
+                let drift = wall.timeIntervalSince(transcript.recordingStart.addingTimeInterval(segment.startOffset))
+                return drift.isFinite ? max(gaps, drift) : gaps
+            }
+            let audioEnd = source.start.addingTimeInterval(max(0, source.duration) + gaps)
+            let end = max(audioEnd, transcript.coveredSpan.end)
+            return DateInterval(start: source.start, end: max(source.start, end))
         }
     }
 
