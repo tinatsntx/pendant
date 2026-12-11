@@ -1299,3 +1299,32 @@ final class StagedMarks: PrivacyMarks, @unchecked Sendable {
     #expect(!String(describing: saved).contains("Older lantern"))
     #expect(world.probes.apple.requests.isEmpty)
 }
+
+/// T6 (Mac mutation C3m-b): an earlier answer with a source but nothing recorded about what it drew on from
+/// it (no reading for its only source, or for one of two) is left out of a follow-up, even while that
+/// recording is allowed and unmarked: its text never reaches the model, and the left-out line stands in.
+@Test func anEarlierAnswerWithASourceButNoReadingIsLeftOut() async throws {
+    let world = AskWorld()
+    world.index.add(askID(20), day: "2026-11-29", ["The lease deposit is two months."])
+    let asked = askNoon("2026-11-29")
+    let none = AskChat(id: "none", title: "Lease", created: asked, updated: asked)
+    try await world.store.addQuestion(AskTurn(id: "q1", chatID: "none", position: 0, question: "Lease?", scope: AskScope(), asked: asked),
+                                      newChat: none)
+    try await world.store.saveAnswer(AskAnswer(id: "a1", text: "NO-READING-TEXT", kind: .model, state: .complete,
+                                               sources: [askID(20)], provenance: [:], answered: asked), forTurn: "q1")
+    let partial = AskChat(id: "partial", title: "Lease", created: asked, updated: asked)
+    try await world.store.addQuestion(AskTurn(id: "q2", chatID: "partial", position: 0, question: "Lease again?", scope: AskScope(),
+                                              asked: asked), newChat: partial)
+    try await world.store.saveAnswer(AskAnswer(id: "a2", text: "HALF-READING-TEXT", kind: .model, state: .complete,
+                                               sources: [askID(20), askID(30)],
+                                               provenance: [askID(20): [AskSourceProvenance(revision: "20:20:1", version: "v1", span: nil)]],
+                                               answered: asked), forTurn: "q2")
+    for (chat, secret) in [("none", "NO-READING-TEXT"), ("partial", "HALF-READING-TEXT")] {
+        let engine = try world.engine(apple: [.text(#"Two months [1 "deposit is two months"]."#), .finish])
+        _ = await collect(engine.ask("And the deposit?", chatID: chat))
+        let request = try #require(world.probes.apple.requests.last)
+        #expect(!sentText(request).contains(secret), "\(chat)")
+        #expect(sentText(request).contains(AskPromptText.answerLeftOut), "\(chat)")
+    }
+    #expect(world.probes.apple.requests.count == 2)
+}
