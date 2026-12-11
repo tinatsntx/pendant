@@ -42,7 +42,7 @@ final class TodayCardsSourceGuardTests: XCTestCase {
 
         let today = try todayView
         XCTAssertTrue(today.contains("@State private var passagesExpanded = false"))
-        XCTAssertTrue(today.contains("DisclosureGroup(\"All passages (\(detail.passages.count))\", isExpanded: $passagesExpanded)"))
+        XCTAssertTrue(today.contains(#"DisclosureGroup("All passages (\(detail.passages.count))", isExpanded: $passagesExpanded)"#))
     }
 
     /// B2 and B9b: Today reads cards only in the foreground: on a transcript change, and every 30 seconds while
@@ -63,15 +63,19 @@ final class TodayCardsSourceGuardTests: XCTestCase {
 
     /// B9a: the page's privacy comes from the Linux-tested `TodayCardFeed.privacy`.
     func testTheCardsPrivacyIsDecidedByTheFeed() throws {
-        let page = section(try todayView, from: "private var cardPage: TodayCardFeed.Page? {", to: "\n    }\n")
-        XCTAssertTrue(page.contains("TodayCardFeed.privacy(readable: cards.privacyReadable, judged: cardsPrivacyKnown,\n"))
-        XCTAssertFalse(page.contains("? .current : .changing"))
+        let today = try todayView
+        let page = section(today, from: "private var cardPage: TodayCardFeed.Page? {", to: "\n    }\n")
+        XCTAssertTrue(page.contains("return TodayCardFeed.page(cardSource, privacy: cardPrivacy(cards))"))
+        let privacy = section(today, from: "private func cardPrivacy(_ cards: TodayCards) -> TodayCardFeed.Privacy {", to: "\n    }\n")
+        XCTAssertTrue(privacy.contains("TodayCardFeed.privacy(readable: cards.privacyReadable, judged: cardsPrivacyKnown,\n"))
+        XCTAssertTrue(privacy.contains("readUnder: cardsReadUnder, current: cards.privacyRevision)"))
+        XCTAssertFalse(today.contains("? .current : .changing"))
     }
 
     /// B6: every day page's read shares one privacy-index refresh in flight.
     func testTodaysPrivacyIndexRefreshesAreShared() throws {
         let automation = try read("PendantKeeper/App/KeeperAutomation.swift")
-        XCTAssertTrue(automation.contains("nonisolated static let todayPrivacyRefresh = TodaySharedRun { await KeeperMedia.ensurePrivacyIndex() }"))
+        XCTAssertTrue(automation.contains("nonisolated static let todayPrivacyRefresh = TodayCardsRefresh { await KeeperMedia.ensurePrivacyIndex() }"))
         let loader = section(automation, from: "nonisolated static func todayCards(store: TranscriptStore)", to: "\n    }\n")
         XCTAssertTrue(loader.contains("if await marks.unavailable() != nil { await todayPrivacyRefresh.run() }"))
         XCTAssertFalse(loader.contains("ensurePrivacyIndex"))
@@ -81,8 +85,8 @@ final class TodayCardsSourceGuardTests: XCTestCase {
     /// card's summary and status as its value.
     func testCardRowsHaveStableIDsAndReadTheirNotes() throws {
         let views = try cardViews
-        XCTAssertFalse(views.contains("ForEach(row.topics, id: \.self)"))
-        XCTAssertTrue(views.contains("ForEach(Array(row.topics.enumerated()), id: \.offset) { _, topic in"))
+        XCTAssertFalse(views.contains(#"ForEach(row.topics, id: \.self)"#))
+        XCTAssertTrue(views.contains(#"ForEach(Array(row.topics.enumerated()), id: \.offset) { _, topic in"#))
         XCTAssertTrue(views.contains(".accessibilityValue(TodayCardFeed.accessibilityValue(row))"))
     }
 }
