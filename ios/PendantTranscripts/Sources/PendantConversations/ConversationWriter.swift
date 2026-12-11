@@ -204,7 +204,7 @@ enum ExtractiveConversationNotes {
         the and for are but not you your yours with this that these those there their they them then than
         have has had was were will would can could should into from about what when where which who whom why
         how all any some just also very really okay yeah yes like well got get going gonna want know think
-        been being its it's our ours out over our she her his him here one two too our more most much such
+        been being its it's our ours out over she her his him here one two too more most much such
         que los las una unos unas por para con del pero como más muy esto esta este eso esa ese está están
         son era fue hay sus mis tus nos les lo le se ya sí también porque cuando donde
         """.split(whereSeparator: \.isWhitespace).map(String.init))

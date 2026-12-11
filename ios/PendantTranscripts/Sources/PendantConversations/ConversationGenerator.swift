@@ -77,15 +77,21 @@ public final class ConversationProgress: @unchecked Sendable {
 /// Writes the conversation cards on charge (Phase 2a), after transcription and daily notes.
 ///
 /// For each day with transcripts, newest first, it splits the day into conversations
-/// (`ConversationSegmenter`), keeps every cached card whose source fingerprint still matches, writes the
-/// rest (`ConversationWriter`), and replaces the day's cards in one transaction. Re-transcribing a
-/// recording or a recording that grows changes the fingerprint, so its cards are written again. A day
-/// whose transcripts changed while it was written is left for the next run.
+/// (`ConversationSegmenter`), keeps every cached card whose source fingerprint still matches, and writes the
+/// rest (`ConversationWriter`). Each card is stored as soon as it is written, in its own transaction, so a day
+/// too busy for one run keeps what each run finished and the next run goes on from there; once the whole day
+/// is written it is stored whole and marked so (`ConversationCache.replaceDay`). Re-transcribing a recording or
+/// a recording that grows changes the fingerprint, so its cards are written again.
 ///
-/// It never generates while a sync batch is running: `isSyncBatchRunning` is asked before the run, before
-/// each day and before each conversation the writer is given, and the run stops at the first yes. It stops
-/// at the deadline and on cancellation the same way. A stopped run writes nothing for the day it was on, so
-/// the cache holds whole days only.
+/// Before each card is given to the writer, and again right before each commit, it checks that no sync batch
+/// is running (`isSyncBatchRunning`), that the Private marks still give the answer the day was read with, and
+/// (before each commit) that the transcripts still read as they did. It stops at the first change, at the
+/// deadline and on cancellation; a card it was writing then is not stored, and cards stored earlier stay.
+///
+/// Privacy that cannot be judged now (a locked iPhone with a day marked, or a marks file that cannot be read)
+/// reads every recording as Private. That is not a decision that they are Private, so the run then stops
+/// before it touches the cache (`privacyUnknown`); the read API meanwhile shows every card as Private. A day
+/// that cannot be read is skipped, so older days still get their cards.
 ///
 /// It reads transcripts only through `TranscriptStore`'s read API and writes only `Assistant Cache`.
 public struct ConversationGenerator: Sendable {
@@ -119,6 +125,7 @@ public struct ConversationGenerator: Sendable {
         defer { activity.end() }
         try Task.checkCancellation()
         if await isSyncBatchRunning() { return .stoppedForSync }
+        if await ConversationPrivacy.isUnknown(marks) { return .privacyUnknown }
         try await cache.prepare()
         let writer = await self.writer.prepared()
         let days = Set(try await store.daysWithSummaries()).union(try await store.daysNeedingSummary())
@@ -129,7 +136,7 @@ public struct ConversationGenerator: Sendable {
             if now() >= deadline { return .deadlineReached }
             if await isSyncBatchRunning() { return .stoppedForSync }
             switch try await write(day, with: writer, deadline: deadline) {
-            case .written, .unchanged: break
+            case .written, .unchanged, .skipped: break
             case .transcriptsChanged: outcome = .transcriptsChanged
             case .stopped(let reason): return reason
             }
@@ -138,23 +145,40 @@ public struct ConversationGenerator: Sendable {
     }
 
     private enum DayResult {
-        case written, unchanged, transcriptsChanged
+        case written, unchanged, skipped, transcriptsChanged
         case stopped(ConversationRunOutcome)
     }
 
     private func write(_ key: String, with writer: PreparedWriter, deadline: Date) async throws -> DayResult {
-        let day = try await ConversationDay.read(key, store: store, marks: marks, rules: rules)
-        let cached = try await cache.day(key)
-        let byID = Dictionary((cached?.conversations ?? []).map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-        if let cached, cached.fingerprint == day.fingerprint, cached.timeZone == day.timeZone,
-           cached.conversations.allSatisfy({ Self.isReusable($0, by: writer) }) {
+        let day: ConversationDay
+        do {
+            day = try await ConversationDay.read(key, store: store, marks: marks, rules: rules)
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            // One day that cannot be read now never keeps older days from their cards. It is logged without
+            // text, and the run does not ask to be repeated for it: a later charge run tries it again.
+            AILog.notice(.cards, "conversation day skipped", .error(AILog.ErrorKind(error)))
+            return .skipped
+        }
+        switch await day.privacyStillHolds(marks) {
+        case .unchanged: break
+        case .unknown: return .stopped(.privacyUnknown)
+        case .changed: return .stopped(.privacyChanged)
+        }
+        let whole = try await cache.day(key)
+        let stored: [StoredConversation]
+        if let whole { stored = whole.conversations } else { stored = try await cache.conversations(on: key) }
+        let byID = Dictionary(stored.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        if let whole, whole.fingerprint == day.fingerprint, whole.timeZone == day.timeZone,
+           whole.conversations.allSatisfy({ Self.isReusable($0, by: writer) }) {
             return .unchanged
         }
         activity.generating(key)
         defer { activity.generating(nil) }
         let started = now()
         var rows: [StoredConversation] = []
-        for span in day.spans {
+        for (position, span) in day.spans.enumerated() {
             if let row = byID[span.id], row.sourceFingerprint == span.fingerprint, row.isPrivate == span.isPrivate,
                Self.isReusable(row, by: writer) {
                 rows.append(row)
@@ -166,18 +190,36 @@ public struct ConversationGenerator: Sendable {
             }
             try Task.checkCancellation()
             if now() >= deadline { return .stopped(.deadlineReached) }
-            if await isSyncBatchRunning() { return .stopped(.stoppedForSync) }
+            if let stop = await check(day, recordings: nil) { return stop }
             let written = try await writer.write(span)
             try Task.checkCancellation()
-            rows.append(Self.row(for: span, notes: written, writer: writer.key, generatedAt: started))
+            let row = Self.row(for: span, notes: written, writer: writer.key, generatedAt: started)
+            if let stop = await check(day, recordings: Set(span.sources.map(\.recordingID))) { return stop }
+            try await cache.storeConversation(row, position: position)
+            progress.recordCommit()
+            rows.append(row)
         }
-        // The day must still read as it did: a recording that grew or was re-transcribed meanwhile is
-        // written on the next run, never stored under the old fingerprint.
-        guard await store.versions(of: Set(day.versions.keys)) == day.versions else { return .transcriptsChanged }
+        if let stop = await check(day, recordings: Set(day.versions.keys)) { return stop }
         try await cache.replaceDay(StoredDay(day: key, timeZone: day.timeZone, fingerprint: day.fingerprint,
                                              generatedAt: started, conversations: rows))
         progress.recordCommit()
         return .written
+    }
+
+    /// Whether anything stops the day before a card is written or stored: a sync batch, a Private answer that
+    /// no longer holds, or (with `recordings`, right before a commit) a transcript that no longer reads as it
+    /// did, as when a recording grew or was re-transcribed meanwhile. Nil to go on.
+    private func check(_ day: ConversationDay, recordings: Set<String>?) async -> DayResult? {
+        if await isSyncBatchRunning() { return .stopped(.stoppedForSync) }
+        switch await day.privacyStillHolds(marks) {
+        case .unchanged: break
+        case .unknown: return .stopped(.privacyUnknown)
+        case .changed: return .stopped(.privacyChanged)
+        }
+        if let recordings, await store.versions(of: recordings) != day.versions.filter({ recordings.contains($0.key) }) {
+            return .transcriptsChanged
+        }
+        return nil
     }
 
     /// A cached card is kept when it was made by the writer this run would use, when it is Private (it has

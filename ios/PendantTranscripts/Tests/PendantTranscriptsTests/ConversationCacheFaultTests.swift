@@ -86,8 +86,9 @@ func cachedDays(_ support: URL) async throws -> [String: StoredDay] {
     return days
 }
 
-/// After a relaunch: every card shown is either exactly the reference's or not generated yet, and every
-/// cached day is whole: as before the run, or as the reference has it.
+/// After a relaunch: every card shown is either exactly the reference's or not generated yet, every
+/// cached whole day is as before the run or as the reference has it, and every stored card, whole day or
+/// not, is exactly a card from before the run or the reference's (never half stored).
 func expectNoWrongCards(_ support: URL, reference: [String: StoredDay], before: [String: StoredDay], _ label: Comment) async throws {
     let store = try TranscriptStore(directory: support.appending(path: "Transcript Library", directoryHint: .isDirectory),
                                     timeZone: .gmt)
@@ -111,6 +112,12 @@ func expectNoWrongCards(_ support: URL, reference: [String: StoredDay], before: 
     }
     for (day, stored) in try await cachedDays(support) {
         #expect(stored == reference[day] || stored == before[day], "\(label): half-written day \(day)")
+    }
+    for day in [cardsDay1, cardsDay2] {
+        for row in try await cache.conversations(on: day) {
+            let known = (reference[day]?.conversations ?? []) + (before[day]?.conversations ?? [])
+            #expect(known.contains(row), "\(label): half-stored card \(row.id)")
+        }
     }
 }
 
@@ -192,17 +199,19 @@ func everyCacheWriteStepSurvivesAFullDiskAndAKill(_ operation: CacheOperation) a
     for operation in CacheOperation.allCases {
         steps[operation] = try await runCacheFaultCase(operation, target: nil, fault: .fullDisk).steps
     }
-    #expect(steps[.firstBuild] == ["cache.directory.create", "cache.directory.exclude", "cache.create", "cache.schema.commit",
-                                   "cache.day.commit", "cache.day.commit"])
-    #expect(steps[.regenerate] == ["cache.day.commit"])
+    // Each card is stored as it is written, then its day is stored whole: day 2 has one card, day 1 three.
+    let cards = ["cache.conversation.commit", "cache.day.commit",
+                 "cache.conversation.commit", "cache.conversation.commit", "cache.conversation.commit", "cache.day.commit"]
+    #expect(steps[.firstBuild] == ["cache.directory.create", "cache.directory.exclude", "cache.create", "cache.schema.commit"] + cards)
+    #expect(steps[.regenerate] == ["cache.conversation.commit", "cache.day.commit"])
     #expect(steps[.prune] == ["cache.prune.commit"])
-    let reset = ["cache.reset.remove", "cache.create", "cache.schema.commit", "cache.day.commit", "cache.day.commit"]
+    let reset = ["cache.reset.remove", "cache.create", "cache.schema.commit"] + cards
     #expect(steps[.resetDamaged] == reset)
     #expect(steps[.resetNewer] == reset)
 }
 
-/// A kill in the middle of a day's transaction, with its pages already in the file, rolls back on the next
-/// open: the day keeps its old cards.
+/// A kill in the middle of a card's transaction, with its pages already in the file, rolls back on the next
+/// open: the day keeps its old cards, still whole.
 @Test func aHotJournalFromAKilledCacheWriteIsRolledBack() async throws {
     let root = try temporaryDirectory()
     defer { try? FileManager.default.removeItem(at: root) }
@@ -215,7 +224,7 @@ func everyCacheWriteStepSurvivesAFullDiskAndAKill(_ operation: CacheOperation) a
     await cache.setCheckpoint { try plan.check($0) }
     await cache.setSpillsBeforeCommit(true)
     await #expect(throws: SimulatedKill.self) { try await cacheGenerator(support, cache: cache).run(until: .distantFuture) }
-    #expect(plan.firedStep == "cache.day.commit")
+    #expect(plan.firedStep == "cache.conversation.commit")
     let journal = killed.appending(path: "Assistant Cache/conversations.sqlite3-journal")
     #expect(FileManager.default.fileExists(atPath: journal.path), "no journal was left to roll back")
     #expect(try await cachedDays(killed) == before)

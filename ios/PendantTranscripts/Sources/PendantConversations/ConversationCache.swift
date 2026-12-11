@@ -77,7 +77,7 @@ public struct StoredConversation: Equatable, Sendable {
     }
 }
 
-/// One cached day: every conversation, in order, written together.
+/// One whole cached day: every conversation, in order, as the charge run finished it.
 public struct StoredDay: Equatable, Sendable {
     public let day: String
     public let timeZone: String
@@ -107,8 +107,14 @@ public enum ConversationCacheError: Error, Equatable, Sendable {
 ///
 /// Every write survives a full disk or a kill at any step, the same faults the transcript store survives
 /// (issue #37, `ConversationCacheFaultTests`):
-/// - A day's cards are replaced in one SQLite transaction, so a day holds its old cards or its new ones,
-///   never a mix. A kill leaves a hot journal that SQLite rolls back on the next open.
+/// - Each card is stored in one SQLite transaction as soon as it is written (`storeConversation`), so a
+///   busy day keeps what each run finished; a card is never half stored. Once every card of a day is
+///   written, the day is replaced whole in one transaction (`replaceDay`) and marked whole. A kill leaves a
+///   hot journal that SQLite rolls back on the next open.
+/// - Reads of a day run in one read transaction, so a write from another connection between them can never
+///   pair one version's conversations with another's topics.
+/// - Deleted rows are overwritten (`PRAGMA secure_delete`), so the text of a card rewritten after its
+///   recording was marked Private does not stay in the file's free pages.
 /// - The schema and `PRAGMA user_version` are created in one transaction.
 /// - A file of another version, or one that is not a readable database (damaged, truncated, not SQLite),
 ///   is removed and rebuilt: it is a cache. A file that cannot be opened for now is kept.
@@ -117,8 +123,9 @@ public enum ConversationCacheError: Error, Equatable, Sendable {
 public actor ConversationCache {
     public static let folderName = "Assistant Cache"
     public static let fileName = "conversations.sqlite3"
-    /// `PRAGMA user_version`. Any other value drops the file and rebuilds it.
-    public static let schemaVersion = 1
+    /// `PRAGMA user_version`. Any other value drops the file and rebuilds it. 2: cards stored one by one,
+    /// and the recording-gap rule of fingerprint version 2.
+    public static let schemaVersion = 2
 
     public nonisolated let directory: URL
     public nonisolated let url: URL
@@ -141,6 +148,13 @@ public actor ConversationCache {
     func setCheckpoint(_ checkpoint: @escaping @Sendable (String) throws -> Void) { self.checkpoint = checkpoint }
     func setSpillsBeforeCommit(_ spills: Bool) { spillsBeforeCommit = spills }
     func setReadHook(_ hook: @escaping @Sendable (String) -> Void) { readHook = hook }
+    /// Tests only: `PRAGMA secure_delete` on the open connection, or nil when none is open.
+    func secureDeleteSetting() throws -> Int64? {
+        guard let database else { return nil }
+        var value: Int64?
+        try database.query("PRAGMA secure_delete") { value = SQLiteDatabase.int64($0, 0) }
+        return value
+    }
 
     /// Opens the file for a charge run, creating the folder and the file, or rebuilding a file of another
     /// version or one that cannot be read as this cache.
@@ -149,19 +163,36 @@ public actor ConversationCache {
         _ = try open(create: true)
     }
 
-    /// The cached day, or nil when it has none or the file is missing or unreadable. Reading never creates,
-    /// repairs or removes anything.
+    /// The whole cached day, or nil when the day is not whole (never finished, or a run is part way through
+    /// it), or the file is missing or unreadable. Reading never creates, repairs or removes anything.
     public func day(_ day: String) throws -> StoredDay? {
         guard let db = try open(create: false) else { return nil }
         do {
-            return try read(day, from: db)
+            return try reading(db) { () -> StoredDay? in
+                guard let header = try readHeader(day, in: db), let rows = try readRows(day, in: db),
+                      let generated = Self.date(header.generated) else { return nil }
+                return StoredDay(day: day, timeZone: header.zone, fingerprint: header.fingerprint, generatedAt: generated,
+                                 conversations: rows)
+            }
         } catch let failure as SQLiteFailure {
             if failure.meansUnreadableIndex { database = nil }
             return nil
         }
     }
 
-    /// Every day with cached cards.
+    /// Every card stored for `day`, whether or not the day is whole, in order. Empty when there are none or
+    /// the file is missing or unreadable. The read API shows a card only when its fingerprint matches.
+    public func conversations(on day: String) throws -> [StoredConversation] {
+        guard let db = try open(create: false) else { return [] }
+        do {
+            return try reading(db) { () -> [StoredConversation]? in try readRows(day, in: db) } ?? []
+        } catch let failure as SQLiteFailure {
+            if failure.meansUnreadableIndex { database = nil }
+            return []
+        }
+    }
+
+    /// Every whole day with cached cards.
     public func days() throws -> Set<String> {
         guard let db = try open(create: false) else { return [] }
         var days: Set<String> = []
@@ -174,7 +205,19 @@ public actor ConversationCache {
         return days
     }
 
-    /// Replaces a day's cards in one transaction.
+    /// Stores one card in one transaction, replacing the card with its ID. The day is no longer whole until
+    /// `replaceDay` finishes it.
+    public func storeConversation(_ conversation: StoredConversation, position: Int) throws {
+        let db = try requireOpen()
+        try transaction(db, step: "cache.conversation.commit") {
+            try db.execute("DELETE FROM days WHERE day = ?", [conversation.day])
+            try db.execute("DELETE FROM topics WHERE conversation_id = ?", [conversation.id])
+            try db.execute("DELETE FROM conversations WHERE id = ?", [conversation.id])
+            try insert(conversation, position: position, in: db)
+        }
+    }
+
+    /// Replaces a day's cards in one transaction and marks the day whole.
     public func replaceDay(_ stored: StoredDay) throws {
         let db = try requireOpen()
         try transaction(db, step: "cache.day.commit") {
@@ -187,11 +230,12 @@ public actor ConversationCache {
         }
     }
 
-    /// Removes the cards of every day not in `days`, in one transaction. Does nothing when none is stale.
+    /// Removes the cards of every day not in `days`, whole or not, in one transaction. Does nothing when none
+    /// is stale.
     public func removeDays(notIn keep: Set<String>) throws {
         let db = try requireOpen()
         var stale: [String] = []
-        try db.query("SELECT day FROM days ORDER BY day") { row in
+        try db.query("SELECT day FROM days UNION SELECT day FROM conversations ORDER BY day") { row in
             let day = SQLiteDatabase.text(row, 0)
             if !keep.contains(day) { stale.append(day) }
         }
@@ -252,10 +296,13 @@ public actor ConversationCache {
         guard let state = try opened.map({ try check($0) }) else { return nil }
         switch state {
         case .current:
-            database = opened
-            return opened
+            guard let db = opened else { return nil }
+            try configure(db)
+            database = db
+            return db
         case .empty:
             guard create, let db = opened else { return nil }
+            try configure(db)
             try createSchema(db)
             database = db
             return db
@@ -308,9 +355,20 @@ public actor ConversationCache {
         } catch let failure as SQLiteFailure {
             throw ConversationCacheError.unavailable(failure.detail)
         }
+        try configure(db)
         try createSchema(db)
         database = db
         return db
+    }
+
+    /// Every connection kept overwrites what it deletes, so a card's text is gone from the file once its row
+    /// is (a recording marked Private later, a re-transcription).
+    private func configure(_ db: SQLiteDatabase) throws {
+        do {
+            try db.execute("PRAGMA secure_delete = ON")
+        } catch let failure as SQLiteFailure {
+            throw ConversationCacheError.unavailable(failure.detail)
+        }
     }
 
     private func createSchema(_ db: SQLiteDatabase) throws {
@@ -411,15 +469,38 @@ public actor ConversationCache {
 
     // MARK: Reading
 
-    private struct Malformed: Error {}
+    /// Runs `body`'s reads in one read transaction, so they all see the file as of one commit.
+    private func reading<T>(_ db: SQLiteDatabase, _ body: () throws -> T) throws -> T {
+        try db.execute("BEGIN")
+        do {
+            let result = try body()
+            try db.execute("COMMIT")
+            return result
+        } catch {
+            try? db.execute("ROLLBACK")
+            throw error
+        }
+    }
 
-    private func read(_ day: String, from db: SQLiteDatabase) throws -> StoredDay? {
-        var header: (zone: String, fingerprint: String, generated: String)?
+    private struct Header {
+        let zone: String
+        let fingerprint: String
+        let generated: String
+    }
+
+    private func readHeader(_ day: String, in db: SQLiteDatabase) throws -> Header? {
+        var header: Header?
         try db.query("SELECT time_zone, fingerprint, generated_at FROM days WHERE day = ?", [day]) { row in
-            header = (SQLiteDatabase.text(row, 0), SQLiteDatabase.text(row, 1), SQLiteDatabase.text(row, 2))
+            header = Header(zone: SQLiteDatabase.text(row, 0), fingerprint: SQLiteDatabase.text(row, 1),
+                            generated: SQLiteDatabase.text(row, 2))
         }
         readHook("read.days")
-        guard let header else { return nil }
+        return header
+    }
+
+    /// The day's cards in order, or nil when a row does not read back: that counts as no cache for the day,
+    /// so its cards are written again.
+    private func readRows(_ day: String, in db: SQLiteDatabase) throws -> [StoredConversation]? {
         var topics: [String: [ConversationTopic]] = [:]
         var malformed = false
         try db.query("""
@@ -436,7 +517,7 @@ public actor ConversationCache {
         try db.query("""
             SELECT id, start_time, end_time, sources, first_recording, first_offset, source_fingerprint, is_private,
                 title, summary, engine, writer, model_id, prompt_version, generated_at
-            FROM conversations WHERE day = ? ORDER BY position
+            FROM conversations WHERE day = ? ORDER BY position, start_time, id
             """, [day]) { row in
             let text = { (column: Int32) in SQLiteDatabase.text(row, column) }
             guard let start = Self.date(text(1)), let end = Self.date(text(2)), let offset = Double(text(5)),
@@ -458,10 +539,8 @@ public actor ConversationCache {
                 engine: engine, writer: text(11), modelID: model.isEmpty ? nil : model, promptVersion: text(13),
                 generatedAt: generated))
         }
-        // A row that does not read back counts as no cache for the day, so the day is written again.
-        guard !malformed, let generated = Self.date(header.generated) else { return nil }
-        return StoredDay(day: day, timeZone: header.zone, fingerprint: header.fingerprint, generatedAt: generated,
-                         conversations: conversations)
+        readHook("read.conversations")
+        return malformed ? nil : conversations
     }
 
     /// Seconds since the reference date, written so they read back exactly.

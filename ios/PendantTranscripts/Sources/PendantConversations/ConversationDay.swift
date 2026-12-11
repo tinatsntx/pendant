@@ -2,6 +2,20 @@ import Foundation
 import PendantModels
 import PendantTranscripts
 
+/// Whether the Private marks can judge recordings now.
+enum ConversationPrivacy {
+    /// True while the marks cannot judge: the archive index is not current while a day is marked (a locked
+    /// iPhone, `PrivacyMarks.unavailable`), or the marks file cannot be read (damaged, or not readable while
+    /// the iPhone is locked). Every recording then reads as Private. That fails closed for showing a card,
+    /// but it is not a decision that the recordings are Private, so the charge run never rewrites a card
+    /// from it (`ConversationGenerator`).
+    static func isUnknown(_ marks: any PrivacyMarks) async -> Bool {
+        if await marks.unavailable() != nil { return true }
+        if let stored = marks as? StoredPrivacyMarks, (try? stored.library.loadPrivateMarks()) == nil { return true }
+        return false
+    }
+}
+
 /// One day as the cards see it: its passages and conversations, read in one store call, with the Private
 /// check made on the transcripts read in that same call.
 struct ConversationDay: Sendable {
@@ -11,6 +25,10 @@ struct ConversationDay: Sendable {
     let fingerprint: String
     /// The version of every transcript the day was read from, to check nothing changed before writing.
     let versions: [String: String]
+    /// What the Private check was made on, to make it again before each write (`privacyStillHolds`).
+    let recordingIDs: Set<String>
+    let sources: [String: TranscriptSource]
+    let privateIDs: Set<String>
 
     /// Reads the day through `TranscriptStore.daySnapshot`, the read Today and the hand-offs use. It
     /// writes nothing of its own; like every day read, the store first repairs its own projections if an
@@ -19,12 +37,26 @@ struct ConversationDay: Sendable {
                      rules: ConversationRules) async throws -> ConversationDay {
         let snapshot = try await store.daySnapshot(day)
         let passages = passages(in: snapshot)
-        let privateIDs = await privateRecordings(in: snapshot, passages: passages, marks: marks)
-        let spans = ConversationSegmenter.split(passages, day: day, privateRecordings: privateIDs, rules: rules)
+        let ids = Set(passages.map(\.recordingID)).union(snapshot.transcripts.keys)
+        let sources = sources(in: snapshot, among: ids)
+        let privateIDs = await privateRecordings(among: ids, sources: sources, marks: marks)
+        let spans = ConversationSegmenter.split(passages, day: day, privateRecordings: privateIDs,
+                                                recordings: recordings(in: snapshot), rules: rules)
         let zone = snapshot.day.timeZoneIdentifier
         return ConversationDay(day: day, timeZone: zone, spans: spans,
                                fingerprint: ConversationFingerprint.day(day, timeZone: zone, spans: spans),
-                               versions: snapshot.transcripts.mapValues(\.version))
+                               versions: snapshot.transcripts.mapValues(\.version),
+                               recordingIDs: ids, sources: sources, privateIDs: privateIDs)
+    }
+
+    enum PrivacyCheck: Equatable { case unchanged, changed, unknown }
+
+    /// The Private check made again on what the day was read from. Anything but `unchanged` means a card
+    /// written now could follow a Private answer that no longer holds.
+    func privacyStillHolds(_ marks: any PrivacyMarks) async -> PrivacyCheck {
+        if await ConversationPrivacy.isUnknown(marks) { return .unknown }
+        let now = await Self.privateRecordings(among: recordingIDs, sources: sources, marks: marks)
+        return now == privateIDs ? .unchanged : .changed
     }
 
     /// The day's passages with each one's end offset from the transcript it was read from.
@@ -41,17 +73,17 @@ struct ConversationDay: Sendable {
         }
     }
 
-    /// The Private recordings among the day's, by the shared rule (§4.3, `SourceCheck`): an ID Keeper could
-    /// not mark counts as Private, and the marks judge each transcript by the snapshot read with its text
-    /// (`StoredPrivacyMarks.privateRecordings(among:snapshots:)`), failing closed while they cannot judge.
-    static func privateRecordings(in snapshot: TranscriptDaySnapshot, passages: [SpokenPassage],
-                                  marks: any PrivacyMarks) async -> Set<String> {
-        let ids = Set(passages.map(\.recordingID)).union(snapshot.transcripts.keys)
-        let invalid = ids.filter { !PrivateMarkSet.isRecordingID($0) }
-        let valid = ids.subtracting(invalid)
-        guard !valid.isEmpty else { return invalid }
+    /// Each recording's own start and end, where its transcript knows the audio it was made from.
+    static func recordings(in snapshot: TranscriptDaySnapshot) -> [String: DateInterval] {
+        snapshot.transcripts.compactMapValues { read in
+            read.transcript.sourceRevision.map { DateInterval(start: $0.start, duration: max(0, $0.duration)) }
+        }
+    }
+
+    /// Each valid recording's source, from the transcript read with its text.
+    static func sources(in snapshot: TranscriptDaySnapshot, among ids: Set<String>) -> [String: TranscriptSource] {
         var sources: [String: TranscriptSource] = [:]
-        for (id, read) in snapshot.transcripts where valid.contains(id) {
+        for (id, read) in snapshot.transcripts where ids.contains(id) && PrivateMarkSet.isRecordingID(id) {
             let transcript = read.transcript
             if let source = TranscriptSource.checked(recordingID: id, audio: nil, revision: transcript.sourceRevision?.revision,
                                                      span: transcript.coveredSpan, version: read.version,
@@ -59,6 +91,17 @@ struct ConversationDay: Sendable {
                 sources[id] = source
             }
         }
+        return sources
+    }
+
+    /// The Private recordings among the day's, by the shared rule (§4.3, `SourceCheck`): an ID Keeper could
+    /// not mark counts as Private, and the marks judge each transcript by the snapshot read with its text
+    /// (`StoredPrivacyMarks.privateRecordings(among:snapshots:)`), failing closed while they cannot judge.
+    static func privateRecordings(among ids: Set<String>, sources: [String: TranscriptSource],
+                                  marks: any PrivacyMarks) async -> Set<String> {
+        let invalid = ids.filter { !PrivateMarkSet.isRecordingID($0) }
+        let valid = ids.subtracting(invalid)
+        guard !valid.isEmpty else { return invalid }
         return invalid.union(await marks.privateRecordings(among: valid, snapshots: sources))
     }
 }

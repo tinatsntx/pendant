@@ -42,9 +42,10 @@ public struct SpokenPassage: Codable, Equatable, Sendable {
 /// - `silenceGap`: no speech for this long ends a conversation. Ten minutes: a pause to think, look
 ///   something up or refill a cup stays inside one conversation, while a walk to the next meeting or a
 ///   break between calls ends it.
-/// - `recordingGap`: where one recording ends and the next starts, a shorter gap is enough. Two minutes:
-///   a recording split on the Pendant or by Keeper's hour limit continues straight on (no gap), while a
-///   new recording after the device stopped is usually a new conversation.
+/// - `recordingGap`: where one recording ends and the next starts, a shorter gap between the recordings
+///   themselves is enough. Two minutes: a recording split on the Pendant or by Keeper's hour limit continues
+///   straight on (no gap between the recordings, whatever pause the talk had across the split), while a new
+///   recording after the device stopped is usually a new conversation.
 /// - `longestConversation`: a conversation is cut once it has run this long, so one card never covers a
 ///   whole afternoon and the model's input stays bounded. Two hours.
 ///
@@ -126,15 +127,18 @@ public enum ConversationSegmenter {
     /// conversation never crosses midnight in the store's time zone: like the daily note, a talk that runs
     /// past midnight continues on the next day's cards. Blank passages are dropped.
     ///
-    /// A new conversation starts at a passage when, measured from the latest end of every passage so far
-    /// in the current conversation:
-    /// - the silence before it is at least `rules.silenceGap`;
-    /// - it comes from another recording than the passage before it and the gap is at least
-    ///   `rules.recordingGap`;
+    /// A new conversation starts at a passage when:
+    /// - the silence before it, measured from the latest end of every passage so far in the current
+    ///   conversation, is at least `rules.silenceGap`;
+    /// - it comes from another recording than the passage before it, and the gap between the two recordings
+    ///   (the earlier one's end to the later one's start, from `recordings`) is at least `rules.recordingGap`.
+    ///   A recording missing from `recordings` counts as ending with its last words and starting with its
+    ///   first;
     /// - the current conversation has already run `rules.longestConversation`; or
     /// - its recording's privacy differs from the current conversation's, so Private and other passages
     ///   never share a card.
     public static func split(_ passages: [SpokenPassage], day: String, privateRecordings: Set<String>,
+                             recordings: [String: DateInterval] = [:],
                              rules: ConversationRules = .standard) -> [ConversationSpan] {
         let ordered = passages
             .filter { $0.text.contains { !$0.isWhitespace } }
@@ -152,9 +156,14 @@ public enum ConversationSegmenter {
             let isPrivate = privateRecordings.contains(passage.recordingID)
             if let last = current.last {
                 let silence = passage.start.timeIntervalSince(latestEnd)
-                let newRecording = passage.recordingID != last.recordingID
+                var recordingGap: TimeInterval?
+                if passage.recordingID != last.recordingID {
+                    let previousEnd = recordings[last.recordingID]?.end ?? latestEnd
+                    let nextStart = recordings[passage.recordingID]?.start ?? passage.start
+                    recordingGap = nextStart.timeIntervalSince(previousEnd)
+                }
                 if silence >= rules.silenceGap
-                    || (newRecording && silence >= rules.recordingGap)
+                    || (recordingGap.map { $0 >= rules.recordingGap } ?? false)
                     || passage.start.timeIntervalSince(current[0].start) >= rules.longestConversation
                     || isPrivate != currentPrivate {
                     close()
@@ -175,7 +184,8 @@ public enum ConversationSegmenter {
 
 enum ConversationFingerprint {
     private struct SpanInput: Encodable {
-        let version = 1
+        /// 2: the recording-gap rule measures the gap between recordings (review round 1).
+        let version = 2
         let rules: ConversationRules
         let day: String
         let isPrivate: Bool
@@ -183,7 +193,7 @@ enum ConversationFingerprint {
     }
 
     private struct DayInput: Encodable {
-        let version = 1
+        let version = 2
         let day: String
         let timeZone: String
         let spans: [String]

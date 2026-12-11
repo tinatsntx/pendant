@@ -81,7 +81,7 @@ public struct ConversationCardReader: Sendable {
     /// Throws where `TranscriptStore.daySnapshot` throws. A missing or unreadable cache only means no notes.
     public func cards(for day: String) async throws -> DayConversations {
         let read = try await ConversationDay.read(day, store: store, marks: marks, rules: rules)
-        let cached = (try? await cache.day(day))?.conversations ?? []
+        let cached = (try? await cache.conversations(on: day)) ?? []
         let byID = Dictionary(cached.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         let generating = activity.generatingDay == day
         let cards = read.spans.map { span -> ConversationCard in

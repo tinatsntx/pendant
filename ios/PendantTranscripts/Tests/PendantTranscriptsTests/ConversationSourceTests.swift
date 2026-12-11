@@ -71,3 +71,22 @@ let conversationForbidden: [(pattern: String, reason: String)] = [
         #expect(!conversationForbidden.contains { line.range(of: $0.pattern, options: .regularExpression) != nil }, "\(line)")
     }
 }
+
+/// Logs from the cards go through `AILog` only (as in PendantAssistant's `onlyAILogLogs`): a static message
+/// and closed values, so no transcript text, title or summary can reach the system log.
+let conversationLogging = #"\b(?:print|debugPrint|dump|NSLog|os_log)\s*\(|\bLogger\s*\(|\bOSLog\b"#
+
+@Test func conversationCardsLogOnlyThroughAILog() throws {
+    let sources = try conversationSources()
+    try #require(sources.count >= 5)
+    for (name, code) in sources {
+        for (number, line) in code.enumerated() where line.range(of: conversationLogging, options: .regularExpression) != nil {
+            Issue.record("\(name) logs outside AILog: \(line.trimmingCharacters(in: .whitespaces)) (code line \(number + 1))")
+        }
+    }
+    for line in ["NSLog(\"%@\", text)", "print(notes.title)", "os_log(\"x\")", "let log = Logger(subsystem: s, category: c)",
+                 "debugPrint(span)", "dump(row)", "let l = OSLog.default"] {
+        #expect(line.range(of: conversationLogging, options: .regularExpression) != nil, "\(line)")
+    }
+    #expect("AILog.notice(.cards, \"conversation day skipped\", .error(kind))".range(of: conversationLogging, options: .regularExpression) == nil)
+}

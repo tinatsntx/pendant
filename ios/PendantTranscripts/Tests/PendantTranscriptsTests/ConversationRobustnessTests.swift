@@ -107,6 +107,10 @@ func requestText(_ request: ModelRequest) -> String { request.messages.map(\.tex
     // Meanwhile every card fails closed.
     let cards = try await world.reader(marks: marks).cards(for: cardsDay1).cards
     #expect(!cards.isEmpty && cards.allSatisfy { $0.state == .private })
+    // Once the marks can judge again, the run goes on from the cards it kept.
+    try library.unmarkDay("2026-11-15")
+    #expect(try await world.generator(marks: marks).run(until: .distantFuture) == .finished)
+    #expect(try await cachedDays(world.support) == before)
 }
 
 /// Round 1, finding 1: a marks file that cannot be read (damaged, or EPERM while the iPhone is locked) makes
@@ -414,6 +418,27 @@ func requestText(_ request: ModelRequest) -> String { request.messages.map(\.tex
     #expect(try await world.reader().cards(for: cardsDay2).cards.count == 2)
 }
 
+/// Round 1, finding 6d, at the segmenter: with the recordings' own times, the gap between recordings decides;
+/// without them, a recording counts as ending with its last words and starting with its first.
+@Test func theRecordingGapIsMeasuredBetweenRecordings() {
+    let start = cardsDate(cardsDay1, "09:00:00")
+    let one = cardsID(1), two = cardsID(2)
+    let next = start.addingTimeInterval(3_600)
+    // The talk pauses 290 s across the split: over the recording gap, under the silence gap.
+    let passages = [spoken(one, start, 3_440, 30, "Before the split."), spoken(two, next, 160, 30, "After the split.")]
+    let noGap = [one: DateInterval(start: start, duration: 3_600), two: DateInterval(start: next, duration: 900)]
+    #expect(ConversationSegmenter.split(passages, day: cardsDay1, privateRecordings: [], recordings: noGap).count == 1)
+    let late = next.addingTimeInterval(180)
+    let gapped = [spoken(one, start, 3_440, 30, "Before the split."), spoken(two, late, 160, 30, "After the split.")]
+    let withGap = [one: DateInterval(start: start, duration: 3_600), two: DateInterval(start: late, duration: 900)]
+    #expect(ConversationSegmenter.split(gapped, day: cardsDay1, privateRecordings: [], recordings: withGap).count == 2)
+    // Unknown recording times fall back to the words: 290 s between them is a new conversation.
+    #expect(ConversationSegmenter.split(passages, day: cardsDay1, privateRecordings: []).count == 2)
+    // The silence gap still applies across a split with no gap.
+    let quiet = [spoken(one, start, 2_900, 30, "Long before the split."), spoken(two, next, 160, 30, "After the split.")]
+    #expect(ConversationSegmenter.split(quiet, day: cardsDay1, privateRecordings: [], recordings: noGap).count == 2)
+}
+
 /// Round 1, finding 6c: a day whose cards are removed leaves none of their text in the file's free pages.
 /// Nothing is written over the freed space here, so only `PRAGMA secure_delete` clears it.
 @Test func aRemovedDayLeavesNoTextInTheFile() async throws {
@@ -430,4 +455,18 @@ func requestText(_ request: ModelRequest) -> String { request.messages.map(\.tex
     for word in words {
         #expect(after.range(of: Data(word.utf8)) == nil, "\(word) left in the file")
     }
+}
+
+/// Round 1, finding 6c: the byte checks above pass on macOS whether or not the cache asks for it (the system
+/// SQLite there already overwrites deleted rows), so this checks the cache's own connection turns it on and
+/// keeps it on after a rebuild, whatever the platform's default.
+@Test func theCacheOverwritesWhatItDeletes() async throws {
+    let world = try makeCardsWorld()
+    defer { try? FileManager.default.removeItem(at: world.root) }
+    try await world.cache.prepare()
+    #expect(try await world.cache.secureDeleteSetting() == 1)
+    try Data(repeating: 0x5a, count: 4_096).write(to: world.cache.url)
+    let cache = ConversationCache(support: world.support)
+    try await cache.prepare()
+    #expect(try await cache.secureDeleteSetting() == 1)
 }
