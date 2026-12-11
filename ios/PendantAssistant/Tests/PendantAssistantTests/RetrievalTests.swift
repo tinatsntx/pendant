@@ -428,15 +428,215 @@ private struct StillChecking: PrivacyMarks {
 private let packageRoot = URL(fileURLWithPath: #filePath)
     .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
 
+/// Swift source with comments removed: `//` to the end of the line and `/* */` blocks, outside string
+/// literals (multi-line literals included).
+private func strippingComments(_ source: String) -> String {
+    let characters = Array(source)
+    var out = ""
+    var index = 0
+    var inString = false
+    while index < characters.count {
+        let character = characters[index]
+        let next: Character? = index + 1 < characters.count ? characters[index + 1] : nil
+        if inString {
+            out.append(character)
+            if character == "\\", let next {
+                out.append(next)
+                index += 2
+                continue
+            }
+            if character == "\"" { inString = false }
+            index += 1
+        } else if character == "\"" {
+            inString = true
+            out.append(character)
+            index += 1
+        } else if character == "/", next == "/" {
+            while index < characters.count, characters[index] != "\n" { index += 1 }
+        } else if character == "/", next == "*" {
+            index += 2
+            while index < characters.count, !(characters[index] == "*" && index + 1 < characters.count && characters[index + 1] == "/") {
+                index += 1
+            }
+            index += 2
+            out.append(" ")
+        } else {
+            out.append(character)
+            index += 1
+        }
+    }
+    return out
+}
+
+/// The argument text of every call to `name(` in `code`, up to its closing parenthesis.
+private func callArguments(of name: String, in code: String) -> [String] {
+    var result: [String] = []
+    var rest = code[...]
+    while let range = rest.range(of: name + "(") {
+        var depth = 1
+        var cursor = range.upperBound
+        while cursor < rest.endIndex, depth > 0 {
+            if rest[cursor] == "(" { depth += 1 }
+            if rest[cursor] == ")" { depth -= 1 }
+            cursor = rest.index(after: cursor)
+        }
+        result.append(String(rest[range.upperBound..<rest.index(before: cursor)]))
+        rest = rest[cursor...]
+    }
+    return result
+}
+
+@Test func theSourceScanHelpersSeeThroughComments() {
+    let sample = """
+        let a = "keep // this" // drop SourceCheck.filter(
+        /* SourceCheck.filter(x) */ SourceCheck.filter(items.map { f($0) }, marks: marks, snapshots: s)
+        """
+    let code = strippingComments(sample)
+    #expect(code.contains("keep // this"))
+    #expect(callArguments(of: "SourceCheck.filter", in: code) == ["items.map { f($0) }, marks: marks, snapshots: s"])
+}
+
 /// §7 row 3a: retrieval filters through the 2b shared source check, not a check of its own. Its source
-/// asks the marks nothing directly and calls `SourceCheck.filter`, and it holds no network code.
+/// asks the marks nothing directly and calls `SourceCheck.filter` twice, each time with the snapshots
+/// of the passages actually read (review round 1, F1), and it holds no network code. Comments are not
+/// code: neither a commented-out call nor a forbidden word in a comment counts.
 @Test func retrievalUsesTheSharedSourceCheckOnly() throws {
     let source = try String(contentsOf: packageRoot.appending(path: "Sources/PendantAssistant/Retrieval.swift"), encoding: .utf8)
-    let code = source.components(separatedBy: .newlines).filter { !$0.trimmingCharacters(in: .whitespaces).hasPrefix("//") }
-        .joined(separator: "\n")
-    #expect(code.components(separatedBy: "SourceCheck.filter(").count - 1 == 2)
+    let code = strippingComments(source)
+    let calls = callArguments(of: "SourceCheck.filter", in: code)
+    #expect(calls.count == 2)
+    for call in calls { #expect(call.contains("snapshots:"), "SourceCheck.filter without snapshots: \(call)") }
     for forbidden in ["privateRecordings(", "loadPrivateMarks", "PrivateMarkSet.isRecordingID", "covers(", "URLSession",
                       "URLRequest", "http"] {
         #expect(!code.contains(forbidden), "Retrieval.swift uses \(forbidden)")
+    }
+}
+
+// MARK: Review round 1 (PR #53)
+
+/// F3: more than one page of Private matches ranked above the one match that may be returned does not
+/// hide it, and the result does not claim every match was Private.
+@Test func manyPrivateMatchesAboveAGoodOneDoNotHideIt() async throws {
+    let index = MemoryIndex()
+    var hidden: Set<String> = []
+    for page in 1...UInt32(PassageRetriever.candidateLimit + 1) {
+        index.add(rid(page), day: "2026-11-29", ["Synthetic topaz garnet secret."])
+        hidden.insert(rid(page))
+    }
+    index.add(rid(9_000), day: "2026-11-28", ["Synthetic topaz notes."])
+    let result = try await retriever(index, marks: PrivateIDs(ids: hidden))
+        .retrieve(RetrievalRequest(question: "topaz garnet", contextRadius: 0))
+    #expect(result.passages.map(\.recordingID) == [rid(9_000)])
+    #expect(result.privateMatchesLeftOut && !result.allMatchesPrivate)
+}
+
+/// F3: more than one page of matches far from the person's name ranked above one near it.
+@Test func manyMatchesFarFromTheNameDoNotHideANearOne() async throws {
+    let index = MemoryIndex()
+    for page in 1...UInt32(PassageRetriever.candidateLimit + 1) {
+        index.add(rid(page), day: "2026-11-29", ["Synthetic budget plan words."])
+    }
+    index.add(rid(9_000), day: "2026-11-28", ["Maria Lopez arrived.", "The synthetic budget was short."])
+    let result = try await retriever(index).retrieve(RetrievalRequest(question: "budget plan", person: "Maria Lopez",
+                                                                      contextRadius: 0))
+    #expect(result.passages.map { "\($0.recordingID)/\($0.ordinal)" } == ["\(rid(9_000))/1"])
+}
+
+/// F3: a limit above one page of candidates is honoured.
+@Test func aLimitAboveOnePageIsHonoured() async throws {
+    let index = MemoryIndex()
+    for page in 1...UInt32(PassageRetriever.candidateLimit + 100) {
+        index.add(rid(page), day: "2026-11-29", ["Synthetic opal words."])
+    }
+    let result = try await retriever(index).retrieve(RetrievalRequest(question: "opal",
+                                                                      limit: PassageRetriever.candidateLimit + 100,
+                                                                      contextRadius: 0))
+    #expect(result.passages.count == PassageRetriever.candidateLimit + 100)
+}
+
+/// F5: a match kept for being near the person's name is dropped when, by the time its context is read,
+/// the name is no longer there (the recording was re-transcribed meanwhile).
+@Test func aMatchWhoseMentionChangedMeanwhileIsDropped() async throws {
+    let index = MentionRemovingIndex()
+    index.base.add(rid(3), day: "2026-11-29", ["Then Maria Lopez joined.", "Filler.", "The synthetic budget was short."])
+    let result = try await PassageRetriever(index: index, marks: PrivateIDs(ids: []), now: { noon("2026-11-30") })
+        .retrieve(RetrievalRequest(question: "budget", person: "Maria Lopez", contextRadius: 0))
+    #expect(result.excerpts.isEmpty)
+}
+
+/// F8 (a): a match whose day moved out of the date scope by the time its context is read adds no empty
+/// excerpt.
+@Test func aMatchWhoseDayMovedOutOfScopeAddsNoEmptyExcerpt() async throws {
+    let index = DayMovingIndex()
+    index.base.add(rid(4), day: "2026-11-29", ["The synthetic invoice is due."])
+    let result = try await PassageRetriever(index: index, marks: PrivateIDs(ids: []), now: { noon("2026-11-30") })
+        .retrieve(RetrievalRequest(question: "invoice", scope: .custom(from: "2026-11-29", through: "2026-11-29")))
+    #expect(result.excerpts.isEmpty)
+    #expect(result.excerpts.allSatisfy { !$0.passages.isEmpty })
+}
+
+/// F6: a follow-up ranks its own words first and fills the rest from earlier questions, so an earlier
+/// topic cannot crowd it out.
+@Test func aFollowUpRanksItsOwnWordsFirst() async throws {
+    let index = MemoryIndex()
+    index.add(rid(1), day: "2026-11-29", ["Maria said the synthetic lease renewal is fine."])
+    index.add(rid(2), day: "2026-11-28", ["The synthetic deposit is due."])
+    let request = RetrievalRequest(question: "And the deposit?", previousQuestions: ["What did Maria say about the lease?"],
+                                   limit: 1, contextRadius: 0)
+    let result = try await retriever(index).retrieve(request)
+    #expect(result.passages.map(\.recordingID) == [rid(2)])
+    var two = request
+    two.limit = 2
+    #expect(try await retriever(index).retrieve(two).passages.map(\.recordingID) == [rid(2), rid(1)])
+}
+
+/// F6: only the last two earlier questions add words.
+@Test func onlyTheLastTwoEarlierQuestionsCount() {
+    let terms = QueryTerms.terms(question: "And the deposit?", previous: ["Tell me about the garden.", "When is the dentist?",
+                                                                          "What did Maria say about the lease?"])
+    #expect(terms == ["deposit", "maria", "lease", "dentist"])
+}
+
+/// F7: stop words follow the question's language, so English content words that are Spanish stop words
+/// (and the other way round) are kept.
+@Test func stopWordsFollowTheQuestionsLanguage() {
+    #expect(QueryTerms.terms(question: "What did my son say about the era when we won?") == ["son", "era", "won"])
+    #expect(QueryTerms.terms(question: "Will the dice game be on the todo list?") == ["will", "dice", "game", "todo", "list"])
+    #expect(QueryTerms.terms(question: "¿Qué dice todo el equipo sobre el contrato?") == ["equipo", "contrato"])
+}
+
+/// Removes the name from the mention passage when a match's context is first read.
+private final class MentionRemovingIndex: PassageIndexReading, @unchecked Sendable {
+    let base = MemoryIndex()
+    private let lock = NSLock()
+    private var changed = false
+    func timeZone() async -> TimeZone { utc }
+    func passages(matchingAny terms: [String], days: ClosedRange<String>?, limit: Int) async throws -> IndexedPassageRead {
+        try await base.passages(matchingAny: terms, days: days, limit: limit)
+    }
+    func passages(mentioning phrase: String, days: ClosedRange<String>?, limit: Int) async throws -> IndexedPassageRead {
+        try await base.passages(mentioning: phrase, days: days, limit: limit)
+    }
+    func passages(ofRecording id: String, ordinals: ClosedRange<Int>) async throws -> IndexedPassageRead {
+        let first = lock.withLock { () -> Bool in defer { changed = true }; return !changed }
+        if first { base.replace(id, ordinal: 0, text: "Then someone joined.") }
+        return try await base.passages(ofRecording: id, ordinals: ordinals)
+    }
+}
+
+/// Reads every passage's context with its day moved to Nov 1, words and offsets unchanged.
+private final class DayMovingIndex: PassageIndexReading, @unchecked Sendable {
+    let base = MemoryIndex()
+    func timeZone() async -> TimeZone { utc }
+    func passages(matchingAny terms: [String], days: ClosedRange<String>?, limit: Int) async throws -> IndexedPassageRead {
+        try await base.passages(matchingAny: terms, days: days, limit: limit)
+    }
+    func passages(mentioning phrase: String, days: ClosedRange<String>?, limit: Int) async throws -> IndexedPassageRead {
+        try await base.passages(mentioning: phrase, days: days, limit: limit)
+    }
+    func passages(ofRecording id: String, ordinals: ClosedRange<Int>) async throws -> IndexedPassageRead {
+        var read = try await base.passages(ofRecording: id, ordinals: ordinals)
+        read.passages = read.passages.map { var moved = $0; moved.day = "2026-11-01"; return moved }
+        return read
     }
 }

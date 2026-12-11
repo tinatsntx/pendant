@@ -106,6 +106,29 @@ private func seedPhaseZeroLibrary(_ library: URL) async throws {
     try await expectPassagesMatchJSON(library, in: store, requireComplete: true, exact: true, "after the deferred upgrade")
 }
 
+/// Review F2: a save into a pre-3a index adds the passage tables, nearly empty. That must not make the
+/// next rebuild's room check ask for only the old index's size: with room for 1.5 times it plus the
+/// reserve, the rebuild is still refused before it writes anything, and charging does not wait.
+@Test func aFallbackSaveKeepsTheUpgradeRoomCheck() async throws {
+    let library = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: library) }
+    try await seedPhaseZeroLibrary(library)
+    let store = try TranscriptStore(directory: library, timeZone: .gmt)
+    let space = await stubbedSpace(store, 1_024)
+    #expect(try await isFound("amber lantern", in: store))
+    try await store.save(faultWords("delta", "Dusky meadow synthetic words.", at: faultDate("2026-12-04T12:00:00Z")))
+    #expect(try TranscriptIndex(url: library.appending(path: "transcript-search.sqlite3"), create: false).hasPassageTables(),
+            "the fallback save did not add the passage tables")
+    space.value = try indexSize(library) * 3 / 2 + TranscriptStore.rebuildReserve
+    let steps = FaultPlan(target: nil, fault: .fullDisk, library: library, killedCopy: library.appending(path: "unused"))
+    await store.setCheckpoint { try steps.check($0) }
+    await #expect(throws: CocoaError.self) { try await store.rebuild() }
+    #expect(!steps.steps.contains("rebuild.staging.write"), "the rebuild started: \(steps.steps)")
+    #expect(await !store.isWaitingForSpace())
+    #expect(!FileManager.default.fileExists(atPath: library.appending(path: "transcript-search.sqlite3.rebuild").path))
+    #expect(try await isFound("ghostly orchard", in: store))
+}
+
 // MARK: Passage rows follow the JSON
 
 /// Re-transcription and a recording that grew replace the recording's passages: offsets, days and words

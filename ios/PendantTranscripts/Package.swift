@@ -32,6 +32,8 @@ let package = Package(
             "PendantTranscripts", "PendantTranscriptsUI", "PendantConversations",
             .product(name: "PendantModels", package: "PendantAssistant"),
             .product(name: "PendantModelsTesting", package: "PendantAssistant"),
+            // Phase 3a: retrieval run end to end over a real store and FTS5 index.
+            .product(name: "PendantAssistant", package: "PendantAssistant"),
         ], swiftSettings: speechAssetSettings),
     ]
 )

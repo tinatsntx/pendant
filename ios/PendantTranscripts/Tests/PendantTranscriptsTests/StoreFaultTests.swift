@@ -340,18 +340,17 @@ func expectOnlyStoreFiles(in library: URL, _ label: Comment) throws {
 /// no other recording has any, so words carried over stay in phrase search only. With
 /// `requireComplete`, the index must be complete.
 func expectPassagesMatchJSON(_ library: URL, in store: TranscriptStore, requireComplete: Bool, exact: Bool = false,
-                             _ label: Comment) async throws {
+                             before: [String: Transcript] = [:], _ label: Comment) async throws {
     let probe = try await store.passages(ofRecording: "", ordinals: 0...0)
     if requireComplete { #expect(probe.complete, "\(label): the passage index is not complete") }
+    // Complete exactly when the projections are current (review F8 b).
+    let stamp = (try? Data(contentsOf: library.appending(path: ".transcript-projections"))).map { String(decoding: $0, as: UTF8.self) }
+    #expect(probe.complete == (stamp == "5 GMT"), "\(label): complete \(probe.complete) with stamp \(stamp ?? "none")")
+    let now = decodableTranscripts(library)
+    try await expectPassagesAgreeWithTheWords(library, in: store, now: now, before: before, label)
     guard probe.complete else { return }
     var expected: [String: [PassageRow]] = [:]
-    let files = (try? FileManager.default.contentsOfDirectory(at: library.appending(path: "recordings"),
-                                                              includingPropertiesForKeys: nil)) ?? []
-    for url in files where url.pathExtension == "json" {
-        guard let data = try? Data(contentsOf: url), let transcript = try? TranscriptStore.decode(Transcript.self, from: data),
-              recordFile(library, transcript.recordingID).lastPathComponent == url.lastPathComponent else { continue }
-        expected[transcript.recordingID] = await store.passageRows(in: transcript)
-    }
+    for (id, transcript) in now { expected[id] = await store.passageRows(in: transcript) }
     let withPassages = try await store.passageRecordingIDs()
     let fromJSON = Set(expected.filter { !$0.value.isEmpty }.keys)
     if exact {
@@ -372,12 +371,53 @@ func expectPassagesMatchJSON(_ library: URL, in store: TranscriptStore, requireC
     }
 }
 
+/// Every record that reads and decodes under its own name, by recording ID.
+func decodableTranscripts(_ library: URL) -> [String: Transcript] {
+    var result: [String: Transcript] = [:]
+    let files = (try? FileManager.default.contentsOfDirectory(at: library.appending(path: "recordings"),
+                                                              includingPropertiesForKeys: nil)) ?? []
+    for url in files where url.pathExtension == "json" {
+        guard let data = try? Data(contentsOf: url), let transcript = try? TranscriptStore.decode(Transcript.self, from: data),
+              recordFile(library, transcript.recordingID).lastPathComponent == url.lastPathComponent else { continue }
+        result[transcript.recordingID] = transcript
+    }
+    return result
+}
+
+/// Review F8 (b): whether or not the passage index is complete, each recording's passages are exactly
+/// the passages of its transcript before the operation or after it, never a mix, and say the same words
+/// as the phrase-search index holds for it.
+func expectPassagesAgreeWithTheWords(_ library: URL, in store: TranscriptStore, now: [String: Transcript],
+                                     before: [String: Transcript], _ label: Comment) async throws {
+    let database = library.appending(path: "transcript-search.sqlite3")
+    guard FileManager.default.fileExists(atPath: database.path),
+          try TranscriptIndex(url: database, create: false).hasPassageTables() else { return }
+    var words: [String: String] = [:]
+    try SQLiteDatabase(url: database, create: false).query(
+        "SELECT r.id, f.body FROM recordings r JOIN transcript_fts f ON f.rowid = r.rowid") {
+        words[SQLiteDatabase.text($0, 0)] = SQLiteDatabase.text($0, 1)
+    }
+    for id in try await store.passageRecordingIDs() {
+        let rows = try await store.passages(ofRecording: id, ordinals: 0...Int.max).passages
+        #expect(rows.map(\.text).joined(separator: " ") == words[id], "\(label): \(id)'s passages and words differ")
+        var candidates: [[PassageRow]] = []
+        for transcript in [now[id], before[id]].compactMap({ $0 }) { candidates.append(await store.passageRows(in: transcript)) }
+        guard !candidates.isEmpty else { continue }
+        let read = rows.map {
+            PassageRow(ordinal: $0.ordinal, startOffset: $0.startOffset, endOffset: $0.endOffset, day: $0.day, date: $0.date,
+                       text: $0.text)
+        }
+        #expect(candidates.contains(read), "\(label): \(id)'s passages are neither its old nor its new transcript")
+    }
+}
+
 /// Relaunch on `library` and check it fully: committed words, readable days, a rebuild from the JSON,
 /// no phantom days, a summary pass that finishes, and the JSON alone holding every word it should.
-func expectRecovered(_ operation: StoreOperation, at library: URL, succeeded: Bool, _ label: Comment) async throws {
+func expectRecovered(_ operation: StoreOperation, at library: URL, succeeded: Bool, before: [String: Transcript] = [:],
+                     _ label: Comment) async throws {
     let store = try TranscriptStore(directory: library, timeZone: .gmt)
     try await expectCommittedWords(operation, in: store, succeeded: succeeded, label)
-    try await expectPassagesMatchJSON(library, in: store, requireComplete: false, label)
+    try await expectPassagesMatchJSON(library, in: store, requireComplete: false, before: before, label)
     _ = try await store.transcriptDay(faultDay1)
     _ = try await store.transcriptDay(faultDay2)
     if operation.seedsDayOneSummary {
@@ -392,7 +432,7 @@ func expectRecovered(_ operation: StoreOperation, at library: URL, succeeded: Bo
     // Search rebuilds from the JSON and keeps every committed word, including those only in the index.
     try await store.rebuild()
     try await expectCommittedWords(operation, in: store, succeeded: succeeded, label)
-    try await expectPassagesMatchJSON(library, in: store, requireComplete: true, exact: true, label)
+    try await expectPassagesMatchJSON(library, in: store, requireComplete: true, exact: true, before: before, label)
     #expect(try await store.carriedOverRecordings() == operation.carriedOver(succeeded: succeeded), label)
     if operation == .restoreDamaged {
         // The damaged bytes are kept unchanged wherever the record went.
@@ -432,6 +472,7 @@ func runFaultCase(_ operation: StoreOperation, target: Int?, fault: InjectedFaul
     let library = root.appending(path: "library", directoryHint: .isDirectory)
     let killed = root.appending(path: "killed", directoryHint: .isDirectory)
     try await seed(operation, library)
+    let before = decodableTranscripts(library)
     let plan = FaultPlan(target: target, fault: fault, library: library, killedCopy: killed)
     let store = try TranscriptStore(directory: library, timeZone: .gmt)
     await store.setCheckpoint { try plan.check($0) }
@@ -439,7 +480,7 @@ func runFaultCase(_ operation: StoreOperation, target: Int?, fault: InjectedFaul
     do { try await performOperation(operation, on: store) } catch { succeeded = false }
     let label: Comment = "\(operation.rawValue), \(fault.rawValue) at checkpoint \(target.map { String($0) } ?? "none") (\(plan.firedStep ?? "-"))"
     guard let target else {
-        try await expectRecovered(operation, at: library, succeeded: succeeded, label)
+        try await expectRecovered(operation, at: library, succeeded: succeeded, before: before, label)
         return FaultOutcome(steps: plan.steps, succeeded: succeeded)
     }
     #expect(plan.firedStep != nil, "\(label): checkpoint \(target) never ran")
@@ -452,14 +493,14 @@ func runFaultCase(_ operation: StoreOperation, target: Int?, fault: InjectedFaul
         // readable index exists.
         if operation != .recoverUnreadableIndex {
             try await expectCommittedWords(operation, in: store, succeeded: false, label)
-            try await expectPassagesMatchJSON(library, in: store, requireComplete: false, label)
+            try await expectPassagesMatchJSON(library, in: store, requireComplete: false, before: before, label)
         }
         try expectOnlyStoreFiles(in: library, label)
         plan.free()
-        try await expectRecovered(operation, at: library, succeeded: succeeded || wroteJSON, label)
+        try await expectRecovered(operation, at: library, succeeded: succeeded || wroteJSON, before: before, label)
     case .kill:
         try expectOnlyStoreFiles(in: killed, label)
-        try await expectRecovered(operation, at: killed, succeeded: wroteJSON, label)
+        try await expectRecovered(operation, at: killed, succeeded: wroteJSON, before: before, label)
     }
     return FaultOutcome(steps: plan.steps, succeeded: succeeded)
 }
