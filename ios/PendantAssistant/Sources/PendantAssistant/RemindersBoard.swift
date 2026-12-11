@@ -306,8 +306,73 @@ public struct RemindersRead<Value: Sendable & Equatable>: Sendable, Equatable {
         return true
     }
 
-    /// Whether a Private mark has been asked for since the value was read.
+    /// Whether a Private mark has been asked for since the value was read, or the value was set aside
+    /// (`invalidate()`).
     public func isStale(revision current: Int) -> Bool { readRevision != current }
+
+    /// Sets the value aside until the next read lands: what it holds may no longer be so (a charging run changed
+    /// the to-dos, or Keeper left the foreground), so it shows as stale meanwhile (review round 1 of PR #63, R4).
+    /// A read already begun still lands: the screen cancels the read it replaces, and setting this aside must never
+    /// drop the fresh read that may already have begun when it is called.
+    public mutating func invalidate() {
+        readRevision = nil
+    }
+}
+
+/// What the Reminders tab says went wrong, kept apart (review round 1 of PR #63, R3): a read's problem, which the
+/// next read that succeeds clears, and an action's, which only the next action that succeeds clears, so the read an
+/// action triggers never hides that the action failed.
+public struct RemindersProblems: Sendable, Equatable {
+    public private(set) var read: String?
+    public private(set) var action: String?
+
+    public init() {}
+
+    /// The line shown: the action's failure first.
+    public var shown: String? { action ?? read }
+
+    public mutating func readFailed(_ message: String) { read = message }
+    public mutating func readSucceeded() { read = nil }
+    public mutating func actionFailed(_ message: String) { action = message }
+    public mutating func actionSucceeded() { action = nil }
+}
+
+/// The detail sheet's due-date pickers (review round 1 of PR #63, R5). They start from the stored due date, and the
+/// stored one is what they give back until the owner changes them: a due time the phone's calendar can't show as
+/// stored (one in the hour a daylight-saving change skips, which the time picker shows as the next hour that exists)
+/// is never rewritten by a Save or an action that left the date alone.
+public struct RemindersDueEditor: Sendable, Equatable {
+    /// The due date the to-do had when the sheet opened.
+    public let stored: TodoDue?
+    public var hasDue: Bool
+    public var hasTime: Bool
+    /// What the date and time pickers show.
+    public var date: Date
+    private let seedHasDue: Bool
+    private let seedHasTime: Bool
+    private let seedDate: Date
+
+    /// Seeded from `due` in `calendar`'s zone; with no due date, the pickers start at 09:00 on `now`'s day.
+    public init(_ due: TodoDue?, in calendar: Calendar, now: Date = Date()) {
+        stored = due
+        hasDue = due != nil
+        hasTime = due?.time != nil
+        let zone = RemindersCalendar.gregorian(calendar.timeZone)
+        date = due.flatMap { RemindersCalendar.date(of: $0, in: calendar) }
+            ?? zone.date(bySettingHour: 9, minute: 0, second: 0, of: now) ?? now
+        seedHasDue = hasDue
+        seedHasTime = hasTime
+        seedDate = date
+    }
+
+    /// Whether the owner changed any picker from where it started.
+    public var touched: Bool { hasDue != seedHasDue || hasTime != seedHasTime || date != seedDate }
+
+    /// The due date to save: the stored one while untouched, else what the pickers say (nil when cleared).
+    public func due(in calendar: Calendar) -> TodoDue? {
+        guard touched else { return stored }
+        return hasDue ? RemindersCalendar.due(from: date, withTime: hasTime, in: calendar) : nil
+    }
 }
 
 extension RemindersRead where Value == RemindersSnapshot {

@@ -111,7 +111,7 @@ final class RemindersSourceGuardTests: XCTestCase {
         XCTAssertTrue(views.contains("try await todos.book.remindersSnapshot()"))
         let sheets = try code("RemindersSheets.swift")
         XCTAssertTrue(sheets.contains("} else if let rows = sources.shown(revision: privacyRevision) {"))
-        XCTAssertTrue(sheets.contains(".task(id: privacyRevision) { await loadSources() }"))
+        XCTAssertTrue(sheets.contains(".task(id: SourceReload(privacy: privacyRevision, revision: service.revision, active: scenePhase == .active)) {\n                guard scenePhase == .active else { return }\n                await loadSources()\n            }"))
         XCTAssertEqual(occurrences(of: "source.quote", in: sheets), 0)
         XCTAssertEqual(occurrences(of: ".quote", in: sheets), 1)
         XCTAssertTrue(sheets.contains("if let quote = row.quote {"))

@@ -104,7 +104,9 @@ struct RemindersTab: View {
     @State private var path: [RemindersRoute] = []
     /// The to-dos as last read, with the privacy revision they were read under.
     @State private var read = RemindersRead<RemindersSnapshot>()
-    @State private var problem: String?
+    /// What went wrong: a read's problem, cleared by the next read that succeeds, kept apart from a row action's,
+    /// cleared only by the next action that succeeds, so the reload an action triggers never hides its failure.
+    @State private var problems = RemindersProblems()
     @State private var filter: RemindersFilter = .all
     /// The phone's day (`RemindersCalendar.dayName`), named again on every read and at a significant time change.
     @State private var today = RemindersCalendar.dayName(Date(), in: .current)
@@ -188,13 +190,13 @@ struct RemindersTab: View {
 
     @ViewBuilder private var content: some View {
         if let board {
-            RemindersBoardList(board: board, filter: $filter, showsDone: $showsDone, problem: problem,
+            RemindersBoardList(board: board, filter: $filter, showsDone: $showsDone, problem: problems.shown,
                                simplerExtraction: service.simplerExtraction == true,
                                heldBack: read.value?.heldBack ?? 0,
                                open: { selected = RemindersSelection(id: $0.id) },
                                act: { action, todo in Task { await apply(action, to: todo) } })
                 .refreshable { await load() }
-        } else if let problem {
+        } else if let problem = problems.shown {
             ContentUnavailableView("Reminders Unavailable", systemImage: "checklist", description: Text(problem))
         } else {
             ProgressView("Opening Reminders")
@@ -207,7 +209,7 @@ struct RemindersTab: View {
         today = RemindersCalendar.dayName(Date(), in: .current)
         guard let todos = await service.open() else {
             guard !Task.isCancelled, read.isCurrent(token) else { return }
-            problem = service.problem
+            problems.readFailed(service.problem ?? RemindersWording.couldNotRead)
             return
         }
         do {
@@ -215,21 +217,25 @@ struct RemindersTab: View {
             // A read the privacy revision moved past is dropped: a later one follows (`task(id:)`).
             guard !Task.isCancelled else { return }
             if read.loaded(snapshot, token: token, revision: revision) {
-                problem = nil
+                problems.readSucceeded()
                 service.showBadge(RemindersBoard.badge(snapshot))
             }
         } catch {
             guard !Task.isCancelled, read.isCurrent(token) else { return }
-            problem = RemindersWording.couldNotRead
+            problems.readFailed(RemindersWording.couldNotRead)
         }
     }
 
     private func apply(_ action: RemindersAction, to todo: Todo) async {
-        guard let todos = await service.open() else { return }
+        guard let todos = await service.open() else {
+            problems.actionFailed(RemindersWording.couldNotSave)
+            return
+        }
         do {
             try await todos.book.apply(action, to: todo.id)
+            problems.actionSucceeded()
         } catch {
-            problem = RemindersWording.couldNotSave
+            problems.actionFailed(RemindersWording.couldNotSave)
         }
         changed()
     }

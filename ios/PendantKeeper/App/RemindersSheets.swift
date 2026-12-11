@@ -20,11 +20,11 @@ struct RemindersDetailSheet: View {
     let changed: () -> Void
     @Environment(KeeperRemindersService.self) private var service
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var scenePhase
     @State private var text: String
     @State private var listID: String
-    @State private var hasDue: Bool
-    @State private var hasTime: Bool
-    @State private var dueDate: Date
+    /// The due-date pickers; the stored due date is saved back untouched unless the owner changes them.
+    @State private var editor: RemindersDueEditor
     @State private var sources = RemindersRead<[RemindersSourceRow]>()
     @State private var sourcesProblem: String?
     @State private var problem: String?
@@ -39,15 +39,15 @@ struct RemindersDetailSheet: View {
         self.changed = changed
         _text = State(initialValue: todo.text)
         _listID = State(initialValue: todo.listID)
-        _hasDue = State(initialValue: todo.due != nil)
-        _hasTime = State(initialValue: todo.due?.time != nil)
-        _dueDate = State(initialValue: todo.due.flatMap { RemindersCalendar.date(of: $0, in: .current) }
-            ?? Calendar.current.date(bySettingHour: 9, minute: 0, second: 0, of: Date()) ?? Date())
+        _editor = State(initialValue: RemindersDueEditor(todo.due, in: .current))
     }
 
-    /// The due date the pickers say, or nil when it is cleared.
-    private var due: TodoDue? {
-        hasDue ? RemindersCalendar.due(from: dueDate, withTime: hasTime, in: .current) : nil
+    /// What the sources are read under: the Private marks, the to-dos (a charging run may have re-transcribed a
+    /// source), and whether Keeper is in the foreground.
+    private struct SourceReload: Hashable {
+        let privacy: Int
+        let revision: Int
+        let active: Bool
     }
 
     private var canSave: Bool { !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !working }
@@ -71,12 +71,12 @@ struct RemindersDetailSheet: View {
                             Text(verbatim: list.name).tag(list.id)
                         }
                     }
-                    Toggle("Due date", isOn: $hasDue.animation())
-                    if hasDue {
-                        DatePicker("Day", selection: $dueDate, displayedComponents: .date)
-                        Toggle("Time", isOn: $hasTime.animation())
-                        if hasTime {
-                            DatePicker("Time", selection: $dueDate, displayedComponents: .hourAndMinute)
+                    Toggle("Due date", isOn: $editor.hasDue.animation())
+                    if editor.hasDue {
+                        DatePicker("Day", selection: $editor.date, displayedComponents: .date)
+                        Toggle("Time", isOn: $editor.hasTime.animation())
+                        if editor.hasTime {
+                            DatePicker("Time", selection: $editor.date, displayedComponents: .hourAndMinute)
                         }
                     }
                 }
@@ -107,9 +107,18 @@ struct RemindersDetailSheet: View {
             } message: {
                 Text(RemindersWording.deleteMessage(todo))
             }
-            // The sources are read when the sheet opens and again as soon as a Private mark is asked for; meanwhile
-            // they show their time only.
-            .task(id: privacyRevision) { await loadSources() }
+            // The sources are read when the sheet opens, and again as soon as a Private mark is asked for, the
+            // to-dos change (a charging run may have re-transcribed a source) or Keeper comes back to the
+            // foreground. Until that read lands they show their time only, so the sheet never shows a quote
+            // TodoBook would now withhold.
+            .task(id: SourceReload(privacy: privacyRevision, revision: service.revision, active: scenePhase == .active)) {
+                guard scenePhase == .active else { return }
+                await loadSources()
+            }
+            .onChange(of: service.revision) { sources.invalidate() }
+            .onChange(of: scenePhase) { _, phase in
+                if phase != .active { sources.invalidate() }
+            }
         }
     }
 
@@ -192,7 +201,7 @@ struct RemindersDetailSheet: View {
         working = true
         defer { working = false }
         do {
-            try await todos.book.save(todo, text: text, listID: listID, due: due)
+            try await todos.book.save(todo, text: text, listID: listID, due: editor.due(in: .current))
             if let action { try await todos.book.apply(action, to: todo.id) }
             changed()
             dismiss()
@@ -363,9 +372,15 @@ struct RemindersListsSheet: View {
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } }
             }
-            .alert(alertTitle, isPresented: Binding(get: { naming != nil }, set: { if !$0 { naming = nil } })) {
+            // The request and the name are taken when the button is tapped: the alert clears `naming` as it
+            // closes, before the save runs.
+            .alert(alertTitle, isPresented: Binding(get: { naming != nil }, set: { if !$0 { naming = nil } }),
+                   presenting: naming) { request in
                 TextField("Name", text: $name)
-                Button(alertButton) { Task { await saveName() } }
+                Button(alertButton) {
+                    let typed = name
+                    Task { await saveName(request, name: typed) }
+                }
                 Button("Cancel", role: .cancel) { naming = nil }
             }
             .confirmationDialog("Delete this list?", isPresented: Binding(get: { deleting != nil }, set: { if !$0 { deleting = nil } }),
@@ -380,11 +395,10 @@ struct RemindersListsSheet: View {
     private var alertTitle: String { naming == .new ? "New List" : "Rename List" }
     private var alertButton: String { naming == .new ? "Create" : "Rename" }
 
-    private func saveName() async {
-        guard let naming, let todos = await service.open() else { return }
-        self.naming = nil
+    private func saveName(_ request: Naming, name: String) async {
+        guard let todos = await service.open() else { return }
         do {
-            switch naming {
+            switch request {
             case .new: try await todos.book.createList(named: name)
             case .rename(let list): try await todos.book.renameList(list.id, to: name)
             }

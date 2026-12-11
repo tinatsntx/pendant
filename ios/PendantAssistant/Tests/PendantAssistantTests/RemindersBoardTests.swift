@@ -325,13 +325,74 @@ private func board(_ book: TodoBook, filter: RemindersFilter = .all) async throw
                     created: todoDate(), updated: todoDate(), sources: [todoPassage(0, "Feed the cat at 2:30.").source(quote: "Feed the cat")])
     let store = MemoryTodoStore()
     await store.seed([todo])
-    // The detail sheet seeds its pickers from the stored due date and saves what they say.
-    let seeded = try #require(RemindersCalendar.date(of: gap, in: phone))
-    let shown = RemindersCalendar.due(from: seeded, withTime: true, in: phone)
-    try await book(store).save(todo, text: todo.text, listID: todo.listID, due: shown)
+    // The detail sheet seeds its pickers from the stored due date and saves what they say (`RemindersDueEditor`).
+    // The time picker can only show 03:00 there; untouched, the stored 02:30 is what is saved.
+    let editor = RemindersDueEditor(gap, in: phone)
+    #expect(RemindersCalendar.due(from: editor.date, withTime: true, in: phone) == TodoDue(day: "2027-03-14", time: "03:00"))
+    #expect(!editor.touched)
+    try await book(store).save(todo, text: todo.text, listID: todo.listID, due: editor.due(in: phone))
     let after = try #require(await store.todo("cat"))
     #expect(after.due == gap)
     #expect(!after.edited)
+    // Changing a picker saves what it says.
+    var later = editor
+    later.date = try #require(phone.date(from: DateComponents(year: 2027, month: 3, day: 14, hour: 4, minute: 15)))
+    #expect(later.touched && later.due(in: phone) == TodoDue(day: "2027-03-14", time: "04:15"))
+    var wholeDay = editor
+    wholeDay.hasTime = false
+    #expect(wholeDay.due(in: phone) == TodoDue(day: "2027-03-14"))
+    var cleared = editor
+    cleared.hasDue = false
+    #expect(cleared.due(in: phone) == nil)
+    // Switching the time off and on again, the date untouched, keeps the stored time.
+    var back = wholeDay
+    back.hasTime = true
+    #expect(!back.touched && back.due(in: phone) == gap)
+    // No due date: nothing until the owner adds one, which starts at 09:00 that day.
+    let noon = try #require(phone.date(from: DateComponents(year: 2026, month: 12, day: 2, hour: 12)))
+    var none = RemindersDueEditor(nil, in: phone, now: noon)
+    #expect(none.due(in: phone) == nil)
+    none.hasDue = true
+    #expect(none.due(in: phone) == TodoDue(day: "2026-12-02"))
+    none.hasTime = true
+    #expect(none.due(in: phone) == TodoDue(day: "2026-12-02", time: "09:00"))
+}
+
+/// R3: an action's failure stays shown through the reads it triggers; only the next action that succeeds clears it.
+@Test func anActionsFailureOutlivesTheReadsItTriggers() {
+    var problems = RemindersProblems()
+    #expect(problems.shown == nil)
+    problems.actionFailed(RemindersWording.couldNotSave)
+    problems.readSucceeded()
+    #expect(problems.shown == RemindersWording.couldNotSave)
+    problems.readFailed(RemindersWording.couldNotRead)
+    #expect(problems.shown == RemindersWording.couldNotSave)
+    problems.actionSucceeded()
+    #expect(problems.shown == RemindersWording.couldNotRead)
+    problems.readSucceeded()
+    #expect(problems.shown == nil)
+}
+
+/// R4: a value set aside shows as stale (sources time only) until the next read lands; a read begun before it was
+/// set aside still lands, so a fresh read the screen started first is never lost.
+@Test func aSetAsideReadShowsTimeOnlyUntilTheNextLands() {
+    var sources = RemindersRead<[RemindersSourceRow]>()
+    let source = todoPassage(3, "Call the bank.").source(quote: "Call the bank")
+    let rows = [RemindersSourceRow(TodoSourceListing(source: source, content: .quote("Call the bank")))]
+    let first = sources.beginRead()
+    sources.loaded(rows, token: first, revision: 1)
+    #expect(sources.shown(revision: 1)?.map(\.quote) == ["Call the bank"])
+    sources.invalidate()
+    #expect(sources.isStale(revision: 1))
+    #expect(sources.shown(revision: 1)?.map(\.quote) == [nil])
+    #expect(sources.value == rows)
+    let next = sources.beginRead()
+    sources.invalidate()
+    let changed = [RemindersSourceRow(TodoSourceListing(source: source, content: .sourceChanged))]
+    let landed = sources.loaded(changed, token: next, revision: 1)
+    #expect(landed)
+    #expect(!sources.isStale(revision: 1))
+    #expect(sources.shown(revision: 1)?.map(\.changed) == [true])
 }
 
 /// A store whose days have been pulled: `MemoryTodoStore` with `todoDays()` answering `days`.
