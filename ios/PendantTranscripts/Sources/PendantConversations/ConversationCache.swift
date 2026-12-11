@@ -129,6 +129,8 @@ public actor ConversationCache {
     /// Tests only: write the open transaction's pages into the file before the commit step, so a kill
     /// there leaves a genuinely hot journal.
     private var spillsBeforeCommit = false
+    /// Tests only: called after each read step, to write from another connection between them.
+    private var readHook: @Sendable (String) -> Void = { _ in }
 
     /// `support` is the app's support folder, the parent of `Transcript Library` and `Assistant Library`.
     public init(support: URL) {
@@ -138,6 +140,7 @@ public actor ConversationCache {
 
     func setCheckpoint(_ checkpoint: @escaping @Sendable (String) throws -> Void) { self.checkpoint = checkpoint }
     func setSpillsBeforeCommit(_ spills: Bool) { spillsBeforeCommit = spills }
+    func setReadHook(_ hook: @escaping @Sendable (String) -> Void) { readHook = hook }
 
     /// Opens the file for a charge run, creating the folder and the file, or rebuilding a file of another
     /// version or one that cannot be read as this cache.
@@ -415,6 +418,7 @@ public actor ConversationCache {
         try db.query("SELECT time_zone, fingerprint, generated_at FROM days WHERE day = ?", [day]) { row in
             header = (SQLiteDatabase.text(row, 0), SQLiteDatabase.text(row, 1), SQLiteDatabase.text(row, 2))
         }
+        readHook("read.days")
         guard let header else { return nil }
         var topics: [String: [ConversationTopic]] = [:]
         var malformed = false
@@ -427,6 +431,7 @@ public actor ConversationCache {
                 ConversationTopic(title: SQLiteDatabase.text(row, 1),
                                   anchor: PassageAnchor(recordingID: SQLiteDatabase.text(row, 2), offset: offset)))
         }
+        readHook("read.topics")
         var conversations: [StoredConversation] = []
         try db.query("""
             SELECT id, start_time, end_time, sources, first_recording, first_offset, source_fingerprint, is_private,

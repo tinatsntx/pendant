@@ -46,14 +46,32 @@ public enum ConversationRunOutcome: Sendable, Equatable {
     case transcriptsChanged
     /// Another run is under way in this process.
     case alreadyRunning
+    /// The Private marks cannot be judged now (a locked iPhone, or a marks file that cannot be read). The
+    /// cached cards were left exactly as they were.
+    case privacyUnknown
+    /// A Private mark changed while a day was being written. That day's unfinished work was dropped.
+    case privacyChanged
 
     /// Whether the owner should ask for another charging run.
     public var needsAnotherRun: Bool {
         switch self {
         case .finished, .alreadyRunning: false
-        case .stoppedForSync, .deadlineReached, .transcriptsChanged: true
+        case .stoppedForSync, .deadlineReached, .transcriptsChanged, .privacyUnknown, .privacyChanged: true
         }
     }
+}
+
+/// How much a charge run stored, read by the charging step however the run ended (`ConversationChargeRun`).
+public final class ConversationProgress: @unchecked Sendable {
+    private let lock = NSLock()
+    private var commits = 0
+
+    public init() {}
+
+    /// Cache transactions this run committed.
+    public var committed: Int { lock.withLock { commits } }
+
+    func recordCommit() { lock.withLock { commits += 1 } }
 }
 
 /// Writes the conversation cards on charge (Phase 2a), after transcription and daily notes.
@@ -77,11 +95,13 @@ public struct ConversationGenerator: Sendable {
     let writer: ConversationWriter
     let rules: ConversationRules
     let activity: ConversationActivity
+    let progress: ConversationProgress
     let isSyncBatchRunning: @Sendable () async -> Bool
     let now: @Sendable () -> Date
 
     public init(store: TranscriptStore, cache: ConversationCache, marks: any PrivacyMarks, writer: ConversationWriter,
                 rules: ConversationRules = .standard, activity: ConversationActivity = .shared,
+                progress: ConversationProgress = ConversationProgress(),
                 isSyncBatchRunning: @escaping @Sendable () async -> Bool, now: @escaping @Sendable () -> Date = { Date() }) {
         self.store = store
         self.cache = cache
@@ -89,6 +109,7 @@ public struct ConversationGenerator: Sendable {
         self.writer = writer
         self.rules = rules
         self.activity = activity
+        self.progress = progress
         self.isSyncBatchRunning = isSyncBatchRunning
         self.now = now
     }
@@ -155,6 +176,7 @@ public struct ConversationGenerator: Sendable {
         guard await store.versions(of: Set(day.versions.keys)) == day.versions else { return .transcriptsChanged }
         try await cache.replaceDay(StoredDay(day: key, timeZone: day.timeZone, fingerprint: day.fingerprint,
                                              generatedAt: started, conversations: rows))
+        progress.recordCommit()
         return .written
     }
 

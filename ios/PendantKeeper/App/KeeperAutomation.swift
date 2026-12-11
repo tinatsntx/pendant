@@ -84,32 +84,36 @@ final class KeeperAutomation {
         }
         var transcription: (any Error)?
         do { try await coordinator.runCharging(deadline: deadline, expiration: expiration) } catch { transcription = error }
-        if !(transcription is CancellationError) && !Task.isCancelled {
-            await writeConversationCards(engine: engine, deadline: deadline)
-        }
+        await writeConversationCards(engine: engine, deadline: deadline, afterTranscription: transcription)
         if let transcription { throw transcription }
     }
 
+    private static let cardRetriesKey = "keeper.conversation-cards.retries.v1"
+
     /// Phase 2a: Today's conversation cards, written to `Assistant Cache` after transcription and daily notes,
     /// by Apple's on-device model or the extractive fallback, never during a sync batch, within the same
-    /// deadline (docs/keeper-ai-design.md §5.1, §5.4). A run left unfinished asks for another charging run.
-    private func writeConversationCards(engine: SyncEngine, deadline: Date) async {
+    /// deadline (docs/keeper-ai-design.md §5.1, §5.4). When to start and when to ask for another charging run
+    /// is `ConversationChargeRun`'s decision.
+    private func writeConversationCards(engine: SyncEngine, deadline: Date, afterTranscription transcription: (any Error)?) async {
         guard let media, let privacy = KeeperPrivacy.shared, let support = try? SyncJournalStore.defaultDirectory() else { return }
-        do {
-            let store = try media.openTranscriptStore()
-            // On device only: ConversationWriter never uses a provider that is not on the phone.
-            let apple = (try? privacy.library.loadCatalog())?.provider("apple").map { AppleOnDeviceProvider(spec: $0) }
-            let generator = ConversationGenerator(store: store, cache: ConversationCache(support: support), marks: privacy.marks,
-                                                  writer: ConversationWriter(provider: apple),
-                                                  isSyncBatchRunning: { await MainActor.run { engine.isBusy } })
-            let outcome = try await withTranscriptionDeadline(deadline) { try await generator.run(until: deadline) }
-            if outcome.needsAnotherRun { try requestCharging() }
-        } catch is CancellationError {
-        } catch {
-            NSLog("Keeper could not write conversation cards: %@", error.localizedDescription)
-            do { try requestCharging() }
-            catch { NSLog("Keeper could not reschedule conversation cards: %@", error.localizedDescription) }
+        let store: TranscriptStore
+        do { store = try media.openTranscriptStore() }
+        catch {
+            NSLog("Keeper could not open transcripts for conversation cards: %@", error.localizedDescription)
+            return
         }
+        // On device only: ConversationWriter never uses a provider that is not on the phone.
+        let apple = (try? privacy.library.loadCatalog())?.provider("apple").map { AppleOnDeviceProvider(spec: $0) }
+        let cache = ConversationCache(support: support)
+        let marks = privacy.marks
+        let retries = ConversationRetries(count: { UserDefaults.standard.integer(forKey: Self.cardRetriesKey) },
+                                          setCount: { UserDefaults.standard.set($0, forKey: Self.cardRetriesKey) })
+        await ConversationChargeRun.perform(afterTranscription: transcription, deadline: deadline, store: store, retries: retries,
+                                            run: { progress in
+            let generator = ConversationGenerator(store: store, cache: cache, marks: marks, writer: ConversationWriter(provider: apple),
+                                                  progress: progress, isSyncBatchRunning: { await MainActor.run { engine.isBusy } })
+            return try await withTranscriptionDeadline(deadline) { try await generator.run(until: deadline) }
+        }, request: requestCharging)
     }
 }
 
