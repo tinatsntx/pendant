@@ -1245,3 +1245,34 @@ func todoItem(_ id: String, _ state: TodoState, due: String? = nil, day: String 
         #expect(TodoDedupe.key(title).contains("|"), "\(title)")
     }
 }
+
+@Test func aSharedQuoteMustNotHideItsSecondInstruction() throws {
+    for (first, second, join) in [
+        ("Cancel a hotel room", "Book a hotel room", ". "),
+        ("Close the garage door", "Open the garage door", ". "),
+        ("Pick up a birthday cake", "Order a birthday cake", "! "),
+        ("Move the garden plants", "Water the garden plants", "? "),
+        ("Print the tax return", "File the tax return", ". "),
+        ("Cancel a hotel room", "Book a hotel room", ". Remember to "),
+        ("Cancel a hotel room", "Book a hotel room", " and please "),
+        ("Cancel a hotel room", "Book a hotel room", " and remember to "),
+        ("Cancel a hotel room", "Book a hotel room", " and can you "),
+        ("Cancel a hotel room", "Book a hotel room", ", then please "),
+        ("Cancel a hotel room", "Book a hotel room", ". please "),
+        ("Cancel a hotel room", "Book a hotel room", "; "),
+    ] {
+        let quote = first + join + ([". ", "! ", "? "].contains(join) ? second : second.lowercased())
+        let passage = todoPassage(33, quote)
+        func item(_ title: String) throws -> TodoCandidate {
+            try #require(TodoExtraction.candidate(text: title, quote: quote, in: quote, passage: passage, timeZone: todoZone))
+        }
+        let a = try item(first), b = try item(second)
+        #expect(TodoExtraction.merge([a, b]).count == 2, "\(quote)")
+        for (one, other) in [(a, b), (b, a)] {
+            let deleted = Todo(id: "d", text: "", state: .dismissed, origin: .extracted,
+                               day: "2026-12-02", created: todoDate(), updated: todoDate(),
+                               dedupeKey: one.dedupeKey, quoteMarks: one.quoteMarks, sources: [passage.source(quote: "")])
+            #expect(!TodoDedupe.suppresses(deleted, other), "\(quote)")
+        }
+    }
+}
