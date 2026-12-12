@@ -550,9 +550,11 @@ public actor LimitlessHistoryStore {
     /// midnight is on both days. A window ending exactly at midnight is not on the next day.
     public func audioDayNames(timeZone: TimeZone) throws -> [String] {
         let db = try requireOpen()
+        guard let vault else { return [] }
         var windows: [(Int64, Int64)] = []
         try read(db) {
-            try db.query("SELECT window_start, window_end FROM clips ORDER BY window_start") { row in
+            try db.query("SELECT window_start, window_end, digest, bytes FROM clips ORDER BY window_start") { row in
+                guard vault.fileURL(digest: row.text(2), bytes: row.integer(3)) != nil else { return }
                 windows.append((row.integer(0), row.integer(1)))
             }
         }

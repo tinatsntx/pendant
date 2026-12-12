@@ -59,7 +59,7 @@ final class OggOpusPCMReader {
         // RFC 7845 §5.1: mapping family 0 is mono or stereo; Opus always decodes on the 48 kHz clock.
         var description = AudioStreamBasicDescription(
             mSampleRate: Double(OggOpusStreamInfo.sampleRate), mFormatID: kAudioFormatOpus, mFormatFlags: 0,
-            mBytesPerPacket: 0, mFramesPerPacket: 960, mBytesPerFrame: 0,
+            mBytesPerPacket: 0, mFramesPerPacket: 0, mBytesPerFrame: 0,
             mChannelsPerFrame: UInt32(info.channels), mBitsPerChannel: 0, mReserved: 0)
         guard let format = Self.format(channels: info.channels),
               let opus = AVAudioFormat(streamDescription: &description),
@@ -129,7 +129,7 @@ final class OggOpusPCMReader {
                 break
             }
             decodedPackets += 1
-            if try !decode(packet.data, take) {
+            if try !decode(packet.data, packet.samples, take) {
                 concealedPackets += 1
                 guard concealedPackets <= 2 || concealedPackets * 4 <= decodedPackets else { throw OggOpusError.undecodable }
                 take(nil, packet.samples)
@@ -141,9 +141,9 @@ final class OggOpusPCMReader {
     }
 
     /// Offers one packet, then signals that no more input is ready yet, so a rejection belongs to this packet.
-    private func decode(_ packet: Data, _ take: (AVAudioPCMBuffer?, Int) -> Void) throws -> Bool {
+    private func decode(_ packet: Data, _ samples: Int, _ take: (AVAudioPCMBuffer?, Int) -> Void) throws -> Bool {
         let input = self.input
-        guard input.load(packet) else { return false }
+        guard input.load(packet, samples) else { return false }
         repeat {
             try Task.checkCancellation()
             scratch.frameLength = 0
@@ -206,14 +206,14 @@ private final class OggOpusPacketInput: @unchecked Sendable {
         buffer = AVAudioCompressedBuffer(format: format, packetCapacity: 1, maximumPacketSize: maximumPacketSize)
     }
 
-    func load(_ data: Data) -> Bool {
+    func load(_ data: Data, _ samples: Int) -> Bool {
         guard (1...buffer.maximumPacketSize).contains(data.count), let description = buffer.packetDescriptions else {
             return false
         }
         data.copyBytes(to: buffer.data.assumingMemoryBound(to: UInt8.self), count: data.count)
         buffer.byteLength = UInt32(data.count)
         buffer.packetCount = 1
-        description.pointee = AudioStreamPacketDescription(mStartOffset: 0, mVariableFramesInPacket: 0,
+        description.pointee = AudioStreamPacketDescription(mStartOffset: 0, mVariableFramesInPacket: UInt32(samples),
                                                            mDataByteSize: UInt32(data.count))
         pending = true
         return true

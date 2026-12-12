@@ -227,6 +227,11 @@ final class OggOpusStreamTests: XCTestCase {
     }
 
     func testEmptyTooLongAndOversizedAreRefused() {
+        for duration in [Double.nan, .infinity, .greatestFiniteMagnitude, -1] {
+            var invalid = OggOpusLimits()
+            invalid.maximumDuration = duration
+            assertRefuses(OggFixture().build([stubPacket(0)]).data, .tooLong, limits: invalid)
+        }
         assertRefuses(OggFixture().build([]).data, .empty)
         // Pre-skip covering all of it.
         var skipped = OggFixture()

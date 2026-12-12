@@ -341,7 +341,10 @@ public enum OggOpusStream {
 
         enum Phase { case tags, audio }
         var phase = Phase.tags
-        let maximumSamples = Int64(limits.maximumDuration * Double(OggOpusStreamInfo.sampleRate))
+        let limit = limits.maximumDuration * Double(OggOpusStreamInfo.sampleRate)
+        guard let maximumSamples = Int64(exactly: limit.rounded(.down)),
+              maximumSamples >= 0, maximumSamples <= Int64.max / 2 else { throw OggOpusError.tooLong }
+        let scanLimit = maximumSamples + Int64(OggOpusStreamInfo.sampleRate)
         var relative: Int64 = 0
         var base: Int64?
         var lastGranule: Int64 = 0
@@ -392,7 +395,7 @@ public enum OggOpusStream {
                     relative += duration
                     packetCount += 1
                 }
-                guard relative <= maximumSamples + Int64(OggOpusStreamInfo.sampleRate) else { throw OggOpusError.tooLong }
+                guard relative <= scanLimit else { throw OggOpusError.tooLong }
                 if durations.isEmpty {
                     // No packet ends here: no granule, except an empty page repeating the last one.
                     guard page.granule == OggPage.noGranule
@@ -406,7 +409,10 @@ public enum OggOpusStream {
                 if base == nil {
                     // A stream may start later than zero, never earlier, except when the only page is also trimmed.
                     if granule >= relative {
-                        base = granule - relative
+                        // Leave room for the entire scan, pre-skip and the decoder's last buffer.
+                        let offset = granule - relative
+                        guard offset <= Int64.max - scanLimit - Int64(UInt16.max) else { throw OggOpusError.damaged }
+                        base = offset
                     } else if page.endsStream {
                         base = 0
                     } else {
@@ -425,7 +431,7 @@ public enum OggOpusStream {
             }
         }
         guard phase == .audio, let base else { throw OggOpusError.empty }
-        guard !assembler.isOpen else { throw OggOpusError.damaged }
+        guard ended, !assembler.isOpen else { throw OggOpusError.damaged }
         let playableStart = base + Int64(head.preSkip)
         guard lastGranule > playableStart, !points.isEmpty else { throw OggOpusError.empty }
         guard lastGranule - playableStart <= maximumSamples else { throw OggOpusError.tooLong }
@@ -442,7 +448,7 @@ public enum OggOpusStream {
         let bytes = [UInt8](packet)
         guard bytes.count >= 19, bytes.prefix(8).elementsEqual("OpusHead".utf8) else { throw OggOpusError.unsupported }
         let version = bytes[8]
-        guard version >= 1, version >> 4 == 0 else { throw OggOpusError.unsupported }
+        guard version >> 4 == 0 else { throw OggOpusError.unsupported }
         let channels = Int(bytes[9])
         let preSkip = Int(bytes[10]) | Int(bytes[11]) << 8
         let gain = Int16(bitPattern: UInt16(bytes[16]) | UInt16(bytes[17]) << 8)
