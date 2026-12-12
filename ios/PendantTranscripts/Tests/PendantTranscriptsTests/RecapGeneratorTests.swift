@@ -738,3 +738,93 @@ func recapHistoryChecksThePagesItActuallyUsed(_ hasModel: Bool) async throws {
     #expect(try await saved.removeRecapText(pending) == 0)
     #expect(try await saved.recapEntry(prompt.id)?.body == newer.body)
 }
+
+@Test func correctedPassageTimesRefreshExistingRecapsAndPrompts() async throws {
+    let cards = try makeCardsWorld()
+    defer { try? FileManager.default.removeItem(at: cards.root) }
+    let world = RecapWorld(cards: cards, recaps: AssistantStore(support: cards.support),
+                           clock: RecapClock(recapAt(cardsDay1, "08:00:00")))
+    let book = world.book()
+    try await book.addRecap()
+    try await book.addPrompt(title: "Timing", prompt: "When did I mention the plumber?",
+                             hour: 7, minute: 0, coverage: .previousDay)
+    let start = recapAt(cardsDay1, "09:00:00")
+    let transcript = cardsTranscript(cardsID(10), start: start, [(60, 80, "I need to call the plumber tomorrow.")])
+    try await world.store.save(transcript)
+    world.clock.set(recapAt(cardsDay2, "07:05:00"))
+    let firstModel = RecapTestModel()
+    let first = world.generator(model: firstModel)
+    let wake = try await first.run(until: .distantFuture, trigger: .wake)
+    let ids = Set(wake.ready.map(\.entryID))
+    try #require(ids.count == 2 && firstModel.sentText.contains("2026-12-01 09:01"))
+    try await book.markAnnounced(ids)
+    let current = try await first.needsWork()
+    #expect(!current)
+
+    // Same recording, day, words and audio offsets. Only the passage's wall clock changes.
+    let corrected = recapAt(cardsDay1, "09:16:00")
+    let day = try await TodoDay.read(cardsDay1, store: world.store, marks: TestMarks())
+    var passage = try #require(day.passages.first)
+    func fingerprint(_ input: TodoPassage) -> String {
+        RecapFingerprint.entry(kind: .prompt, prompt: "When?", day: cardsDay1, timeZone: .gmt,
+                               passages: [input], digest: TodoDay.sha256)
+    }
+    let original = fingerprint(passage)
+    passage.date = corrected
+    #expect(fingerprint(passage) != original)
+    try await world.store.save(transcript, wallClockAt: { start.addingTimeInterval($0 + 900) })
+    let model = RecapTestModel()
+    let generator = world.generator(model: model)
+    #expect(try await generator.needsWork())
+    let refreshed = try await generator.run(until: .distantFuture, trigger: .wake)
+    #expect(Set(refreshed.ready.map(\.entryID)) == ids)
+    #expect(refreshed.ready.allSatisfy { !$0.added && !$0.notify })
+    #expect(model.sentText.contains("2026-12-01 09:16"))
+    let entries = try await world.recaps.recapEntries()
+    #expect(entries.count == 2 && entries.allSatisfy { !$0.notifyPending })
+    #expect(entries.flatMap(\.body.items).flatMap(\.sources).map(\.date) == [corrected])
+    #expect(entries.flatMap(\.body.citations).map(\.source.date) == [corrected])
+    let pending = try await generator.needsWork()
+    #expect(!pending)
+}
+
+// Simulate an interrupted cleanup. The old reading remains hidden until a new run
+// rebuilds it from the shorter, public transcript, even with identical words and times.
+@Test func aNarrowerPublicReadingRefreshesHeldHistoryAfterMissedCleanup() async throws {
+    let cards = try makeCardsWorld()
+    defer { try? FileManager.default.removeItem(at: cards.root) }
+    let world = RecapWorld(cards: cards, recaps: AssistantStore(support: cards.support),
+                           clock: RecapClock(recapAt(cardsDay1, "08:00:00")))
+    let library = AssistantLibrary(support: cards.support)
+    let marks = StoredPrivacyMarks(library: library, transcripts: StoreSources(store: cards.store), archive: ArchivePageIndex())
+    let book = world.book(marks: marks)
+    try await book.addRecap()
+    let start = recapAt(cardsDay1, "09:00:00")
+    let id = cardsID(10)
+    let transcript = cardsTranscript(id, start: start, [(60, 80, "I need to call the plumber tomorrow.")])
+    try await world.store.save(transcript, sourceRevision: RecordingRevision(start: start, duration: 1800, revision: "10:15:6"),
+                               wallClockAt: nil)
+    world.clock.set(recapAt(cardsDay2, "07:05:00"))
+    let generator = world.generator(model: RecapTestModel(), marks: marks)
+    let wake = try await generator.run(until: .distantFuture, trigger: .wake)
+    let first = try #require(wake.ready.first)
+    try await book.markAnnounced([first.entryID])
+
+    try await world.store.save(transcript, sourceRevision: RecordingRevision(start: start, duration: 900, revision: "10:12:3"),
+                               wallClockAt: nil)
+    try library.setPrivate(true, range: RecordingRange(device: "synthdev", session: 1, epoch: "epoch1",
+        start: PagePosition(page: 13, packet: 0), end: PagePosition(page: 15, packet: PagePosition.endOfPage)))
+    try #require(await marks.privateRecordings(among: [id]).isEmpty)
+    let hidden = try #require(try await book.entry(first.entryID))
+    try #require(hidden.heldBack && hidden.items.first?.text == nil)
+
+    #expect(try await generator.needsWork())
+    let refreshed = try await generator.run(until: .distantFuture, trigger: .open)
+    #expect(refreshed.ready.map(\.entryID) == [first.entryID])
+    #expect(refreshed.ready.allSatisfy { !$0.added && !$0.notify })
+    let visible = try #require(try await book.entry(first.entryID))
+    #expect(!visible.heldBack && visible.items.first?.text?.contains("plumber") == true)
+    let saved = try #require(try await world.recaps.recapEntry(first.entryID))
+    #expect(saved.body.provenance?[id]?.revision == "10:12:3")
+    #expect(try await generator.needsWork() == false)
+}
