@@ -411,3 +411,37 @@ private final class RefreshCount: @unchecked Sendable {
     // The alert never says what an entry holds.
     #expect(RecapScreenWording.alertsFooter.contains("never its words"))
 }
+
+/// The index is current at the start of a read. A sync makes it stale during the source check.
+private actor RecapMarksChangingDuringRead: PrivacyMarks {
+    private var stale = false
+
+    func unavailable() async -> String? { stale ? "Still checking" : nil }
+
+    func privateRecordings(among ids: Set<String>) async -> Set<String> {
+        stale = true
+        return ids
+    }
+}
+
+@Test func recapScreensWaitWhenThePrivacyIndexChangesDuringARead() async throws {
+    let store = MemoryRecapStore()
+    _ = try await store.storeRecapEntry(screenEntry("p1", kind: .prompt, body: screenAnswerBody), stillCurrent: { true })
+    func book() -> RecapBook {
+        RecapBook(store: store, index: EmptyRecapIndex(), marks: RecapMarksChangingDuringRead(), calendar: recapCalendar())
+    }
+    // Each read starts with fresh marks. Both pages must know to retry when the archive changes.
+    let history = try await book().history(refreshingIndex: {})
+    let row = try #require(history.first)
+    #expect(row.marksUnavailable == "Still checking")
+    #expect(row.heldBack && row.answer == nil && row.citations.isEmpty)
+    guard case .found(let entry) = try await book().lookUp("p1", refreshingIndex: {}) else {
+        Issue.record("Missing prompt")
+        return
+    }
+    #expect(entry.marksUnavailable == "Still checking")
+    #expect(entry.heldBack && entry.answer == nil && entry.citations.isEmpty)
+    let current = screenBook(store, marks: SwitchableMarks())
+    let recovered = try await current.history(refreshingIndex: {})
+    #expect(recovered.first?.answer == screenAnswerBody.answer)
+}

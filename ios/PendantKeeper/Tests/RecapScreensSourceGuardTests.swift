@@ -46,6 +46,26 @@ final class RecapScreensSourceGuardTests: XCTestCase {
 
     private let screens = ["RecapsViews.swift", "RecapsSheets.swift"]
 
+    /// Permission can suspend while the owner turns alerts off. Read the choice after that suspension.
+    func testAWakeChecksTheOwnersChoiceAfterReadingPermission() throws {
+        let alerts = try code("KeeperRecapAlerts.swift")
+        let wake = section(alerts, from: "static func announceAfterWake() async {", to: "\n    }\n")
+        let permission = offset(of: "await readPermission()", in: wake)
+        let choice = offset(of: "loadSettings()", in: wake)
+        let add = offset(of: "try await UNUserNotificationCenter.current().add(", in: wake)
+        XCTAssertTrue(permission < choice && choice < add)
+    }
+
+    /// The prompt and name use a UIKit text view. A save can begin while its keyboard is still up.
+    func testTheScheduleEditorsTextViewHonorsDisabledFields() throws {
+        let sheets = try code("RecapsSheets.swift")
+        let editor = section(sheets, from: "struct RecapScheduleEditor: View {", to: "\n}\n")
+        XCTAssertTrue(editor.contains(".disabled(working)"))
+        let shared = try code("RemindersSheets.swift")
+        let update = section(shared, from: "func updateUIView(_ view: KeptTextView, context: Context) {", to: "\n    }\n")
+        XCTAssertTrue(update.contains("view.isEditable = context.environment.isEnabled"))
+    }
+
     /// No copy, share, drag, text selection, link out, hand-off or network path, no notification code, no polling and
     /// no logging in the screens; and none of those in the alerts' adapter beyond its one notification.
     func testRecapsScreensHaveNoWayOutAndNoPolling() throws {
