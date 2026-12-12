@@ -163,7 +163,8 @@ public struct HistorySearchHit: Sendable, Equatable {
     }
 }
 
-/// A verified Ogg file kept in the history's own audio folder.
+/// A verified Ogg file kept in the history's own audio folder. Its identity is its window: two windows with the
+/// same audio (the same digest) are two clips, and one window is one clip however many day folders listed it.
 public struct HistoryAudioClip: Sendable, Equatable {
     /// The audio window the exporter asked for, from `_windows.jsonl`.
     public var start: Date
@@ -171,11 +172,12 @@ public struct HistoryAudioClip: Sendable, Equatable {
     /// SHA-256 of the file, which also names it in the audio folder.
     public var digest: String
     public var bytes: Int64
-    /// The local file, inside the history's audio folder. For playback on this iPhone only.
-    public var fileURL: URL
+    /// The local file, inside the history's audio folder. Internal since phase 6a-3: the app never sees a path; it
+    /// plays a clip only through `LimitlessHistoryStore.playbackAudio(for:)`, which opens and checks the file itself.
+    var fileURL: URL
     public var sourceLabel: String { ImportedHistorySource.label }
 
-    public init(start: Date, end: Date, digest: String, bytes: Int64, fileURL: URL) {
+    init(start: Date, end: Date, digest: String, bytes: Int64, fileURL: URL) {
         self.start = start
         self.end = end
         self.digest = digest

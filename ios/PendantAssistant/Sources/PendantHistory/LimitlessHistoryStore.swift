@@ -486,8 +486,8 @@ public actor LimitlessHistoryStore {
         return hits
     }
 
-    /// Verified audio whose window overlaps `interval`, by window start. Only files still present with their
-    /// recorded size are returned; each URL is inside the history's own audio folder, for playback here.
+    /// Verified audio whose window overlaps `interval`, by window start, one clip per window. Only files still present
+    /// with their recorded size are returned. Play one only through `playbackAudio(for:)`, which checks it in full.
     public func clips(overlapping interval: DateInterval) throws -> [HistoryAudioClip] {
         let db = try requireOpen()
         guard let vault else { return [] }
@@ -514,6 +514,59 @@ public actor LimitlessHistoryStore {
         _ = try requireOpen()
         guard let vault, vault.fileURL(digest: clip.digest, bytes: clip.bytes) == clip.fileURL else { return false }
         return vault.verify(digest: clip.digest, bytes: clip.bytes)
+    }
+
+    /// Opens a window's audio for playback on this iPhone (phase 6a-3). The window must still be stored with the audio
+    /// the link names (`HistoryPlaybackRefusal.gone` or `.changed` otherwise), and the file is opened by descriptor in
+    /// the history's own audio folder, without following a link, then checked in full through that descriptor: one
+    /// link, the recorded size and SHA-256, and an Ogg page first (`.damaged` otherwise). The result reads only that
+    /// open file and carries no path. Throws `HistoryStoreError` when the store can't be opened.
+    public func playbackAudio(for link: HistoryAudioLink) throws -> HistoryPlaybackAudio {
+        let db = try requireOpen()
+        guard let vault else { throw HistoryPlaybackRefusal.damaged }
+        var stored: (digest: String, bytes: Int64)?
+        try read(db) {
+            try db.query("SELECT digest, bytes FROM clips WHERE window_start = ? AND window_end = ?",
+                         [.integer(link.startMilliseconds), .integer(link.endMilliseconds)]) { row in
+                stored = (row.text(0), row.integer(1))
+            }
+        }
+        guard let stored else { throw HistoryPlaybackRefusal.gone }
+        guard stored.digest == link.digest, stored.bytes == link.bytes else { throw HistoryPlaybackRefusal.changed }
+        guard let descriptor = vault.openVerified(digest: link.digest, bytes: link.bytes) else {
+            throw HistoryPlaybackRefusal.damaged
+        }
+        return HistoryPlaybackAudio(start: link.start, end: link.end, byteCount: link.bytes, descriptor: descriptor)
+    }
+
+    /// The local days, in `timeZone`, that stored audio windows cover, oldest first, each once. A window that crosses
+    /// midnight is on both days. A window ending exactly at midnight is not on the next day.
+    public func audioDayNames(timeZone: TimeZone) throws -> [String] {
+        let db = try requireOpen()
+        var windows: [(Int64, Int64)] = []
+        try read(db) {
+            try db.query("SELECT window_start, window_end FROM clips ORDER BY window_start") { row in
+                windows.append((row.integer(0), row.integer(1)))
+            }
+        }
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = timeZone
+        var names = Set<String>()
+        for (start, end) in windows where end > start {
+            let first = Date(timeIntervalSince1970: Double(start) / 1000)
+            let last = Date(timeIntervalSince1970: Double(end - 1) / 1000)
+            guard var day = calendar.dateInterval(of: .day, for: first) else { continue }
+            // Windows are at most two hours (`HistoryLimits.maximumWindowMilliseconds`); the cap only bounds the loop.
+            for _ in 0..<3 {
+                let parts = calendar.dateComponents([.year, .month, .day], from: day.start)
+                if let year = parts.year, let month = parts.month, let date = parts.day {
+                    names.insert(String(format: "%04d-%02d-%02d", year, month, date))
+                }
+                guard day.end <= last, let next = calendar.dateInterval(of: .day, for: day.end) else { break }
+                day = next
+            }
+        }
+        return names.sorted()
     }
 
     /// Every import, newest first.

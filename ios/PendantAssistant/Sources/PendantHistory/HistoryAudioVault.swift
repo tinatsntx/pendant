@@ -4,6 +4,9 @@ import Foundation
 private func posixOpenAt(_ folder: Int32, _ name: String, _ flags: Int32) -> Int32 { openat(folder, name, flags) }
 private func posixCreateAt(_ folder: Int32, _ name: String, _ flags: Int32) -> Int32 { openat(folder, name, flags, 0o600) }
 private func posixWrite(_ descriptor: Int32, _ buffer: UnsafeRawPointer?, _ count: Int) -> Int { write(descriptor, buffer, count) }
+private func posixReadAt(_ descriptor: Int32, _ buffer: UnsafeMutableRawPointer?, _ count: Int, _ offset: Int64) -> Int {
+    pread(descriptor, buffer, count, off_t(offset))
+}
 
 /// Verified Ogg audio from imported history, kept apart from everything else: the history's own `audio`
 /// folder, never the recording archive. Each file is named by its SHA-256 (`<digest>.ogg`), so the same
@@ -133,6 +136,43 @@ struct HistoryAudioVault: Sendable {
         guard HistoryDigest.isHex(digest), let vault = try? openFolder() else { return false }
         defer { close(vault) }
         return verify(name: digest + ".ogg", in: vault, digest: digest, bytes: bytes)
+    }
+
+    /// Opens the file for `digest` for playback and checks it through the descriptor that will be read: a regular
+    /// file, not a link, with one link, exactly `bytes` long, starting with an Ogg page and with this SHA-256. The
+    /// hash is read with `pread`, so the descriptor's own offset is never used. Nil when any check fails; the caller
+    /// owns the returned descriptor.
+    func openVerified(digest: String, bytes: Int64) -> Int32? {
+        guard HistoryDigest.isHex(digest), bytes > 0, bytes <= limits.maximumAudioBytes, let vault = try? openFolder() else {
+            return nil
+        }
+        defer { close(vault) }
+        let descriptor = posixOpenAt(vault, digest + ".ogg", O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        guard descriptor >= 0 else { return nil }
+        var keep = false
+        defer { if !keep { close(descriptor) } }
+        var info = stat()
+        guard fstat(descriptor, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_nlink == 1,
+              Int64(info.st_size) == bytes else { return nil }
+        var hash = HistoryDigest()
+        var offset: Int64 = 0
+        var buffer = [UInt8](repeating: 0, count: 1 << 20)
+        while offset < bytes {
+            let wanted = Int(min(Int64(buffer.count), bytes - offset))
+            let count = buffer.withUnsafeMutableBytes { posixReadAt(descriptor, $0.baseAddress, wanted, offset) }
+            if count < 0 {
+                if errno == EINTR { continue }
+                return nil
+            }
+            guard count > 0 else { return nil }
+            let chunk = Data(buffer[0..<count])
+            if offset == 0 && !Self.startsAnOggPage(chunk) { return nil }
+            hash.update(chunk)
+            offset += Int64(count)
+        }
+        guard hash.hex() == digest else { return nil }
+        keep = true
+        return descriptor
     }
 
     /// Check the recheck file itself. Another window may have put the same digest in the vault.
