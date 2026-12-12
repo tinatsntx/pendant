@@ -537,6 +537,39 @@ private final class Fault: @unchecked Sendable {
         #expect(try included.store.directory.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup == false)
     }
 
+    @Test func replayingAnAlreadySelectedRecheckDoesNotReportAConflict() async throws {
+        let rig = StoreRig()
+        let folder = try rig.export()
+        let start = "2026-10-01T08:00:00-05:00"
+        let interval = DateInterval(start: try #require(HistoryTime.parse(start)), duration: 600)
+        let latest = fakeOgg("latest")
+        try folder.savedWindow("2026-10-01", startMs: milliseconds(start), endMs: milliseconds("2026-10-01T10:00:00-05:00"),
+                               file: "0800-1000.recheck-1791000000.ogg", audio: latest)
+        let first = try await rig.store.importFolder(at: folder.root)
+        try #require(first.state == .complete && first.clipsAdded == 1)
+        let clip = try #require(try await rig.store.clips(overlapping: interval).first)
+        try #require(try Data(contentsOf: clip.fileURL) == latest)
+        await rig.store.close()
+        let again = try await rig.store.importFolder(at: folder.root)
+        #expect(again.state == .complete)
+        #expect(!again.problems.contains { $0.kind == .audioConflict })
+        #expect(again.clipsAdded == 0 && again.clipsUnchanged == 1)
+        #expect(try Data(contentsOf: clip.fileURL) == latest)
+    }
+
+    @Test func theHistoryFolderCannotBeImportedUnderAnotherCapitalization() async throws {
+        let rig = StoreRig()
+        try await rig.store.open()
+        let alias = rig.support.appendingPathComponent(LimitlessHistoryStore.folderName.lowercased(), isDirectory: true)
+        if FileManager.default.fileExists(atPath: alias.path) {
+            await #expect(throws: HistoryStoreError.folderInsideHistory) { _ = try await rig.store.importFolder(at: alias) }
+        } else {
+            // On a case-sensitive volume the alternate spelling refers to a missing directory.
+            await #expect(throws: HistoryFolderError.notAFolder) { _ = try await rig.store.importFolder(at: alias) }
+        }
+        #expect(try await rig.store.imports().isEmpty)
+    }
+
     @Test func aFolderInsideTheHistoryIsRefused() async throws {
         let rig = StoreRig()
         try await rig.store.open()

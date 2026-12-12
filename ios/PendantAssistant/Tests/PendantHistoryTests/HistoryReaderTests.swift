@@ -192,6 +192,25 @@ private func kinds(_ batch: HistoryDayBatch) -> [HistoryProblem.Kind] { batch.pr
         #expect(day.entries.map(\.title) == ["Second read"])
     }
 
+    @Test func duplicateLifelogsKeepTheNewestKnownUpdateInTheirFirstPosition() throws {
+        let temp = TemporaryFolder()
+        let export = ExportFixture(in: temp)
+        let older = "2026-10-01T11:00:00Z", newer = "2026-10-01T12:00:00Z"
+        func copy(_ id: String, _ title: String, _ updated: String?) -> [String: Any] {
+            lifelog(id, start: "2026-10-01T09:00:00Z", end: "2026-10-01T09:01:00Z",
+                    title: title, updatedAt: updated)
+        }
+        try export.lifelogDay("2026-10-01", pages: [
+            [copy("a", "Newest", newer), copy("b", "Dated", older),
+             copy("c", "Undated", nil), copy("d", "First", newer)],
+            [copy("d", "Tie", newer), copy("c", "Updated", newer),
+             copy("b", "Missing", nil), copy("a", "Old", older)],
+        ])
+        let day = try LimitlessExportFolder(root: export.root).readDay("2026-10-01")
+        #expect(day.state == .complete)
+        #expect(day.entries.map(\.title) == ["Newest", "Dated", "Updated", "Tie"])
+    }
+
     @Test func linksAreNeverFollowed() throws {
         let temp = TemporaryFolder()
         let export = try standardExport(in: temp)
