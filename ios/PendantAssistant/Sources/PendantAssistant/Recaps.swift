@@ -498,13 +498,15 @@ public enum RecapWriterKey {
     }
 }
 
-/// The fingerprint of what an entry read: its kind and prompt, the day and its zone, and every allowed passage's
-/// recording, position and digest. A late transcript, a re-transcription or a Private mark changes it.
+/// The passage digest covers audio offsets and words. A clock correction also changes the
+/// time sent to the model and shown in citations, even when the audio offsets stay the same.
 public enum RecapFingerprint {
     public static func entry(kind: RecapKind, prompt: String, day: String, timeZone: TimeZone, passages: [TodoPassage],
                              digest: (String) -> String) -> String {
-        let lines = passages.map { "\($0.recordingID)\n\($0.ordinal)\n\($0.hash)" }
-        return digest("recap-entry-1\n\(kind.rawValue)\n\(prompt)\n\(day)\n\(timeZone.identifier)\n" + lines.joined(separator: "\n"))
+        let lines = passages.map {
+            "\($0.recordingID)\n\($0.ordinal)\n\($0.date.timeIntervalSinceReferenceDate.bitPattern)\n\($0.hash)"
+        }
+        return digest("recap-entry-2\n\(kind.rawValue)\n\(prompt)\n\(day)\n\(timeZone.identifier)\n" + lines.joined(separator: "\n"))
     }
 }
 

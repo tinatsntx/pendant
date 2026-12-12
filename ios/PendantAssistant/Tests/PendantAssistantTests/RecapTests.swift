@@ -567,7 +567,13 @@ struct EmptyRecapIndex: PassageIndexReading {
                            trigger: .wake, state: .ready, writer: "apple/system#prompt-1", fingerprint: "fp", body: body)
     let missing = await book.listing(entry)
     #expect(missing.heldBack && missing.answer == nil && missing.citations.isEmpty)
+    var removal = RecapRemoval(current: [])
+    await removal.include(body, using: marks)
+    let cleaned = removal.applying(to: body)
+    #expect(cleaned.answer == nil && cleaned.citations.isEmpty && cleaned.recordings.isEmpty)
+    #expect(cleaned.notices.contains(.privateRemoved))
     entry.body.provenance = recapOriginals.filter { entry.body.recordings.contains($0.key) }
+    #expect(removal.applying(to: entry.body) == entry.body)
     let shown = await book.listing(entry)
     #expect(shown.answer == body.answer && shown.citations.count == 1)
     marks.set([recapOther])

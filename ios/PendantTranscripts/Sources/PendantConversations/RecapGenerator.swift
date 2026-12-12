@@ -181,7 +181,12 @@ public struct RecapGenerator: Sendable {
 
     private func isCurrent(_ existing: RecapEntry, job: Job, day: ReadDay, status: AskModelStatus) -> Bool {
         guard existing.fingerprint == day.fingerprint, existing.kind == job.schedule.kind else { return false }
-        guard existing.body.recordings.allSatisfy({ existing.body.provenance?[$0] != nil }) else { return false }
+        // A shorter recording can have identical passages. Rebuild from the public reading
+        // even if cleanup never cleared the fingerprint of the old, withheld entry.
+        for id in existing.body.recordings {
+            guard let original = existing.body.provenance?[id]?.snapshot(of: id),
+                  original == day.day.sources[id] else { return false }
+        }
         if day.passages.isEmpty { return existing.state == .nothingToRecap }
         let hasModel: Bool
         if case .ready = status { hasModel = true } else { hasModel = false }

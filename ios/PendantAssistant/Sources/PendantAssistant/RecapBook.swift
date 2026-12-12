@@ -9,7 +9,8 @@ import PendantModels
 /// One line of a recap as shown now.
 public struct RecapItemListing: Sendable, Equatable {
     public var section: RecapSection
-    /// The line, or nil while a source is Private now or the marks can't judge it: then only its sources' times show.
+    /// The line is hidden if any input is Private or cannot be judged. Each cited passage
+    /// is checked separately, so a public quote can still show when another input is withheld.
     public var text: String?
     public var sources: [TodoSourceListing]
 }
