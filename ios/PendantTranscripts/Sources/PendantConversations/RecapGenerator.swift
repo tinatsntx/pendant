@@ -166,7 +166,7 @@ public struct RecapGenerator: Sendable {
     }
 
     private func read(_ job: Job) async throws -> ReadDay {
-        let day = try await TodoDay.read(job.occurrence.coveredDay, store: store, marks: marks)
+        let day = try await TodoDay.read(job.occurrence.coveredDay, store: store, marks: marks, in: calendar.timeZone)
         // A same-day prompt caught up later still reads the day only up to when it was due.
         let passages = day.passages.filter { $0.date < job.occurrence.due }
         let fingerprint = RecapFingerprint.entry(kind: job.schedule.kind, prompt: job.schedule.prompt, day: job.occurrence.coveredDay,

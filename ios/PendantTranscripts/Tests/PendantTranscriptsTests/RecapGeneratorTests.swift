@@ -632,3 +632,20 @@ final class RecapOutcomeBox: @unchecked Sendable {
     let pending = try await moved.needsWork()
     #expect(!pending)
 }
+
+@Test func aScheduledDayKeepsOriginalOrdinalsAcrossBothMidnights() async throws {
+    let cards = try makeCardsWorld(timeZone: .gmt)
+    defer { try? FileManager.default.removeItem(at: cards.root) }
+    let tokyo = try #require(TimeZone(identifier: "Asia/Tokyo"))
+    // One recording crosses local midnight, another spans the two dates in the UTC index.
+    try await cards.store.save(cardsTranscript(cardsID(10), start: recapAt(cardsDay1, "14:59:30"), [
+        (0, 20, "Yesterday."), (30, 50, "Local midnight.")
+    ]))
+    try await cards.store.save(cardsTranscript(cardsID(20), start: recapAt(cardsDay1, "23:59:30"), [
+        (0, 20, "Before storage midnight."), (30, 50, "After storage midnight.")
+    ]))
+    let day = try await TodoDay.read(cardsDay2, store: cards.store, marks: TestMarks(), in: tokyo)
+    #expect(day.passages.map(\.text) == ["Local midnight.", "Before storage midnight.", "After storage midnight."])
+    #expect(day.passages.map(\.ordinal) == [1, 0, 1])
+    #expect(Set(day.versions.keys) == Set([cardsID(10), cardsID(20)]))
+}
