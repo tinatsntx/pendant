@@ -976,6 +976,12 @@ func todoItem(_ id: String, _ state: TodoState, due: String? = nil, day: String 
     }
     let monday = TodoDue(day: "2026-12-07"), friday = TodoDue(day: "2026-12-04")
     let sentence = "I need to call Alice on Monday and email Bob on Friday."
+    #expect(try dates("After work feed the dog on Monday, call Alice on Friday.", "feed the dog", "call Alice") == [monday, friday])
+    let december = TodoDue(day: "2026-12-11")
+    for date in ["11 December", "the 11th of December", "December 11"] {
+        #expect(try dates("Call Alice on Friday, \(date), email Bob.", "Call Alice", "email Bob") == [december, nil], "\(date)")
+    }
+    #expect(try dates("Llama a Ana el viernes, 11 de diciembre, escribe a Luis.", "Llama a Ana", "escribe a Luis") == [december, nil])
     for line in ["Call Alice and when you get the book on Friday, email Bob on Monday.",
                  "Call Alice, when you open the file on Friday, email Bob on Monday."] {
         #expect(try dates(line, "Call Alice", "email Bob") == [nil, monday], "\(line)")
@@ -1132,6 +1138,9 @@ func todoItem(_ id: String, _ state: TodoState, due: String? = nil, day: String 
         ("Return the DVDs and books to the library on Friday.", "Return the DVDs", friday),
         ("Pick up the dry cleaning and files from the office on Friday.", "Pick up the dry cleaning", friday),
         ("Buy stamps and locks for the gym on Friday.", "Buy stamps", friday),
+        ("Check windows and closed doors on Friday.", "Check windows", friday),
+        ("Send photos and booking details on Friday.", "Send photos", friday),
+        ("Pack folders and filing supplies on Friday.", "Pack folders", friday),
         ("Buy apples, water, and bread on Friday.", "Buy apples", friday),
         ("Call Alice, please email Bob tomorrow.", "Call Alice", nil),
         ("Call Alice on Monday, please email Bob on Friday.", "email Bob", friday),
@@ -1164,6 +1173,8 @@ func todoItem(_ id: String, _ state: TodoState, due: String? = nil, day: String 
     for (first, second, sentence) in [
         ("Call Alice", "Email Bob", "I need to call Alice, email Bob tomorrow"),
         ("Pay rent", "Call Alice", "Before Friday pay rent and call Alice"),
+        ("Feed the dog", "Call Alice", "After work feed the dog, call Alice"),
+        ("Feed the dog", "Call Alice", "Before Friday feed the dog and call Alice"),
         ("Call Alice", "Email Bob", "After lunch call Alice, email Bob"),
         ("Call Alice", "Email Bob", "Call Alice and when you get home email Bob"),
         ("Paga la renta", "Llama a Ana", "Antes del viernes paga la renta y llama a Ana"),
@@ -1221,6 +1232,8 @@ func todoItem(_ id: String, _ state: TodoState, due: String? = nil, day: String 
     for (title, sentence) in [
         ("Call Alice and the plumber", "I need to call Alice and a plumber"),
         ("Return the DVDs and books", "I need to return the DVDs and books to the library"),
+        ("Check windows and closed doors", "I need to check windows and closed doors on Friday"),
+        ("Send photos and booking details", "I need to send photos and booking details to Alice"),
         ("Pick up milk and orders", "I need to pick up milk and orders for Bob"),
         ("Buy milk and bread", "I need to buy milk and a loaf of bread"),
         ("Call Alice and Lee", "I need to call Alice and Lee about the party"),
@@ -1264,6 +1277,9 @@ func todoItem(_ id: String, _ state: TodoState, due: String? = nil, day: String 
 /// A shared object does not make two instructions interchangeable (PR #62, r4895480539).
 /// A recipient's spelling matters even when it also inflects a Spanish verb.
 @Test func actionsAndRecipientsKeepTheirRoles() {
+    for sentence in ["I have books", "She has files", "We have orders"] {
+        #expect(!TodoDedupe.key(sentence).contains("!"), "\(sentence)")
+    }
     for (one, other) in [
         ("Book a hotel room", "Cancel a hotel room"),
         ("I will be booking a hotel room", "I will be canceling a hotel room"),
@@ -1457,6 +1473,7 @@ func todoItem(_ id: String, _ state: TodoState, due: String? = nil, day: String 
     }
     for (title, first, second) in [
         ("Adjust the heater and check the alarm", "Turn on the heater and check the alarm", "Turn off the heater and check the alarm"),
+        ("Adjust the heater and check the alarm", "Turn on the heater. Check the alarm.", "Turn off the heater. Check the alarm."),
         ("Pay the invoice and check the alarm", "Pay invoice 101 and check the alarm", "Pay invoice 102 and check the alarm"),
         ("Adjust the heater and check the lamp", "Turn on the heater and turn off the lamp", "Turn off the heater and turn on the lamp"),
     ] {
