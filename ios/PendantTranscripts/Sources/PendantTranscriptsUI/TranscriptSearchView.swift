@@ -2,7 +2,8 @@ import PendantTranscripts
 import SwiftUI
 
 /// Phrase search over transcripts. A host can add a toolbar item for the current results, such as a
-/// hand-off of the matching passages, with `resultsAccessory`.
+/// hand-off of the matching passages, with `resultsAccessory`, and open it with words already in the field
+/// (`query`, a scheduled prompt no model answered), which the owner can change.
 public struct TranscriptSearchView<ResultsAccessory: View>: View {
     private enum SearchState {
         case idle, searching, results([TranscriptSearchHit]), failed(String)
@@ -14,11 +15,12 @@ public struct TranscriptSearchView<ResultsAccessory: View>: View {
     @State private var query = ""
     @State private var state = SearchState.idle
 
-    public init(store: TranscriptStore, onSelect: @escaping (String, TimeInterval) -> Void,
+    public init(store: TranscriptStore, query: String = "", onSelect: @escaping (String, TimeInterval) -> Void,
                 @ViewBuilder resultsAccessory: @escaping (String, [TranscriptSearchHit]) -> ResultsAccessory) {
         self.store = store
         self.onSelect = onSelect
         self.resultsAccessory = resultsAccessory
+        _query = State(initialValue: query)
     }
 
     public var body: some View {
@@ -71,7 +73,7 @@ public struct TranscriptSearchView<ResultsAccessory: View>: View {
 }
 
 extension TranscriptSearchView where ResultsAccessory == EmptyView {
-    public init(store: TranscriptStore, onSelect: @escaping (String, TimeInterval) -> Void) {
-        self.init(store: store, onSelect: onSelect, resultsAccessory: { _, _ in EmptyView() })
+    public init(store: TranscriptStore, query: String = "", onSelect: @escaping (String, TimeInterval) -> Void) {
+        self.init(store: store, query: query, onSelect: onSelect, resultsAccessory: { _, _ in EmptyView() })
     }
 }

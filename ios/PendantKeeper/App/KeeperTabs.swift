@@ -1,6 +1,7 @@
 import Foundation
 
 /// Keeper's tabs from parity plan §4: Today · Ask · Reminders · Recordings · Pendant. Reminders joined in Phase 4a-2.
+/// Recaps (phase 4b-2) are not a tab: they open from Today's Recaps button and from a recap alert's tap.
 ///
 /// The layout is an open owner decision [A]. To go back to the earlier four tabs (Today · Recordings · Sync ·
 /// Archive), change the `TabView` in `PendantKeeperApp.swift` back and drop `.ask`, `.reminders` and `.pendant`
@@ -51,9 +52,11 @@ enum PendantTabSection: String, CaseIterable, Hashable, Sendable {
 
 #if !SWIFT_PACKAGE
 import Observation
+import PendantAssistant
 import SwiftUI
 
-/// Which tab is shown, and a chat the Ask tab should open (from Today's Ask entry).
+/// Which tab is shown, a chat the Ask tab should open (from Today's Ask entry), and the Recaps pages a tap on a recap
+/// alert should open on Today (phase 4b-2).
 @MainActor
 @Observable
 final class KeeperNavigation {
@@ -62,13 +65,38 @@ final class KeeperNavigation {
         case chat(String)
     }
 
+    /// Recaps pages to open on Today, numbered so a second tap on the same alert opens them again.
+    struct RecapRequest: Equatable {
+        let number: Int
+        let pages: [RecapRoute]
+    }
+
     var tab: KeeperTab = .today
     /// Set by Today's Ask entry; the Ask tab opens it and clears it.
     var askRequest: AskRequest?
+    /// Set by a tap on a recap alert, possibly before any screen exists (a tap that launched Keeper); Today opens it
+    /// once its library is shown, and clears it.
+    private(set) var recapRequest: RecapRequest?
+    private var recapRequests = 0
 
     func openAsk(_ request: AskRequest) {
         askRequest = request
         tab = .ask
+    }
+
+    /// A tap on a recap alert: Today shows the history, then the entry the alert named (`RecapRoute.pages(for:)`),
+    /// on top of whatever it shows, so nothing open there is lost.
+    func openRecaps(_ route: RecapAlertRoute) {
+        recapRequests += 1
+        recapRequest = RecapRequest(number: recapRequests, pages: RecapRoute.pages(for: route))
+        tab = .today
+    }
+
+    /// The pages to open, once: Today takes them as it opens them.
+    func takeRecapRequest() -> [RecapRoute]? {
+        guard let request = recapRequest else { return nil }
+        recapRequest = nil
+        return request.pages
     }
 }
 

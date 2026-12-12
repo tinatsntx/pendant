@@ -479,9 +479,12 @@ struct RemindersListsSheet: View {
 
 /// The detail sheet's to-do text: editable, and never a way out. It has no edit menu (so no copy, cut, share,
 /// look-up or translate), refuses copy and cut from a hardware keyboard, can't be dragged, and has Writing Tools
-/// off (#32 is off).
+/// off (#32 is off). Recaps' schedule editor uses it for a scheduled prompt's name and question (phase 4b-2), with
+/// its own VoiceOver label.
 struct RemindersTextEditor: UIViewRepresentable {
     @Binding var text: String
+    /// What VoiceOver calls the field.
+    var label = "To-do text"
 
     func makeUIView(context: Context) -> KeptTextView {
         let view = KeptTextView()
@@ -495,7 +498,7 @@ struct RemindersTextEditor: UIViewRepresentable {
         view.dataDetectorTypes = []
         view.textDragInteraction?.isEnabled = false
         if #available(iOS 18.2, *) { view.writingToolsBehavior = .none }
-        view.accessibilityLabel = "To-do text"
+        view.accessibilityLabel = label
         view.text = text
         return view
     }

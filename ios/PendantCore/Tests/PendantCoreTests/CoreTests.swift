@@ -755,6 +755,9 @@ final class FormatAndSafetyTests: XCTestCase {
             // The morning recap and scheduled prompts (phase 4b-1) keep their schedules and history in the same store
             // and are written by the charging run's recap step and the foreground catch-up, from this one adapter.
             if keeperFile == "KeeperRecaps.swift" { permitted += ["PendantAssistantStore", "PendantConversations"] }
+            // The opt-in recap alerts (phase 4b-2) post one local notification after a charging run and route its tap,
+            // from this one file: a fixed title and counts only, never recap text.
+            if keeperFile == "KeeperRecapAlerts.swift" { permitted.append("UserNotifications") }
             // Ask's mic (phase 3b-2) dictates on this iPhone only (requiresOnDeviceRecognition), from this one file.
             if keeperFile == "AskDictation.swift" { permitted += ["AVFoundation", "Speech"] }
             // The Shortcuts actions (keeper-ai-design.md §2.2) are the only App Intents.

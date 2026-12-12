@@ -97,7 +97,9 @@ final class KeeperAutomation {
     /// Phase 4b-1: the morning recap and scheduled prompts, written after the to-dos within the same deadline, never
     /// during a sync batch, with their own retry count and lock (`KeeperRecaps.chargeStep`, `RecapChargeRun`). They ask
     /// for another run through the same charging request, with no earliest start of their own; the next run due was
-    /// queued at the start of this wake. What they made waits in `KeeperRecapsService.lastReady` for the next slice.
+    /// queued at the start of this wake. Recaps' screens read again (`KeeperRecapsService.changed`), and then, only
+    /// here in a charging wake and only when the owner turned them on, one alert says what is ready, counts only
+    /// (phase 4b-2, `KeeperRecapAlerts.announceAfterWake`).
     private func writeRecaps(engine: SyncEngine, deadline: Date, afterTranscription transcription: (any Error)?) async {
         guard let media else { return }
         let store: TranscriptStore
@@ -110,6 +112,7 @@ final class KeeperAutomation {
                                                  queueNext: { await KeeperRecapsService.shared.queueNextRun() },
                                                  requestCharging: { try self.requestCharging(nil) })
         KeeperRecapsService.shared.changed(made)
+        await KeeperRecapAlerts.announceAfterWake()
     }
 
     /// Phase 4a-1: the to-dos, pulled after the conversation cards within the same deadline, never during a sync

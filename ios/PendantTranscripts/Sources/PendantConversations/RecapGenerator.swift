@@ -8,7 +8,7 @@ import PendantTranscripts
 // to-dos do (`TodoDay`: the passages the shared source check allows now, Private ones left out), and writes only
 // history entries, through `RecapStore` (`AssistantStore` in Keeper). It never reads the daily notes.
 
-/// What one run made: how it ended, and every entry it added or updated, for the next slice's notification.
+/// What one run made: how it ended, and every entry it added or updated, for the screens to read again (phase 4b-2).
 public struct RecapRunResult: Sendable, Equatable {
     public var outcome: ConversationRunOutcome
     /// Entries added or updated, newest run first. IDs and counts only.
@@ -24,9 +24,13 @@ public struct RecapRunResult: Sendable, Equatable {
 ///
 /// A run is one schedule on one local date (`RecapOccurrence`), so however often it is triggered (a charging wake, a
 /// second wake, Keeper opening, a retry) it has one entry: the first run stores it, a later one updates it in place
-/// only when what it reads changed (its fingerprint: every allowed passage's recording, position and digest, the
-/// day's zone and the prompt) or a better writer can now write it (the model where the extractive engine or no model
-/// wrote it). So a transcript saved late, within the catch-up window, updates the entry to include it.
+/// only when what it reads changed (its fingerprint, `RecapFingerprint`: every allowed passage's recording, position,
+/// start time and digest, the day's zone and the prompt, so a corrected recording clock that moves a passage's time
+/// without changing its words rewrites it too), when the transcript reading it kept for a recording it draws on (the
+/// revision, version and covered span in `RecapBody.provenance`) is no longer the one saved now (a re-transcription
+/// over fewer pages can leave the passages alike), or when a better writer can now write it (the model where the
+/// extractive engine or no model wrote it). So a transcript saved late, within the catch-up window, updates the entry
+/// to include it. Any of these rewrites the entry in place and never announces it again.
 ///
 /// Before each entry and again before its commit it checks for a sync batch, that the Private marks give the answer
 /// the day was read with and (before the commit) that the transcripts read as they did; the commit also compares the

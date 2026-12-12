@@ -185,6 +185,7 @@ struct KeeperLibraryTab: View {
     let section: Section
     @Environment(SyncEngine.self) private var engine
     @Environment(KeeperAutomation.self) private var automation
+    @Environment(KeeperNavigation.self) private var navigation
     @Environment(\.scenePhase) private var scenePhase
     @State private var path = NavigationPath()
     @State private var aiState = KeeperAIState.shared
@@ -215,6 +216,23 @@ struct KeeperLibraryTab: View {
                             KeeperPassageDestination(recordingID: id, offset: offset)
                         case .starred:
                             StarredPassagesView(privacyRevision: aiState.privacyRevision, onSelect: openPassage)
+                        }
+                    }
+                    // Today's Recaps (phase 4b-2): history, an entry, schedules, and from an entry a cited passage
+                    // (built only by `RecapRoute.playing`) or the transcript search a prompt no model answered offers.
+                    .navigationDestination(for: RecapRoute.self) { route in
+                        switch route {
+                        case let .passage(id, offset):
+                            KeeperPassageDestination(recordingID: id, offset: offset)
+                        case let .search(words):
+                            if let store = media.transcripts {
+                                TranscriptSearchView(store: store, query: words, onSelect: openPassage)
+                                    .navigationTitle("Search Transcripts")
+                            } else {
+                                transcriptsUnavailable
+                            }
+                        case .history, .entry, .schedules:
+                            RecapPage(route: route)
                         }
                     }
             } else {
@@ -269,9 +287,16 @@ struct KeeperLibraryTab: View {
                     // A day listed only for its AI notes shows just them (`TodayListing.content`).
                     AINotesSection(day: day)
                 })
-                // Ask with recent chats, and the Starred list (phase 3b-2).
+                // Ask with recent chats, the Starred list (phase 3b-2) and Recaps (phase 4b-2).
                 .safeAreaInset(edge: .top, spacing: 0) {
-                    TodayAskEntry(privacyRevision: aiState.privacyRevision) { path.append(Destination.starred) }
+                    TodayAskEntry(privacyRevision: aiState.privacyRevision, openStarred: { path.append(Destination.starred) },
+                                  openRecaps: { path.append(RecapRoute.history) })
+                }
+                // A recap alert's tap (`KeeperNavigation.openRecaps`): its pages go on top of whatever Today shows,
+                // so nothing open there, such as an unsaved schedule edit, is thrown away. Taken once.
+                .onChange(of: navigation.recapRequest, initial: true) { _, _ in
+                    guard let pages = navigation.takeRecapRequest() else { return }
+                    for page in pages { path.append(page) }
                 }
             } else {
                 transcriptsUnavailable
