@@ -473,7 +473,7 @@ public enum TodoExtraction {
         if let last = subject.last,
            ["i", "we", "you", "he", "she", "they", "it", "yo", "tu", "usted", "the", "a", "an", "my", "your"].contains(last)
             || (last == "de" && ["antes", "despues"].contains(words[cue]))
-            || verb.hasSuffix("s") || verb.hasSuffix("ed") {
+            || verb.hasSuffix("s") || (verb.hasSuffix("ed") && TodoDedupe.actionByForm[verb] != verb) {
             return lead.endIndex
         }
         return nil
@@ -530,6 +530,7 @@ public enum TodoExtraction {
         var sawAction = false
         let languageJoin = QueryTerms.language(of: String(sentence)) == .spanish ? "y" : "and"
         var listJoin = languageJoin
+        var previousVerb: String?
         var pendingPrefix: Int?
         var index = words.startIndex
         while index < words.endIndex {
@@ -562,7 +563,8 @@ public enum TodoExtraction {
             // is known. A trailing date without an instruction stays where it was.
             if prefixed && verb == nil {
                 // Keep "Friday, December 11" together.
-                let continuation = TodoDueDates.weekdays[previous] != nil && TodoDueDates.months[words[start]] != nil
+                let continuation = TodoDueDates.weekdays[previous] != nil
+                    && TodoDueDates.startsCalendarDate(at: 0, in: Array(lead.prefix(4)))
                 if sawAction, pendingPrefix == nil, joined || !continuation {
                     pendingPrefix = start
                 }
@@ -572,7 +574,7 @@ public enum TodoExtraction {
                 continue
             }
             if sawAction {
-                let list = continuesList(after: join, with: part)
+                let list = continuesList(after: join, with: part, previousVerb: previousVerb)
                 // A date can precede a recipient or object ("on Friday for Lee").
                 let modifier = lead.last.map { ["for", "with", "from", "the", "a", "an", "my", "your", "con", "para"].contains($0) } ?? false
                 guard (prefixed && !modifier) || !TodoDedupe.actionDirections(Array(tail)).isEmpty
@@ -594,6 +596,7 @@ public enum TodoExtraction {
             }
             if let verb {
                 let word = words[verb]
+                previousVerb = word
                 listJoin = ["reserve", "revise"].contains(word) ? languageJoin
                     : (TodoDedupe.spanishOnlyForms.contains(word) ? "y" : "and")
             }
@@ -615,11 +618,14 @@ public enum TodoExtraction {
     }
 
     /// Use the same list boundaries for deadlines and for matching an owner's decision.
-    fileprivate static func continuesList(after join: String, with part: ArraySlice<String>) -> Bool {
+    fileprivate static func continuesList(after join: String, with part: ArraySlice<String>, previousVerb: String? = nil) -> Bool {
         guard join == "and" || join == "y", let first = part.first else { return false }
-        // A bare "books" after "and" is a list entry. "She books" still has
-        // a subject for roleWords, and "when she books" still opens a trigger.
-        if first.hasSuffix("s"), TodoDedupe.contextualForms[first] != nil { return true }
+        // "Files", "closed doors" and "booking details" can continue an object
+        // list. Keep parallel actions such as "booking a room and ordering lunch".
+        if let base = TodoDedupe.contextualForms[first], base != first {
+            let parallel = ["ing", "ed"].contains { first.hasSuffix($0) && previousVerb?.hasSuffix($0) == true }
+            if !parallel { return true }
+        }
         let rest = part.dropFirst()
         guard let next = rest.first else { return true }
         // A Spanish inflection alone does not introduce a new task after English
@@ -796,7 +802,8 @@ public enum TodoDedupe {
         let subjectsByClause = clauses.map(subjects)
         var quotes = Array(repeating: [String](), count: clauses.count)
         for source in sources {
-            for quote in actionClauses(TodoExtraction.instruction(in: source.quote)) {
+            let parts = TodoExtraction.sentences(in: source.quote).flatMap { actionClauses(TodoExtraction.instruction(in: $0)) }
+            for quote in parts {
                 let quoted = subjects(quote)
                 let scores = subjectsByClause.map { $0.intersection(quoted).count }
                 guard let best = scores.max(), best > 0, let i = scores.firstIndex(of: best),
@@ -849,8 +856,13 @@ public enum TodoDedupe {
             guard contextual != nil || possibleName else { return word }
             let joined = index > 0 && TodoExtraction.joins.contains(words[index - 1])
                 && !TodoExtraction.continuesList(after: words[index - 1], with: words[index...])
-            let inflected = contextual != nil && contextual != word && index > 0
-                && ["i", "we", "you", "he", "she", "they", "it", "am", "is", "are", "be", "m", "re", "ve", "have", "has", "had"].contains(words[index - 1])
+            let previous = index > 0 ? words[index - 1] : ""
+            let be = ["am", "is", "are", "be", "m", "re", "was", "were"].contains(previous)
+            let inflected = contextual != nil && contextual != word && (
+                (word.hasSuffix("s") && ["he", "she", "it"].contains(previous))
+                || (word.hasSuffix("ing") && be)
+                || (word.hasSuffix("ed") && (be || ["i", "we", "you", "he", "she", "they", "it", "ve", "have", "has", "had"].contains(previous)))
+            )
             if index == open || joined || inflected || TodoExtraction.speakersCue(words, before: index, open: open) {
                 return contextual.map { "!" + $0 } ?? word
             }

@@ -133,7 +133,9 @@ public enum TodoDueDates {
 
     /// Whether a month and a day start at `index`: "December 11", "Dec 11th", "11 December", "11 de diciembre", read
     /// as `date(in:)` reads them.
-    private static func startsCalendarDate(at index: Int, in words: [String]) -> Bool {
+    static func startsCalendarDate(at start: Int, in words: [String]) -> Bool {
+        guard start < words.count else { return false }
+        let index = ["the", "el"].contains(words[start]) ? start + 1 : start
         guard index + 1 < words.count else { return false }
         let word = words[index], next = words[index + 1]
         if months[word] != nil, word != "mar", dayOfMonth(next) != nil { return true }
