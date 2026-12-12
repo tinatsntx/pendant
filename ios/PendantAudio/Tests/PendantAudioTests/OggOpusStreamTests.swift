@@ -310,6 +310,49 @@ final class OggOpusStreamTests: XCTestCase {
         XCTAssertEqual(strongestFrequency(steady, sampleRate: 48_000), 440, accuracy: 4)
     }
 
+    func testTenMillisecondPacketsKeepTheirDuration() throws {
+        let packets = try encodedTone(seconds: 2, packetFrames: 480)
+        XCTAssertEqual(packets.count, 200)
+        XCTAssertTrue(packets.allSatisfy { $0.samples == 480 })
+        let source = MemorySource(OggFixture().build(packets).data)
+        let info = try OggOpusStream.scan(source)
+        let reader = try OggOpusPCMReader(source: source, info: info, from: 0)
+        let decoded = try decodeAll(reader)
+        XCTAssertEqual(reader.concealedPackets, 0)
+        XCTAssertEqual(Double(decoded.samples.count), 96_000.0 - 312, accuracy: 480)
+        let steady = decoded.samples.dropFirst(24_000).prefix(24_000)
+        guard steady.count == 24_000 else { return XCTFail("Too little audio to measure the tone") }
+        XCTAssertEqual(strongestFrequency(steady, sampleRate: 48_000), 440, accuracy: 4)
+    }
+
+    func testStereoOutputGainAppliesToBothChannels() throws {
+        let packets = try encodedTone(seconds: 1, channels: 2)
+        func peaks(gain: Int16) throws -> [Float] {
+            var fixture = OggFixture()
+            fixture.channels = 2
+            fixture.gainQ8 = gain
+            let source = MemorySource(fixture.build(packets).data)
+            let info = try OggOpusStream.scan(source)
+            let reader = try OggOpusPCMReader(source: source, info: info, from: 0)
+            let chunk = try XCTUnwrap(reader.nextChunk())
+            XCTAssertEqual(reader.concealedPackets, 0)
+            defer { withExtendedLifetime(chunk) {} }
+            let channels = try XCTUnwrap(chunk.buffer.floatChannelData)
+            let count = Int(chunk.buffer.format.channelCount)
+            XCTAssertEqual(count, 2)
+            return (0..<count).map { channel in
+                let samples = UnsafeBufferPointer(start: channels[channel], count: chunk.frames)
+                return samples.reduce(Float.zero) { max($0, abs($1)) }
+            }
+        }
+        let reference = try peaks(gain: 0)
+        let quieter = try peaks(gain: -6 * 256)
+        for (original, adjusted) in zip(reference, quieter) {
+            XCTAssertGreaterThan(original, 0.05)
+            XCTAssertEqual(adjusted, original * 0.5011872, accuracy: 0.001)
+        }
+    }
+
     func testDecodingFromAPositionStartsThere() throws {
         var fixture = OggFixture()
         fixture.segmentsPerPage = 30

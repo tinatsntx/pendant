@@ -24,6 +24,7 @@ struct OggFixture {
     var serial: UInt32 = 0x5EED
     var channels: UInt8 = 1
     var preSkip: UInt16 = 312
+    var gainQ8: Int16 = 0
     var family: UInt8 = 0
     var version: UInt8 = 1
     /// Granule-clock position of the first audio sample.
@@ -42,7 +43,7 @@ struct OggFixture {
         data.append(contentsOf: [version, channels])
         data.append(little(preSkip))
         data.append(little(UInt32(16_000)))
-        data.append(little(UInt16(0)))
+        data.append(little(gainQ8))
         data.append(family)
         return data
     }
@@ -173,20 +174,21 @@ final class MemorySource: OggOpusByteSource, @unchecked Sendable {
     }
 }
 
-/// Real Opus packets for `seconds` of a 440 Hz tone at 48 kHz, from Apple's encoder: 20 ms each.
-func encodedTone(seconds: Int, channels: Int = 1) throws -> [FixturePacket] {
+/// Real Opus packets for `seconds` of a 440 Hz tone at 48 kHz, from Apple's encoder.
+func encodedTone(seconds: Int, channels: Int = 1, packetFrames: Int = 960) throws -> [FixturePacket] {
     let rate = 48_000
     let frames = rate * seconds
     let input = try XCTUnwrap(AVAudioFormat(standardFormatWithSampleRate: Double(rate), channels: AVAudioChannelCount(channels)))
     var description = AudioStreamBasicDescription(
-        mSampleRate: Double(rate), mFormatID: kAudioFormatOpus, mFormatFlags: 0, mBytesPerPacket: 0, mFramesPerPacket: 960,
+        mSampleRate: Double(rate), mFormatID: kAudioFormatOpus, mFormatFlags: 0, mBytesPerPacket: 0,
+        mFramesPerPacket: UInt32(packetFrames),
         mBytesPerFrame: 0, mChannelsPerFrame: UInt32(channels), mBitsPerChannel: 0, mReserved: 0)
     let opus = try XCTUnwrap(AVAudioFormat(streamDescription: &description))
     let encoder = try XCTUnwrap(AVAudioConverter(from: input, to: opus))
     encoder.bitRate = 32_000 * channels
     encoder.primeMethod = .none
     let tone = ToneSource(format: input, frames: frames)
-    let wanted = frames / 960
+    let wanted = frames / packetFrames
     let output = AVAudioCompressedBuffer(format: encoder.outputFormat, packetCapacity: AVAudioPacketCount(wanted + 8),
                                          maximumPacketSize: encoder.maximumOutputPacketSize)
     var error: NSError?
