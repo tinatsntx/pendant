@@ -976,6 +976,10 @@ func todoItem(_ id: String, _ state: TodoState, due: String? = nil, day: String 
     }
     let monday = TodoDue(day: "2026-12-07"), friday = TodoDue(day: "2026-12-04")
     let sentence = "I need to call Alice on Monday and email Bob on Friday."
+    #expect(try dates("Call Alice, on Friday, and email Bob on Monday.", "Call Alice", "email Bob") == [friday, monday])
+    #expect(try dates("Call Alice, on Friday, Bob, and email Carol on Monday.", "Call Alice", "email Carol") == [friday, monday])
+    #expect(try dates("Call Alice on Monday, on Friday, email Bob.", "Call Alice", "email Bob") == [monday, friday])
+    #expect(try dates("Call Alice, before Friday, email Bob.", "Call Alice", "email Bob") == [nil, friday])
     #expect(try dates("Before Friday pay rent and call Alice.", "pay rent", "call Alice") == [friday, nil])
     #expect(try dates("After work buy milk on Monday, call Alice on Friday.", "buy milk", "call Alice") == [monday, friday])
     #expect(try dates("Call Alice on Monday and when you get home email Bob on Friday.", "Call Alice", "email Bob") == [monday, friday])
@@ -1118,6 +1122,7 @@ func todoItem(_ id: String, _ state: TodoState, due: String? = nil, day: String 
         ("I need to buy apples and water on Friday.", "buy apples", friday),
         ("I need to call Alice and Lee on Friday.", "call Alice", friday),
         ("Call Alice, Lee and Bob on Friday.", "Call Alice", friday),
+        ("Call Alice, before the book club on Friday.", "Call Alice", friday),
         ("Buy apples, water, and bread on Friday.", "Buy apples", friday),
         ("Call Alice, please email Bob tomorrow.", "Call Alice", nil),
         ("Call Alice on Monday, please email Bob on Friday.", "email Bob", friday),
@@ -1347,6 +1352,13 @@ func todoItem(_ id: String, _ state: TodoState, due: String? = nil, day: String 
 @Test func aLeadingConditionKeepsTheActionsDecision() throws {
     for (title, sentence) in [
         ("Call Alice", "When you get home, call Alice"),
+        ("Call Alice", "When Mom gets home, call Alice"),
+        ("Call Alice", "Call Alice, when Mom calls"),
+        ("Call Alice", "Call Alice, if the file is ready"),
+        ("Call Alice", "Call Alice, until the store opens"),
+        ("Call Alice", "Call Alice, before the book club on Friday"),
+        ("Buy milk", "Buy milk on Monday and on Friday for Lee"),
+        ("Llama a Ana", "Después de comprar pan, llama a Ana"),
         ("Call Alice", "When you get home call Alice"),
         ("Email Bob", "Once you finish the report, email Bob"),
         ("Ask him about the keys", "If you see Bob, ask him about the keys"),
@@ -1405,6 +1417,9 @@ func todoItem(_ id: String, _ state: TodoState, due: String? = nil, day: String 
     }
     for (sentence, quote) in [
         ("When you call Alice on Monday, email Bob on Friday", "email Bob"),
+        ("When Bob calls Alice on Monday, email Carol on Friday", "email Carol"),
+        ("Antes de llamar a Ana el lunes, escribe a Luis el viernes", "escribe a Luis"),
+        ("Cuando reserve el hotel el lunes, escribe a Luis el viernes", "escribe a Luis"),
         ("Okay, when you call Alice on Monday, email Bob on Friday", "email Bob"),
         ("Well, also, when you call Alice on Monday, email Bob on Friday", "email Bob"),
         ("Bueno, cuando llames a Ana el lunes, escribe a Luis el viernes", "escribe a Luis"),
