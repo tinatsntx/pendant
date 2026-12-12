@@ -6,7 +6,8 @@ import UniformTypeIdentifiers
 // Phase 6a-2 of the parity plan (docs/keeper-ai-design.md §21): Keeper's read-only Limitless history screens, pushed
 // on Today's navigation stack. What they decide is in PendantHistory (`HistoryScreens.swift`, `HistoryImportFlow.swift`)
 // and `KeeperHistory`; these views only draw it. Every entry, day and hit is labelled Limitless history and drawn
-// verbatim: no Markdown, links, selection, copy, share, drag, playback, model, Ask, recap or reminder path.
+// verbatim: no Markdown, links, selection, copy, share, drag, model, Ask, recap or reminder path. Audio windows (phase
+// 6a-3, §22) are listed here and played only on their own page (`HistoryAudioViews.swift`).
 
 extension View {
     /// Today's Limitless history pages: the history, a day and an entry.
@@ -63,6 +64,7 @@ struct HistoryPage: View {
         case .history: HistoryHome()
         case .day(let link): HistoryDayPage(link: link)
         case .entry(let link): HistoryEntryScreen(link: link)
+        case .audio(let link): HistoryAudioScreen(link: link)
         }
     }
 }
@@ -221,7 +223,7 @@ private struct HistoryHome: View {
             Text("Import")
         } footer: {
             if !history.isImporting {
-                Text(verbatim: HistoryWording.noKeeperCopy + " " + HistoryWording.audioLater)
+                Text(verbatim: HistoryWording.noKeeperCopy + " " + HistoryWording.audioHere)
             }
         }
     }
@@ -265,7 +267,7 @@ private struct HistoryHome: View {
                 } header: {
                     Text("Days")
                 } footer: {
-                    Text(verbatim: "Each entry is listed once, on the local day it starts.")
+                    Text(verbatim: HistoryWording.daysFooter)
                 }
             }
         } else {
@@ -366,6 +368,7 @@ private struct HistoryDayPage: View {
     @State private var history = KeeperHistory.shared
     @Environment(\.scenePhase) private var scenePhase
     @State private var entries: [HistoryEntrySummary]?
+    @State private var audioRows: [HistoryAudioRow] = []
     @State private var problem: String?
     @State private var reads = HistoryReadClock()
     @State private var attempt = 0
@@ -386,7 +389,7 @@ private struct HistoryDayPage: View {
                 }
             } else if let entries {
                 if entries.isEmpty {
-                    Section { Text(verbatim: HistoryWording.dayEmpty) }
+                    Section { Text(verbatim: audioRows.isEmpty ? HistoryWording.dayEmpty : HistoryWording.audioOnlyDay) }
                 } else {
                     Section {
                         ForEach(entries, id: \.id) { entry in
@@ -402,6 +405,7 @@ private struct HistoryDayPage: View {
                         Text(verbatim: HistoryWording.privateMarks)
                     }
                 }
+                HistoryAudioSection(rows: audioRows, zone: link.timeZone)
             } else if history.isImporting {
                 Section { Text(verbatim: HistoryWording.waitForImport) }
             } else {
@@ -421,6 +425,7 @@ private struct HistoryDayPage: View {
         guard scenePhase == .active, !history.isImporting else { return }
         guard let store = history.storeIfPresent() else {
             entries = []
+            audioRows = []
             problem = nil
             return
         }
@@ -428,8 +433,10 @@ private struct HistoryDayPage: View {
         let ticket = reads.begin()
         do {
             let read = try await KeeperHistory.entries(on: link, in: store)
+            let audio = try await KeeperHistory.audio(on: link, in: store)
             guard reads.accepts(ticket), !Task.isCancelled, !history.isImporting, history.revision == revision else { return }
             entries = read
+            audioRows = audio
             problem = nil
         } catch {
             guard reads.accepts(ticket), !Task.isCancelled, !history.isImporting, history.revision == revision else { return }
@@ -461,6 +468,7 @@ private struct HistoryEntryScreen: View {
     @State private var history = KeeperHistory.shared
     @Environment(\.scenePhase) private var scenePhase
     @State private var shown = Shown.loading
+    @State private var audioRows: [HistoryAudioRow] = []
     @State private var reads = HistoryReadClock()
     @State private var attempt = 0
     @State private var scrolled = false
@@ -500,6 +508,7 @@ private struct HistoryEntryScreen: View {
                     Section {
                         HistoryEntryHeading(page: page, zone: zone)
                     }
+                    HistoryAudioSection(rows: audioRows, zone: zone)
                     Section {
                         ForEach(page.rows) { row in
                             HistorySegmentRow(row: row, zone: zone)
@@ -507,7 +516,7 @@ private struct HistoryEntryScreen: View {
                                 .accessibilityFocused($focused, equals: row.ordinal)
                         }
                     } footer: {
-                        Text(verbatim: HistoryWording.onDevice + " " + HistoryWording.privateMarks + " " + HistoryWording.audioLater)
+                        Text(verbatim: HistoryWording.onDevice + " " + HistoryWording.privateMarks + " " + HistoryWording.audioHere)
                     }
                 }
             }
@@ -540,7 +549,10 @@ private struct HistoryEntryScreen: View {
         let ticket = reads.begin()
         do {
             let page = try await KeeperHistory.page(for: link, in: store)
+            var audio: [HistoryAudioRow] = []
+            if let page { audio = try await KeeperHistory.audio(for: page, zone: zone, in: store) }
             guard reads.accepts(ticket), !Task.isCancelled, !history.isImporting, history.revision == revision else { return }
+            audioRows = audio
             shown = page.map(Shown.page) ?? .gone
         } catch {
             guard reads.accepts(ticket), !Task.isCancelled, !history.isImporting, history.revision == revision else { return }
@@ -631,5 +643,12 @@ enum HistoryDates {
 
     static func span(_ start: Date, _ end: Date, _ zone: TimeZone) -> String {
         time(start, zone) + " \u{2013} " + endTime(start, end, zone)
+    }
+
+    /// An audio window's times, with a date wherever it leaves the page's day or crosses midnight.
+    static func window(_ row: HistoryAudioRow, _ zone: TimeZone) -> String {
+        let start = row.showsStartDate ? dateTime(row.start, zone) : time(row.start, zone)
+        let end = row.showsEndDate ? dateTime(row.end, zone) : time(row.end, zone)
+        return start + " \u{2013} " + end
     }
 }

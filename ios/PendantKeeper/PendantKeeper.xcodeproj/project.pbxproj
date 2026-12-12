@@ -574,6 +574,16 @@
       isa = PBXBuildFile;
       fileRef = 0000000000000000000A6A03;
     };
+    0000000000000000000A6A05 = {
+      isa = PBXFileReference;
+      lastKnownFileType = sourcecode.swift;
+      path = HistoryAudioViews.swift;
+      sourceTree = "<group>";
+    };
+    0000000000000000000A6A06 = {
+      isa = PBXBuildFile;
+      fileRef = 0000000000000000000A6A05;
+    };
     00000000000000000000006D = {
       isa = PBXFileReference;
       lastKnownFileType = sourcecode.swift;
@@ -707,6 +717,7 @@
         0000000000000000000A4D05,
         0000000000000000000A6A01,
         0000000000000000000A6A03,
+        0000000000000000000A6A05,
       );
       path = App;
       sourceTree = "<group>";
@@ -829,6 +840,7 @@
         0000000000000000000A4D06,
         0000000000000000000A6A02,
         0000000000000000000A6A04,
+        0000000000000000000A6A06,
       );
       runOnlyForDeploymentPostprocessing = 0;
     };

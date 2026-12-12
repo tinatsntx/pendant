@@ -1,5 +1,6 @@
 import Foundation
 import Observation
+import PendantAudio
 import PendantHistory
 #if canImport(UIKit)
 import UIKit
@@ -7,7 +8,8 @@ import UIKit
 
 /// Keeper's imported Limitless history (parity plan phase 6a-2, docs/keeper-ai-design.md §21): the one shared store,
 /// the one import that may run, and the reads the history screens and Today make. Read-only: the history is only
-/// shown. Nothing here sends, shares, exports, plays or asks a model about it.
+/// shown, and since phase 6a-3 (§22) its audio is played here. Nothing here sends, shares, exports or asks a model about
+/// it.
 ///
 /// - **One store, made lazily.** `LimitlessHistoryStore` lives in Keeper's support folder
 ///   (`Application Support/Pendant Keeper/Limitless History`, out of the device backup). It is made the first time
@@ -19,6 +21,10 @@ import UIKit
 /// - **No folder is remembered.** The chosen folder's URL lives only for its import: no bookmark, no saved path,
 ///   no logging. Its security-scoped access is held for the whole import and ended on every path
 ///   (`HistoryImportRun`).
+/// - **One player** (phase 6a-3). `audio` plays only what `openAudio` hands it: a window's file, opened and checked in
+///   full by the store (`playbackAudio(for:)`), read through `HistoryClipBytes`. No URL or path reaches it. Opening
+///   another window closes the last; leaving its page, an import starting or ending closes it; the app leaving the
+///   screen or the iPhone locking pauses it. It never plays until the owner taps Play.
 @MainActor
 @Observable
 final class KeeperHistory {
@@ -31,11 +37,16 @@ final class KeeperHistory {
     /// The days with history in Today's zone, as Today's list last read them, for its day pages' link.
     private(set) var todayDays: Set<String> = []
     private(set) var todayZone: TimeZone = .current
+    /// The one player for imported audio.
+    let audio = OggOpusPlayer()
+    /// The window `audio` holds, if any.
+    private(set) var audioLink: HistoryAudioLink?
 
     @ObservationIgnored private var store: LimitlessHistoryStore?
     @ObservationIgnored private var importTask: Task<Void, Never>?
     @ObservationIgnored private var watchers: [any NSObjectProtocol] = []
     @ObservationIgnored private var retryWatchers: [any NSObjectProtocol] = []
+    @ObservationIgnored private var audioWatchers: [any NSObjectProtocol] = []
     @ObservationIgnored private var todayClock = HistoryReadClock()
     #if canImport(UIKit)
     @ObservationIgnored private var backgroundTime = UIBackgroundTaskIdentifier.invalid
@@ -70,6 +81,8 @@ final class KeeperHistory {
     /// Imports the folder the owner just chose in Files. Does nothing while an import runs.
     func startImport(_ folder: URL) {
         guard let ticket = slot.begin() else { return }
+        // The import may replace or remove the audio being played.
+        closeAudio()
         guard let support = Self.supportFolder() else {
             importEnded(ticket, .refused(.storeUnavailable))
             return
@@ -95,6 +108,7 @@ final class KeeperHistory {
         guard slot.finish(ticket, outcome) else { return }
         importTask = nil
         stopWatching()
+        closeAudio()
         // Even a refused import may have opened the store and set a damaged copy aside: read again.
         todayClock.historyChanged()
         revision += 1
@@ -154,7 +168,8 @@ final class KeeperHistory {
 
     /// What the history screen lists.
     struct Overview: Sendable, Equatable {
-        /// Local days with at least one entry, newest first, including days with no Keeper recordings.
+        /// Local days with at least one entry or audio window, newest first, including days with no Keeper
+        /// recordings. A day with only audio is listed, so audio with no lifelog can still be reached.
         var days: [String]
         /// The last import's report, as the store saved it (an import Keeper closed during reads as interrupted).
         var lastImport: HistoryImportReport?
@@ -166,10 +181,10 @@ final class KeeperHistory {
     }
 
     nonisolated static func overview(of store: LimitlessHistoryStore, zone: TimeZone) async throws -> Overview {
-        let days = try await store.dayNames(timeZone: zone)
+        let days = try await store.historyDayNames(timeZone: zone)
         let last = try await store.imports().first
         let setAside = await store.setAside
-        return Overview(days: HistoryDays.newestFirst(days), lastImport: last, setAside: !setAside.isEmpty)
+        return Overview(days: days, lastImport: last, setAside: !setAside.isEmpty)
     }
 
     /// A day's entries, each lifelog once on the day it starts, through the on-device source check.
@@ -207,7 +222,7 @@ final class KeeperHistory {
         guard let store else { return trimmed.isEmpty ? cached : [] }
         do {
             if let ticket {
-                let days = try await store.dayNames(timeZone: zone)
+                let days = try await store.historyDayNames(timeZone: zone)
                 await shared.rememberTodayDays(days, zone: zone, ticket: ticket)
                 return days
             }
@@ -247,6 +262,74 @@ final class KeeperHistory {
         retryWatchers = []
         todayClock.historyChanged()
         revision += 1
+    }
+
+    // MARK: Audio
+
+    /// The audio windows a day page lists: every window overlapping the local day, one row each.
+    nonisolated static func audio(on link: HistoryDayLink, in store: LimitlessHistoryStore) async throws -> [HistoryAudioRow] {
+        guard let day = link.interval else { return [] }
+        return HistoryAudioRow.rows(try await store.clips(overlapping: day), reference: day.start, timeZone: link.timeZone)
+    }
+
+    /// The audio windows an entry page lists: every window overlapping the entry's start to end, one row each.
+    nonisolated static func audio(for page: HistoryEntryPage, zone: TimeZone,
+                                  in store: LimitlessHistoryStore) async throws -> [HistoryAudioRow] {
+        let span = DateInterval(start: page.start, end: max(page.start, page.end))
+        return HistoryAudioRow.rows(try await store.clips(overlapping: span), reference: page.start, timeZone: zone)
+    }
+
+    /// Opens `link`'s audio in the one player, closing whatever it held. Nothing plays until the owner taps Play.
+    /// Does nothing during an import, which can change the audio.
+    func openAudio(_ link: HistoryAudioLink) {
+        guard !isImporting else { return }
+        let store = storeIfPresent()
+        audioLink = link
+        watchAudio()
+        audio.prepare {
+            guard let store else { throw OggOpusFailure(HistoryPlaybackRefusal.gone.message) }
+            do {
+                return HistoryClipBytes(audio: try await store.playbackAudio(for: link))
+            } catch let refusal as HistoryPlaybackRefusal {
+                throw OggOpusFailure(refusal.message)
+            } catch {
+                throw OggOpusFailure(HistoryWording.audioUnavailable)
+            }
+        }
+    }
+
+    /// Closes the player when it holds `link` (its page left), or whatever it holds when `link` is nil.
+    func closeAudio(_ link: HistoryAudioLink? = nil) {
+        if let link, link != audioLink { return }
+        audioLink = nil
+        audio.close()
+        for watcher in audioWatchers { NotificationCenter.default.removeObserver(watcher) }
+        audioWatchers = []
+    }
+
+    /// While a window is open: pause it when Keeper leaves the screen or the iPhone locks. Notifications only.
+    private func watchAudio() {
+        #if canImport(UIKit)
+        guard audioWatchers.isEmpty else { return }
+        let names = [UIApplication.didEnterBackgroundNotification, UIApplication.protectedDataWillBecomeUnavailableNotification]
+        audioWatchers = names.map { name in
+            NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.audio.suspend() }
+            }
+        }
+        #endif
+    }
+}
+
+/// The only way imported audio reaches the player: a file the store opened and checked, read in bounded pieces. It has
+/// no URL or path, so nothing else can be played through it.
+private struct HistoryClipBytes: OggOpusByteSource {
+    let audio: HistoryPlaybackAudio
+
+    var byteCount: Int64 { audio.byteCount }
+
+    func read(at offset: Int64, maximum: Int) throws -> Data {
+        try audio.read(at: offset, maximum: maximum)
     }
 }
 

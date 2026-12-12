@@ -51,7 +51,51 @@ public struct HistoryDayLink: Hashable, Sendable {
     public var timeZone: TimeZone { TimeZone(identifier: timeZoneID) ?? .current }
 
     /// The day's first instant, for showing its date.
-    public var start: Date? { HistoryTime.interval(ofDay: day, in: timeZone)?.start }
+    public var start: Date? { interval?.start }
+
+    /// The whole local day, from its first instant to the next day's, even when the clocks skip midnight.
+    public var interval: DateInterval? { HistoryTime.interval(ofDay: day, in: timeZone) }
+}
+
+/// One imported audio window to open (phase 6a-3): the window the exporter asked for and the audio it held when the
+/// page listed it. Only a sane window with a well-formed digest makes one. The window is its identity (`window`): a
+/// later import can change its audio, which the player then refuses as changed, and two windows with identical audio
+/// stay two links.
+public struct HistoryAudioLink: Hashable, Sendable {
+    /// A window's identity: its start and end, in milliseconds since 1970, as the store keys it.
+    public struct Window: Hashable, Sendable {
+        public let start: Int64
+        public let end: Int64
+    }
+
+    public let startMilliseconds: Int64
+    public let endMilliseconds: Int64
+    /// SHA-256 of the audio the window held when it was listed.
+    public let digest: String
+    public let bytes: Int64
+
+    public init?(startMilliseconds: Int64, endMilliseconds: Int64, digest: String, bytes: Int64) {
+        // Match the export reader's epoch bound before subtracting the two timestamps.
+        guard startMilliseconds >= 0, endMilliseconds > startMilliseconds,
+              endMilliseconds - startMilliseconds <= HistoryLimits.standard.maximumWindowMilliseconds,
+              HistoryDigest.isHex(digest), bytes > 0 else { return nil }
+        self.startMilliseconds = startMilliseconds
+        self.endMilliseconds = endMilliseconds
+        self.digest = digest
+        self.bytes = bytes
+    }
+
+    /// The link for a stored clip.
+    public init?(_ clip: HistoryAudioClip) {
+        let start = (clip.start.timeIntervalSince1970 * 1000).rounded()
+        let end = (clip.end.timeIntervalSince1970 * 1000).rounded()
+        guard start.isFinite, end.isFinite, abs(start) < 1e15, abs(end) < 1e15 else { return nil }
+        self.init(startMilliseconds: Int64(start), endMilliseconds: Int64(end), digest: clip.digest, bytes: clip.bytes)
+    }
+
+    public var window: Window { Window(start: startMilliseconds, end: endMilliseconds) }
+    public var start: Date { Date(timeIntervalSince1970: Double(startMilliseconds) / 1000) }
+    public var end: Date { Date(timeIntervalSince1970: Double(endMilliseconds) / 1000) }
 }
 
 /// Every page of the Limitless history screens, pushed on Today's own navigation stack so Back always works.
@@ -60,6 +104,8 @@ public enum HistoryRoute: Hashable, Sendable {
     case history
     case day(HistoryDayLink)
     case entry(HistoryEntryLink)
+    /// One audio window's player (phase 6a-3).
+    case audio(HistoryAudioLink)
 }
 
 // MARK: The import slot
@@ -422,7 +468,17 @@ public enum HistoryWording {
     public static let about = "Text you exported from Limitless with api_export.py and imported here. Keeper keeps its own copy on this iPhone, apart from your recordings, and only shows it: it can't be changed, copied or shared here."
     public static let onDevice = "Limitless history stays on this iPhone and out of its iCloud backup. It isn't used by Ask, recaps or reminders, and is never sent to a model, handed to another app or exported."
     public static let privateMarks = "Private switches cover Keeper's own recordings and days. They don't hide Limitless history."
-    public static let audioLater = "Audio from the export is checked and kept for a later update. It can't be played yet."
+    public static let audioHere = "Audio from the export plays only here, on this iPhone. It can't be shared, saved elsewhere or used by Ask, recaps or reminders."
+    public static let audioSection = "Audio windows"
+    public static let audioFooter = "Each window is the stretch of time the exporter asked for, up to two hours. Its sound isn't matched to the words, so a time inside it is counted from the window's start and may not line up with an entry."
+    public static let audioTitle = "Limitless audio"
+    public static let audioRowPrefix = "Audio"
+    public static let audioOnlyDay = "No entries start on this day. Its audio windows are below."
+    public static let audioPreparing = "Checking Keeper's copy of the audio…"
+    public static let audioWaitForImport = "Audio is available when the import ends."
+    public static let audioUnavailable = "Keeper couldn't open its copy of the history. If the iPhone is locked, unlock it and try again."
+    public static let daysFooter = "Each entry is listed once, on the local day it starts. Audio windows are listed on every day they cover."
+    public static let audioNoAutoPlay = "Nothing plays until you tap Play. Audio stops when you leave this page, lock the iPhone or switch apps."
     public static let empty = "No Limitless history yet"
     public static let emptyDetail = "Choose the folder api_export.py wrote, the one with the lifelogs and audio folders. Keeper only reads it and never changes it."
     public static let importButton = "Import Export Folder…"

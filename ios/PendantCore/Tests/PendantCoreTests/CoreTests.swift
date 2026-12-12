@@ -759,10 +759,12 @@ final class FormatAndSafetyTests: XCTestCase {
             // from this one file: a fixed title and counts only, never recap text.
             if keeperFile == "KeeperRecapAlerts.swift" { permitted.append("UserNotifications") }
             // Imported Limitless history (phase 6a-2) is read through its one shared store and drawn read-only, from these
-            // two files only. PendantHistory holds no network code and no path to raw pages or the ledger (PendantAssistant's
-            // BoundaryTests); the views use UniformTypeIdentifiers only to let the owner choose a folder in Files.
+            // files only. PendantHistory holds no network code and no path to raw pages or the ledger (PendantAssistant's
+            // BoundaryTests); the views use UniformTypeIdentifiers only to let the owner choose a folder in Files. Its
+            // audio (phase 6a-3) plays from its own page through PendantAudio's Ogg Opus player.
             if keeperFile == "KeeperHistory.swift" { permitted.append("PendantHistory") }
             if keeperFile == "HistoryViews.swift" { permitted += ["PendantHistory", "UniformTypeIdentifiers"] }
+            if keeperFile == "HistoryAudioViews.swift" { permitted.append("PendantHistory") }
             // Ask's mic (phase 3b-2) dictates on this iPhone only (requiresOnDeviceRecognition), from this one file.
             if keeperFile == "AskDictation.swift" { permitted += ["AVFoundation", "Speech"] }
             // The Shortcuts actions (keeper-ai-design.md §2.2) are the only App Intents.
