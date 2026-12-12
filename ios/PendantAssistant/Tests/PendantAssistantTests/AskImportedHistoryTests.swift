@@ -1062,6 +1062,48 @@ private struct ObservedImportedHistory: ImportedHistoryReading {
         #expect(!allowed)
     }
 
+    /// A mark can change after the earlier entry was checked but before assembly finishes.
+    /// Its words must stay out even when the follow-up only found a recording.
+    @Test(arguments: [false, true], [false, true])
+    func finalDayMarksAlsoCoverEarlierAnswers(unreadable: Bool, recordingOnly: Bool) async throws {
+        let world = HistoryWorld()
+        let history = world.history
+        let marks = world.marks
+        history.add(entryA, start: askNoon("2026-11-20"), ["SYNTHETIC old lantern"])
+        let first = try world.engine(apple: [.text(#"SECRET-FIRST [1 "old lantern"]."#), .finish], recordings: false)
+        let opening = try #require(await collect(first.ask("lantern")).turn)
+        #expect(opening.answer?.sources == [entryA])
+
+        world.index.add(askID(10), day: "2026-11-29", ["The deposit is two months."])
+        let reads = history.entryReadCount
+        var later = try world.engine(apple: [.text(#"Two [1 "deposit is two months"]."#), .finish])
+        later.importedHistory = ObservedImportedHistory(base: history, onAvailability: {
+            if history.entryReadCount > reads {
+                marks.setStretches(unreadable ? nil : [dayStretch("2026-11-20")])
+            }
+        })
+        let scope = AskScope(dates: recordingOnly ? .last7Days : .allDays)
+        let followUp = await collect(later.ask("deposit", scope: scope, chatID: opening.chatID))
+        let answer = try #require(followUp.turn?.answer)
+        #expect(history.entryReadCount > reads)
+        #expect(world.probes.apple.requests.count == 2)
+        let request = try #require(world.probes.apple.requests.last)
+        let prompt = sentText(request)
+        #expect(prompt.contains("lantern"))
+        #expect(prompt.contains("deposit is two months"))
+        #expect(!prompt.contains("SYNTHETIC old lantern"))
+        #expect(!prompt.contains("SECRET-FIRST"))
+        #expect(prompt.contains(AskPromptText.answerLeftOut))
+        #expect(!ImportedHistorySource.mustStayOnDevice(request.sources))
+        #expect(answer.sources == [askID(10)])
+        #expect(answer.provenance[entryA] == nil)
+        #expect(!answer.notices.contains(.quotesHistory))
+        if !recordingOnly {
+            let reason: AskNotice = unreadable ? .historyNotSearched(AskWording.historyDaysUnknown) : .historyPrivateLeftOut
+            #expect(answer.notices.contains(reason))
+        }
+    }
+
     @Test func reimportDuringFollowUpDropsTheCurrentStalePassage() async throws {
         let world = HistoryWorld()
         let history = world.history
