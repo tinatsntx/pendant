@@ -1298,3 +1298,34 @@ func todoItem(_ id: String, _ state: TodoState, due: String? = nil, day: String 
         }
     }
 }
+
+/// A condition or interjection is not another instruction for the owner to dismiss.
+@Test func aLeadingConditionKeepsTheActionsDecision() throws {
+    for (title, sentence) in [
+        ("Call Alice", "When you get home, call Alice"),
+        ("Call Alice", "When you get home call Alice"),
+        ("Email Bob", "Once you finish the report, email Bob"),
+        ("Ask him about the keys", "If you see Bob, ask him about the keys"),
+        ("Buy milk", "After you pick up the kids, buy milk"),
+        ("Call Alice", "Look, I need to call Alice"),
+        ("Llama a Ana", "Cuando termines el informe, llama a Ana"),
+        ("Llama a Ana", "Si ves a Luis, llama a Ana"),
+    ] {
+        let passage = todoPassage(34, sentence)
+        let candidate = TodoCandidate(text: sentence, due: nil, sources: [passage.source(quote: sentence)])
+        let marker = Todo(id: "d", text: "", state: .dismissed, origin: .extracted,
+                          day: "2026-12-02", created: todoDate(), updated: todoDate(),
+                          dedupeKey: TodoDedupe.key(title), sources: [passage.source(quote: "")])
+        #expect(!candidate.dedupeKey.contains("|"), "\(sentence)")
+        #expect(TodoDedupe.suppresses(marker, candidate), "\(sentence)")
+    }
+    for sentence in ["When you get home on Friday, call Alice", "On Friday when you get home, call Alice"] {
+        let item = try #require(TodoExtraction.candidate(text: "Call Alice", quote: "call Alice", in: sentence,
+                                                        passage: todoPassage(35, sentence), timeZone: todoZone))
+        #expect(item.due == TodoDue(day: "2026-12-04"), "\(sentence)")
+    }
+    for sentence in ["When you get home, call Alice, email Bob", "On Friday call Alice, email Bob",
+                     "Pick up the kids, buy milk", "Look for the keys, call Alice"] {
+        #expect(TodoDedupe.key(sentence).split(separator: "|").count == 2, "\(sentence)")
+    }
+}
