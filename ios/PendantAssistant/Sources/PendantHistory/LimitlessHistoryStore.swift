@@ -183,14 +183,29 @@ public actor LimitlessHistoryStore {
             report.emptyWindows += batch.emptyWindows
             var clips: [(window: HistoryAudioWindow, digest: String, bytes: Int64)] = []
             for window in batch.windows {
-                do throws(HistoryAudioVault.Failure) {
-                    switch try vault.store(window, day: day, from: folder) {
+                do {
+                    // Prefer the stored bytes even when a newer recheck disagrees. The original
+                    // candidate can repair a damaged local copy without copying the conflicting file.
+                    var wanted = window
+                    try db.query("SELECT digest, bytes FROM clips WHERE window_start = ? AND window_end = ?",
+                                 [.integer(window.startMilliseconds), .integer(window.endMilliseconds)]) { row in
+                        let digest = row.text(0), bytes = row.integer(1)
+                        wanted.candidates.removeAll { $0.digest != digest || $0.bytes != bytes }
+                    }
+                    if wanted.candidates.count != window.candidates.count {
+                        report.note([HistoryProblem(.audioConflict, day: day)])
+                    }
+                    guard !wanted.candidates.isEmpty else { continue }
+                    switch try vault.store(wanted, day: day, from: folder) {
                     case .stored(let digest, let bytes), .present(let digest, let bytes):
                         clips.append((window, digest, bytes))
                     }
+                } catch let failure as HistoryAudioVault.Failure {
+                    report.note([HistoryProblem(failure.kind, day: day)])
+                    if failure.full { stop = .full }
+                    else if failure.kind == .audioNotSaved { stop = .unavailable }
                 } catch {
-                    report.note([HistoryProblem(error.kind, day: day)])
-                    if error.full { stop = .full }
+                    stop = (mapped(error) as? HistoryStoreError) == .full ? .full : .unavailable
                 }
                 if stop != nil { break }
             }
@@ -198,6 +213,7 @@ public actor LimitlessHistoryStore {
                 report.note([HistoryProblem(.dayNotSaved, day: day)])
                 break
             }
+            if clips.isEmpty && (batch.state == .rejected || batch.state == .absent) { continue }
             do {
                 let counts = try saveDay(batch, clips: clips, importID: report.id, db: db)
                 report.daysSaved += 1
@@ -246,40 +262,7 @@ public actor LimitlessHistoryStore {
             counts = DayCounts()
             switch batch.state {
             case .complete, .incomplete, .truncated:
-                var stored: String?
-                try db.query("SELECT state FROM days WHERE day = ?", [.text(batch.day)]) { stored = $0.text(0) }
-                if stored == HistoryDayState.complete.rawValue && batch.state != .complete {
-                    counts.problems.append(HistoryProblem(.dayAlreadyComplete, day: batch.day))
-                    break
-                }
-                for entry in batch.entries {
-                    switch try upsert(entry, importID: importID, db: db) {
-                    case .added: counts.added += 1
-                    case .changed: counts.changed += 1
-                    case .unchanged: counts.unchanged += 1
-                    }
-                }
-                // A fuller read of the day replaces its earlier provisional entries: lifelogs read before
-                // from this day without `_complete.json` and no longer listed are removed. A day read only
-                // partway (truncated) removes nothing.
-                if batch.state != .truncated {
-                    let listed = Set(batch.entries.map(\.id))
-                    var provisional: [String] = []
-                    try db.query("SELECT id FROM entries WHERE source_day = ? AND complete = 0", [.text(batch.day)]) {
-                        provisional.append($0.text(0))
-                    }
-                    for id in provisional where !listed.contains(id) {
-                        try deleteEntry(id, db: db)
-                        counts.removed += 1
-                    }
-                }
-                let state = batch.state == .complete ? HistoryDayState.complete : .incomplete
-                try db.execute("""
-                    INSERT INTO days (day, state, time_zone, import_id, entries) VALUES (?, ?, ?, ?, ?)
-                    ON CONFLICT(day) DO UPDATE SET state = excluded.state, time_zone = excluded.time_zone,
-                        import_id = excluded.import_id, entries = excluded.entries
-                    """, [.text(batch.day), .text(state.rawValue), .optional(batch.timeZone), .text(importID),
-                          .integer(Int64(batch.entries.count))])
+                try saveEntries(batch, importID: importID, db: db, counts: &counts)
             case .rejected, .absent:
                 break
             }
@@ -304,6 +287,53 @@ public actor LimitlessHistoryStore {
         return counts
     }
 
+    private func saveEntries(_ batch: HistoryDayBatch, importID: String, db: HistoryDatabase,
+                             counts: inout DayCounts) throws {
+        // A folder name alone does not say which instants were exported. A provisional export
+        // has no zone, so judge its rows by start time against each completed interval.
+        func interval(_ name: String?) -> DateInterval? {
+            guard let name, let zone = TimeZone(identifier: name) else { return nil }
+            return HistoryTime.interval(ofDay: batch.day, in: zone)
+        }
+        var covered: [DateInterval] = []
+        if batch.state != .complete {
+            try db.query("SELECT time_zone FROM days WHERE day = ? AND state = 'complete'", [.text(batch.day)]) {
+                if let day = interval($0.optionalText(0)) { covered.append(day) }
+            }
+        }
+        var skipped = false
+        for entry in batch.entries {
+            if covered.contains(where: { $0.start <= entry.start && entry.start < $0.end }) {
+                skipped = true
+                continue
+            }
+            switch try upsert(entry, importID: importID, db: db) {
+            case .added: counts.added += 1
+            case .changed: counts.changed += 1
+            case .unchanged: counts.unchanged += 1
+            }
+        }
+        if skipped { counts.problems.append(HistoryProblem(.dayAlreadyComplete, day: batch.day)) }
+
+        // Only a fully readable manifest can establish that an earlier entry disappeared.
+        guard batch.state == .complete, !batch.problems.contains(where: { $0.kind == .lifelogUnusable }),
+              let day = interval(batch.timeZone), let zone = batch.timeZone else { return }
+        let listed = Set(batch.entries.map(\.id))
+        var provisional: [String] = []
+        try db.query("SELECT id FROM entries WHERE source_day = ? AND complete = 0 AND start >= ? AND start < ?",
+                     [.text(batch.day), .real(day.start.timeIntervalSince1970), .real(day.end.timeIntervalSince1970)]) {
+            provisional.append($0.text(0))
+        }
+        for id in provisional where !listed.contains(id) {
+            try deleteEntry(id, db: db)
+            counts.removed += 1
+        }
+        try db.execute("""
+            INSERT OR REPLACE INTO days (day, state, time_zone, import_id, entries)
+            VALUES (?, 'complete', ?, ?, ?)
+            """, [.text(batch.day), .text(zone), .text(importID), .integer(Int64(batch.entries.count))])
+    }
+
     private enum UpsertOutcome { case added, changed, unchanged }
 
     private func upsert(_ entry: HistoryEntry, importID: String, db: HistoryDatabase) throws -> UpsertOutcome {
@@ -311,29 +341,35 @@ public actor LimitlessHistoryStore {
         var storedComplete = false
         var storedUpdated: Date?
         var storedHash = ""
-        try db.query("SELECT complete, updated, content_hash FROM entries WHERE id = ?", [.text(entry.id)]) { row in
+        var storedDay = ""
+        try db.query("SELECT complete, updated, content_hash, source_day FROM entries WHERE id = ?", [.text(entry.id)]) { row in
             found = true
             storedComplete = row.integer(0) != 0
             storedUpdated = row.optionalDate(1)
             storedHash = row.text(2)
+            storedDay = row.text(3)
         }
         let hash = entry.contentHash
         guard found else {
             try insert(entry, hash: hash, importID: importID, db: db)
             return .added
         }
-        // An incomplete copy never replaces a complete one.
-        if storedComplete && !entry.complete { return .unchanged }
-        if hash == storedHash {
-            if entry.complete && !storedComplete {
-                try db.execute("UPDATE entries SET complete = 1, source_day = ?, time_zone = ?, import_id = ? WHERE id = ?",
-                               [.text(entry.sourceDay), .optional(entry.timeZone), .text(importID), .text(entry.id)])
-            }
+        // Prefer complete copies, then the latest known update. When a lifelog spans two
+        // folders with no distinct update times, replaying the earlier day must not undo the later one.
+        if entry.complete != storedComplete {
+            guard entry.complete else { return .unchanged }
+        } else if entry.updated != storedUpdated {
+            guard let updated = entry.updated, updated > (storedUpdated ?? .distantPast) else { return .unchanged }
+        } else if entry.sourceDay < storedDay {
             return .unchanged
         }
-        // Different content: a complete copy replaces an incomplete one; otherwise the later `updatedAt`
-        // wins, and with no `updatedAt` to compare, the copy read last.
-        if entry.complete == storedComplete, let storedUpdated, let updated = entry.updated, updated < storedUpdated {
+        if hash == storedHash {
+            if entry.complete != storedComplete || entry.updated != storedUpdated || entry.sourceDay != storedDay {
+                try db.execute("""
+                    UPDATE entries SET complete = ?, updated = ?, source_day = ?, time_zone = ?, import_id = ? WHERE id = ?
+                    """, [.integer(entry.complete ? 1 : 0), .optional(entry.updated), .text(entry.sourceDay),
+                          .optional(entry.timeZone), .text(importID), .text(entry.id)])
+            }
             return .unchanged
         }
         try deleteEntry(entry.id, db: db)
@@ -423,7 +459,7 @@ public actor LimitlessHistoryStore {
     /// most `limit` (1 to 500). The phrase is always quoted, so no word in it is read as search syntax.
     public func search(phrase: String, limit: Int = 50) throws -> [HistorySearchHit] {
         let words = phrase.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !words.isEmpty, words.utf8.count <= 1_000 else { return [] }
+        guard !words.isEmpty, words.utf8.count <= 1_000, !words.utf8.contains(0) else { return [] }
         let expression = "\"" + words.replacingOccurrences(of: "\"", with: "\"\"") + "\""
         let db = try requireOpen()
         var hits: [HistorySearchHit] = []
@@ -467,7 +503,8 @@ public actor LimitlessHistoryStore {
     /// Whether a clip's file still has its size and SHA-256, read again in full (before playback, say).
     public func verify(_ clip: HistoryAudioClip) throws -> Bool {
         _ = try requireOpen()
-        return vault?.verify(digest: clip.digest, bytes: clip.bytes) ?? false
+        guard let vault, vault.fileURL(digest: clip.digest, bytes: clip.bytes) == clip.fileURL else { return false }
+        return vault.verify(digest: clip.digest, bytes: clip.bytes)
     }
 
     /// Every import, newest first.
@@ -552,7 +589,8 @@ public actor LimitlessHistoryStore {
             try migrate(opened!)
         case .unusable:
             opened = nil
-            try setFileAside(file, in: folder)
+            try setFileAside(file, audio: audio, in: folder)
+            _ = try prepareFolder(audio)
             try checkpoint("history.create")
             opened = try HistoryDatabase(url: file, create: true)
             guard try state(of: opened!) == .empty else {
@@ -645,8 +683,9 @@ public actor LimitlessHistoryStore {
 
     private static let journalSuffixes = ["-journal", "-wal", "-shm"]
 
-    /// Moves the file and any journal beside it to a new name. Never deletes.
-    private func setFileAside(_ file: URL, in folder: URL) throws {
+    /// Keep the original audio with its database. The replacement database starts with no
+    /// references, so its normal orphan cleanup must only see a fresh audio directory.
+    private func setFileAside(_ file: URL, audio: URL, in folder: URL) throws {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.timeZone = TimeZone(identifier: "UTC")
@@ -654,19 +693,30 @@ public actor LimitlessHistoryStore {
         let stamp = formatter.string(from: now())
         var base = "history-set-aside-\(stamp)"
         var attempt = 1
-        while ([""] + Self.journalSuffixes).contains(where: {
-            FileManager.default.fileExists(atPath: folder.appending(path: base + ".sqlite3" + $0).path)
-        }) {
+        let files = FileManager.default
+        let suffixes = [".audio", ".sqlite3"] + Self.journalSuffixes.map { ".sqlite3" + $0 }
+        while suffixes.contains(where: { files.fileExists(atPath: folder.appending(path: base + $0).path) }) {
             attempt += 1
             base = "history-set-aside-\(stamp)-\(attempt)"
         }
-        for suffix in Self.journalSuffixes {
-            let companion = folder.appending(path: Self.fileName + suffix)
-            guard FileManager.default.fileExists(atPath: companion.path) else { continue }
-            try FileManager.default.moveItem(at: companion, to: folder.appending(path: base + ".sqlite3" + suffix))
-        }
         try checkpoint("history.setAside")
-        try FileManager.default.moveItem(at: file, to: folder.appending(path: base + ".sqlite3"))
+        var moved: [(URL, URL)] = []
+        func move(_ source: URL, _ suffix: String) throws {
+            let destination = folder.appending(path: base + suffix)
+            try files.moveItem(at: source, to: destination)
+            moved.append((source, destination))
+        }
+        do {
+            try move(audio, ".audio")
+            for suffix in Self.journalSuffixes {
+                let companion = folder.appending(path: Self.fileName + suffix)
+                if files.fileExists(atPath: companion.path) { try move(companion, ".sqlite3" + suffix) }
+            }
+            try move(file, ".sqlite3")
+        } catch {
+            for (source, destination) in moved.reversed() { try? files.moveItem(at: destination, to: source) }
+            throw error
+        }
         setAside.append(base + ".sqlite3")
     }
 
@@ -683,11 +733,12 @@ public actor LimitlessHistoryStore {
                 """)
             try db.execute("""
                 CREATE TABLE days (
-                    day TEXT PRIMARY KEY NOT NULL,
+                    day TEXT NOT NULL,
                     state TEXT NOT NULL CHECK (state IN ('complete', 'incomplete')),
-                    time_zone TEXT,
+                    time_zone TEXT NOT NULL,
                     import_id TEXT NOT NULL,
-                    entries INTEGER NOT NULL
+                    entries INTEGER NOT NULL,
+                    PRIMARY KEY (day, time_zone)
                 )
                 """)
             try db.execute("""

@@ -411,6 +411,47 @@ private final class Fault: @unchecked Sendable {
         #expect(try await rig.store.search(phrase: "purple kite").count == 1)
     }
 
+    @Test func bothCompletedZonesStillExcludeSupersededRowsAfterReopening() async throws {
+        let rig = StoreRig()
+        let day = "2026-10-01"
+        let first = ExportFixture(in: rig.temp, name: "utc")
+        let second = ExportFixture(in: rig.temp, name: "chicago")
+        try first.lifelogDay(day, pages: [[]], timezone: "UTC")
+        try second.lifelogDay(day, pages: [[]], timezone: "America/Chicago")
+        _ = try await rig.store.importFolder(at: first.root)
+        _ = try await rig.store.importFolder(at: second.root)
+        await rig.store.close()
+        let old = ExportFixture(in: rig.temp, name: "old")
+        try old.lifelogDay(day, pages: [[
+            lifelog("early", start: "2026-10-01T00:00:00Z", end: "2026-10-01T00:10:00Z", title: "UTC"),
+            lifelog("late", start: "2026-10-02T04:59:00Z", end: "2026-10-02T05:00:00Z", title: "Chicago"),
+            lifelog("outside", start: "2026-10-02T05:00:00Z", end: "2026-10-02T05:01:00Z", title: "Outside"),
+        ]], complete: false)
+        let report = try await rig.store.importFolder(at: old.root)
+        #expect(report.entriesAdded == 1)
+        #expect(try await rig.store.counts().entries == 1)
+        #expect(try await rig.store.search(phrase: "outside").count == 1)
+    }
+
+    @Test func aFailedRestartKeepsTheOriginalAudioOutOfTheNewVault() async throws {
+        let rig = StoreRig()
+        let folder = try rig.export()
+        _ = try await rig.store.importFolder(at: folder.root)
+        try await rig.store.executeForTests("PRAGMA user_version = 2")
+        await rig.store.close()
+        let fault = Fault(step: "history.create", at: 1)
+        await rig.store.setCheckpoint { try fault.check($0) }
+        await #expect(throws: InjectedStop.self) { try await rig.store.open() }
+        let file = try #require(await rig.store.setAside.first)
+        let saved = rig.store.directory.appendingPathComponent(file).deletingPathExtension().appendingPathExtension("audio")
+        let digest = HistoryDigest.hex(fakeOgg("one"))
+        await rig.store.setCheckpoint { _ in }
+        try await rig.store.open()
+        #expect(try await rig.store.counts().clips == 0)
+        #expect(try Data(contentsOf: saved.appendingPathComponent(digest + ".ogg")) == fakeOgg("one"))
+        #expect(try await rig.store.importFolder(at: folder.root).clipsAdded == 1)
+    }
+
     /// A day whose files are damaged in a later export leaves what was imported before untouched.
     @Test func aRejectedDayKeepsEarlierGoodHistory() async throws {
         let rig = StoreRig()

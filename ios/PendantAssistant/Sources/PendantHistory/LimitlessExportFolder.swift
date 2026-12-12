@@ -67,10 +67,14 @@ public struct LimitlessExportFolder: Sendable {
     public let limits: HistoryLimits
 
     public init(root: URL, limits: HistoryLimits = .standard) throws(HistoryFolderError) {
-        guard root.isFileURL, let resolved = realpath(root.path, nil) else { throw .notAFolder }
-        let path = String(cString: resolved)
+        // Resolve system aliases in the parent only. Open the selected directory itself with O_NOFOLLOW.
+        guard root.isFileURL, HistoryReadFolder.isPlainName(root.lastPathComponent),
+              let resolved = realpath(root.deletingLastPathComponent().path, nil) else { throw .notAFolder }
+        let parent = URL(fileURLWithPath: String(cString: resolved), isDirectory: true)
         free(resolved)
-        self.root = URL(fileURLWithPath: path, isDirectory: true)
+        let selected = parent.appendingPathComponent(root.lastPathComponent, isDirectory: true)
+        self.root = selected
+        let path = selected.path
         self.limits = limits
         let folder: HistoryReadFolder
         do {

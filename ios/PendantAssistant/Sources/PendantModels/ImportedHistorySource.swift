@@ -11,8 +11,8 @@ import Foundation
 ///
 /// The digits are a SHA-256 digest the history library makes from the lifelog's ID
 /// (`PendantHistory.HistoryIdentifiers`). A `/` never appears in a Keeper recording ID
-/// (`PrivateMarkSet.isRecordingID`), so no imported ID can parse as a recording, and no recording ID can
-/// claim this namespace.
+/// (`PrivateMarkSet.isRecordingID`), so no imported ID can parse as a recording, even though the broader
+/// refusal check reserves every ID starting with the namespace name.
 public enum ImportedHistorySource {
     /// The namespace's name, without the separator.
     public static let namespace = "limitless-history"

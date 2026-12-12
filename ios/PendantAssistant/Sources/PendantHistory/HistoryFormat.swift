@@ -264,8 +264,9 @@ enum HistoryTime {
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = timeZone
         guard let start = calendar.date(from: DateComponents(year: parts.year, month: parts.month, day: parts.day)),
-              let next = calendar.date(byAdding: .day, value: 1, to: start), next > start else { return nil }
-        return DateInterval(start: start, end: next)
+              calendar.component(.day, from: start) == parts.day else { return nil }
+        // A clock change can skip midnight. Adding a day to 01:00 would include an hour of tomorrow.
+        return calendar.dateInterval(of: .day, for: start)
     }
 
     static func isDate(year: Int, month: Int, day: Int) -> Bool {

@@ -39,7 +39,7 @@ struct HistoryAudioVault: Sendable {
             do throws(Failure) {
                 return try store(candidate, day: day, from: folder)
             } catch {
-                if error.full { throw error }
+                if error.full || error.kind == .audioNotSaved { throw error }
                 last = error
             }
         }

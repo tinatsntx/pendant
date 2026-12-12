@@ -29,8 +29,7 @@ final class HistoryReadFolder: @unchecked Sendable {
 
     deinit { close(descriptor) }
 
-    /// Opens a folder by its resolved path. The path must already be resolved (`realpath`), so its last
-    /// part is not a link; if it has become one since, the open fails.
+    /// Only the parent is resolved. The selected folder must exist and must not be a link.
     static func open(resolvedPath: String) throws(HistoryFileFailure) -> HistoryReadFolder {
         let descriptor = posixOpen(resolvedPath, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
         guard descriptor >= 0 else { throw failure(errno) }
@@ -118,7 +117,7 @@ final class HistoryReadFolder: @unchecked Sendable {
     static func failure(_ code: Int32) -> HistoryFileFailure {
         switch code {
         case ELOOP: .link
-        case ENOTDIR: .wrongType
+        case ENOENT, ENOTDIR: .wrongType
         default: .unreadable
         }
     }
