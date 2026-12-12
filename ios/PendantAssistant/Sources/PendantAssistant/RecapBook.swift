@@ -166,12 +166,22 @@ public struct RecapBook: Sendable {
         let cantJudge = await marks.unavailable()
         var heldBack = false
         var items: [RecapItemListing] = []
-        let inputs = entry.body.items.enumerated().map { SourcedItem(sources: $0.element.recordings, value: $0.offset) }
-        let permitted = await SourceCheck.filter(inputs, marks: marks)
-        let visible = Set(permitted.allowed.map(\.value))
-        for (indexInEntry, item) in entry.body.items.enumerated() {
-            let sources = await TodoBook.listings(item.sources, index: index, marks: marks)
-            let allowed = cantJudge == nil && visible.contains(indexInEntry) && !item.sources.isEmpty
+        let ids = entry.body.recordings
+        let original = await entry.body.privateOriginals(using: marks)
+        let current = await SourceCheck.filter([SourcedItem(sources: ids, value: 0)], marks: marks)
+        let blocked = cantJudge == nil ? original.union(current.privateRecordings) : ids
+        func sourcesForDisplay(_ sources: [TodoSource]) async -> [TodoSourceListing] {
+            let rows = await TodoBook.listings(sources, index: index, marks: marks)
+            return rows.map { row in
+                guard blocked.contains(row.source.recordingID) || row.content == .timeOnly else { return row }
+                var source = row.source
+                source.quote = ""
+                return TodoSourceListing(source: source, content: .timeOnly)
+            }
+        }
+        for item in entry.body.items {
+            let sources = await sourcesForDisplay(item.sources)
+            let allowed = item.recordings.isDisjoint(with: blocked) && !item.sources.isEmpty
                 && sources.allSatisfy { $0.content != .timeOnly }
             if !allowed { heldBack = true }
             items.append(RecapItemListing(section: item.section, text: allowed ? item.text : nil, sources: sources))
@@ -180,8 +190,7 @@ public struct RecapBook: Sendable {
         var citations: [RecapCitationListing] = []
         if let text = entry.body.answer {
             let used = Set(entry.body.answerSources).union(entry.body.citations.map(\.source.recordingID))
-            let check = await SourceCheck.filter([SourcedItem(sources: used, value: 0)], marks: marks)
-            if cantJudge == nil, !check.allowed.isEmpty {
+            if !used.isEmpty, used.isDisjoint(with: blocked) {
                 let judged = await TodoBook.listings(entry.body.citations.map(\.source), index: index, marks: marks)
                 // The passage snapshots can disagree even when their recording IDs passed the first check.
                 if judged.allSatisfy({ $0.content != .timeOnly }) {
@@ -191,7 +200,7 @@ public struct RecapBook: Sendable {
             }
             if answer == nil { heldBack = true }
         }
-        let offered = await TodoBook.listings(entry.body.offered, index: index, marks: marks)
+        let offered = await sourcesForDisplay(entry.body.offered)
         if offered.contains(where: { $0.content == .timeOnly }) { heldBack = true }
         return RecapEntryListing(id: entry.id, scheduleID: entry.scheduleID, occurrence: entry.occurrence, kind: entry.kind,
                                  title: entry.title, prompt: entry.prompt, coveredDay: entry.coveredDay, due: entry.due,

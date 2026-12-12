@@ -683,6 +683,8 @@ func recapHistoryChecksThePagesItActuallyUsed(_ hasModel: Bool) async throws {
     let recap = try #require(entries.first { $0.kind == .recap })
     let prompt = try #require(entries.first { $0.kind == .prompt })
     try #require(recap.body.recordings.contains(shortened))
+    #expect(recap.body.provenance?[shortened]?.revision == "10:15:6")
+    #expect(prompt.body.provenance?[shortened]?.revision == "10:15:6")
     if hasModel {
         try #require(prompt.body.answerSources.contains(shortened))
         try #require(prompt.body.citations.map(\.source.recordingID) == [shared])
@@ -712,6 +714,7 @@ func recapHistoryChecksThePagesItActuallyUsed(_ hasModel: Bool) async throws {
         let hiddenSources = (history.flatMap(\.offered) + history.flatMap(\.items).flatMap(\.sources))
             .filter { $0.source.recordingID == shortened }
         #expect(hiddenSources.allSatisfy { $0.content == .timeOnly })
+        #expect(hiddenSources.allSatisfy { $0.source.quote.isEmpty })
     }
 
     try await RecapPrivacy.removeTextNowPrivate(from: reopened, marks: marks)
@@ -722,4 +725,16 @@ func recapHistoryChecksThePagesItActuallyUsed(_ hasModel: Bool) async throws {
     #expect(cleaned.allSatisfy { !$0.body.recordings.contains(shortened) && $0.body.answer == nil })
     let remaining = try await saved.recapEntryRecordings()
     #expect(remaining == (hasModel ? Set<String>() : Set([shared])))
+    #expect(cleaned.allSatisfy { $0.body.provenance?[shortened] == nil })
+
+    // A queued cleanup for the old reading must spare an entry replaced with a public reading of the same ID.
+    var pending = RecapRemoval(current: [])
+    await pending.include(prompt.body, using: marks)
+    try #require(pending.recordings == [shortened])
+    var newer = prompt
+    newer.body = RecapBody(answer: "New public words.", answerSources: [shortened])
+    newer.body.provenance = [shortened: AskSourceProvenance(revision: "10:12:3", version: "new", span: nil)]
+    try await saved.storeRecapEntry(newer, stillCurrent: { true })
+    #expect(try await saved.removeRecapText(pending) == 0)
+    #expect(try await saved.recapEntry(prompt.id)?.body == newer.body)
 }

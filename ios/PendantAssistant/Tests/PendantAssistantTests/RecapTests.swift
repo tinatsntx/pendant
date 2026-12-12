@@ -81,6 +81,11 @@ func recapReply(_ items: [(section: String, text: String, passage: Int, quote: S
 
 let recapPublic = "dev:1:e1:10:0", recapOther = "dev:1:e1:20:0"
 
+private let recapOriginals = [
+    recapPublic: AskSourceProvenance(revision: "10:10:1", version: "v1", span: nil),
+    recapOther: AskSourceProvenance(revision: "20:20:1", version: "v1", span: nil)
+]
+
 /// A day with a decision, a to-do, a follow-up and a lesson, on two recordings.
 let recapDay: [TodoPassage] = [
     todoPassage(0, "Morning, the lantern festival planning starts today.", recording: recapPublic),
@@ -461,10 +466,12 @@ actor MemoryRecapStore: RecapStore {
     }
     func recapEntryRecordings() -> Set<String> { entries.reduce(into: []) { $0.formUnion($1.body.recordings) } }
     @discardableResult
-    func removeRecapText(marked: Set<String>) -> Int {
+    func removeRecapText(_ removal: RecapRemoval) -> Int {
         var changed = 0
-        for index in entries.indices where !entries[index].body.recordings.isDisjoint(with: marked) {
-            entries[index].body = entries[index].body.removing(marked)
+        for index in entries.indices {
+            let body = removal.applying(to: entries[index].body)
+            guard body != entries[index].body else { continue }
+            entries[index].body = body
             entries[index].fingerprint = ""
             changed += 1
         }
@@ -508,7 +515,7 @@ struct EmptyRecapIndex: PassageIndexReading {
     try await book.deleteSchedule(prompt.id)
     #expect(try await book.schedules().map(\.id) == [recap.id])
 
-    let entry = RecapEntry(id: "e1", scheduleID: recap.id, occurrence: "2026-12-02", kind: .recap, title: recap.title, prompt: "",
+    var entry = RecapEntry(id: "e1", scheduleID: recap.id, occurrence: "2026-12-02", kind: .recap, title: recap.title, prompt: "",
                            coveredDay: "2026-12-01", due: recapDate("2026-12-02 07:00"), created: recapDate("2026-12-02 07:05"),
                            updated: recapDate("2026-12-02 07:05"), trigger: .wake, state: .ready, writer: "apple/system#recap-1",
                            fingerprint: "fp", notifyPending: true,
@@ -516,6 +523,7 @@ struct EmptyRecapIndex: PassageIndexReading {
                                                              sources: [recapDay[2].source(quote: "call the plumber")]),
                                                    RecapItem(section: .followUps, text: "Follow up with Rowan",
                                                              sources: [recapDay[3].source(quote: "follow up")])]))
+    entry.body.provenance = recapOriginals.filter { entry.body.recordings.contains($0.key) }
     _ = try await store.storeRecapEntry(entry, stillCurrent: { true })
     #expect(try await book.pendingAnnouncements().map(\.entryID) == ["e1"])
     try await book.markAnnounced(["e1"])
@@ -554,9 +562,12 @@ struct EmptyRecapIndex: PassageIndexReading {
     let date = recapDate("2026-12-02 07:00")
     let body = RecapBody(answer: "Ninety [1].", citations: [RecapCitation(number: 1, source: recapDay[1].source(quote: "lantern budget"))],
                          answerSources: [recapPublic, recapOther])
-    let entry = RecapEntry(id: "e", scheduleID: "s", occurrence: "2026-12-02", kind: .prompt, title: "Budget",
+    var entry = RecapEntry(id: "e", scheduleID: "s", occurrence: "2026-12-02", kind: .prompt, title: "Budget",
                            prompt: "What was the budget?", coveredDay: "2026-12-01", due: date, created: date, updated: date,
                            trigger: .wake, state: .ready, writer: "apple/system#prompt-1", fingerprint: "fp", body: body)
+    let missing = await book.listing(entry)
+    #expect(missing.heldBack && missing.answer == nil && missing.citations.isEmpty)
+    entry.body.provenance = recapOriginals.filter { entry.body.recordings.contains($0.key) }
     let shown = await book.listing(entry)
     #expect(shown.answer == body.answer && shown.citations.count == 1)
     marks.set([recapOther])
@@ -607,9 +618,10 @@ struct EmptyRecapIndex: PassageIndexReading {
     #expect(result.body.removing([recapOther]).items.isEmpty)
     let book = RecapBook(store: MemoryRecapStore(), index: EmptyRecapIndex(), marks: SwitchableMarks([recapOther]), calendar: recapCalendar())
     let date = recapDate("2026-12-02 07:00")
-    let entry = RecapEntry(id: "e", scheduleID: "s", occurrence: "2026-12-02", kind: .recap, title: "Morning",
+    var entry = RecapEntry(id: "e", scheduleID: "s", occurrence: "2026-12-02", kind: .recap, title: "Morning",
                            prompt: "", coveredDay: "2026-12-01", due: date, created: date, updated: date, trigger: .wake,
                            state: .ready, writer: result.writer, fingerprint: "fp", body: result.body)
+    entry.body.provenance = recapOriginals.filter { entry.body.recordings.contains($0.key) }
     let hidden = await book.listing(entry)
     #expect(hidden.heldBack && hidden.items.allSatisfy { $0.text == nil })
 }
@@ -647,9 +659,10 @@ struct EmptyRecapIndex: PassageIndexReading {
     }
     let date = recapDate("2026-12-02 07:00")
     let body = RecapBody(answer: "Noon [1], ninety dollars [2].", citations: citations, answerSources: [recapPublic])
-    let entry = RecapEntry(id: "e", scheduleID: "s", occurrence: "2026-12-02", kind: .prompt, title: "Festival",
+    var entry = RecapEntry(id: "e", scheduleID: "s", occurrence: "2026-12-02", kind: .prompt, title: "Festival",
                            prompt: "When and how much?", coveredDay: day, due: date, created: date, updated: date,
                            trigger: .wake, state: .ready, writer: "apple/system#prompt-1", fingerprint: "fp", body: body)
+    entry.body.provenance = recapOriginals.filter { entry.body.recordings.contains($0.key) }
     let shown = await book.listing(entry)
     #expect(shown.answer == body.answer && !shown.heldBack)
     #expect(shown.citations.map { $0.source.content } == lines.map { TodoSourceListing.Content.quote($0) })

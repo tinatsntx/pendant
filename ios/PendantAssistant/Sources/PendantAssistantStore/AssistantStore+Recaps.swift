@@ -225,7 +225,8 @@ extension AssistantStore: RecapStore {
     }
 
     @discardableResult
-    public func removeRecapText(marked: Set<String>) throws -> Int {
+    public func removeRecapText(_ removal: RecapRemoval) throws -> Int {
+        let marked = removal.recordings
         guard !marked.isEmpty else { return 0 }
         let db = try requireOpen()
         var changed = 0
@@ -243,7 +244,8 @@ extension AssistantStore: RecapStore {
                     changed += 1
                     continue
                 }
-                let body = entry.body.removing(marked)
+                let body = removal.applying(to: entry.body)
+                guard body != entry.body else { continue }
                 try db.execute("UPDATE recap_entries SET fingerprint = '', body = ? WHERE id = ?", [.text(try Self.json(body)), .text(id)])
                 try db.execute("DELETE FROM recap_entry_sources WHERE entry_id = ?", [.text(id)])
                 try insertSources(of: id, body.recordings, in: db)

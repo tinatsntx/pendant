@@ -181,6 +181,7 @@ public struct RecapGenerator: Sendable {
 
     private func isCurrent(_ existing: RecapEntry, job: Job, day: ReadDay, status: AskModelStatus) -> Bool {
         guard existing.fingerprint == day.fingerprint, existing.kind == job.schedule.kind else { return false }
+        guard existing.body.recordings.allSatisfy({ existing.body.provenance?[$0] != nil }) else { return false }
         if day.passages.isEmpty { return existing.state == .nothingToRecap }
         let hasModel: Bool
         if case .ready = status { hasModel = true } else { hasModel = false }
@@ -216,11 +217,20 @@ public struct RecapGenerator: Sendable {
         if written.retryLater && job.schedule.kind == .prompt { return .retryLater }
         // Nothing the entry holds may come from a recording the day was not read with: a model answer naming one is a
         // bug, and is never stored.
-        let allowed = Set(read.passages.map(\.recordingID))
-        guard written.body.recordings.isSubset(of: allowed) else {
-            AILog.notice(.recaps, "recap entry refused", .count(written.body.recordings.subtracting(allowed).count))
+        var body = written.body
+        let used = body.recordings
+        var originals: [String: AskSourceProvenance] = [:]
+        for passage in read.passages where used.contains(passage.recordingID) {
+            let id = passage.recordingID
+            guard originals[id] == nil, let source = read.day.sources[id] else { continue }
+            originals[id] = AskSourceProvenance(revision: passage.recordingRevision, version: passage.sourceVersion,
+                                                span: source.span, untrusted: source.untrusted)
+        }
+        guard originals.count == used.count else {
+            AILog.notice(.recaps, "recap entry refused", .count(used.count - originals.count))
             return .skipped
         }
+        body.provenance = originals
         let seen = privacyEpoch?.value
         if let stop = await check(read.day, recordings: Set(read.day.versions.keys)) { return stop }
         let date = now()
@@ -229,7 +239,7 @@ public struct RecapGenerator: Sendable {
                                title: job.existing?.title ?? job.schedule.title, prompt: job.schedule.prompt, coveredDay: job.occurrence.coveredDay,
                                due: job.occurrence.due, created: date, updated: date, trigger: trigger, state: written.state,
                                writer: written.writer, modelID: written.modelID, fingerprint: read.fingerprint,
-                               notifyPending: notify, body: written.body)
+                               notifyPending: notify, body: body)
         let stored: RecapStored
         do {
             stored = try await recaps.storeRecapEntry(entry, stillCurrent: unchanged(since: seen))
@@ -288,7 +298,13 @@ public enum RecapPrivacy {
             let valid = listed.subtracting(marked)
             if !valid.isEmpty { marked.formUnion(await marks.privateRecordings(among: valid)) }
         }
-        guard !marked.isEmpty else { return }
-        try await recaps.removeRecapText(marked: marked)
+        var removal = RecapRemoval(current: marked)
+        if marked != listed {
+            for entry in try await recaps.recapEntries() {
+                await removal.include(entry.body, using: marks)
+            }
+        }
+        guard !removal.recordings.isEmpty else { return }
+        try await recaps.removeRecapText(removal)
     }
 }

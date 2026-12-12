@@ -288,6 +288,9 @@ public enum RecapNotice: String, Codable, Sendable, Equatable {
 
 /// What an entry holds. A recap has items; a prompt has an answer with citations, or passages offered instead.
 public struct RecapBody: Codable, Sendable, Equatable {
+    /// One transcript snapshot per input, including recordings the model did not quote.
+    /// Older bodies without snapshots can still be read, but their text is withheld.
+    public var provenance: [String: AskSourceProvenance]?
     public var items: [RecapItem]
     /// A prompt's answer as shown, checked citations as "[n]" and every other marker removed.
     public var answer: String?
@@ -323,6 +326,15 @@ public struct RecapBody: Codable, Sendable, Equatable {
         return ids
     }
 
+    /// Judge the original pages and time span independently of the transcript now saved under the ID.
+    public func privateOriginals(using marks: any PrivacyMarks) async -> Set<String> {
+        let ids = recordings
+        var snapshots: [String: TranscriptSource] = [:]
+        for id in ids { snapshots[id] = provenance?[id]?.snapshot(of: id) }
+        let checked = await SourceCheck.filter([SourcedItem(sources: ids, value: 0)], marks: marks, snapshots: snapshots)
+        return checked.privateRecordings.union(ids.subtracting(snapshots.keys))
+    }
+
     /// The body without anything drawn from `marked`: items using one go, an answer any of whose recordings is
     /// one goes with its citations, and offered passages from one go. Marked `privateRemoved` when anything went.
     public func removing(_ marked: Set<String>) -> RecapBody {
@@ -335,8 +347,35 @@ public struct RecapBody: Codable, Sendable, Equatable {
             body.notices.removeAll { $0 == .notGrounded || $0 == .partOfDay }
         }
         body.offered = offered.filter { !marked.contains($0.recordingID) }
+        let remaining = body.recordings
+        body.provenance = provenance?.filter { remaining.contains($0.key) }
         if body != self, !body.notices.contains(.privateRemoved) { body.notices.append(.privateRemoved) }
         return body
+    }
+}
+
+/// A currently Private recording affects every entry. An older reading affects only bodies
+/// that used that reading, even if an entry was replaced while the marks were being checked.
+public struct RecapRemoval: Sendable {
+    private let current: Set<String>
+    private var historical: [String: [AskSourceProvenance?]] = [:]
+
+    public init(current: Set<String>) { self.current = current }
+
+    public mutating func include(_ body: RecapBody, using marks: any PrivacyMarks) async {
+        let blocked = await body.privateOriginals(using: marks)
+        for id in blocked.subtracting(current) {
+            let reading = body.provenance?[id]
+            if historical[id]?.contains(reading) != true { historical[id, default: []].append(reading) }
+        }
+    }
+
+    public var recordings: Set<String> { current.union(historical.keys) }
+
+    public func applying(to body: RecapBody) -> RecapBody {
+        body.removing(body.recordings.filter { id in
+            current.contains(id) || historical[id]?.contains(body.provenance?[id]) == true
+        })
     }
 }
 
@@ -498,11 +537,18 @@ public protocol RecapStore: Sendable {
     func markRecapsAnnounced(_ ids: Set<String>) async throws
     /// Every recording an entry draws on.
     func recapEntryRecordings() async throws -> Set<String>
-    /// After a Private mark: removes from every entry what it draws from a recording in `marked` (`RecapBody.removing`),
+    /// After a Private mark: removes from every entry what it draws from the affected readings,
     /// clearing its fingerprint so it is written again. The rows are read again inside the write. Returns how many
     /// entries changed.
     @discardableResult
-    func removeRecapText(marked: Set<String>) async throws -> Int
+    func removeRecapText(_ removal: RecapRemoval) async throws -> Int
+}
+
+extension RecapStore {
+    @discardableResult
+    public func removeRecapText(marked: Set<String>) async throws -> Int {
+        try await removeRecapText(RecapRemoval(current: marked))
+    }
 }
 
 // MARK: Wording
