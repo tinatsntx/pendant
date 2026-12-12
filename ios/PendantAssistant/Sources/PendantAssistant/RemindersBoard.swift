@@ -517,8 +517,16 @@ public struct RemindersDraft: Sendable, Equatable {
         if !listTouched { listID = latest.listID }
         seedText = latest.text
         seedList = latest.listID
-        if !due.touched || (due.stored != latest.due && due.due(in: calendar) == latest.due) {
-            due = RemindersDueEditor(latest.due, in: calendar, now: now)
+        if !due.touched || due.stored != latest.due {
+            // Compare future edits with the reloaded date, even when the owner
+            // is still choosing a different date in the open sheet.
+            var updated = RemindersDueEditor(latest.due, in: calendar, now: now)
+            if due.touched && due.due(in: calendar) != latest.due {
+                updated.hasDue = due.hasDue
+                updated.hasTime = due.hasTime
+                updated.date = due.date
+            }
+            due = updated
         }
     }
 
@@ -562,7 +570,7 @@ public struct RemindersProblems: Sendable, Equatable {
 /// stored (one in the hour a daylight-saving change skips, which the time picker shows as the next hour that exists)
 /// is never rewritten by a Save or an action that left the date alone.
 public struct RemindersDueEditor: Sendable, Equatable {
-    /// The due date the to-do had when the sheet opened.
+    /// The stored due date at the last read, before any unsaved picker edits.
     public let stored: TodoDue?
     public var hasDue: Bool
     public var hasTime: Bool
