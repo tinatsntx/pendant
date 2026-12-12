@@ -1,5 +1,6 @@
 #if canImport(SQLite3)
 import Foundation
+import PendantModels
 import Testing
 @testable import PendantHistory
 

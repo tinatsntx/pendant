@@ -1,4 +1,5 @@
 import Foundation
+import PendantModels
 import Testing
 @testable import PendantHistory
 
