@@ -18,7 +18,8 @@ let package = Package(
                       "KeeperHandoff.swift", "HandoffViews.swift", "KeeperShortcuts.swift", "KeeperRetrieval.swift",
                       "KeeperAsk.swift", "AskViews.swift", "AskDictation.swift", "KeeperTodos.swift",
                       "RemindersViews.swift", "RemindersSheets.swift", "KeeperRecaps.swift",
-                      "RecapsViews.swift", "RecapsSheets.swift", "KeeperRecapAlerts.swift"]
+                      "RecapsViews.swift", "RecapsSheets.swift", "KeeperRecapAlerts.swift",
+                      "KeeperHistory.swift", "HistoryViews.swift"]
         ),
         .testTarget(
             name: "PendantKeeperTests",

@@ -506,6 +506,8 @@ private final class Fault: @unchecked Sendable {
         let reopened = LimitlessHistoryStore(support: rig.support)
         let records = try await reopened.imports()
         #expect(records.map(\.state) == [.interrupted])
+        let interrupted = try #require(records.first)
+        #expect(HistoryImportSummary(report: interrupted).counts.isEmpty)
         #expect(try await reopened.counts().entries == 5)
         #expect(try await reopened.entries(onDay: "2026-10-01", timeZone: chicago).count == 3)
         #expect(try await reopened.clips(overlapping: DateInterval(start: try #require(HistoryTime.parse("2026-10-01T08:30:00-05:00")),

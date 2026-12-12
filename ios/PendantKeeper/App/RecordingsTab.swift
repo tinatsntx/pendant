@@ -189,6 +189,8 @@ struct KeeperLibraryTab: View {
     @Environment(\.scenePhase) private var scenePhase
     @State private var path = NavigationPath()
     @State private var aiState = KeeperAIState.shared
+    /// Imported Limitless history (phase 6a-2): its days join Today's list, and its pages go on Today's stack.
+    @State private var history = KeeperHistory.shared
     @State private var handoff: HandoffRequest?
     /// What Today says about its last pull (`TodayPullTracker`).
     @State private var pull = TodayPullTracker()
@@ -235,6 +237,8 @@ struct KeeperLibraryTab: View {
                             RecapPage(route: route)
                         }
                     }
+                    // Today's Limitless history (phase 6a-2): the history, a day and an entry, read-only.
+                    .limitlessHistoryPages()
             } else {
                 KeeperLibraryUnavailable()
             }
@@ -276,20 +280,31 @@ struct KeeperLibraryTab: View {
         switch section {
         case .today:
             if let store = media.transcripts {
-                TodayView(store: store, onSelectPassage: openPassage, extraDays: { await KeeperAIState.noteDays($0) },
-                          extrasRevision: aiState.revision, pullToSync: pullToSync, syncStatus: todaySyncStatus,
+                // Extra days: those with AI notes, and those with imported Limitless history in Today's own zone
+                // (phase 6a-2), including days with no Keeper recordings. A search lists the days whose notes or
+                // history hold the phrase; each index is searched apart.
+                TodayView(store: store, onSelectPassage: openPassage, extraDays: { [store] phrase in
+                    async let notes = KeeperAIState.noteDays(phrase)
+                    let historyDays = await KeeperHistory.days(matching: phrase, zone: store.timeZone)
+                    return Array(Set(await notes).union(historyDays))
+                }, extrasRevision: aiState.revision &+ history.revision, pullToSync: pullToSync, syncStatus: todaySyncStatus,
                           openDay: { path.append($0) },
                           cards: TodayCards(loader: KeeperAutomation.todayCards(store: store),
                                             privacyRevision: aiState.privacyRevision, privacyReadable: aiState.privacyReadable),
                           listedDayAccessory: { listed in
                     KeeperDayAccessory(listed: listed)
+                    HistoryDaySection(day: listed.day)
                 }, notesOnlyDay: { day in
-                    // A day listed only for its AI notes shows just them (`TodayListing.content`).
+                    // A day listed only for its AI notes or its imported Limitless history shows just those
+                    // (`TodayListing.content`): its history appears as a link to that day's history page.
                     AINotesSection(day: day)
+                    HistoryDaySection(day: day)
                 })
-                // Ask with recent chats, the Starred list (phase 3b-2) and Recaps (phase 4b-2).
+                // Ask with recent chats, the Starred list (phase 3b-2), the Limitless history (phase 6a-2) and Recaps
+                // (phase 4b-2).
                 .safeAreaInset(edge: .top, spacing: 0) {
                     TodayAskEntry(privacyRevision: aiState.privacyRevision, openStarred: { path.append(Destination.starred) },
+                                  openHistory: { path.appendLimitlessHistory() },
                                   openRecaps: { path.append(RecapRoute.history) })
                 }
                 // A recap alert's tap (`KeeperNavigation.openRecaps`): its pages go on top of whatever Today shows,
