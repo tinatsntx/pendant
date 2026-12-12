@@ -135,6 +135,14 @@ struct HistoryAudioVault: Sendable {
         return verify(name: digest + ".ogg", in: vault, digest: digest, bytes: bytes)
     }
 
+    /// Check whether a newer candidate would be usable without copying it into the vault.
+    func verify(_ candidate: HistoryAudioWindow.Candidate, day: String, from folder: LimitlessExportFolder) -> Bool {
+        guard candidate.bytes > 0, candidate.bytes <= limits.maximumAudioBytes else { return false }
+        if verify(digest: candidate.digest, bytes: candidate.bytes) { return true }
+        guard let file = try? folder.openAudio(day: day, fileName: candidate.fileName) else { return false }
+        return verify(file, digest: candidate.digest, bytes: candidate.bytes)
+    }
+
     /// Removes files no stored clip refers to, and temporary files left by a stopped copy.
     func prune(keeping digests: Set<String>) {
         guard let vault = try? openFolder(), let names = try? FileManager.default.contentsOfDirectory(atPath: directory.path) else { return }
@@ -168,20 +176,24 @@ struct HistoryAudioVault: Sendable {
             return false
         }
         let file = HistoryReadFile(descriptor: descriptor, size: Int64(info.st_size), limit: bytes)
+        return verify(file, digest: expected, bytes: bytes)
+    }
+
+    private func verify(_ file: HistoryReadFile, digest expected: String, bytes: Int64) -> Bool {
+        guard file.size == bytes else { return false }
         var digest = HistoryDigest()
-        var first = true
+        var read: Int64 = 0
         do {
             while let chunk = try file.next(maximum: 1 << 20) {
-                if first {
-                    guard Self.startsAnOggPage(chunk) else { return false }
-                    first = false
-                }
+                if read == 0 && !Self.startsAnOggPage(chunk) { return false }
+                read += Int64(chunk.count)
+                guard read <= bytes else { return false }
                 digest.update(chunk)
             }
         } catch {
             return false
         }
-        return !first && digest.hex() == expected
+        return read > 0 && read == bytes && digest.hex() == expected
     }
 
     /// An Ogg page starts with the capture pattern `OggS` and stream structure version 0.

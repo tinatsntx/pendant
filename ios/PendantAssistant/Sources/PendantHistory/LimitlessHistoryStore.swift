@@ -161,13 +161,17 @@ public actor LimitlessHistoryStore {
         let db = try requireOpen()
         guard let vault else { throw HistoryStoreError.unavailable("The history's audio folder could not be opened.") }
         let own = vault.directory.deletingLastPathComponent().path
-        // The parent is resolved, but the selected directory can have another spelling on disk.
+        // The export's parent is resolved. Use the history folder's on-disk spelling too,
+        // and compare identities for the selected directory itself (opened without following links).
         var selected = stat(), history = stat()
-        guard lstat(folder.root.path, &selected) == 0, lstat(own, &history) == 0 else {
-            throw HistoryFolderError.unreadable
+        guard lstat(folder.root.path, &selected) == 0 else { throw HistoryFolderError.unreadable }
+        guard lstat(own, &history) == 0, let resolved = realpath(own, nil) else {
+            throw HistoryStoreError.unavailable("Keeper's history folder could not be opened.")
         }
+        let historyPath = String(cString: resolved)
+        free(resolved)
         let sameFolder = selected.st_dev == history.st_dev && selected.st_ino == history.st_ino
-        if sameFolder || folder.root.path.hasPrefix(own + "/") {
+        if sameFolder || folder.root.path.hasPrefix(historyPath + "/") {
             throw HistoryStoreError.folderInsideHistory
         }
         let listing = try folder.dayNames()
@@ -200,8 +204,10 @@ public actor LimitlessHistoryStore {
                         let digest = row.text(0), bytes = row.integer(1)
                         wanted.candidates.removeAll { $0.digest != digest || $0.bytes != bytes }
                     }
-                    // Only a conflicting newest candidate matters. Older copies are repair options.
-                    if wanted.candidates.first != window.candidates.first {
+                    // A missing or damaged recheck lost to the fallback on the first import.
+                    // Only a usable newer copy (or no matching record at all) conflicts on replay.
+                    let newer = window.candidates.prefix { $0 != wanted.candidates.first }
+                    if wanted.candidates.isEmpty || newer.contains(where: { vault.verify($0, day: day, from: folder) }) {
                         report.note([HistoryProblem(.audioConflict, day: day)])
                     }
                     guard !wanted.candidates.isEmpty else { continue }

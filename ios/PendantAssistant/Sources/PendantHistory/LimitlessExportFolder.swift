@@ -229,7 +229,8 @@ public struct LimitlessExportFolder: Sendable {
         var total = 0
         var seen: [String: Int] = [:]
         var entries: [HistoryEntry] = []
-        var unusable = 0, truncatedEntries = 0, lifelogCount = 0
+        var unusable = 0, lifelogCount = 0
+        var truncatedIDs = Set<String>()
         var lastCursor: String?
         for (position, page) in order.enumerated() {
             let data: Data
@@ -269,17 +270,16 @@ public struct LimitlessExportFolder: Sendable {
                 case .unusable:
                     unusable += 1
                 case .entry(let entry, let truncated):
-                    if truncated { truncatedEntries += 1 }
                     // A newer copy replaces the first in place, preserving page order.
                     if let index = seen[entry.id] {
                         let prior = entries[index]
-                        if entry.supersedes(complete: prior.complete, updated: prior.updated, sourceDay: prior.sourceDay) {
-                            entries[index] = entry
-                        }
+                        guard entry.supersedes(complete: prior.complete, updated: prior.updated, sourceDay: prior.sourceDay) else { continue }
+                        entries[index] = entry
                     } else {
                         seen[entry.id] = entries.count
                         entries.append(entry)
                     }
+                    if truncated { truncatedIDs.insert(entry.id) } else { truncatedIDs.remove(entry.id) }
                 }
             }
         }
@@ -296,7 +296,7 @@ public struct LimitlessExportFolder: Sendable {
         }
         batch.entries = entries
         if unusable > 0 { batch.problems.append(HistoryProblem(.lifelogUnusable, day: day, count: unusable)) }
-        if truncatedEntries > 0 { batch.problems.append(HistoryProblem(.lifelogTruncated, day: day, count: truncatedEntries)) }
+        if !truncatedIDs.isEmpty { batch.problems.append(HistoryProblem(.lifelogTruncated, day: day, count: truncatedIDs.count)) }
     }
 
     // MARK: Audio
