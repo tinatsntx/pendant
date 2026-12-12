@@ -46,7 +46,7 @@ private struct StorePassageIndex: PassageIndexReading {
 }
 
 /// Each recording's source as its saved JSON says now: the test copy of Keeper's `KeeperTranscriptSources`.
-private struct StoreSources: TranscriptSourceReader {
+struct StoreSources: TranscriptSourceReader {
     let store: TranscriptStore
 
     func sources(of recordingIDs: Set<String>) async -> [String: TranscriptSource] {

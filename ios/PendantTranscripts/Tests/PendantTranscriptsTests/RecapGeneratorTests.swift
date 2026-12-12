@@ -649,3 +649,77 @@ final class RecapOutcomeBox: @unchecked Sendable {
     #expect(day.passages.map(\.ordinal) == [1, 0, 1])
     #expect(Set(day.versions.keys) == Set([cardsID(10), cardsID(20)]))
 }
+
+/// A later transcription can leave the same recording ID pointing at fewer pages. The original
+/// input still matters after a reopen, even if the answer and recap only quoted another recording.
+@Test(arguments: [true, false])
+func recapHistoryChecksThePagesItActuallyUsed(_ hasModel: Bool) async throws {
+    let cards = try makeCardsWorld()
+    defer { try? FileManager.default.removeItem(at: cards.root) }
+    let world = RecapWorld(cards: cards, recaps: AssistantStore(support: cards.support),
+                           clock: RecapClock(recapAt(cardsDay1, "08:00:00")))
+    let library = AssistantLibrary(support: cards.support)
+    let marks = StoredPrivacyMarks(library: library, transcripts: StoreSources(store: cards.store), archive: ArchivePageIndex())
+    let first = recapAt(cardsDay1, "09:00:00"), second = recapAt(cardsDay1, "10:00:00")
+    let shared = cardsID(5), shortened = cardsID(10)
+    let plumber = cardsTranscript(shared, start: first, [(0, 20, "I need to call the plumber tomorrow.")])
+    try await cards.store.save(plumber, sourceRevision: RecordingRevision(start: first, duration: 300, revision: "5:5:1"),
+                               wallClockAt: nil)
+    let words = hasModel ? "The cedar proposal was in the folder." : "I must send the cedar proposal."
+    let full = cardsTranscript(shortened, start: second, [(1200, 1220, words)])
+    try await cards.store.save(full, sourceRevision: RecordingRevision(start: second, duration: 1800, revision: "10:15:6"),
+                               wallClockAt: nil)
+    try await world.book(marks: marks).addRecap()
+    try await world.book(marks: marks).addPrompt(title: "Plans", prompt: "What about the cedar proposal?",
+                                                hour: 7, minute: 0, coverage: .previousDay)
+    world.clock.set(recapAt(cardsDay2, "07:05:00"))
+    let generator = world.generator(model: RecapTestModel(ready: hasModel), marks: marks)
+    let run = try await generator.run(until: .distantFuture, trigger: .wake)
+    try #require(run.ready.count == 2)
+    await world.recaps.close()
+    let reopened = AssistantStore(support: cards.support)
+    let book = RecapBook(store: reopened, index: TodoTestIndex(store: cards.store), marks: marks, calendar: world.calendar)
+    let entries = try await reopened.recapEntries()
+    let recap = try #require(entries.first { $0.kind == .recap })
+    let prompt = try #require(entries.first { $0.kind == .prompt })
+    try #require(recap.body.recordings.contains(shortened))
+    if hasModel {
+        try #require(prompt.body.answerSources.contains(shortened))
+        try #require(prompt.body.citations.map(\.source.recordingID) == [shared])
+        try #require(recap.body.items.flatMap(\.sources).map(\.recordingID) == [shared])
+    } else {
+        try #require(prompt.body.offered.contains { $0.recordingID == shortened })
+        try #require(recap.body.items.contains { $0.text.contains("cedar") })
+    }
+
+    let replacement = cardsTranscript(shortened, start: second, [(0, 20, "New public words.")])
+    try await cards.store.save(replacement, sourceRevision: RecordingRevision(start: second, duration: 900, revision: "10:12:3"),
+                               wallClockAt: nil)
+    let before = try await book.history()
+    #expect(before.count == 2 && before.allSatisfy { !$0.heldBack })
+    try library.setPrivate(true, range: RecordingRange(device: "synthdev", session: 1, epoch: "epoch1",
+        start: PagePosition(page: 13, packet: 0), end: PagePosition(page: 15, packet: PagePosition.endOfPage)))
+    #expect(await marks.privateRecordings(among: [shared, shortened]).isEmpty)
+    let history = try await book.history()
+    #expect(history.count == 2 && history.allSatisfy { $0.heldBack })
+    let lines = history.flatMap(\.items).compactMap(\.text)
+    if hasModel {
+        #expect(lines.isEmpty)
+        #expect(history.allSatisfy { $0.answer == nil && $0.citations.isEmpty })
+    } else {
+        #expect(lines.contains { $0.contains("plumber") })
+        #expect(!lines.contains { $0.contains("cedar") })
+        let hiddenSources = (history.flatMap(\.offered) + history.flatMap(\.items).flatMap(\.sources))
+            .filter { $0.source.recordingID == shortened }
+        #expect(hiddenSources.allSatisfy { $0.content == .timeOnly })
+    }
+
+    try await RecapPrivacy.removeTextNowPrivate(from: reopened, marks: marks)
+    await reopened.close()
+    let saved = AssistantStore(support: cards.support)
+    let cleaned = try await saved.recapEntries()
+    #expect(cleaned.count == 2 && cleaned.allSatisfy { $0.body.notices.contains(.privateRemoved) && $0.fingerprint.isEmpty })
+    #expect(cleaned.allSatisfy { !$0.body.recordings.contains(shortened) && $0.body.answer == nil })
+    let remaining = try await saved.recapEntryRecordings()
+    #expect(remaining == (hasModel ? Set<String>() : Set([shared])))
+}
