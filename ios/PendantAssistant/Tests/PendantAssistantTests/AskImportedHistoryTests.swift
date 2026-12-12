@@ -277,6 +277,7 @@ private struct HistoryWorld {
         #expect(answer.results.count == 2)
         let firstImported = answer.results.first(where: \.isImported)
         let imported = try #require(firstImported)
+        #expect(answer.notices.contains(.quotesHistory))
         #expect(imported.recordingID == entryA && imported.segment == 0 && imported.offset == 0)
         #expect(imported.segmentHash == hashOf(entryA, 0, "SYNTHETIC-HIST the lantern budget is ninety"))
         let hash = try #require(imported.segmentHash)
@@ -880,5 +881,154 @@ final class MarksThatChange: PrivacyMarks, @unchecked Sendable {
         }
         #expect(KeeperFeatures.transcriptExport == false)
         #expect(KeeperFeatures.cloudAsk == false)
+    }
+}
+
+// MARK: Changes during a read
+
+/// Forces changes at the store boundary, without depending on scheduler timing.
+private struct ObservedImportedHistory: ImportedHistoryReading {
+    let base: MemoryImportedHistory
+    var onSearch: @Sendable () -> Void = {}
+    var onEntry: @Sendable () -> Void = {}
+
+    func availability() async -> ImportedHistoryAvailability { await base.availability() }
+
+    func segments(matching phrase: String, startingIn interval: DateInterval?, limit: Int) async throws -> [ImportedSegment] {
+        onSearch()
+        return try await base.segments(matching: phrase, startingIn: interval, limit: limit)
+    }
+
+    func entry(_ id: String) async throws -> [ImportedSegment]? {
+        onEntry()
+        return try await base.entry(id)
+    }
+}
+
+@Suite struct AskImportedHistoryRegressionTests {
+    @Test(arguments: [false, true])
+    func stopDuringHistorySearchWinsOverFallback(hasHit: Bool) async throws {
+        let world = HistoryWorld()
+        if hasHit { world.history.add(entryA, start: askNoon(world.today), ["SYNTHETIC lantern"]) }
+        let control = AskControl()
+        var engine = try world.engine(apple: [.finish], unavailable: "Off", recordings: false)
+        engine.importedHistory = ObservedImportedHistory(base: world.history, onSearch: { control.stop() })
+        let turn = AskTurn(id: "t", chatID: "c", position: 0, question: "lantern", scope: AskScope(), asked: askNoon(world.today))
+        let answer = await engine.answer(for: turn, earlier: [], control: control, emit: { _ in })
+        #expect(control.isStopped)
+        #expect(answer.state == .stopped)
+        #expect(answer.results.isEmpty)
+        #expect(world.probes.apple.requests.isEmpty)
+    }
+
+    @Test func cancellingAHistoryReadCancelsItsWorker() async {
+        let (started, start) = AsyncStream<Void>.makeStream()
+        let (ended, end) = AsyncStream<Bool>.makeStream()
+        let task = Task {
+            try await ImportedHistoryDeadline.run(.seconds(5)) {
+                start.yield(())
+                defer { end.yield(Task.isCancelled) }
+                try await Task.sleep(for: .seconds(1))
+                return 42
+            }
+        }
+        var starts = started.makeAsyncIterator()
+        _ = await starts.next()
+        task.cancel()
+        let result = await task.result
+        if case .failure(let error) = result {
+            #expect(error is CancellationError)
+        } else {
+            Issue.record("A cancelled history read returned its value")
+        }
+        var ends = ended.makeAsyncIterator()
+        let cancelled = await ends.next()
+        #expect(cancelled == true)
+    }
+
+    @Test func malformedSegmentTimesAndCitationKeysAreLeftOut() async {
+        let start = askNoon("2026-11-20")
+        let end = start.addingTimeInterval(60)
+        let good = ImportedSegment(entryID: entryA, ordinal: 0, segmentHash: "h", text: "SYNTHETIC",
+                                   entryStart: start, entryEnd: end, start: start, end: end)
+        var backwards = good
+        backwards.start = end
+        backwards.end = start
+        var negative = good
+        negative.ordinal = -1
+        var blank = good
+        blank.segmentHash = ""
+        #expect(backwards.span == nil)
+        let judged = await ImportedHistoryPrivacy.judge([backwards, negative, blank, good], marks: NothingPrivate())
+        #expect(judged.allowed == [good])
+        #expect(judged.privateLeftOut)
+    }
+
+    @Test func aCappedHistorySearchCannotClaimAllMatchesArePrivate() async throws {
+        let world = HistoryWorld()
+        world.index.add(askID(10), day: "2026-11-29", ["lantern"])
+        world.marks.setRecordings([askID(10)])
+        world.marks.setStretches([dayStretch("2026-11-20")])
+        world.history.add(entryA, start: askNoon("2026-11-20"),
+                          Array(repeating: "lantern", count: ImportedHistoryRetriever.scanLimit))
+        world.history.add(entryB, start: askNoon("2026-11-21"), ["lantern"])
+        let engine = try world.engine(apple: [.finish])
+        let answer = try #require(await collect(engine.ask("lantern")).turn?.answer)
+        #expect(answer.notices.contains(.historyPrivateLeftOut))
+        #expect(answer.kind != .allMatchesPrivate)
+        #expect(answer.notices.contains(.searchIncomplete))
+    }
+
+    @Test func cappedMentionsDoNotMakeAPersonSearchExhaustive() async throws {
+        let world = HistoryWorld()
+        world.history.add(entryA, start: askNoon("2026-11-20"),
+                          Array(repeating: "Ada", count: ImportedHistoryRetriever.mentionLimit))
+        world.history.add(entryB, start: askNoon("2026-11-21"), ["Ada", "lantern"])
+        let engine = try world.engine(apple: [.finish], recordings: false)
+        let answer = try #require(await collect(engine.ask("lantern", scope: AskScope(person: "Ada"))).turn?.answer)
+        #expect(answer.notices.contains(.searchIncomplete))
+        #expect(world.probes.apple.requests.isEmpty)
+    }
+
+    @Test func aReimportDuringTheFinalPrivacyCheckInvalidatesOfferedText() async throws {
+        let world = HistoryWorld()
+        world.history.add(entryA, start: askNoon("2026-11-20"), ["SYNTHETIC lantern"])
+        // Retrieval reads twice, then the check before offering results begins on the third read.
+        world.history.changeOnAvailabilityCall(4)
+        let engine = try world.engine(apple: [.finish], unavailable: "Off", recordings: false)
+        let answer = try #require(await collect(engine.ask("lantern")).turn?.answer)
+        #expect(answer.results.isEmpty)
+        #expect(answer.notices.contains(.historyNotSearched(AskWording.historyChanged)))
+    }
+
+    @Test func aMarkAddedDuringEntryReadCoversTheOriginalSpan() async {
+        let history = MemoryImportedHistory()
+        let marks = DayStretchMarks()
+        let start = at("2026-11-20T23:55:00Z")
+        history.add(entryA, start: start, ["SYNTHETIC"])
+        let reader = ObservedImportedHistory(base: history, onEntry: { marks.setStretches([dayStretch("2026-11-21")]) })
+        let original = AskSourceProvenance(importedSegment: 0, hash: hashOf(entryA, 0, "SYNTHETIC"),
+                                           entrySpan: DateInterval(start: start, duration: 600))
+        let retriever = ImportedHistoryRetriever(reader: reader, marks: marks)
+        let allowed = await retriever.readingsAllowed([entryA], provenance: [entryA: [original]])
+        #expect(history.entryReadCount == 1)
+        #expect(!allowed)
+    }
+
+    @Test func reimportDuringFollowUpDropsTheCurrentStalePassage() async throws {
+        let world = HistoryWorld()
+        let history = world.history
+        history.add(entryA, start: askNoon("2026-11-20"), ["SYNTHETIC old lantern"])
+        let first = try world.engine(apple: [.text(#"Earlier [1 "old lantern"]."#), .finish], recordings: false)
+        let opening = try #require(await collect(first.ask("lantern")).turn)
+        var later = try world.engine(apple: [.text("should never run"), .finish], recordings: false)
+        later.importedHistory = ObservedImportedHistory(base: history, onEntry: {
+            history.replace(entryA, ordinal: 0, text: "SYNTHETIC changed")
+        })
+        let answer = try #require(await collect(later.ask("lantern", chatID: opening.chatID)).turn?.answer)
+        #expect(history.entryReadCount > 0)
+        #expect(answer.kind == .nothingUsable)
+        #expect(answer.notices.contains(.historyNotSearched(AskWording.historyChanged)))
+        #expect(world.probes.apple.requests.count == 1)
     }
 }

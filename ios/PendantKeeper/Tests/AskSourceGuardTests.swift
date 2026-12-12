@@ -202,6 +202,20 @@ final class AskSourceGuardTests: XCTestCase {
         }
     }
 
+    /// The same Ask sessions and stars must see the first transcript even if Ask opened for history alone.
+    func testHistoryOnlyAskCanReadTheFirstTranscriptWithoutRelaunch() throws {
+        let ask = try code("KeeperAsk.swift")
+        XCTAssertFalse(ask.contains("EmptyPassageIndex("))
+        XCTAssertTrue(ask.contains("let index = KeeperPassageIndex(store: transcripts)"))
+        XCTAssertTrue(ask.contains("KeeperPhraseSearch(index: index)"))
+        XCTAssertTrue(ask.contains("AskStars(history: history, index: index,"))
+        XCTAssertEqual(occurrences(of: "try index.currentStore()", in: ask), 2)
+        let index = try code("KeeperRetrieval.swift")
+        XCTAssertTrue(index.contains("KeeperTranscripts.existingStore()"))
+        XCTAssertEqual(occurrences(of: "try currentStore()", in: index), 3)
+        XCTAssertTrue(index.contains("try? currentStore()"))
+    }
+
     private func section(_ text: String, from start: String, to end: String) -> String {
         guard let from = text.range(of: start) else { return "" }
         let rest = text[from.lowerBound...]
