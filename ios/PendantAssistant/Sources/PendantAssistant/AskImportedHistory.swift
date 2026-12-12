@@ -278,7 +278,7 @@ public struct ImportedHistoryRetriever: Sendable {
         /// A hit was left out by `ImportedHistoryPrivacy`.
         public var privateLeftOut: Bool
 
-        /// The store may have more matches beyond a phrase or person lookup's limit.
+        /// A term went unsearched on its own, or a phrase or person lookup reached its limit.
         public var capped = false
 
         public static let absent = Result(status: .absent, segments: [], privateLeftOut: false)
@@ -359,7 +359,8 @@ public struct ImportedHistoryRetriever: Sendable {
     func hits(for plan: QueryTerms.Plan, in interval: DateInterval?) async throws -> ([ImportedSegment], Bool) {
         let words = plan.all
         guard !words.isEmpty else { return ([], false) }
-        var capped = false
+        // An allowed segment may match only a word beyond the individual lookup budget.
+        var capped = words.count > AskEngine.phraseWords
         var queries: [String] = []
         let phrase = plan.current.joined(separator: " ")
         if plan.current.count > 1 { queries.append(phrase) }

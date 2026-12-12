@@ -52,6 +52,8 @@ private struct HistoryAudioRowView: View {
 struct HistoryAudioScreen: View {
     let link: HistoryAudioLink
     @State private var history = KeeperHistory.shared
+    // Ask and Today may show the same window while one page is disappearing.
+    @State private var audioOwner = UUID()
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.timeZone) private var zone
     @State private var scrubbing = false
@@ -64,7 +66,7 @@ struct HistoryAudioScreen: View {
     }
 
     private var player: OggOpusPlayer { history.audio }
-    private var isOpen: Bool { history.audioLink == link }
+    private var isOpen: Bool { history.audioLink == link && history.audioOwner == audioOwner }
 
     var body: some View {
         List {
@@ -90,15 +92,16 @@ struct HistoryAudioScreen: View {
         // Open when the page appears, in the foreground, and again after an import ends; never during one. Opening checks
         // the file and never plays.
         .task(id: Reload(revision: history.revision, importing: history.isImporting, active: scenePhase == .active)) {
+            guard !Task.isCancelled else { return }
             open(again: false)
         }
         .task(id: player.isPlaying) { await player.trackPosition() }
-        .onDisappear { history.closeAudio(link) }
+        .onDisappear { history.closeAudio(owner: audioOwner) }
     }
 
     private func open(again: Bool) {
         guard scenePhase == .active, !history.isImporting else { return }
-        if again || !isOpen || player.phase == .idle { history.openAudio(link) }
+        if again || !isOpen || player.phase == .idle { history.openAudio(link, owner: audioOwner) }
     }
 
     @ViewBuilder private var content: some View {

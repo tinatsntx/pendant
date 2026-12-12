@@ -596,12 +596,12 @@ public struct AskEngine: Sendable {
         var historyAnswers = Set<String>()
         for earlierTurn in recent {
             guard let answer = earlierTurn.answer, answer.kind == .model,
-                  !answer.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-                  await answerMaySend(answer) else { continue }
+                  !answer.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { continue }
+            let usesHistory = answer.sources.contains(where: ImportedHistorySource.claimsNamespace)
+            // If retrieval skipped history, keep its original reason even if the store has reopened.
+            guard !usesHistory || revision != nil, await answerMaySend(answer) else { continue }
             allowedAnswers[earlierTurn.id] = answer
-            if answer.sources.contains(where: ImportedHistorySource.claimsNamespace) {
-                historyAnswers.insert(earlierTurn.id)
-            }
+            if usesHistory { historyAnswers.insert(earlierTurn.id) }
         }
 
         // Recheck after the earlier entries have been read. A re-import during those reads

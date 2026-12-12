@@ -42,6 +42,7 @@ final class KeeperHistory {
     let audio = OggOpusPlayer()
     /// The window `audio` holds, if any.
     private(set) var audioLink: HistoryAudioLink?
+    private(set) var audioOwner: UUID?
 
     @ObservationIgnored private var store: LimitlessHistoryStore?
     @ObservationIgnored private var importTask: Task<Void, Never>?
@@ -293,10 +294,11 @@ final class KeeperHistory {
 
     /// Opens `link`'s audio in the one player, closing whatever it held. Nothing plays until the owner taps Play.
     /// Does nothing during an import, which can change the audio.
-    func openAudio(_ link: HistoryAudioLink) {
+    func openAudio(_ link: HistoryAudioLink, owner: UUID) {
         guard !isImporting else { return }
         let store = storeIfPresent()
         audioLink = link
+        audioOwner = owner
         watchAudio()
         audio.prepare {
             guard let store else { throw OggOpusFailure(HistoryPlaybackRefusal.gone.message) }
@@ -310,9 +312,10 @@ final class KeeperHistory {
         }
     }
 
-    /// Closes the player when it holds `link` (its page left), or whatever it holds when `link` is nil.
-    func closeAudio(_ link: HistoryAudioLink? = nil) {
-        if let link, link != audioLink { return }
+    /// A departing page can close only its own player session. An import closes any session.
+    func closeAudio(owner: UUID? = nil) {
+        if let owner, owner != audioOwner { return }
+        audioOwner = nil
         audioLink = nil
         audio.close()
         for watcher in audioWatchers { NotificationCenter.default.removeObserver(watcher) }
