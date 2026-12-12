@@ -182,12 +182,14 @@ public struct RecapBook: Sendable {
             let used = Set(entry.body.answerSources).union(entry.body.citations.map(\.source.recordingID))
             let check = await SourceCheck.filter([SourcedItem(sources: used, value: 0)], marks: marks)
             if cantJudge == nil, !check.allowed.isEmpty {
-                answer = text
                 let judged = await TodoBook.listings(entry.body.citations.map(\.source), index: index, marks: marks)
-                citations = zip(entry.body.citations, judged).map { RecapCitationListing(number: $0.number, source: $1) }
-            } else {
-                heldBack = true
+                // The passage snapshots can disagree even when their recording IDs passed the first check.
+                if judged.allSatisfy({ $0.content != .timeOnly }) {
+                    answer = text
+                    citations = zip(entry.body.citations, judged).map { RecapCitationListing(number: $0.number, source: $1) }
+                }
             }
+            if answer == nil { heldBack = true }
         }
         let offered = await TodoBook.listings(entry.body.offered, index: index, marks: marks)
         if offered.contains(where: { $0.content == .timeOnly }) { heldBack = true }
