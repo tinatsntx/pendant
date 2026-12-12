@@ -1195,3 +1195,53 @@ func todoItem(_ id: String, _ state: TodoState, due: String? = nil, day: String 
         #expect(TodoDedupe.actionByForm[word] == base, "\(word)")
     }
 }
+
+/// A shared object does not make two instructions interchangeable (PR #62, r4895480539).
+/// A recipient's spelling matters even when it also inflects a Spanish verb.
+@Test func actionsAndRecipientsKeepTheirRoles() {
+    for (one, other) in [
+        ("Book a hotel room", "Cancel a hotel room"),
+        ("I need to book the hotel room", "Cancel the hotel room"),
+        ("Order a birthday cake", "Pick up a birthday cake"),
+        ("Water the garden plants", "Move the garden plants"),
+        ("File the tax return", "Print the tax return"),
+        ("Open the garage door", "Close the garage door"),
+        ("Text Lee about dinner", "Text Leo about dinner"),
+        ("Email Lee the report", "Email Leo the report"),
+        ("Llamar a Leo por la cena", "Llamar a Lea por la cena"),
+        ("Call Lee", "Call Leo"),
+        ("Call Dr. Lee", "Call Dr. Leo"),
+        ("Call Alice and Leo", "Call Alice and Lea"),
+    ] {
+        let passage = todoPassage(32, "\(one). \(other).")
+        let a = TodoCandidate(text: one, due: nil, sources: [passage.source(quote: one)])
+        let b = TodoCandidate(text: other, due: nil, sources: [passage.source(quote: other)])
+        #expect(TodoExtraction.merge([a, b]).count == 2, "\(one) / \(other)")
+        for (first, second) in [(a, b), (b, a)] {
+            let deleted = Todo(id: "d", text: "", state: .dismissed, origin: .extracted,
+                               day: "2026-12-02", created: todoDate(), updated: todoDate(),
+                               dedupeKey: first.dedupeKey, quoteMarks: first.quoteMarks, sources: [passage.source(quote: "")])
+            #expect(!TodoDedupe.suppresses(deleted, second), "\(first.text) / \(second.text)")
+            #expect(TodoDedupe.suppresses(deleted, first))
+            #expect(!TodoDedupe.sameItem(key: first.dedupeKey, sources: first.sources,
+                                        as: second.dedupeKey, sources: second.sources), "\(first.text) / \(second.text)")
+        }
+    }
+    for noun in ["book", "order", "water", "file"] {
+        let title = "Get the \(noun)"
+        let a = todoPassage(32, title), b = todoPassage(45, title)
+        let key = TodoDedupe.key(title)
+        #expect(TodoDedupe.sameItem(key: key, sources: [a.source(quote: title)], as: key, sources: [b.source(quote: title)]))
+    }
+    for (spoken, title) in [("I need to book a hotel room", "Reserve a hotel room"),
+                            ("I need to book a hotel room", "Book the hotel room"),
+                            ("Lee el contrato", "Leer el contrato"), ("Ir al médico", "Va al médico")] {
+        let source = todoPassage(32, spoken).source(quote: spoken)
+        let a = TodoCandidate(text: spoken, due: nil, sources: [source])
+        let b = TodoCandidate(text: title, due: nil, sources: [source])
+        #expect(TodoExtraction.merge([a, b]).count == 1, "\(spoken) / \(title)")
+    }
+    for title in ["Saque la basura y busque las llaves", "Call Alice and reserve the room", "Call Alice and revise the report"] {
+        #expect(TodoDedupe.key(title).contains("|"), "\(title)")
+    }
+}
