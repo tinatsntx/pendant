@@ -1341,3 +1341,37 @@ func todoItem(_ id: String, _ state: TodoState, due: String? = nil, day: String 
         #expect(TodoDedupe.key(sentence).split(separator: "|").count == 2, "\(sentence)")
     }
 }
+
+/// A trigger can name a separate task with its own date.
+@Test func aConditionCannotDecideOrRescheduleTheInstruction() throws {
+    for (trigger, action, sentence) in [
+        ("Call Alice", "Email Bob", "When you call Alice, email Bob"),
+        ("Call Alice", "Email Bob", "If you call Alice, email Bob"),
+        ("Call Alice", "Call Bob", "When you call Alice, call Bob"),
+        ("Llama a Ana", "Escribe a Luis", "Si llama a Ana, escribe a Luis"),
+    ] {
+        let passage = todoPassage(36, sentence)
+        let whole = try #require(TodoExtraction.extractive(sentence: sentence, passage: passage, timeZone: todoZone))
+        func dismissed(_ title: String) -> Todo {
+            Todo(id: "d", text: "", state: .dismissed, origin: .extracted,
+                 day: "2026-12-02", created: todoDate(), updated: todoDate(),
+                 dedupeKey: TodoDedupe.key(title), quoteMarks: TodoDedupe.quoteMarks([title]),
+                 sources: [passage.source(quote: "")])
+        }
+        #expect(!TodoDedupe.suppresses(dismissed(trigger), whole), "\(sentence)")
+        #expect(TodoDedupe.suppresses(dismissed(action), whole), "\(sentence)")
+        #expect(whole.dedupeKey == TodoDedupe.key(action), "\(sentence)")
+    }
+    for (sentence, quote) in [
+        ("When you call Alice on Monday, email Bob on Friday", "email Bob"),
+        ("Cuando llames a Ana el lunes, escribe a Luis el viernes", "escribe a Luis"),
+        ("When you call Alice on Friday, email Bob", "email Bob"),
+    ] {
+        let passage = todoPassage(37, sentence)
+        let short = try #require(TodoExtraction.candidate(text: quote, quote: quote, in: sentence,
+                                                         passage: passage, timeZone: todoZone))
+        let whole = try #require(TodoExtraction.extractive(sentence: sentence, passage: passage, timeZone: todoZone))
+        #expect(short.due == TodoDue(day: "2026-12-04"), "\(sentence)")
+        #expect(whole.due == short.due, "\(sentence)")
+    }
+}
