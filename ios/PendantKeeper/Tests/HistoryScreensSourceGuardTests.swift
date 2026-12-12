@@ -171,8 +171,8 @@ final class HistoryScreensSourceGuardTests: XCTestCase {
         let views = try code("HistoryViews.swift")
         XCTAssertEqual(occurrences(of: "guard scenePhase == .active, !history.isImporting else { return }", in: views), 3)
         XCTAssertEqual(occurrences(of: "let ticket = reads.begin()", in: views), 3)
-        XCTAssertEqual(occurrences(of: "guard reads.accepts(ticket) else { return }", in: views), 3)
-        XCTAssertEqual(occurrences(of: "guard reads.accepts(ticket), !Task.isCancelled else { return }", in: views), 3)
+        let current = "guard reads.accepts(ticket), !Task.isCancelled, !history.isImporting, history.revision == revision else { return }"
+        XCTAssertEqual(occurrences(of: current, in: views), 6, "both success and failure in all three loaders")
         XCTAssertEqual(occurrences(of: ".onChange(of: history.revision) { reads.historyChanged() }", in: views), 3)
         XCTAssertEqual(occurrences(of: ".task(id: Reload(revision: history.revision, importing: history.isImporting, active: scenePhase == .active,", in: views), 3)
         let searchTask = section(views, from: ".task(id: SearchKey(", to: "await runSearch()")
@@ -180,7 +180,11 @@ final class HistoryScreensSourceGuardTests: XCTestCase {
         XCTAssertTrue(views.contains("search.found(hits, for: ticket)"))
         XCTAssertTrue(views.contains("guard !history.isImporting else { return }"))
         let history = try code("KeeperHistory.swift")
-        XCTAssertTrue(history.contains("return (history.isImporting ? nil : history.storeIfPresent(), cached)"))
+        let days = section(history, from: "nonisolated static func days(matching", to: "private func rememberTodayDays(")
+        XCTAssertTrue(days.contains("guard !Task.isCancelled, !history.isImporting, let store = history.storeIfPresent() else {"))
+        XCTAssertTrue(days.contains("return (nil, cached, nil)"))
+        XCTAssertTrue(days.contains("guard let store else { return trimmed.isEmpty ? cached : [] }"))
+        XCTAssertTrue(days.contains("await shared.rememberTodayDays(days, zone: zone, ticket: ticket)"))
     }
 
     func testHistorySearchAndTodayIgnoreSupersededReads() throws {

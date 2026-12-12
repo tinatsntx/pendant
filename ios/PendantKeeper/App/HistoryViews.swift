@@ -80,6 +80,7 @@ private struct HistoryHome: View {
     @State private var attempt = 0
     @State private var query = ""
     @State private var search = HistorySearchState()
+    @State private var searchAttempt = 0
     @State private var searchedRevision = -1
     @State private var zone = TimeZone.current
 
@@ -91,9 +92,11 @@ private struct HistoryHome: View {
     }
 
     private struct SearchKey: Hashable {
-        let query: String
+        let query: String?
         let revision: Int
         let importing: Bool
+        let active: Bool
+        let attempt: Int
     }
 
     var body: some View {
@@ -109,7 +112,7 @@ private struct HistoryHome: View {
                     Label(HistoryWording.damaged, systemImage: "exclamationmark.triangle")
                 }
             }
-            if search.phrase.isEmpty {
+            if HistorySearchState.normalized(query) == nil {
                 daysSection
             } else {
                 resultsSection
@@ -133,7 +136,8 @@ private struct HistoryHome: View {
                          attempt: attempt)) {
             await loadOverview()
         }
-        .task(id: SearchKey(query: query, revision: history.revision, importing: history.isImporting)) {
+        .task(id: SearchKey(query: HistorySearchState.normalized(query), revision: history.revision,
+                            importing: history.isImporting, active: scenePhase == .active, attempt: searchAttempt)) {
             await runSearch()
         }
     }
@@ -146,32 +150,42 @@ private struct HistoryHome: View {
             loadProblem = nil
             return
         }
+        let revision = history.revision
         let ticket = reads.begin()
         do {
             let read = try await KeeperHistory.overview(of: store, zone: zone)
-            guard reads.accepts(ticket) else { return }
+            guard reads.accepts(ticket), !Task.isCancelled, !history.isImporting, history.revision == revision else { return }
             overview = read
             loadProblem = nil
         } catch {
-            guard reads.accepts(ticket), !Task.isCancelled else { return }
+            guard reads.accepts(ticket), !Task.isCancelled, !history.isImporting, history.revision == revision else { return }
             loadProblem = Self.message(error)
         }
     }
 
     private func runSearch() async {
+        guard scenePhase == .active, !Task.isCancelled else { return }
         guard !history.isImporting else { return }
-        let changed = searchedRevision != history.revision
-        guard let ticket = search.update(query) ?? (changed ? search.historyChanged() : nil) else { return }
-        searchedRevision = history.revision
+        let revision = history.revision
+        // A disappearing page can cancel an in-flight search. Reissue it when the page returns.
+        let restart = searchedRevision != revision || search.results == .searching
+        guard let ticket = search.update(query) ?? (restart ? search.historyChanged() : nil) else { return }
+        searchedRevision = revision
         let words = search.phrase
+        func isCurrent() -> Bool {
+            !Task.isCancelled && !history.isImporting && history.revision == revision
+                && HistorySearchState.normalized(query) == words
+        }
         guard let store = history.storeIfPresent() else {
             search.found([], for: ticket)
             return
         }
         do {
             let hits = try await KeeperHistory.search(words, in: store)
+            guard isCurrent() else { return }
             search.found(hits, for: ticket)
         } catch {
+            guard isCurrent() else { return }
             search.failed(Self.message(error), for: ticket)
         }
     }
@@ -263,6 +277,8 @@ private struct HistoryHome: View {
         Section {
             if history.isImporting {
                 Text(verbatim: HistoryWording.searchWaits)
+            } else if searchedRevision != history.revision || search.phrase != HistorySearchState.normalized(query) {
+                ProgressView()
             } else {
                 switch search.results {
                 case .idle:
@@ -271,6 +287,7 @@ private struct HistoryHome: View {
                     ProgressView()
                 case .failed(let message):
                     Label(message, systemImage: "exclamationmark.triangle")
+                    Button("Try Again") { searchAttempt += 1 }
                 case .found(let hits):
                     if hits.isEmpty {
                         Text(verbatim: "No Limitless history has \u{201C}\(search.phrase)\u{201D}.")
@@ -322,7 +339,7 @@ private struct HistoryImportSummaryView: View {
                 Text(verbatim: line.element).font(.footnote).foregroundStyle(.secondary)
             }
         }
-        .accessibilityElement(children: .combine)
+        .accessibilityElement(children: .contain)
     }
 }
 
@@ -407,14 +424,15 @@ private struct HistoryDayPage: View {
             problem = nil
             return
         }
+        let revision = history.revision
         let ticket = reads.begin()
         do {
             let read = try await KeeperHistory.entries(on: link, in: store)
-            guard reads.accepts(ticket) else { return }
+            guard reads.accepts(ticket), !Task.isCancelled, !history.isImporting, history.revision == revision else { return }
             entries = read
             problem = nil
         } catch {
-            guard reads.accepts(ticket), !Task.isCancelled else { return }
+            guard reads.accepts(ticket), !Task.isCancelled, !history.isImporting, history.revision == revision else { return }
             problem = HistoryHome.message(error)
         }
     }
@@ -447,7 +465,7 @@ private struct HistoryEntryScreen: View {
     @State private var attempt = 0
     @State private var scrolled = false
     @AccessibilityFocusState private var focused: Int?
-    private let zone = TimeZone.current
+    @Environment(\.timeZone) private var zone
 
     private enum Shown: Equatable {
         case loading
@@ -518,13 +536,14 @@ private struct HistoryEntryScreen: View {
             shown = .gone
             return
         }
+        let revision = history.revision
         let ticket = reads.begin()
         do {
             let page = try await KeeperHistory.page(for: link, in: store)
-            guard reads.accepts(ticket) else { return }
+            guard reads.accepts(ticket), !Task.isCancelled, !history.isImporting, history.revision == revision else { return }
             shown = page.map(Shown.page) ?? .gone
         } catch {
-            guard reads.accepts(ticket), !Task.isCancelled else { return }
+            guard reads.accepts(ticket), !Task.isCancelled, !history.isImporting, history.revision == revision else { return }
             shown = .failed(HistoryHome.message(error))
         }
     }

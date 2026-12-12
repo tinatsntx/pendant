@@ -35,7 +35,8 @@ final class KeeperHistory {
     @ObservationIgnored private var store: LimitlessHistoryStore?
     @ObservationIgnored private var importTask: Task<Void, Never>?
     @ObservationIgnored private var watchers: [any NSObjectProtocol] = []
-    @ObservationIgnored private var retryWatcher: (any NSObjectProtocol)?
+    @ObservationIgnored private var retryWatchers: [any NSObjectProtocol] = []
+    @ObservationIgnored private var todayClock = HistoryReadClock()
     #if canImport(UIKit)
     @ObservationIgnored private var backgroundTime = UIBackgroundTaskIdentifier.invalid
     #endif
@@ -49,11 +50,12 @@ final class KeeperHistory {
 
     /// The shared store when a history is already on this iPhone, else nil. Looking never creates one.
     func storeIfPresent() -> LimitlessHistoryStore? {
-        if let store { return store }
         guard let support = Self.supportFolder() else { return nil }
         let file = support.appending(path: LimitlessHistoryStore.folderName, directoryHint: .isDirectory)
             .appending(path: LimitlessHistoryStore.fileName)
+        // An import can cache the actor and then reject the folder before opening its database.
         guard FileManager.default.fileExists(atPath: file.path) else { return nil }
+        if let store { return store }
         return makeStore(support)
     }
 
@@ -94,6 +96,7 @@ final class KeeperHistory {
         importTask = nil
         stopWatching()
         // Even a refused import may have opened the store and set a damaged copy aside: read again.
+        todayClock.historyChanged()
         revision += 1
     }
 
@@ -189,50 +192,60 @@ final class KeeperHistory {
     }
 
     /// The days Today lists for imported history in its own zone: every day with history for an empty phrase, or
-    /// the days whose history holds the phrase. Never creates the history, and never waits behind a running import
-    /// (Today then keeps the days it read before; it reads again when the import ends).
+    /// the days whose history holds the phrase. During an import only the unfiltered list uses cached days.
+    /// A read already queued on the store can finish after the import.
     nonisolated static func days(matching phrase: String, zone: TimeZone) async -> [String] {
-        let (store, cached) = await MainActor.run { () -> (LimitlessHistoryStore?, [String]) in
+        let trimmed = phrase.trimmingCharacters(in: .whitespacesAndNewlines)
+        let (store, cached, ticket) = await MainActor.run { () -> (LimitlessHistoryStore?, [String], HistoryReadClock.Ticket?) in
             let history = KeeperHistory.shared
             let cached = history.todayZone == zone ? Array(history.todayDays) : []
-            return (history.isImporting ? nil : history.storeIfPresent(), cached)
+            guard !Task.isCancelled, !history.isImporting, let store = history.storeIfPresent() else {
+                return (nil, cached, nil)
+            }
+            return (store, cached, trimmed.isEmpty ? history.todayClock.begin() : nil)
         }
-        let trimmed = phrase.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let store else { return trimmed.isEmpty ? cached : [] }
         do {
-            if trimmed.isEmpty {
+            if let ticket {
                 let days = try await store.dayNames(timeZone: zone)
-                await shared.rememberTodayDays(days, zone: zone)
+                await shared.rememberTodayDays(days, zone: zone, ticket: ticket)
                 return days
             }
             guard let words = HistorySearchState.normalized(trimmed) else { return [] }
             let hits = await HistoryOnDevice.hits(try await store.search(phrase: words, limit: 500))
             return HistoryDays.names(of: hits.map(\.entryStart), in: zone)
         } catch {
-            await shared.readFailed()
+            if !Task.isCancelled { await shared.readFailed() }
             return trimmed.isEmpty ? cached : []
         }
     }
 
-    private func rememberTodayDays(_ days: [String], zone: TimeZone) {
+    private func rememberTodayDays(_ days: [String], zone: TimeZone, ticket: HistoryReadClock.Ticket) {
+        guard !Task.isCancelled, !isImporting, todayClock.accepts(ticket) else { return }
         todayDays = Set(days)
         todayZone = zone
     }
 
-    /// A read failed, perhaps because the iPhone is locked: read again once Keeper is active, once.
+    /// Retry once when protected data is available, even if the app became active before unlock.
     private func readFailed() {
         #if canImport(UIKit)
-        guard retryWatcher == nil else { return }
-        retryWatcher = NotificationCenter.default.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil,
-                                                              queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated { self?.retryReads() }
+        guard retryWatchers.isEmpty else { return }
+        let names = [UIApplication.didBecomeActiveNotification, UIApplication.protectedDataDidBecomeAvailableNotification]
+        retryWatchers = names.map { name in
+            NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.retryReads() }
+            }
         }
         #endif
     }
 
     private func retryReads() {
-        if let retryWatcher { NotificationCenter.default.removeObserver(retryWatcher) }
-        retryWatcher = nil
+        #if canImport(UIKit)
+        guard UIApplication.shared.isProtectedDataAvailable, !retryWatchers.isEmpty else { return }
+        #endif
+        for watcher in retryWatchers { NotificationCenter.default.removeObserver(watcher) }
+        retryWatchers = []
+        todayClock.historyChanged()
         revision += 1
     }
 }

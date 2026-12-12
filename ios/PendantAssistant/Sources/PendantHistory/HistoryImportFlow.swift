@@ -117,7 +117,9 @@ public struct HistoryImportSummary: Sendable, Equatable {
         case .partial:
             title = "Import finished with gaps"
             tone = .gaps
-            advice = "Some of the export couldn't be used. It's listed below; everything else read was saved."
+            advice = report.daysSaved == 0
+                ? "No days were saved. Check the problems below before trying again."
+                : "Keeper saved part of the export. Check the problems below for gaps."
         case .stopped:
             tone = .stopped
             if report.stopReason == .full {
@@ -138,13 +140,14 @@ public struct HistoryImportSummary: Sendable, Equatable {
         case .interrupted:
             tone = .stopped
             title = "Last import was interrupted"
-            advice = "Keeper closed during the import. Days saved before are kept; the rest weren't saved. " + again
+            advice = "Keeper closed before it recorded the final counts. Days already saved are still here. " + again
         case .running:
             tone = .stopped
             title = "An import is under way"
             advice = nil
         }
-        counts = Self.counts(report)
+        // The store writes the totals only when the import finishes. The initial zeros are placeholders.
+        counts = report.state == .running || report.state == .interrupted ? [] : Self.counts(report)
         problems = Self.problemLines(report.problems)
     }
 
@@ -152,7 +155,9 @@ public struct HistoryImportSummary: Sendable, Equatable {
         var lines: [String] = []
         let unsaved = max(report.daysRead - report.daysSaved, 0)
         var days = "\(plural(report.daysRead, "day")) read, \(report.daysSaved) saved"
-        if unsaved > 0 { days += ", \(unsaved) not saved" }
+        if unsaved > 0 {
+            days += report.state == .complete ? ", \(unsaved) with nothing to save" : ", \(unsaved) not saved"
+        }
         lines.append(days + ".")
         var entries = "Entries: \(report.entriesAdded) new, \(report.entriesChanged) updated, \(report.entriesUnchanged) unchanged"
         if report.entriesRemoved > 0 {
@@ -199,11 +204,11 @@ public struct HistoryImportSummary: Sendable, Equatable {
         case .countMismatch: "The day's number of entries doesn't match its _complete.json, so its text wasn't used."
         case .dayTooLarge: "The day is larger than Keeper reads at once, so its text wasn't used."
         case .tooManyPages: "The day has more pages than Keeper reads at once, so its text wasn't used."
-        case .dayIncomplete: "Not finished exporting yet. Its entries were saved and a later import can update them."
-        case .dayTruncated: "The export stopped partway through this day. The entries read were saved."
+        case .dayIncomplete: "This day is still being exported. Import again when the export finishes."
+        case .dayTruncated: "The export stopped partway through this day."
         case .dayAlreadyComplete: "Already imported from a finished day, so this unfinished copy was skipped."
         case .lifelogUnusable: "Entries without an ID or with times Keeper can't use were skipped."
-        case .lifelogTruncated: "Entries longer than Keeper keeps were saved shortened."
+        case .lifelogTruncated: "Some entries exceed the length Keeper can keep."
         case .windowsUnreadable: "The day's audio list couldn't be read, so its audio wasn't kept."
         case .windowLineUnreadable: "A line of the day's audio list couldn't be read."
         case .windowRecordInvalid: "An audio record Keeper can't use was skipped."

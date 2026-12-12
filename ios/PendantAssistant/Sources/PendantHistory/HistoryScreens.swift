@@ -240,7 +240,7 @@ public struct HistorySearchState: Sendable, Equatable {
     }
 
     /// The owner typed `text`. Returns the ticket for a search to run now, or nil when there is nothing to search
-    /// (the results go back to idle) or the phrase didn't change.
+    /// (the results go back to idle) or the phrase is already being searched or has results.
     public mutating func update(_ text: String) -> HistoryReadClock.Ticket? {
         guard let words = Self.normalized(text) else {
             phrase = ""
@@ -248,7 +248,12 @@ public struct HistorySearchState: Sendable, Equatable {
             _ = clock.begin()
             return nil
         }
-        guard words != phrase || results == .idle else { return nil }
+        if words == phrase {
+            switch results {
+            case .searching, .found: return nil
+            case .idle, .failed: break
+            }
+        }
         phrase = words
         results = .searching
         return clock.begin()
