@@ -510,17 +510,16 @@ public struct RemindersDraft: Sendable, Equatable {
     public var textTouched: Bool { text != seedText }
     public var listTouched: Bool { listID != seedList }
 
-    /// Takes `latest`'s value for every field the owner hasn't changed.
+    /// Keep unsaved edits, but compare retries with what the reload says was saved.
+    /// A later write can fail after an earlier field has already changed in the store.
     public mutating func follow(_ latest: Todo, in calendar: Calendar, now: Date = Date()) {
-        if !textTouched {
-            text = latest.text
-            seedText = latest.text
+        if !textTouched { text = latest.text }
+        if !listTouched { listID = latest.listID }
+        seedText = latest.text
+        seedList = latest.listID
+        if !due.touched || (due.stored != latest.due && due.due(in: calendar) == latest.due) {
+            due = RemindersDueEditor(latest.due, in: calendar, now: now)
         }
-        if !listTouched {
-            listID = latest.listID
-            seedList = latest.listID
-        }
-        if !due.touched { due = RemindersDueEditor(latest.due, in: calendar, now: now) }
     }
 
     /// What to save onto `latest`: the owner's changes, and `latest`'s own values for every other field.
