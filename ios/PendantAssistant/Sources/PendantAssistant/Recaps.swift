@@ -176,11 +176,9 @@ public enum RecapTimes {
     public static func occurrence(of timing: RecapTiming, onDayStarting dayStart: Date, calendar: Calendar) -> RecapOccurrence? {
         guard timing.weekdays.contains(calendar.component(.weekday, from: dayStart)) else { return nil }
         let key = localDay(dayStart, calendar: calendar)
-        var wanted = calendar.dateComponents([.year, .month, .day], from: dayStart)
-        wanted.hour = timing.hour
-        wanted.minute = timing.minute
-        wanted.second = 0
-        guard var due = calendar.date(from: wanted) else { return nil }
+        let wanted = DateComponents(hour: timing.hour, minute: timing.minute, second: 0)
+        guard var due = calendar.nextDate(after: dayStart.addingTimeInterval(-1), matching: wanted,
+                                          matchingPolicy: .nextTime, repeatedTimePolicy: .first) else { return nil }
         // A time that lands on another date (a zone whose day starts late) runs at the day's first instant.
         if localDay(due, calendar: calendar) != key { due = dayStart }
         return RecapOccurrence(scheduleID: timing.scheduleID, key: key, due: due, coveredDay: coveredDay(key: key, coverage: timing.coverage))

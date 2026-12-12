@@ -481,42 +481,41 @@ public enum RecapWriter {
             return RecapWritten(state: .nothingToRecap, body: RecapBody(), writer: RecapWriterKey.extractive(.recap),
                                 modelID: nil, retryLater: false)
         }
-        let chunks = TodoExtraction.chunks(passages, digest: digest)
         guard case .ready(let destination) = status else {
-            let items = RecapExtraction.merge(chunks.map { extractive($0, passages: passages, isAction: isAction) })
+            let items = RecapExtraction.merge([RecapExtraction.extractive(passages, isAction: isAction)])
             return finished(items, notices: [.simplerMethod], writer: RecapWriterKey.extractive(.recap), modelID: nil, retryLater: false)
         }
+        let chunks = TodoExtraction.chunks(passages, digest: digest)
         let asked = RecapExtraction.modelChunks(count: chunks.count)
         var groups: [[RecapItem]] = []
+        var fallback: Set<Int> = []
         var busy = false
         for (index, chunk) in chunks.enumerated() {
             try Task.checkCancellation()
-            guard asked.contains(index), !busy else {
-                groups.append(extractive(chunk, passages: passages, isAction: isAction))
-                continue
+            if asked.contains(index), !busy {
+                let request = RecapExtraction.request(chunk, passages: passages, model: destination.model.model, background: background)
+                switch try await RecapModelCall.ask(source, request) {
+                case .text(let reply):
+                    if let checked = RecapExtraction.items(fromReply: reply, chunk: chunk, passages: passages) {
+                        groups.append(checked)
+                        continue
+                    }
+                case .unusable: break
+                case .retryLater: busy = true
+                }
             }
-            let request = RecapExtraction.request(chunk, passages: passages, model: destination.model.model, background: background)
-            switch try await RecapModelCall.ask(source, request) {
-            case .text(let reply):
-                groups.append(RecapExtraction.items(fromReply: reply, chunk: chunk, passages: passages)
-                              ?? extractive(chunk, passages: passages, isAction: isAction))
-            case .unusable:
-                groups.append(extractive(chunk, passages: passages, isAction: isAction))
-            case .retryLater:
-                busy = true
-                groups.append(extractive(chunk, passages: passages, isAction: isAction))
-            }
+            fallback.formUnion(chunk.passages)
+        }
+        // Count topics across the fallback passages once, even when a passage spans two model requests.
+        let usedModel = groups.contains { !$0.isEmpty }
+        if !fallback.isEmpty {
+            groups.append(RecapExtraction.extractive(fallback.sorted().map { passages[$0] }, isAction: isAction))
         }
         let items = RecapExtraction.merge(groups)
-        if busy {
-            return finished(items, notices: [.simplerMethod], writer: RecapWriterKey.extractive(.recap), modelID: nil, retryLater: true)
-        }
-        return finished(items, notices: [], writer: RecapWriterKey.model(destination.model, kind: .recap),
-                        modelID: destination.model.description, retryLater: false)
-    }
-
-    static func extractive(_ chunk: TodoChunk, passages: [TodoPassage], isAction: (String) -> Bool) -> [RecapItem] {
-        RecapExtraction.extractive(chunk.passages.map { passages[$0] }, isAction: isAction)
+        // Keep the attempted writer key on a permanent failure to avoid asking again on every open.
+        let writer = busy ? RecapWriterKey.extractive(.recap) : RecapWriterKey.model(destination.model, kind: .recap)
+        return finished(items, notices: fallback.isEmpty ? [] : [.simplerMethod], writer: writer,
+                        modelID: usedModel ? destination.model.description : nil, retryLater: busy)
     }
 
     static func finished(_ items: [RecapItem], notices: [RecapNotice], writer: String, modelID: String?, retryLater: Bool) -> RecapWritten {
