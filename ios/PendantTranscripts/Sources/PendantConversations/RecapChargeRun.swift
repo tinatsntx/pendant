@@ -73,7 +73,7 @@ public enum RecapChargeRun {
     /// It never asks for a charging run; the next one due was queued when the schedules were saved or the last wake
     /// ran, and is queued again by the caller.
     @discardableResult
-    public static func catchUp(run: () async throws -> RecapRunResult) async -> RecapRunResult? {
+    public static func catchUp(run: @Sendable () async throws -> RecapRunResult) async -> RecapRunResult? {
         do {
             return try await run()
         } catch is CancellationError {
