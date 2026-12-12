@@ -707,14 +707,15 @@ This slice lets on-device Ask read the owner's imported Limitless history as wel
   - importing;
   - unavailable, for example while the iPhone is locked.
 
-  The store runs an import as one step on its actor, so a read queued just as an import starts would wait for the whole import. Each read therefore has a deadline (10 seconds). After it, Ask goes on without the history and drops the late result. Availability is read before and after retrieval and again when the request is assembled. If the revision moves at any point, everything read is stale and the history is skipped.
+  An import occupies the store until it finishes. Each Ask read therefore has a 10-second deadline. At the deadline Ask cancels the read and continues without the history. Stop cancels the read and ends the turn. A store operation already in progress may finish later, but Ask ignores its result. Ask checks the history revision before and after retrieval and again after reading earlier answers and checking privacy. A changed revision invalidates both the selected segments and earlier answers that used history.
 - **Retrieval.** `ImportedHistoryRetriever` reuses the store's bounded phrase search, at most 50 hits per query:
   - It queries the current question's words together, then each of the first eight question words alone, as Ask's phrase fallback does.
   - Hits rank first by the question's words appearing together. Next comes how many of the question's words they hold, then how many of the earlier questions' words. Ties keep the store's order.
   - A date scope becomes an absolute interval from the first instant of its first day to the end of its last day. Days are named in the passage index's time zone. The store keeps segments that start in that interval: a segment's own start, else its entry's.
   - A person scope keeps segments that person spoke. It also keeps segments within `PassageRetriever.personRadius` segments of a mention of that name in the same entry, from at most 200 mentions.
+  - When a phrase or mention lookup reaches its limit, Ask reports an incomplete search. It cannot tell whether further matches exist or whether they are Private.
 
-  Recordings and history take turns, best first, within the on-device budget of six passages (`AskEngine.mixed`), so neither source crowds the other out. With only history and no transcript library, Ask opens over an `EmptyPassageIndex` and answers from the history alone.
+  Recordings and history take turns, best first, within the on-device budget of six passages (`AskEngine.mixed`), so neither source crowds the other out. With only imported history, Ask answers from it alone. The passage index, phrase search and stars check for the shared transcript library on each read, so the same chat can use the first recording as soon as it has a transcript.
 - **Privacy default (pending the owner's decision).** Before a segment may take a place, `ImportedHistoryPrivacy` judges it in three steps:
   1. It passes `SourceCheck.filter(…, destination: .onDevice)`.
   2. Its only source must be a well-formed imported ID. A recording ID, a malformed or upper-case namespace claim, or a segment with no source is never treated as history, and an opaque imported ID is never treated as a recording.
@@ -742,9 +743,10 @@ This slice lets on-device Ask read the owner's imported Limitless history as wel
 
   If any check fails, for example after a re-import that edited or removed the entry, or with no reader at all, the answer is left out and its question kept. Recordings behind the same answer are judged exactly as before.
 - **Backup.** Ask chats stay in `Assistant Library`, which is in the iCloud device backup (see the Keeper README), with no change. An answer that quotes Limitless history therefore has those quoted words, its citations and its readings in the backup, like any other Ask chat. The history itself stays out of the backup. The Ask screen's footer, the answer's notice and the history screen's wording say this.
-- **Source guards.** `AskSourceGuardTests`:
-  - history citations open their entry and have no star;
+- **Source guards.** `AskSourceGuardTests` checks the following wiring.
+  - History citations open their entry and have no star. The Ask navigation stack also accepts an audio page opened from that entry.
   - Ask reads the history only through its on-device source.
+  - When Ask opens before the first transcript exists, retrieval, phrase search and stars can all find the shared library later.
 
   `HistoryScreensSourceGuardTests`: the Ask adapter reads only through `HistoryOnDevice`, never during an import, never creates or opens a store, and names no audio or clip API. `KeeperAsk.swift` doesn't import `PendantHistory`, and Ask and recaps still reach no other history type.
 - **Tests.** `AskImportedHistoryTests` (Linux and macOS, synthetic) covers:
@@ -762,9 +764,10 @@ This slice lets on-device Ask read the owner's imported Limitless history as wel
   - the gate, the off-phone check and a hand-off with export on, all refusing what Ask read;
   - `StoredPrivacyMarks.privateDayStretches`.
 
-  On macOS, `AssistantStoreImportedHistoryTests` checks that a history answer survives a relaunch exactly and that older rows read back unchanged, and `HistoryStoreTests.searchCanBeBoundedToSegmentsStartingInAnInterval` covers the bounded search.
+  On macOS, `anAnswerQuotingImportedHistorySurvivesARelaunch` and `answersStoredBefore6a4ReadBackUnchanged` check saved answers and older rows. `HistoryStoreTests.searchCanBeBoundedToSegmentsStartingInAnInterval` covers the bounded search.
 - **Limits.**
   - Matching is phrase search only: no meaning-based search, no audio, and at most six passages per answer, shared with recordings.
+  - Ask searches older recordings that have only a phrase index when neither source provides a usable passage at retrieval. A history match therefore skips that fallback even when no recording passages match.
   - The history is skipped during an import, after a 10-second read deadline, while the iPhone is locked, and when Private days can't be checked.
   - The Private-day default is conservative and may change with the owner's decision.
   - Entry pages call the cited segment a search match.
@@ -776,6 +779,8 @@ This slice lets on-device Ask read the owner's imported Limitless history as wel
   4. Start an import and ask during it. Ask says the history wasn't used and answers from recordings.
   5. Reopen an earlier chat that quoted the history after re-importing a changed export. A follow-up leaves the earlier answer out.
   6. Confirm that no Share, Copy, hand-off or Shortcuts path offers history text.
+  7. Open the same audio window from a citation in Ask and from Today → History. Switch tabs and reopen the window quickly. Each page should finish loading and wait for Play.
+  8. Open Ask with only imported history, then transcribe the first recording. In the same chat, ask about words unique to the recording. Check that its citation opens and can be starred without restarting Keeper.
 - **Mac acceptance.**
   - `swift test` in `ios/PendantAssistant`, `ios/PendantCore` and `ios/PendantKeeper`.
   - The Keeper Xcode build in Debug and Release, as for §21 and §22.

@@ -47,9 +47,11 @@ public struct ImportedSegment: Sendable, Equatable, Hashable {
     /// themselves or run longer than `longestSpan`, which Ask treats as touching a Private day.
     public var span: DateInterval? {
         guard entryEnd >= entryStart else { return nil }
+        if let start, let end, end < start { return nil }
         var lower = entryStart
         var upper = entryEnd
         for time in [start, end].compactMap({ $0 }) {
+            guard time.timeIntervalSince1970.isFinite else { return nil }
             lower = min(lower, time)
             upper = max(upper, time)
         }
@@ -159,38 +161,31 @@ public struct ImportedHistoryReadExpired: Error, Sendable, Equatable {
 /// late result is dropped. Nothing polls: one timer per read, cancelled when the read ends.
 enum ImportedHistoryDeadline {
     static func run<T: Sendable>(_ limit: Duration, _ work: @escaping @Sendable () async throws -> T) async throws -> T {
-        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<T, any Error>) in
-            let once = Once(continuation)
-            let timer = Task {
-                try? await Task.sleep(for: limit)
-                if !Task.isCancelled { once.resume(.failure(ImportedHistoryReadExpired())) }
-            }
-            Task {
-                do {
-                    let value = try await work()
-                    timer.cancel()
-                    once.resume(.success(value))
-                } catch {
-                    timer.cancel()
-                    once.resume(.failure(error))
-                }
+        try Task.checkCancellation()
+        // Take only the first result. A cancelled iterator wakes immediately, even if a store
+        // operation is still queued on its actor and cannot observe cancellation yet.
+        let (results, output) = AsyncStream<Result<T, any Error>>.makeStream(bufferingPolicy: .bufferingOldest(1))
+        let timer = Task {
+            do { try await Task.sleep(for: limit) } catch { return }
+            output.yield(.failure(ImportedHistoryReadExpired()))
+        }
+        let worker = Task {
+            do {
+                try Task.checkCancellation()
+                output.yield(.success(try await work()))
+            } catch {
+                output.yield(.failure(error))
             }
         }
-    }
-
-    private final class Once<T: Sendable>: @unchecked Sendable {
-        private let lock = NSLock()
-        private var continuation: CheckedContinuation<T, any Error>?
-
-        init(_ continuation: CheckedContinuation<T, any Error>) { self.continuation = continuation }
-
-        func resume(_ result: Result<T, any Error>) {
-            let pending = lock.withLock { () -> CheckedContinuation<T, any Error>? in
-                defer { continuation = nil }
-                return continuation
-            }
-            pending?.resume(with: result)
+        defer {
+            output.finish()
+            worker.cancel()
+            timer.cancel()
         }
+        var iterator = results.makeAsyncIterator()
+        guard let result = await iterator.next() else { throw CancellationError() }
+        try Task.checkCancellation()
+        return try result.get()
     }
 }
 
@@ -226,7 +221,8 @@ public enum ImportedHistoryPrivacy {
             return Judgement(allowed: [], privateLeftOut: true, daysUnknown: true)
         }
         kept = kept.filter { segment in
-            guard let span = segment.span, !touchesPrivateDay(span, stretches) else {
+            guard segment.ordinal >= 0, !segment.segmentHash.isEmpty,
+                  let span = segment.span, !touchesPrivateDay(span, stretches) else {
                 leftOut = true
                 return false
             }
@@ -282,6 +278,9 @@ public struct ImportedHistoryRetriever: Sendable {
         /// A hit was left out by `ImportedHistoryPrivacy`.
         public var privateLeftOut: Bool
 
+        /// The store may have more matches beyond a phrase or person lookup's limit.
+        public var capped = false
+
         public static let absent = Result(status: .absent, segments: [], privateLeftOut: false)
 
         static func skipped(_ reason: String) -> Result { Result(status: .skipped(reason), segments: [], privateLeftOut: false) }
@@ -297,6 +296,7 @@ public struct ImportedHistoryRetriever: Sendable {
             var notices: [AskNotice] = []
             if case .skipped(let reason) = status { notices.append(.historyNotSearched(reason)) }
             if privateLeftOut { notices.append(.historyPrivateLeftOut) }
+            if capped { notices.append(.searchIncomplete) }
             return notices
         }
     }
@@ -327,10 +327,12 @@ public struct ImportedHistoryRetriever: Sendable {
         }
 
         var candidates: [ImportedSegment]
+        var capped: Bool
         do {
-            candidates = try await hits(for: plan, in: interval)
+            (candidates, capped) = try await hits(for: plan, in: interval)
             if !personWords.isEmpty {
                 let mentions = try await read(personWords.joined(separator: " "), in: interval, limit: Self.mentionLimit)
+                if mentions.count >= Self.mentionLimit { capped = true }
                 candidates = plan.all.isEmpty ? mentions : Self.near(candidates, mentions: mentions, person: personWords)
             }
         } catch {
@@ -342,7 +344,7 @@ public struct ImportedHistoryRetriever: Sendable {
         // An import that started or ended meanwhile makes everything read stale.
         guard await reader.availability() == .ready(revision: revision) else { return .skipped(AskWording.historyChanged) }
         return Result(status: .searched(revision: revision), segments: Array(judged.allowed.prefix(limit)),
-                      privateLeftOut: judged.privateLeftOut)
+                      privateLeftOut: judged.privateLeftOut, capped: capped)
     }
 
     /// One read with the deadline.
@@ -354,9 +356,10 @@ public struct ImportedHistoryRetriever: Sendable {
     }
 
     /// The question's hits, ranked.
-    func hits(for plan: QueryTerms.Plan, in interval: DateInterval?) async throws -> [ImportedSegment] {
+    func hits(for plan: QueryTerms.Plan, in interval: DateInterval?) async throws -> ([ImportedSegment], Bool) {
         let words = plan.all
-        guard !words.isEmpty else { return [] }
+        guard !words.isEmpty else { return ([], false) }
+        var capped = false
         var queries: [String] = []
         let phrase = plan.current.joined(separator: " ")
         if plan.current.count > 1 { queries.append(phrase) }
@@ -364,7 +367,9 @@ public struct ImportedHistoryRetriever: Sendable {
         var order: [ImportedSegment.Key: Int] = [:]
         var found: [ImportedSegment] = []
         for query in queries {
-            for segment in try await read(query, in: interval, limit: Self.scanLimit) where order[segment.key] == nil {
+            let matches = try await read(query, in: interval, limit: Self.scanLimit)
+            if matches.count >= Self.scanLimit { capped = true }
+            for segment in matches where order[segment.key] == nil {
                 order[segment.key] = found.count
                 found.append(segment)
             }
@@ -377,17 +382,19 @@ public struct ImportedHistoryRetriever: Sendable {
             return (together, held.intersection(current).count, held.intersection(earlier).count)
         }
         let scored = found.map { ($0, score($0)) }
-        return scored.sorted { lhs, rhs in
+        let ranked = scored.sorted { lhs, rhs in
             if lhs.1 != rhs.1 { return lhs.1 > rhs.1 }
             return order[lhs.0.key, default: 0] < order[rhs.0.key, default: 0]
         }.map(\.0)
+        return (ranked, capped)
     }
 
     /// The hits a person scope keeps: spoken by that name, or within `PassageRetriever.personRadius` segments of a
     /// mention of it in the same entry.
     static func near(_ hits: [ImportedSegment], mentions: [ImportedSegment], person: [String]) -> [ImportedSegment] {
-        let byEntry = Dictionary(grouping: mentions, by: \.entryID).mapValues { $0.map(\.ordinal) }
+        let byEntry = Dictionary(grouping: mentions.filter { $0.ordinal >= 0 }, by: \.entryID).mapValues { $0.map(\.ordinal) }
         return hits.filter { hit in
+            guard hit.ordinal >= 0 else { return false }
             if let speaker = hit.speaker, QueryTerms.words(speaker) == person { return true }
             return (byEntry[hit.entryID] ?? []).contains { abs($0 - hit.ordinal) <= PassageRetriever.personRadius }
         }
@@ -398,8 +405,8 @@ public struct ImportedHistoryRetriever: Sendable {
     /// readable at one revision throughout; each segment is still stored with the same hash; and neither the span read
     /// then nor the entry as stored now touches a Private day. Anything Ask can't confirm keeps the answer out.
     func readingsAllowed(_ ids: Set<String>, provenance: [String: [AskSourceProvenance]]) async -> Bool {
-        guard case .ready(let revision) = await reader.availability(),
-              let stretches = await marks.privateDayStretches() else { return false }
+        guard case .ready(let revision) = await reader.availability() else { return false }
+        var spans: [DateInterval] = []
         for id in ids {
             guard ImportedHistorySource.isWellFormed(id), let readings = provenance[id], !readings.isEmpty else { return false }
             let reader = self.reader
@@ -409,10 +416,14 @@ public struct ImportedHistoryRetriever: Sendable {
             let byOrdinal = Dictionary(current.allowed.map { ($0.ordinal, $0) }, uniquingKeysWith: { first, _ in first })
             for reading in readings {
                 guard let ordinal = reading.segment, let hash = reading.segmentHash, let span = reading.span,
-                      !ImportedHistoryPrivacy.touchesPrivateDay(span, stretches),
-                      let now = byOrdinal[ordinal], now.entryID == id, now.segmentHash == hash else { return false }
+                      let now = byOrdinal[ordinal], now.entryID == id, now.segmentHash == hash,
+                      let currentSpan = now.span else { return false }
+                spans.append(contentsOf: [span, currentSpan])
             }
         }
+        // A Private day marked during any entry read can cover the old, wider span alone.
+        guard let stretches = await marks.privateDayStretches(),
+              !spans.contains(where: { ImportedHistoryPrivacy.touchesPrivateDay($0, stretches) }) else { return false }
         return await reader.availability() == .ready(revision: revision)
     }
 }

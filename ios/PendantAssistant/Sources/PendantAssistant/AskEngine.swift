@@ -93,26 +93,34 @@ public final class AskRun: Sendable {
     public func finished() async -> AskTurn? { await task.value }
 }
 
-/// Stop for one run: cancels the model's stream, or keeps it from starting.
+/// Stop cancels the current read or stream, leaving the task that saves the turn alive.
 final class AskControl: @unchecked Sendable {
     private let lock = NSLock()
     private var stopped = false
-    private var cancelModel: (@Sendable () -> Void)?
+    private var cancelWork: (@Sendable () -> Void)?
 
     var isStopped: Bool { lock.withLock { stopped } }
 
     func stop() {
         let cancel = lock.withLock {
             stopped = true
-            return cancelModel
+            return cancelWork
         }
         cancel?()
     }
 
-    /// Registers the model stream's cancel, calling it at once if Stop came first.
+    /// Each stage replaces the previous one only after it has finished.
+    func reading<T: Sendable>(_ work: @escaping @Sendable () async -> T) async -> T {
+        let read = Task { await work() }
+        attach { read.cancel() }
+        defer { lock.withLock { cancelWork = nil } }
+        return await withTaskCancellationHandler(operation: { await read.value }, onCancel: { read.cancel() })
+    }
+
+    /// Registers the current stage, cancelling it at once if Stop came first.
     func attach(_ cancel: @escaping @Sendable () -> Void) {
         let already = lock.withLock {
-            cancelModel = cancel
+            cancelWork = cancel
             return stopped
         }
         if already { cancel() }
@@ -368,12 +376,16 @@ public struct AskEngine: Sendable {
         } catch {
             return reply(.model, "", state: .failed(AskWording.searchFailed(error)))
         }
-        let imported = await importedPassages(for: turn, earlier: earlier)
-        var notices = Self.notices(for: result) + imported.notices
+        if control.isStopped { return reply(.model, "", state: .stopped) }
+        let imported = await control.reading { await self.importedPassages(for: turn, earlier: earlier) }
+        if control.isStopped { return reply(.model, "", state: .stopped) }
+        var notices = Self.notices(for: result)
+        for notice in imported.notices where !notices.contains(notice) { notices.append(notice) }
         let passages = Self.mixed(Array(result.passages.prefix(Self.passagesOnDevice)), imported.segments,
                                   limit: Self.passagesOnDevice)
         if passages.isEmpty {
-            return await fallback(for: turn, earlier: earlier, result: result, notices: notices, imported: imported, reply: reply)
+            let answer = await fallback(for: turn, earlier: earlier, result: result, notices: notices, imported: imported, reply: reply)
+            return control.isStopped ? reply(.model, "", state: .stopped) : answer
         }
         // Answered from imported history alone while every recording match was Private: say so.
         if result.allMatchesPrivate, !notices.contains(.privateLeftOut) { notices.append(.privateLeftOut) }
@@ -387,6 +399,8 @@ public struct AskEngine: Sendable {
             // first, each with the provenance it was read with: a recording marked Private while the status
             // was read is never offered or saved (codex review of 843d575, G5).
             let offered = await allowedNow(passages, revision: imported.revision)
+            if control.isStopped { return reply(.model, "", state: .stopped) }
+            if offered.passages.contains(where: { $0.imported != nil }) { notices.append(.quotesHistory) }
             let added = offered.notices.filter { !notices.contains($0) }
             notices.append(contentsOf: added)
             let recordings = passages.filter { $0.recording != nil }.count
@@ -397,7 +411,9 @@ public struct AskEngine: Sendable {
         }
         if control.isStopped { return reply(.model, "", state: .stopped) }
 
-        let assembled = await assemble(turn, earlier: earlier, passages: passages, revision: imported.revision)
+        let assembled = await control.reading {
+            await self.assemble(turn, earlier: earlier, passages: passages, revision: imported.revision)
+        }
         let added = assembled.notices.filter { !notices.contains($0) }
         notices.append(contentsOf: added)
         // Assembly awaits the marks: a Stop that came meanwhile sends nothing (review round 1 of PR #58, B1),
@@ -488,7 +504,7 @@ public struct AskEngine: Sendable {
                   reply: (AskAnswerKind, String, AskAnswerState, [AskNotice], [AskSearchResult]) -> AskAnswer) async -> AskAnswer {
         var notices = notices
         // History that wasn't searched may hold matches: never claim every match is Private then (phase 6a-4).
-        var historyUnsearched = false
+        var historyUnsearched = imported.capped
         if case .skipped = imported.status { historyUnsearched = true }
         var found = await phraseResults(for: turn, earlier: earlier)
         // Hits are judged again right before any is shown: a mark made while Ask searched keeps its hits out
@@ -573,19 +589,28 @@ public struct AskEngine: Sendable {
     func assemble(_ turn: AskTurn, earlier: [AskTurn], passages: [AskPassage], revision: Int? = nil) async -> Assembled {
         let recordings = passages.compactMap(\.recording)
         let read = Self.provenance(of: recordings)
-        let checked = await allowedNow(passages, provenance: read, revision: revision)
-        // A segment is sent only with the reading a follow-up will judge it by.
-        let allowed = checked.passages.filter { $0.imported == nil || $0.imported?.provenance != nil }
+        let zone = await retriever.index.timeZone()
 
         let recent = Array(earlier.suffix(Self.historyTurns))
         var allowedAnswers: [String: AskAnswer] = [:]
+        var historyAnswers = Set<String>()
         for earlierTurn in recent {
             guard let answer = earlierTurn.answer, answer.kind == .model,
                   !answer.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
                   await answerMaySend(answer) else { continue }
             allowedAnswers[earlierTurn.id] = answer
+            if answer.sources.contains(where: ImportedHistorySource.claimsNamespace) {
+                historyAnswers.insert(earlierTurn.id)
+            }
         }
 
+        // Recheck after the earlier entries have been read. A re-import during those reads
+        // invalidates both the selected segments and any earlier answers based on history.
+        let checked = await allowedNow(passages, provenance: read, revision: revision, priorHistory: !historyAnswers.isEmpty)
+        if checked.historyChanged {
+            for id in historyAnswers { allowedAnswers.removeValue(forKey: id) }
+        }
+        let allowed = checked.passages.filter { $0.imported == nil || $0.imported?.provenance != nil }
         var sources = Set(allowed.compactMap { $0.recording?.recordingID })
         var provenance = read.filter { sources.contains($0.key) }.mapValues { [$0] }
         for segment in allowed.compactMap(\.imported) {
@@ -614,7 +639,7 @@ public struct AskEngine: Sendable {
 
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.timeZone = await retriever.index.timeZone()
+        formatter.timeZone = zone
         formatter.dateFormat = "EEE d MMM yyyy, HH:mm"
         var numbered: [Int: AskPassage] = [:]
         var lines: [String] = []
@@ -651,24 +676,28 @@ public struct AskEngine: Sendable {
     /// The passages allowed now, in order: recordings by the shared source check with the provenance they were read
     /// with, imported segments by `ImportedHistoryPrivacy` and only while the history is still at `revision`.
     func allowedNow(_ passages: [AskPassage], provenance: [String: AskSourceProvenance]? = nil,
-                    revision: Int?) async -> (passages: [AskPassage], notices: [AskNotice]) {
+                    revision: Int?, priorHistory: Bool = false) async -> (passages: [AskPassage], notices: [AskNotice], historyChanged: Bool) {
         let recordings = passages.compactMap(\.recording)
         let keptRecordings = Set(await allowedNow(recordings, provenance: provenance))
         let segments = passages.compactMap(\.imported)
         var keptSegments = Set<ImportedSegment>()
         var notices: [AskNotice] = []
-        if !segments.isEmpty {
+        var historyChanged = false
+        if !segments.isEmpty || priorHistory {
             if let reader = importedHistory, let revision, await reader.availability() == .ready(revision: revision) {
                 let judged = await ImportedHistoryPrivacy.judge(segments, marks: marks)
-                if judged.daysUnknown {
+                if await reader.availability() != .ready(revision: revision) {
+                    historyChanged = true
+                } else if judged.daysUnknown {
                     notices.append(.historyNotSearched(AskWording.historyDaysUnknown))
                 } else {
                     keptSegments = Set(judged.allowed)
                     if judged.privateLeftOut { notices.append(.historyPrivateLeftOut) }
                 }
             } else {
-                notices.append(.historyNotSearched(AskWording.historyChanged))
+                historyChanged = true
             }
+            if historyChanged { notices.append(.historyNotSearched(AskWording.historyChanged)) }
         }
         let kept = passages.filter { passage in
             switch passage {
@@ -676,7 +705,7 @@ public struct AskEngine: Sendable {
             case .imported(let segment): keptSegments.contains(segment)
             }
         }
-        return (kept, notices)
+        return (kept, notices, historyChanged)
     }
 
     /// The recording passages the shared source check allows now, each judged with the provenance it was read with.
