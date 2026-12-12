@@ -88,6 +88,15 @@ public struct HistoryEntry: Sendable, Equatable {
         self.segments = segments
     }
 
+    /// Use the same priority within a day's pages and across imports. The last copy wins an exact tie.
+    func supersedes(complete priorComplete: Bool, updated priorUpdate: Date?, sourceDay priorDay: String) -> Bool {
+        if complete != priorComplete { return complete }
+        if updated == priorUpdate { return sourceDay >= priorDay }
+        guard let updated else { return false }
+        guard let priorUpdate else { return true }
+        return updated > priorUpdate
+    }
+
     /// A digest of everything shown: title, times and every segment. Two reads of the same lifelog with
     /// the same digest are the same history, so storing it again changes nothing.
     public var contentHash: String {

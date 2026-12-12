@@ -270,9 +270,12 @@ public struct LimitlessExportFolder: Sendable {
                     unusable += 1
                 case .entry(let entry, let truncated):
                     if truncated { truncatedEntries += 1 }
-                    // A lifelog listed twice in one day: the later page's copy is kept, in its first place.
+                    // A newer copy replaces the first in place, preserving page order.
                     if let index = seen[entry.id] {
-                        entries[index] = entry
+                        let prior = entries[index]
+                        if entry.supersedes(complete: prior.complete, updated: prior.updated, sourceDay: prior.sourceDay) {
+                            entries[index] = entry
+                        }
                     } else {
                         seen[entry.id] = entries.count
                         entries.append(entry)

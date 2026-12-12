@@ -161,7 +161,15 @@ public actor LimitlessHistoryStore {
         let db = try requireOpen()
         guard let vault else { throw HistoryStoreError.unavailable("The history's audio folder could not be opened.") }
         let own = vault.directory.deletingLastPathComponent().path
-        guard folder.root.path != own, !folder.root.path.hasPrefix(own + "/") else { throw HistoryStoreError.folderInsideHistory }
+        // The parent is resolved, but the selected directory can have another spelling on disk.
+        var selected = stat(), history = stat()
+        guard lstat(folder.root.path, &selected) == 0, lstat(own, &history) == 0 else {
+            throw HistoryFolderError.unreadable
+        }
+        let sameFolder = selected.st_dev == history.st_dev && selected.st_ino == history.st_ino
+        if sameFolder || folder.root.path.hasPrefix(own + "/") {
+            throw HistoryStoreError.folderInsideHistory
+        }
         let listing = try folder.dayNames()
         var report = HistoryImportReport(id: UUID().uuidString, started: now(), state: .running)
         report.note(listing.problems)
@@ -192,7 +200,8 @@ public actor LimitlessHistoryStore {
                         let digest = row.text(0), bytes = row.integer(1)
                         wanted.candidates.removeAll { $0.digest != digest || $0.bytes != bytes }
                     }
-                    if wanted.candidates.count != window.candidates.count {
+                    // Only a conflicting newest candidate matters. Older copies are repair options.
+                    if wanted.candidates.first != window.candidates.first {
                         report.note([HistoryProblem(.audioConflict, day: day)])
                     }
                     guard !wanted.candidates.isEmpty else { continue }
@@ -354,13 +363,7 @@ public actor LimitlessHistoryStore {
             try insert(entry, hash: hash, importID: importID, db: db)
             return .added
         }
-        // Prefer complete copies, then the latest known update. When a lifelog spans two
-        // folders with no distinct update times, replaying the earlier day must not undo the later one.
-        if entry.complete != storedComplete {
-            guard entry.complete else { return .unchanged }
-        } else if entry.updated != storedUpdated {
-            guard let updated = entry.updated, updated > (storedUpdated ?? .distantPast) else { return .unchanged }
-        } else if entry.sourceDay < storedDay {
+        guard entry.supersedes(complete: storedComplete, updated: storedUpdated, sourceDay: storedDay) else {
             return .unchanged
         }
         if hash == storedHash {
