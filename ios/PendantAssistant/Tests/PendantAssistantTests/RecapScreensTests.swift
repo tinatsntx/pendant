@@ -445,3 +445,24 @@ private actor RecapMarksChangingDuringRead: PrivacyMarks {
     let recovered = try await current.history(refreshingIndex: {})
     #expect(recovered.first?.answer == screenAnswerBody.answer)
 }
+
+@Test func backgroundingDiscardsAnOutstandingRecapRefresh() async throws {
+    let book = screenBook(MemoryRecapStore(), marks: SwitchableMarks())
+    let listing = await book.listing(screenEntry("p1", kind: .prompt, body: screenAnswerBody))
+    var read = RemindersRead<RecapEntryLookup>()
+    let first = read.beginRead()
+    read.loaded(.found(listing), token: first, revision: 0)
+    let manual = read.beginRead()
+    read.invalidate(discardPending: true)
+    let accepted = read.loaded(.found(listing), token: manual, revision: 0)
+    #expect(!accepted)
+    #expect(!read.isCurrent(manual))
+    guard case .shown(let hidden) = read.screen(revision: 0) else {
+        Issue.record("Missing withheld entry")
+        return
+    }
+    #expect(hidden.answer == nil && hidden.citations.isEmpty)
+    let fresh = read.beginRead()
+    read.loaded(.found(listing), token: fresh, revision: 0)
+    #expect(read.current(revision: 0) == .found(listing))
+}

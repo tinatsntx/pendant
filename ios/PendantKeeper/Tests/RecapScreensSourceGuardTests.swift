@@ -49,11 +49,20 @@ final class RecapScreensSourceGuardTests: XCTestCase {
     /// Permission can suspend while the owner turns alerts off. Read the choice after that suspension.
     func testAWakeChecksTheOwnersChoiceAfterReadingPermission() throws {
         let alerts = try code("KeeperRecapAlerts.swift")
-        let wake = section(alerts, from: "static func announceAfterWake() async {", to: "\n    }\n")
+        let delivery = section(alerts, from: "static func announceAfterWake() async {", to: "\n    }\n")
+        XCTAssertTrue(delivery.contains("if announcing {"))
+        XCTAssertTrue(delivery.contains("wakePending = true"))
+        XCTAssertTrue(delivery.contains("defer { announcing = false }"))
+        XCTAssertTrue(delivery.contains("} while wakePending && !Task.isCancelled"))
+        XCTAssertLessThan(offset(of: "announcing = true", in: delivery), offset(of: "await announcePending()", in: delivery))
+        let wake = section(alerts, from: "private static func announcePending() async {", to: "\n    }\n")
         let permission = offset(of: "await readPermission()", in: wake)
         let choice = offset(of: "loadSettings()", in: wake)
         let add = offset(of: "try await UNUserNotificationCenter.current().add(", in: wake)
         XCTAssertTrue(permission < choice && choice < add)
+        let refresh = section(alerts, from: "func refreshPermission() async {", to: "\n    }\n")
+        XCTAssertTrue(refresh.contains("token == permissionRead"))
+        XCTAssertTrue(refresh.contains("if current == .allowed { note = nil }"))
     }
 
     /// The prompt and name use a UIKit text view. A save can begin while its keyboard is still up.
@@ -126,11 +135,17 @@ final class RecapScreensSourceGuardTests: XCTestCase {
         XCTAssertTrue(views.contains("private var entries: [RecapEntryListing]? { read.shown(revision: aiState.privacyRevision) }"))
         XCTAssertTrue(views.contains("private var screen: RecapEntryScreen { read.screen(revision: aiState.privacyRevision) }"))
         XCTAssertEqual(occurrences(of: ".onChange(of: service.revision) { read.invalidate() }", in: views), 2)
-        XCTAssertEqual(occurrences(of: "if phase != .active { read.invalidate() }", in: views), 2)
+        XCTAssertEqual(occurrences(of: "if phase != .active { read.invalidate(discardPending: true) }", in: views), 2)
+        XCTAssertEqual(occurrences(of: "read.isCurrent(token) && generation == service.revision", in: views), 2)
+        XCTAssertEqual(occurrences(of: "revision == aiState.privacyRevision && scenePhase == .active", in: views), 2)
+        XCTAssertEqual(occurrences(of: "guard current else { return }", in: views), 6)
         let recaps = try code("KeeperRecaps.swift")
         XCTAssertTrue(recaps.contains("static let refreshPrivacyIndex: @Sendable () async -> Void = { await KeeperAutomation.todayPrivacyRefresh.run() }"))
         let sheets = try code("RecapsSheets.swift")
         XCTAssertTrue(sheets.contains("let read = try await RecapReads.schedules(recaps.book)"))
+        let load = section(sheets, from: "private func load() async {", to: "\n    }\n")
+        XCTAssertTrue(load.contains("token == loadToken && generation == service.revision"))
+        XCTAssertEqual(occurrences(of: "guard current else { return }", in: load), 3)
     }
 
     /// A passage plays only from a source row that may play, through `RecapRoute.playing` and Today's shared
@@ -220,13 +235,14 @@ final class RecapScreensSourceGuardTests: XCTestCase {
         XCTAssertTrue(alerts.contains("private static let settingsKey = \"keeper.recaps.alerts.v1\""))
         XCTAssertTrue(alerts.contains("private static let ledgerKey = \"keeper.recaps.alerts.delivered.v1\""))
         // Added first and remembered at once, then cleared in the store, then forgotten.
-        let announce = section(alerts, from: "static func announceAfterWake() async {", to: "\n    }\n")
+        let announce = section(alerts, from: "private static func announcePending() async {", to: "\n    }\n")
         let add = offset(of: "try await UNUserNotificationCenter.current().add(", in: announce)
         let record = offset(of: "ledger.record(announced)", in: announce)
         let mark = offset(of: "try await book.markAnnounced(cleared)", in: announce)
         let forget = offset(of: "ledger.forget(cleared)", in: announce)
         XCTAssertTrue(add < record && record < mark && mark < forget)
-        XCTAssertTrue(announce.contains("RecapAlertPlan.make(pending: pending, settings: loadSettings(), permission: await readPermission(),"))
+        XCTAssertTrue(announce.contains("let permission = await readPermission()"))
+        XCTAssertTrue(announce.contains("RecapAlertPlan.make(pending: pending, settings: loadSettings(), permission: permission,"))
     }
 
     /// Alerts are posted only after a charging wake's recap step, never from the foreground catch-up or a read.

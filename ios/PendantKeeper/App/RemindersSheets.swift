@@ -504,6 +504,7 @@ struct RemindersTextEditor: UIViewRepresentable {
     }
 
     func updateUIView(_ view: KeptTextView, context: Context) {
+        view.isEditable = context.environment.isEnabled
         if view.text != text { view.text = text }
     }
 

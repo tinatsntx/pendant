@@ -31,6 +31,9 @@ final class KeeperRecapAlerts {
     private(set) var working = false
     /// Why the last tap couldn't turn alerts on, or nil.
     private(set) var note: String?
+    private var permissionRead = 0
+    private static var announcing = false
+    private static var wakePending = false
 
     private init() { settings = Self.loadSettings() }
 
@@ -44,13 +47,20 @@ final class KeeperRecapAlerts {
 
     /// Reads iOS's permission again (Recaps › Schedules appearing, Keeper coming to the foreground).
     func refreshPermission() async {
-        permission = await Self.readPermission()
+        guard !working, !Task.isCancelled else { return }
+        permissionRead += 1
+        let token = permissionRead
+        let current = await Self.readPermission()
+        guard token == permissionRead, !Task.isCancelled else { return }
+        permission = current
+        if current == .allowed { note = nil }
     }
 
     /// The owner's tap. Turning on asks iOS only when it never asked (`RecapAlertSwitch`); refused or off in Settings,
     /// the switch stays off and says why. Turning on starts from now: nothing written before is announced.
     func setEnabled(_ on: Bool) async {
         guard !working else { return }
+        permissionRead += 1
         working = true
         defer { working = false }
         note = nil
@@ -118,13 +128,31 @@ final class KeeperRecapAlerts {
     /// a wake that stops between the two, or a store that can't be written, never announces an entry twice; an alert
     /// iOS refuses is tried again at the next wake. A store that can't be read (a locked iPhone) does nothing now.
     static func announceAfterWake() async {
+        // A second wake can arrive while iOS adds the first alert. Read its candidates only after
+        // the first delivery and ledger update finish, including any entries the second wake wrote.
+        guard !Task.isCancelled else { return }
+        if announcing {
+            wakePending = true
+            return
+        }
+        announcing = true
+        defer { announcing = false }
+        repeat {
+            wakePending = false
+            await announcePending()
+        } while wakePending && !Task.isCancelled
+    }
+
+    private static func announcePending() async {
         guard KeeperRecaps.storeExists(), let recaps = await KeeperRecapsService.shared.open() else { return }
         let book = recaps.book
         let pending: [RecapAlertCandidate]
         do { pending = try await book.alertCandidates() } catch { return }
         guard !pending.isEmpty else { return }
+        let permission = await readPermission()
+        guard !Task.isCancelled else { return }
         var ledger = loadLedger()
-        let plan = RecapAlertPlan.make(pending: pending, settings: loadSettings(), permission: await readPermission(),
+        let plan = RecapAlertPlan.make(pending: pending, settings: loadSettings(), permission: permission,
                                        delivered: ledger.ids, now: Date())
         var cleared = plan.retire
         if let identifier = plan.identifier, let body = plan.body, let route = plan.route {

@@ -169,7 +169,7 @@ struct RecapsHistoryView: View {
             }
             .onChange(of: service.revision) { read.invalidate() }
             .onChange(of: scenePhase) { _, phase in
-                if phase != .active { read.invalidate() }
+                if phase != .active { read.invalidate(discardPending: true) }
             }
     }
 
@@ -228,10 +228,16 @@ struct RecapsHistoryView: View {
     }
 
     private func load() async {
+        guard !Task.isCancelled, scenePhase == .active else { return }
         let token = read.beginRead()
         let revision = aiState.privacyRevision
+        let generation = service.revision
+        var current: Bool {
+            !Task.isCancelled && read.isCurrent(token) && generation == service.revision
+                && revision == aiState.privacyRevision && scenePhase == .active
+        }
         guard let recaps = await service.open() else {
-            guard !Task.isCancelled, read.isCurrent(token) else { return }
+            guard current else { return }
             problems.readFailed(service.problem ?? RecapScreenWording.couldNotRead)
             return
         }
@@ -239,13 +245,13 @@ struct RecapsHistoryView: View {
             let listings = try await RecapReads.history(recaps.book)
             let schedules = (try? await RecapReads.schedules(recaps.book)) ?? []
             // A read the privacy revision moved past is dropped: a later one follows (`task(id:)`).
-            guard !Task.isCancelled else { return }
+            guard current else { return }
             if read.loaded(listings, token: token, revision: revision) {
                 problems.readSucceeded()
                 hasSchedules = !schedules.isEmpty
             }
         } catch {
-            guard !Task.isCancelled, read.isCurrent(token) else { return }
+            guard current else { return }
             problems.readFailed(RecapReads.readProblem)
         }
     }
@@ -336,7 +342,7 @@ struct RecapEntryView: View {
             }
             .onChange(of: service.revision) { read.invalidate() }
             .onChange(of: scenePhase) { _, phase in
-                if phase != .active { read.invalidate() }
+                if phase != .active { read.invalidate(discardPending: true) }
             }
     }
 
@@ -378,19 +384,25 @@ struct RecapEntryView: View {
     }
 
     private func load() async {
+        guard !Task.isCancelled, scenePhase == .active else { return }
         let token = read.beginRead()
         let revision = aiState.privacyRevision
+        let generation = service.revision
+        var current: Bool {
+            !Task.isCancelled && read.isCurrent(token) && generation == service.revision
+                && revision == aiState.privacyRevision && scenePhase == .active
+        }
         guard let recaps = await service.open() else {
-            guard !Task.isCancelled, read.isCurrent(token) else { return }
+            guard current else { return }
             problems.readFailed(service.problem ?? RecapScreenWording.couldNotRead)
             return
         }
         do {
             let lookup = try await RecapReads.entry(id, in: recaps.book)
-            guard !Task.isCancelled else { return }
+            guard current else { return }
             if read.loaded(lookup, token: token, revision: revision) { problems.readSucceeded() }
         } catch {
-            guard !Task.isCancelled, read.isCurrent(token) else { return }
+            guard current else { return }
             problems.readFailed(RecapReads.readProblem)
         }
     }
@@ -499,6 +511,8 @@ private struct RecapEntryList: View {
                         Label { Text(verbatim: RecapScreenWording.searchButton) } icon: { Image(systemName: "magnifyingglass") }
                     }
                     .accessibilityHint("Searches your transcripts for the prompt's words")
+                } footer: {
+                    Text("Search includes recordings marked Private. You can edit the search phrase.")
                 }
             }
             if !content.notices.isEmpty {

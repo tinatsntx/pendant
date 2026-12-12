@@ -73,13 +73,16 @@ extension RecapBook {
     /// to date first, as the Reminders tab and Today's cards do, so the marks don't hide every line needlessly.
     public func history(refreshingIndex refresh: @Sendable () async -> Void) async throws -> [RecapEntryListing] {
         if await marks.unavailable() != nil { await refresh() }
-        return try await history()
+        let rows = try await history()
+        guard let reason = await marks.unavailable() else { return rows }
+        return rows.map { $0.waitingForMarks(reason) }
     }
 
     /// One entry judged now, the privacy index brought up to date first as for `history(refreshingIndex:)`.
     public func lookUp(_ id: String, refreshingIndex refresh: @Sendable () async -> Void) async throws -> RecapEntryLookup {
         if await marks.unavailable() != nil { await refresh() }
         guard let listing = try await entry(id) else { return .gone }
+        if let reason = await marks.unavailable() { return .found(listing.waitingForMarks(reason)) }
         return .found(listing)
     }
 }
@@ -91,6 +94,13 @@ public enum RecapEntryLookup: Sendable, Equatable {
 }
 
 extension RecapEntryListing {
+    /// A sync can invalidate the index between judging two sources. Hide the whole read until it can retry.
+    fileprivate func waitingForMarks(_ reason: String) -> Self {
+        var copy = withheld
+        copy.marksUnavailable = marksUnavailable ?? reason
+        return copy
+    }
+
     /// The entry as it may show while the Private marks have moved past the read, Keeper has left the foreground or
     /// recaps changed since: no line, answer, citation or quote, every source its time only, until a read under the
     /// current marks lands. The owner's title and prompt, the dates and the notices stay.

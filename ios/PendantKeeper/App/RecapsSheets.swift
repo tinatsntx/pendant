@@ -19,6 +19,7 @@ struct RecapSchedulesView: View {
     @Environment(\.scenePhase) private var scenePhase
     /// The schedules as last read: the owner's own words and times, no recording text.
     @State private var schedules: [RecapSchedule]?
+    @State private var loadToken = 0
     @State private var problems = RemindersProblems()
     @State private var editing: RecapScheduleEditing?
     @State private var deleting: RecapSchedule?
@@ -161,18 +162,23 @@ struct RecapSchedulesView: View {
     }
 
     private func load() async {
+        guard !Task.isCancelled, scenePhase == .active else { return }
+        loadToken += 1
+        let token = loadToken
+        let generation = service.revision
+        var current: Bool { !Task.isCancelled && token == loadToken && generation == service.revision }
         guard let recaps = await service.open() else {
-            guard !Task.isCancelled else { return }
+            guard current else { return }
             problems.readFailed(service.problem ?? RecapScreenWording.couldNotRead)
             return
         }
         do {
             let read = try await RecapReads.schedules(recaps.book)
-            guard !Task.isCancelled else { return }
+            guard current else { return }
             schedules = read
             problems.readSucceeded()
         } catch {
-            guard !Task.isCancelled else { return }
+            guard current else { return }
             problems.readFailed(RecapReads.readProblem)
         }
     }
@@ -224,7 +230,7 @@ private struct RecapScheduleRow: View {
             .buttonStyle(.plain)
             .accessibilityElement(children: .combine)
             .accessibilityHint("Edits this schedule")
-            Toggle(isOn: Binding(get: { schedule.enabled }, set: setEnabled)) {
+            Toggle(isOn: Binding(get: { schedule.enabled }, set: { on in setEnabled(on) })) {
                 Text(verbatim: schedule.title)
             }
             .labelsHidden()
