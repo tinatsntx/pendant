@@ -246,7 +246,9 @@ public struct HandoffComposer: Sendable {
         let useSnapshots = versions != nil || !snapshots.isEmpty
         var items: [SourcedItem<Item>] = usable.map { SourcedItem(sources: [$0.recordingID], value: .passage($0)) }
         items += usableNotes.map { SourcedItem(sources: $0.sources, value: .note($0)) }
-        let checked = await SourceCheck.filter(items, marks: marks, snapshots: useSnapshots ? snapshots : nil)
+        // Off the phone: imported Limitless history is left out whatever the marks say (phase 6a).
+        let checked = await SourceCheck.filter(items, marks: marks, snapshots: useSnapshots ? snapshots : nil,
+                                               destination: .offPhone)
         let dependsOnArchive = await marks.dependsOnArchive()
         guard !checked.allowed.isEmpty else { throw .everythingPrivate(leftOut: checked.leftOut + malformed) }
 
@@ -316,6 +318,9 @@ public struct HandoffComposer: Sendable {
     /// built, with no suspension in between.
     public func isCurrent(_ payload: HandoffPayload) -> Bool {
         guard exportEnabled else { return false }
+        // Imported Limitless history never leaves, however the payload was made (phase 6a).
+        guard !ImportedHistorySource.containsImported(payload.sourceRecordingIDs),
+              !ImportedHistorySource.containsImported(payload.snapshots.keys) else { return false }
         guard epoch() == payload.epoch, revision() == payload.revision else { return false }
         guard let composedAt = payload.archiveGeneration else { return true }
         return archiveGeneration() == composedAt && archiveIsCurrent()

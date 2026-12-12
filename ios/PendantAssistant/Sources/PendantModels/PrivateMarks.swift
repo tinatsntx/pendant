@@ -1091,6 +1091,9 @@ public enum SourceCheck {
         public var leftOut: Int
         /// The Private recordings among the items' sources.
         public var privateRecordings: Set<String>
+        /// The imported Limitless history sources behind the allowed items (`ImportedHistorySource`). Only an
+        /// on-device check (`filter(_:marks:snapshots:destination:)` with `.onDevice`) ever allows one.
+        public var importedSources: Set<String> = []
         /// Every recording behind the allowed items.
         public var allowedSources: Set<String> { allowed.reduce(into: Set<String>()) { $0.formUnion($1.sources) } }
     }
