@@ -136,7 +136,7 @@ struct HistoryAudioScreen: View {
             Slider(value: Binding(
                 get: { min(position, player.duration) },
                 set: { if scrubbing { scrubTime = $0 } else { player.seek(to: $0) } }
-            ), in: 0...max(player.duration, 1)) {
+            ), in: 0...player.duration) {
                 Text("Position in the audio")
             } onEditingChanged: { editing in
                 if editing {

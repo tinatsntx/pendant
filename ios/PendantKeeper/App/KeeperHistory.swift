@@ -181,11 +181,10 @@ final class KeeperHistory {
     }
 
     nonisolated static func overview(of store: LimitlessHistoryStore, zone: TimeZone) async throws -> Overview {
-        let days = try await store.dayNames(timeZone: zone)
-        let audioDays = try await store.audioDayNames(timeZone: zone)
+        let days = try await store.historyDayNames(timeZone: zone)
         let last = try await store.imports().first
         let setAside = await store.setAside
-        return Overview(days: HistoryDays.newestFirst(days + audioDays), lastImport: last, setAside: !setAside.isEmpty)
+        return Overview(days: days, lastImport: last, setAside: !setAside.isEmpty)
     }
 
     /// A day's entries, each lifelog once on the day it starts, through the on-device source check.
@@ -223,7 +222,7 @@ final class KeeperHistory {
         guard let store else { return trimmed.isEmpty ? cached : [] }
         do {
             if let ticket {
-                let days = try await store.dayNames(timeZone: zone)
+                let days = try await store.historyDayNames(timeZone: zone)
                 await shared.rememberTodayDays(days, zone: zone, ticket: ticket)
                 return days
             }

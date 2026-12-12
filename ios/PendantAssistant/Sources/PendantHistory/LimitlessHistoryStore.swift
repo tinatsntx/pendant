@@ -539,6 +539,13 @@ public actor LimitlessHistoryStore {
         return HistoryPlaybackAudio(start: link.start, end: link.end, byteCount: link.bytes, descriptor: descriptor)
     }
 
+    /// Today and History share this unfiltered list, including days with audio alone.
+    public func historyDayNames(timeZone: TimeZone) throws -> [String] {
+        let entries = try dayNames(timeZone: timeZone)
+        let audio = try audioDayNames(timeZone: timeZone)
+        return HistoryDays.newestFirst(entries + audio)
+    }
+
     /// The local days, in `timeZone`, that stored audio windows cover, oldest first, each once. A window that crosses
     /// midnight is on both days. A window ending exactly at midnight is not on the next day.
     public func audioDayNames(timeZone: TimeZone) throws -> [String] {

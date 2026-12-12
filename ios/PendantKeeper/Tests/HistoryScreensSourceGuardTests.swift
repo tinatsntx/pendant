@@ -232,7 +232,7 @@ final class HistoryScreensSourceGuardTests: XCTestCase {
         for name in viewFiles {
             let text = try code(name)
             for word in ["store.entries(", "store.entry(", "store.search(", "store.dayNames(", "store.imports(", "store.clips(",
-                         "store.audioDayNames(", "store.playbackAudio("] {
+                         "store.audioDayNames(", "store.historyDayNames(", "store.playbackAudio("] {
                 XCTAssertFalse(text.contains(word), "the views read only through KeeperHistory: \(name) \(word)")
             }
         }

@@ -126,6 +126,8 @@ private func time(_ text: String) throws -> Date {
         #expect(inUTC == ["2026-10-01", "2026-10-05", "2026-10-06", "2026-10-08"])
         let entryDays = try await rig.store.dayNames(timeZone: chicago)
         #expect(entryDays == ["2026-10-01", "2026-10-02", "2026-10-03"])
+        let overview = try await rig.store.historyDayNames(timeZone: chicago)
+        #expect(overview == HistoryDays.newestFirst(entryDays + local))
         #expect(HistoryDays.newestFirst(entryDays + local)
                 == ["2026-10-07", "2026-10-06", "2026-10-05", "2026-10-03", "2026-10-02", "2026-10-01"])
 
