@@ -1124,6 +1124,13 @@ func todoItem(_ id: String, _ state: TodoState, due: String? = nil, day: String 
 /// A single decision must not hide a second action in a whole-sentence fallback (PR #62, r4895215395).
 @Test func ordinaryCompoundRemindersRequireEveryAction() {
     for (first, second, sentence) in [
+        ("Call Alice", "Email Bob", "I need to call Alice, email Bob tomorrow"),
+        ("Call Alice", "Email Bob", "Call Alice; email Bob"),
+        ("Call Alice", "Email Bob", "Call Alice, please email Bob tomorrow"),
+        ("Call Alice", "Email Bob", "Call Alice at 3:30, I need to email Bob at 5:15"),
+        ("Call Alice", "Call Bob", "Call Alice, call Bob"),
+        ("Llamar a Ana", "Escribir a Luis", "Tengo que llamar a Ana; escribir a Luis"),
+        ("Turn off the lights", "Turn on the alarm", "Turn off the lights, turn on the alarm"),
         ("Call Alice", "Email Bob", "Call Alice and email Bob tomorrow"),
         ("Call Alice", "Email Bob", "I need to call Alice and I need to email Bob tomorrow"),
         ("Call Alice", "Call Bob", "Call Alice and then call Bob"),
@@ -1151,6 +1158,11 @@ func todoItem(_ id: String, _ state: TodoState, due: String? = nil, day: String 
     for list in ["Call Alice and Lee on Friday", "Buy apples and water", "Buy apples and water on Friday"] {
         #expect(!TodoDedupe.key(list).contains("|"), "\(list)")
     }
+    for single in ["On Monday, call Alice", "Okay, please call Alice", "Call Alice, Lee and Bob",
+                   "Buy apples, water, and bread", "Buy milk, 2 gallons", "Call Alice on Dec 12, 2026"] {
+        #expect(!TodoDedupe.key(single).contains("|"), "\(single)")
+    }
+    #expect(TodoDedupe.key("Call Alice, email Bob, and text Carol") == TodoDedupe.key("Call Alice and email Bob and text Carol"))
 }
 
 /// An article, a person's name or a noun modifier can open the rest of a list.
