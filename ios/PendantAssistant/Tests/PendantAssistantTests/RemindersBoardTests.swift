@@ -820,3 +820,39 @@ private actor RefreshCounter {
     #expect(edits.listID == opened.listID)
     #expect(edits.due == opened.due)
 }
+
+@Test func aDueDateEditedDuringReloadCanReturnToItsOriginalValue() async throws {
+    let now = todoDate(15, day: 5)
+    for original in [nil, "2026-12-03"] {
+        let store = MemoryTodoStore()
+        let opened = pulled("forms", due: original)
+        var draft = RemindersDraft(opened, in: phone, now: now)
+        let originalDate = draft.due.date
+        draft.due.hasDue = true
+        draft.due.date = now
+
+        // A charging run supplies a third value while the owner is editing.
+        var latest = opened
+        latest.due = TodoDue(day: "2026-12-04")
+        await store.seed([latest])
+        draft.follow(latest, in: phone, now: now)
+        #expect(draft.edits(onto: latest, in: phone).due == TodoDue(day: "2026-12-05"))
+
+        // Restoring the opening value is now a change relative to the store.
+        draft.due.date = originalDate
+        draft.due.hasDue = original != nil
+        let book = book(store)
+        try await book.save(draft, onto: latest, in: phone)
+        let saved = try #require(await store.todo(latest.id))
+        #expect(saved.due == opened.due)
+    }
+}
+
+@Test func aReloadPreservesAnUntouchedDueTimeInTheSkippedHour() {
+    var latest = pulled("forms")
+    var draft = RemindersDraft(latest, in: phone)
+    latest.due = TodoDue(day: "2027-03-14", time: "02:30")
+    draft.follow(latest, in: phone)
+    #expect(!draft.due.touched)
+    #expect(draft.edits(onto: latest, in: phone).due == latest.due)
+}
