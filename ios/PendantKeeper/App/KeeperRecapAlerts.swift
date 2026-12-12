@@ -20,9 +20,9 @@ final class KeeperRecapAlerts {
     static let shared = KeeperRecapAlerts()
 
     /// The owner's choice: on or off, and since when (no text).
-    private static let settingsKey = "keeper.recaps.alerts.v1"
+    nonisolated private static let settingsKey = "keeper.recaps.alerts.v1"
     /// Entries an alert announced whose clearing in the store isn't confirmed yet (opaque entry IDs only).
-    private static let ledgerKey = "keeper.recaps.alerts.delivered.v1"
+    nonisolated private static let ledgerKey = "keeper.recaps.alerts.delivered.v1"
 
     private(set) var settings: RecapAlertSettings
     /// iOS's permission as last read; nil before the first read.
