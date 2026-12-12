@@ -182,11 +182,11 @@ public struct RecapBook: Sendable {
             let check = await SourceCheck.filter([SourcedItem(sources: used, value: 0)], marks: marks)
             if cantJudge == nil, !check.allowed.isEmpty {
                 answer = text
+                let judged = await TodoBook.listings(entry.body.citations.map(\.source), index: index, marks: marks)
+                citations = zip(entry.body.citations, judged).map { RecapCitationListing(number: $0.number, source: $1) }
             } else {
                 heldBack = true
             }
-            let judged = await TodoBook.listings(entry.body.citations.map(\.source), index: index, marks: marks)
-            citations = zip(entry.body.citations, judged).map { RecapCitationListing(number: $0.number, source: $1) }
         }
         let offered = await TodoBook.listings(entry.body.offered, index: index, marks: marks)
         if offered.contains(where: { $0.content == .timeOnly }) { heldBack = true }

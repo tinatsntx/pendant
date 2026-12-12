@@ -204,13 +204,16 @@ public enum RecapExtraction {
             body = String(body[body.index(after: newline)..<body.index(body.endIndex, offsetBy: -3)])
         }
         guard let decoded = try? JSONDecoder().decode(Reply.self, from: Data(body.utf8)) else { return nil }
+        // A checked quote anchors the item, but the model saw the entire chunk.
+        let inputs = Set(chunk.passages.map { passages[$0].recordingID })
         var found: [RecapItem] = []
         for item in decoded.items.compactMap(\.item) {
             guard let raw = item.section, let section = RecapSection(rawValue: raw),
                   let number = item.passage, number >= 1, number <= chunk.entries.count,
                   let text = item.text, let quote = item.quote else { continue }
             let entry = chunk.entries[number - 1]
-            if let checked = checkedItem(section: section, text: text, quote: quote, in: entry.text, passage: passages[entry.passage]) {
+            if var checked = checkedItem(section: section, text: text, quote: quote, in: entry.text, passage: passages[entry.passage]) {
+                checked.inputRecordings = inputs
                 found.append(checked)
             }
         }
