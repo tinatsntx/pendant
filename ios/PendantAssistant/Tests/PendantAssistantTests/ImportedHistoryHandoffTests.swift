@@ -64,6 +64,7 @@ private struct Reader: TranscriptReading {
             var payload = clean
             payload.sourceRecordingIDs.insert(claim)
             payload.text += "\n" + importedText
+            #expect(!composer.isCurrent(payload))
             #expect(!(await composer.isReleasable(payload)))
             await #expect(throws: HandoffRefusal.stale) { _ = try await composer.release(payload) }
         }

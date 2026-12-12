@@ -215,6 +215,202 @@ private final class Fault: @unchecked Sendable {
         #expect(try await rig.store.counts().entries == 1)
     }
 
+    @Test func anUnreadableLifelogKeepsItsProvisionalCopyUntilAValidUpdate() async throws {
+        let rig = StoreRig()
+        let day = "2026-10-03"
+        let start = "2026-10-03T09:00:00Z"
+        let id = HistoryIdentifiers.entryID(lifelogID: "saved")
+        let folder = ExportFixture(in: rig.temp)
+        func write(_ title: String, startTime: String, complete: Bool) throws {
+            let row = lifelog("saved", start: startTime, end: "2026-10-03T09:10:00Z", title: title)
+            try folder.lifelogDay(day, pages: [[row]], complete: complete)
+        }
+        try write("Synthetic cedar", startTime: start, complete: false)
+        let initial = try await rig.store.importFolder(at: folder.root)
+        try #require(initial.entriesAdded == 1)
+        try write("Unreadable update", startTime: "invalid", complete: true)
+        let partial = try await rig.store.importFolder(at: folder.root)
+        #expect(partial.state == .partial)
+        #expect(partial.problems.contains(HistoryProblem(.lifelogUnusable, day: day)))
+        #expect(partial.entriesRemoved == 0)
+        await rig.store.close()
+        #expect(try await rig.store.entry(id: id)?.title == "Synthetic cedar")
+        #expect(try await rig.store.search(phrase: "cedar").count == 1)
+        try write("Corrected entry", startTime: start, complete: true)
+        let repaired = try await rig.store.importFolder(at: folder.root)
+        #expect(repaired.state == .complete)
+        #expect(try await rig.store.entry(id: id)?.title == "Corrected entry")
+        #expect(try await rig.store.search(phrase: "cedar").isEmpty)
+        #expect(try await rig.store.counts().entries == 1)
+    }
+
+    @Test func aLaterTimestampWithIdenticalTextStillPreventsAnOlderOverwrite() async throws {
+        let rig = StoreRig()
+        let folder = ExportFixture(in: rig.temp)
+        let id = HistoryIdentifiers.entryID(lifelogID: "updated")
+        func write(_ title: String, updated: String) throws {
+            let row = lifelog("updated", start: "2026-10-03T09:00:00Z", end: "2026-10-03T09:10:00Z",
+                              title: title, updatedAt: updated)
+            try folder.lifelogDay("2026-10-03", pages: [[row]])
+        }
+        try write("Current title", updated: "2026-10-04T09:00:00Z")
+        _ = try await rig.store.importFolder(at: folder.root)
+        let newest = "2026-10-06T09:00:00Z"
+        try write("Current title", updated: newest)
+        _ = try await rig.store.importFolder(at: folder.root)
+        await rig.store.close()
+        #expect(try await rig.store.entry(id: id)?.updated == HistoryTime.parse(newest))
+        try write("Superseded title", updated: "2026-10-05T09:00:00Z")
+        let older = try await rig.store.importFolder(at: folder.root)
+        #expect(older.entriesUnchanged == 1)
+        #expect(try await rig.store.entry(id: id)?.title == "Current title")
+        #expect(try await rig.store.search(phrase: "superseded").isEmpty)
+    }
+
+    @Test func settingAsideTheDatabaseAlsoPreservesItsAudio() async throws {
+        let rig = StoreRig()
+        let folder = try rig.export()
+        let first = try await rig.store.importFolder(at: folder.root)
+        try #require(first.clipsAdded == 1)
+        try await rig.store.executeForTests("PRAGMA user_version = 2")
+        await rig.store.close()
+        try await rig.store.open()
+        try #require(await rig.store.setAside.count == 1)
+        #expect(try await rig.store.counts().clips == 0)
+        let other = ExportFixture(in: rig.temp, name: "other")
+        try other.lifelogDay("2026-10-04", pages: [[]])
+        _ = try await rig.store.importFolder(at: other.root)
+        await rig.store.close()
+        try await rig.store.open()
+        let paths = try FileManager.default.subpathsOfDirectory(atPath: rig.support.path)
+        let audio = try paths.filter { $0.hasSuffix(".ogg") }.map { try Data(contentsOf: rig.support.appendingPathComponent($0)) }
+        #expect(audio == [fakeOgg("one")])
+    }
+
+    @Test func anUnavailableVaultStopsBeforeSavingTheDayAndAllowsRetry() async throws {
+        let rig = StoreRig()
+        let folder = try rig.export()
+        try await rig.store.open()
+        let audio = rig.store.directory.appendingPathComponent("audio")
+        let parked = rig.temp.url.appendingPathComponent("parked")
+        try FileManager.default.moveItem(at: audio, to: parked)
+        let report = try await rig.store.importFolder(at: folder.root)
+        try FileManager.default.moveItem(at: parked, to: audio)
+        #expect(report.problems.contains(HistoryProblem(.audioNotSaved, day: "2026-10-01")))
+        #expect(report.state == .stopped)
+        #expect(report.stopReason == .unavailable)
+        #expect(report.daysSaved == 0)
+        #expect(try await rig.store.counts().entries == 0)
+        let retry = try await rig.store.importFolder(at: folder.root)
+        #expect(retry.entriesAdded == 5)
+        #expect(retry.clipsAdded == 1)
+    }
+
+    @Test(arguments: [true, false])
+    func aCompleteDayInAnotherZoneDoesNotDiscardALateEntry(completeFirst: Bool) async throws {
+        let rig = StoreRig()
+        let local = ExportFixture(in: rig.temp, name: "local")
+        let other = ExportFixture(in: rig.temp, name: "utc")
+        let late = lifelog("late", start: "2026-10-01T23:30:00-05:00", end: "2026-10-01T23:55:00-05:00", title: "Late")
+        let early = lifelog("early", start: "2026-10-01T09:00:00Z", end: "2026-10-01T09:05:00Z", title: "Early")
+        try local.lifelogDay("2026-10-01", pages: [[late]], complete: false)
+        try other.lifelogDay("2026-10-01", pages: [[early]], timezone: "UTC")
+        for folder in (completeFirst ? [other, local] : [local, other]) {
+            _ = try await rig.store.importFolder(at: folder.root)
+        }
+        await rig.store.close()
+        #expect(try await rig.store.entries(onDay: "2026-10-01", timeZone: utc).map(\.title) == ["Early"])
+        #expect(try await rig.store.entries(onDay: "2026-10-02", timeZone: utc).map(\.title) == ["Late"])
+    }
+
+    @Test func replayingOverlappingDaysDoesNotTemporarilyDowngradeALifelog() async throws {
+        let rig = StoreRig()
+        let folder = ExportFixture(in: rig.temp)
+        let id = HistoryIdentifiers.entryID(lifelogID: "overnight")
+        for (day, title) in [("2026-10-01", "Earlier"), ("2026-10-02", "Later")] {
+            let row = lifelog("overnight", start: "2026-10-01T23:30:00-05:00", end: "2026-10-02T00:30:00-05:00", title: title)
+            try folder.lifelogDay(day, pages: [[row]])
+        }
+        _ = try await rig.store.importFolder(at: folder.root)
+        try #require(try await rig.store.entry(id: id)?.title == "Later")
+        let again = try await rig.store.importFolder(at: folder.root)
+        #expect(again.entriesChanged == 0)
+        let fault = Fault(step: "history.day.commit", at: 2)
+        await rig.store.setCheckpoint { try fault.check($0) }
+        let stopped = try await rig.store.importFolder(at: folder.root)
+        try #require(stopped.state == .stopped)
+        await rig.store.close()
+        #expect(try await rig.store.entry(id: id)?.title == "Later")
+        #expect(try await rig.store.search(phrase: "earlier").isEmpty)
+    }
+
+    @Test func aConflictingRecheckStillRepairsTheStoredAudio() async throws {
+        let rig = StoreRig()
+        let folder = try rig.export()
+        _ = try await rig.store.importFolder(at: folder.root)
+        let start = "2026-10-01T08:00:00-05:00"
+        let interval = DateInterval(start: try #require(HistoryTime.parse(start)), duration: 600)
+        let clip = try #require(try await rig.store.clips(overlapping: interval).first)
+        try fakeOgg("damaged").write(to: clip.fileURL)
+        let damaged = try await rig.store.verify(clip)
+        try #require(!damaged)
+        try folder.savedWindow("2026-10-01", startMs: milliseconds(start), endMs: milliseconds("2026-10-01T10:00:00-05:00"),
+                               file: "0800-1000.recheck-1791000000.ogg", audio: fakeOgg("different"))
+        let again = try await rig.store.importFolder(at: folder.root)
+        #expect(again.problems.contains(HistoryProblem(.audioConflict, day: "2026-10-01")))
+        #expect(try await rig.store.verify(clip))
+        #expect(try Data(contentsOf: clip.fileURL) == fakeOgg("one"))
+    }
+
+    @Test func verificationChecksTheFileThatWouldBePlayed() async throws {
+        let rig = StoreRig()
+        let folder = try rig.export()
+        _ = try await rig.store.importFolder(at: folder.root)
+        let start = try #require(HistoryTime.parse("2026-10-01T08:30:00-05:00"))
+        var clip = try #require(try await rig.store.clips(overlapping: DateInterval(start: start, duration: 60)).first)
+        try #require(try await rig.store.verify(clip))
+        clip.fileURL = rig.temp.url.appendingPathComponent("other.ogg")
+        try fakeOgg("other").write(to: clip.fileURL)
+        let accepted = try await rig.store.verify(clip)
+        #expect(!accepted)
+    }
+
+    @Test func aLinkIsNotAnExportRoot() throws {
+        let rig = StoreRig()
+        let folder = try rig.export()
+        let link = rig.temp.url.appendingPathComponent("alias", isDirectory: true)
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: folder.root)
+        #expect(throws: HistoryFolderError.notAFolder) { _ = try LimitlessExportFolder(root: link) }
+    }
+
+    @Test func aDayThatStartsAtOneEndsAtTheNextMidnight() throws {
+        let zone = try #require(TimeZone(identifier: "America/Havana"))
+        let sunday = try #require(HistoryTime.interval(ofDay: "2026-03-08", in: zone))
+        let monday = try #require(HistoryTime.interval(ofDay: "2026-03-09", in: zone))
+        #expect(sunday.end == monday.start)
+        #expect(sunday.duration == 23 * 3600)
+    }
+
+    @Test func aRejectedDayWithNoClipsDoesNotCountAsSaved() async throws {
+        let rig = StoreRig()
+        let folder = ExportFixture(in: rig.temp)
+        try folder.lifelogDay("2026-10-01", pages: [[]])
+        try folder.write(Data("{}".utf8), kind: "lifelogs", day: "2026-10-01", name: "page-0001.json")
+        let report = try await rig.store.importFolder(at: folder.root)
+        #expect(report.state == .partial)
+        #expect(report.daysRead == 1)
+        #expect(report.daysSaved == 0)
+    }
+
+    @Test func anInvalidSearchPhraseLeavesTheStoreReadable() async throws {
+        let rig = StoreRig()
+        let folder = try rig.export()
+        _ = try await rig.store.importFolder(at: folder.root)
+        #expect(try await rig.store.search(phrase: "...").isEmpty)
+        #expect(try await rig.store.search(phrase: "purple\u{0}kite").isEmpty)
+        #expect(try await rig.store.search(phrase: "purple kite").count == 1)
+    }
+
     /// A day whose files are damaged in a later export leaves what was imported before untouched.
     @Test func aRejectedDayKeepsEarlierGoodHistory() async throws {
         let rig = StoreRig()
