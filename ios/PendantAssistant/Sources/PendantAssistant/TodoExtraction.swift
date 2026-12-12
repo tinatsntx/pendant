@@ -447,7 +447,7 @@ public enum TodoExtraction {
     // Some words can open a clause but must remain possible objects in matching keys.
     static func isClauseVerb(_ word: String) -> Bool {
         TodoDedupe.actionByForm[word] != nil || TodoDedupe.directionalVerbs[word] != nil
-            || TodoDedupe.contextualVerbs.contains(word)
+            || TodoDedupe.contextualForms[word] != nil
     }
 
     private static let conditions: Set<String> = [
@@ -464,18 +464,35 @@ public enum TodoExtraction {
         let subject = lead[(cue + 1)...]
         let verb = words[lead.endIndex]
         if subject.isEmpty {
-            return TodoDedupe.spanishOnlyForms.contains(verb) || verb.hasSuffix("ing") ? lead.endIndex : nil
+            let spanish = ["cuando", "si", "mientras", "hasta"].contains(words[cue])
+            return TodoDedupe.spanishOnlyForms.contains(verb) || verb.hasSuffix("ing")
+                || (spanish && ["reserve", "revise"].contains(verb)) ? lead.endIndex : nil
         }
-        if let last = subject.last, ["i", "we", "you", "he", "she", "they", "it", "yo", "tu", "usted"].contains(last) {
+        // "When Mom calls" and "antes de llamar" describe the trigger. A noun
+        // such as "the book" can also look like a verb inside a condition.
+        if let last = subject.last,
+           ["i", "we", "you", "he", "she", "they", "it", "yo", "tu", "usted", "the", "a", "an", "my", "your"].contains(last)
+            || (last == "de" && ["antes", "despues"].contains(words[cue]))
+            || verb.hasSuffix("s") || verb.hasSuffix("ed") {
             return lead.endIndex
         }
         return nil
     }
 
+    private static let interjections: Set<String> = ["look", "listen", "well", "hey", "alright", "also", "bueno", "oye"]
+
     /// Keep the complete citation, but match only what the owner is asked to do.
     fileprivate static func instruction(in text: String) -> String {
-        guard let comma = text.firstIndex(where: { $0 == "," || $0 == ";" }) else { return text }
-        let prefix = QueryTerms.words(String(text[..<comma]))[...]
+        // A spoken lead-in may have its own comma before the condition.
+        var start = text.startIndex
+        while let comma = text[start...].firstIndex(where: { $0 == "," || $0 == ";" }) {
+            let words = QueryTerms.words(String(text[start..<comma]))
+            let tail = words.dropFirst(leadingFiller(words))
+            guard tail.isEmpty || (tail.count == 1 && interjections.contains(tail[tail.startIndex])) else { break }
+            start = text.index(after: comma)
+        }
+        guard let comma = text[start...].firstIndex(where: { $0 == "," || $0 == ";" }) else { return text }
+        let prefix = QueryTerms.words(String(text[start..<comma]))[...]
         let lead = prefix.prefix(while: { !isClauseVerb($0) })
         guard lead.contains(where: conditions.contains) || lead.starts(with: ["as", "soon", "as"]) else { return text }
         if lead.endIndex < prefix.endIndex {
@@ -500,6 +517,8 @@ public enum TodoExtraction {
         var index = words.startIndex
         while index < words.endIndex {
             if joins.contains(words[index]) {
+                // A parenthetical date before "and" belongs to the preceding action.
+                pendingPrefix = nil
                 index += 1
                 continue
             }
@@ -527,18 +546,24 @@ public enum TodoExtraction {
             // is known. A trailing date without an instruction stays where it was.
             if prefixed && verb == nil {
                 // Keep "Friday, December 11" together.
-                if sawAction, pendingPrefix == nil, joined || (TodoDueDates.weekdays[previous] == nil && !condition) {
+                let continuation = TodoDueDates.weekdays[previous] != nil && TodoDueDates.months[words[start]] != nil
+                if sawAction, pendingPrefix == nil, joined || (!continuation && trigger == nil) {
                     pendingPrefix = start
                 }
                 continue
             }
-            if tail.count == 1, ["look", "listen", "well", "hey", "alright", "bueno", "oye"].contains(tail[tail.startIndex]) {
+            if tail.count == 1, interjections.contains(tail[tail.startIndex]) {
                 continue
             }
             if sawAction {
                 let list = continuesList(after: join, with: part)
-                guard prefixed || !TodoDedupe.actionDirections(Array(tail)).isEmpty
-                    || (!list && startsAction(tail, quoteStart: quote?.lowerBound)) else { continue }
+                // A date can precede a recipient or object ("on Friday for Lee").
+                let modifier = lead.last.map { ["for", "with", "from", "the", "a", "an", "my", "your", "con", "para"].contains($0) } ?? false
+                guard (prefixed && !modifier) || !TodoDedupe.actionDirections(Array(tail)).isEmpty
+                    || (!list && startsAction(tail, quoteStart: quote?.lowerBound)) else {
+                    pendingPrefix = nil
+                    continue
+                }
                 let cut = pendingPrefix ?? start
                 boundaries.append((cut, tokens[cut - words.startIndex].startIndex))
                 pendingPrefix = nil
@@ -739,6 +764,33 @@ public enum TodoDedupe {
         let text = TodoExtraction.instruction(in: title)
         let language = QueryTerms.language(of: text)
         let stop = QueryTerms.stopWords(for: language)
+        let clauses = actionClauses(text)
+        guard clauses.count > 1 else {
+            return singleKey(QueryTerms.words(text), stop: stop, quotes: sources.map { TodoExtraction.instruction(in: $0.quote) }, text: text)
+        }
+        // The model can shorten or reorder the actions. Assign a quoted clause only
+        // to a unique best object match, never to every action or by position alone.
+        func subjects(_ clause: String) -> Set<String> {
+            let words = roleWords(QueryTerms.words(clause)).filter { $0.count > 1 && !stop.contains($0) }
+            return objects(content(words)).subtracting(directionalVerbs.keys)
+        }
+        let subjectsByClause = clauses.map(subjects)
+        var quotes = Array(repeating: [String](), count: clauses.count)
+        for source in sources {
+            for quote in actionClauses(TodoExtraction.instruction(in: source.quote)) {
+                let quoted = subjects(quote)
+                let scores = subjectsByClause.map { $0.intersection(quoted).count }
+                guard let best = scores.max(), best > 0, let i = scores.firstIndex(of: best),
+                      i == scores.lastIndex(of: best) else { continue }
+                quotes[i].append(quote)
+            }
+        }
+        return clauses.enumerated().map { i, clause in
+            singleKey(QueryTerms.words(clause), stop: stop, quotes: quotes[i], text: clause)
+        }.sorted().joined(separator: "|")
+    }
+
+    private static func actionClauses(_ text: String) -> [String] {
         let words = QueryTerms.words(text)
         // Keep each action with its object. Otherwise "Call Alice" can hide
         // "Call Alice and email Bob" through the subset rule (PR #62, r4895215395).
@@ -750,15 +802,22 @@ public enum TodoDedupe {
                 return ends.map { end in
                     let tokens = TodoDueDates.tokens(TodoExtraction.instruction(in: String(text[start..<end])))
                     start = end
-                    let clause = tokens.filter { !TodoExtraction.joins.contains($0) }.joined(separator: " ")
-                    return singleKey(QueryTerms.words(clause), stop: stop, sources: [], text: clause)
-                }.sorted().joined(separator: "|")
+                    return tokens.filter { !TodoExtraction.joins.contains($0) }.joined(separator: " ")
+                }
             }
         }
-        return singleKey(words, stop: stop, sources: sources, text: text)
+        return [text]
     }
 
     fileprivate static let contextualVerbs: Set<String> = ["book", "order", "water", "file", "open", "close", "lock", "unlock"]
+    fileprivate static let contextualForms: [String: String] = {
+        var forms: [String: String] = [:]
+        for verb in contextualVerbs {
+            let stem = verb.hasSuffix("e") ? String(verb.dropLast()) : verb
+            for form in [verb, verb + "s", stem + "ing", stem + "ed"] { forms[form] = verb }
+        }
+        return forms
+    }()
 
     /// Preserve roles before sorting. "Book" starts an instruction in "please book a room"
     /// but remains an object in "get the book". A later Lee, Leo or Lea can be a recipient
@@ -766,25 +825,27 @@ public enum TodoDedupe {
     private static func roleWords(_ words: [String]) -> [String] {
         let open = TodoExtraction.leadingFiller(words)
         return words.enumerated().map { index, word in
-            let ambiguous = contextualVerbs.contains(word)
+            let contextual = contextualForms[word]
             let possibleName = actionByForm[word] == "leer" && word != "leer"
-            guard ambiguous || possibleName else { return word }
+            guard contextual != nil || possibleName else { return word }
             let joined = index > 0 && TodoExtraction.joins.contains(words[index - 1])
                 && !TodoExtraction.continuesList(after: words[index - 1], with: words[index...])
-            if index == open || joined || TodoExtraction.speakersCue(words, before: index, open: open) {
-                return ambiguous ? "!" + word : word
+            let inflected = contextual != nil && contextual != word && index > 0
+                && ["i", "we", "you", "he", "she", "they", "it", "am", "is", "are", "be", "m", "re", "ve", "have", "has", "had"].contains(words[index - 1])
+            if index == open || joined || inflected || TodoExtraction.speakersCue(words, before: index, open: open) {
+                return contextual.map { "!" + $0 } ?? word
             }
             if possibleName { return "@" + word }
             return word
         }
     }
 
-    private static func singleKey(_ words: [String], stop: Set<String>, sources: [TodoSource], text: String) -> String {
+    private static func singleKey(_ words: [String], stop: Set<String>, quotes: [String], text: String) -> String {
         var content = Set(roleWords(words).filter { !stop.contains($0) && ($0.count > 1 || $0.allSatisfy(\.isNumber)) })
         // Mark identifiers before sorting loses the distinction between "invoice 12" and "December 12".
         var numbers = identifiers(in: text)
         if numbers.isEmpty {
-            let quoted = Set(sources.flatMap { identifiers(in: TodoExtraction.instruction(in: $0.quote)) })
+            let quoted = Set(quotes.flatMap { identifiers(in: $0) })
             if quoted.count == 1 { numbers = quoted }
         }
         content.formUnion(numbers.map { "#" + $0 })
@@ -794,7 +855,7 @@ public enum TodoDedupe {
         if !explicit.isEmpty {
             content.formUnion(explicit)
         } else {
-            let directions = Set(sources.flatMap { actionDirections(QueryTerms.words(TodoExtraction.instruction(in: $0.quote))) })
+            let directions = Set(quotes.flatMap { actionDirections(QueryTerms.words($0)) })
             if directions.count == 1 { content.formUnion(directions) }
         }
         return (content.isEmpty ? Set(words) : content).sorted().joined(separator: " ")
@@ -1074,7 +1135,7 @@ public enum TodoDedupe {
                 // Folding loses boundaries in "Cancel a room. Book a room". Even when
                 // "book" looks like a noun, its presence makes the other reading possible.
                 // It can veto a paraphrase but cannot establish one by itself.
-                ambiguous.formUnion(words.filter(contextualVerbs.contains))
+                ambiguous.formUnion(words.compactMap { contextualForms[$0] })
                 // A second Spanish instruction ("Lee el contrato") can look like a name.
                 if words.contains(where: { actionByForm[$0] == "leer" }) { ambiguous.insert("leer") }
             }
