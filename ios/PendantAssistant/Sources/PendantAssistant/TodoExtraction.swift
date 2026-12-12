@@ -364,7 +364,12 @@ public enum TodoExtraction {
         guard !line.isEmpty, line.count <= maximumText, line.contains(where: \.isLetter) else { return nil }
         guard !quoted.isEmpty, quoted.count <= maximumQuote, AskCitations.hasContentWord(quoted, in: checkedText),
               AskCitations.contains(checkedText, quote: quoted) else { return nil }
-        let due = TodoDueDates.resolve(said ?? sentence(of: quoted, in: checkedText), spokenAt: passage.date, timeZone: timeZone)
+        let clause = said ?? sentence(of: quoted, in: checkedText)
+        let action = instruction(in: clause)
+        var due = TodoDueDates.resolve(action, spokenAt: passage.date, timeZone: timeZone)
+        if due == nil, action != clause {
+            due = TodoDueDates.resolve(clause, spokenAt: passage.date, timeZone: timeZone)
+        }
         return TodoCandidate(text: line, due: due, sources: [passage.source(quote: quoted)])
     }
 
@@ -445,17 +450,53 @@ public enum TodoExtraction {
             || TodoDedupe.contextualVerbs.contains(word)
     }
 
+    private static let conditions: Set<String> = [
+        "when", "once", "if", "after", "before", "while", "until", "unless",
+        "cuando", "si", "despues", "antes", "mientras", "hasta",
+    ]
+
+    /// Skip the trigger verb in "when you call Alice", but keep the imperative in
+    /// "after lunch call Alice" and "cuando llegues llama a Ana".
+    private static func triggerVerb(in words: ArraySlice<String>) -> Int? {
+        let lead = words.prefix(while: { !isClauseVerb($0) })
+        let soon = lead.starts(with: ["as", "soon", "as"]) ? lead.startIndex + 2 : nil
+        guard lead.endIndex < words.endIndex, let cue = lead.lastIndex(where: conditions.contains) ?? soon else { return nil }
+        let subject = lead[(cue + 1)...]
+        let verb = words[lead.endIndex]
+        if subject.isEmpty {
+            return TodoDedupe.spanishOnlyForms.contains(verb) || verb.hasSuffix("ing") ? lead.endIndex : nil
+        }
+        if let last = subject.last, ["i", "we", "you", "he", "she", "they", "it", "yo", "tu", "usted"].contains(last) {
+            return lead.endIndex
+        }
+        return nil
+    }
+
+    /// Keep the complete citation, but match only what the owner is asked to do.
+    fileprivate static func instruction(in text: String) -> String {
+        guard let comma = text.firstIndex(where: { $0 == "," || $0 == ";" }) else { return text }
+        let prefix = QueryTerms.words(String(text[..<comma]))[...]
+        let lead = prefix.prefix(while: { !isClauseVerb($0) })
+        guard lead.contains(where: conditions.contains) || lead.starts(with: ["as", "soon", "as"]) else { return text }
+        if lead.endIndex < prefix.endIndex {
+            guard let trigger = triggerVerb(in: prefix),
+                  !prefix[(trigger + 1)...].contains(where: isClauseVerb) else { return text }
+        }
+        let rest = text[text.index(after: comma)...].trimmingCharacters(in: .whitespacesAndNewlines)
+        return QueryTerms.words(rest).contains(where: isClauseVerb) ? rest : text
+    }
+
     /// Use the same boundaries for deadlines and matching. Keep word offsets for the
     /// checked quote and string offsets for dates, including clock times such as 3:30.
     fileprivate static func actionBoundaries(in sentence: Substring, words: ArraySlice<String>,
                                              quote: Range<Int>? = nil) -> [(word: Int, position: String.Index)] {
         let tokens = sentence.split { !$0.isLetter && !$0.isNumber }
         guard tokens.count == words.count else { return [] }
-        let conditions: Set<String> = ["when", "once", "if", "after", "before", "while", "until", "unless",
-                                       "cuando", "si", "despues", "antes", "mientras", "hasta"]
         var boundaries: [(word: Int, position: String.Index)] = []
         var sawAction = false
-        var listJoin = "and"
+        let languageJoin = QueryTerms.language(of: String(sentence)) == .spanish ? "y" : "and"
+        var listJoin = languageJoin
+        var pendingPrefix: Int?
         var index = words.startIndex
         while index < words.endIndex {
             if joins.contains(words[index]) {
@@ -473,33 +514,48 @@ public enum TodoExtraction {
             let part = words[start..<index]
             let tail = part.dropFirst(leadingFiller(Array(part)))
             guard !tail.isEmpty else { continue }
-            // "When you get home" describes the call. "Get home, call Alice"
-            // asks for two things. Leading dates can precede either wording.
-            let lead = tail.prefix(while: { !isClauseVerb($0) })
-            if lead.contains(where: conditions.contains) || lead.starts(with: ["as", "soon", "as"]) {
-                // The speaker can omit the pause in "when you get home call Alice".
-                guard tail.dropFirst(lead.count + 1).contains(where: isClauseVerb) else { continue }
-            }
-            if tail.count == 1, tail.first == "look" || tail.first == "listen" { continue }
             let previous = start > words.startIndex ? words[start - 1] : ""
-            let join = joins.contains(previous) ? previous : listJoin
-            let verb = tail.first(where: isClauseVerb)
+            let joined = joins.contains(previous)
+            let join = joined ? previous : listJoin
+            let trigger = triggerVerb(in: tail)
+            let main = trigger.map { tail[($0 + 1)...] } ?? tail
+            let verb = main.firstIndex(where: isClauseVerb)
+            let lead = tail[..<(verb ?? tail.endIndex)]
+            let condition = lead.contains(where: conditions.contains) || lead.starts(with: ["as", "soon", "as"])
+            let prefixed = condition || followedByDate(lead)
+            // In "and on Friday, email Bob", defer the cut until the instruction
+            // is known. A trailing date without an instruction stays where it was.
+            if prefixed && verb == nil {
+                // Keep "Friday, December 11" together.
+                if sawAction, pendingPrefix == nil, joined || (TodoDueDates.weekdays[previous] == nil && !condition) {
+                    pendingPrefix = start
+                }
+                continue
+            }
+            if tail.count == 1, ["look", "listen", "well", "hey", "alright", "bueno", "oye"].contains(tail[tail.startIndex]) {
+                continue
+            }
             if sawAction {
                 let list = continuesList(after: join, with: part)
-                guard !TodoDedupe.actionDirections(Array(tail)).isEmpty
+                guard prefixed || !TodoDedupe.actionDirections(Array(tail)).isEmpty
                     || (!list && startsAction(tail, quoteStart: quote?.lowerBound)) else { continue }
-                boundaries.append((start, tokens[start - words.startIndex].startIndex))
+                let cut = pendingPrefix ?? start
+                boundaries.append((cut, tokens[cut - words.startIndex].startIndex))
+                pendingPrefix = nil
             } else {
-                // A date or filler alone never starts a task, even before ", then".
                 let quoted = quote.map { part.indices.contains($0.lowerBound) } ?? false
-                // An explicit conjunction can follow an unfamiliar verb ("mow the lawn and call").
-                let beforeJoin = index < words.endIndex && joins.contains(words[index])
-                    && tail.contains { TodoDedupe.isContentWord($0) && !["on", "by", "at", "el", "a", "las"].contains($0) }
+                let beforeJoin = index < words.endIndex && joins.contains(words[index]) && tail.contains {
+                    TodoDedupe.isContentWord($0) && !QueryTerms.englishStopWords.contains($0)
+                        && !QueryTerms.spanishStopWords.contains($0)
+                }
                 guard verb != nil || quoted || beforeJoin else { continue }
                 sawAction = true
             }
-            // Stop words alone cannot identify "Llama a Ana, escribe a Luis".
-            if let verb { listJoin = TodoDedupe.spanishOnlyForms.contains(verb) ? "y" : "and" }
+            if let verb {
+                let word = words[verb]
+                listJoin = ["reserve", "revise"].contains(word) ? languageJoin
+                    : (TodoDedupe.spanishOnlyForms.contains(word) ? "y" : "and")
+            }
         }
         return boundaries
     }
@@ -533,7 +589,7 @@ public enum TodoExtraction {
     }
 
     private static func followedByDate(_ tail: ArraySlice<String>) -> Bool {
-        let lead = tail.prefix(5).drop(while: { ["on", "by", "next", "el", "para", "este"].contains($0) })
+        let lead = tail.prefix(6).drop(while: { ["on", "by", "next", "this", "the", "el", "para", "este"].contains($0) })
         guard let word = lead.first else { return false }
         if TodoDueDates.dayOfMonth(word) != nil {
             return lead.dropFirst().prefix(2).contains { TodoDueDates.months[$0] != nil }
@@ -679,7 +735,8 @@ public enum TodoDedupe {
     /// The share of key words two wordings of one item have in common at least.
     public static let sharedWords = 0.5
 
-    public static func key(_ text: String, sources: [TodoSource] = []) -> String {
+    public static func key(_ title: String, sources: [TodoSource] = []) -> String {
+        let text = TodoExtraction.instruction(in: title)
         let language = QueryTerms.language(of: text)
         let stop = QueryTerms.stopWords(for: language)
         let words = QueryTerms.words(text)
@@ -691,7 +748,7 @@ public enum TodoDedupe {
                 var start = text.startIndex
                 let ends = boundaries.map(\.position) + [text.endIndex]
                 return ends.map { end in
-                    let tokens = TodoDueDates.tokens(String(text[start..<end]))
+                    let tokens = TodoDueDates.tokens(TodoExtraction.instruction(in: String(text[start..<end])))
                     start = end
                     let clause = tokens.filter { !TodoExtraction.joins.contains($0) }.joined(separator: " ")
                     return singleKey(QueryTerms.words(clause), stop: stop, sources: [], text: clause)
@@ -727,7 +784,7 @@ public enum TodoDedupe {
         // Mark identifiers before sorting loses the distinction between "invoice 12" and "December 12".
         var numbers = identifiers(in: text)
         if numbers.isEmpty {
-            let quoted = Set(sources.flatMap { identifiers(in: $0.quote) })
+            let quoted = Set(sources.flatMap { identifiers(in: TodoExtraction.instruction(in: $0.quote)) })
             if quoted.count == 1 { numbers = quoted }
         }
         content.formUnion(numbers.map { "#" + $0 })
@@ -737,7 +794,7 @@ public enum TodoDedupe {
         if !explicit.isEmpty {
             content.formUnion(explicit)
         } else {
-            let directions = Set(sources.flatMap { actionDirections(QueryTerms.words($0.quote)) })
+            let directions = Set(sources.flatMap { actionDirections(QueryTerms.words(TodoExtraction.instruction(in: $0.quote))) })
             if directions.count == 1 { content.formUnion(directions) }
         }
         return (content.isEmpty ? Set(words) : content).sorted().joined(separator: " ")
@@ -938,7 +995,8 @@ public enum TodoDedupe {
     /// space-separated. Empty when no quote has such a pair.
     public static func quoteMarks(_ quotes: [String]) -> String {
         var marks: Set<String> = []
-        for quote in quotes {
+        for citation in quotes {
+            let quote = TodoExtraction.instruction(in: citation)
             let stop = QueryTerms.stopWords(for: QueryTerms.language(of: quote))
             let words = QueryTerms.words(quote).filter { word in
                 word.count > 1 && !stop.contains(word) && !particles.contains(word) && isContentWord(word)
@@ -1011,7 +1069,7 @@ public enum TodoDedupe {
             let secondOnly = otherActions.subtracting(actions)
             var spoken: Set<String> = [], ambiguous: Set<String> = []
             for source in sources + otherSources {
-                let words = QueryTerms.words(source.quote)
+                let words = QueryTerms.words(TodoExtraction.instruction(in: source.quote))
                 spoken.formUnion(roleWords(words).compactMap { actionByForm[$0] })
                 // Folding loses boundaries in "Cancel a room. Book a room". Even when
                 // "book" looks like a noun, its presence makes the other reading possible.
