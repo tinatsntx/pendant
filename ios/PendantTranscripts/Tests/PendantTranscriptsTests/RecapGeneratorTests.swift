@@ -467,3 +467,85 @@ final class RecapOutcomeBox: @unchecked Sendable {
     #expect(await step() == .finished && ran == 1)
     #expect(queued == RecapChargeRun.retryLimit + 4)
 }
+
+@Test func deletingHistoryDoesNotCreateAnotherRunOnOpenOrWake() async throws {
+    let world = try await makeRecapWorld(recap: false)
+    defer { try? FileManager.default.removeItem(at: world.cards.root) }
+    world.clock.set(recapAt(cardsDay2, "07:05:00"))
+    _ = try await world.generator().run(until: .distantFuture, trigger: .wake)
+    let first = try #require(try await world.recaps.recapEntries().first)
+    try await world.book().deleteEntry(first.id)
+    #expect(try await world.recaps.recapEntries().isEmpty)
+    let caughtUp = try await world.generator(background: false).run(until: .distantFuture, trigger: .open)
+    #expect(caughtUp.ready.isEmpty)
+    #expect(try await world.recaps.recapEntries().isEmpty)
+    try await world.saveLateTranscript()
+    world.clock.set(recapAt("2026-12-03", "07:05:00"))
+    _ = try await world.generator().run(until: .distantFuture, trigger: .wake)
+    #expect(try await world.recaps.recapEntries().map(\.occurrence) == ["2026-12-03"])
+}
+
+@Test func editingAScheduledPromptKeepsTheOriginalQuestionInHistory() async throws {
+    let world = try await makeRecapWorld(recap: false)
+    defer { try? FileManager.default.removeItem(at: world.cards.root) }
+    world.clock.set(recapAt(cardsDay2, "07:05:00"))
+    _ = try await world.generator().run(until: .distantFuture, trigger: .wake)
+    let original = try #require(try await world.recaps.recapEntries().first)
+    var schedule = try #require(try await world.book().schedules().first)
+    schedule.title = "Garden"
+    schedule.prompt = "What did we plant in the garden?"
+    world.clock.set(recapAt(cardsDay2, "08:00:00"))
+    try await world.book().update(schedule)
+    _ = try await world.generator(background: false).run(until: .distantFuture, trigger: .open)
+    #expect(try await world.recaps.recapEntry(original.id) == original)
+    world.clock.set(recapAt("2026-12-03", "07:05:00"))
+    _ = try await world.generator().run(until: .distantFuture, trigger: .wake)
+    let entries = try await world.recaps.recapEntries()
+    #expect(entries.map(\.prompt) == [schedule.prompt, original.prompt])
+}
+
+@Test func anAllPrivateDayStaysCurrentWithAnAvailableModel() async throws {
+    let world = try await makeRecapWorld()
+    defer { try? FileManager.default.removeItem(at: world.cards.root) }
+    let marks = TestMarks([todoSecret, todoHome])
+    let model = RecapTestModel()
+    world.clock.set(recapAt(cardsDay2, "07:05:00"))
+    let wake = world.generator(model: model, marks: marks)
+    _ = try await wake.run(until: .distantFuture, trigger: .wake)
+    let first = try await world.recaps.recapEntries()
+    try #require(first.count == 2 && first.allSatisfy { $0.state == .nothingToRecap })
+    world.clock.set(recapAt(cardsDay2, "08:00:00"))
+    #expect(try await wake.needsWork() == false)
+    let open = try await world.generator(model: model, marks: marks, background: false).run(until: .distantFuture, trigger: .open)
+    #expect(open.ready.isEmpty)
+    let repeatWake = try await wake.run(until: .distantFuture, trigger: .wake)
+    #expect(repeatWake.ready.isEmpty)
+    #expect(try await world.recaps.recapEntries() == first)
+    #expect(model.requests.isEmpty)
+    try await world.saveLateTranscript()
+    #expect(try await wake.needsWork())
+    _ = try await wake.run(until: .distantFuture, trigger: .wake)
+    let updated = try await world.recaps.recapEntries()
+    #expect(Set(updated.map(\.id)) == Set(first.map(\.id)))
+    #expect(updated.first { $0.kind == .recap }?.body.recordings.contains(recapLate) == true)
+}
+
+@Test func aPromptOnlyAnnouncesAfterTheBusyModelAnswers() async throws {
+    let world = try await makeRecapWorld(recap: false)
+    defer { try? FileManager.default.removeItem(at: world.cards.root) }
+    world.clock.set(recapAt(cardsDay2, "07:05:00"))
+    let busy = try await world.generator(model: RecapTestModel(.busy)).run(until: .distantFuture, trigger: .wake)
+    #expect(busy.outcome == .modelBusy)
+    #expect(RecapWording.notification(for: busy.ready) == nil)
+    #expect(try await world.book().pendingAnnouncements().isEmpty)
+    world.clock.set(recapAt(cardsDay2, "07:30:00"))
+    let wake = world.generator(model: RecapTestModel())
+    let retry = try await wake.run(until: .distantFuture, trigger: .wake)
+    #expect(RecapWording.notification(for: retry.ready) == "1 scheduled prompt is ready.")
+    let pending = try await world.book().pendingAnnouncements()
+    try #require(pending.count == 1)
+    try await world.book().markAnnounced([pending[0].entryID])
+    let again = try await wake.run(until: .distantFuture, trigger: .wake)
+    #expect(again.ready.isEmpty)
+    #expect(try await world.book().pendingAnnouncements().isEmpty)
+}

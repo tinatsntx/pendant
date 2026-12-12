@@ -528,3 +528,79 @@ struct EmptyRecapIndex: PassageIndexReading {
     #expect(unknown.items.allSatisfy { $0.text == nil })
     #expect(unknown.marksUnavailable == "Still checking")
 }
+
+@Test func aFullyExtractiveFallbackNamesNoModel() async throws {
+    for step in [RecapScriptModel.Step.cut("unfinished"), .reply("malformed")] {
+        let model = RecapScriptModel([step])
+        let result = try await RecapWriter.recap(recapDay, status: await model.status(), source: model, background: true,
+                                                 isAction: { $0.contains("need to") }, digest: todoDigest)
+        #expect(result.body.items.contains { $0.section == .todos })
+        #expect(result.modelID == nil)
+        #expect(result.body.notices.contains(.simplerMethod))
+        #expect(result.writer == "apple/system#recap-1" && !result.retryLater)
+    }
+}
+
+@Test func aWithheldAnswerAlsoWithholdsItsCitationNumbers() async {
+    let marks = SwitchableMarks()
+    let book = RecapBook(store: MemoryRecapStore(), index: EmptyRecapIndex(), marks: marks, calendar: recapCalendar())
+    let date = recapDate("2026-12-02 07:00")
+    let body = RecapBody(answer: "Ninety [1].", citations: [RecapCitation(number: 1, source: recapDay[1].source(quote: "lantern budget"))],
+                         answerSources: [recapPublic, recapOther])
+    let entry = RecapEntry(id: "e", scheduleID: "s", occurrence: "2026-12-02", kind: .prompt, title: "Budget",
+                           prompt: "What was the budget?", coveredDay: "2026-12-01", due: date, created: date, updated: date,
+                           trigger: .wake, state: .ready, writer: "apple/system#prompt-1", fingerprint: "fp", body: body)
+    let shown = await book.listing(entry)
+    #expect(shown.answer == body.answer && shown.citations.count == 1)
+    marks.set([recapOther])
+    let hidden = await book.listing(entry)
+    #expect(hidden.heldBack && hidden.answer == nil)
+    #expect(hidden.citations.isEmpty)
+}
+
+@Test func skippedRecapTimeRunsAtTheFirstValidMinute() {
+    let zone = "America/Chicago"
+    let due = RecapTimes.nextDue([recapTiming(hour: 2, minute: 30)], after: recapDate("2026-03-07 12:00", zone: zone),
+                                 calendar: recapCalendar(zone))
+    #expect(due == recapDate("2026-03-08 03:00", zone: zone))
+}
+
+@Test func extractiveTopicsSpanModelChunkBoundaries() async throws {
+    let padding = String(repeating: "in ", count: 900)
+    let passages = [todoPassage(0, "Lantern " + padding), todoPassage(1, "Lantern " + padding)]
+    try #require(TodoExtraction.chunks(passages, digest: todoDigest).count == 2)
+    let model = RecapScriptModel([], ready: false)
+    let result = try await RecapWriter.recap(passages, status: await model.status(), source: model, background: true,
+                                             isAction: { _ in false }, digest: todoDigest)
+    #expect(result.body.items.contains { $0.section == .summary && $0.text.contains("lantern") })
+}
+
+@Test func eachDisplayedTopicDependsOnItsRecording() throws {
+    let topics = ["apricot", "bicycle", "cabbage", "dolphin", "elephant"]
+    let passages = topics.enumerated().map { index, word in
+        todoPassage(index, "\(word). \(word).", recording: "dev:1:e1:\(10 + index):0")
+    }
+    let body = RecapBody(items: RecapExtraction.extractive(passages, isAction: { _ in false }))
+    let summary = try #require(body.items.first { $0.section == .summary })
+    for (index, word) in topics.enumerated() where summary.text.contains(word) {
+        let remaining = body.removing([passages[index].recordingID])
+        #expect(!remaining.items.contains { $0.text.contains(word) })
+    }
+}
+
+@Test func aModelRecapDependsOnUnquotedRecordingsInItsInput() async throws {
+    let model = RecapScriptModel([.reply(recapReply([("summary", "Lantern planning with Rowan", 1, "lantern festival")]))])
+    let result = try await RecapWriter.recap(recapDay, status: await model.status(), source: model, background: true,
+                                             isAction: { _ in false }, digest: todoDigest)
+    let item = try #require(result.body.items.first)
+    #expect(item.sources.map(\.recordingID) == [recapPublic])
+    #expect(result.body.recordings.contains(recapOther))
+    #expect(result.body.removing([recapOther]).items.isEmpty)
+    let book = RecapBook(store: MemoryRecapStore(), index: EmptyRecapIndex(), marks: SwitchableMarks([recapOther]), calendar: recapCalendar())
+    let date = recapDate("2026-12-02 07:00")
+    let entry = RecapEntry(id: "e", scheduleID: "s", occurrence: "2026-12-02", kind: .recap, title: "Morning",
+                           prompt: "", coveredDay: "2026-12-01", due: date, created: date, updated: date, trigger: .wake,
+                           state: .ready, writer: result.writer, fingerprint: "fp", body: result.body)
+    let hidden = await book.listing(entry)
+    #expect(hidden.heldBack && hidden.items.allSatisfy { $0.text == nil })
+}
