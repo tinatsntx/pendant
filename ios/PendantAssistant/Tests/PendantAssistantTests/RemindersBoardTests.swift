@@ -856,3 +856,31 @@ private actor RefreshCounter {
     #expect(!draft.due.touched)
     #expect(draft.edits(onto: latest, in: phone).due == latest.due)
 }
+
+@Test func aReloadWithASkippedHourKeepsAnExplicitTimeEdit() async throws {
+    let selected = TodoDue(day: "2027-03-14", time: "03:00")
+    let selectedDate = try #require(RemindersCalendar.date(of: selected, in: phone))
+    for first in ["03:00", "04:00"] {
+        var latest = pulled("forms")
+        var draft = RemindersDraft(latest, in: phone)
+        draft.due.hasDue = true
+        draft.due.hasTime = true
+        let initial = TodoDue(day: selected.day, time: first)
+        draft.due.date = try #require(RemindersCalendar.date(of: initial, in: phone))
+
+        // The reloaded time and the owner's 03:00 look identical on the picker.
+        latest.due = TodoDue(day: selected.day, time: "02:30")
+        draft.follow(latest, in: phone)
+        #expect(draft.edits(onto: latest, in: phone).due == initial)
+        draft.due.date = selectedDate
+        #expect(draft.due.touched)
+
+        let store = MemoryTodoStore()
+        await store.seed([latest])
+        try await book(store).save(draft, onto: latest, in: phone)
+        let saved = try #require(await store.todo(latest.id))
+        #expect(saved.due == selected)
+        draft.follow(saved, in: phone)
+        #expect(!draft.due.touched)
+    }
+}
