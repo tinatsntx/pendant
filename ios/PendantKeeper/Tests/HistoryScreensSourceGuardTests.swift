@@ -271,6 +271,14 @@ final class HistoryScreensSourceGuardTests: XCTestCase {
         }
     }
 
+    func testAHistoryDayClearsItsAudioWhenTheStoreDisappears() throws {
+        let views = try code("HistoryViews.swift")
+        let day = section(views, from: "private struct HistoryDayPage:", to: "private struct HistoryEntryRow:")
+        let missing = section(day, from: "guard let store = history.storeIfPresent() else {", to: "return")
+        XCTAssertTrue(missing.contains("entries = []"))
+        XCTAssertTrue(missing.contains("audioRows = []"))
+    }
+
     func testAudioSliderUsesTheActualDurationEvenUnderOneSecond() throws {
         let audio = try code("HistoryAudioViews.swift")
         let slider = section(audio, from: "Slider(value:", to: "onEditingChanged:")

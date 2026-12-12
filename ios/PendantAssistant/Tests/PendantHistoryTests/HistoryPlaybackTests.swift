@@ -139,6 +139,11 @@ private func clip(_ start: String, _ end: String, _ audio: Data) throws -> Histo
 
     // MARK: Links and rows
 
+    @Test func audioLinksRejectNegativeStartsLikeTheImporter() {
+        let digest = HistoryDigest.hex(Data("a".utf8))
+        #expect(HistoryAudioLink(startMilliseconds: -1, endMilliseconds: 1, digest: digest, bytes: 1) == nil)
+    }
+
     @Test func aLinkNeedsASaneWindowAndDigest() {
         let digest = HistoryDigest.hex(Data("a".utf8))
         #expect(HistoryAudioLink(startMilliseconds: 0, endMilliseconds: 1, digest: digest, bytes: 1) != nil)
