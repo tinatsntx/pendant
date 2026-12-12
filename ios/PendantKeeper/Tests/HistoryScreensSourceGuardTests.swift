@@ -2,11 +2,14 @@ import Foundation
 import XCTest
 
 /// Regression guards on Keeper's read-only Limitless history (phase 6a-2), whose screens cannot be compiled or run on
-/// Linux. They read the source and fail if the history gains a copy, share, link, drag, selection, playback, model,
+/// Linux. They read the source and fail if the history gains a copy, share, link, drag, selection, export, model,
 /// Ask, recap, reminder, notification, Shortcuts or network path; draws imported text other than verbatim; polls or
 /// logs; keeps or bookmarks the chosen folder, or leaves its access unbalanced; opens more than one store or creates
 /// one by looking; shows an item without the on-device source check; reads during an import; or if Today loses its
-/// five tabs, gains a toolbar button, or stops showing the history's days and pages.
+/// five tabs, gains a toolbar button, or stops showing the history's days and pages. Since phase 6a-3 the history's
+/// audio plays on its own page; the guards then fail if anything but the store's checked file can reach the one player,
+/// if a second player, a file, a URL or Apple's audio APIs appear in the app's history files, if anything plays without
+/// the owner's tap, or if leaving the page, an import, the app leaving the screen or a lock stops closing or pausing it.
 final class HistoryScreensSourceGuardTests: XCTestCase {
     private var app: URL {
         URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("App")
@@ -38,40 +41,107 @@ final class HistoryScreensSourceGuardTests: XCTestCase {
         text.components(separatedBy: needle).count - 1
     }
 
-    private let files = ["HistoryViews.swift", "KeeperHistory.swift"]
+    private let files = ["HistoryViews.swift", "KeeperHistory.swift", "HistoryAudioViews.swift"]
+    private let viewFiles = ["HistoryViews.swift", "HistoryAudioViews.swift"]
 
-    /// No way out of the phone or the screen, no playback, model or other feature path, no polling and no logging.
+    /// No way out of the phone or the screen, no export, model or other feature path, no polling and no logging. Audio
+    /// reaches the app only as the one player: no Apple audio API, file, URL, recording export or second player here.
     func testTheHistoryHasNoWayOutAndNoOtherUse() throws {
         for name in files {
             let text = try code(name)
             XCTAssertEqual(AskSourceGuardTests.forbidden(in: text), [], name)
             for word in ["Timer", "Task.sleep", "DispatchQueue", "NSLog", "print(", "os_log", "Logger(", "AttributedString",
                          "markdown", "dataDetector", "LocalizedStringKey", "AVFoundation", "AVAudioPlayer", "AVPlayer",
-                         "HistoryAudioClip", "clips(", ".verify(", "fileURL", "UserNotifications", "UNUserNotification",
+                         "AVAudioEngine", "AVAudioFile", "AVAudioSession", "AVAsset", "MPNowPlaying", "MPRemoteCommand",
+                         "HistoryAudioClip", ".verify(", "fileURL", "Data(contentsOf", "FileHandle", "FileManager.default.copyItem",
+                         "OggOpusStream", "OggOpusEngineOutput", "exportOgg", "exportM4A", "exportWAV", "RecordingDetailView",
+                         "RecordingIndex", "UserNotifications", "UNUserNotification",
                          "AppIntents", "KeeperAskService", "openAsk", "AskRoute", "RecapRoute", "KeeperRecaps", "KeeperTodos",
                          "TodoBook", "SourceDestination.offPhone", ".offPhone", "fileExporter", "UIDocumentPicker",
                          "TextField", "TextEditor", "contextMenu", "textSelection", ".onDrag", ".draggable"] {
                 XCTAssertFalse(text.contains(word), "\(name) names \(word)")
             }
         }
+        for name in viewFiles {
+            XCTAssertFalse(try code(name).contains("clips("), "\(name) reads audio itself")
+        }
+    }
+
+    /// The one player plays only a file the store opened and checked in full (`playbackAudio(for:)`), read through the
+    /// one byte source, which has no URL or path. Nothing plays but the owner's Play; the page closes its player when it
+    /// goes, an import closes it, and the app leaving the screen or the iPhone locking pauses it.
+    func testAudioPlaysOnlyTheStoresCheckedFileAndOnlyOnTheOwnersTap() throws {
+        let history = try code("KeeperHistory.swift")
+        let audio = try code("HistoryAudioViews.swift")
+        let all = try FileManager.default.contentsOfDirectory(atPath: app.path).filter { $0.hasSuffix(".swift") }
+        var players = 0
+        var sources = 0
+        for name in all {
+            let text = try code(name)
+            players += occurrences(of: "OggOpusPlayer(", in: text)
+            sources += occurrences(of: "OggOpusByteSource", in: text)
+            if !files.contains(name) {
+                for word in ["OggOpus", "HistoryPlaybackAudio", "HistoryAudioLink", "HistoryAudioRow", "playbackAudio("] {
+                    XCTAssertFalse(text.contains(word), "\(name) names \(word)")
+                }
+            }
+        }
+        XCTAssertEqual(players, 1, "one player, made by KeeperHistory")
+        XCTAssertTrue(history.contains("let audio = OggOpusPlayer()"))
+        XCTAssertEqual(sources, 1, "one byte source")
+        XCTAssertTrue(history.contains("private struct HistoryClipBytes: OggOpusByteSource {\n    let audio: HistoryPlaybackAudio\n"))
+        XCTAssertEqual(occurrences(of: "audio.prepare {", in: history), 1)
+        XCTAssertEqual(occurrences(of: "HistoryClipBytes(audio: try await store.playbackAudio(for: link))", in: history), 1)
+        XCTAssertEqual(occurrences(of: "store.clips(", in: history), 2, "a day's and an entry's windows")
+        // Only the owner's Play button starts playback.
+        for name in files where name != "HistoryAudioViews.swift" {
+            XCTAssertFalse(try code(name).contains(".play()"), name)
+        }
+        XCTAssertEqual(occurrences(of: ".play()", in: audio), 1)
+        XCTAssertTrue(audio.contains("if player.isPlaying { player.pause() } else { player.play() }"))
+        // Closing and pausing.
+        XCTAssertEqual(occurrences(of: ".onDisappear", in: audio), 1)
+        XCTAssertTrue(audio.contains(".onDisappear { history.closeAudio(link) }"))
+        XCTAssertFalse(audio.contains("stopImport"))
+        XCTAssertTrue(audio.contains("guard scenePhase == .active, !history.isImporting else { return }"))
+        let start = section(history, from: "func startImport(_ folder: URL) {", to: "\n    }\n")
+        XCTAssertTrue(start.contains("closeAudio()"))
+        let ended = section(history, from: "private func importEnded(_ ticket: Int, _ outcome: HistoryImportOutcome) {", to: "\n    }\n")
+        XCTAssertTrue(ended.contains("closeAudio()"))
+        let open = section(history, from: "func openAudio(_ link: HistoryAudioLink) {", to: "\n    }\n")
+        XCTAssertTrue(open.contains("guard !isImporting else { return }"))
+        let watch = section(history, from: "private func watchAudio() {", to: "\n    }\n")
+        XCTAssertTrue(watch.contains("UIApplication.didEnterBackgroundNotification"))
+        XCTAssertTrue(watch.contains("UIApplication.protectedDataWillBecomeUnavailableNotification"))
+        XCTAssertTrue(watch.contains("self?.audio.suspend()"))
+        // Errors shown are fixed text: the store's refusals or Keeper's own words.
+        XCTAssertTrue(open.contains("throw OggOpusFailure(refusal.message)"))
+        XCTAssertTrue(open.contains("throw OggOpusFailure(HistoryWording.audioUnavailable)"))
+        XCTAssertFalse(open.contains("localizedDescription"))
+        // Window times are labelled with dates where needed, and positions are counted from the window's start.
+        XCTAssertTrue(audio.contains("HistoryDates.window(row, zone)"))
+        XCTAssertTrue(audio.contains("Text(verbatim: HistoryWording.audioFooter)"))
     }
 
     /// Imported text, titles, speakers and Keeper's own words are drawn verbatim: every `Text` is `Text(verbatim:)` or
     /// a fixed literal of Keeper's, never a variable read as a localized, Markdown string.
     func testHistoryTextIsDrawnVerbatim() throws {
-        let views = try code("HistoryViews.swift")
-        var rest = views[...]
-        var checked = 0
-        while let range = rest.range(of: "Text(") {
-            let after = rest[range.upperBound...]
-            let previous = range.lowerBound > views.startIndex ? views[views.index(before: range.lowerBound)] : " "
-            if !(previous.isLetter || previous.isNumber || previous == "_") {
-                XCTAssertTrue(after.hasPrefix("verbatim:") || after.hasPrefix("\""), "Text(\(after.prefix(40))")
-                checked += 1
+        for name in viewFiles {
+            let text = try code(name)
+            var rest = text[...]
+            var checked = 0
+            while let range = rest.range(of: "Text(") {
+                let after = rest[range.upperBound...]
+                let previous = range.lowerBound > text.startIndex ? text[text.index(before: range.lowerBound)] : " "
+                if !(previous.isLetter || previous.isNumber || previous == "_") {
+                    XCTAssertTrue(after.hasPrefix("verbatim:") || after.hasPrefix("\""), "\(name): Text(\(after.prefix(40))")
+                    checked += 1
+                }
+                rest = after
             }
-            rest = after
+            XCTAssertGreaterThan(checked, name == "HistoryViews.swift" ? 20 : 8, name)
         }
-        XCTAssertGreaterThan(checked, 20)
+        let views = try code("HistoryViews.swift")
         for drawn in ["Text(verbatim: row.text)", "Text(verbatim: hit.segment.text)", "Text(verbatim: details)"] {
             XCTAssertTrue(views.contains(drawn), drawn)
         }
@@ -159,9 +229,12 @@ final class HistoryScreensSourceGuardTests: XCTestCase {
         for read in ["func overview(", "func entries(", "func page(", "func search(", "func days(matching"] {
             XCTAssertTrue(history.contains("nonisolated static " + read), read)
         }
-        let views = try code("HistoryViews.swift")
-        for word in ["store.entries(", "store.entry(", "store.search(", "store.dayNames(", "store.imports("] {
-            XCTAssertFalse(views.contains(word), "the views read only through KeeperHistory: \(word)")
+        for name in viewFiles {
+            let text = try code(name)
+            for word in ["store.entries(", "store.entry(", "store.search(", "store.dayNames(", "store.imports(", "store.clips(",
+                         "store.audioDayNames(", "store.playbackAudio("] {
+                XCTAssertFalse(text.contains(word), "the views read only through KeeperHistory: \(name) \(word)")
+            }
         }
     }
 
