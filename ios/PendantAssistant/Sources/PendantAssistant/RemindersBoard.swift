@@ -522,9 +522,7 @@ public struct RemindersDraft: Sendable, Equatable {
             // is still choosing a different date in the open sheet.
             var updated = RemindersDueEditor(latest.due, in: calendar, now: now)
             if due.touched && due.due(in: calendar) != latest.due {
-                updated.hasDue = due.hasDue
-                updated.hasTime = due.hasTime
-                updated.date = due.date
+                updated.keepSelection(from: due, in: calendar)
             }
             due = updated
         }
@@ -579,6 +577,7 @@ public struct RemindersDueEditor: Sendable, Equatable {
     private let seedHasDue: Bool
     private let seedHasTime: Bool
     private let seedDate: Date
+    private var overridesStoredTime = false
 
     /// Seeded from `due` in `calendar`'s zone; with no due date, the pickers start at 09:00 on `now`'s day.
     public init(_ due: TodoDue?, in calendar: Calendar, now: Date = Date()) {
@@ -593,8 +592,21 @@ public struct RemindersDueEditor: Sendable, Equatable {
         seedDate = date
     }
 
-    /// Whether the owner changed any picker from where it started.
-    public var touched: Bool { hasDue != seedHasDue || hasTime != seedHasTime || date != seedDate }
+    fileprivate mutating func keepSelection(from previous: Self, in calendar: Calendar) {
+        // A skipped 02:30 can seed the picker at 03:00. An explicit edit to
+        // 03:00 must still win, even if the owner returns to it after reload.
+        if let stored {
+            overridesStoredTime = RemindersCalendar.due(from: seedDate, withTime: seedHasTime, in: calendar) != stored
+        }
+        hasDue = previous.hasDue
+        hasTime = previous.hasTime
+        date = previous.date
+    }
+
+    /// Whether the pickers hold an unsaved edit relative to the last read.
+    public var touched: Bool {
+        overridesStoredTime || hasDue != seedHasDue || hasTime != seedHasTime || date != seedDate
+    }
 
     /// The due date to save: the stored one while untouched, else what the pickers say (nil when cleared).
     public func due(in calendar: Calendar) -> TodoDue? {
