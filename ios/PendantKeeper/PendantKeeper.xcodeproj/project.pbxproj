@@ -554,6 +554,26 @@
       isa = PBXBuildFile;
       fileRef = 0000000000000000000A4D05;
     };
+    0000000000000000000A6A01 = {
+      isa = PBXFileReference;
+      lastKnownFileType = sourcecode.swift;
+      path = KeeperHistory.swift;
+      sourceTree = "<group>";
+    };
+    0000000000000000000A6A02 = {
+      isa = PBXBuildFile;
+      fileRef = 0000000000000000000A6A01;
+    };
+    0000000000000000000A6A03 = {
+      isa = PBXFileReference;
+      lastKnownFileType = sourcecode.swift;
+      path = HistoryViews.swift;
+      sourceTree = "<group>";
+    };
+    0000000000000000000A6A04 = {
+      isa = PBXBuildFile;
+      fileRef = 0000000000000000000A6A03;
+    };
     00000000000000000000006D = {
       isa = PBXFileReference;
       lastKnownFileType = sourcecode.swift;
@@ -685,6 +705,8 @@
         0000000000000000000A4D01,
         0000000000000000000A4D03,
         0000000000000000000A4D05,
+        0000000000000000000A6A01,
+        0000000000000000000A6A03,
       );
       path = App;
       sourceTree = "<group>";
@@ -805,6 +827,8 @@
         0000000000000000000A4D02,
         0000000000000000000A4D04,
         0000000000000000000A4D06,
+        0000000000000000000A6A02,
+        0000000000000000000A6A04,
       );
       runOnlyForDeploymentPostprocessing = 0;
     };

@@ -689,6 +689,8 @@ private struct AskScopeSheet: View {
 struct TodayAskEntry: View {
     let privacyRevision: Int
     let openStarred: () -> Void
+    /// Opens the imported Limitless history (phase 6a-2), read-only.
+    let openHistory: () -> Void
     /// Opens Recaps: its history, entries and schedules (phase 4b-2).
     let openRecaps: () -> Void
     @Environment(KeeperAskService.self) private var service
@@ -716,12 +718,13 @@ struct TodayAskEntry: View {
             Label(RecapScreenWording.todayButton, systemImage: "sun.horizon")
         }
         .buttonStyle(.bordered)
+        TodayHistoryButton(action: openHistory)
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            // One row when the buttons fit side by side, else Ask above Starred and Recaps, so large text never
-            // clips them.
+            // One row when the buttons fit side by side, else Ask above Starred, Recaps and History, which stack
+            // too when they don't fit one row, so large text never clips them.
             ViewThatFits(in: .horizontal) {
                 HStack(spacing: 8) {
                     askButton
@@ -729,7 +732,10 @@ struct TodayAskEntry: View {
                 }
                 VStack(alignment: .leading, spacing: 6) {
                     askButton
-                    HStack(spacing: 8) { shortcuts }
+                    ViewThatFits(in: .horizontal) {
+                        HStack(spacing: 8) { shortcuts }
+                        VStack(alignment: .leading, spacing: 6) { shortcuts }
+                    }
                 }
             }
             if !recent.isEmpty {
