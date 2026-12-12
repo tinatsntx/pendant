@@ -570,6 +570,65 @@ private final class Fault: @unchecked Sendable {
         #expect(try await rig.store.imports().isEmpty)
     }
 
+    @Test(arguments: [false, true])
+    func replayingAVerifiedFallbackKeepsTheSameReport(damaged: Bool) async throws {
+        let rig = StoreRig()
+        let folder = try rig.export()
+        let day = "2026-10-01", start = "2026-10-01T08:00:00-05:00"
+        let file = "0800-1000.recheck-1791000000.ogg"
+        let record = folder.savedRecord(startMs: milliseconds(start), endMs: milliseconds("2026-10-01T10:00:00-05:00"),
+                                        file: file, audio: fakeOgg("newer"))
+        try folder.windowRecords(day, [record])
+        if damaged { try folder.write(fakeOgg("wrong"), kind: "audio", day: day, name: file) }
+        let first = try await rig.store.importFolder(at: folder.root)
+        try #require(first.state == .complete && first.clipsAdded == 1)
+        await rig.store.close()
+        let again = try await rig.store.importFolder(at: folder.root)
+        #expect(again.state == first.state)
+        #expect(again.problems == first.problems)
+        #expect(again.clipsUnchanged == 1 && again.clipsAdded == 0)
+        let interval = DateInterval(start: try #require(HistoryTime.parse(start)), duration: 600)
+        let clip = try #require(try await rig.store.clips(overlapping: interval).first)
+        #expect(try Data(contentsOf: clip.fileURL) == fakeOgg("one"))
+    }
+
+    @Test func onlySelectedLifelogsCountAsTruncated() throws {
+        let rig = StoreRig()
+        let folder = ExportFixture(in: rig.temp)
+        let day = "2026-10-01"
+        func copy(_ id: String, _ title: String, _ hour: String) -> [String: Any] {
+            lifelog(id, start: "2026-10-01T09:00:00Z", end: "2026-10-01T09:01:00Z",
+                    title: title, updatedAt: "2026-10-01T\(hour):00:00Z")
+        }
+        try folder.lifelogDay(day, pages: [
+            [copy("a", "large", "10"), copy("b", "good", "11"), copy("c", "tiny", "10")],
+            [copy("a", "best", "11"), copy("b", "older", "10"), copy("c", "latest", "11")],
+        ])
+        var limits = HistoryLimits()
+        limits.maximumTitleBytes = 4
+        let batch = try LimitlessExportFolder(root: folder.root, limits: limits).readDay(day)
+        #expect(batch.entries.map(\.title) == ["best", "good", "late"])
+        #expect(batch.problems == [HistoryProblem(.lifelogTruncated, day: day, count: 1)])
+    }
+
+    @Test func aNestedExportRespectsTheHistoryFoldersOnDiskSpelling() async throws {
+        let rig = StoreRig()
+        let files = FileManager.default
+        let lower = rig.support.appendingPathComponent(LimitlessHistoryStore.folderName.lowercased(), isDirectory: true)
+        let nested = lower.appendingPathComponent("audio", isDirectory: true)
+        try files.createDirectory(at: nested.appendingPathComponent("lifelogs"), withIntermediateDirectories: true)
+        let aliasesHistory = files.fileExists(atPath: rig.store.directory.path)
+        try await rig.store.open()
+        if aliasesHistory {
+            await #expect(throws: HistoryStoreError.folderInsideHistory) { _ = try await rig.store.importFolder(at: nested) }
+            #expect(try await rig.store.imports().isEmpty)
+        } else {
+            // On a case-sensitive volume this export lives in a separate sibling folder.
+            _ = try await rig.store.importFolder(at: nested)
+            #expect(try await rig.store.imports().count == 1)
+        }
+    }
+
     @Test func aFolderInsideTheHistoryIsRefused() async throws {
         let rig = StoreRig()
         try await rig.store.open()
