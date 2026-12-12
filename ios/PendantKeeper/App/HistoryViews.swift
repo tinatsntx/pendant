@@ -7,7 +7,8 @@ import UniformTypeIdentifiers
 // on Today's navigation stack. What they decide is in PendantHistory (`HistoryScreens.swift`, `HistoryImportFlow.swift`)
 // and `KeeperHistory`; these views only draw it. Every entry, day and hit is labelled Limitless history and drawn
 // verbatim: no Markdown, links, selection, copy, share, drag, model, Ask, recap or reminder path. Audio windows (phase
-// 6a-3, §22) are listed here and played only on their own page (`HistoryAudioViews.swift`).
+// 6a-3, §22) are listed here and played only on their own page (`HistoryAudioViews.swift`). Since phase 6a-4 (§23) an
+// Ask citation of the history opens its entry here too (`ImportedHistoryCitationPage`), read the same way.
 
 extension View {
     /// Today's Limitless history pages: the history, a day and an entry.
@@ -51,6 +52,28 @@ struct HistoryDaySection: View {
                 }
             } footer: {
                 Text(verbatim: HistoryWording.todayFooter)
+            }
+        }
+    }
+}
+
+/// An Ask citation or offered passage of imported Limitless history (phase 6a-4, docs/keeper-ai-design.md §23), opened on
+/// the Ask tab's stack: the history's own entry page at the cited segment, which says when that segment changed since or
+/// the entry is gone. Only a well-formed imported ID opens anything. Ask passes plain values, so it never needs the history
+/// library.
+struct ImportedHistoryCitationPage: View {
+    let entryID: String
+    let segment: Int
+    let segmentHash: String
+
+    var body: some View {
+        if let link = HistoryEntryLink(entryID: entryID, segment: segment, segmentHash: segmentHash) {
+            HistoryEntryScreen(link: link)
+        } else {
+            ContentUnavailableView {
+                Label(HistoryWording.title, systemImage: "books.vertical")
+            } description: {
+                Text(verbatim: HistoryWording.entryGone)
             }
         }
     }

@@ -123,7 +123,7 @@ final class AskSourceGuardTests: XCTestCase {
         // with `AskRoute.playing` (both tested in PendantAssistant; review round 1 of PR #60, Mac verify V1).
         XCTAssertEqual(occurrences(of: "Button { play(row.link) }", in: views), 2)
         XCTAssertEqual(occurrences(of: "play(", in: views), occurrences(of: "play(row.link)", in: views) + 1)
-        XCTAssertTrue(views.contains("private func play(_ link: PassageLink) {\n        path.append(AskRoute.playing(link))\n    }"))
+        XCTAssertTrue(views.contains("private func play(_ link: AskSourceLink) {\n        path.append(AskRoute.opening(link))\n    }"))
         XCTAssertEqual(occurrences(of: ".passage(recordingID:", in: views), 0)
         XCTAssertEqual(occurrences(of: "path.append(", in: views), 3)
         XCTAssertTrue(views.contains("KeeperPassageDestination(recordingID: id, offset: offset)"))
@@ -141,6 +141,50 @@ final class AskSourceGuardTests: XCTestCase {
         // A passage opened while the archive can't open says why, as the Recordings tab does (F8).
         let passage = section(tab, from: "struct KeeperPassageDestination: View {", to: "\n}\n")
         XCTAssertTrue(passage.contains("} else if automation.media == nil {\n            KeeperLibraryUnavailable()"))
+    }
+
+    /// Phase 6a-4: an imported Limitless history citation or offered passage opens only the history's own entry page at
+    /// its segment, on the Ask tab's stack, never a recording; it has no star; and its row says where it came from.
+    func testImportedHistoryCitationsOpenTheirEntryAndHaveNoStar() throws {
+        let views = try code("AskViews.swift")
+        XCTAssertEqual(occurrences(of: "ImportedHistoryCitationPage(", in: views), 1)
+        XCTAssertTrue(views.contains("case .history(let link):\n                        ImportedHistoryCitationPage(entryID: link.entryID, segment: link.segment, segmentHash: link.segmentHash)"))
+        XCTAssertTrue(views.contains(".limitlessHistoryPages()"))
+        // The star button is drawn only for a recording's citation.
+        XCTAssertEqual(occurrences(of: "Button { star(row.citation) }", in: views), 1)
+        let star = try XCTUnwrap(views.range(of: "Button { star(row.citation) }"))
+        let guarded = try XCTUnwrap(views.range(of: "if let passage = row.link.passage {"))
+        XCTAssertLessThan(guarded.lowerBound, star.lowerBound)
+        XCTAssertFalse(views.contains("starred.contains(row.link)"))
+        // Rows name their source.
+        XCTAssertEqual(occurrences(of: "Self.source(row.sourceLabel)", in: views), 2)
+        XCTAssertEqual(occurrences(of: ".accessibilityHint(Self.hint(row.sourceLabel))", in: views), 2)
+        XCTAssertTrue(views.contains("AskChatWording.historyNote"))
+        // The page lives with the history's views and builds its link only from a well-formed imported ID.
+        let history = try code("HistoryViews.swift")
+        let page = section(history, from: "struct ImportedHistoryCitationPage: View {", to: "\n}\n")
+        XCTAssertTrue(page.contains("if let link = HistoryEntryLink(entryID: entryID, segment: segment, segmentHash: segmentHash) {\n            HistoryEntryScreen(link: link)"))
+        XCTAssertFalse(page.contains("KeeperPassageDestination"))
+    }
+
+    /// Phase 6a-4: Ask reads the imported history only through `KeeperHistoryAskSource`, made once, in `KeeperAsk.make`,
+    /// beside the on-device model; nothing else in the app hands the history to Ask, a hand-off, Shortcuts, recaps or
+    /// reminders, or any model source.
+    func testAskReadsTheHistoryOnlyThroughItsOnDeviceSource() throws {
+        let ask = try code("KeeperAsk.swift")
+        XCTAssertEqual(occurrences(of: "importedHistory: KeeperHistoryAskSource()", in: ask), 1)
+        XCTAssertEqual(occurrences(of: "KeeperHistoryAskSource", in: ask), 2, "the engine's source and the presence check")
+        XCTAssertTrue(ask.contains("guard KeeperHistoryAskSource.isPresent() else { return nil }"))
+        XCTAssertTrue(ask.contains("OnDeviceAskModel(router: router)"))
+        let app = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("App")
+        let all = try FileManager.default.contentsOfDirectory(atPath: app.path).filter { $0.hasSuffix(".swift") }
+        for name in all where !["KeeperAsk.swift", "KeeperHistory.swift"].contains(name) {
+            let text = try code(name)
+            for word in ["KeeperHistoryAskSource", "ImportedHistoryReading", "ImportedHistoryRetriever", "importedHistory:",
+                         "ImportedSegment"] {
+                XCTAssertFalse(text.contains(word), "\(name) names \(word)")
+            }
+        }
     }
 
     private func section(_ text: String, from start: String, to end: String) -> String {

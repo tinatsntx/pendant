@@ -13,30 +13,46 @@ import PendantTranscripts
 /// `AIServices.registry()` and its network adapters, and the engine routes every Ask request as Private,
 /// so no Ask request can leave the phone. Gate 3c (`KeeperFeatures.cloudAsk`) is off. Ask has no copy or
 /// share (#32 is off).
+///
+/// Phase 6a-4 (§23): Ask also reads the imported Limitless history, through `KeeperHistoryAskSource` only (the history's
+/// one lazy store, text only, on device). With no transcript library yet but a history on this iPhone, Ask opens over an
+/// empty passage index and answers from the history alone.
 struct KeeperAsk: Sendable {
     let engine: AskEngine
     let stars: AskStars
     let history: AssistantStore
 
-    /// Ask over `transcripts` with Keeper's Private marks.
-    static func make(privacy: KeeperPrivacy, transcripts: TranscriptStore) throws -> KeeperAsk {
+    /// Ask over `transcripts` with Keeper's Private marks, or over the imported history alone when `transcripts` is nil.
+    static func make(privacy: KeeperPrivacy, transcripts: TranscriptStore?) throws -> KeeperAsk {
         let library = privacy.library
         // On device only: the built-in adapters, whatever the build's network flag.
         let registry = ModelRegistry(catalog: try library.loadCatalog(), factories: ModelRegistry.builtInFactories)
         let router = ModelRouter(registry: registry, state: RoutingState(policies: [.ask: .onDeviceOnly]))
-        let index = KeeperPassageIndex(store: transcripts)
+        let index: any PassageIndexReading
+        var phrases: (any PhraseSearching)?
+        if let transcripts {
+            index = KeeperPassageIndex(store: transcripts)
+            phrases = KeeperPhraseSearch(store: transcripts)
+        } else {
+            // The transcript store names days in the iPhone's zone when it opens; so does this.
+            index = EmptyPassageIndex(zone: .current)
+        }
         let history = AssistantStore(support: library.support)
         let engine = AskEngine(retriever: PassageRetriever(index: index, marks: privacy.marks),
                                model: OnDeviceAskModel(router: router), history: history,
-                               phrases: KeeperPhraseSearch(store: transcripts))
+                               phrases: phrases, importedHistory: KeeperHistoryAskSource())
         return KeeperAsk(engine: engine, stars: AskStars(history: history, index: index, marks: privacy.marks), history: history)
     }
 
-    /// Ask with this run's Private marks and transcript store, or nil before Keeper has a support folder or
-    /// any transcript library.
+    /// Ask with this run's Private marks and transcript store, or nil before Keeper has a support folder, or before it
+    /// has either a transcript library or an imported history.
     static func open() throws -> KeeperAsk? {
-        guard let privacy = KeeperPrivacy.shared, let transcripts = try KeeperTranscripts.existingStore() else { return nil }
-        return try make(privacy: privacy, transcripts: transcripts)
+        guard let privacy = KeeperPrivacy.shared else { return nil }
+        if let transcripts = try KeeperTranscripts.existingStore() {
+            return try make(privacy: privacy, transcripts: transcripts)
+        }
+        guard KeeperHistoryAskSource.isPresent() else { return nil }
+        return try make(privacy: privacy, transcripts: nil)
     }
 
     /// The most passages one recording's star list reads (phase 3b-2).

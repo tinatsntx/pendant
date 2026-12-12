@@ -223,9 +223,22 @@ final class HistoryScreensSourceGuardTests: XCTestCase {
         XCTAssertTrue(history.contains("return await HistoryOnDevice.hits(found)"))
         XCTAssertTrue(history.contains("let hits = await HistoryOnDevice.hits(try await store.search(phrase: words, limit: 500))"))
         XCTAssertEqual(occurrences(of: "store.entries(", in: history), 1)
-        XCTAssertEqual(occurrences(of: "store.entry(", in: history), 1)
-        // The history's own search and Today's day list; both pass their hits through the check above.
-        XCTAssertEqual(occurrences(of: "store.search(", in: history), 2)
+        // The entry page, and on-device Ask's check of an answer it quoted (phase 6a-4).
+        XCTAssertEqual(occurrences(of: "store.entry(", in: history), 2)
+        // The history's own search, Today's day list and on-device Ask (phase 6a-4); all pass their hits through the check.
+        XCTAssertEqual(occurrences(of: "store.search(", in: history), 3)
+        let ask = section(history, from: "struct KeeperHistoryAskSource: ImportedHistoryReading {", to: "\n}\n")
+        XCTAssertTrue(ask.contains("return await HistoryOnDevice.hits(found).compactMap(Self.segment)"))
+        XCTAssertTrue(ask.contains("guard let entry = await HistoryOnDevice.entry(try await store.entry(id: id)) else { return nil }"))
+        // Ask reads only while no import runs, and never makes the store.
+        XCTAssertTrue(ask.contains("return history.isImporting ? nil : history.storeIfPresent()"))
+        XCTAssertTrue(ask.contains("if history.isImporting { return .importing }"))
+        XCTAssertFalse(ask.contains("makeStore("))
+        XCTAssertFalse(ask.contains("LimitlessHistoryStore("))
+        // Text only: no audio reaches Ask.
+        for word in ["clips(", "playbackAudio(", "audio", "Clip"] {
+            XCTAssertFalse(ask.contains(word), "Ask's history source names \(word)")
+        }
         for read in ["func overview(", "func entries(", "func page(", "func search(", "func days(matching"] {
             XCTAssertTrue(history.contains("nonisolated static " + read), read)
         }
@@ -353,7 +366,9 @@ final class HistoryScreensSourceGuardTests: XCTestCase {
         for name in ["KeeperAsk.swift", "AskViews.swift", "KeeperRecaps.swift", "RecapsViews.swift", "KeeperTodos.swift",
                      "RemindersViews.swift", "KeeperAutomation.swift", "KeeperShortcuts.swift", "KeeperHandoff.swift",
                      "HandoffViews.swift", "KeeperRetrieval.swift"] {
-            let text = try code(name)
+            // Phase 6a-4: Ask reads the history only through `KeeperHistoryAskSource` (AskSourceGuardTests), so that one
+            // name is set aside here; nothing else of the history's may appear.
+            let text = try code(name).replacingOccurrences(of: "KeeperHistoryAskSource", with: "")
             for word in ["KeeperHistory", "HistoryOnDevice", "LimitlessHistory", "HistoryRoute"] {
                 XCTAssertFalse(text.contains(word), "\(name) names \(word)")
             }

@@ -12,10 +12,14 @@ import SwiftUI
 // citations and offered passages are plain `Text`, and a source test (`AskSourceGuardTests`) keeps it so.
 // Everything is answered on this iPhone; Gate 3c (`KeeperFeatures.cloudAsk`) is off, so there is no consent
 // sheet and no other destination, and the chip always reads "On device · <model name>".
+//
+// Phase 6a-4 (§23): a citation or offered passage can be imported Limitless history. Its row says "Limitless history",
+// has no star, and opens the history's own entry page at the cited segment (`ImportedHistoryCitationPage`) on the Ask
+// tab's stack, never a recording.
 
 /// Keeper's own wording for the app's Ask screens.
 enum AskScreenWording {
-    static let noLibrary = "Ask opens once Keeper has transcribed a recording."
+    static let noLibrary = "Ask opens once Keeper has transcribed a recording or you have imported Limitless history."
     static let couldNotOpen = "Ask couldn't open just now. Try again in a moment."
     static let deleteMessage = "Deletes this chat's questions and answers from Keeper. Your recordings aren't touched."
     static let starsFooter = "A star keeps a passage in Today's Starred list. It holds no transcript text: the text is read again, and left out for Private recordings, each time the list is shown."
@@ -100,8 +104,12 @@ struct AskTab: View {
                         AskChatScreen(chatID: id, play: play)
                     case let .passage(id, offset):
                         KeeperPassageDestination(recordingID: id, offset: offset)
+                    case .history(let link):
+                        ImportedHistoryCitationPage(entryID: link.entryID, segment: link.segment, segmentHash: link.segmentHash)
                     }
                 }
+                // The history's own pages (an entry's audio windows), as on Today's stack.
+                .limitlessHistoryPages()
         }
         .onChange(of: navigation.askRequest, initial: true) { _, request in
             guard let request else { return }
@@ -113,8 +121,8 @@ struct AskTab: View {
         }
     }
 
-    private func play(_ link: PassageLink) {
-        path.append(AskRoute.playing(link))
+    private func play(_ link: AskSourceLink) {
+        path.append(AskRoute.opening(link))
     }
 }
 
@@ -134,7 +142,7 @@ private struct AskChatsList: View {
                     Label("New chat", systemImage: "square.and.pencil")
                 }
             } footer: {
-                Text("Answers are written on this iPhone and cite the passages they come from.")
+                Text(verbatim: "Answers are written on this iPhone and cite the passages they come from. " + AskChatWording.historyNote)
             }
             if let problem {
                 Label(problem, systemImage: "exclamationmark.triangle").foregroundStyle(.secondary)
@@ -224,7 +232,7 @@ final class AskChatScreenModel {
 /// starter chips on an empty chat, and the question field with on-device dictation.
 private struct AskChatScreen: View {
     let chatID: String?
-    let play: (PassageLink) -> Void
+    let play: (AskSourceLink) -> Void
     @Environment(KeeperAskService.self) private var service
     @State private var model: AskChatScreenModel?
     @State private var draft = ""
@@ -373,7 +381,7 @@ private struct AskStarters: View {
 private struct AskTurnView: View {
     let turn: AskTurnDisplay
     let starred: Set<PassageLink>
-    let play: (PassageLink) -> Void
+    let play: (AskSourceLink) -> Void
     let star: (AskCitation) -> Void
     let retry: () -> Void
 
@@ -431,21 +439,24 @@ private struct AskTurnView: View {
                         HStack(spacing: 8) {
                             Button { play(row.link) } label: {
                                 Label {
-                                    Text(verbatim: "[\(row.citation.number)] \(Self.time(row.citation.date)) · \u{201C}\(row.citation.quote)\u{201D}")
+                                    Text(verbatim: "[\(row.citation.number)] \(Self.source(row.sourceLabel))\(Self.time(row.citation.date)) · \u{201C}\(row.citation.quote)\u{201D}")
                                         .lineLimit(2)
                                         .multilineTextAlignment(.leading)
                                 } icon: {
-                                    Image(systemName: "play.circle.fill")
+                                    Image(systemName: row.sourceLabel == nil ? "play.circle.fill" : "books.vertical")
                                 }
                                 .font(.footnote)
                             }
                             .buttonStyle(.bordered)
-                            .accessibilityHint("Plays the recording from this passage")
-                            Button { star(row.citation) } label: {
-                                Image(systemName: starred.contains(row.link) ? "star.fill" : "star")
+                            .accessibilityHint(Self.hint(row.sourceLabel))
+                            // Stars mark recording passages only; imported Limitless history has none.
+                            if let passage = row.link.passage {
+                                Button { star(row.citation) } label: {
+                                    Image(systemName: starred.contains(passage) ? "star.fill" : "star")
+                                }
+                                .buttonStyle(.borderless)
+                                .accessibilityLabel(starred.contains(passage) ? "Unstar this passage" : "Star this passage")
                             }
-                            .buttonStyle(.borderless)
-                            .accessibilityLabel(starred.contains(row.link) ? "Unstar this passage" : "Star this passage")
                         }
                     }
                 }
@@ -457,17 +468,19 @@ private struct AskTurnView: View {
                             Label {
                                 VStack(alignment: .leading, spacing: 2) {
                                     if let date = row.result.date {
-                                        Text(verbatim: Self.time(date)).font(.caption).foregroundStyle(.secondary)
+                                        Text(verbatim: Self.source(row.sourceLabel) + Self.time(date)).font(.caption).foregroundStyle(.secondary)
+                                    } else if let label = row.sourceLabel {
+                                        Text(verbatim: label).font(.caption).foregroundStyle(.secondary)
                                     }
                                     Text(verbatim: row.result.text).lineLimit(4).multilineTextAlignment(.leading)
                                 }
                             } icon: {
-                                Image(systemName: "play.circle")
+                                Image(systemName: row.sourceLabel == nil ? "play.circle" : "books.vertical")
                             }
                             .font(.footnote)
                         }
                         .buttonStyle(.bordered)
-                        .accessibilityHint("Plays the recording from this passage")
+                        .accessibilityHint(Self.hint(row.sourceLabel))
                     }
                 }
             }
@@ -491,6 +504,16 @@ private struct AskTurnView: View {
 
     static func time(_ date: Date) -> String {
         date.formatted(.dateTime.weekday(.abbreviated).month(.abbreviated).day().hour().minute())
+    }
+
+    /// "Limitless history · " before an imported row's date, nothing for a recording's.
+    static func source(_ label: String?) -> String {
+        label.map { $0 + " · " } ?? ""
+    }
+
+    /// What a row's tap does, for VoiceOver.
+    static func hint(_ label: String?) -> String {
+        label == nil ? "Plays the recording from this passage" : "Opens this entry in your Limitless history"
     }
 }
 

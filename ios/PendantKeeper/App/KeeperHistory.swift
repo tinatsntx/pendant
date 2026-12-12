@@ -1,5 +1,6 @@
 import Foundation
 import Observation
+import PendantAssistant
 import PendantAudio
 import PendantHistory
 #if canImport(UIKit)
@@ -8,8 +9,8 @@ import UIKit
 
 /// Keeper's imported Limitless history (parity plan phase 6a-2, docs/keeper-ai-design.md §21): the one shared store,
 /// the one import that may run, and the reads the history screens and Today make. Read-only: the history is only
-/// shown, and since phase 6a-3 (§22) its audio is played here. Nothing here sends, shares, exports or asks a model about
-/// it.
+/// shown, and since phase 6a-3 (§22) its audio is played here. Since phase 6a-4 (§23) on-device Ask reads its text
+/// through `KeeperHistoryAskSource`, below. Nothing here sends, shares or exports it.
 ///
 /// - **One store, made lazily.** `LimitlessHistoryStore` lives in Keeper's support folder
 ///   (`Application Support/Pendant Keeper/Limitless History`, out of the device backup). It is made the first time
@@ -57,13 +58,24 @@ final class KeeperHistory {
     var isImporting: Bool { slot.isRunning }
 
     /// Keeper's support folder, beside the sync journal and the archive.
-    private static func supportFolder() -> URL? { try? SyncJournalStore.defaultDirectory() }
+    private nonisolated static func supportFolder() -> URL? { try? SyncJournalStore.defaultDirectory() }
+
+    /// The history file's place in the support folder. Naming it creates nothing.
+    private nonisolated static func historyFile(in support: URL) -> URL {
+        support.appending(path: LimitlessHistoryStore.folderName, directoryHint: .isDirectory)
+            .appending(path: LimitlessHistoryStore.fileName)
+    }
+
+    /// Whether a history file is on this iPhone. Only looks: nothing is opened or created.
+    nonisolated static func historyFileExists() -> Bool {
+        guard let support = supportFolder() else { return false }
+        return FileManager.default.fileExists(atPath: historyFile(in: support).path)
+    }
 
     /// The shared store when a history is already on this iPhone, else nil. Looking never creates one.
     func storeIfPresent() -> LimitlessHistoryStore? {
         guard let support = Self.supportFolder() else { return nil }
-        let file = support.appending(path: LimitlessHistoryStore.folderName, directoryHint: .isDirectory)
-            .appending(path: LimitlessHistoryStore.fileName)
+        let file = Self.historyFile(in: support)
         // An import can cache the actor and then reject the folder before opening its database.
         guard FileManager.default.fileExists(atPath: file.path) else { return nil }
         if let store { return store }
@@ -318,6 +330,60 @@ final class KeeperHistory {
             }
         }
         #endif
+    }
+}
+
+/// On-device Ask's read-only view of the history (phase 6a-4, docs/keeper-ai-design.md §23): the one lazy store, through
+/// the history's own on-device check (`HistoryOnDevice`), never during an import. It reads only text: no audio, clip or
+/// file reaches Ask. It writes nothing and never creates the store, so asking writes nothing to the history. Ask judges
+/// every segment again (`ImportedHistoryPrivacy`) and keeps it on this iPhone.
+struct KeeperHistoryAskSource: ImportedHistoryReading {
+    /// Whether Ask has a history to search, for opening Ask on an iPhone with no transcripts yet.
+    static func isPresent() -> Bool { KeeperHistory.historyFileExists() }
+
+    func availability() async -> ImportedHistoryAvailability {
+        await MainActor.run { () -> ImportedHistoryAvailability in
+            let history = KeeperHistory.shared
+            if history.isImporting { return .importing }
+            guard KeeperHistory.historyFileExists() else { return .none }
+            guard history.storeIfPresent() != nil else { return .unavailable }
+            return .ready(revision: history.revision)
+        }
+    }
+
+    func segments(matching phrase: String, startingIn interval: DateInterval?, limit: Int) async throws -> [ImportedSegment] {
+        let store = try await Self.readableStore()
+        let found = try await store.search(phrase: phrase, limit: min(max(limit, 1), 500), startingIn: interval)
+        return await HistoryOnDevice.hits(found).compactMap(Self.segment)
+    }
+
+    func entry(_ id: String) async throws -> [ImportedSegment]? {
+        let store = try await Self.readableStore()
+        guard let entry = await HistoryOnDevice.entry(try await store.entry(id: id)) else { return nil }
+        return entry.segments.map { segment in
+            ImportedSegment(entryID: entry.id, ordinal: segment.ordinal,
+                            segmentHash: HistoryIdentifiers.segmentHash(entryID: entry.id, ordinal: segment.ordinal, text: segment.text),
+                            text: segment.text, speaker: segment.speaker, entryStart: entry.start, entryEnd: entry.end,
+                            start: segment.start, end: segment.end)
+        }
+    }
+
+    /// The store while no import runs; it reads nothing during one.
+    private static func readableStore() async throws -> LimitlessHistoryStore {
+        let store = await MainActor.run { () -> LimitlessHistoryStore? in
+            let history = KeeperHistory.shared
+            return history.isImporting ? nil : history.storeIfPresent()
+        }
+        guard let store else { throw HistoryStoreError.unavailable(AskWording.historyUnavailable) }
+        return store
+    }
+
+    /// A hit as Ask reads it; nil without its entry's end, which Ask needs to judge Private days.
+    private static func segment(_ hit: HistorySearchHit) -> ImportedSegment? {
+        guard let end = hit.entryEnd else { return nil }
+        return ImportedSegment(entryID: hit.entryID, ordinal: hit.segment.ordinal, segmentHash: hit.segmentHash,
+                               text: hit.segment.text, speaker: hit.segment.speaker, entryStart: hit.entryStart, entryEnd: end,
+                               start: hit.segment.start, end: hit.segment.end)
     }
 }
 
