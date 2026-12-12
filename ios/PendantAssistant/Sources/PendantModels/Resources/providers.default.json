@@ -56,6 +56,7 @@
   ],
   "routes": {
     "ask": ["apple/system"],
-    "suggestions": ["apple/system"]
+    "suggestions": ["apple/system"],
+    "reminders": ["apple/system"]
   }
 }

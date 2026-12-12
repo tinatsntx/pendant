@@ -20,7 +20,8 @@ public enum AssistantStoreError: Error, Sendable, Equatable, LocalizedError {
 }
 
 /// `Assistant Library/assistant.sqlite3` (docs/keeper-ai-design.md §5.1, §5.3): Ask's chats, questions,
-/// answers and citations, and starred passages. It is the owner's own history, not a cache: it is
+/// answers and citations, starred passages, and from version 2 the to-dos and their lists
+/// (`AssistantStore+Todos.swift`). It is the owner's own history, not a cache: it is
 /// never rebuilt or dropped, and it is in the iCloud device backup (decision 2), like the rest of
 /// `Assistant Library`. On iOS its files use `completeUnlessOpen` protection.
 ///
@@ -30,7 +31,7 @@ public enum AssistantStoreError: Error, Sendable, Equatable, LocalizedError {
 ///   leaves exactly what was committed before; a kill leaves a hot journal that SQLite rolls back on the
 ///   next open (`AssistantStoreFaultTests`).
 /// - **Schema.** `PRAGMA user_version`, with numbered, forward-only migrations from an empty file, each
-///   in one transaction. Version 1 is the first.
+///   in one transaction. Version 1 is the first; version 2 adds the to-do tables to a version 1 file.
 /// - **Never deleted.** A file that is not a database, is damaged, or comes from a newer version is set
 ///   aside under a new name beside it, with its journal, and reported (`setAside`); a new store is started.
 ///   A file that can't be opened for now is kept and tried again.
@@ -40,8 +41,8 @@ public enum AssistantStoreError: Error, Sendable, Equatable, LocalizedError {
 ///   the file's free pages.
 public actor AssistantStore: AskHistoryStore {
     public static let fileName = "assistant.sqlite3"
-    /// `PRAGMA user_version` this build writes.
-    public static let schemaVersion = 1
+    /// `PRAGMA user_version` this build writes. Version 2 (phase 4a-1) adds the to-dos.
+    public static let schemaVersion = 2
 
     public nonisolated let directory: URL
     public nonisolated let url: URL
@@ -53,6 +54,9 @@ public actor AssistantStore: AskHistoryStore {
     /// Called before each step that changes a file, with the step's name. Tests inject a full disk or a
     /// kill here (`AssistantStoreFaultTests`). It does nothing in the app.
     private var checkpoint: @Sendable (String) throws -> Void = { _ in }
+    /// Tests only: a SQLite failure with this result code from the first read of the file's state when it
+    /// opens, as a locked iPhone's protected file gives (`AssistantStoreLockedTests`).
+    private var stateReadFailure: Int32?
     /// Tests only: write the open transaction's pages into the file before the commit step, so a kill
     /// there leaves a hot journal.
     private var spillsBeforeCommit = false
@@ -71,6 +75,7 @@ public actor AssistantStore: AskHistoryStore {
     func setCheckpoint(_ checkpoint: @escaping @Sendable (String) throws -> Void) { self.checkpoint = checkpoint }
     func setSpillsBeforeCommit(_ spills: Bool) { spillsBeforeCommit = spills }
     func setFailsRollback(_ fails: Bool) { failsRollback = fails }
+    func setStateReadFailure(_ code: Int32?) { stateReadFailure = code }
     /// Tests only: closes the connection, as a relaunch would.
     func close() { database = nil }
     /// Tests only: runs SQL on the open file.
@@ -308,7 +313,9 @@ public actor AssistantStore: AskHistoryStore {
 
     /// Runs `body` in one write transaction, then the commit step. Any failure rolls it back, so the file
     /// keeps exactly what it held before.
-    private func transaction(_ db: StoreDatabase, step: String, _ body: () throws -> Void) throws {
+    /// `stillCurrent` is asked last, right before `COMMIT`, with the write lock held: no rolls the write back
+    /// and throws `TodoPrivacyChanged` (the privacy epoch moved, as for conversation cards).
+    func transaction(_ db: StoreDatabase, step: String, stillCurrent: () -> Bool = { true }, _ body: () throws -> Void) throws {
         do {
             try db.execute("BEGIN IMMEDIATE")
         } catch {
@@ -318,6 +325,7 @@ public actor AssistantStore: AskHistoryStore {
             try body()
             if spillsBeforeCommit { try db.flushCache() }
             try checkpoint(step)
+            guard stillCurrent() else { throw TodoPrivacyChanged() }
             try db.execute("COMMIT")
         } catch {
             rollBack(db)
@@ -326,7 +334,7 @@ public actor AssistantStore: AskHistoryStore {
     }
 
     /// Reads in one read transaction, so a write from another connection can't come between its reads.
-    private func read(_ db: StoreDatabase, _ body: () throws -> Void) throws {
+    func read(_ db: StoreDatabase, _ body: () throws -> Void) throws {
         do {
             try db.execute("BEGIN")
         } catch {
@@ -349,7 +357,7 @@ public actor AssistantStore: AskHistoryStore {
         if !rolledBack || !db.isAutocommit { database = nil }
     }
 
-    private func exists(_ db: StoreDatabase, _ sql: String, _ arguments: [StoreValue]) throws -> Bool {
+    func exists(_ db: StoreDatabase, _ sql: String, _ arguments: [StoreValue]) throws -> Bool {
         var found = false
         try db.query(sql, arguments) { _ in found = true }
         return found
@@ -366,9 +374,9 @@ public actor AssistantStore: AskHistoryStore {
         return error
     }
 
-    private static var decoder: JSONDecoder { JSONDecoder() }
+    static var decoder: JSONDecoder { JSONDecoder() }
 
-    private static func json<T: Encodable>(_ value: T) throws -> String {
+    static func json<T: Encodable>(_ value: T) throws -> String {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
         return String(decoding: try encoder.encode(value), as: UTF8.self)
@@ -376,7 +384,7 @@ public actor AssistantStore: AskHistoryStore {
 
     // MARK: Opening
 
-    private func requireOpen() throws -> StoreDatabase {
+    func requireOpen() throws -> StoreDatabase {
         if let database { return database }
         do {
             return try openStore()
@@ -459,8 +467,13 @@ public actor AssistantStore: AskHistoryStore {
 
     enum FileState: Equatable { case current, empty, older(Int), unusable }
 
+    /// What the file is. Only a file SQLite reports as not a database or damaged (NOTADB, CORRUPT), or one
+    /// that reads as another version or fails `quick_check`, is unusable and set aside. Any other failure (a
+    /// locked iPhone's protected file: CANTOPEN, IOERR, AUTH, PERM; a lock held past the timeout) is thrown,
+    /// so the file is kept and the store reads as unavailable, to be tried again (`classify`).
     private func state(of db: StoreDatabase) throws -> FileState {
         do {
+            if let stateReadFailure { throw StoreSQLiteFailure(detail: "Injected state read failure.", code: stateReadFailure) }
             var version: Int64 = -1
             try db.query("PRAGMA user_version") { version = $0.integer(0) }
             var tables: Set<String> = []
@@ -474,9 +487,16 @@ public actor AssistantStore: AskHistoryStore {
             try db.query("PRAGMA quick_check") { if check.isEmpty { check = $0.text(0) } }
             guard check == "ok" else { return .unusable }
             return verdict
-        } catch let failure as StoreSQLiteFailure where failure.meansDamaged {
-            return .unusable
+        } catch let failure as StoreSQLiteFailure {
+            guard let verdict = Self.classify(failure) else { throw failure }
+            return verdict
         }
+    }
+
+    /// The file state a SQLite failure while reading it means: unusable only for a file that is not a database
+    /// or is damaged; nil (keep the file, report it unavailable) for anything else, as a locked iPhone gives.
+    static func classify(_ failure: StoreSQLiteFailure) -> FileState? {
+        failure.meansDamaged ? .unusable : nil
     }
 
     /// The names SQLite pairs with a database file.
@@ -485,7 +505,11 @@ public actor AssistantStore: AskHistoryStore {
 
     /// The tables each schema version must hold (review round 1 of PR #58, B4: checked for the file's own
     /// version, so a later version's new table is never required of an older file).
-    static let requiredTables: [Int: Set<String>] = [1: ["chats", "messages", "citations", "stars"]]
+    static let requiredTables: [Int: Set<String>] = [
+        1: version1Tables,
+        2: version1Tables.union(["todo_lists", "todos", "todo_sources", "todo_chunks", "todo_days"]),
+    ]
+    static let version1Tables: Set<String> = ["chats", "messages", "citations", "stars"]
 
     /// What a file with this `user_version` and these tables is, before its contents are checked: empty,
     /// a version this build reads with every table that version has, or unusable.
@@ -594,6 +618,9 @@ public actor AssistantStore: AskHistoryStore {
                     """)
                 try db.execute("PRAGMA user_version = 1")
             }
+        }
+        if version < 2 {
+            try transaction(db, step: "assistant.migrate.2.commit") { try Self.createTodoTables(db, checkpoint: checkpoint) }
         }
     }
 }

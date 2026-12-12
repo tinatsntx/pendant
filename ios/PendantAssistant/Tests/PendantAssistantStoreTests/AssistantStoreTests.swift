@@ -36,24 +36,44 @@ func storeCitation(_ number: Int, _ recording: String, quote: String) -> AskCita
 let storeDestination = AskDestination(locality: .onDevice, model: ModelRef(provider: "apple", model: "system"),
                                       modelName: "Apple on-device model")
 
-/// Everything the store shows: its chats newest first, every turn with its answer, every star.
+/// Everything the store shows: its chats newest first, every turn with its answer, every star, and from
+/// version 2 every to-do list, to-do, pulled chunk and pulled day.
 struct StoreSnapshot: Equatable, CustomStringConvertible {
     var chats: [AskChat]
     var turns: [AskTurn]
     var stars: [StarredPassage]
+    var lists: [TodoList] = [StoreSnapshot.keepersList]
+    var todos: [Todo] = []
+    var chunks: [String: [String: String]] = [:]
+    var days: [TodoDayRecord] = []
 
+    /// Keeper's own list, which every opened store has.
+    static let keepersList = TodoList(id: TodoList.defaultID, name: TodoList.defaultName, position: 0,
+                                      created: Date(timeIntervalSinceReferenceDate: 0))
+    /// A store with nothing written: only Keeper's own list.
     static let empty = StoreSnapshot(chats: [], turns: [], stars: [])
 
     var description: String {
-        "chats \(chats.map(\.id)), turns \(turns.map { "\($0.id):\($0.answer?.text ?? "-")" }), stars \(stars.map(\.recordingID))"
+        "chats \(chats.map(\.id)), turns \(turns.map { "\($0.id):\($0.answer?.text ?? "-")" }), stars \(stars.map(\.recordingID)), "
+            + "lists \(lists.map(\.name)), todos \(todos.map { "\($0.id):\($0.state.rawValue):\($0.text)" }), chunks \(chunks), "
+            + "days \(days.map(\.day))"
     }
 }
+
+/// Days whose pulled chunks a snapshot reads.
+let snapshotDays = ["2026-12-01", "2026-12-02", "2026-12-03"]
 
 func snapshot(of store: AssistantStore) async throws -> StoreSnapshot {
     let chats = try await store.chats()
     var turns: [AskTurn] = []
     for chat in chats { turns += try await store.turns(inChat: chat.id) }
-    return StoreSnapshot(chats: chats, turns: turns, stars: try await store.stars())
+    var chunks: [String: [String: String]] = [:]
+    for day in snapshotDays {
+        let found = try await store.todoChunks(onDay: day)
+        if !found.isEmpty { chunks[day] = found }
+    }
+    return StoreSnapshot(chats: chats, turns: turns, stars: try await store.stars(), lists: try await store.todoLists(),
+                         todos: try await store.todos(), chunks: chunks, days: try await store.todoDays())
 }
 
 /// A relaunch: a new store over the same folder.
@@ -104,7 +124,7 @@ enum StoreSeed {
 
 // MARK: Schema
 
-@Test func aNewStoreIsCreatedAtVersionOneWithItsTables() async throws {
+@Test func aNewStoreIsCreatedAtTheCurrentVersionWithItsTables() async throws {
     let support = try storeTemporaryDirectory().appending(path: "support", directoryHint: .isDirectory)
     let store = AssistantStore(support: support)
     #expect(try await store.chats().isEmpty)
@@ -113,10 +133,11 @@ enum StoreSeed {
     let db = try StoreDatabase(url: storeFile(support), create: false)
     var version: Int64 = -1
     try db.query("PRAGMA user_version") { version = $0.integer(0) }
-    #expect(version == Int64(AssistantStore.schemaVersion) && version == 1)
+    #expect(version == Int64(AssistantStore.schemaVersion))
     var tables: Set<String> = []
     try db.query("SELECT name FROM sqlite_master WHERE type = 'table'") { tables.insert($0.text(0)) }
-    #expect(tables == ["chats", "messages", "citations", "stars"])
+    #expect(tables == AssistantStore.requiredTables[AssistantStore.schemaVersion])
+    #expect(AssistantStore.requiredTables[1] == ["chats", "messages", "citations", "stars"])
     var journal = ""
     try db.query("PRAGMA journal_mode") { journal = $0.text(0) }
     #expect(journal == "delete", "a rollback journal, so a kill mid-write is rolled back")
@@ -262,7 +283,7 @@ enum StoreSeed {
     let support = try storeTemporaryDirectory()
     let store = AssistantStore(support: support, now: { storeDate(0) })
     try await StoreSeed.fill(store)
-    try await store.executeForTests("PRAGMA user_version = 2")
+    try await store.executeForTests("PRAGMA user_version = \(AssistantStore.schemaVersion + 1)")
     await store.close()
     let newer = try Data(contentsOf: storeFile(support))
 
@@ -274,7 +295,7 @@ enum StoreSeed {
     let db = try StoreDatabase(url: aside, create: false)
     var version: Int64 = 0
     try db.query("PRAGMA user_version") { version = $0.integer(0) }
-    #expect(version == 2)
+    #expect(version == Int64(AssistantStore.schemaVersion + 1))
 }
 
 @Test func anEmptyFileStartsANewStore() async throws {
@@ -431,7 +452,7 @@ final class FailOnce: @unchecked Sendable {
 
 /// B4 (review round 1 of PR #58): a file's tables are checked against its own schema version, so a later
 /// version's new table is never required of an older file, and a version's own tables always are.
-@Test func requiredTablesFollowTheFilesOwnVersion() {
+@Test func requiredTablesFollowTheFilesOwnVersion() throws {
     let first: Set<String> = ["chats", "messages", "citations", "stars"]
     let second = first.union(["folders"])
     let required = [1: first, 2: second]
@@ -442,8 +463,11 @@ final class FailOnce: @unchecked Sendable {
     #expect(AssistantStore.verdict(version: 3, tables: second, required: required, newest: 2) == .unusable)
     #expect(AssistantStore.verdict(version: 0, tables: [], required: required, newest: 2) == .empty)
     #expect(AssistantStore.verdict(version: 0, tables: first, required: required, newest: 2) == .unusable)
-    // This build's table list covers every version it can write.
-    #expect(AssistantStore.verdict(version: Int64(AssistantStore.schemaVersion), tables: first) == .current)
+    // This build's table list covers every version it can write, and an older version's file is upgraded.
+    let current = try #require(AssistantStore.requiredTables[AssistantStore.schemaVersion])
+    #expect(AssistantStore.verdict(version: Int64(AssistantStore.schemaVersion), tables: current) == .current)
+    #expect(AssistantStore.verdict(version: 1, tables: first) == .older(1))
+    #expect(AssistantStore.verdict(version: Int64(AssistantStore.schemaVersion), tables: first) == .unusable)
     #expect(AssistantStore.requiredTables.keys.sorted() == Array(1...AssistantStore.schemaVersion))
 }
 

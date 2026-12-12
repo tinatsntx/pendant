@@ -157,7 +157,9 @@ Owner checks (synthetic audio only, never a real conversation):
 5. After syncing a spoken recording, check **Archive → Automatic transcription**, connect the iPhone to power, and leave Keeper using the Home gesture. At a later check, look for a new **Last run** time and a smaller queue. If an engine is unavailable, follow the speech-model or permission steps under **First iPhone check** and check again after a charging opportunity.
 6. In **Today**, open the recording’s day, read the summary, tap a recognizable passage, and press **Play**. Verify that playback starts at the words you selected. Open **Recordings → Search** and check the same passage there.
 
-7. Conversation cards (written now, shown on Today in a later release): after a charging run that transcribed a spoken day, nothing changes on screen yet. Check that daily notes, passage playback and search still work as in step 6.
+7. Conversation cards on Today: after a charging run that transcribed a spoken day, open that day in **Today** and check that its conversation cards show above the daily note, and that tapping a card plays from its first passage. Check that daily notes, passage playback and search still work as in step 6.
+
+8. To-dos (pulled now, shown in the Reminders tab in a later release): after a charging run, nothing changes on screen yet. Check that Today, Ask and search still work as before.
 
 ## If sync stops midway
 

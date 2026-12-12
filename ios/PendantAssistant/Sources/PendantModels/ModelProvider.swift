@@ -24,6 +24,9 @@ public struct Feature: RawRepresentable, Hashable, Codable, Sendable, CustomStri
     public static let ask = Feature("ask")
     public static let suggestions = Feature("suggestions")
     public static let translate = Feature("translate")
+    /// To-dos pulled from recordings on charge (parity plan Phase 4a-1). On device only, in the background:
+    /// Keeper routes it as Private material with an on-device-only policy (`OnDeviceTodoModel`).
+    public static let reminders = Feature("reminders")
 }
 
 /// Where text goes when a model runs. Ordered by distance from the phone.

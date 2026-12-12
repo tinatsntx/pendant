@@ -86,7 +86,24 @@ final class KeeperAutomation {
         var transcription: (any Error)?
         do { try await coordinator.runCharging(deadline: deadline, expiration: expiration) } catch { transcription = error }
         await writeConversationCards(engine: engine, deadline: deadline, afterTranscription: transcription)
+        await pullTodos(engine: engine, deadline: deadline, afterTranscription: transcription)
         if let transcription { throw transcription }
+    }
+
+    /// Phase 4a-1: the to-dos, pulled after the conversation cards within the same deadline, never during a sync
+    /// batch, with their own retry count and lock (`KeeperTodos.chargeStep`, `TodoChargeRun`). They ask for another
+    /// run through the same charging request as the cards, with no earliest start of their own. When the archive
+    /// can't be opened, the path above has already asked for one.
+    private func pullTodos(engine: SyncEngine, deadline: Date, afterTranscription transcription: (any Error)?) async {
+        guard let media else { return }
+        let store: TranscriptStore
+        do { store = try media.openTranscriptStore() }
+        catch {
+            NSLog("Keeper could not open transcripts for to-dos: %@", error.localizedDescription)
+            return
+        }
+        await KeeperTodos.chargeStep(engine: engine, store: store, deadline: deadline, afterTranscription: transcription,
+                                     requestCharging: { try self.requestCharging(nil) })
     }
 
     private static let cardRetriesKey = "keeper.conversation-cards.retries.v1"

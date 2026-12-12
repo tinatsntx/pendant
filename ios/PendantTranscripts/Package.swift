@@ -26,9 +26,13 @@ let package = Package(
         .target(name: "PendantTranscriptsUI", dependencies: ["PendantTranscripts", "PendantTodayListing", "PendantConversations"],
                 swiftSettings: speechAssetSettings),
         // Phase 2a conversation cards: segmentation, the rebuildable Assistant Cache store and the charge run.
-        // It reads TranscriptStore's read API only and writes nothing but Assistant Cache.
+        // It reads TranscriptStore's read API only and writes nothing but Assistant Cache. Phase 4a-1 adds the
+        // to-dos' charge step (Todo*.swift), which also writes to-dos through PendantAssistant's `TodoStore`
+        // protocol; only those files import PendantAssistant, and none imports its store module
+        // (ConversationSourceTests).
         .target(name: "PendantConversations", dependencies: [
             "PendantTranscripts", .product(name: "PendantModels", package: "PendantAssistant"),
+            .product(name: "PendantAssistant", package: "PendantAssistant"),
         ]),
         .testTarget(name: "PendantTranscriptsTests", dependencies: [
             "PendantTranscripts", "PendantTranscriptsUI", "PendantConversations", "PendantTodayListing",

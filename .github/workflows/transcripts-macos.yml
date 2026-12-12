@@ -3,7 +3,8 @@ name: PendantTranscripts
 # transcription queue and daily notes, including the full-disk and kill fault harness (issue #37), and the
 # Phase 2a conversation cards with their Assistant Cache store and its own fault adapter. It also runs the
 # Phase 3b-1 Ask history store (PendantAssistantStore, Assistant Library/assistant.sqlite3), which needs SQLite3
-# from the Apple SDK, with its own fault harness, and Ask end to end over a real transcript store.
+# from the Apple SDK, with its own fault harness, and Ask end to end over a real transcript store. Phase 4a-1 adds
+# the to-dos: their store (schema version 2) in the same harness, and their charging step end to end.
 # The package needs Apple frameworks (CryptoKit, Speech), so the Linux job can't run it, and the Keeper IPA
 # job only archives the app. Synthetic data only.
 on:

@@ -18,6 +18,8 @@ import Testing
     // choice in AI settings. Suggestions stay on device.
     #expect(catalog.route(for: .ask) == [ref("apple/system")])
     #expect(catalog.route(for: .suggestions) == [ref("apple/system")])
+    // Phase 4a-1: to-dos are routed to Apple's on-device model only.
+    #expect(catalog.route(for: .reminders) == [ref("apple/system")])
     // $10 a month per provider.
     #expect(catalog.monthlyBudgetUSD == 10)
     #expect(catalog.budget(for: try #require(catalog.provider("anthropic"))) == 10)
