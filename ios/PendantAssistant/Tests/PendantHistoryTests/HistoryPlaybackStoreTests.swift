@@ -83,6 +83,29 @@ private func time(_ text: String) throws -> Date {
         #expect(try repaired.read(at: 0, maximum: 1 << 20) == fakeOgg("one"))
     }
 
+    @Test func audioDaysRequireAListedClip() async throws {
+        let rig = PlaybackStoreRig()
+        let export = try standardExport(in: rig.temp)
+        try export.savedWindow("2026-10-05", startMs: milliseconds("2026-10-05T23:00:00-05:00"),
+                               endMs: milliseconds("2026-10-06T01:00:00-05:00"), file: "2300-0100.ogg", audio: fakeOgg("late"))
+        _ = try await rig.store.importFolder(at: export.root)
+        let day = try #require(HistoryTime.interval(ofDay: "2026-10-05", in: chicago))
+        let clips = try await rig.store.clips(overlapping: day)
+        let clip = try #require(clips.first)
+        let before = try await rig.store.audioDayNames(timeZone: chicago)
+        #expect(before == ["2026-10-01", "2026-10-05", "2026-10-06"])
+        try Data([0]).write(to: clip.fileURL)
+        #expect(try await rig.store.clips(overlapping: day).isEmpty)
+        let damaged = try await rig.store.audioDayNames(timeZone: chicago)
+        #expect(damaged == ["2026-10-01"])
+        try FileManager.default.removeItem(at: clip.fileURL)
+        let missing = try await rig.store.audioDayNames(timeZone: chicago)
+        #expect(missing == ["2026-10-01"])
+        _ = try await rig.store.importFolder(at: export.root)
+        let repaired = try await rig.store.audioDayNames(timeZone: chicago)
+        #expect(repaired == before)
+    }
+
     @Test func audioOnlyDaysAndWindowsAcrossMidnightAreListed() async throws {
         let rig = PlaybackStoreRig()
         let export = try standardExport(in: rig.temp)

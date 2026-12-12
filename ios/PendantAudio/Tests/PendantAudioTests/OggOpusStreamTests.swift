@@ -55,6 +55,15 @@ final class OggOpusStreamTests: XCTestCase {
         assertRefuses(fixture.build([stubPacket(0), stubPacket(1)]).data, .damaged)
     }
 
+    func testCompatibleMinorVersionsIncludeZero() throws {
+        for version in [UInt8(0), 1, 15] {
+            var fixture = OggFixture()
+            fixture.version = version
+            let source = MemorySource(fixture.build([stubPacket(0)]).data)
+            XCTAssertEqual(try OggOpusStream.scan(source).packetCount, 1)
+        }
+    }
+
     func testPacketLengthsComeFromEachTOC() throws {
         // RFC 6716 §3.1: 10, 20, 40 and 60 ms SILK, 2.5 ms CELT, a code 1 pair, a code 2 pair and a code 3 triple.
         let packets = [
@@ -311,18 +320,31 @@ final class OggOpusStreamTests: XCTestCase {
     }
 
     func testTenMillisecondPacketsKeepTheirDuration() throws {
-        let packets = try encodedTone(seconds: 2, packetFrames: 480)
-        XCTAssertEqual(packets.count, 200)
-        XCTAssertTrue(packets.allSatisfy { $0.samples == 480 })
+        try checkTone(packetFrames: 480)
+    }
+
+    func testSixtyMillisecondPacketsKeepTheirDuration() throws {
+        try checkTone(packetFrames: 2_880)
+    }
+
+    private func checkTone(packetFrames: Int) throws {
+        let packets = try encodedTone(seconds: 3, packetFrames: packetFrames)
+        XCTAssertEqual(packets.count, 144_000 / packetFrames)
+        XCTAssertTrue(packets.allSatisfy { $0.samples == packetFrames })
         let source = MemorySource(OggFixture().build(packets).data)
         let info = try OggOpusStream.scan(source)
         let reader = try OggOpusPCMReader(source: source, info: info, from: 0)
         let decoded = try decodeAll(reader)
         XCTAssertEqual(reader.concealedPackets, 0)
-        XCTAssertEqual(Double(decoded.samples.count), 96_000.0 - 312, accuracy: 480)
+        XCTAssertEqual(Double(decoded.samples.count), 144_000.0 - 312, accuracy: Double(packetFrames))
         let steady = decoded.samples.dropFirst(24_000).prefix(24_000)
         guard steady.count == 24_000 else { return XCTFail("Too little audio to measure the tone") }
         XCTAssertEqual(strongestFrequency(steady, sampleRate: 48_000), 440, accuracy: 4)
+        let resumed = try OggOpusPCMReader(source: source, info: info, from: 1.5)
+        let tail = try decodeAll(resumed)
+        XCTAssertEqual(resumed.concealedPackets, 0)
+        XCTAssertEqual(tail.starts.first, 1.5)
+        XCTAssertEqual(Double(tail.samples.count), 72_000.0 - 312, accuracy: Double(packetFrames))
     }
 
     func testStereoOutputGainAppliesToBothChannels() throws {
