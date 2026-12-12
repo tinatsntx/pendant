@@ -276,11 +276,13 @@ public enum RecapExtraction {
     public static func extractive(_ passages: [TodoPassage], isAction: (String) -> Bool) -> [RecapItem] {
         var items: [RecapItem] = []
         var counts: [String: Int] = [:]
+        var recordingsByWord: [String: Set<String>] = [:]
         var firstSaid: [String: (passage: Int, sentence: String)] = [:]
         for (index, passage) in passages.enumerated() {
             for sentence in TodoExtraction.sentences(in: passage.text) {
                 for word in Set(QueryTerms.searchWords(sentence)) where word.count >= 4 && !word.allSatisfy(\.isNumber) {
                     counts[word, default: 0] += 1
+                    recordingsByWord[word, default: []].insert(passage.recordingID)
                     if firstSaid[word] == nil { firstSaid[word] = (index, sentence) }
                 }
                 guard let part = section(of: sentence, isAction: isAction) else { continue }
@@ -304,7 +306,9 @@ public enum RecapExtraction {
                 }
             }
             if !sources.isEmpty {
-                items.insert(RecapItem(section: .summary, text: RecapWording.topics(topics), sources: sources), at: 0)
+                var summary = RecapItem(section: .summary, text: RecapWording.topics(topics), sources: sources)
+                for word in topics { summary.inputRecordings.formUnion(recordingsByWord[word] ?? []) }
+                items.insert(summary, at: 0)
             }
         }
         return items
@@ -321,6 +325,7 @@ public enum RecapExtraction {
                 let item = group[position]
                 let key = QueryTerms.words(item.text).joined(separator: " ")
                 if let index = keys.firstIndex(of: key) {
+                    kept[index].inputRecordings.formUnion(item.inputRecordings)
                     for source in item.sources where !kept[index].sources.contains(where: {
                         $0.recordingID == source.recordingID && $0.ordinal == source.ordinal
                     }) {

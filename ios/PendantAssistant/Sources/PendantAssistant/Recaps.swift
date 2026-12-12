@@ -255,6 +255,9 @@ public struct RecapItem: Codable, Sendable, Equatable {
     public var text: String
     /// Never empty: an item no passage backs is never kept.
     public var sources: [TodoSource]
+    /// A summary can draw on more recordings than it quotes. Keep these IDs for privacy checks and removal.
+    var inputRecordings: Set<String> = []
+    var recordings: Set<String> { inputRecordings.union(sources.map(\.recordingID)) }
 
     public init(section: RecapSection, text: String, sources: [TodoSource]) {
         self.section = section
@@ -317,17 +320,17 @@ public struct RecapBody: Codable, Sendable, Equatable {
     /// Every recording the body draws on.
     public var recordings: Set<String> {
         var ids = Set(answerSources)
-        for item in items { ids.formUnion(item.sources.map(\.recordingID)) }
+        for item in items { ids.formUnion(item.recordings) }
         ids.formUnion(citations.map(\.source.recordingID))
         ids.formUnion(offered.map(\.recordingID))
         return ids
     }
 
-    /// The body without anything drawn from `marked`: items citing one go, an answer any of whose recordings is
+    /// The body without anything drawn from `marked`: items using one go, an answer any of whose recordings is
     /// one goes with its citations, and offered passages from one go. Marked `privateRemoved` when anything went.
     public func removing(_ marked: Set<String>) -> RecapBody {
         var body = self
-        body.items = items.filter { item in !item.sources.contains { marked.contains($0.recordingID) } }
+        body.items = items.filter { $0.recordings.isDisjoint(with: marked) }
         if !Set(answerSources).union(citations.map(\.source.recordingID)).isDisjoint(with: marked) {
             body.answer = nil
             body.citations = []

@@ -165,9 +165,13 @@ public struct RecapBook: Sendable {
         let cantJudge = await marks.unavailable()
         var heldBack = false
         var items: [RecapItemListing] = []
-        for item in entry.body.items {
+        let inputs = entry.body.items.enumerated().map { SourcedItem(sources: $0.element.recordings, value: $0.offset) }
+        let permitted = await SourceCheck.filter(inputs, marks: marks)
+        let visible = Set(permitted.allowed.map(\.value))
+        for (indexInEntry, item) in entry.body.items.enumerated() {
             let sources = await TodoBook.listings(item.sources, index: index, marks: marks)
-            let allowed = cantJudge == nil && !item.sources.isEmpty && sources.allSatisfy { $0.content != .timeOnly }
+            let allowed = cantJudge == nil && visible.contains(indexInEntry) && !item.sources.isEmpty
+                && sources.allSatisfy { $0.content != .timeOnly }
             if !allowed { heldBack = true }
             items.append(RecapItemListing(section: item.section, text: allowed ? item.text : nil, sources: sources))
         }

@@ -203,6 +203,32 @@ func recapStore(_ support: URL) async throws -> AssistantStore {
     #expect(!all.contains { $0.body.recordings.contains(RecapSeed.recording1) })
 }
 
+@Test func anUnquotedTopicSourceIsIndexedAndPurgedAfterReopen() async throws {
+    let support = try storeTemporaryDirectory()
+    let store = try await recapStore(support)
+    let extra = "dev:1:e1:30:0"
+    let passages = [RecapSeed.recording1, extra].map { recording in
+        TodoPassage(recordingID: recording, ordinal: 0, startOffset: 0, endOffset: 3, date: storeDate(10),
+                    text: "Lantern festival.", hash: "hash", recordingRevision: nil, sourceVersion: "v1")
+    }
+    let items = RecapExtraction.extractive(passages, isAction: { _ in false })
+    let summary = try #require(items.first { $0.section == .summary })
+    #expect(summary.sources.map(\.recordingID) == [RecapSeed.recording1])
+    var entry = RecapSeed.recapEntry
+    let kept = RecapSeed.recapBody.items[1]
+    entry.body = RecapBody(items: [summary, kept])
+    try await store.storeRecapEntry(entry, stillCurrent: { true })
+    await store.close()
+
+    let reopened = AssistantStore(support: support, now: { storeDate(20) })
+    #expect(try await reopened.recapEntryRecordings().contains(extra))
+    #expect(try await reopened.removeRecapText(marked: [extra]) == 1)
+    let purged = try #require(try await reopened.recapEntry(entry.id))
+    #expect(purged.body.items == [kept])
+    #expect(purged.body.notices == [.privateRemoved])
+    #expect(try await reopened.recapEntryRecordings().contains(extra) == false)
+}
+
 @Test func announcingClearsOnlyTheNamedEntries() async throws {
     let store = try await recapStore(storeTemporaryDirectory())
     try await store.storeRecapEntry({ var entry = RecapSeed.nextRecap; entry.notifyPending = true; return entry }(), stillCurrent: { true })
