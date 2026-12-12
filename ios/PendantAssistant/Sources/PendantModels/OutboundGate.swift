@@ -210,8 +210,9 @@ public struct OutboundGate: Sendable {
             case .unknown:
                 privacy = .privateMaterial
             case .recordings(let ids):
-                // Derived text with no known source counts as Private.
-                if ids.isEmpty {
+                // Derived text with no known source counts as Private. Imported Limitless history never
+                // leaves the phone, alone or mixed with recordings, whatever the marks say (phase 6a).
+                if ids.isEmpty || ImportedHistorySource.containsImported(ids) {
                     privacy = .privateMaterial
                 } else {
                     privacy = await marks.privateRecordings(among: ids).isEmpty ? nil : .privateMaterial

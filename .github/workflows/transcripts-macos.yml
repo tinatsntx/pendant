@@ -4,7 +4,8 @@ name: PendantTranscripts
 # Phase 2a conversation cards with their Assistant Cache store and its own fault adapter. It also runs the
 # Phase 3b-1 Ask history store (PendantAssistantStore, Assistant Library/assistant.sqlite3), which needs SQLite3
 # from the Apple SDK, with its own fault harness, and Ask end to end over a real transcript store. Phase 4a-1 adds
-# the to-dos: their store (schema version 2) in the same harness, and their charging step end to end.
+# the to-dos: their store (schema version 2) in the same harness, and their charging step end to end. Phase 6a-1
+# adds the imported Limitless history (PendantHistory), whose store also needs SQLite3.
 # The package needs Apple frameworks (CryptoKit, Speech), so the Linux job can't run it, and the Keeper IPA
 # job only archives the app. Synthetic data only.
 on:
@@ -14,6 +15,7 @@ on:
     paths: ['ios/PendantTranscripts/**', 'ios/PendantAssistant/Package.swift', 'ios/PendantAssistant/Sources/PendantModels/**',
             'ios/PendantAssistant/Sources/PendantModelsTesting/**', 'ios/PendantAssistant/Sources/PendantAssistant/**',
             'ios/PendantAssistant/Sources/PendantAssistantStore/**', 'ios/PendantAssistant/Tests/PendantAssistantStoreTests/**',
+            'ios/PendantAssistant/Sources/PendantHistory/**', 'ios/PendantAssistant/Tests/PendantHistoryTests/**',
             '.github/workflows/transcripts-macos.yml']
   workflow_dispatch:
 
@@ -79,6 +81,10 @@ jobs:
       # The Ask history store builds on Apple platforms only, so the Linux job compiles it empty.
       - name: Test the Ask history store (synthetic data only)
         run: swift test --package-path ../PendantAssistant --filter PendantAssistantStoreTests
+
+      # The imported Limitless history (phase 6a-1): its store needs SQLite3 too.
+      - name: Test the imported Limitless history (synthetic data only)
+        run: swift test --package-path ../PendantAssistant --filter PendantHistoryTests
 
       - name: Detach the small volumes
         if: always()
