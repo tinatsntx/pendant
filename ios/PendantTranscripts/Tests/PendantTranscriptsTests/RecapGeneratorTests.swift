@@ -569,3 +569,66 @@ final class RecapOutcomeBox: @unchecked Sendable {
     #expect(prompt.body.citations.first?.source.recordingID == todoHome)
     #expect(entries.allSatisfy { $0.occurrence == cardsDay2 && $0.coveredDay == cardsDay1 })
 }
+
+@Test func recapAndPromptUseThePhonesDayAcrossStorageDates() async throws {
+    let cards = try makeCardsWorld(timeZone: .gmt)
+    defer { try? FileManager.default.removeItem(at: cards.root) }
+    // Los Angeles falls back on November 1. Its 25-hour day runs from 07:00Z to 08:00Z the next day.
+    let first = "2026-11-01", second = "2026-11-02"
+    let world = RecapWorld(cards: cards, recaps: AssistantStore(support: cards.support),
+                           clock: RecapClock(recapAt(first, "20:00:00")))
+    try await world.book().addRecap()
+    try await world.book().addPrompt(title: "Evening", prompt: "Who do I need to call?", hour: 20, minute: 0, coverage: .sameDay)
+    for (page, day, time, name) in [
+        (10, first, "06:59:00", "yesterday"), (20, first, "07:00:00", "morning"),
+        (30, second, "01:00:00", "afternoon"), (40, second, "04:00:00", "cutoff"),
+        (50, second, "07:30:00", "evening"), (60, second, "08:00:00", "tomorrow"),
+        (80, second, "02:00:00", "secret")
+    ] {
+        try await world.store.save(cardsTranscript(cardsID(page), start: recapAt(day, time), [
+            (0, 20, "I need to call the \(name) team.")
+        ]))
+    }
+    var phone = world.calendar
+    phone.timeZone = try #require(TimeZone(identifier: "America/Los_Angeles"))
+    let model = RecapTestModel()
+    let now = recapAt(second, "15:05:00")
+    let generator = RecapGenerator(store: world.store, recaps: world.recaps, marks: TestMarks([cardsID(80)]),
+                                   model: model, calendar: phone, background: true, activity: ConversationActivity(),
+                                   isSyncBatchRunning: { false }, now: { now })
+    let result = try await generator.run(until: .distantFuture, trigger: .wake)
+    #expect(result.outcome == .finished)
+    let entries = try await world.recaps.recapEntries()
+    #expect(entries.count == 2)
+    let recap = try #require(entries.first { $0.kind == .recap })
+    let prompt = try #require(entries.first { $0.kind == .prompt })
+    #expect(recap.body.recordings == Set([20, 30, 40, 50].map(cardsID)))
+    #expect(Set(prompt.body.answerSources) == Set([cardsID(20), cardsID(30)]))
+    #expect(model.sentText.contains("2026-11-01 17:00"))
+    #expect(!model.sentRecordings.contains(cardsID(80)))
+    #expect(!model.sentText.contains("secret"))
+}
+
+@Test func aZoneChangeRefreshesPromptTimesEvenWithTheSamePassages() async throws {
+    let world = try await makeRecapWorld(prompts: [], recap: false, saved: recapAt(cardsDay1, "15:00:00"))
+    defer { try? FileManager.default.removeItem(at: world.cards.root) }
+    try await world.book().addPrompt(title: "Evening", prompt: "Who do I need to call?", hour: 20, minute: 0, coverage: .sameDay)
+    let marks = TestMarks([todoSecret])
+    let now = recapAt(cardsDay2, "04:05:00")
+    world.clock.set(now)
+    let original = world.generator(model: RecapTestModel(), marks: marks)
+    let wake = try await original.run(until: .distantFuture, trigger: .wake)
+    let first = try #require(wake.ready.first)
+    var phone = world.calendar
+    phone.timeZone = try #require(TimeZone(identifier: "America/Los_Angeles"))
+    let model = RecapTestModel()
+    let moved = RecapGenerator(store: world.store, recaps: world.recaps, marks: marks, model: model,
+                               calendar: phone, background: false, activity: ConversationActivity(),
+                               isSyncBatchRunning: { false }, now: { now })
+    #expect(try await moved.needsWork())
+    let refreshed = try await moved.run(until: .distantFuture, trigger: .open)
+    #expect(refreshed.ready.map(\.entryID) == [first.entryID])
+    #expect(model.sentText.contains("2026-12-01 01:01"))
+    let pending = try await moved.needsWork()
+    #expect(!pending)
+}
