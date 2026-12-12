@@ -19,7 +19,9 @@ import PendantModels
 // - `todo_days`: per day pulled whole, the fingerprint of its allowed passages and the writer.
 
 extension AssistantStore: TodoStore {
-    static func createTodoTables(_ db: StoreDatabase) throws {
+    /// Creates version 2's tables. `checkpoint` runs between them (the fault harness's step
+    /// `assistant.migrate.2.tables`), so a fault in the middle of the upgrade is tested as well as one at its commit.
+    static func createTodoTables(_ db: StoreDatabase, checkpoint: (String) throws -> Void = { _ in }) throws {
         try db.execute("""
             CREATE TABLE todo_lists (
                 id TEXT PRIMARY KEY NOT NULL,
@@ -31,6 +33,7 @@ extension AssistantStore: TodoStore {
         // Keeper's own list. Its time is fixed, so every upgrade writes the same row.
         try db.execute("INSERT INTO todo_lists (id, name, position, created) VALUES (?, ?, 0, 0)",
                        [.text(TodoList.defaultID), .text(TodoList.defaultName)])
+        try checkpoint("assistant.migrate.2.tables")
         try db.execute("""
             CREATE TABLE todos (
                 id TEXT PRIMARY KEY NOT NULL,
@@ -228,19 +231,23 @@ extension AssistantStore: TodoStore {
             }
             let this = ChunkRef(day: suggestions.day, chunk: suggestions.chunk)
             var leansOn: Set<ChunkRef> = []
-            var listed: Set<String> = []
+            // Earlier suggestions whose ID a candidate took: each at most once (Codex review, PR #62, r4893885483).
+            var reused: Set<String> = []
             for candidate in suggestions.candidates {
-                let same = others.filter { TodoDedupe.suppresses($0, candidate) }
-                guard same.isEmpty else {
-                    // Left out. When only undecided suggestions of other chunks list it, this chunk leans on theirs:
-                    // should one go with its chunk, this chunk is pulled again (`dropChunks`), so the item is listed
-                    // from here. The owner's decisions are for good.
-                    if same.allSatisfy(\.isUndecided) {
-                        leansOn.formUnion(same.compactMap { todo in todo.sourceFingerprint.map { ChunkRef(day: todo.day, chunk: $0) } })
+                if let dependencies = TodoDedupe.suppressionDependencies(for: candidate, among: others) {
+                    // A compound reminder may depend on a suggestion for only one of its actions.
+                    for todo in dependencies {
+                        if let chunk = todo.sourceFingerprint { leansOn.insert(ChunkRef(day: todo.day, chunk: chunk)) }
                     }
                     continue
                 }
-                let previous = earlier.first { $0.dedupeKey == candidate.dedupeKey }
+                // One the new answer repeats: the same key from the same passage, not yet taken. Two candidates with one
+                // key from two recordings each keep their own.
+                let previous = earlier.first { todo in
+                    !reused.contains(todo.id) && todo.dedupeKey == candidate.dedupeKey
+                        && todo.sources.contains { one in candidate.sources.contains { TodoDedupe.overlaps(one, $0) } }
+                }
+                if let previous { reused.insert(previous.id) }
                 let todo = Todo(id: previous?.id ?? makeID(), listID: previous?.listID ?? TodoList.defaultID, text: candidate.text,
                                 state: .suggested, due: candidate.due, origin: .extracted, day: suggestions.day,
                                 created: previous?.created ?? suggestions.made, updated: suggestions.made,
@@ -249,7 +256,6 @@ extension AssistantStore: TodoStore {
                                 quoteMarks: candidate.quoteMarks, sources: candidate.sources)
                 try insertTodo(todo, in: db)
                 others.append(todo)
-                listed.insert(candidate.dedupeKey)
                 added += 1
             }
             leansOn.remove(this)
@@ -258,7 +264,7 @@ extension AssistantStore: TodoStore {
                             .real(suggestions.made.timeIntervalSinceReferenceDate), .text(ChunkRef.encode(leansOn))])
             // A suggestion this chunk listed before and lists no more: every chunk leaning on this one is pulled
             // again, as when a chunk goes (C3).
-            if earlier.contains(where: { !listed.contains($0.dedupeKey ?? "") }) {
+            if earlier.contains(where: { !reused.contains($0.id) }) {
                 try dropChunks(leaningOn: this, in: db)
             }
         }
@@ -296,20 +302,27 @@ extension AssistantStore: TodoStore {
                 let recordings = Set(todo.sources.map(\.recordingID))
                 return everything || recordings.isEmpty || !recordings.isSubset(of: judged) || !recordings.isDisjoint(with: marked)
             }
-            for todo in gone {
-                try deleteTodoRow(todo.id, in: db)
-                // The day is pulled again from its allowed passages, without the Private ones.
-                try db.execute("DELETE FROM todo_chunks WHERE day = ? AND chunk = ?", [.text(todo.day), .optional(todo.sourceFingerprint)])
-                try db.execute("DELETE FROM todo_days WHERE day = ?", [.text(todo.day)])
-                // A chunk that leaned on this suggestion's chunk is pulled again too, as the item it left out may have
-                // been this one (C3). The chunk's other suggestions, from recordings still allowed, stay listed: a
-                // later run that finds their chunk gone drops them with every chunk leaning on them
-                // (`beginTodoDay`), so their items are listed again from where they are still said.
-                if let chunk = todo.sourceFingerprint {
-                    removed += try dropChunks(leaningOn: ChunkRef(day: todo.day, chunk: chunk), in: db).removed
-                }
+            // Read every dependency before removing any chunk record. A marked chunk may itself
+            // depend on another marked chunk, regardless of the order their suggestions sort in.
+            let roots = Set(gone.compactMap { todo in
+                todo.sourceFingerprint.map { ChunkRef(day: todo.day, chunk: $0) }
+            })
+            var dependents: Set<ChunkRef> = []
+            for root in roots {
+                let closure = try leaningClosure(of: [root], sparing: root, in: db)
+                dependents.formUnion(closure.subtracting([root]))
             }
-            removed += gone.count
+            // Delete direct matches first so the cascade counts only additional rows.
+            for todo in gone { try deleteTodoRow(todo.id, in: db) }
+            removed = gone.count
+            removed += try drop(dependents, in: db).removed
+            // Preserve allowed suggestions in independent roots until their day is pulled again.
+            for root in roots.subtracting(dependents) {
+                try db.execute("DELETE FROM todo_chunks WHERE day = ? AND chunk = ?", [.text(root.day), .text(root.chunk)])
+            }
+            for day in Set(gone.map(\.day)) {
+                try db.execute("DELETE FROM todo_days WHERE day = ?", [.text(day)])
+            }
         }
         return removed
     }

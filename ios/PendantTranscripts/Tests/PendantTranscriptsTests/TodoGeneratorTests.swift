@@ -1,6 +1,6 @@
 import Foundation
 import PendantAssistant
-import PendantAssistantStore
+@testable import PendantAssistantStore
 @testable import PendantConversations
 import PendantModels
 import PendantModelsTesting
@@ -606,6 +606,49 @@ func drawn(from id: String, _ list: [Todo]) -> [Todo] { list.filter { $0.sources
     #expect(!(try await world.todos.todos()).isEmpty)
 }
 
+/// Mac verify of 29f6614, item 2: the to-do step has no `isProtectedDataAvailable` check. A locked iPhone reaches it in
+/// one of two ways: marks that can't judge (above: `.privacyUnknown` before anything is read or written), or a store
+/// whose file can't be opened while locked, as here. That store reads as unavailable; the step writes nothing, sets
+/// nothing aside and records nothing but the retry count any step that stores nothing moves, and asks for another
+/// charging run within the limit. Unlocked, the next run goes on.
+@MainActor
+@Test func aLockedToDoStoreWritesNothingAndAsksForAnotherRun() async throws {
+    let world = try await makeTodoWorld()
+    defer { try? FileManager.default.removeItem(at: world.cards.root) }
+    #expect(try await world.generator().run(until: .distantFuture) == .finished)
+    let before = try await world.todos.todos()
+    // New words to pull, then the iPhone locks: the file is there but can't be opened (SQLITE_CANTOPEN, 14).
+    try await world.store.save(cardsTranscript(cardsID(91), start: cardsDate(cardsDay2, "18:00:00"), [
+        (0, 20, "I need to buy the synthetic light bulbs."),
+    ]))
+    await world.todos.close()
+    let bytes = try Data(contentsOf: world.todos.url)
+    await world.todos.setStateReadFailure(14)
+    let box = RetryBox(), requests = CallCount()
+    let progress = ConversationProgress()
+    let step = await TodoChargeRun.perform(afterTranscription: nil, deadline: .distantFuture, store: world.store, retries: box.retries,
+                                           todosOutOfDate: { true },
+                                           run: { _ in try await world.generator(progress: progress).run(until: .distantFuture) },
+                                           request: { requests.call() })
+    #expect(step == .rescheduled)
+    #expect(requests.value == 1 && box.value == 1)
+    #expect(progress.committed == 0)
+    // The same file, byte for byte, and nothing beside it.
+    #expect(try Data(contentsOf: world.todos.url) == bytes)
+    #expect(try FileManager.default.contentsOfDirectory(atPath: world.todos.url.deletingLastPathComponent().path)
+            == [AssistantStore.fileName])
+    // Unlocked: everything is there, and the next run pulls the new words and starts the count again.
+    await world.todos.setStateReadFailure(nil)
+    #expect(try await world.todos.todos() == before)
+    let unlocked = await TodoChargeRun.perform(afterTranscription: nil, deadline: .distantFuture, store: world.store,
+                                               retries: box.retries, todosOutOfDate: { true },
+                                               run: { progress in try await world.generator(progress: progress).run(until: .distantFuture) },
+                                               request: { requests.call() })
+    #expect(unlocked == .finished)
+    #expect(box.value == 0)
+    #expect(todoTexts(try await world.todos.todos()).contains("I need to buy the synthetic light bulbs"))
+}
+
 @Test func anotherRunUnderWayIsNotJoined() async throws {
     let world = try await makeTodoWorld()
     defer { try? FileManager.default.removeItem(at: world.cards.root) }
@@ -640,6 +683,142 @@ func drawn(from id: String, _ list: [Todo]) -> [Todo] { list.filter { $0.sources
     #expect(source.recordingID == id && source.ordinal == 1 && source.startOffset == 0 && source.endOffset == 12)
     let indexed = try #require(try await world.store.passages(ofRecording: id, ordinals: 1...1).passages.first)
     #expect(source.passageHash == indexed.hash)
+}
+
+// MARK: A chunk leaning on another day
+
+/// Codex review of 8c9cc02 (PR #62, P2): a recording that spans midnight says the same thing on both days. The
+/// newer day's chunk leaves it out as listed by the older day's suggestion, so it leans on the older day's chunk.
+/// When the older day is re-transcribed without it, the newer day has already passed as unchanged in that run; the
+/// older day's new start drops the newer day's chunk and record, and the run pulls the newer day again before it
+/// ends, so the thing to do is listed from where it is still said.
+@Test func aDayDroppedByAnOlderDayLaterInTheRunIsPulledAgainInThatRun() async throws {
+    let cards = try makeCardsWorld()
+    defer { try? FileManager.default.removeItem(at: cards.root) }
+    let id = cardsID(63)
+    let plumber = "I need to call the plumber tomorrow about the leak."
+    let start = cardsDate(cardsDay1, "23:59:00")
+    let world = TodoWorld(cards: cards, todos: AssistantStore(support: cards.support))
+    // Only the older day is transcribed yet: it lists the plumber.
+    try await cards.store.save(cardsTranscript(id, start: start, [(0, 20, plumber)]))
+    #expect(try await world.generator().run(until: .distantFuture) == .finished)
+    // The rest of the recording, after midnight, says it again: the newer day leans on the older day's suggestion.
+    try await cards.store.save(cardsTranscript(id, start: start, [(0, 20, plumber), (120, 140, plumber)]))
+    #expect(try await world.generator().run(until: .distantFuture) == .finished)
+    #expect(try await world.todos.todos().filter { $0.text.contains("plumber") }.map(\.day) == [cardsDay1])
+    #expect(Set(try await world.todos.todoDays().map(\.day)) == [cardsDay1, cardsDay2])
+    // The older day is re-transcribed without it; the newer day's passage is as it was.
+    try await cards.store.save(cardsTranscript(id, start: start, [(0, 20, "Good night."), (120, 140, plumber)]))
+    #expect(try await world.generator().run(until: .distantFuture) == .finished)
+    let todos = try await world.todos.todos()
+    let listed = try #require(todos.first { $0.text.contains("plumber") })
+    #expect(listed.day == cardsDay2)
+    #expect(listed.sources.first?.startOffset == 120)
+    #expect(Set(try await world.todos.todoDays().map(\.day)) == [cardsDay1, cardsDay2])
+    #expect(try await world.generator().needsWork() == false)
+}
+
+// MARK: A day that leaves the transcripts
+
+/// Codex review (PR #62, P2): re-transcription moves a day's last passage to another day, so the transcript
+/// store lists the day no more. The day is visited as empty: its undecided suggestions and records go, the owner's
+/// decisions stay as they are. Marks that cannot judge stop the run first and leave it all exactly as it was.
+@Test func aDayThatLeavesTheTranscriptsLosesItsUndecidedSuggestionsAndKeepsDecidedOnes() async throws {
+    let cards = try makeCardsWorld()
+    defer { try? FileManager.default.removeItem(at: cards.root) }
+    let id = cardsID(64)
+    let start = cardsDate(cardsDay1, "23:59:00")
+    let world = TodoWorld(cards: cards, todos: AssistantStore(support: cards.support))
+    try await cards.store.save(cardsTranscript(id, start: start, [
+        (0, 20, "I need to call the plumber tomorrow about the leak."),
+        (30, 50, "We will paint the fence on Saturday."),
+    ]))
+    #expect(try await world.generator().run(until: .distantFuture) == .finished)
+    let fence = try #require(try await world.todos.todos().first { $0.text.contains("fence") })
+    try await world.todos.setTodoState(fence.id, to: .accepted, at: cardsDate(cardsDay2, "08:00:00"))
+    #expect(try await world.todos.todoDays().map(\.day) == [cardsDay1])
+    // Re-transcribed: every word is now said after midnight, and nothing to do is said.
+    try await cards.store.save(cardsTranscript(id, start: start, [(120, 140, "Good night.")]))
+    #expect(!(try await world.store.daysNeedingSummary()).contains(cardsDay1))
+    #expect(!(try await world.store.daysWithSummaries()).contains(cardsDay1))
+    let before = try await world.todos.todos()
+
+    // Marks that cannot judge: nothing is read or written, so no day is taken for gone.
+    let (library, marks) = storedMarks(cards)
+    try library.setPrivate(true, day: "2026-11-15", timeZone: .gmt)
+    #expect(await marks.unavailable() != nil)
+    #expect(try await world.generator(marks: marks).run(until: .distantFuture) == .privacyUnknown)
+    #expect(try await world.todos.todos() == before)
+    #expect(try await world.todos.todoDays().map(\.day) == [cardsDay1])
+
+    let progress = ConversationProgress()
+    #expect(try await world.generator(progress: progress).run(until: .distantFuture) == .finished)
+    #expect(progress.committed > 0)
+    let after = try await world.todos.todos()
+    #expect(!after.contains { $0.text.contains("plumber") })
+    #expect(after.first { $0.id == fence.id } == before.first { $0.id == fence.id })
+    #expect(!(try await world.todos.todoDays()).contains { $0.day == cardsDay1 })
+    #expect(try await world.todos.todoChunks(onDay: cardsDay1).isEmpty)
+    #expect(try await world.generator().needsWork() == false)
+    // A later run has nothing left to do there.
+    let again = ConversationProgress()
+    #expect(try await world.generator(progress: again).run(until: .distantFuture) == .finished)
+    #expect(again.committed == 0)
+}
+
+// MARK: A suggestion whose chunk record went
+
+/// Codex review (PR #62, P2): a Private mark on one recording of a mixed chunk removes that recording's
+/// suggestions and the chunk's record; the other recording's suggestions stay listed. When that recording is then
+/// re-transcribed without one of them, the next run finds their chunk gone by their own fingerprint, not by a
+/// chunk record, and the suggestion no longer said goes; the ones still said are listed again.
+@Test func aSuggestionLeftByAPurgedChunkGoesWhenItsPassageNoLongerSaysIt() async throws {
+    let world = try await makeTodoWorld()
+    defer { try? FileManager.default.removeItem(at: world.cards.root) }
+    #expect(try await world.generator().run(until: .distantFuture) == .finished)
+    let day1 = try await world.todos.todos().filter { $0.day == cardsDay1 }
+    // One chunk holds both of day 1's recordings.
+    #expect(Set(day1.compactMap(\.sourceFingerprint)).count == 1)
+    #expect(day1.contains { $0.text.contains("passport") } && day1.contains { $0.text.contains("plumber") })
+    let marks = TestMarks([todoSecret])
+    try await TodoPrivacy.removeSuggestionsNowPrivate(from: world.todos, marks: marks)
+    #expect(try await world.todos.todoChunks(onDay: cardsDay1).isEmpty)
+    #expect(try await world.todos.todos().contains { $0.text.contains("plumber") })
+    // The home recording is re-transcribed without the plumber.
+    try await world.store.save(todoHomeTranscript(plumber: "The weather was lovely all morning."))
+    #expect(try await world.generator(marks: marks).run(until: .distantFuture) == .finished)
+    let left = try await world.todos.todos()
+    #expect(!left.contains { $0.text.contains("plumber") })
+    #expect(!left.contains { $0.text.contains("passport") })
+    #expect(left.contains { $0.text.contains("fence") } && left.contains { $0.text.contains("ladder") })
+    #expect(try await world.generator(marks: marks).needsWork() == false)
+}
+
+// MARK: Sentences across pieces
+
+/// Codex review (PR #62, P2): a passage longer than a chunk's budget is cut between its sentences, so the
+/// extractive engine reads an action sentence whole, never the half before the cut.
+@Test func theExtractiveEngineReadsAWholeSentenceFromAPassageCutInPieces() {
+    let text = "We talked about the garden for a while. I must book the vet for the cat tomorrow."
+    let passage = TodoPassage(recordingID: cardsID(65), ordinal: 0, startOffset: 0, endOffset: 30,
+                              date: cardsDate(cardsDay1, "10:00:00"), text: text, hash: "h", recordingRevision: nil, sourceVersion: "v")
+    let chunks = TodoExtraction.chunks([passage], budget: 48, digest: { $0 })
+    #expect(chunks.flatMap(\.entries).count == 2)
+    let found = chunks.flatMap { TodoGenerator.extractive($0, passages: [passage], timeZone: .gmt) }
+    #expect(found.map(\.text) == ["I must book the vet for the cat tomorrow"])
+    #expect(found.first?.due == TodoDue(day: cardsDay2))
+}
+
+/// Codex review (PR #62, P2): the extractive engine splits a passage into sentences by the same rule as due dates
+/// and pieces (`TodoExtraction.sentences`), so an abbreviation's period ("Dr. Lee", "9 a.m. on Monday") never cuts
+/// an action sentence short.
+@Test func theExtractiveEngineKeepsAnAbbreviationInsideItsSentence() {
+    let text = "I need to ask Dr. Lee about the refill tomorrow. The clinic opens at 9 a.m. on Monday."
+    let passage = TodoPassage(recordingID: cardsID(66), ordinal: 0, startOffset: 0, endOffset: 30,
+                              date: cardsDate(cardsDay1, "10:00:00"), text: text, hash: "h", recordingRevision: nil, sourceVersion: "v")
+    let found = TodoExtraction.chunks([passage], digest: { $0 }).flatMap { TodoGenerator.extractive($0, passages: [passage], timeZone: .gmt) }
+    #expect(found.map(\.text) == ["I need to ask Dr. Lee about the refill tomorrow"])
+    #expect(found.first?.due == TodoDue(day: cardsDay2))
 }
 
 // MARK: A long day

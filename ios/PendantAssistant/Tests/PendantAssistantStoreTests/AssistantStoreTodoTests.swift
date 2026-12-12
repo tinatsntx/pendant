@@ -155,6 +155,27 @@ func tableNames(_ support: URL) throws -> Set<String> {
     #expect(try await store.todo("m1") == TodoSeed.manual)
 }
 
+/// Codex review (PR #62, P2, r4893885483): one chunk lists two suggestions with the same key from two recordings ("I
+/// need to call tomorrow" said in each). Pulling the chunk again, as after a busy model, keeps both with their IDs: an
+/// earlier ID is reused only for a candidate from the same passage, and only once.
+@Test func aChunkWithTwoSuggestionsOfOneKeyIsPulledAgainWithTheirIDs() async throws {
+    let store = AssistantStore(support: try storeTemporaryDirectory(), now: { storeDate(0) })
+    let said = "I need to call tomorrow"
+    let one = TodoCandidate(text: said, due: nil, sources: [TodoSeed.source(TodoSeed.recording1, 7, said)])
+    let two = TodoCandidate(text: said, due: nil, sources: [TodoSeed.source(TodoSeed.recording2, 7, said)])
+    let first = try await store.storeTodoChunk(TodoSeed.chunk("chunk-9", [one, two], made: 600), makeID: TodoSeed.ids(["c1", "c2"]),
+                                               stillCurrent: { true })
+    #expect(first == 2)
+    let again = try? await store.storeTodoChunk(TodoSeed.chunk("chunk-9", [one, two], made: 700), makeID: TodoSeed.ids(["c3", "c4"]),
+                                                stillCurrent: { true })
+    #expect(again == 2)
+    let todos = try await store.todos()
+    #expect(todos.count == 2)
+    #expect(todos.first { $0.sources.first?.recordingID == TodoSeed.recording1 }?.id == "c1")
+    #expect(todos.first { $0.sources.first?.recordingID == TodoSeed.recording2 }?.id == "c2")
+    #expect(todos.allSatisfy { $0.updated == storeDate(700) })
+}
+
 @Test func anEditedSuggestionIsNeverOverwrittenOrListedAgain() async throws {
     let store = try await todoStore(try storeTemporaryDirectory())
     try await store.editTodoText("s1", to: "Buy the red kite instead", at: storeDate(600))
@@ -308,6 +329,49 @@ func aDecisionHoldsWhicheverEngineWordsTheItemAgain(_ decision: String) async th
     #expect(Set(try await repulled.todoChunks(onDay: day).keys) == ["chunk-a", "chunk-b", "chunk-c"])
 }
 
+/// Codex review of 8c9cc02: leaning crosses days and chains. Chunk C (third day) leans on chunk B (second day),
+/// which leans on chunk A (first day); A going drops B and C with their suggestions and their days' records. Two
+/// chunks leaning on each other drop together, and the drop ends.
+@Test func leaningChainsAcrossDaysAndACycleEnds() async throws {
+    let store = AssistantStore(support: try storeTemporaryDirectory(), now: { storeDate(0) })
+    let days = ["2026-12-01", "2026-12-02", "2026-12-03"]
+    let landlord = TodoCandidate(text: "Call the landlord", due: nil, sources: [TodoSeed.source(TodoSeed.recording1, 1, "call the landlord")])
+    let garden = TodoCandidate(text: "Water the garden", due: nil, sources: [TodoSeed.source(TodoSeed.recording1, 2, "water the garden")])
+    try await store.storeTodoChunk(TodoSeed.chunk("chunk-a", [landlord], made: 510, day: days[0]), makeID: TodoSeed.ids(["s-a"]),
+                                   stillCurrent: { true })
+    try await store.storeTodoChunk(TodoSeed.chunk("chunk-b", [landlord, garden], made: 511, day: days[1]), makeID: TodoSeed.ids(["g-b"]),
+                                   stillCurrent: { true })
+    try await store.storeTodoChunk(TodoSeed.chunk("chunk-c", [garden], made: 512, day: days[2]), makeID: TodoSeed.ids(),
+                                   stillCurrent: { true })
+    for day in days {
+        try await store.finishTodoDay(TodoDayRecord(day: day, fingerprint: "fp-\(day)", writer: TodoSeed.writer, updated: storeDate(520)),
+                                      stillCurrent: { true })
+    }
+    #expect(Set(try await store.todos().map(\.id)) == ["s-a", "g-b"])
+    // Chunk A changed: B and C go with it, however many days away.
+    let start = try await store.beginTodoDay(days[0], keeping: ["chunk-a2"], stillCurrent: { true })
+    #expect(start.removed == 2)
+    #expect(try await store.todos().isEmpty)
+    for day in days { #expect(try await store.todoChunks(onDay: day).isEmpty, "\(day)") }
+    #expect(try await store.todoDays().isEmpty)
+
+    // A cycle: X lists the landlord; Y leans on X for it and lists the garden; X pulled again to both leans on Y.
+    let cycle = AssistantStore(support: try storeTemporaryDirectory(), now: { storeDate(0) })
+    try await cycle.storeTodoChunk(TodoSeed.chunk("chunk-x", [landlord], made: 510, day: days[0]), makeID: TodoSeed.ids(["x-l"]),
+                                   stillCurrent: { true })
+    try await cycle.storeTodoChunk(TodoSeed.chunk("chunk-y", [landlord, garden], made: 511, day: days[1]), makeID: TodoSeed.ids(["y-g"]),
+                                   stillCurrent: { true })
+    try await cycle.storeTodoChunk(TodoSeed.chunk("chunk-x", [landlord, garden], made: 512, day: days[0]), makeID: TodoSeed.ids(),
+                                   stillCurrent: { true })
+    #expect(Set(try await cycle.todos().map(\.id)) == ["x-l", "y-g"])
+    #expect(Set(try await cycle.todoChunks(onDay: days[0]).keys) == ["chunk-x"])
+    #expect(Set(try await cycle.todoChunks(onDay: days[1]).keys) == ["chunk-y"])
+    let ended = try await cycle.beginTodoDay(days[0], keeping: [], stillCurrent: { true })
+    #expect(ended.removed == 2)
+    #expect(try await cycle.todos().isEmpty)
+    #expect(try await cycle.todoChunks(onDay: days[1]).isEmpty)
+}
+
 /// Review round 1, C3: a Private mark removes one suggestion of a chunk and the chunk's record; the chunk's other
 /// suggestion, from a recording still allowed, stays listed. Pulled again, the chunk leans on it for that item, and
 /// when a later run finds its old chunk gone and drops it, the item is listed again from the new chunk: never lost.
@@ -379,6 +443,25 @@ func aDecisionHoldsWhicheverEngineWordsTheItemAgain(_ decision: String) async th
 }
 
 // MARK: Private marks
+
+@Test(arguments: [false, true])
+func aPurgeCountsEachSuggestionOnceAcrossDependentChunks(dependentFirst: Bool) async throws {
+    for everything in [false, true] {
+        let store = AssistantStore(support: try storeTemporaryDirectory(), now: { storeDate(0) })
+        // A charging run can give both chunks the same timestamp. The ID then decides the read order.
+        try await store.storeTodoChunk(TodoSeed.chunk("a", [TodoSeed.kite], made: 510),
+                                       makeID: TodoSeed.ids([dependentFirst ? "z-kite" : "kite"]), stillCurrent: { true })
+        // B depends on A for the kite. Its lantern is also marked, its garden is removed only by the cascade.
+        try await store.storeTodoChunk(TodoSeed.chunk("b", [TodoSeed.kite, TodoSeed.lantern, TodoSeed.garden], made: dependentFirst ? 510 : 511),
+                                       makeID: TodoSeed.ids(["lantern", "garden"]), stillCurrent: { true })
+        try await store.addTodo(TodoSeed.newManual)
+        let removed = try await store.removeUndecidedSuggestions(judged: [TodoSeed.recording1, TodoSeed.recording2],
+                                                                marked: [TodoSeed.recording1], everything: everything)
+        #expect(removed == 3)
+        #expect(try await store.todos().map(\.id) == [TodoSeed.newManual.id])
+        #expect(try await store.todoChunks(onDay: TodoSeed.day).isEmpty)
+    }
+}
 
 @Test func aPrivateMarkRemovesOnlyUndecidedSuggestionsFromThatRecording() async throws {
     let support = try storeTemporaryDirectory()
@@ -496,5 +579,47 @@ func aLockedFileReadsAsUnavailableAndIsKept(_ code: Int32) async throws {
     // Unlocked, everything is there.
     await store.setStateReadFailure(nil)
     #expect(try await snapshot(of: store) == before)
+}
+
+/// Clock minutes and elapsed time are not invoice or device identifiers.
+@Test func timesDoNotBecomeIdentifiersInCompoundReminders() {
+    for text in [
+        "I need to turn off the lights at 3:30 pm and turn on the alarm at 5:30 pm",
+        "Check in at 3:15 and check out at 5:00",
+        "I need to call Alice in 15 minutes",
+        "Tengo que llamar a Alice en 2 horas",
+    ] {
+        #expect(!TodoDedupe.key(text).contains("#"), "\(text)")
+    }
+    let key = TodoDedupe.key("Turn off heater 101 at 3:30 and turn on heater 102 at 5:30")
+    #expect(key.contains("#101") && key.contains("#102"))
+    #expect(!key.contains("#30"))
+}
+
+@Test(arguments: ["both", "mixed", "partial", "other"])
+func aCombinedReminderUsesAllDecisionsFromItsPassage(_ mode: String) async throws {
+    let store = AssistantStore(support: try storeTemporaryDirectory(), now: { storeDate(0) })
+    func item(_ text: String, at ordinal: Int = 1) -> TodoCandidate {
+        TodoCandidate(text: text, due: nil, sources: [TodoSeed.source(TodoSeed.recording1, ordinal, text)])
+    }
+    let lights = item("Turn off the lights")
+    let alarm = item("Turn on the alarm", at: mode == "other" ? 8 : 1)
+    let both = item("I need to turn off the lights and turn on the alarm")
+    try await store.storeTodoChunk(TodoSeed.chunk("a", [lights], made: 510), makeID: TodoSeed.ids(["l"]), stillCurrent: { true })
+    try await store.deleteTodo("l", at: storeDate(511))
+    if mode != "partial" {
+        try await store.storeTodoChunk(TodoSeed.chunk("b", [alarm], made: 512), makeID: TodoSeed.ids(["s"]), stillCurrent: { true })
+        if mode != "mixed" { try await store.setTodoState("s", to: .accepted, at: storeDate(513)) }
+    }
+    let fallback = TodoSeed.chunk("c", [both], made: 514)
+    let added = try await store.storeTodoChunk(fallback, makeID: TodoSeed.ids(["combined"]), stillCurrent: { true })
+    #expect(added == (mode == "both" || mode == "mixed" ? 0 : 1))
+    try await store.beginTodoDay(TodoSeed.day, keeping: ["c"], stillCurrent: { true })
+    let remaining = try await store.todoChunks(onDay: TodoSeed.day)
+    #expect((remaining["c"] == nil) == (mode == "mixed"))
+    if mode == "mixed" {
+        #expect(try await store.storeTodoChunk(fallback, makeID: TodoSeed.ids(["new"]), stillCurrent: { true }) == 1)
+    }
+    await store.close()
 }
 #endif

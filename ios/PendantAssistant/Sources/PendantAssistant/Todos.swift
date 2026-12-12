@@ -191,7 +191,7 @@ public struct TodoCandidate: Codable, Sendable, Equatable {
         self.sources = sources
     }
 
-    public var dedupeKey: String { TodoDedupe.key(text) }
+    public var dedupeKey: String { TodoDedupe.key(text, sources: sources) }
     /// Its quotes' marks (`TodoDedupe.quoteMarks`).
     public var quoteMarks: String { TodoDedupe.quoteMarks(sources.map(\.quote)) }
 }
@@ -305,7 +305,8 @@ public protocol TodoStore: Sendable {
     func beginTodoDay(_ day: String, keeping chunks: Set<String>, stillCurrent: @escaping @Sendable () -> Bool) async throws -> TodoDayStart
     /// Stores one chunk's suggestions in one transaction: the chunk's earlier undecided suggestions go, and each
     /// candidate is added unless the owner already decided it or it is already listed (`TodoDedupe`); one the
-    /// chunk listed before keeps its ID. A candidate left out only because another chunk's undecided suggestion
+    /// chunk listed before, with the same key from the same passage, keeps its ID, each earlier ID taken at most once.
+    /// A candidate left out only because another chunk's undecided suggestion
     /// lists it makes this chunk lean on that one. Returns how many were added.
     @discardableResult
     func storeTodoChunk(_ suggestions: TodoChunkSuggestions, makeID: @escaping @Sendable () -> String,
