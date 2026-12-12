@@ -184,7 +184,13 @@ public struct TodoBook: Sendable {
     /// quote shows only when the passage reads back exactly as it was from the saved transcript's version and the
     /// shared source check allows it now, judged with the provenance the index stored with it.
     public func sources(of todo: Todo) async -> [TodoSourceListing] {
-        let sources = todo.sources
+        await Self.listings(todo.sources, index: index, marks: marks)
+    }
+
+    /// `sources` judged now, by the rules `sources(of:)` describes. Recaps judge their items' and citations' sources
+    /// with it too (`RecapBook`).
+    public static func listings(_ sources: [TodoSource], index: any PassageIndexReading,
+                                marks: any PrivacyMarks) async -> [TodoSourceListing] {
         guard !sources.isEmpty else { return [] }
         let saved = await index.versions(of: Set(sources.map(\.recordingID)))
         var read: [Int: IndexedPassage] = [:]

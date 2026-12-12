@@ -9,7 +9,7 @@ import os
 /// provider error body or host can reach `os_log`. A source test checks that nothing else in these
 /// targets logs.
 public enum AILog {
-    public enum Category: String, Sendable { case transport, ledger, keys, gate, cards, todos }
+    public enum Category: String, Sendable { case transport, ledger, keys, gate, cards, todos, recaps }
 
     /// One value to log. Each case carries a number or a closed enum, never free text.
     public enum Value: Sendable, Equatable, CustomStringConvertible {

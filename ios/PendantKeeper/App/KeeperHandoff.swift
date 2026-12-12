@@ -367,8 +367,8 @@ final class KeeperAIState {
     /// process, the switch goes back to what the file holds, and its message says the mark was not
     /// saved and is protected only until Keeper closes. Holds are never written anywhere else, so a
     /// full disk cannot fail a second time. Turning a switch off drops its holds at once. Turning one on
-    /// then removes the conversation cards and the undecided to-do suggestions it makes Private (the hold
-    /// counts even if the write failed).
+    /// then removes the conversation cards, the undecided to-do suggestions and the recap and scheduled-prompt
+    /// text it makes Private (the hold counts even if the write failed).
     private func changeMark(_ subject: PrivateSwitches.Subject, value: Bool, hold: PrivateMarkSet?,
                             _ edit: @escaping @Sendable (AssistantLibrary) throws -> Void) {
         guard let services else { return }
@@ -389,6 +389,8 @@ final class KeeperAIState {
             if value { KeeperAutomation.removeConversationCardsNowPrivate() }
             // Phase 4a-1: and the undecided to-do suggestions it makes Private.
             if value { KeeperTodos.removeSuggestionsNowPrivate() }
+            // Phase 4b-1: and the recap and scheduled-prompt text drawn from it.
+            if value { KeeperRecaps.removeTextNowPrivate() }
         }
     }
 

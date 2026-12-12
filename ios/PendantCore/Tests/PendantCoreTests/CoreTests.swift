@@ -752,6 +752,9 @@ final class FormatAndSafetyTests: XCTestCase {
             // step, from this one adapter: PendantConversations and PendantAssistantStore hold no network code (their
             // own source and boundary tests) and no path to raw pages.
             if keeperFile == "KeeperTodos.swift" { permitted += ["PendantAssistantStore", "PendantConversations"] }
+            // The morning recap and scheduled prompts (phase 4b-1) keep their schedules and history in the same store
+            // and are written by the charging run's recap step and the foreground catch-up, from this one adapter.
+            if keeperFile == "KeeperRecaps.swift" { permitted += ["PendantAssistantStore", "PendantConversations"] }
             // Ask's mic (phase 3b-2) dictates on this iPhone only (requiresOnDeviceRecognition), from this one file.
             if keeperFile == "AskDictation.swift" { permitted += ["AVFoundation", "Speech"] }
             // The Shortcuts actions (keeper-ai-design.md §2.2) are the only App Intents.

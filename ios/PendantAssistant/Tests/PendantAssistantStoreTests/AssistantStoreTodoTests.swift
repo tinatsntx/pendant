@@ -86,9 +86,10 @@ enum TodoSeed {
     }
 
     /// Turns a store into the genuine version 1 file phase 3b wrote: the same version 1 tables, created by the same
-    /// statements, with none of version 2's and `user_version` 1.
+    /// statements, with none of version 2's or 3's and `user_version` 1.
     static func makeVersionOne(_ store: AssistantStore) async throws {
-        for table in ["todo_lists", "todos", "todo_sources", "todo_chunks", "todo_days"] {
+        for table in ["todo_lists", "todos", "todo_sources", "todo_chunks", "todo_days",
+                      "recap_schedules", "recap_entries", "recap_entry_sources"] {
             try await store.executeForTests("DROP TABLE \(table)")
         }
         try await store.executeForTests("PRAGMA user_version = 1")
@@ -127,11 +128,12 @@ func tableNames(_ support: URL) throws -> Set<String> {
     #expect(upgraded.stars == history.stars)
     #expect(upgraded.lists == [StoreSnapshot.keepersList])
     #expect(upgraded.todos.isEmpty)
-    #expect(try tableNames(support) == AssistantStore.requiredTables[2])
+    // Every later version's tables are added in its own step: a version 1 file reaches this build's version.
+    #expect(try tableNames(support) == AssistantStore.requiredTables[AssistantStore.schemaVersion])
     let db = try StoreDatabase(url: storeFile(support), create: false)
     var version: Int64 = -1
     try db.query("PRAGMA user_version") { version = $0.integer(0) }
-    #expect(version == 2)
+    #expect(version == Int64(AssistantStore.schemaVersion))
     // Nothing was set aside: the upgrade kept the file.
     #expect(try FileManager.default.contentsOfDirectory(atPath: storeLibrary(support).path).allSatisfy { $0.hasPrefix("assistant.sqlite3") })
 }
