@@ -167,6 +167,21 @@ final class AskSourceGuardTests: XCTestCase {
         XCTAssertFalse(page.contains("KeeperPassageDestination"))
     }
 
+    /// A cited entry can push its own HistoryRoute.audio onto the same stack as the AskRoute chat and citation.
+    func testAskStackAcceptsHistoryAudioFromACitation() throws {
+        let tab = section(try code("AskViews.swift"), from: "struct AskTab: View {", to: "\n}\n")
+        XCTAssertTrue(tab.contains("@State private var path = NavigationPath()"))
+        XCTAssertTrue(tab.contains("NavigationStack(path: $path)"))
+        XCTAssertTrue(tab.contains(".navigationDestination(for: AskRoute.self)"))
+        XCTAssertTrue(tab.contains(".limitlessHistoryPages()"))
+        let history = try code("HistoryViews.swift")
+        XCTAssertTrue(history.contains("navigationDestination(for: HistoryRoute.self)"))
+        let entry = section(history, from: "struct HistoryEntryScreen: View {", to: "\n}\n")
+        XCTAssertTrue(entry.contains("HistoryAudioSection(rows: audioRows, zone: zone)"))
+        let audio = try code("HistoryAudioViews.swift")
+        XCTAssertTrue(audio.contains("NavigationLink(value: HistoryRoute.audio(row.link))"))
+    }
+
     /// Phase 6a-4: Ask reads the imported history only through `KeeperHistoryAskSource`, made once, in `KeeperAsk.make`,
     /// beside the on-device model; nothing else in the app hands the history to Ask, a hand-off, Shortcuts, recaps or
     /// reminders, or any model source.
