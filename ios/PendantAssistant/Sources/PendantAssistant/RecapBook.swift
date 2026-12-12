@@ -99,7 +99,7 @@ public struct RecapBook: Sendable {
                                             weekdays: weekdays, coverage: coverage, created: date, updated: date, start: date))
     }
 
-    /// Saves the owner's changes. A new time, new days or a new day read start the schedule afresh from now, so a
+    /// Saves the owner's changes. A new prompt, time, weekday set or coverage start the schedule afresh from now, so a
     /// change never back-fills runs it would have made before; a run already in history stays.
     @discardableResult
     public func update(_ schedule: RecapSchedule) async throws -> RecapSchedule {
@@ -110,7 +110,8 @@ public struct RecapBook: Sendable {
         changed.created = stored.created
         changed.updated = now()
         let retimed = (changed.hour, changed.minute, changed.weekdays, changed.coverage) != (stored.hour, stored.minute, stored.weekdays, stored.coverage)
-        changed.start = retimed || (changed.enabled && !stored.enabled) ? changed.updated : stored.start
+        let newPrompt = changed.kind == .prompt && changed.prompt.trimmingCharacters(in: .whitespacesAndNewlines) != stored.prompt
+        changed.start = retimed || newPrompt || (changed.enabled && !stored.enabled) ? changed.updated : stored.start
         return try await save(changed, among: existing)
     }
 

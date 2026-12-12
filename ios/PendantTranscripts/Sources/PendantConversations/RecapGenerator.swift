@@ -96,7 +96,10 @@ public struct RecapGenerator: Sendable {
         for schedule in schedules where schedule.enabled {
             let due = RecapTimes.due(schedule.timing, after: from, through: date, calendar: calendar)
             for occurrence in due {
-                jobs.append(Job(schedule: schedule, occurrence: occurrence, existing: held["\(schedule.id)\n\(occurrence.key)"],
+                let existing = held["\(schedule.id)\n\(occurrence.key)"]
+                // A retime can put a different run on a day already in history.
+                if let existing, existing.due < schedule.start || existing.prompt != schedule.prompt { continue }
+                jobs.append(Job(schedule: schedule, occurrence: occurrence, existing: existing,
                                 isLatest: occurrence == due.last))
             }
         }
@@ -121,6 +124,7 @@ public struct RecapGenerator: Sendable {
             if await isSyncBatchRunning() { return RecapRunResult(outcome: .stoppedForSync, ready: ready) }
             switch try await write(job, status: status, trigger: trigger) {
             case .unchanged, .skipped: break
+            case .retryLater: if outcome == .finished { outcome = .modelBusy }
             case .stored(let made, let busy):
                 ready.append(made)
                 if busy, outcome == .finished { outcome = .modelBusy }
@@ -149,7 +153,7 @@ public struct RecapGenerator: Sendable {
 
     private enum JobResult {
         case stored(RecapReady, busy: Bool)
-        case unchanged, skipped, transcriptsChanged
+        case unchanged, skipped, transcriptsChanged, retryLater
         case stopped(ConversationRunOutcome)
     }
 
@@ -176,6 +180,7 @@ public struct RecapGenerator: Sendable {
 
     private func isCurrent(_ existing: RecapEntry, job: Job, day: ReadDay, status: AskModelStatus) -> Bool {
         guard existing.fingerprint == day.fingerprint, existing.kind == job.schedule.kind else { return false }
+        if day.passages.isEmpty { return existing.state == .nothingToRecap }
         let hasModel: Bool
         if case .ready = status { hasModel = true } else { hasModel = false }
         return RecapWriterKey.isReusable(existing.writer, by: Self.writer(kind: job.schedule.kind, status: status),
@@ -206,6 +211,8 @@ public struct RecapGenerator: Sendable {
                                                    timeZone: read.day.timeZone, status: status, source: source, background: background)
         }
         try Task.checkCancellation()
+        // Wait for an answer before creating a prompt entry or consuming its announcement.
+        if written.retryLater && job.schedule.kind == .prompt { return .retryLater }
         // Nothing the entry holds may come from a recording the day was not read with: a model answer naming one is a
         // bug, and is never stored.
         let allowed = Set(read.passages.map(\.recordingID))
@@ -218,7 +225,7 @@ public struct RecapGenerator: Sendable {
         let date = now()
         let notify = trigger == .wake && job.existing == nil && job.isLatest
         let entry = RecapEntry(id: makeID(), scheduleID: job.schedule.id, occurrence: job.occurrence.key, kind: job.schedule.kind,
-                               title: job.schedule.title, prompt: job.schedule.prompt, coveredDay: job.occurrence.coveredDay,
+                               title: job.existing?.title ?? job.schedule.title, prompt: job.schedule.prompt, coveredDay: job.occurrence.coveredDay,
                                due: job.occurrence.due, created: date, updated: date, trigger: trigger, state: written.state,
                                writer: written.writer, modelID: written.modelID, fingerprint: read.fingerprint,
                                notifyPending: notify, body: written.body)
