@@ -445,29 +445,72 @@ public enum TodoExtraction {
             || TodoDedupe.contextualVerbs.contains(word)
     }
 
-    /// Bound the matched occurrence at adjacent actions, keeping the original punctuation
-    /// for clock times. A join between two names ("Alice and Bob") is not a new action.
-    static func actionClause(in sentence: Substring, words: ArraySlice<String>, quote: Range<Int>) -> String {
+    /// Use the same boundaries for deadlines and matching. Keep word offsets for the
+    /// checked quote and string offsets for dates, including clock times such as 3:30.
+    fileprivate static func actionBoundaries(in sentence: Substring, words: ArraySlice<String>,
+                                             quote: Range<Int>? = nil) -> [(word: Int, position: String.Index)] {
         let tokens = sentence.split { !$0.isLetter && !$0.isNumber }
-        guard tokens.count == words.count else { return String(sentence) }
-        var lower = sentence.startIndex, upper = sentence.endIndex
+        guard tokens.count == words.count else { return [] }
+        let conditions: Set<String> = ["when", "once", "if", "after", "before", "while", "until", "unless",
+                                       "cuando", "si", "despues", "antes", "mientras", "hasta"]
+        var boundaries: [(word: Int, position: String.Index)] = []
         var sawAction = false
-        for index in words.indices.dropFirst() {
-            if isClauseVerb(words[index - 1]) || index > quote.lowerBound { sawAction = true }
-            // Preserve a leading date such as "On Monday, call Alice".
-            guard sawAction || joins.contains(words[index - 1]) else { continue }
-            let local = index - words.startIndex
-            let gap = sentence[tokens[local - 1].endIndex..<tokens[local].startIndex]
-            guard joins.contains(words[index - 1]) || gap.contains(",") || gap.contains(";") else { continue }
-            guard startsAction(words[index...], quoteStart: quote.lowerBound) else { continue }
-            // A lone word before the date can finish a list ("apples and water",
-            // "Alice and Lee"). A new object, an explicit cue, or a quoted second
-            // action supplies stronger evidence than a verb spelling alone.
-            if index >= quote.upperBound, continuesList(after: words[index - 1], with: words[index...]) { continue }
-            if index <= quote.lowerBound {
-                lower = tokens[local].startIndex
-            } else if index >= quote.upperBound {
-                upper = tokens[local].startIndex
+        var listJoin = "and"
+        var index = words.startIndex
+        while index < words.endIndex {
+            if joins.contains(words[index]) {
+                index += 1
+                continue
+            }
+            let start = index
+            index += 1
+            while index < words.endIndex, !joins.contains(words[index]) {
+                let local = index - words.startIndex
+                let gap = sentence[tokens[local - 1].endIndex..<tokens[local].startIndex]
+                if gap.contains(",") || gap.contains(";") { break }
+                index += 1
+            }
+            let part = words[start..<index]
+            let tail = part.dropFirst(leadingFiller(Array(part)))
+            guard !tail.isEmpty else { continue }
+            // "When you get home" describes the call. "Get home, call Alice"
+            // asks for two things. Leading dates can precede either wording.
+            let lead = tail.prefix(while: { !isClauseVerb($0) })
+            if lead.contains(where: conditions.contains) || lead.starts(with: ["as", "soon", "as"]) {
+                // The speaker can omit the pause in "when you get home call Alice".
+                guard tail.dropFirst(lead.count + 1).contains(where: isClauseVerb) else { continue }
+            }
+            if tail.count == 1, tail.first == "look" || tail.first == "listen" { continue }
+            let previous = start > words.startIndex ? words[start - 1] : ""
+            let join = joins.contains(previous) ? previous : listJoin
+            let verb = tail.first(where: isClauseVerb)
+            if sawAction {
+                let list = continuesList(after: join, with: part)
+                guard !TodoDedupe.actionDirections(Array(tail)).isEmpty
+                    || (!list && startsAction(tail, quoteStart: quote?.lowerBound)) else { continue }
+                boundaries.append((start, tokens[start - words.startIndex].startIndex))
+            } else {
+                // A date or filler alone never starts a task, even before ", then".
+                let quoted = quote.map { part.indices.contains($0.lowerBound) } ?? false
+                // An explicit conjunction can follow an unfamiliar verb ("mow the lawn and call").
+                let beforeJoin = index < words.endIndex && joins.contains(words[index])
+                    && tail.contains { TodoDedupe.isContentWord($0) && !["on", "by", "at", "el", "a", "las"].contains($0) }
+                guard verb != nil || quoted || beforeJoin else { continue }
+                sawAction = true
+            }
+            // Stop words alone cannot identify "Llama a Ana, escribe a Luis".
+            if let verb { listJoin = TodoDedupe.spanishOnlyForms.contains(verb) ? "y" : "and" }
+        }
+        return boundaries
+    }
+
+    static func actionClause(in sentence: Substring, words: ArraySlice<String>, quote: Range<Int>) -> String {
+        var lower = sentence.startIndex, upper = sentence.endIndex
+        for boundary in actionBoundaries(in: sentence, words: words, quote: quote) {
+            if boundary.word <= quote.lowerBound {
+                lower = boundary.position
+            } else if boundary.word >= quote.upperBound {
+                upper = boundary.position
                 break
             }
         }
@@ -643,31 +686,14 @@ public enum TodoDedupe {
         // Keep each action with its object. Otherwise "Call Alice" can hide
         // "Call Alice and email Bob" through the subset rule (PR #62, r4895215395).
         if text.contains(",") || text.contains(";") || words.contains(where: TodoExtraction.joins.contains) {
-            var actions: [[String]] = []
-            // Keep comma and semicolon boundaries until we can distinguish another
-            // instruction from a list entry or a leading date. Keep 3:30 intact.
-            let listJoin = language == .spanish ? "y" : "and"
-            var sawAction = false
-            for segment in text.split(whereSeparator: { $0 == "," || $0 == ";" }) {
-                let tokens = TodoDueDates.tokens(String(segment))
-                for part in tokens.split(whereSeparator: TodoExtraction.joins.contains) {
-                    let clause = Array(part)
-                    let explicitJoin = part.startIndex > 0
-                    let join = explicitJoin ? tokens[part.startIndex - 1] : listJoin
-                    let tail = part.dropFirst(TodoExtraction.leadingFiller(clause))
-                    let starts = !actionDirections(clause).isEmpty
-                        || (!TodoExtraction.continuesList(after: join, with: part) && TodoExtraction.startsAction(tail))
-                    if actions.isEmpty || (starts && (explicitJoin || sawAction)) {
-                        actions.append(clause)
-                    } else {
-                        actions[actions.count - 1] += clause
-                    }
-                    if clause.contains(where: TodoExtraction.isClauseVerb) { sawAction = true }
-                }
-            }
-            if actions.count > 1 {
-                return actions.map {
-                    let clause = $0.joined(separator: " ")
+            let boundaries = TodoExtraction.actionBoundaries(in: text[...], words: words[...])
+            if !boundaries.isEmpty {
+                var start = text.startIndex
+                let ends = boundaries.map(\.position) + [text.endIndex]
+                return ends.map { end in
+                    let tokens = TodoDueDates.tokens(String(text[start..<end]))
+                    start = end
+                    let clause = tokens.filter { !TodoExtraction.joins.contains($0) }.joined(separator: " ")
                     return singleKey(QueryTerms.words(clause), stop: stop, sources: [], text: clause)
                 }.sorted().joined(separator: "|")
             }
