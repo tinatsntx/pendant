@@ -1218,6 +1218,8 @@ func todoItem(_ id: String, _ state: TodoState, due: String? = nil, day: String 
         ("Water the garden plants", "Move the garden plants"),
         ("File the tax return", "Print the tax return"),
         ("Open the garage door", "Close the garage door"),
+        ("Lock the front door", "Unlock the front door"),
+        ("Unlock the garage door", "Close the garage door"),
         ("Text Lee about dinner", "Text Leo about dinner"),
         ("Email Lee the report", "Email Leo the report"),
         ("Llamar a Leo por la cena", "Llamar a Lea por la cena"),
@@ -1272,6 +1274,10 @@ func todoItem(_ id: String, _ state: TodoState, due: String? = nil, day: String 
         ("Cancel a hotel room", "Book a hotel room", ", then please "),
         ("Cancel a hotel room", "Book a hotel room", ". please "),
         ("Cancel a hotel room", "Book a hotel room", "; "),
+        ("Llama a Ana", "Lee el contrato", ". "),
+        ("Llama a Ana", "Lea el contrato", ". "),
+        ("Compra el pan", "Lee el libro", ". "),
+        ("Call Ana about the contract", "Lee el contrato", ". "),
     ] {
         let quote = first + join + ([". ", "! ", "? "].contains(join) ? second : second.lowercased())
         let passage = todoPassage(33, quote)
