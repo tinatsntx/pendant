@@ -135,10 +135,9 @@ struct HistoryAudioVault: Sendable {
         return verify(name: digest + ".ogg", in: vault, digest: digest, bytes: bytes)
     }
 
-    /// Check whether a newer candidate would be usable without copying it into the vault.
+    /// Check the recheck file itself. Another window may have put the same digest in the vault.
     func verify(_ candidate: HistoryAudioWindow.Candidate, day: String, from folder: LimitlessExportFolder) -> Bool {
-        guard candidate.bytes > 0, candidate.bytes <= limits.maximumAudioBytes else { return false }
-        if verify(digest: candidate.digest, bytes: candidate.bytes) { return true }
+        guard HistoryDigest.isHex(candidate.digest), candidate.bytes > 0, candidate.bytes <= limits.maximumAudioBytes else { return false }
         guard let file = try? folder.openAudio(day: day, fileName: candidate.fileName) else { return false }
         return verify(file, digest: candidate.digest, bytes: candidate.bytes)
     }
