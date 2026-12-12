@@ -163,10 +163,9 @@ public enum RecapTimes {
     /// How far back a missed run is caught up, and how long a late transcript still updates an entry.
     public static let catchUpDays = 7
 
-    /// `yyyy-MM-dd` of `date` in the calendar's zone.
+    /// Transcript keys use the Gregorian day in the phone's time zone, whatever calendar the phone displays.
     public static func localDay(_ date: Date, calendar: Calendar) -> String {
-        let parts = calendar.dateComponents([.year, .month, .day], from: date)
-        return String(format: "%04d-%02d-%02d", parts.year ?? 0, parts.month ?? 0, parts.day ?? 0)
+        RemindersCalendar.dayName(date, in: calendar)
     }
 
     /// The run of `timing` on the local day that starts at `dayStart`, or nil when that weekday isn't chosen. The
