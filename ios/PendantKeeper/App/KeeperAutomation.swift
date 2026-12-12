@@ -232,6 +232,7 @@ final class IPhoneAutomation: KeeperAutomationServices {
     private let notifications = UNUserNotificationCenter.current()
     private var refreshQueued = false
     private var processingQueued = false
+    private var processingWake: UInt64 = 0
     /// The earliest start of the queued charging request; nil when the system may start it at any time.
     private var queuedEarliest: Date?
     private var permission: Task<Bool, Never>?
@@ -268,6 +269,7 @@ final class IPhoneAutomation: KeeperAutomationServices {
         scheduler.register(forTaskWithIdentifier: processingID, using: .main) { task in
             MainActor.assumeIsolated {
                 guard let task = task as? BGProcessingTask else { task.setTaskCompleted(success: false); return }
+                self.processingWake &+= 1
                 self.processingQueued = false
                 self.queuedEarliest = nil
                 let completion = TaskCompletion(task)
@@ -336,9 +338,10 @@ final class IPhoneAutomation: KeeperAutomationServices {
     /// adopts the request iOS still holds, if any. Best effort: iOS chooses when a charging task runs.
     func submitRecapChargingRequest(earliest: Date) async {
         if !processingQueued {
+            let wake = processingWake
             let pending = await BGTaskScheduler.shared.pendingTaskRequests()
-            // Another request may have been queued by this run while iOS answered; that one is the newer.
-            if !processingQueued, let queued = pending.first(where: { $0.identifier == processingID }) {
+            // A wake can consume the snapshot's request while iOS answers. Keep any newer submission too.
+            if wake == processingWake, !processingQueued, let queued = pending.first(where: { $0.identifier == processingID }) {
                 processingQueued = true
                 queuedEarliest = queued.earliestBeginDate
             }
