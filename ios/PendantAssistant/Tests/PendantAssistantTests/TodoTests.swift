@@ -1250,6 +1250,12 @@ func todoItem(_ id: String, _ state: TodoState, due: String? = nil, day: String 
 @Test func actionsAndRecipientsKeepTheirRoles() {
     for (one, other) in [
         ("Book a hotel room", "Cancel a hotel room"),
+        ("I will be booking a hotel room", "I will be canceling a hotel room"),
+        ("I am ordering a birthday cake", "I am picking up a birthday cake"),
+        ("Watering the garden plants", "Moving the garden plants"),
+        ("We filed the tax return", "We printed the tax return"),
+        ("She opens the garage door", "She closes the garage door"),
+        ("I will be locking the front door", "I will be unlocking the front door"),
         ("I need to book the hotel room", "Cancel the hotel room"),
         ("Order a birthday cake", "Pick up a birthday cake"),
         ("Water the garden plants", "Move the garden plants"),
@@ -1278,13 +1284,14 @@ func todoItem(_ id: String, _ state: TodoState, due: String? = nil, day: String 
                                         as: second.dedupeKey, sources: second.sources), "\(first.text) / \(second.text)")
         }
     }
-    for noun in ["book", "order", "water", "file"] {
+    for noun in ["book", "order", "water", "file", "booking", "orders", "files", "locks"] {
         let title = "Get the \(noun)"
         let a = todoPassage(32, title), b = todoPassage(45, title)
         let key = TodoDedupe.key(title)
         #expect(TodoDedupe.sameItem(key: key, sources: [a.source(quote: title)], as: key, sources: [b.source(quote: title)]))
     }
     for (spoken, title) in [("I need to book a hotel room", "Reserve a hotel room"),
+                            ("I will be booking a hotel room", "Book the hotel room"),
                             ("I need to book a hotel room", "Book the hotel room"),
                             ("Lee el contrato", "Leer el contrato"), ("Ir al médico", "Va al médico")] {
         let source = todoPassage(32, spoken).source(quote: spoken)
@@ -1300,6 +1307,7 @@ func todoItem(_ id: String, _ state: TodoState, due: String? = nil, day: String 
 @Test func aSharedQuoteMustNotHideItsSecondInstruction() throws {
     for (first, second, join) in [
         ("Cancel a hotel room", "Book a hotel room", ". "),
+        ("Cancel a hotel room", "Booking a hotel room", ". "),
         ("Close the garage door", "Open the garage door", ". "),
         ("Pick up a birthday cake", "Order a birthday cake", "! "),
         ("Move the garden plants", "Water the garden plants", "? "),
@@ -1376,6 +1384,9 @@ func todoItem(_ id: String, _ state: TodoState, due: String? = nil, day: String 
 @Test func aConditionCannotDecideOrRescheduleTheInstruction() throws {
     for (trigger, action, sentence) in [
         ("Call Alice", "Email Bob", "When you call Alice, email Bob"),
+        ("Call Alice", "Email Bob", "Okay, when you call Alice, email Bob"),
+        ("Call Alice", "Email Bob", "Well, when you call Alice, email Bob"),
+        ("Llama a Ana", "Escribe a Luis", "Bueno, si llama a Ana, escribe a Luis"),
         ("Call Alice", "Email Bob", "If you call Alice, email Bob"),
         ("Call Alice", "Call Bob", "When you call Alice, call Bob"),
         ("Llama a Ana", "Escribe a Luis", "Si llama a Ana, escribe a Luis"),
@@ -1394,6 +1405,9 @@ func todoItem(_ id: String, _ state: TodoState, due: String? = nil, day: String 
     }
     for (sentence, quote) in [
         ("When you call Alice on Monday, email Bob on Friday", "email Bob"),
+        ("Okay, when you call Alice on Monday, email Bob on Friday", "email Bob"),
+        ("Well, also, when you call Alice on Monday, email Bob on Friday", "email Bob"),
+        ("Bueno, cuando llames a Ana el lunes, escribe a Luis el viernes", "escribe a Luis"),
         ("Cuando llames a Ana el lunes, escribe a Luis el viernes", "escribe a Luis"),
         ("When you call Alice on Friday, email Bob", "email Bob"),
     ] {
@@ -1404,4 +1418,35 @@ func todoItem(_ id: String, _ state: TodoState, due: String? = nil, day: String 
         #expect(short.due == TodoDue(day: "2026-12-04"), "\(sentence)")
         #expect(whole.due == short.due, "\(sentence)")
     }
+}
+
+@Test func compoundTitlesKeepQuotedIdentityWithItsObject() {
+    let passage = todoPassage(38, "Turn on the heater and check the alarm. Turn off the heater and check the alarm.")
+    func item(_ title: String, _ quote: String) -> TodoCandidate {
+        TodoCandidate(text: title, due: nil, sources: [passage.source(quote: quote)])
+    }
+    for (title, first, second) in [
+        ("Adjust the heater and check the alarm", "Turn on the heater and check the alarm", "Turn off the heater and check the alarm"),
+        ("Pay the invoice and check the alarm", "Pay invoice 101 and check the alarm", "Pay invoice 102 and check the alarm"),
+        ("Adjust the heater and check the lamp", "Turn on the heater and turn off the lamp", "Turn off the heater and turn on the lamp"),
+    ] {
+        let a = item(title, first), b = item(title, second)
+        #expect(TodoExtraction.merge([a, b]).count == 2, "\(title)")
+        for (one, other) in [(a, b), (b, a)] {
+            let marker = Todo(id: "d", text: "", state: .dismissed, origin: .extracted,
+                              day: "2026-12-02", created: todoDate(), updated: todoDate(),
+                              dedupeKey: one.dedupeKey, quoteMarks: one.quoteMarks, sources: [passage.source(quote: "")])
+            #expect(!TodoDedupe.suppresses(marker, other), "\(title)")
+            #expect(TodoDedupe.suppresses(marker, one))
+        }
+    }
+    let title = "Adjust the heater and pay the invoice"
+    let expected = [item("Adjust the heater", "Turn on the heater").dedupeKey,
+                    item("Pay the invoice", "Pay invoice 101").dedupeKey].sorted().joined(separator: "|")
+    for quote in ["Turn on the heater and pay invoice 101", "Pay invoice 101, turn on the heater"] {
+        #expect(item(title, quote).dedupeKey == expected, "\(quote)")
+    }
+    let sources = ["Pay invoice 101", "Turn on the heater"].map { passage.source(quote: $0) }
+    #expect(TodoDedupe.key(title, sources: sources) == expected)
+    #expect(item(title, "Turn on the fan and check order 102").dedupeKey == TodoDedupe.key(title))
 }
