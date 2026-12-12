@@ -578,11 +578,13 @@ struct EmptyRecapIndex: PassageIndexReading {
 @Test func eachDisplayedTopicDependsOnItsRecording() throws {
     let topics = ["apricot", "bicycle", "cabbage", "dolphin", "elephant"]
     let passages = topics.enumerated().map { index, word in
-        todoPassage(index, "\(word). \(word).", recording: "dev:1:e1:\(10 + index):0")
+        todoPassage(index, "\(word.capitalized). \(word.capitalized).", recording: "dev:1:e1:\(10 + index):0")
     }
     let body = RecapBody(items: RecapExtraction.extractive(passages, isAction: { _ in false }))
     let summary = try #require(body.items.first { $0.section == .summary })
-    for (index, word) in topics.enumerated() where summary.text.contains(word) {
+    #expect(summary.sources.count == 3)
+    for (index, word) in topics.enumerated() {
+        #expect(summary.text.contains(word))
         let remaining = body.removing([passages[index].recordingID])
         #expect(!remaining.items.contains { $0.text.contains(word) })
     }
