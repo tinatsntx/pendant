@@ -1,0 +1,797 @@
+#if canImport(SQLite3)
+import Foundation
+import PendantModels
+import SQLite3
+
+/// Why the history could not be read or written.
+public enum HistoryStoreError: Error, Sendable, Equatable, LocalizedError {
+    /// The disk is full: nothing more was written, and everything stored before is kept.
+    case full
+    /// The history can't be opened or written now (the iPhone is locked, an I/O error). It is kept.
+    case unavailable(String)
+    /// The folder chosen is inside the history's own folder.
+    case folderInsideHistory
+
+    public var errorDescription: String? {
+        switch self {
+        case .full: "This iPhone is out of space, so the import stopped. Everything imported before is kept."
+        case .unavailable(let reason): reason
+        case .folderInsideHistory: "That folder is part of Keeper's own copy of the history."
+        }
+    }
+}
+
+/// How an import ended.
+public enum HistoryImportState: String, Sendable, Codable, Equatable {
+    /// Still running, or the app stopped during it (shown as `interrupted` after the next open).
+    case running
+    /// Every day was read and saved, with nothing left out.
+    case complete
+    /// Every day was read, and some material was left out (listed in `problems`).
+    case partial
+    /// The store could not save a day (a full disk, a locked iPhone). Days saved before are kept.
+    case stopped
+    /// The app stopped during the import. Days saved before are kept.
+    case interrupted
+    case cancelled
+}
+
+/// Why an import stopped before its last day.
+public enum HistoryStopReason: String, Sendable, Codable, Equatable {
+    case full, unavailable
+}
+
+/// What an import did. Holds counts and problem kinds only: no text, title or speaker name.
+public struct HistoryImportReport: Sendable, Equatable, Codable {
+    public var id: String
+    public var started: Date
+    public var finished: Date?
+    public var state: HistoryImportState
+    public var stopReason: HistoryStopReason?
+    public var daysRead = 0
+    public var daysSaved = 0
+    public var entriesAdded = 0
+    public var entriesChanged = 0
+    public var entriesUnchanged = 0
+    public var entriesRemoved = 0
+    public var clipsAdded = 0
+    public var clipsUnchanged = 0
+    public var emptyWindows = 0
+    public var problems: [HistoryProblem] = []
+
+    public init(id: String, started: Date, state: HistoryImportState) {
+        self.id = id
+        self.started = started
+        self.state = state
+    }
+
+    /// Problems that only say what the export is, and leave nothing out.
+    static let informational: Set<HistoryProblem.Kind> = [.ignoredName, .dayIncomplete, .dayAlreadyComplete, .audioUnrecorded]
+
+    /// Adds problems, merging repeats of one kind on one day into a count.
+    mutating func note(_ found: [HistoryProblem]) {
+        for problem in found {
+            if let index = problems.firstIndex(where: { $0.kind == problem.kind && $0.day == problem.day }) {
+                problems[index].count += problem.count
+            } else {
+                problems.append(problem)
+            }
+        }
+    }
+}
+
+/// Imported Limitless history (parity plan phase 6a, docs/keeper-ai-design.md §20): the lifelog text and
+/// verified Ogg audio of `api_export.py` folders, kept on this iPhone in its own folder,
+/// `Application Support/Pendant Keeper/Limitless History`:
+///
+/// - `history.sqlite3`: entries (one per lifelog), their segments with a full-text index, the days read,
+///   the audio windows and a record of each import. `PRAGMA user_version` 1.
+/// - `audio/<sha256>.ogg`: verified audio (`HistoryAudioVault`).
+///
+/// It is separate from everything Keeper records: it never reads or writes the recording archive, its
+/// ledger, the transcript library or `Assistant Library`, and none of its IDs is a recording ID. Every
+/// entry's ID is in the imported-history namespace (`ImportedHistorySource`), which every outbound check
+/// refuses, so nothing here can be sent to a provider, handed off or exported.
+///
+/// - **Protected.** On iOS the folder, the database (and its journal) and every audio file use
+///   `completeUnlessOpen`. The folder is excluded from the iCloud device backup unless `includeInBackup`
+///   (owner decision pending; the history can be imported again from the export folder).
+/// - **Re-importable.** Importing the same folder again adds and changes nothing. An entry's ID comes from
+///   its lifelog's ID, so a lifelog in two exports, or in two day folders of one export, is kept once.
+/// - **Never downgraded.** A day read from a folder without `_complete.json` never replaces a day already
+///   imported complete, and an incomplete copy of a lifelog never replaces a complete one.
+/// - **One day at a time.** Each day is saved in one SQLite transaction, after its audio is copied and
+///   verified. A failure in a day rolls that day back; days saved before are kept, so importing again
+///   finishes the job without duplicates. An import the app stopped during is shown as interrupted.
+/// - **Never deleted.** A damaged file, or one from a newer version, is set aside beside it and a new one
+///   started.
+/// - **Read-only source.** The export folder is only ever read (`LimitlessExportFolder`).
+public actor LimitlessHistoryStore {
+    public static let folderName = "Limitless History"
+    public static let fileName = "history.sqlite3"
+    public static let audioFolderName = "audio"
+    public static let schemaVersion = 1
+
+    public nonisolated let directory: URL
+    public nonisolated let includeInBackup: Bool
+    private let support: URL
+    private let limits: HistoryLimits
+    private let now: @Sendable () -> Date
+    private var database: HistoryDatabase?
+    private var vault: HistoryAudioVault?
+    /// Files set aside since this store opened.
+    public private(set) var setAside: [String] = []
+
+    /// Called before each step that changes the database, with the step's name. Tests inject a full disk
+    /// or a stop here. It does nothing in the app.
+    private var checkpoint: @Sendable (String) throws -> Void = { _ in }
+
+    /// `support` is the app's support folder, the parent of `Limitless History`.
+    public init(support: URL, includeInBackup: Bool = false, limits: HistoryLimits = .standard,
+                now: @escaping @Sendable () -> Date = { Date() }) {
+        self.support = support
+        self.includeInBackup = includeInBackup
+        self.limits = limits
+        self.now = now
+        directory = support.appending(path: Self.folderName, directoryHint: .isDirectory)
+    }
+
+    func setCheckpoint(_ checkpoint: @escaping @Sendable (String) throws -> Void) { self.checkpoint = checkpoint }
+    /// Tests only: closes the connection, as a relaunch would.
+    func close() {
+        database = nil
+        vault = nil
+    }
+    /// Tests only: runs SQL on the open file.
+    func executeForTests(_ sql: String) throws { try requireOpen().execute(sql) }
+
+    public func open() throws { _ = try requireOpen() }
+
+    // MARK: Importing
+
+    /// Imports an export folder (`LimitlessExportFolder`). Throws `HistoryFolderError` when the folder
+    /// can't be read at all, and `HistoryStoreError` when the store can't be opened. Otherwise returns what
+    /// happened, including an import that stopped partway (`HistoryImportState.stopped`).
+    public func importFolder(at url: URL) throws -> HistoryImportReport {
+        let folder = try LimitlessExportFolder(root: url, limits: limits)
+        return try importFolder(folder)
+    }
+
+    public func importFolder(_ folder: LimitlessExportFolder) throws -> HistoryImportReport {
+        let db = try requireOpen()
+        guard let vault else { throw HistoryStoreError.unavailable("The history's audio folder could not be opened.") }
+        let own = vault.directory.deletingLastPathComponent().path
+        guard folder.root.path != own, !folder.root.path.hasPrefix(own + "/") else { throw HistoryStoreError.folderInsideHistory }
+        let listing = try folder.dayNames()
+        var report = HistoryImportReport(id: UUID().uuidString, started: now(), state: .running)
+        report.note(listing.problems)
+        try transaction(db, step: "history.import.begin") {
+            try db.execute("INSERT INTO imports (id, started, state, report) VALUES (?, ?, ?, ?)",
+                           [.text(report.id), .real(report.started.timeIntervalSince1970), .text(report.state.rawValue),
+                            .text(try Self.json(report))])
+        }
+        var stop: HistoryStopReason?
+        var cancelled = false
+        for day in listing.days {
+            if Task.isCancelled {
+                cancelled = true
+                break
+            }
+            let batch = folder.readDay(day)
+            report.daysRead += 1
+            report.note(batch.problems)
+            report.emptyWindows += batch.emptyWindows
+            var clips: [(window: HistoryAudioWindow, digest: String, bytes: Int64)] = []
+            for window in batch.windows {
+                do throws(HistoryAudioVault.Failure) {
+                    switch try vault.store(window, day: day, from: folder) {
+                    case .stored(let digest, let bytes), .present(let digest, let bytes):
+                        clips.append((window, digest, bytes))
+                    }
+                } catch {
+                    report.note([HistoryProblem(error.kind, day: day)])
+                    if error.full { stop = .full }
+                }
+                if stop != nil { break }
+            }
+            if stop != nil {
+                report.note([HistoryProblem(.dayNotSaved, day: day)])
+                break
+            }
+            do {
+                let counts = try saveDay(batch, clips: clips, importID: report.id, db: db)
+                report.daysSaved += 1
+                report.entriesAdded += counts.added
+                report.entriesChanged += counts.changed
+                report.entriesUnchanged += counts.unchanged
+                report.entriesRemoved += counts.removed
+                report.clipsAdded += counts.clipsAdded
+                report.clipsUnchanged += counts.clipsUnchanged
+                report.note(counts.problems)
+            } catch {
+                report.note([HistoryProblem(.dayNotSaved, day: day)])
+                stop = (error as? HistoryStoreError) == .full ? .full : .unavailable
+                break
+            }
+        }
+        report.finished = now()
+        report.stopReason = stop
+        if stop != nil {
+            report.state = .stopped
+        } else if cancelled {
+            report.state = .cancelled
+        } else {
+            let losesMaterial = report.problems.contains { !HistoryImportReport.informational.contains($0.kind) }
+            report.state = losesMaterial ? .partial : .complete
+        }
+        // If this can't be saved, the record stays `running` and reads as interrupted after the next open.
+        try? transaction(db, step: "history.import.finish") {
+            try db.execute("UPDATE imports SET finished = ?, state = ?, report = ? WHERE id = ?",
+                           [.optional(report.finished), .text(report.state.rawValue), .text(try Self.json(report)), .text(report.id)])
+        }
+        if let referenced = try? referencedDigests(db) { vault.prune(keeping: referenced) }
+        return report
+    }
+
+    private struct DayCounts {
+        var added = 0, changed = 0, unchanged = 0, removed = 0, clipsAdded = 0, clipsUnchanged = 0
+        var problems: [HistoryProblem] = []
+    }
+
+    /// Saves one day in one transaction: its entries, the day's state and its verified audio windows.
+    private func saveDay(_ batch: HistoryDayBatch, clips: [(window: HistoryAudioWindow, digest: String, bytes: Int64)],
+                         importID: String, db: HistoryDatabase) throws -> DayCounts {
+        var counts = DayCounts()
+        try transaction(db, step: "history.day.commit") {
+            counts = DayCounts()
+            switch batch.state {
+            case .complete, .incomplete, .truncated:
+                var stored: String?
+                try db.query("SELECT state FROM days WHERE day = ?", [.text(batch.day)]) { stored = $0.text(0) }
+                if stored == HistoryDayState.complete.rawValue && batch.state != .complete {
+                    counts.problems.append(HistoryProblem(.dayAlreadyComplete, day: batch.day))
+                    break
+                }
+                for entry in batch.entries {
+                    switch try upsert(entry, importID: importID, db: db) {
+                    case .added: counts.added += 1
+                    case .changed: counts.changed += 1
+                    case .unchanged: counts.unchanged += 1
+                    }
+                }
+                // A fuller read of the day replaces its earlier provisional entries: lifelogs read before
+                // from this day without `_complete.json` and no longer listed are removed. A day read only
+                // partway (truncated) removes nothing.
+                if batch.state != .truncated {
+                    let listed = Set(batch.entries.map(\.id))
+                    var provisional: [String] = []
+                    try db.query("SELECT id FROM entries WHERE source_day = ? AND complete = 0", [.text(batch.day)]) {
+                        provisional.append($0.text(0))
+                    }
+                    for id in provisional where !listed.contains(id) {
+                        try deleteEntry(id, db: db)
+                        counts.removed += 1
+                    }
+                }
+                let state = batch.state == .complete ? HistoryDayState.complete : .incomplete
+                try db.execute("""
+                    INSERT INTO days (day, state, time_zone, import_id, entries) VALUES (?, ?, ?, ?, ?)
+                    ON CONFLICT(day) DO UPDATE SET state = excluded.state, time_zone = excluded.time_zone,
+                        import_id = excluded.import_id, entries = excluded.entries
+                    """, [.text(batch.day), .text(state.rawValue), .optional(batch.timeZone), .text(importID),
+                          .integer(Int64(batch.entries.count))])
+            case .rejected, .absent:
+                break
+            }
+            for clip in clips {
+                var existing: String?
+                try db.query("SELECT digest FROM clips WHERE window_start = ? AND window_end = ?",
+                             [.integer(clip.window.startMilliseconds), .integer(clip.window.endMilliseconds)]) { existing = $0.text(0) }
+                if existing == nil {
+                    try db.execute("""
+                        INSERT INTO clips (window_start, window_end, digest, bytes, source_day, import_id) VALUES (?, ?, ?, ?, ?, ?)
+                        """, [.integer(clip.window.startMilliseconds), .integer(clip.window.endMilliseconds), .text(clip.digest),
+                              .integer(clip.bytes), .text(batch.day), .text(importID)])
+                    counts.clipsAdded += 1
+                } else if existing == clip.digest {
+                    counts.clipsUnchanged += 1
+                } else {
+                    // A saved window is never replaced, as the exporter never overwrites a saved file.
+                    counts.problems.append(HistoryProblem(.audioConflict, day: batch.day))
+                }
+            }
+        }
+        return counts
+    }
+
+    private enum UpsertOutcome { case added, changed, unchanged }
+
+    private func upsert(_ entry: HistoryEntry, importID: String, db: HistoryDatabase) throws -> UpsertOutcome {
+        var found = false
+        var storedComplete = false
+        var storedUpdated: Date?
+        var storedHash = ""
+        try db.query("SELECT complete, updated, content_hash FROM entries WHERE id = ?", [.text(entry.id)]) { row in
+            found = true
+            storedComplete = row.integer(0) != 0
+            storedUpdated = row.optionalDate(1)
+            storedHash = row.text(2)
+        }
+        let hash = entry.contentHash
+        guard found else {
+            try insert(entry, hash: hash, importID: importID, db: db)
+            return .added
+        }
+        // An incomplete copy never replaces a complete one.
+        if storedComplete && !entry.complete { return .unchanged }
+        if hash == storedHash {
+            if entry.complete && !storedComplete {
+                try db.execute("UPDATE entries SET complete = 1, source_day = ?, time_zone = ?, import_id = ? WHERE id = ?",
+                               [.text(entry.sourceDay), .optional(entry.timeZone), .text(importID), .text(entry.id)])
+            }
+            return .unchanged
+        }
+        // Different content: a complete copy replaces an incomplete one; otherwise the later `updatedAt`
+        // wins, and with no `updatedAt` to compare, the copy read last.
+        if entry.complete == storedComplete, let storedUpdated, let updated = entry.updated, updated < storedUpdated {
+            return .unchanged
+        }
+        try deleteEntry(entry.id, db: db)
+        try insert(entry, hash: hash, importID: importID, db: db)
+        return .changed
+    }
+
+    private func insert(_ entry: HistoryEntry, hash: String, importID: String, db: HistoryDatabase) throws {
+        try db.execute("""
+            INSERT INTO entries (id, title, start, end, source_day, time_zone, complete, updated, content_hash, import_id)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """, [.text(entry.id), .text(entry.title), .real(entry.start.timeIntervalSince1970), .real(entry.end.timeIntervalSince1970),
+                  .text(entry.sourceDay), .optional(entry.timeZone), .integer(entry.complete ? 1 : 0), .optional(entry.updated),
+                  .text(hash), .text(importID)])
+        for segment in entry.segments {
+            try db.execute("""
+                INSERT INTO segments (entry_id, ordinal, kind, depth, speaker, start, end, text, hash)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """, [.text(entry.id), .integer(Int64(segment.ordinal)), .text(segment.kind.rawValue), .integer(Int64(segment.depth)),
+                      .optional(segment.speaker), .optional(segment.start), .optional(segment.end), .text(segment.text),
+                      .text(HistoryIdentifiers.segmentHash(entryID: entry.id, ordinal: segment.ordinal, text: segment.text))])
+            try db.execute("INSERT INTO segment_fts (rowid, text) VALUES (?, ?)", [.integer(db.lastInsertedRow), .text(segment.text)])
+        }
+    }
+
+    private func deleteEntry(_ id: String, db: HistoryDatabase) throws {
+        try db.execute("DELETE FROM segment_fts WHERE rowid IN (SELECT id FROM segments WHERE entry_id = ?)", [.text(id)])
+        try db.execute("DELETE FROM segments WHERE entry_id = ?", [.text(id)])
+        try db.execute("DELETE FROM entries WHERE id = ?", [.text(id)])
+    }
+
+    private func referencedDigests(_ db: HistoryDatabase) throws -> Set<String> {
+        var digests = Set<String>()
+        try read(db) { try db.query("SELECT DISTINCT digest FROM clips") { digests.insert($0.text(0)) } }
+        return digests
+    }
+
+    // MARK: Reading
+
+    /// The entries that start on `day` (`yyyy-MM-dd`) in `timeZone`, by start time. Each lifelog is listed
+    /// once, on the day it starts, however many export days or imports it came from.
+    public func entries(onDay day: String, timeZone: TimeZone) throws -> [HistoryEntrySummary] {
+        guard let interval = HistoryTime.interval(ofDay: day, in: timeZone) else { return [] }
+        return try entries(startingIn: interval)
+    }
+
+    /// The entries that start in `interval`, by start time.
+    public func entries(startingIn interval: DateInterval) throws -> [HistoryEntrySummary] {
+        let db = try requireOpen()
+        var found: [HistoryEntrySummary] = []
+        try read(db) {
+            try db.query("""
+                SELECT id, title, start, end, complete, source_day FROM entries WHERE start >= ? AND start < ? ORDER BY start, id
+                """, [.real(interval.start.timeIntervalSince1970), .real(interval.end.timeIntervalSince1970)]) { row in
+                found.append(HistoryEntrySummary(id: row.text(0), title: row.text(1), start: Date(timeIntervalSince1970: row.real(2)),
+                                                 end: Date(timeIntervalSince1970: row.real(3)), complete: row.integer(4) != 0,
+                                                 sourceDay: row.text(5)))
+            }
+        }
+        return found
+    }
+
+    /// One entry with its segments. Nil for an ID that is not a stored entry, a recording ID included.
+    public func entry(id: String) throws -> HistoryEntry? {
+        guard ImportedHistorySource.isWellFormed(id) else { return nil }
+        let db = try requireOpen()
+        var entry: HistoryEntry?
+        try read(db) {
+            try db.query("""
+                SELECT id, title, start, end, source_day, time_zone, complete, updated FROM entries WHERE id = ?
+                """, [.text(id)]) { row in
+                entry = HistoryEntry(id: row.text(0), title: row.text(1), start: Date(timeIntervalSince1970: row.real(2)),
+                                     end: Date(timeIntervalSince1970: row.real(3)), sourceDay: row.text(4), timeZone: row.optionalText(5),
+                                     complete: row.integer(6) != 0, updated: row.optionalDate(7), segments: [])
+            }
+            guard entry != nil else { return }
+            try db.query("""
+                SELECT ordinal, kind, depth, text, speaker, start, end FROM segments WHERE entry_id = ? ORDER BY ordinal
+                """, [.text(id)]) { row in
+                entry?.segments.append(Self.segment(row, from: 0))
+            }
+        }
+        return entry
+    }
+
+    /// Segments holding `phrase` (its words in order, ignoring case and diacritics), best match first, at
+    /// most `limit` (1 to 500). The phrase is always quoted, so no word in it is read as search syntax.
+    public func search(phrase: String, limit: Int = 50) throws -> [HistorySearchHit] {
+        let words = phrase.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !words.isEmpty, words.utf8.count <= 1_000 else { return [] }
+        let expression = "\"" + words.replacingOccurrences(of: "\"", with: "\"\"") + "\""
+        let db = try requireOpen()
+        var hits: [HistorySearchHit] = []
+        try read(db) {
+            try db.query("""
+                SELECT s.ordinal, s.kind, s.depth, s.text, s.speaker, s.start, s.end, s.entry_id, s.hash, e.title, e.start
+                FROM segment_fts JOIN segments s ON s.id = segment_fts.rowid JOIN entries e ON e.id = s.entry_id
+                WHERE segment_fts MATCH ? ORDER BY segment_fts.rank, e.start DESC, s.ordinal LIMIT ?
+                """, [.text(expression), .integer(Int64(min(max(limit, 1), 500)))]) { row in
+                hits.append(HistorySearchHit(entryID: row.text(7), entryTitle: row.text(9),
+                                             entryStart: Date(timeIntervalSince1970: row.real(10)),
+                                             segment: Self.segment(row, from: 0), segmentHash: row.text(8)))
+            }
+        }
+        return hits
+    }
+
+    /// Verified audio whose window overlaps `interval`, by window start. Only files still present with their
+    /// recorded size are returned; each URL is inside the history's own audio folder, for playback here.
+    public func clips(overlapping interval: DateInterval) throws -> [HistoryAudioClip] {
+        let db = try requireOpen()
+        guard let vault else { return [] }
+        var rows: [(Int64, Int64, String, Int64)] = []
+        try read(db) {
+            try db.query("""
+                SELECT window_start, window_end, digest, bytes FROM clips WHERE window_start < ? AND window_end > ?
+                ORDER BY window_start, window_end
+                """, [.integer(Int64((interval.end.timeIntervalSince1970 * 1000).rounded(.up))),
+                      .integer(Int64((interval.start.timeIntervalSince1970 * 1000).rounded(.down)))]) { row in
+                rows.append((row.integer(0), row.integer(1), row.text(2), row.integer(3)))
+            }
+        }
+        return rows.compactMap { start, end, digest, bytes in
+            vault.fileURL(digest: digest, bytes: bytes).map {
+                HistoryAudioClip(start: Date(timeIntervalSince1970: Double(start) / 1000), end: Date(timeIntervalSince1970: Double(end) / 1000),
+                                 digest: digest, bytes: bytes, fileURL: $0)
+            }
+        }
+    }
+
+    /// Whether a clip's file still has its size and SHA-256, read again in full (before playback, say).
+    public func verify(_ clip: HistoryAudioClip) throws -> Bool {
+        _ = try requireOpen()
+        return vault?.verify(digest: clip.digest, bytes: clip.bytes) ?? false
+    }
+
+    /// Every import, newest first.
+    public func imports() throws -> [HistoryImportReport] {
+        let db = try requireOpen()
+        var reports: [HistoryImportReport] = []
+        try read(db) {
+            try db.query("SELECT report, state FROM imports ORDER BY started DESC, id") { row in
+                guard var report = try? JSONDecoder().decode(HistoryImportReport.self, from: Data(row.text(0).utf8)) else { return }
+                report.state = HistoryImportState(rawValue: row.text(1)) ?? report.state
+                reports.append(report)
+            }
+        }
+        return reports
+    }
+
+    /// The days in `timeZone` that have at least one entry, oldest first.
+    public func dayNames(timeZone: TimeZone) throws -> [String] {
+        let db = try requireOpen()
+        var starts: [Double] = []
+        try read(db) { try db.query("SELECT start FROM entries ORDER BY start") { starts.append($0.real(0)) } }
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = timeZone
+        var names: [String] = []
+        for start in starts {
+            let parts = calendar.dateComponents([.year, .month, .day], from: Date(timeIntervalSince1970: start))
+            guard let year = parts.year, let month = parts.month, let day = parts.day else { continue }
+            let name = String(format: "%04d-%02d-%02d", year, month, day)
+            if names.last != name { names.append(name) }
+        }
+        return names
+    }
+
+    /// How many entries, segments and audio windows are stored.
+    public func counts() throws -> (entries: Int, segments: Int, clips: Int) {
+        let db = try requireOpen()
+        var result = (entries: 0, segments: 0, clips: 0)
+        try read(db) {
+            try db.query("SELECT (SELECT count(*) FROM entries), (SELECT count(*) FROM segments), (SELECT count(*) FROM clips)") { row in
+                result = (Int(row.integer(0)), Int(row.integer(1)), Int(row.integer(2)))
+            }
+        }
+        return result
+    }
+
+    private static func segment(_ row: HistoryRow, from column: Int32) -> HistorySegment {
+        HistorySegment(ordinal: Int(row.integer(column)), kind: HistorySegmentKind(rawValue: row.text(column + 1)) ?? .other,
+                       depth: Int(row.integer(column + 2)), text: row.text(column + 3), speaker: row.optionalText(column + 4),
+                       start: row.optionalDate(column + 5), end: row.optionalDate(column + 6))
+    }
+
+    static func json<T: Encodable>(_ value: T) throws -> String {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        return String(decoding: try encoder.encode(value), as: UTF8.self)
+    }
+
+    // MARK: Opening
+
+    private func requireOpen() throws -> HistoryDatabase {
+        if let database { return database }
+        do {
+            return try openStore()
+        } catch {
+            database = nil
+            vault = nil
+            throw mapped(error)
+        }
+    }
+
+    private func openStore() throws -> HistoryDatabase {
+        let folder = try prepareDirectory()
+        let audio = try prepareFolder(folder.appending(path: Self.audioFolderName, directoryHint: .isDirectory))
+        let file = folder.appending(path: Self.fileName)
+        try checkFile(file)
+        if !FileManager.default.fileExists(atPath: file.path) { try checkpoint("history.create") }
+        var opened: HistoryDatabase? = try HistoryDatabase(url: file, create: true)
+        switch try state(of: opened!) {
+        case .current:
+            break
+        case .empty:
+            try migrate(opened!)
+        case .unusable:
+            opened = nil
+            try setFileAside(file, in: folder)
+            try checkpoint("history.create")
+            opened = try HistoryDatabase(url: file, create: true)
+            guard try state(of: opened!) == .empty else {
+                throw HistoryStoreError.unavailable("The Limitless history could not be started again.")
+            }
+            try migrate(opened!)
+        }
+        let db = opened!
+        try db.execute("PRAGMA secure_delete = ON")
+        // An import the app stopped during.
+        try transaction(db, step: "history.recover") {
+            try db.execute("UPDATE imports SET state = ? WHERE state = ?",
+                           [.text(HistoryImportState.interrupted.rawValue), .text(HistoryImportState.running.rawValue)])
+        }
+        let vault = HistoryAudioVault(directory: audio, limits: limits)
+        database = db
+        self.vault = vault
+        var digests = Set<String>()
+        try db.query("SELECT DISTINCT digest FROM clips") { digests.insert($0.text(0)) }
+        vault.prune(keeping: digests)
+        return db
+    }
+
+    /// `Limitless History` inside the support folder, at the support folder's real path, so SQLite can open
+    /// the file with `SQLITE_OPEN_NOFOLLOW`. It must be a real folder, never a link.
+    private func prepareDirectory() throws -> URL {
+        let files = FileManager.default
+        if !files.fileExists(atPath: support.path) {
+            try files.createDirectory(at: support, withIntermediateDirectories: true)
+        }
+        guard let real = realpath(support.path, nil) else {
+            throw HistoryStoreError.unavailable("Keeper's support folder could not be opened.")
+        }
+        let container = URL(fileURLWithPath: String(cString: real), isDirectory: true)
+        free(real)
+        let folder = try prepareFolder(container.appending(path: Self.folderName, directoryHint: .isDirectory))
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = !includeInBackup
+        var marked = folder
+        try marked.setResourceValues(values)
+        return folder
+    }
+
+    private func prepareFolder(_ folder: URL) throws -> URL {
+        let files = FileManager.default
+        if let attributes = try? files.attributesOfItem(atPath: folder.path) {
+            guard attributes[.type] as? FileAttributeType == .typeDirectory else {
+                throw HistoryStoreError.unavailable("\(folder.lastPathComponent) is not a folder inside Keeper's support folder.")
+            }
+            return folder
+        }
+        try checkpoint("history.directory.create")
+        #if os(iOS)
+        try files.createDirectory(at: folder, withIntermediateDirectories: false,
+                                  attributes: [.protectionKey: FileProtectionType.completeUnlessOpen])
+        #else
+        try files.createDirectory(at: folder, withIntermediateDirectories: false)
+        #endif
+        return folder
+    }
+
+    private func checkFile(_ file: URL) throws {
+        guard let attributes = try? FileManager.default.attributesOfItem(atPath: file.path) else { return }
+        let links = (attributes[.referenceCount] as? NSNumber)?.intValue ?? 1
+        guard attributes[.type] as? FileAttributeType == .typeRegular, links == 1 else {
+            throw HistoryStoreError.unavailable("The Limitless history is not a regular file, so Keeper won't open it.")
+        }
+    }
+
+    enum FileState: Equatable { case current, empty, unusable }
+
+    static let requiredTables: Set<String> = ["imports", "days", "entries", "segments", "segment_fts", "clips"]
+
+    private func state(of db: HistoryDatabase) throws -> FileState {
+        do {
+            var version: Int64 = -1
+            try db.query("PRAGMA user_version") { version = $0.integer(0) }
+            var tables: Set<String> = []
+            try db.query("SELECT name FROM sqlite_master WHERE type = 'table'") { tables.insert($0.text(0)) }
+            if version == 0 && tables.isEmpty { return .empty }
+            guard version == Int64(Self.schemaVersion), tables.isSuperset(of: Self.requiredTables) else { return .unusable }
+            var check = ""
+            try db.query("PRAGMA quick_check") { if check.isEmpty { check = $0.text(0) } }
+            return check == "ok" ? .current : .unusable
+        } catch let failure as HistorySQLiteFailure {
+            guard failure.meansDamaged else { throw failure }
+            return .unusable
+        }
+    }
+
+    private static let journalSuffixes = ["-journal", "-wal", "-shm"]
+
+    /// Moves the file and any journal beside it to a new name. Never deletes.
+    private func setFileAside(_ file: URL, in folder: URL) throws {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = TimeZone(identifier: "UTC")
+        formatter.dateFormat = "yyyyMMdd'T'HHmmss"
+        let stamp = formatter.string(from: now())
+        var base = "history-set-aside-\(stamp)"
+        var attempt = 1
+        while ([""] + Self.journalSuffixes).contains(where: {
+            FileManager.default.fileExists(atPath: folder.appending(path: base + ".sqlite3" + $0).path)
+        }) {
+            attempt += 1
+            base = "history-set-aside-\(stamp)-\(attempt)"
+        }
+        for suffix in Self.journalSuffixes {
+            let companion = folder.appending(path: Self.fileName + suffix)
+            guard FileManager.default.fileExists(atPath: companion.path) else { continue }
+            try FileManager.default.moveItem(at: companion, to: folder.appending(path: base + ".sqlite3" + suffix))
+        }
+        try checkpoint("history.setAside")
+        try FileManager.default.moveItem(at: file, to: folder.appending(path: base + ".sqlite3"))
+        setAside.append(base + ".sqlite3")
+    }
+
+    private func migrate(_ db: HistoryDatabase) throws {
+        try transaction(db, step: "history.migrate.1.commit") {
+            try db.execute("""
+                CREATE TABLE imports (
+                    id TEXT PRIMARY KEY NOT NULL,
+                    started REAL NOT NULL,
+                    finished REAL,
+                    state TEXT NOT NULL,
+                    report TEXT NOT NULL
+                )
+                """)
+            try db.execute("""
+                CREATE TABLE days (
+                    day TEXT PRIMARY KEY NOT NULL,
+                    state TEXT NOT NULL CHECK (state IN ('complete', 'incomplete')),
+                    time_zone TEXT,
+                    import_id TEXT NOT NULL,
+                    entries INTEGER NOT NULL
+                )
+                """)
+            try db.execute("""
+                CREATE TABLE entries (
+                    id TEXT PRIMARY KEY NOT NULL,
+                    title TEXT NOT NULL,
+                    start REAL NOT NULL,
+                    end REAL NOT NULL,
+                    source_day TEXT NOT NULL,
+                    time_zone TEXT,
+                    complete INTEGER NOT NULL,
+                    updated REAL,
+                    content_hash TEXT NOT NULL,
+                    import_id TEXT NOT NULL
+                )
+                """)
+            try db.execute("CREATE INDEX entries_by_start ON entries (start)")
+            try db.execute("CREATE INDEX entries_by_day ON entries (source_day, complete)")
+            try db.execute("""
+                CREATE TABLE segments (
+                    id INTEGER PRIMARY KEY,
+                    entry_id TEXT NOT NULL,
+                    ordinal INTEGER NOT NULL,
+                    kind TEXT NOT NULL,
+                    depth INTEGER NOT NULL,
+                    speaker TEXT,
+                    start REAL,
+                    end REAL,
+                    text TEXT NOT NULL,
+                    hash TEXT NOT NULL,
+                    UNIQUE (entry_id, ordinal)
+                )
+                """)
+            try db.execute("CREATE VIRTUAL TABLE segment_fts USING fts5(text, tokenize='unicode61 remove_diacritics 2')")
+            try db.execute("""
+                CREATE TABLE clips (
+                    window_start INTEGER NOT NULL,
+                    window_end INTEGER NOT NULL,
+                    digest TEXT NOT NULL,
+                    bytes INTEGER NOT NULL,
+                    source_day TEXT NOT NULL,
+                    import_id TEXT NOT NULL,
+                    PRIMARY KEY (window_start, window_end)
+                )
+                """)
+            try db.execute("CREATE INDEX clips_by_end ON clips (window_end)")
+            try db.execute("PRAGMA user_version = \(Self.schemaVersion)")
+        }
+    }
+
+    // MARK: Transactions
+
+    private func transaction(_ db: HistoryDatabase, step: String, _ body: () throws -> Void) throws {
+        do {
+            try db.execute("BEGIN IMMEDIATE")
+        } catch {
+            throw mapped(error)
+        }
+        do {
+            try body()
+            try checkpoint(step)
+            try db.execute("COMMIT")
+        } catch {
+            rollBack(db)
+            throw mapped(error)
+        }
+    }
+
+    private func read(_ db: HistoryDatabase, _ body: () throws -> Void) throws {
+        do {
+            try db.execute("BEGIN")
+        } catch {
+            throw mapped(error)
+        }
+        do {
+            try body()
+            try db.execute("COMMIT")
+        } catch {
+            rollBack(db)
+            throw mapped(error)
+        }
+    }
+
+    /// A ROLLBACK that fails, or leaves the connection inside a transaction, drops the connection, so no
+    /// later write runs inside the failed one's transaction.
+    private func rollBack(_ db: HistoryDatabase) {
+        let rolledBack = (try? db.execute("ROLLBACK")) != nil
+        if !rolledBack || !db.isAutocommit {
+            database = nil
+            vault = nil
+        }
+    }
+
+    private func mapped(_ error: any Error) -> any Error {
+        if let failure = error as? HistorySQLiteFailure {
+            if failure.meansDamaged {
+                database = nil
+                vault = nil
+            }
+            return failure.meansFull ? HistoryStoreError.full : HistoryStoreError.unavailable(failure.detail)
+        }
+        if let posix = error as? POSIXError, posix.code == .ENOSPC { return HistoryStoreError.full }
+        if let cocoa = error as? CocoaError, cocoa.code == .fileWriteOutOfSpace { return HistoryStoreError.full }
+        return error
+    }
+}
+#endif
