@@ -32,8 +32,7 @@ final class KeeperRecapAlerts {
     /// Why the last tap couldn't turn alerts on, or nil.
     private(set) var note: String?
     private var permissionRead = 0
-    private static var announcing = false
-    private static var wakePending = false
+    private static let delivery = RecapAlertDelivery()
 
     private init() { settings = Self.loadSettings() }
 
@@ -128,19 +127,7 @@ final class KeeperRecapAlerts {
     /// a wake that stops between the two, or a store that can't be written, never announces an entry twice; an alert
     /// iOS refuses is tried again at the next wake. A store that can't be read (a locked iPhone) does nothing now.
     static func announceAfterWake() async {
-        // A second wake can arrive while iOS adds the first alert. Read its candidates only after
-        // the first delivery and ledger update finish, including any entries the second wake wrote.
-        guard !Task.isCancelled else { return }
-        if announcing {
-            wakePending = true
-            return
-        }
-        announcing = true
-        defer { announcing = false }
-        repeat {
-            wakePending = false
-            await announcePending()
-        } while wakePending && !Task.isCancelled
+        await delivery.run { await announcePending() }
     }
 
     private static func announcePending() async {

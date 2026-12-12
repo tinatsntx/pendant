@@ -7,6 +7,32 @@ import PendantModels
 // `RecapWording.notification(for:)`) and the route its tap opens. The app's adapter (`KeeperRecapAlerts`) only asks
 // iOS. Nothing here carries a title, a prompt, an answer, a quote or a recording ID: only opaque entry IDs.
 
+/// Keep the read, post and ledger update together across suspensions. Each wake waits its turn
+/// and delivers in its own task, so expiration of an earlier wake cannot cancel a later one.
+@MainActor
+public final class RecapAlertDelivery {
+    private var delivering = false
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    public init() {}
+
+    public func run(_ deliver: @MainActor () async -> Void) async {
+        guard !Task.isCancelled else { return }
+        if delivering {
+            await withCheckedContinuation { waiters.append($0) }
+        } else {
+            delivering = true
+        }
+        // Transfer the turn directly, even if this wake expired while it waited.
+        defer {
+            if waiters.isEmpty { delivering = false }
+            else { waiters.removeFirst().resume() }
+        }
+        guard !Task.isCancelled else { return }
+        await deliver()
+    }
+}
+
 /// The owner's choice, kept outside the store (no text in it). Off until the owner turns it on.
 public struct RecapAlertSettings: Codable, Sendable, Equatable {
     public var enabled: Bool

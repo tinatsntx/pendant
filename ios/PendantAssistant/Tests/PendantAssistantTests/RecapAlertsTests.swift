@@ -154,3 +154,44 @@ private func alertEntry(_ id: String, kind: RecapKind, created: String, notify: 
     let json = String(decoding: data, as: UTF8.self)
     #expect(json.contains("enabled") && json.contains("since"))
 }
+
+/// Each wake owns its delivery. An expired wake must finish its ledger update before the next read.
+@Test @MainActor func overlappingRecapWakesKeepTheirOwnCancellation() async {
+    let delivery = RecapAlertDelivery()
+    var events: [String] = []
+    let (started, signal) = AsyncStream<Void>.makeStream()
+    var starts = started.makeAsyncIterator()
+    var release: CheckedContinuation<Void, Never>?
+    let first = Task { @MainActor in
+        await delivery.run {
+            events.append("posted")
+            await withCheckedContinuation { pause in
+                release = pause
+                signal.yield(())
+            }
+            events.append("recorded")
+        }
+    }
+    _ = await starts.next()
+    first.cancel()
+    let expired = Task { @MainActor in
+        signal.yield(())
+        await delivery.run { events.append("expired") }
+    }
+    _ = await starts.next()
+    expired.cancel()
+    let next = Task { @MainActor in
+        signal.yield(())
+        await delivery.run { events.append("next") }
+        return events
+    }
+    _ = await starts.next()
+    #expect(events == ["posted"])
+    release?.resume()
+    await first.value
+    await expired.value
+    let atCompletion = await next.value
+    #expect(atCompletion == ["posted", "recorded", "next"])
+    await delivery.run { events.append("retry") }
+    #expect(events == ["posted", "recorded", "next", "retry"])
+}
