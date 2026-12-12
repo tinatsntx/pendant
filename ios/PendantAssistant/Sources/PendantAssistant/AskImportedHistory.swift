@@ -198,6 +198,8 @@ public enum ImportedHistoryPrivacy {
         public var privateLeftOut: Bool
         /// The Private days can't be read, so every segment was left out.
         public var daysUnknown: Bool
+        /// Earlier turns whose imported readings all passed the same day check as the current segments.
+        var allowedTurns = Set<String>()
     }
 
     /// Judges `segments` now, in order:
@@ -211,6 +213,12 @@ public enum ImportedHistoryPrivacy {
     /// Explicit History browsing doesn't use this: Private switches still don't hide it there.
     public static func judge(_ segments: [ImportedSegment], marks: any PrivacyMarks) async -> Judgement {
         guard !segments.isEmpty else { return Judgement(allowed: [], privateLeftOut: false, daysUnknown: false) }
+        return await judge(segments, marks: marks, earlierSpans: [:])
+    }
+
+    /// Assembly can have earlier answers based on history even when only recordings matched this question.
+    static func judge(_ segments: [ImportedSegment], marks: any PrivacyMarks,
+                      earlierSpans: [String: [DateInterval]]) async -> Judgement {
         let checked = await SourceCheck.filter(segments.map { SourcedItem(sources: [$0.entryID], value: $0) }, marks: marks,
                                                destination: .onDevice)
         var kept = checked.allowed.compactMap { item -> ImportedSegment? in
@@ -228,7 +236,11 @@ public enum ImportedHistoryPrivacy {
             }
             return true
         }
-        return Judgement(allowed: kept, privateLeftOut: leftOut, daysUnknown: false)
+        let allowedTurns = earlierSpans.filter { _, spans in
+            !spans.isEmpty && !spans.contains(where: { touchesPrivateDay($0, stretches) })
+        }.keys
+        return Judgement(allowed: kept, privateLeftOut: leftOut || allowedTurns.count < earlierSpans.count,
+                         daysUnknown: false, allowedTurns: Set(allowedTurns))
     }
 
     /// Whether `span` touches any of `stretches`, a stretch's first instant included, as recordings' spans are judged.
@@ -239,8 +251,8 @@ public enum ImportedHistoryPrivacy {
 
 /// Finds imported history segments for a question, with the question words, the date scope and the person scope as
 /// recordings' retrieval reads them. The store's phrase search is reused, one bounded read per query: the question's
-/// own words together, then each of its first few words alone (`AskEngine.phraseWords`), as Ask's phrase fallback
-/// searches. Hits are ranked by how many of the question's own words they hold, then the earlier questions' words,
+/// own words together, then individual terms from this and earlier questions. Terms beyond `AskEngine.phraseWords`
+/// make the search incomplete. Hits are ranked by matches to the current question's words, then earlier questions' words,
 /// then the store's order. A person scope keeps hits whose speaker is that name or that sit near a mention of it in the
 /// same entry (`PassageRetriever.personRadius` segments). Every hit is judged by `ImportedHistoryPrivacy` before it may
 /// take a place, so left-out hits never crowd out allowed ones.
@@ -406,26 +418,32 @@ public struct ImportedHistoryRetriever: Sendable {
     /// readable at one revision throughout; each segment is still stored with the same hash; and neither the span read
     /// then nor the entry as stored now touches a Private day. Anything Ask can't confirm keeps the answer out.
     func readingsAllowed(_ ids: Set<String>, provenance: [String: [AskSourceProvenance]]) async -> Bool {
-        guard case .ready(let revision) = await reader.availability() else { return false }
+        await allowedReadingSpans(ids, provenance: provenance) != nil
+    }
+
+    /// Keep both the original and current spans for the final day check after all earlier turns have been read.
+    func allowedReadingSpans(_ ids: Set<String>, provenance: [String: [AskSourceProvenance]]) async -> [DateInterval]? {
+        guard !ids.isEmpty, case .ready(let revision) = await reader.availability() else { return nil }
         var spans: [DateInterval] = []
         for id in ids {
-            guard ImportedHistorySource.isWellFormed(id), let readings = provenance[id], !readings.isEmpty else { return false }
+            guard ImportedHistorySource.isWellFormed(id), let readings = provenance[id], !readings.isEmpty else { return nil }
             let reader = self.reader
-            guard let stored = try? await ImportedHistoryDeadline.run(deadline, { try await reader.entry(id) }) else { return false }
+            guard let stored = try? await ImportedHistoryDeadline.run(deadline, { try await reader.entry(id) }) else { return nil }
             let current = await ImportedHistoryPrivacy.judge(stored, marks: marks)
-            guard !current.daysUnknown else { return false }
+            guard !current.daysUnknown else { return nil }
             let byOrdinal = Dictionary(current.allowed.map { ($0.ordinal, $0) }, uniquingKeysWith: { first, _ in first })
             for reading in readings {
                 guard let ordinal = reading.segment, let hash = reading.segmentHash, let span = reading.span,
                       let now = byOrdinal[ordinal], now.entryID == id, now.segmentHash == hash,
-                      let currentSpan = now.span else { return false }
+                      let currentSpan = now.span else { return nil }
                 spans.append(contentsOf: [span, currentSpan])
             }
         }
         // A Private day marked during any entry read can cover the old, wider span alone.
         guard let stretches = await marks.privateDayStretches(),
-              !spans.contains(where: { ImportedHistoryPrivacy.touchesPrivateDay($0, stretches) }) else { return false }
-        return await reader.availability() == .ready(revision: revision)
+              !spans.contains(where: { ImportedHistoryPrivacy.touchesPrivateDay($0, stretches) }),
+              await reader.availability() == .ready(revision: revision) else { return nil }
+        return spans
     }
 }
 

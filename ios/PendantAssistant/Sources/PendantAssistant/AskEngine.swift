@@ -593,22 +593,21 @@ public struct AskEngine: Sendable {
 
         let recent = Array(earlier.suffix(Self.historyTurns))
         var allowedAnswers: [String: AskAnswer] = [:]
-        var historyAnswers = Set<String>()
+        var earlierSpans: [String: [DateInterval]] = [:]
         for earlierTurn in recent {
             guard let answer = earlierTurn.answer, answer.kind == .model,
                   !answer.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { continue }
             let usesHistory = answer.sources.contains(where: ImportedHistorySource.claimsNamespace)
             // If retrieval skipped history, keep its original reason even if the store has reopened.
-            guard !usesHistory || revision != nil, await answerMaySend(answer) else { continue }
+            guard !usesHistory || revision != nil, let spans = await allowedAnswerSpans(answer) else { continue }
             allowedAnswers[earlierTurn.id] = answer
-            if usesHistory { historyAnswers.insert(earlierTurn.id) }
+            if usesHistory { earlierSpans[earlierTurn.id] = spans }
         }
 
-        // Recheck after the earlier entries have been read. A re-import during those reads
-        // invalidates both the selected segments and any earlier answers based on history.
-        let checked = await allowedNow(passages, provenance: read, revision: revision, priorHistory: !historyAnswers.isEmpty)
-        if checked.historyChanged {
-            for id in historyAnswers { allowedAnswers.removeValue(forKey: id) }
+        // Recheck all imported spans together after the last entry read. A re-import invalidates them all.
+        let checked = await allowedNow(passages, provenance: read, revision: revision, earlierSpans: earlierSpans)
+        for id in earlierSpans.keys where !checked.allowedTurns.contains(id) {
+            allowedAnswers.removeValue(forKey: id)
         }
         let allowed = checked.passages.filter { $0.imported == nil || $0.imported?.provenance != nil }
         var sources = Set(allowed.compactMap { $0.recording?.recordingID })
@@ -676,22 +675,25 @@ public struct AskEngine: Sendable {
     /// The passages allowed now, in order: recordings by the shared source check with the provenance they were read
     /// with, imported segments by `ImportedHistoryPrivacy` and only while the history is still at `revision`.
     func allowedNow(_ passages: [AskPassage], provenance: [String: AskSourceProvenance]? = nil,
-                    revision: Int?, priorHistory: Bool = false) async -> (passages: [AskPassage], notices: [AskNotice], historyChanged: Bool) {
+                    revision: Int?, earlierSpans: [String: [DateInterval]] = [:]) async
+        -> (passages: [AskPassage], notices: [AskNotice], allowedTurns: Set<String>) {
         let recordings = passages.compactMap(\.recording)
         let keptRecordings = Set(await allowedNow(recordings, provenance: provenance))
         let segments = passages.compactMap(\.imported)
         var keptSegments = Set<ImportedSegment>()
         var notices: [AskNotice] = []
         var historyChanged = false
-        if !segments.isEmpty || priorHistory {
+        var allowedTurns = Set<String>()
+        if !segments.isEmpty || !earlierSpans.isEmpty {
             if let reader = importedHistory, let revision, await reader.availability() == .ready(revision: revision) {
-                let judged = await ImportedHistoryPrivacy.judge(segments, marks: marks)
+                let judged = await ImportedHistoryPrivacy.judge(segments, marks: marks, earlierSpans: earlierSpans)
                 if await reader.availability() != .ready(revision: revision) {
                     historyChanged = true
                 } else if judged.daysUnknown {
                     notices.append(.historyNotSearched(AskWording.historyDaysUnknown))
                 } else {
                     keptSegments = Set(judged.allowed)
+                    allowedTurns = judged.allowedTurns
                     if judged.privateLeftOut { notices.append(.historyPrivateLeftOut) }
                 }
             } else {
@@ -705,7 +707,7 @@ public struct AskEngine: Sendable {
             case .imported(let segment): keptSegments.contains(segment)
             }
         }
-        return (kept, notices, historyChanged)
+        return (kept, notices, allowedTurns)
     }
 
     /// The recording passages the shared source check allows now, each judged with the provenance it was read with.
@@ -724,18 +726,25 @@ public struct AskEngine: Sendable {
     /// while the answer came from pages since marked Private (review round 2 of PR #58, C3). A source with
     /// nothing recorded, or none at all, keeps the answer out.
     ///
-    /// Imported history behind the answer (phase 6a-4) is judged on its own (`ImportedHistoryRetriever.readingsAllowed`):
+    /// Imported history behind the answer (phase 6a-4) is judged on its own (`ImportedHistoryRetriever.allowedReadingSpans`):
     /// each segment it was given must still be stored as read, and touch no Private day then or now. The recordings
     /// behind it are judged exactly as before.
     func answerMaySend(_ answer: AskAnswer) async -> Bool {
+        await allowedAnswerSpans(answer) != nil
+    }
+
+    /// Nil excludes the whole answer. A recording-only answer has no imported spans to recheck.
+    func allowedAnswerSpans(_ answer: AskAnswer) async -> [DateInterval]? {
         guard !answer.sources.isEmpty,
-              answer.sources.allSatisfy({ !(answer.provenance[$0] ?? []).isEmpty }) else { return false }
+              answer.sources.allSatisfy({ !(answer.provenance[$0] ?? []).isEmpty }) else { return nil }
         let imported = answer.sources.filter(ImportedHistorySource.claimsNamespace)
         let recordings = answer.sources.subtracting(imported)
+        var spans: [DateInterval] = []
         if !imported.isEmpty {
-            guard let history = importedRetriever, await history.readingsAllowed(imported, provenance: answer.provenance)
-            else { return false }
-            guard !recordings.isEmpty else { return true }
+            guard let history = importedRetriever,
+                  let checked = await history.allowedReadingSpans(imported, provenance: answer.provenance) else { return nil }
+            spans = checked
+            guard !recordings.isEmpty else { return spans }
         }
         // One check per reading depth: the first reading of every source, then the second of those with two,
         // and so on, so every reading is judged.
@@ -749,10 +758,11 @@ public struct AskEngine: Sendable {
                 if let source = readings[index].snapshot(of: id) { snapshots[id] = source }
             }
             let item = [SourcedItem(sources: ids, value: answer.id)]
-            guard !(await SourceCheck.filter(item, marks: marks, snapshots: snapshots)).allowed.isEmpty else { return false }
+            guard !(await SourceCheck.filter(item, marks: marks, snapshots: snapshots)).allowed.isEmpty else { return nil }
         }
         let item = [SourcedItem(sources: recordings, value: answer.id)]
-        return !(await SourceCheck.filter(item, marks: marks)).allowed.isEmpty
+        guard !(await SourceCheck.filter(item, marks: marks)).allowed.isEmpty else { return nil }
+        return spans
     }
 
     // MARK: Imported history (phase 6a-4)

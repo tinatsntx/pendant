@@ -1104,6 +1104,41 @@ private struct ObservedImportedHistory: ImportedHistoryReading {
         }
     }
 
+    /// Only one of the old and current entry spans crosses midnight. A mark added while checking
+    /// another answer must exclude the affected answer alone, without reading either entry again.
+    @Test(arguments: [false, true])
+    func finalDayCheckKeepsUnaffectedTurns(widerOriginal: Bool) async throws {
+        let world = HistoryWorld()
+        let history = world.history
+        let marks = world.marks
+        let start = at("2026-11-20T23:55:00Z")
+        let later = askNoon("2026-11-22")
+        history.add(entryA, start: start, end: start.addingTimeInterval(widerOriginal ? 60 : 600), ["lantern"])
+        history.add(entryB, start: later, ["deposit"])
+        func prior(_ id: String, _ position: Int, _ text: String, _ date: Date, _ duration: TimeInterval) -> AskTurn {
+            let reading = AskSourceProvenance(importedSegment: 0, hash: hashOf(id, 0, text),
+                                              entrySpan: DateInterval(start: date, duration: duration))
+            let answer = AskAnswer(id: text, text: "Answer " + text, kind: .model, state: .complete, sources: [id],
+                                   provenance: [id: [reading]], answered: date)
+            return AskTurn(id: text, chatID: "c", position: position, question: text, scope: AskScope(), asked: date, answer: answer)
+        }
+        let earlier = [prior(entryA, 0, "lantern", start, widerOriginal ? 600 : 60), prior(entryB, 1, "deposit", later, 60)]
+        let turn = AskTurn(id: "t", chatID: "c", position: 2, question: "deposit", scope: AskScope(), asked: later)
+        var engine = try world.engine(apple: [.finish])
+        engine.importedHistory = ObservedImportedHistory(base: history, onEntry: {
+            if history.entryReadCount == 1 { marks.setStretches([dayStretch("2026-11-21")]) }
+        })
+        let current = ImportedSegment(entryID: entryB, ordinal: 0, segmentHash: hashOf(entryB, 0, "deposit"),
+                                      text: "deposit", entryStart: later, entryEnd: later.addingTimeInterval(60))
+        let result = await engine.assemble(turn, earlier: earlier, passages: [.imported(current)], revision: 1)
+        #expect(history.entryReadCount == 2)
+        let messages = result.messages.map(\.text)
+        #expect(Array(messages.prefix(4)) == ["lantern", AskPromptText.answerLeftOut, "deposit", "Answer deposit"])
+        #expect(result.sources == [entryB])
+        #expect(result.provenance[entryA] == nil)
+        #expect(result.notices == [.historyPrivateLeftOut])
+    }
+
     @Test func reimportDuringFollowUpDropsTheCurrentStalePassage() async throws {
         let world = HistoryWorld()
         let history = world.history
