@@ -466,21 +466,32 @@ public actor LimitlessHistoryStore {
 
     /// Segments holding `phrase` (its words in order, ignoring case and diacritics), best match first, at
     /// most `limit` (1 to 500). The phrase is always quoted, so no word in it is read as search syntax.
-    public func search(phrase: String, limit: Int = 50) throws -> [HistorySearchHit] {
+    ///
+    /// With `interval` (phase 6a-4, on-device Ask's date scope), only segments that start in it are found: a segment's
+    /// own start, or its entry's start when the segment has none. The same index is read; nothing is copied.
+    public func search(phrase: String, limit: Int = 50, startingIn interval: DateInterval? = nil) throws -> [HistorySearchHit] {
         let words = phrase.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !words.isEmpty, words.utf8.count <= 1_000, !words.utf8.contains(0) else { return [] }
         let expression = "\"" + words.replacingOccurrences(of: "\"", with: "\"\"") + "\""
         let db = try requireOpen()
         var hits: [HistorySearchHit] = []
+        var bindings: [HistoryValue] = [.text(expression)]
+        var scope = ""
+        if let interval {
+            scope = " AND COALESCE(s.start, e.start) >= ? AND COALESCE(s.start, e.start) < ?"
+            bindings += [.real(interval.start.timeIntervalSince1970), .real(interval.end.timeIntervalSince1970)]
+        }
+        bindings.append(.integer(Int64(min(max(limit, 1), 500))))
         try read(db) {
             try db.query("""
-                SELECT s.ordinal, s.kind, s.depth, s.text, s.speaker, s.start, s.end, s.entry_id, s.hash, e.title, e.start
+                SELECT s.ordinal, s.kind, s.depth, s.text, s.speaker, s.start, s.end, s.entry_id, s.hash, e.title, e.start, e.end
                 FROM segment_fts JOIN segments s ON s.id = segment_fts.rowid JOIN entries e ON e.id = s.entry_id
-                WHERE segment_fts MATCH ? ORDER BY segment_fts.rank, e.start DESC, s.ordinal LIMIT ?
-                """, [.text(expression), .integer(Int64(min(max(limit, 1), 500)))]) { row in
+                WHERE segment_fts MATCH ?\(scope) ORDER BY segment_fts.rank, e.start DESC, s.ordinal LIMIT ?
+                """, bindings) { row in
                 hits.append(HistorySearchHit(entryID: row.text(7), entryTitle: row.text(9),
                                              entryStart: Date(timeIntervalSince1970: row.real(10)),
-                                             segment: Self.segment(row, from: 0), segmentHash: row.text(8)))
+                                             segment: Self.segment(row, from: 0), segmentHash: row.text(8),
+                                             entryEnd: Date(timeIntervalSince1970: row.real(11))))
             }
         }
         return hits

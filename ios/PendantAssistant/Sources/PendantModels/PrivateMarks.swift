@@ -904,6 +904,15 @@ public struct StoredPrivacyMarks: PrivacyMarks {
         return !marks.dayMarks.isEmpty && archive.current == nil ? Self.stillChecking : nil
     }
 
+    /// The stretches the stored and held day marks cover now (phase 6a-4), for imported Limitless history in on-device
+    /// Ask. They are absolute times fixed by what each mark stores, so no time zone or archive index is read. Nil when
+    /// the marks file can't be read or a mark's stretch can't be (`PrivateMarkSet.coveredIntervals`).
+    public func privateDayStretches() async -> [DateInterval]? {
+        guard var marks = try? library.loadPrivateMarks() else { return nil }
+        marks.formUnion(pending.snapshot)
+        return marks.coveredIntervals
+    }
+
     /// The check itself, on what was read. `clock` is nil when the archive index is not current.
     public static func privateRecordings(among ids: Set<String>, marks: PrivateMarkSet, sources: [String: TranscriptSource],
                                          clock: ArchivePageClock?) -> Set<String> {

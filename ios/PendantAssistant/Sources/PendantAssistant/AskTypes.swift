@@ -66,17 +66,33 @@ public struct AskScope: Sendable, Equatable, Hashable, Codable {
 /// saved transcript's version and its covered span, as the passages carried them, and whether its passages
 /// disagreed. A follow-up judges the earlier answer by these as well as by the recording as it is then, so
 /// an answer drawn from pages marked Private since is never sent again (review round 2 of PR #58, C3).
+///
+/// For imported Limitless history (phase 6a-4) a reading is one segment the answer was given: its entry's span in
+/// `span`, the segment's place in `segment` and its `HistoryIdentifiers.segmentHash` in `segmentHash`, so a follow-up
+/// sends the answer again only while that segment is still stored as read and its span touches no Private day.
+/// Answers stored before 6a-4 have neither field and decode as before.
 public struct AskSourceProvenance: Sendable, Equatable, Codable {
     public var revision: String?
     public var version: String?
     public var span: DateInterval?
     public var untrusted: Bool
+    /// An imported segment's position in its entry (imported history only).
+    public var segment: Int?
+    /// An imported segment's hash as read (imported history only).
+    public var segmentHash: String?
 
     public init(revision: String?, version: String?, span: DateInterval?, untrusted: Bool = false) {
         self.revision = revision
         self.version = version
         self.span = span
         self.untrusted = untrusted
+    }
+
+    /// The reading of one imported segment: its entry's span, its position and its hash.
+    public init(importedSegment ordinal: Int, hash: String, entrySpan: DateInterval) {
+        self.init(revision: nil, version: nil, span: entrySpan)
+        segment = ordinal
+        segmentHash = hash
     }
 
     /// The source this reading names for the shared source check; nil for an ID that is no recording.
@@ -88,6 +104,11 @@ public struct AskSourceProvenance: Sendable, Equatable, Codable {
 
 /// One citation in an answer: a passage the model was sent, cited by its number with a quote that was
 /// found in that passage's text (`AskCitations`). It keeps what a later "source changed" check needs.
+///
+/// A citation of imported Limitless history (phase 6a-4) uses the same fields, stored in the same columns:
+/// `recordingID` holds the entry's imported source ID (`limitless-history/…`, never a recording ID), `ordinal` the
+/// segment's position, `passageHash` its `HistoryIdentifiers.segmentHash`, `sourceVersion` the namespace's name, and
+/// both offsets are zero. `historyLink` opens it; `link` must not be played for it.
 public struct AskCitation: Sendable, Equatable, Hashable, Codable {
     /// The passage's number in the request, as the answer shows it ("[2]").
     public var number: Int
@@ -120,18 +141,76 @@ public struct AskCitation: Sendable, Equatable, Hashable, Codable {
         self.sourceVersion = sourceVersion
     }
 
-    /// Opens the audio at the passage's start.
+    /// Opens the audio at the passage's start. For a recording citation only (`isImported` is false).
     public var link: PassageLink { PassageLink(recordingID: recordingID, offset: startOffset) }
+
+    /// Whether it cites imported Limitless history rather than a recording.
+    public var isImported: Bool { ImportedHistorySource.claimsNamespace(recordingID) }
+
+    /// The imported entry and segment it cites, for a well-formed imported citation; nil otherwise.
+    public var historyLink: AskHistoryLink? {
+        AskHistoryLink(entryID: recordingID, segment: ordinal, segmentHash: passageHash)
+    }
+
+    /// Where a tap goes: the recording's passage, or the imported entry at its segment. Nil for a malformed claim of
+    /// the imported namespace, which opens nothing.
+    public var sourceLink: AskSourceLink? {
+        if isImported { return historyLink.map(AskSourceLink.history) }
+        return .recording(link)
+    }
+}
+
+/// An imported Limitless history entry and segment to open from Ask (phase 6a-4): the cited segment's entry ID,
+/// position and hash as Ask read it. Only a well-formed imported ID makes one, so a recording can never be opened as
+/// history. The app opens it as the history's own entry page, which says when the segment changed or the entry went.
+public struct AskHistoryLink: Sendable, Equatable, Hashable {
+    public let entryID: String
+    public let segment: Int
+    public let segmentHash: String
+
+    public init?(entryID: String, segment: Int, segmentHash: String) {
+        guard ImportedHistorySource.isWellFormed(entryID), segment >= 0, !segmentHash.isEmpty else { return nil }
+        self.entryID = entryID
+        self.segment = segment
+        self.segmentHash = segmentHash
+    }
+}
+
+/// Where a tap on an Ask citation or offered passage goes.
+public enum AskSourceLink: Sendable, Equatable, Hashable {
+    /// A recording's passage: `Destination.passage(recordingID:offset:)`.
+    case recording(PassageLink)
+    /// An imported Limitless history entry, at its segment (phase 6a-4).
+    case history(AskHistoryLink)
+
+    /// The recording passage, for a recording link.
+    public var passage: PassageLink? {
+        if case .recording(let link) = self { return link }
+        return nil
+    }
+
+    /// How the row names its source: "Limitless history" for imported history, nothing for a recording.
+    public var sourceLabel: String? {
+        if case .history = self { return ImportedHistorySource.label }
+        return nil
+    }
 }
 
 /// A passage offered instead of an answer: when no model can answer, or when phrase search finds words
 /// the passage index has no passage for.
+///
+/// An offered imported Limitless history segment (phase 6a-4) holds its entry's imported ID in `recordingID`, a zero
+/// offset, and its position and hash in `segment` and `segmentHash`; results stored before 6a-4 have neither.
 public struct AskSearchResult: Sendable, Equatable, Hashable, Codable {
     public var recordingID: String
     public var offset: TimeInterval
     /// When it was spoken, when known.
     public var date: Date?
     public var text: String
+    /// An imported segment's position in its entry (imported history only).
+    public var segment: Int?
+    /// An imported segment's hash as read (imported history only).
+    public var segmentHash: String?
 
     public init(recordingID: String, offset: TimeInterval, date: Date?, text: String) {
         self.recordingID = recordingID
@@ -140,7 +219,25 @@ public struct AskSearchResult: Sendable, Equatable, Hashable, Codable {
         self.text = text
     }
 
+    /// An offered imported segment.
+    public init(imported segment: ImportedSegment) {
+        self.init(recordingID: segment.entryID, offset: 0, date: segment.date, text: segment.text)
+        self.segment = segment.ordinal
+        self.segmentHash = segment.segmentHash
+    }
+
+    /// Opens the audio at the passage. For a recording result only (`isImported` is false).
     public var link: PassageLink { PassageLink(recordingID: recordingID, offset: offset) }
+
+    public var isImported: Bool { ImportedHistorySource.claimsNamespace(recordingID) }
+
+    /// Where a tap goes; nil for an imported result without a well-formed entry, segment and hash.
+    public var sourceLink: AskSourceLink? {
+        guard isImported else { return .recording(link) }
+        guard let segment, let segmentHash,
+              let link = AskHistoryLink(entryID: recordingID, segment: segment, segmentHash: segmentHash) else { return nil }
+        return .history(link)
+    }
 }
 
 /// Where an answer was written. In this build always on this iPhone (Gate 3c is off).
@@ -202,6 +299,14 @@ public enum AskNotice: Sendable, Equatable, Hashable, Codable {
     case notGrounded
     /// Phrase search found matches in Private recordings and left them out. Which ones is never said.
     case privateLeftOut
+    /// Imported Limitless history was sent to the model for this answer (phase 6a-4): it is labelled, stays on this
+    /// iPhone, and the chat is backed up like any other.
+    case quotesHistory
+    /// Imported Limitless history from days marked Private was left out (phase 6a-4).
+    case historyPrivateLeftOut
+    /// Imported Limitless history wasn't used, for this reason (an import running, its copy unreadable, Private days
+    /// that can't be checked, or the history changing while Ask read it).
+    case historyNotSearched(String)
 
     public var text: String {
         switch self {
@@ -209,6 +314,9 @@ public enum AskNotice: Sendable, Equatable, Hashable, Codable {
         case .marksUnavailable(let reason): AskWording.marksUnavailable(reason)
         case .notGrounded: AskWording.notGrounded
         case .privateLeftOut: AskWording.privateLeftOut
+        case .quotesHistory: AskWording.quotesHistory
+        case .historyPrivateLeftOut: AskWording.historyPrivateLeftOut
+        case .historyNotSearched(let reason): AskWording.historyNotSearched(reason)
         }
     }
 }
@@ -373,6 +481,17 @@ public enum AskWording {
     public static let privateLeftOut = "Matches in your Private recordings were left out."
     public static let stopped = "Stopped."
     public static let refused = "The model declined to answer this question."
+    /// Phase 6a-4: imported Limitless history in Ask.
+    public static let quotesHistory = "Some passages are from your imported Limitless history. They stayed on this iPhone; this chat is in your iCloud device backup like your other Ask chats."
+    public static let historyPrivateLeftOut = "Limitless history from days marked Private was left out."
+    public static let historyImporting = "An import is running"
+    public static let historyUnavailable = "Keeper couldn't open its copy of the history"
+    public static let historyChanged = "The history changed while Keeper read it"
+    public static let historyDaysUnknown = "Private days can't be checked right now"
+
+    public static func historyNotSearched(_ reason: String) -> String {
+        "\(reason), so your Limitless history wasn't used for this answer."
+    }
 
     public static func marksUnavailable(_ reason: String) -> String {
         "Private marks can't be checked right now, so recordings that might be Private were left out. \(reason)"

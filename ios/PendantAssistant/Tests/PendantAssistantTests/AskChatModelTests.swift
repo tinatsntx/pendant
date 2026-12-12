@@ -229,9 +229,10 @@ private func observed(_ session: AskChatSession) -> Published {
     #expect(turn.results.map(\.text) == ["The lantern budget is ninety coins."])
     #expect(turn.results.map(\.link) == [PassageLink(recordingID: askID(10), offset: 10)])
     // Each offered passage plays at its own passage (Mac verify V1).
-    #expect(turn.content.results.map(\.link) == [PassageLink(recordingID: askID(10), offset: 10)])
+    #expect(turn.content.results.map(\.link) == [.recording(PassageLink(recordingID: askID(10), offset: 10))])
     #expect(turn.content.results.map(\.result) == turn.results)
-    #expect(turn.content.results.map { AskRoute.playing($0.link) } == [.passage(recordingID: askID(10), offset: 10)])
+    #expect(turn.content.results.map { AskRoute.opening($0.link) } == [.passage(recordingID: askID(10), offset: 10)])
+    #expect(turn.content.results.allSatisfy { $0.sourceLabel == nil })
     #expect(turn.phase == .complete && !turn.canRetry)
     #expect(world.probes.apple.requests.isEmpty && world.probes.offPhoneRequests == 0)
 }
@@ -258,8 +259,10 @@ private func observed(_ session: AskChatSession) -> Published {
     let row = try #require(turn.content.citations.first)
     #expect(turn.content.citations.count == 1)
     #expect(row.citation == citation)
-    #expect(row.link == PassageLink(recordingID: askID(10), offset: 20))
-    #expect(AskRoute.playing(row.link) == .passage(recordingID: askID(10), offset: 20))
+    #expect(row.link == .recording(PassageLink(recordingID: askID(10), offset: 20)))
+    #expect(row.link.passage == PassageLink(recordingID: askID(10), offset: 20))
+    #expect(row.sourceLabel == nil)
+    #expect(AskRoute.opening(row.link) == .passage(recordingID: askID(10), offset: 20))
 }
 
 /// Mac verify V1: every route to a passage keeps its exact recording and offset.

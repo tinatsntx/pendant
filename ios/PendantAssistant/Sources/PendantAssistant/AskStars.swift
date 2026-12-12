@@ -43,6 +43,7 @@ public struct AskStars: Sendable {
     }
 
     public func star(_ citation: AskCitation) async throws {
+        guard !citation.isImported else { throw AskStarRefused() }
         try await history.star(starred(citation))
     }
 
@@ -80,7 +81,9 @@ public struct AskStars: Sendable {
     /// H3). Returns whether it is starred afterwards.
     @discardableResult
     public func toggle(_ citation: AskCitation) async throws -> Bool {
-        try await history.toggleStar(starred(citation))
+        // Stars mark recording passages only: imported Limitless history is never starred (phase 6a-4).
+        guard !citation.isImported else { throw AskStarRefused() }
+        return try await history.toggleStar(starred(citation))
     }
 
     /// As `toggle(_:)` for a citation, for a passage in the recording view.
@@ -130,4 +133,9 @@ public struct AskStars: Sendable {
             return StarListing(star: star, content: .privateTimeOnly)
         }
     }
+}
+
+/// A star asked for on something that isn't a recording passage: a citation of imported Limitless history (phase 6a-4).
+public struct AskStarRefused: Error, Sendable, Equatable {
+    public init() {}
 }

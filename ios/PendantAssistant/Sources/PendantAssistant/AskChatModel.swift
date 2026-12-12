@@ -15,6 +15,8 @@ public enum AskChatWording {
     public static let noModelChip = "No model here"
     public static let starChanged = "Changed since you starred it"
     public static let emptyChat = "Ask about your recordings. Answers are written on this iPhone and cite the passages they come from."
+    /// Phase 6a-4: how Ask uses imported Limitless history, shown with the chats list.
+    public static let historyNote = "Ask also searches Limitless history you imported, on this iPhone only, and labels what it quotes. It leaves out Limitless history from days marked Private. Ask chats, including quotes from it, are kept in your iCloud device backup."
     public static let historyUnreadable = "Your Ask history couldn't be read just now."
     /// Retry couldn't read the stored question, so nothing was asked.
     public static let retryUnreadable = "Your Ask history couldn't be read just now, so this question wasn't asked again. Try again."
@@ -160,8 +162,14 @@ public struct AskTurnDisplay: Sendable, Equatable, Identifiable {
     }
 
     /// Where tapping citation `number` plays from: its passage's start, as `Destination.passage(recordingID:offset:)`.
+    /// Nil for a citation of imported Limitless history, which plays nothing (`sourceLink(forCitation:)` opens it).
     public func link(forCitation number: Int) -> PassageLink? {
-        citations.first { $0.number == number }?.link
+        sourceLink(forCitation: number)?.passage
+    }
+
+    /// Where tapping citation `number` goes: its recording's passage, or the imported entry at the cited segment.
+    public func sourceLink(forCitation number: Int) -> AskSourceLink? {
+        citations.first { $0.number == number }?.sourceLink
     }
 
     /// What the turn shows under its answer; the chat screen draws exactly this.
@@ -171,17 +179,24 @@ public struct AskTurnDisplay: Sendable, Equatable, Identifiable {
 /// What one turn shows under its answer, in order: the "Not grounded" warning, the notices, the citations and
 /// the passages offered instead of an answer, each with the passage its tap plays. `AskTurnView` draws exactly
 /// this, so what it shows and where a tap goes are tested here (review round 1 of PR #60, Mac verify V1–V3).
+///
+/// Since phase 6a-4 a row can be imported Limitless history: its link opens the imported entry at its segment, never a
+/// recording, and its `sourceLabel` says "Limitless history" so the screen labels it.
 public struct AskTurnContent: Sendable, Equatable {
-    /// A citation and the passage its tap plays (`AskTurnDisplay.link(forCitation:)`).
+    /// A citation and where its tap goes (`AskTurnDisplay.sourceLink(forCitation:)`).
     public struct Citation: Sendable, Equatable, Hashable {
         public var citation: AskCitation
-        public var link: PassageLink
+        public var link: AskSourceLink
+        /// "Limitless history" for an imported citation; nil for a recording.
+        public var sourceLabel: String? { link.sourceLabel }
     }
 
-    /// A passage offered instead of an answer, and the passage its tap plays.
+    /// A passage offered instead of an answer, and where its tap goes.
     public struct Result: Sendable, Equatable, Hashable {
         public var result: AskSearchResult
-        public var link: PassageLink
+        public var link: AskSourceLink
+        /// "Limitless history" for an imported segment; nil for a recording.
+        public var sourceLabel: String? { link.sourceLabel }
     }
 
     /// "Not grounded in your recordings", when the answer cites nothing Keeper could check.
@@ -194,9 +209,9 @@ public struct AskTurnContent: Sendable, Equatable {
         notGrounded = turn.notGrounded ? AskWording.notGrounded : nil
         notices = turn.notices
         citations = turn.citations.compactMap { citation in
-            turn.link(forCitation: citation.number).map { Citation(citation: citation, link: $0) }
+            citation.sourceLink.map { Citation(citation: citation, link: $0) }
         }
-        results = turn.results.map { Result(result: $0, link: $0.link) }
+        results = turn.results.compactMap { result in result.sourceLink.map { Result(result: result, link: $0) } }
     }
 }
 
@@ -206,10 +221,20 @@ public enum AskRoute: Hashable, Sendable {
     case chat(String)
     /// `Destination.passage(recordingID:offset:)`, through the same recording view as Today and Search.
     case passage(recordingID: String, offset: TimeInterval)
+    /// An imported Limitless history entry at a cited segment (phase 6a-4), through the history's own entry page.
+    case history(AskHistoryLink)
 
     /// The recording opened at `link`'s passage: every play button in Ask goes here.
     public static func playing(_ link: PassageLink) -> AskRoute {
         .passage(recordingID: link.recordingID, offset: link.offset)
+    }
+
+    /// Where a citation or offered passage opens: its recording's passage, or the imported entry at its segment.
+    public static func opening(_ link: AskSourceLink) -> AskRoute {
+        switch link {
+        case .recording(let passage): playing(passage)
+        case .history(let history): .history(history)
+        }
     }
 }
 
