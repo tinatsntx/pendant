@@ -319,6 +319,27 @@ final class OggOpusStreamTests: XCTestCase {
         XCTAssertEqual(strongestFrequency(steady, sampleRate: 48_000), 440, accuracy: 4)
     }
 
+    func testPacketDurationCanChangeDuringPlaybackAndAfterSeeking() throws {
+        let short = try encodedTone(seconds: 1, packetFrames: 480)
+        let long = try encodedTone(seconds: 3, packetFrames: 2_880)
+        let regular = try encodedTone(seconds: 1)
+        var fixture = OggFixture()
+        fixture.segmentsPerPage = 20
+        fixture.endTrim = 200
+        let source = MemorySource(fixture.build(short + long + regular).data)
+        let info = try OggOpusStream.scan(source)
+        for start in [0.0, 0.75, 3.5] {
+            let reader = try OggOpusPCMReader(source: source, info: info, from: start)
+            let decoded = try decodeAll(reader)
+            XCTAssertEqual(reader.concealedPackets, 0)
+            XCTAssertEqual(decoded.starts.first, start)
+            XCTAssertEqual(decoded.samples.count, 240_000 - 312 - 200 - Int(start * 48_000))
+            let tail = decoded.samples.suffix(24_000)
+            guard tail.count == 24_000 else { return XCTFail("Missing final tone") }
+            XCTAssertEqual(strongestFrequency(tail, sampleRate: 48_000), 440, accuracy: 4)
+        }
+    }
+
     func testTenMillisecondPacketsKeepTheirDuration() throws {
         try checkTone(packetFrames: 480)
     }
