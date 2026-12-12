@@ -972,12 +972,21 @@ public enum TodoDedupe {
             // quote that names both actions cannot tell us which one the owner meant.
             // Deleted markers keep the marks, so the new quote alone can supply the verb.
             guard !marks.isEmpty, marks == otherMarks else { return false }
-            let spoken = Set((sources + otherSources).flatMap { source in
-                roleWords(QueryTerms.words(source.quote)).compactMap { actionByForm[$0] }
-            })
-            let firstSpoken = !spoken.isDisjoint(with: actions.subtracting(otherActions))
-            let secondSpoken = !spoken.isDisjoint(with: otherActions.subtracting(actions))
-            return firstSpoken != secondSpoken
+            let firstOnly = actions.subtracting(otherActions)
+            let secondOnly = otherActions.subtracting(actions)
+            var spoken: Set<String> = [], ambiguous: Set<String> = []
+            for source in sources + otherSources {
+                let words = QueryTerms.words(source.quote)
+                spoken.formUnion(roleWords(words).compactMap { actionByForm[$0] })
+                // Folding loses boundaries in "Cancel a room. Book a room". Even when
+                // "book" looks like a noun, its presence makes the other reading possible.
+                // It can veto a paraphrase but cannot establish one by itself.
+                ambiguous.formUnion(words.filter(contextualVerbs.contains))
+            }
+            let firstSpoken = !spoken.isDisjoint(with: firstOnly)
+            let secondSpoken = !spoken.isDisjoint(with: secondOnly)
+            guard firstSpoken != secondSpoken else { return false }
+            return ambiguous.isDisjoint(with: firstSpoken ? secondOnly : firstOnly)
         }
         if !shared.isEmpty {
             // A single shared object can fall below the ratio when only the verb form changed.
