@@ -87,15 +87,15 @@ final class KeeperAskService {
 
 // MARK: Ask tab
 
-/// The Ask tab: chats, newest first; a chat; and the recording a citation opens.
+/// The Ask tab shows chats and the sources their citations open.
 struct AskTab: View {
     @Environment(KeeperNavigation.self) private var navigation
-    /// The pages shown (`AskRoute`; a passage's page is built only by `AskRoute.playing`).
-    @State private var path: [AskRoute] = []
+    /// A cited entry can push a HistoryRoute for its audio after the AskRoute pages.
+    @State private var path = NavigationPath()
 
     var body: some View {
         NavigationStack(path: $path) {
-            AskChatsList(open: { path.append(.chat($0)) }, newChat: { path.append(.newChat(UUID())) })
+            AskChatsList(open: { path.append(AskRoute.chat($0)) }, newChat: { path.append(AskRoute.newChat(UUID())) })
                 .navigationDestination(for: AskRoute.self) { route in
                     switch route {
                     case .newChat:
@@ -115,8 +115,8 @@ struct AskTab: View {
             guard let request else { return }
             navigation.askRequest = nil
             switch request {
-            case .newChat: path = [.newChat(UUID())]
-            case .chat(let id): path = [.chat(id)]
+            case .newChat: path = NavigationPath([AskRoute.newChat(UUID())])
+            case .chat(let id): path = NavigationPath([AskRoute.chat(id)])
             }
         }
     }
