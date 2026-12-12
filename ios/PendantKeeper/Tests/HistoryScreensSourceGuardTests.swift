@@ -260,6 +260,23 @@ final class HistoryScreensSourceGuardTests: XCTestCase {
         XCTAssertTrue(days.contains("await shared.rememberTodayDays(days, zone: zone, ticket: ticket)"))
     }
 
+    func testTodayAndHistoryListTheSameAudioDays() throws {
+        let history = try code("KeeperHistory.swift")
+        let overview = section(history, from: "nonisolated static func overview(", to: "\n    }\n")
+        let today = section(history, from: "nonisolated static func days(matching", to: "await shared.rememberTodayDays(")
+        for read in [overview, today] {
+            let combined = read.contains("let days = try await store.historyDayNames(timeZone: zone)")
+            let separate = read.contains("store.dayNames(timeZone: zone)") && read.contains("store.audioDayNames(timeZone: zone)")
+            XCTAssertTrue(combined || separate, "Unfiltered days must include audio as well as entries")
+        }
+    }
+
+    func testAudioSliderUsesTheActualDurationEvenUnderOneSecond() throws {
+        let audio = try code("HistoryAudioViews.swift")
+        let slider = section(audio, from: "Slider(value:", to: "onEditingChanged:")
+        XCTAssertTrue(slider.contains("in: 0...player.duration)"))
+    }
+
     func testHistorySearchAndTodayIgnoreSupersededReads() throws {
         let views = try code("HistoryViews.swift")
         XCTAssertTrue(views.contains("if HistorySearchState.normalized(query) == nil"))

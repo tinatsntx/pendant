@@ -41,6 +41,20 @@ final class OggOpusStreamTests: XCTestCase {
         XCTAssertEqual(info.duration, Double(60 * 960 - 312) / rate, accuracy: 1e-12)
     }
 
+    func testTheStartingClockLeavesRoomForPlayback() {
+        // The last sample fits, but there is no room left for subsequent packet or decoder arithmetic.
+        // Keep this test safe to run on the original reader, too.
+        var fixture = OggFixture()
+        fixture.base = Int64.max - 960
+        assertRefuses(fixture.build([stubPacket(0)]).data, .damaged)
+    }
+
+    func testAnUntrimmedStreamStillNeedsItsFinalMarker() {
+        var fixture = OggFixture()
+        fixture.endOfStream = false
+        assertRefuses(fixture.build([stubPacket(0), stubPacket(1)]).data, .damaged)
+    }
+
     func testPacketLengthsComeFromEachTOC() throws {
         // RFC 6716 §3.1: 10, 20, 40 and 60 ms SILK, 2.5 ms CELT, a code 1 pair, a code 2 pair and a code 3 triple.
         let packets = [
