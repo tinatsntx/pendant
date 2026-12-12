@@ -1,13 +1,15 @@
 import Foundation
 
-/// Keeper's tabs from parity plan Phase 3 (§4): Today · Ask · Recordings · Pendant. Reminders join in Phase 4.
+/// Keeper's tabs from parity plan §4: Today · Ask · Reminders · Recordings · Pendant. Reminders joined in Phase 4a-2.
 ///
 /// The layout is an open owner decision [A]. To go back to the earlier four tabs (Today · Recordings · Sync ·
-/// Archive), change the `TabView` in `PendantKeeperApp.swift` back and drop `.ask` and `.pendant` here; the Sync
-/// and Archive screens themselves are unchanged, and the Pendant tab only switches between them.
+/// Archive), change the `TabView` in `PendantKeeperApp.swift` back and drop `.ask`, `.reminders` and `.pendant`
+/// here; the Sync and Archive screens themselves are unchanged, and the Pendant tab only switches between them.
+/// Dropping only `.reminders` (and its `tabContent` case) takes the Reminders tab away; the to-dos stay stored.
 enum KeeperTab: String, CaseIterable, Hashable, Sendable {
     case today
     case ask
+    case reminders
     case recordings
     case pendant
 
@@ -15,6 +17,7 @@ enum KeeperTab: String, CaseIterable, Hashable, Sendable {
         switch self {
         case .today: "Today"
         case .ask: "Ask"
+        case .reminders: "Reminders"
         case .recordings: "Recordings"
         case .pendant: "Pendant"
         }
@@ -24,6 +27,7 @@ enum KeeperTab: String, CaseIterable, Hashable, Sendable {
         switch self {
         case .today: "calendar"
         case .ask: "bubble.left.and.text.bubble.right"
+        case .reminders: "checklist"
         case .recordings: "waveform"
         case .pendant: "wave.3.right.circle"
         }

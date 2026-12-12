@@ -104,6 +104,8 @@ final class KeeperAutomation {
         }
         await KeeperTodos.chargeStep(engine: engine, store: store, deadline: deadline, afterTranscription: transcription,
                                      requestCharging: { try self.requestCharging(nil) })
+        // Phase 4a-2: the Reminders tab and its badge read again once the step has committed what it pulled.
+        KeeperRemindersService.shared.changed()
     }
 
     private static let cardRetriesKey = "keeper.conversation-cards.retries.v1"

@@ -2,8 +2,8 @@ import Foundation
 import XCTest
 @testable import PendantKeeper
 
-/// Keeper's tabs (parity plan Phase 3, owner decision [A]): Today · Ask · Recordings · Pendant, with the Sync and
-/// Archive screens, unchanged, reachable from Pendant.
+/// Keeper's tabs (parity plan §4, owner decision [A]): Today · Ask · Reminders · Recordings · Pendant, with the Sync
+/// and Archive screens, unchanged, reachable from Pendant. Reminders joined in phase 4a-2.
 final class KeeperTabsTests: XCTestCase {
     private func code(_ name: String) throws -> String {
         let app = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
@@ -18,10 +18,12 @@ final class KeeperTabsTests: XCTestCase {
         text.components(separatedBy: needle).count - 1
     }
 
-    func testTheTabsAreTodayAskRecordingsPendant() {
-        XCTAssertEqual(KeeperTab.allCases, [.today, .ask, .recordings, .pendant])
-        XCTAssertEqual(KeeperTab.allCases.map(\.title), ["Today", "Ask", "Recordings", "Pendant"])
+    func testTheTabsAreTodayAskRemindersRecordingsPendant() {
+        XCTAssertEqual(KeeperTab.allCases, [.today, .ask, .reminders, .recordings, .pendant])
+        XCTAssertEqual(KeeperTab.allCases.map(\.title), ["Today", "Ask", "Reminders", "Recordings", "Pendant"])
+        // Every tab has its own symbol; Reminders' is a checklist.
         XCTAssertEqual(Set(KeeperTab.allCases.map(\.systemImage)).count, KeeperTab.allCases.count)
+        XCTAssertEqual(KeeperTab.reminders.systemImage, "checklist")
         XCTAssertEqual(PendantTabSection.allCases, [.sync, .archive])
         XCTAssertEqual(PendantTabSection.allCases.map(\.title), ["Sync", "Archive"])
     }
@@ -31,6 +33,7 @@ final class KeeperTabsTests: XCTestCase {
         XCTAssertTrue(app.contains("ForEach(KeeperTab.allCases, id: \\.self)"))
         XCTAssertTrue(app.contains("case .today: KeeperLibraryTab(section: .today)"))
         XCTAssertTrue(app.contains("case .ask: AskTab()"))
+        XCTAssertTrue(app.contains("case .reminders: RemindersTab()"))
         XCTAssertTrue(app.contains("case .recordings: KeeperLibraryTab(section: .recordings)"))
         XCTAssertTrue(app.contains("case .pendant: PendantTab()"))
         // Sync and Archive are no longer tabs of their own: only the Pendant tab shows them.
@@ -83,6 +86,17 @@ final class KeeperTabsTests: XCTestCase {
             let named = try XCTUnwrap(views.range(of: title, range: start.upperBound..<views.endIndex), title)
             XCTAssertLessThan(stack.lowerBound, named.lowerBound, root)
         }
+    }
+
+    /// Phase 4a-2: the Reminders tab's badge counts the suggestions waiting for a decision and hides at zero; it is
+    /// read once the library is open, in the foreground, and again after a change or a Private mark, never polled.
+    func testTheRemindersTabHasItsBadge() throws {
+        let app = try code("PendantKeeperApp.swift")
+        XCTAssertTrue(app.contains(".badge(tab == .reminders ? reminders.badge : 0)"))
+        XCTAssertTrue(app.contains(".environment(delegate.reminders)"))
+        XCTAssertTrue(app.contains("let reminders = KeeperRemindersService.shared"))
+        XCTAssertTrue(app.contains("guard scenePhase == .active, automation.media != nil else { return }\n            await reminders.refreshBadge()"))
+        XCTAssertEqual(occurrences(of: "Task.sleep", in: app), 0)
     }
 
     /// Today's notes point to the Pendant tab, where Sync now lives.
