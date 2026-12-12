@@ -375,6 +375,23 @@ final class HistoryScreensSourceGuardTests: XCTestCase {
         }
     }
 
+    /// Ask and Today can show the same window. The departing page must not close the new page's player.
+    func testOnlyTheCurrentAudioPageCanCloseItsWindow() throws {
+        let audio = try code("HistoryAudioViews.swift")
+        let history = try code("KeeperHistory.swift")
+        XCTAssertTrue(audio.contains("@State private var audioOwner = UUID()"))
+        XCTAssertTrue(audio.contains("history.audioLink == link && history.audioOwner == audioOwner"))
+        XCTAssertTrue(audio.contains("history.openAudio(link, owner: audioOwner)"))
+        XCTAssertTrue(audio.contains(".onDisappear { history.closeAudio(owner: audioOwner) }"))
+        let load = section(audio, from: ".task(id: Reload(", to: ".task(id: player.isPlaying)")
+        XCTAssertTrue(load.contains("guard !Task.isCancelled else { return }"))
+        let open = section(history, from: "func openAudio(", to: "\n    }\n")
+        XCTAssertTrue(open.contains("audioOwner = owner"))
+        let close = section(history, from: "func closeAudio(", to: "\n    }\n")
+        XCTAssertTrue(close.contains("if let owner, owner != audioOwner { return }"))
+        XCTAssertTrue(close.contains("audioOwner = nil"))
+    }
+
     /// The screens say plainly what the history is, that it stays here, and what Private switches cover.
     func testTheScreensExplainTheSourceAndPrivateMarks() throws {
         let views = try code("HistoryViews.swift")

@@ -891,8 +891,13 @@ private struct ObservedImportedHistory: ImportedHistoryReading {
     let base: MemoryImportedHistory
     var onSearch: @Sendable () -> Void = {}
     var onEntry: @Sendable () -> Void = {}
+    var onAvailability: @Sendable () -> Void = {}
 
-    func availability() async -> ImportedHistoryAvailability { await base.availability() }
+    func availability() async -> ImportedHistoryAvailability {
+        let value = await base.availability()
+        onAvailability()
+        return value
+    }
 
     func segments(matching phrase: String, startingIn interval: DateInterval?, limit: Int) async throws -> [ImportedSegment] {
         onSearch()
@@ -977,6 +982,48 @@ private struct ObservedImportedHistory: ImportedHistoryReading {
         #expect(answer.notices.contains(.historyPrivateLeftOut))
         #expect(answer.kind != .allMatchesPrivate)
         #expect(answer.notices.contains(.searchIncomplete))
+    }
+
+    @Test(arguments: [false, true])
+    func historyTermBudgetLimitsAllPrivateClaims(extraTerm: Bool) async throws {
+        let world = HistoryWorld()
+        let day = "2026-11-20"
+        world.index.add(askID(10), day: day, ["alpha"])
+        world.marks.setRecordings([askID(10)])
+        world.history.add(entryA, start: askNoon(day), ["lantern"])
+        let engine = try world.engine(apple: [.finish])
+        let scope = AskScope(dates: .custom(from: day, through: day))
+        let question = "alpha bravo charlie delta echo foxtrot golf hotel" + (extraTerm ? " lantern" : "")
+        #expect(QueryTerms.plan(question: question).all.count == AskEngine.phraseWords + (extraTerm ? 1 : 0))
+        let answer = try #require(await collect(engine.ask(question, scope: scope)).turn?.answer)
+        #expect(world.history.phraseReads.contains { $0.phrase == "alpha" })
+        #expect(!world.history.phraseReads.contains { $0.phrase == "lantern" })
+        #expect((answer.kind == .allMatchesPrivate) == !extraTerm)
+        #expect(answer.notices.contains(.searchIncomplete) == extraTerm)
+        #expect(world.probes.apple.requests.isEmpty)
+    }
+
+    @Test func historyRecoveringDuringFollowUpKeepsOnlyTheOriginalNotice() async throws {
+        let world = HistoryWorld()
+        let history = world.history
+        history.add(entryA, start: askNoon("2026-11-20"), ["SYNTHETIC old lantern"])
+        let first = try world.engine(apple: [.text(#"SECRET-FIRST [1 "old lantern"]."#), .finish], recordings: false)
+        let opening = try #require(await collect(first.ask("lantern")).turn)
+        #expect(opening.answer?.sources.contains(entryA) == true)
+        let reads = history.entryReadCount
+        world.index.add(askID(10), day: "2026-11-29", ["The deposit is two months."])
+        history.set(.importing)
+        var later = try world.engine(apple: [.text(#"Two [1 "deposit is two months"]."#), .finish])
+        later.importedHistory = ObservedImportedHistory(base: history, onAvailability: {
+            history.set(.ready(revision: 2))
+        })
+        let answer = try #require(await collect(later.ask("deposit", chatID: opening.chatID)).turn?.answer)
+        #expect(answer.notices.contains(.historyNotSearched(AskWording.historyImporting)))
+        #expect(!answer.notices.contains(.historyNotSearched(AskWording.historyChanged)))
+        #expect(history.entryReadCount == reads)
+        #expect(answer.sources == [askID(10)])
+        #expect(world.probes.apple.requests.count == 2)
+        #expect(!sentText(world.probes.apple.requests.last).contains("SECRET-FIRST"))
     }
 
     @Test func cappedMentionsDoNotMakeAPersonSearchExhaustive() async throws {
