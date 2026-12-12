@@ -479,7 +479,24 @@ public enum TodoExtraction {
         return nil
     }
 
-    private static let interjections: Set<String> = ["look", "listen", "well", "hey", "alright", "also", "bueno", "oye"]
+    /// Inside a trigger, "get the book" names one event. A following instruction
+    /// can still start after its object, as in "when you get the book email Bob".
+    private static func instructionVerb(in words: ArraySlice<String>, after trigger: Int?) -> Int? {
+        guard let trigger else { return words.firstIndex(where: isClauseVerb) }
+        return words[(trigger + 1)...].indices.first { index in
+            isClauseVerb(words[index]) && !["the", "a", "an", "my", "your", "our", "their", "his", "her",
+                                            "el", "la", "los", "las", "un", "una"].contains(words[index - 1])
+        }
+    }
+
+    private static func isInterjection(_ tail: ArraySlice<String>) -> Bool {
+        guard let first = tail.first else { return false }
+        if ["hey", "hi", "hello", "hola", "oye"].contains(first) {
+            return tail.count <= 2 && !tail.dropFirst().contains(where: isClauseVerb)
+        }
+        return tail.count == 1 && ["look", "listen", "well", "alright", "also", "bueno", "mira",
+                                   "oh", "um", "actually", "anyway", "right"].contains(first)
+    }
 
     /// Keep the complete citation, but match only what the owner is asked to do.
     fileprivate static func instruction(in text: String) -> String {
@@ -488,7 +505,7 @@ public enum TodoExtraction {
         while let comma = text[start...].firstIndex(where: { $0 == "," || $0 == ";" }) {
             let words = QueryTerms.words(String(text[start..<comma]))
             let tail = words.dropFirst(leadingFiller(words))
-            guard tail.isEmpty || (tail.count == 1 && interjections.contains(tail[tail.startIndex])) else { break }
+            guard tail.isEmpty || isInterjection(tail) else { break }
             start = text.index(after: comma)
         }
         guard let comma = text[start...].firstIndex(where: { $0 == "," || $0 == ";" }) else { return text }
@@ -497,7 +514,7 @@ public enum TodoExtraction {
         guard lead.contains(where: conditions.contains) || lead.starts(with: ["as", "soon", "as"]) else { return text }
         if lead.endIndex < prefix.endIndex {
             guard let trigger = triggerVerb(in: prefix),
-                  !prefix[(trigger + 1)...].contains(where: isClauseVerb) else { return text }
+                  instructionVerb(in: prefix, after: trigger) == nil else { return text }
         }
         let rest = text[text.index(after: comma)...].trimmingCharacters(in: .whitespacesAndNewlines)
         return QueryTerms.words(rest).contains(where: isClauseVerb) ? rest : text
@@ -537,8 +554,7 @@ public enum TodoExtraction {
             let joined = joins.contains(previous)
             let join = joined ? previous : listJoin
             let trigger = triggerVerb(in: tail)
-            let main = trigger.map { tail[($0 + 1)...] } ?? tail
-            let verb = main.firstIndex(where: isClauseVerb)
+            let verb = instructionVerb(in: tail, after: trigger)
             let lead = tail[..<(verb ?? tail.endIndex)]
             let condition = lead.contains(where: conditions.contains) || lead.starts(with: ["as", "soon", "as"])
             let prefixed = condition || followedByDate(lead)
@@ -547,12 +563,12 @@ public enum TodoExtraction {
             if prefixed && verb == nil {
                 // Keep "Friday, December 11" together.
                 let continuation = TodoDueDates.weekdays[previous] != nil && TodoDueDates.months[words[start]] != nil
-                if sawAction, pendingPrefix == nil, joined || (!continuation && trigger == nil) {
+                if sawAction, pendingPrefix == nil, joined || !continuation {
                     pendingPrefix = start
                 }
                 continue
             }
-            if tail.count == 1, interjections.contains(tail[tail.startIndex]) {
+            if isInterjection(tail) {
                 continue
             }
             if sawAction {
@@ -601,6 +617,9 @@ public enum TodoExtraction {
     /// Use the same list boundaries for deadlines and for matching an owner's decision.
     fileprivate static func continuesList(after join: String, with part: ArraySlice<String>) -> Bool {
         guard join == "and" || join == "y", let first = part.first else { return false }
+        // A bare "books" after "and" is a list entry. "She books" still has
+        // a subject for roleWords, and "when she books" still opens a trigger.
+        if first.hasSuffix("s"), TodoDedupe.contextualForms[first] != nil { return true }
         let rest = part.dropFirst()
         guard let next = rest.first else { return true }
         // A Spanish inflection alone does not introduce a new task after English
