@@ -976,6 +976,16 @@ func todoItem(_ id: String, _ state: TodoState, due: String? = nil, day: String 
     }
     let monday = TodoDue(day: "2026-12-07"), friday = TodoDue(day: "2026-12-04")
     let sentence = "I need to call Alice on Monday and email Bob on Friday."
+    for line in ["Call Alice on Monday and on Friday email Bob.",
+                 "Call Alice on Monday and on Friday, email Bob.",
+                 "Call Alice on Monday, then on Friday, please email Bob.",
+                 "Call Alice on Monday and on Friday I need to email Bob."] {
+        #expect(try dates(line, "Call Alice", "email Bob") == [monday, friday], "\(line)")
+    }
+    #expect(try dates("Call Alice and tomorrow email Bob.", "Call Alice", "email Bob") == [nil, TodoDue(day: "2026-12-03")])
+    #expect(try dates("Llama a Ana el lunes y el viernes escribe a Luis.", "Llama a Ana", "escribe a Luis") == [monday, friday])
+    #expect(try dates("Call Alice on Monday and on Friday at 3:30 pm, email Bob.", "Call Alice", "email Bob")
+        == [monday, TodoDue(day: "2026-12-04", time: "15:30")])
     #expect(try dates(sentence, "call Alice on Monday", "email Bob on Friday") == [monday, friday])
     #expect(try dates(sentence, "call Alice", "email Bob") == [monday, friday])
     #expect(try dates("Call Alice on Monday and email Bob.", "Call Alice", "email Bob") == [monday, nil])
@@ -1143,6 +1153,8 @@ func todoItem(_ id: String, _ state: TodoState, due: String? = nil, day: String 
         ("Llama a Ana", "Llama a Luis", "Llama a Ana, llama a Luis"),
         ("Turn off the lights", "Turn on the alarm", "Turn off the lights, turn on the alarm"),
         ("Call Alice", "Email Bob", "Call Alice and email Bob tomorrow"),
+        ("Call Alice", "Email Bob", "Call Alice on Monday and on Friday email Bob"),
+        ("Call Alice", "Email Bob", "Call Alice on Monday and on Friday, email Bob"),
         ("Call Alice", "Email Bob", "I need to call Alice and I need to email Bob tomorrow"),
         ("Call Alice", "Call Bob", "Call Alice and then call Bob"),
         ("Llamar a Ana", "Escribir a Luis", "Tengo que llamar a Ana y tengo que escribir a Luis"),
