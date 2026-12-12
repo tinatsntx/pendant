@@ -36,40 +36,56 @@ private func standup() -> HistoryEntry {
     @Test func onlyOneImportRunsAtATime() throws {
         var slot = HistoryImportSlot<String>()
         #expect(!slot.isRunning)
-        let first = try #require(slot.begin())
-        #expect(slot.begin() == nil, "a second import must not start while one runs")
+        let started = slot.begin()
+        let first = try #require(started)
+        let overlap = slot.begin()
+        #expect(overlap == nil, "a second import must not start while one runs")
         #expect(slot.phase == .running(stopping: nil))
-        #expect(slot.finish(first, "done"))
+        let finished = slot.finish(first, "done")
+        #expect(finished)
         #expect(slot.phase == .ended("done", stopCause: nil))
-        #expect(slot.begin() != nil, "a new import may start once the last one ended")
+        let restart = slot.begin()
+        #expect(restart != nil, "a new import may start once the last one ended")
     }
 
     @Test func aLateResultFromAnEarlierImportIsDropped() throws {
         var slot = HistoryImportSlot<String>()
-        let first = try #require(slot.begin())
-        #expect(slot.finish(first, "first"))
-        let second = try #require(slot.begin())
-        #expect(!slot.finish(first, "late"), "the earlier import's ticket must not end the running one")
+        let firstTicket = slot.begin()
+        let first = try #require(firstTicket)
+        let finishedFirst = slot.finish(first, "first")
+        #expect(finishedFirst)
+        let secondTicket = slot.begin()
+        let second = try #require(secondTicket)
+        let acceptedLateResult = slot.finish(first, "late")
+        #expect(!acceptedLateResult, "the earlier import's ticket must not end the running one")
         #expect(slot.isRunning)
-        #expect(slot.finish(second, "second"))
+        let finishedSecond = slot.finish(second, "second")
+        #expect(finishedSecond)
         #expect(slot.phase == .ended("second", stopCause: nil))
-        #expect(!slot.finish(second, "again"))
+        let acceptedDuplicate = slot.finish(second, "again")
+        #expect(!acceptedDuplicate)
         #expect(slot.phase == .ended("second", stopCause: nil))
     }
 
     @Test func stopIsAskedOnceAndItsCauseIsKept() throws {
         var slot = HistoryImportSlot<String>()
-        #expect(!slot.stop(.owner), "nothing to stop")
-        let ticket = try #require(slot.begin())
+        let stoppedBeforeStart = slot.stop(.owner)
+        #expect(!stoppedBeforeStart, "nothing to stop")
+        let started = slot.begin()
+        let ticket = try #require(started)
         #expect(!slot.isStopping)
-        #expect(slot.stop(.locked))
+        let stoppedForLock = slot.stop(.locked)
+        #expect(stoppedForLock)
         #expect(slot.isStopping)
-        #expect(!slot.stop(.owner), "a second stop changes nothing")
+        let stoppedAgain = slot.stop(.owner)
+        #expect(!stoppedAgain, "a second stop changes nothing")
         #expect(slot.phase == .running(stopping: .locked))
-        #expect(slot.finish(ticket, "cancelled"))
+        let finished = slot.finish(ticket, "cancelled")
+        #expect(finished)
         #expect(slot.phase == .ended("cancelled", stopCause: .locked))
         #expect(!slot.isStopping)
-        #expect(!slot.stop(.background), "an ended import can't be stopped")
+        let stoppedAfterEnd = slot.stop(.background)
+        #expect(!stoppedAfterEnd, "an ended import can't be stopped")
     }
 }
 
@@ -93,39 +109,54 @@ private func standup() -> HistoryEntry {
 
     @Test func searchShowsOnlyTheLatestPhrasesResults() throws {
         var search = HistorySearchState()
-        #expect(search.update("   ") == nil)
+        let blank = search.update("   ")
+        #expect(blank == nil)
         #expect(search.results == .idle)
-        let kite = try #require(search.update(" kite "))
+        let firstTicket = search.update(" kite ")
+        let kite = try #require(firstTicket)
         #expect(search.phrase == "kite")
         #expect(search.results == .searching)
-        #expect(search.update("kite") == nil, "the same phrase isn't searched twice")
-        let kites = try #require(search.update("kites"))
+        let repeatTicket = search.update("kite")
+        #expect(repeatTicket == nil, "the same phrase isn't searched twice")
+        let secondTicket = search.update("kites")
+        let kites = try #require(secondTicket)
         // The slower first search lands after the second began: dropped.
-        #expect(!search.found([hit("ll-a", ordinal: 3, text: "kite")], for: kite))
+        let acceptedLateResult = search.found([hit("ll-a", ordinal: 3, text: "kite")], for: kite)
+        #expect(!acceptedLateResult)
         #expect(search.results == .searching)
         let found = [hit("ll-b", ordinal: 1, text: "two kites")]
-        #expect(search.found(found, for: kites))
+        let acceptedLatest = search.found(found, for: kites)
+        #expect(acceptedLatest)
         #expect(search.results == .found(found))
-        #expect(!search.failed("late", for: kite))
+        let acceptedLateError = search.failed("late", for: kite)
+        #expect(!acceptedLateError)
         #expect(search.results == .found(found))
     }
 
     @Test func clearingThePhraseDropsASearchUnderWay() throws {
         var search = HistorySearchState()
-        let ticket = try #require(search.update("kite"))
-        #expect(search.update("") == nil)
-        #expect(!search.found([hit("ll-a", ordinal: 3, text: "kite")], for: ticket))
+        let started = search.update("kite")
+        let ticket = try #require(started)
+        let cleared = search.update("")
+        #expect(cleared == nil)
+        let acceptedAfterClear = search.found([hit("ll-a", ordinal: 3, text: "kite")], for: ticket)
+        #expect(!acceptedAfterClear)
         #expect(search.results == .idle)
         #expect(search.phrase.isEmpty)
     }
 
     @Test func anImportEndingSearchesThePhraseAgain() throws {
         var search = HistorySearchState()
-        #expect(search.historyChanged() == nil, "no phrase, nothing to search")
-        let before = try #require(search.update("kite"))
-        let after = try #require(search.historyChanged())
-        #expect(!search.found([], for: before), "results read before the import ended are stale")
-        #expect(search.found([hit("ll-a", ordinal: 3, text: "kite")], for: after))
+        let withoutPhrase = search.historyChanged()
+        #expect(withoutPhrase == nil, "no phrase, nothing to search")
+        let originalTicket = search.update("kite")
+        let before = try #require(originalTicket)
+        let refreshedTicket = search.historyChanged()
+        let after = try #require(refreshedTicket)
+        let acceptedStale = search.found([], for: before)
+        #expect(!acceptedStale, "results read before the import ended are stale")
+        let acceptedFresh = search.found([hit("ll-a", ordinal: 3, text: "kite")], for: after)
+        #expect(acceptedFresh)
     }
 
     @Test func phrasesAreTrimmedAndBounded() {
@@ -186,7 +217,8 @@ private func standup() -> HistoryEntry {
 @Suite struct HistoryEntryPageTests {
     @Test func theTitleIsTheHeadingAndEverySegmentIsARowVerbatim() throws {
         let entry = standup()
-        let page = try #require(HistoryEntryPage(entry: entry, link: try #require(HistoryEntryLink(entryID: entry.id))))
+        let link = try #require(HistoryEntryLink(entryID: entry.id))
+        let page = try #require(HistoryEntryPage(entry: entry, link: link))
         #expect(page.title == "Synthetic standup")
         #expect(page.sourceLabel == "Limitless history")
         #expect(page.match == .start)
@@ -203,7 +235,8 @@ private func standup() -> HistoryEntry {
         let found = HistorySearchHit(entryID: entry.id, entryTitle: entry.title, entryStart: entry.start, segment: entry.segments[3],
                                      segmentHash: HistoryIdentifiers.segmentHash(entryID: entry.id, ordinal: 3,
                                                                                  text: entry.segments[3].text))
-        let page = try #require(HistoryEntryPage(entry: entry, link: try #require(HistoryEntryLink(found))))
+        let link = try #require(HistoryEntryLink(found))
+        let page = try #require(HistoryEntryPage(entry: entry, link: link))
         #expect(page.match == .row(3))
         #expect(page.rows.filter(\.isMatch).map(\.ordinal) == [3])
     }
