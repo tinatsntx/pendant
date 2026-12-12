@@ -470,6 +470,11 @@ public enum RecapFingerprint {
     }
 }
 
+/// The owner deleted this occurrence while a writer was preparing it.
+public struct RecapRunDeleted: Error, Sendable {
+    public init() {}
+}
+
 /// Where schedules and history are kept (`AssistantStore`; tests use an in-memory one). Every write is one
 /// transaction.
 public protocol RecapStore: Sendable {
@@ -487,7 +492,9 @@ public protocol RecapStore: Sendable {
     /// right before the commit; no means `TodoPrivacyChanged`, rolled back.
     @discardableResult
     func storeRecapEntry(_ entry: RecapEntry, stillCurrent: @escaping @Sendable () -> Bool) async throws -> RecapStored
+    /// Deleting an entry retains only its schedule ID and local day to prevent regeneration.
     func deleteRecapEntry(_ id: String) async throws
+    func deletedRecapRuns() async throws -> [String: Set<String>]
     /// The next slice's notification said so: these entries no longer wait to be announced.
     func markRecapsAnnounced(_ ids: Set<String>) async throws
     /// Every recording an entry draws on.

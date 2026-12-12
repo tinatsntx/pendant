@@ -89,13 +89,14 @@ public struct RecapGenerator: Sendable {
         let schedules = try await recaps.recapSchedules()
         guard schedules.contains(where: \.enabled) else { return [] }
         let entries = try await recaps.recapEntries()
+        let deleted = try await recaps.deletedRecapRuns()
         var held: [String: RecapEntry] = [:]
         for entry in entries { held["\(entry.scheduleID)\n\(entry.occurrence)"] = entry }
         let from = calendar.date(byAdding: .day, value: -RecapTimes.catchUpDays, to: date) ?? date
         var jobs: [Job] = []
         for schedule in schedules where schedule.enabled {
             let due = RecapTimes.due(schedule.timing, after: from, through: date, calendar: calendar)
-            for occurrence in due {
+            for occurrence in due where deleted[schedule.id]?.contains(occurrence.key) != true {
                 let existing = held["\(schedule.id)\n\(occurrence.key)"]
                 // A retime can put a different run on a day already in history.
                 if let existing, existing.due < schedule.start || existing.prompt != schedule.prompt { continue }
@@ -232,6 +233,8 @@ public struct RecapGenerator: Sendable {
         let stored: RecapStored
         do {
             stored = try await recaps.storeRecapEntry(entry, stillCurrent: unchanged(since: seen))
+        } catch is RecapRunDeleted {
+            return .skipped
         } catch is TodoPrivacyChanged {
             return .stopped(.privacyChanged)
         }

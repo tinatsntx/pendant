@@ -85,7 +85,7 @@ enum RecapSeed {
     /// Turns a store into the genuine version 2 file phase 4a wrote: version 2's tables, none of version 3's, and
     /// `user_version` 2.
     static func makeVersionTwo(_ store: AssistantStore) async throws {
-        for table in ["recap_schedules", "recap_entries", "recap_entry_sources"] {
+        for table in ["recap_schedules", "recap_entries", "recap_entry_sources", "recap_deleted_runs"] {
             try await store.executeForTests("DROP TABLE \(table)")
         }
         try await store.executeForTests("PRAGMA user_version = 2")
@@ -227,6 +227,22 @@ func recapStore(_ support: URL) async throws -> AssistantStore {
     #expect(purged.body.items == [kept])
     #expect(purged.body.notices == [.privateRemoved])
     #expect(try await reopened.recapEntryRecordings().contains(extra) == false)
+}
+
+@Test func aDeletedRunRejectsAnInFlightReplacementEvenAfterReopening() async throws {
+    let support = try storeTemporaryDirectory()
+    let store = try await recapStore(support)
+    let original = RecapSeed.recapEntry
+    try await store.deleteRecapEntry(original.id)
+    await store.close()
+
+    let reopened = AssistantStore(support: support)
+    #expect(try await reopened.deletedRecapRuns() == [original.scheduleID: [original.occurrence]])
+    await #expect(throws: RecapRunDeleted.self) {
+        try await reopened.storeRecapEntry(RecapSeed.recapAgain, stillCurrent: { true })
+    }
+    #expect(try await reopened.recapEntries() == [RecapSeed.answered])
+    #expect(try await reopened.storeRecapEntry(RecapSeed.nextRecap, stillCurrent: { true }).added)
 }
 
 @Test func announcingClearsOnlyTheNamedEntries() async throws {

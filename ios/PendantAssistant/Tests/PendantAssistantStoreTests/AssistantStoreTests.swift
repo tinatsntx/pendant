@@ -48,6 +48,7 @@ struct StoreSnapshot: Equatable, CustomStringConvertible {
     var days: [TodoDayRecord] = []
     var schedules: [RecapSchedule] = []
     var entries: [RecapEntry] = []
+    var deletedRuns: [String: Set<String>] = [:]
 
     /// Keeper's own list, which every opened store has.
     static let keepersList = TodoList(id: TodoList.defaultID, name: TodoList.defaultName, position: 0,
@@ -76,7 +77,8 @@ func snapshot(of store: AssistantStore) async throws -> StoreSnapshot {
     }
     return StoreSnapshot(chats: chats, turns: turns, stars: try await store.stars(), lists: try await store.todoLists(),
                          todos: try await store.todos(), chunks: chunks, days: try await store.todoDays(),
-                         schedules: try await store.recapSchedules(), entries: try await store.recapEntries())
+                         schedules: try await store.recapSchedules(), entries: try await store.recapEntries(),
+                         deletedRuns: try await store.deletedRecapRuns())
 }
 
 /// A relaunch: a new store over the same folder.

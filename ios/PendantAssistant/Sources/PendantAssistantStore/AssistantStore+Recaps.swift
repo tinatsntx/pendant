@@ -15,6 +15,7 @@ import PendantModels
 //   to be announced, and its body as JSON (items, answer, citations and their sources).
 // - `recap_entry_sources`: every recording an entry draws on, so a Private mark finds its entries.
 
+// - recap_deleted_runs: only the schedule ID and day of each run the owner removed.
 extension AssistantStore: RecapStore {
     /// Creates version 3's tables. `checkpoint` runs between them (the fault harness's step
     /// `assistant.migrate.3.tables`).
@@ -66,6 +67,13 @@ extension AssistantStore: RecapStore {
             )
             """)
         try db.execute("CREATE INDEX recap_entry_sources_by_recording ON recap_entry_sources (recording_id)")
+        try db.execute("""
+            CREATE TABLE recap_deleted_runs (
+                schedule_id TEXT NOT NULL,
+                occurrence TEXT NOT NULL,
+                PRIMARY KEY (schedule_id, occurrence)
+            )
+            """)
         try db.execute("PRAGMA user_version = 3")
     }
 
@@ -138,6 +146,9 @@ extension AssistantStore: RecapStore {
         let body = try Self.json(entry.body)
         var stored = RecapStored(id: entry.id, added: true)
         try transaction(db, step: "assistant.recap.entry.commit", stillCurrent: stillCurrent) {
+            // A run may have started before the owner deleted this entry.
+            try db.query("SELECT 1 FROM recap_deleted_runs WHERE schedule_id = ? AND occurrence = ?",
+                         [.text(entry.scheduleID), .text(entry.occurrence)]) { _ in throw RecapRunDeleted() }
             var existing: String?
             try db.query("SELECT id FROM recap_entries WHERE schedule_id = ? AND occurrence = ?",
                          [.text(entry.scheduleID), .text(entry.occurrence)]) { existing = $0.text(0) }
@@ -174,9 +185,24 @@ extension AssistantStore: RecapStore {
     public func deleteRecapEntry(_ id: String) throws {
         let db = try requireOpen()
         try transaction(db, step: "assistant.recap.entry.delete.commit") {
+            try db.execute("""
+                INSERT OR IGNORE INTO recap_deleted_runs (schedule_id, occurrence)
+                SELECT schedule_id, occurrence FROM recap_entries WHERE id = ?
+                """, [.text(id)])
             try db.execute("DELETE FROM recap_entry_sources WHERE entry_id = ?", [.text(id)])
             try db.execute("DELETE FROM recap_entries WHERE id = ?", [.text(id)])
         }
+    }
+
+    public func deletedRecapRuns() throws -> [String: Set<String>] {
+        let db = try requireOpen()
+        var runs: [String: Set<String>] = [:]
+        try read(db) {
+            try db.query("SELECT schedule_id, occurrence FROM recap_deleted_runs") { row in
+                runs[row.text(0), default: []].insert(row.text(1))
+            }
+        }
+        return runs
     }
 
     public func markRecapsAnnounced(_ ids: Set<String>) throws {

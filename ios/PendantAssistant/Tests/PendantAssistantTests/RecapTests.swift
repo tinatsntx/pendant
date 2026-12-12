@@ -424,6 +424,7 @@ func recapRouter(apple: [ScriptStep], unavailable: String? = nil, probes: AskPro
 actor MemoryRecapStore: RecapStore {
     var schedules: [RecapSchedule] = []
     var entries: [RecapEntry] = []
+    var deleted: [String: Set<String>] = [:]
 
     func recapSchedules() -> [RecapSchedule] { schedules.sorted { ($0.created, $0.id) < ($1.created, $1.id) } }
     func saveRecapSchedule(_ schedule: RecapSchedule) {
@@ -436,6 +437,7 @@ actor MemoryRecapStore: RecapStore {
     @discardableResult
     func storeRecapEntry(_ entry: RecapEntry, stillCurrent: @escaping @Sendable () -> Bool) throws -> RecapStored {
         guard stillCurrent() else { throw TodoPrivacyChanged() }
+        if deleted[entry.scheduleID]?.contains(entry.occurrence) == true { throw RecapRunDeleted() }
         if let index = entries.firstIndex(where: { $0.scheduleID == entry.scheduleID && $0.occurrence == entry.occurrence }) {
             var kept = entry
             kept.id = entries[index].id
@@ -448,7 +450,12 @@ actor MemoryRecapStore: RecapStore {
         entries.append(entry)
         return RecapStored(id: entry.id, added: true)
     }
-    func deleteRecapEntry(_ id: String) { entries.removeAll { $0.id == id } }
+    func deleteRecapEntry(_ id: String) {
+        guard let entry = recapEntry(id) else { return }
+        deleted[entry.scheduleID, default: []].insert(entry.occurrence)
+        entries.removeAll { $0.id == id }
+    }
+    func deletedRecapRuns() -> [String: Set<String>] { deleted }
     func markRecapsAnnounced(_ ids: Set<String>) {
         for index in entries.indices where ids.contains(entries[index].id) { entries[index].notifyPending = false }
     }

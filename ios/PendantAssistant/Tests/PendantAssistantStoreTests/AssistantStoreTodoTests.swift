@@ -89,7 +89,7 @@ enum TodoSeed {
     /// statements, with none of version 2's or 3's and `user_version` 1.
     static func makeVersionOne(_ store: AssistantStore) async throws {
         for table in ["todo_lists", "todos", "todo_sources", "todo_chunks", "todo_days",
-                      "recap_schedules", "recap_entries", "recap_entry_sources"] {
+                      "recap_schedules", "recap_entries", "recap_entry_sources", "recap_deleted_runs"] {
             try await store.executeForTests("DROP TABLE \(table)")
         }
         try await store.executeForTests("PRAGMA user_version = 1")

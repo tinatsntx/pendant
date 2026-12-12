@@ -510,7 +510,7 @@ public actor AssistantStore: AskHistoryStore {
     static let requiredTables: [Int: Set<String>] = [
         1: version1Tables,
         2: version2Tables,
-        3: version2Tables.union(["recap_schedules", "recap_entries", "recap_entry_sources"]),
+        3: version2Tables.union(["recap_schedules", "recap_entries", "recap_entry_sources", "recap_deleted_runs"]),
     ]
     static let version2Tables: Set<String> = version1Tables.union(["todo_lists", "todos", "todo_sources", "todo_chunks", "todo_days"])
     static let version1Tables: Set<String> = ["chats", "messages", "citations", "stars"]
