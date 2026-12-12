@@ -549,3 +549,23 @@ final class RecapOutcomeBox: @unchecked Sendable {
     #expect(again.ready.isEmpty)
     #expect(try await world.book().pendingAnnouncements().isEmpty)
 }
+
+@Test func aNonGregorianPhoneFindsTranscriptsForBothKindsOfSchedule() async throws {
+    let world = try await makeRecapWorld()
+    defer { try? FileManager.default.removeItem(at: world.cards.root) }
+    var phone = Calendar(identifier: .buddhist)
+    phone.timeZone = world.calendar.timeZone
+    let now = recapAt(cardsDay2, "07:05:00")
+    let generator = RecapGenerator(store: world.store, recaps: world.recaps, marks: TestMarks([todoSecret]),
+                                   model: RecapTestModel(ready: true), calendar: phone, background: true,
+                                   activity: ConversationActivity(), isSyncBatchRunning: { false }, now: { now })
+    let result = try await generator.run(until: .distantFuture, trigger: .wake)
+    #expect(result.outcome == .finished)
+    let entries = try await world.recaps.recapEntries()
+    #expect(entries.count == 2)
+    let recap = try #require(entries.first { $0.kind == .recap })
+    let prompt = try #require(entries.first { $0.kind == .prompt })
+    #expect(recap.body.items.contains { $0.text.contains("plumber") })
+    #expect(prompt.body.citations.first?.source.recordingID == todoHome)
+    #expect(entries.allSatisfy { $0.occurrence == cardsDay2 && $0.coveredDay == cardsDay1 })
+}

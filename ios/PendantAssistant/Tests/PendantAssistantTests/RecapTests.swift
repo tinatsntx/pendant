@@ -613,3 +613,53 @@ struct EmptyRecapIndex: PassageIndexReading {
     let hidden = await book.listing(entry)
     #expect(hidden.heldBack && hidden.items.allSatisfy { $0.text == nil })
 }
+
+@Test func recapKeysUseTheLocalGregorianDayRegardlessOfThePhoneCalendar() throws {
+    var phone = Calendar(identifier: .buddhist)
+    phone.timeZone = try #require(TimeZone(identifier: "Asia/Bangkok"))
+    // Local midnight has passed, but UTC is still in December.
+    let after = recapDate("2026-12-31 17:05")
+    let morning = try #require(RecapTimes.next(recapTiming(), after: after, calendar: phone))
+    #expect(morning.due == recapDate("2027-01-01 00:00"))
+    #expect(morning.key == "2027-01-01")
+    #expect(morning.coveredDay == "2026-12-31")
+    let prompt = recapTiming(hour: 0, minute: 30, coverage: .sameDay)
+    let runs = RecapTimes.due(prompt, after: after, through: recapDate("2026-12-31 17:31"), calendar: phone)
+    #expect(runs.map(\.due) == [recapDate("2026-12-31 17:30")])
+    #expect(runs.map(\.key) == ["2027-01-01"])
+    #expect(runs.map(\.coveredDay) == ["2027-01-01"])
+}
+
+@Test func aPromptAnswerRequiresTrustworthyCitations() async throws {
+    let index = AskIndex()
+    let marks = SwitchableMarks()
+    let book = RecapBook(store: MemoryRecapStore(), index: index, marks: marks, calendar: recapCalendar())
+    let day = "2026-12-01"
+    let lines = ["The festival is at noon.", "The budget is ninety dollars."]
+    index.add(recapPublic, day: day, lines)
+    let passages = try await index.passages(ofRecording: recapPublic, ordinals: 0...1).passages
+    try #require(passages.count == 2)
+    let citations = passages.map { passage in
+        var source = todoPassage(passage.ordinal, passage.text, recording: recapPublic).source(quote: passage.text)
+        source.passageHash = passage.hash
+        source.recordingRevision = passage.sourceRevision
+        return RecapCitation(number: passage.ordinal + 1, source: source)
+    }
+    let date = recapDate("2026-12-02 07:00")
+    let body = RecapBody(answer: "Noon [1], ninety dollars [2].", citations: citations, answerSources: [recapPublic])
+    let entry = RecapEntry(id: "e", scheduleID: "s", occurrence: "2026-12-02", kind: .prompt, title: "Festival",
+                           prompt: "When and how much?", coveredDay: day, due: date, created: date, updated: date,
+                           trigger: .wake, state: .ready, writer: "apple/system#prompt-1", fingerprint: "fp", body: body)
+    let shown = await book.listing(entry)
+    #expect(shown.answer == body.answer && !shown.heldBack)
+    #expect(shown.citations.map { $0.source.content } == lines.map { TodoSourceListing.Content.quote($0) })
+
+    // The recording ID is still public, but the two passages now disagree about the span it covers.
+    index.setSpan(recapPublic, ordinal: 1, DateInterval(start: askNoon(day), duration: 60))
+    let judged = await TodoBook.listings(citations.map(\.source), index: index, marks: marks)
+    try #require(judged.map(\.content) == [.timeOnly, .timeOnly])
+    let hidden = await book.listing(entry)
+    #expect(hidden.heldBack)
+    #expect(hidden.answer == nil)
+    #expect(hidden.citations.isEmpty)
+}
