@@ -31,7 +31,8 @@ public enum AssistantStoreError: Error, Sendable, Equatable, LocalizedError {
 ///   leaves exactly what was committed before; a kill leaves a hot journal that SQLite rolls back on the
 ///   next open (`AssistantStoreFaultTests`).
 /// - **Schema.** `PRAGMA user_version`, with numbered, forward-only migrations from an empty file, each
-///   in one transaction. Version 1 is the first; version 2 adds the to-do tables to a version 1 file.
+///   in one transaction. Version 1 is the first; version 2 adds the to-do tables to a version 1 file; version 3
+///   adds the recap tables (`AssistantStore+Recaps.swift`).
 /// - **Never deleted.** A file that is not a database, is damaged, or comes from a newer version is set
 ///   aside under a new name beside it, with its journal, and reported (`setAside`); a new store is started.
 ///   A file that can't be opened for now is kept and tried again.
@@ -41,8 +42,9 @@ public enum AssistantStoreError: Error, Sendable, Equatable, LocalizedError {
 ///   the file's free pages.
 public actor AssistantStore: AskHistoryStore {
     public static let fileName = "assistant.sqlite3"
-    /// `PRAGMA user_version` this build writes. Version 2 (phase 4a-1) adds the to-dos.
-    public static let schemaVersion = 2
+    /// `PRAGMA user_version` this build writes. Version 2 (phase 4a-1) adds the to-dos; version 3 (phase 4b-1) the
+    /// recap schedules and their history.
+    public static let schemaVersion = 3
 
     public nonisolated let directory: URL
     public nonisolated let url: URL
@@ -507,8 +509,10 @@ public actor AssistantStore: AskHistoryStore {
     /// version, so a later version's new table is never required of an older file).
     static let requiredTables: [Int: Set<String>] = [
         1: version1Tables,
-        2: version1Tables.union(["todo_lists", "todos", "todo_sources", "todo_chunks", "todo_days"]),
+        2: version2Tables,
+        3: version2Tables.union(["recap_schedules", "recap_entries", "recap_entry_sources", "recap_deleted_runs"]),
     ]
+    static let version2Tables: Set<String> = version1Tables.union(["todo_lists", "todos", "todo_sources", "todo_chunks", "todo_days"])
     static let version1Tables: Set<String> = ["chats", "messages", "citations", "stars"]
 
     /// What a file with this `user_version` and these tables is, before its contents are checked: empty,
@@ -621,6 +625,9 @@ public actor AssistantStore: AskHistoryStore {
         }
         if version < 2 {
             try transaction(db, step: "assistant.migrate.2.commit") { try Self.createTodoTables(db, checkpoint: checkpoint) }
+        }
+        if version < 3 {
+            try transaction(db, step: "assistant.migrate.3.commit") { try Self.createRecapTables(db, checkpoint: checkpoint) }
         }
     }
 }

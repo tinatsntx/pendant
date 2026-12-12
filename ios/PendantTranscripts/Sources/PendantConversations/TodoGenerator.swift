@@ -24,12 +24,13 @@ struct TodoDay: Sendable {
     /// is judged by the shared rule (`SourceCheck`'s, through `ConversationDay.privateRecordings`) on the
     /// transcript read with its text, in one read of the marks: a recording that is Private, that Keeper could
     /// not mark, or that has no readable transcript in the same read is left out.
-    static func read(_ day: String, store: TranscriptStore, marks: any PrivacyMarks) async throws -> TodoDay {
-        let snapshot = try await store.daySnapshot(day)
+    static func read(_ day: String, store: TranscriptStore, marks: any PrivacyMarks,
+                     in scheduleZone: TimeZone? = nil) async throws -> TodoDay {
+        let snapshot = try await store.daySnapshot(day, in: scheduleZone)
         let ids = Set(snapshot.day.passages.map(\.recordingID)).union(snapshot.transcripts.keys)
         let sources = ConversationDay.sources(in: snapshot, among: ids)
         let storeZone = await store.timeZone
-        let zone = TimeZone(identifier: snapshot.day.timeZoneIdentifier) ?? storeZone
+        let zone = scheduleZone ?? storeZone
         // Each recording's passages as the passage index numbers them (`PassageIndex.passageRows`): segments
         // with words, from 0, with their end and words, listed by start in their order.
         var rows: [String: [TimeInterval: [(ordinal: Int, end: TimeInterval, text: String)]]] = [:]

@@ -40,7 +40,9 @@ let conversationForbidden: [(pattern: String, reason: String)] = [
     for (name, code) in sources {
         // Phase 4a-1: the to-do files also reach PendantAssistant, for the `TodoStore` protocol and the pure
         // extraction core. Never its store module: the to-dos are written through the protocol Keeper hands in.
-        let imports = name.hasPrefix("Todo") ? allowedImports.union(["PendantAssistant"]) : allowedImports
+        // Phase 4b-1: so do the recap files, for `RecapStore` and the pure recap core.
+        let reachesAssistant = name.hasPrefix("Todo") || name.hasPrefix("Recap")
+        let imports = reachesAssistant ? allowedImports.union(["PendantAssistant"]) : allowedImports
         for (number, line) in code.enumerated() {
             for rule in conversationForbidden where line.range(of: rule.pattern, options: .regularExpression) != nil {
                 Issue.record("\(name): \(rule.reason): \(line.trimmingCharacters(in: .whitespaces)) (code line \(number + 1))")
@@ -59,15 +61,16 @@ let conversationForbidden: [(pattern: String, reason: String)] = [
 }
 
 /// Phase 4a-1: the to-dos are pulled from passages only. Their files never read a day's daily note or summary,
-/// and never open Ask's store themselves.
+/// and never open Ask's store themselves. Phase 4b-1: nor do the recaps' (`Recap*`).
 let todoForbidden: [(pattern: String, reason: String)] = [
     (#"\.summary\b|\bDailySummary\b|\bdailyNote\b|\bsummaries\b"#, "the daily notes"),
     (#"\bAssistantStore\b|import\s+PendantAssistantStore\b"#, "Ask's store, other than through `TodoStore`"),
 ]
 
 @Test func toDosReadOnlyPassagesAndWriteOnlyThroughTheirStore() throws {
-    let sources = try conversationSources().filter { $0.name.hasPrefix("Todo") }
-    try #require(sources.count >= 2)
+    let sources = try conversationSources().filter { $0.name.hasPrefix("Todo") || $0.name.hasPrefix("Recap") }
+    try #require(sources.count >= 4)
+    #expect(sources.contains { $0.name == "RecapGenerator.swift" } && sources.contains { $0.name == "RecapChargeRun.swift" })
     for (name, code) in sources {
         for (number, line) in code.enumerated() {
             for rule in todoForbidden where line.range(of: rule.pattern, options: .regularExpression) != nil {

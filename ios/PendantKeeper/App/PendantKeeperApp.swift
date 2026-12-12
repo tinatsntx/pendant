@@ -55,6 +55,12 @@ private struct KeeperRootView: View {
             guard scenePhase == .active, automation.media != nil else { return }
             await reminders.refreshBadge()
         }
+        // Phase 4b-1: runs of the morning recap and scheduled prompts missed while no charging wake came are caught up
+        // when Keeper is in the foreground with its library open and no sync batch running, never announced.
+        .task(id: RecapCatchUp(active: scenePhase == .active, libraryOpen: automation.media != nil, busy: engine.isBusy)) {
+            guard scenePhase == .active, automation.media != nil, !engine.isBusy else { return }
+            await KeeperRecapsService.shared.catchUp(engine: engine)
+        }
         .onAppear {
             let active = scenePhase == .active
             engine.setStorageForeground(active)
@@ -93,6 +99,12 @@ private struct KeeperRootView: View {
                 engine.automation?.setReminderForeground(false)
             }
         }
+    }
+
+    private struct RecapCatchUp: Hashable {
+        let active: Bool
+        let libraryOpen: Bool
+        let busy: Bool
     }
 
     private struct BadgeReload: Hashable {
@@ -148,6 +160,8 @@ final class KeeperAppDelegate: NSObject, UIApplicationDelegate {
             self?.setEngineKeepAwake(active)
         }
         services.register(engine: engine, automation: automation)
+        // Phase 4b-1: recaps and scheduled prompts queue their next run through the one charging request.
+        KeeperRecapsService.shared.queueCharging = { [services] earliest in await services.submitRecapChargingRequest(earliest: earliest) }
         // A Shortcut can run while Keeper is still opening its archive after a cold launch.
         KeeperMedia.opener = { [automation, engine] in try await automation.openMedia(engine: engine) }
         if options?[.bluetoothCentrals] != nil { radio.openForRestoration() }

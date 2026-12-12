@@ -17,7 +17,7 @@ let package = Package(
                       "AISettingsView.swift", "AIServices.swift",
                       "KeeperHandoff.swift", "HandoffViews.swift", "KeeperShortcuts.swift", "KeeperRetrieval.swift",
                       "KeeperAsk.swift", "AskViews.swift", "AskDictation.swift", "KeeperTodos.swift",
-                      "RemindersViews.swift", "RemindersSheets.swift"]
+                      "RemindersViews.swift", "RemindersSheets.swift", "KeeperRecaps.swift"]
         ),
         .testTarget(
             name: "PendantKeeperTests",

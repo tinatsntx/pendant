@@ -278,6 +278,30 @@ public actor TranscriptStore {
         return try read(day, using: TranscriptIndex(url: database), keepingSnapshots: true)
     }
 
+    /// A schedule follows the phone even if the library is still indexed in its opening zone.
+    /// Read all overlapping storage days in one actor turn, decoding each recording just once.
+    package func daySnapshot(_ day: String, in zone: TimeZone?) throws -> TranscriptDaySnapshot {
+        guard let zone else { return try daySnapshot(day) }
+        guard let interval = Self.interval(of: day, in: zone) else { throw CocoaError(.fileReadInvalidFileName) }
+        try ensureProjections()
+        let index = try TranscriptIndex(url: database)
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = timeZone
+        var cursor = interval.start
+        var ids: Set<String> = []
+        while cursor < interval.end {
+            ids.formUnion(try index.recordings(for: dayFormat.string(from: cursor)))
+            guard let next = calendar.dateInterval(of: .day, for: cursor)?.end, next > cursor else {
+                throw CocoaError(.fileReadCorruptFile)
+            }
+            cursor = next
+        }
+        let result = try readPassages(in: ids, keepingSnapshots: true) { interval.start <= $0 && $0 < interval.end }
+        let detail = TranscriptDay(day: day, passages: result.passages, summary: nil, fingerprint: result.fingerprint,
+                                   shown: interval, timeZoneIdentifier: zone.identifier)
+        return TranscriptDaySnapshot(day: detail, transcripts: result.snapshots)
+    }
+
     func indexedRevisions() throws -> [String: RecordingRevision] {
         try ensureProjections()
         return try TranscriptIndex(url: database).revisions()
@@ -803,32 +827,42 @@ public actor TranscriptStore {
         try read(day, using: index, keepingSnapshots: false).day
     }
 
-    /// `main`'s day read. Each transcript's snapshot, with its version, is kept only when asked for
-    /// (`daySnapshot`), and the day carries the interval and zone it was grouped by. A record that names
-    /// another recording throws like one that does not decode, so it never feeds a day, a summary or an
-    /// export. A summary that reads in full and does not decode counts as none, so it is regenerated.
-    private func read(_ day: String, using index: TranscriptIndex, keepingSnapshots: Bool) throws -> TranscriptDaySnapshot {
+    /// Keep the full transcript for passage ordinals and version checks, but only for recordings
+    /// contributing to this day. A record that names another recording fails like a decoding error.
+    private func readPassages(in ids: some Sequence<String>, keepingSnapshots: Bool, including: (Date) -> Bool) throws
+        -> (passages: [DailyPassage], snapshots: [String: TranscriptSnapshot], fingerprint: String) {
         var passages: [DailyPassage] = []
         var snapshots: [String: TranscriptSnapshot] = [:]
-        for id in try index.recordings(for: day) {
+        for id in ids {
             try Task.checkCancellation()
             let data = try Data(contentsOf: file(for: id))
             let transcript = try Self.decode(Transcript.self, from: data)
             guard transcript.recordingID == id else { throw CocoaError(.fileReadCorruptFile) }
-            if keepingSnapshots { snapshots[id] = TranscriptSnapshot(transcript: transcript, version: Self.version(of: data)) }
+            let before = passages.count
             for segment in transcript.segments {
                 let date = transcript.startDate(for: segment)
+                guard including(date) else { continue }
                 let text = segment.text.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
-                if dayFormat.string(from: date) == day, !text.isEmpty {
+                if !text.isEmpty {
                     passages.append(DailyPassage(recordingID: id, offset: segment.startOffset, date: date, text: text))
                 }
+            }
+            if keepingSnapshots && passages.count > before {
+                snapshots[id] = TranscriptSnapshot(transcript: transcript, version: Self.version(of: data))
             }
         }
         passages.sort { ($0.date, $0.recordingID, $0.offset, $0.text) < ($1.date, $1.recordingID, $1.offset, $1.text) }
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
         let digest = SHA256.hash(data: try encoder.encode(passages))
-        let fingerprint = Data(digest).base64EncodedString()
+        return (passages, snapshots, Data(digest).base64EncodedString())
+    }
+
+    /// Only a day grouped by the library's zone can use the saved daily summary.
+    private func read(_ day: String, using index: TranscriptIndex, keepingSnapshots: Bool) throws -> TranscriptDaySnapshot {
+        let (passages, snapshots, fingerprint) = try readPassages(in: index.recordings(for: day), keepingSnapshots: keepingSnapshots) {
+            dayFormat.string(from: $0) == day
+        }
         let saved: SavedDailySummary?
         do {
             // A read error throws (try again later); only bytes that do not decode count as none.

@@ -110,6 +110,20 @@ enum StoreOperation: String, CaseIterable, Sendable {
     case listRename
     /// A list deleted: its to-dos move to Keeper's own list.
     case listDelete
+    /// Phase 4b-1: a genuine version 2 file (no recap tables) is upgraded to version 3 when it opens, then the
+    /// owner's first schedule is stored.
+    case migrateFromV2
+    case recapScheduleSave
+    case recapScheduleUpdate
+    case recapScheduleDelete
+    /// A run's first entry.
+    case recapEntryAdd
+    /// The same run again (a late transcript): the entry is updated in place.
+    case recapEntryUpdate
+    case recapEntryDelete
+    case recapAnnounce
+    /// A Private mark removes the parts of entries drawn from a now-Private recording.
+    case recapPurge
 
     static let newChat = AskChat(id: "chat-9", title: "Canoe", created: storeDate(900), updated: storeDate(900))
     static let newQuestion = AskTurn(id: "q9", chatID: "chat-9", position: 0, question: "What colour is the canoe?",
@@ -137,8 +151,12 @@ enum StoreOperation: String, CaseIterable, Sendable {
         try await StoreSeed.fill(store)
         if self == .migrateFromV1 {
             try await TodoSeed.makeVersionOne(store)
+        } else if self == .migrateFromV2 {
+            try await TodoSeed.fill(store)
+            try await RecapSeed.makeVersionTwo(store)
         } else {
             try await TodoSeed.fill(store)
+            try await RecapSeed.fill(store)
         }
         if self == .setAsideNewer { try await store.executeForTests("PRAGMA user_version = \(AssistantStore.schemaVersion + 1)") }
         await store.close()
@@ -154,8 +172,8 @@ enum StoreOperation: String, CaseIterable, Sendable {
         switch self {
         case .firstQuestion, .setAsideDamaged, .setAsideNewer:
             return .empty
-        case .migrateFromV1:
-            // Opening a version 1 file upgrades it, so it is read from a copy.
+        case .migrateFromV1, .migrateFromV2:
+            // Opening an older file upgrades it, so it is read from a copy.
             let copy = try storeTemporaryDirectory().appending(path: "support", directoryHint: .isDirectory)
             defer { try? FileManager.default.removeItem(at: copy.deletingLastPathComponent()) }
             try FileManager.default.copyItem(at: support, to: copy)
@@ -195,6 +213,14 @@ enum StoreOperation: String, CaseIterable, Sendable {
             try await store.createTodoList(TodoList(id: "garden", name: "Garden", position: 2, created: storeDate(600)))
         case .listRename: try await store.renameTodoList("home", to: "House")
         case .listDelete: try await store.deleteTodoList("home")
+        case .migrateFromV2, .recapScheduleSave: try await store.saveRecapSchedule(RecapSeed.newPrompt)
+        case .recapScheduleUpdate: try await store.saveRecapSchedule(RecapSeed.recapRetimed)
+        case .recapScheduleDelete: try await store.deleteRecapSchedule(RecapSeed.prompt.id)
+        case .recapEntryAdd: try await store.storeRecapEntry(RecapSeed.nextRecap, stillCurrent: { true })
+        case .recapEntryUpdate: try await store.storeRecapEntry(RecapSeed.recapAgain, stillCurrent: { true })
+        case .recapEntryDelete: try await store.deleteRecapEntry(RecapSeed.answered.id)
+        case .recapAnnounce: try await store.markRecapsAnnounced([RecapSeed.recapEntry.id])
+        case .recapPurge: try await store.removeRecapText(marked: [RecapSeed.recording1])
         }
     }
 
@@ -337,7 +363,7 @@ func everyAskStoreWriteStepSurvivesAFullDiskAndAKill(_ operation: StoreOperation
     // The version 2 upgrade has a step between its tables (review of the Mac verify, T12): a fault there, inside
     // its one transaction, must leave the version 1 file whole, so the upgrade runs again cleanly on the next open.
     let start = ["assistant.create", "assistant.migrate.1.commit", "assistant.migrate.2.tables", "assistant.migrate.2.commit",
-                 "assistant.question.commit"]
+                 "assistant.migrate.3.tables", "assistant.migrate.3.commit", "assistant.question.commit"]
     #expect(steps[.firstQuestion] == ["assistant.directory.create"] + start)
     #expect(steps[.followUp] == ["assistant.question.commit"])
     #expect(steps[.answer] == ["assistant.answer.commit"])
@@ -351,7 +377,8 @@ func everyAskStoreWriteStepSurvivesAFullDiskAndAKill(_ operation: StoreOperation
     #expect(steps[.setAsideDamaged] == ["assistant.setAside.journal", "assistant.setAside"] + start)
     #expect(steps[.setAsideNewer] == ["assistant.setAside"] + start)
     // Phase 4a-1: the upgrade of a version 1 file is one transaction of its own, then the first to-do.
-    #expect(steps[.migrateFromV1] == ["assistant.migrate.2.tables", "assistant.migrate.2.commit", "assistant.todo.add.commit"])
+    #expect(steps[.migrateFromV1] == ["assistant.migrate.2.tables", "assistant.migrate.2.commit", "assistant.migrate.3.tables",
+                                      "assistant.migrate.3.commit", "assistant.todo.add.commit"])
     #expect(steps[.todoBeginDay] == ["assistant.todo.day.begin.commit"])
     #expect(steps[.todoChunk] == ["assistant.todo.chunk.commit"])
     #expect(steps[.todoChunkAgain] == ["assistant.todo.chunk.commit"])
@@ -367,6 +394,16 @@ func everyAskStoreWriteStepSurvivesAFullDiskAndAKill(_ operation: StoreOperation
     #expect(steps[.listCreate] == ["assistant.list.create.commit"])
     #expect(steps[.listRename] == ["assistant.list.rename.commit"])
     #expect(steps[.listDelete] == ["assistant.list.delete.commit"])
+    // Phase 4b-1: the version 3 upgrade is one transaction with a step between its tables, then the first schedule.
+    #expect(steps[.migrateFromV2] == ["assistant.migrate.3.tables", "assistant.migrate.3.commit", "assistant.recap.schedule.save.commit"])
+    #expect(steps[.recapScheduleSave] == ["assistant.recap.schedule.save.commit"])
+    #expect(steps[.recapScheduleUpdate] == ["assistant.recap.schedule.save.commit"])
+    #expect(steps[.recapScheduleDelete] == ["assistant.recap.schedule.delete.commit"])
+    #expect(steps[.recapEntryAdd] == ["assistant.recap.entry.commit"])
+    #expect(steps[.recapEntryUpdate] == ["assistant.recap.entry.commit"])
+    #expect(steps[.recapEntryDelete] == ["assistant.recap.entry.delete.commit"])
+    #expect(steps[.recapAnnounce] == ["assistant.recap.announce.commit"])
+    #expect(steps[.recapPurge] == ["assistant.recap.purge.commit"])
 }
 
 /// A kill in the middle of an answer's transaction, with its pages already in the file, rolls back on the
@@ -419,11 +456,13 @@ func fillAskVolume(_ volume: URL, leaving slack: Int) throws {
 /// The same operations on a real, small volume that runs out of space (CI attaches one for these). While the
 /// disk is full the store shows what it held or what was written; after space is freed and Keeper relaunched,
 /// the operation runs again and lands whole. Issue #61 added the star tap that removes a star; phase 4a-1 added
-/// every to-do write and the version 1 upgrade.
+/// every to-do write and the version 1 upgrade; phase 4b-1 every recap write and the version 2 upgrade.
 @Test(.serialized, .enabled(if: askStoreVolume != nil),
       arguments: [StoreOperation.firstQuestion, .followUp, .answer, .retryAnswer, .deleteChat, .star, .toggleStarOn, .toggleStarOff,
                   .migrateFromV1, .todoBeginDay, .todoChunk, .todoChunkAgain, .todoFinishDay, .todoPurge, .todoAdd, .todoAccept,
-                  .todoEdit, .todoDue, .todoMove, .todoDeleteManual, .todoDeleteExtracted, .listCreate, .listRename, .listDelete])
+                  .todoEdit, .todoDue, .todoMove, .todoDeleteManual, .todoDeleteExtracted, .listCreate, .listRename, .listDelete,
+                  .migrateFromV2, .recapScheduleSave, .recapScheduleUpdate, .recapScheduleDelete, .recapEntryAdd, .recapEntryUpdate,
+                  .recapEntryDelete, .recapAnnounce, .recapPurge])
 func aRealFullDiskLeavesAskHistoryWhole(_ operation: StoreOperation) async throws {
     let volume = URL(fileURLWithPath: try #require(askStoreVolume), isDirectory: true)
     let real = try #require(realpath(volume.path, nil))

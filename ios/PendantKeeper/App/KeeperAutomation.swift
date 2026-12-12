@@ -72,6 +72,9 @@ final class KeeperAutomation {
     }
 
     func onChargingProcessing(engine: SyncEngine, deadline: Date, expiration: ChargingExpiration) async throws {
+        // Phase 4b-1: every wake first queues the charging request of the next recap or scheduled prompt due, before
+        // and whatever the transcription work, so the next one is never lost (`KeeperRecapsService.queueNextRun`).
+        await KeeperRecapsService.shared.queueNextRun()
         let coordinator: KeeperAutoTranscription
         do {
             let library = try await withTranscriptionDeadline(deadline) { try await engine.archiveForProcessing() }
@@ -87,7 +90,26 @@ final class KeeperAutomation {
         do { try await coordinator.runCharging(deadline: deadline, expiration: expiration) } catch { transcription = error }
         await writeConversationCards(engine: engine, deadline: deadline, afterTranscription: transcription)
         await pullTodos(engine: engine, deadline: deadline, afterTranscription: transcription)
+        await writeRecaps(engine: engine, deadline: deadline, afterTranscription: transcription)
         if let transcription { throw transcription }
+    }
+
+    /// Phase 4b-1: the morning recap and scheduled prompts, written after the to-dos within the same deadline, never
+    /// during a sync batch, with their own retry count and lock (`KeeperRecaps.chargeStep`, `RecapChargeRun`). They ask
+    /// for another run through the same charging request, with no earliest start of their own; the next run due was
+    /// queued at the start of this wake. What they made waits in `KeeperRecapsService.lastReady` for the next slice.
+    private func writeRecaps(engine: SyncEngine, deadline: Date, afterTranscription transcription: (any Error)?) async {
+        guard let media else { return }
+        let store: TranscriptStore
+        do { store = try media.openTranscriptStore() }
+        catch {
+            NSLog("Keeper could not open transcripts for recaps: %@", error.localizedDescription)
+            return
+        }
+        let made = await KeeperRecaps.chargeStep(engine: engine, store: store, deadline: deadline, afterTranscription: transcription,
+                                                 queueNext: { await KeeperRecapsService.shared.queueNextRun() },
+                                                 requestCharging: { try self.requestCharging(nil) })
+        KeeperRecapsService.shared.changed(made)
     }
 
     /// Phase 4a-1: the to-dos, pulled after the conversation cards within the same deadline, never during a sync
@@ -210,6 +232,7 @@ final class IPhoneAutomation: KeeperAutomationServices {
     private let notifications = UNUserNotificationCenter.current()
     private var refreshQueued = false
     private var processingQueued = false
+    private var processingWake: UInt64 = 0
     /// The earliest start of the queued charging request; nil when the system may start it at any time.
     private var queuedEarliest: Date?
     private var permission: Task<Bool, Never>?
@@ -246,6 +269,7 @@ final class IPhoneAutomation: KeeperAutomationServices {
         scheduler.register(forTaskWithIdentifier: processingID, using: .main) { task in
             MainActor.assumeIsolated {
                 guard let task = task as? BGProcessingTask else { task.setTaskCompleted(success: false); return }
+                self.processingWake &+= 1
                 self.processingQueued = false
                 self.queuedEarliest = nil
                 let completion = TaskCompletion(task)
@@ -306,6 +330,24 @@ final class IPhoneAutomation: KeeperAutomationServices {
     func scheduleProcessing() {
         do { try submitChargingRequest(earliest: nil) }
         catch { NSLog("Keeper charging processing unavailable: %@", error.localizedDescription) }
+    }
+
+    /// Phase 4b-1: the charging request for the next recap or scheduled prompt due, through the same gate as every
+    /// other (`submitChargingRequest`), so it never replaces a request that may start sooner, such as transcription
+    /// work queued with no earliest start. After a relaunch this run has not queued anything itself, so it first
+    /// adopts the request iOS still holds, if any. Best effort: iOS chooses when a charging task runs.
+    func submitRecapChargingRequest(earliest: Date) async {
+        if !processingQueued {
+            let wake = processingWake
+            let pending = await BGTaskScheduler.shared.pendingTaskRequests()
+            // A wake can consume the snapshot's request while iOS answers. Keep any newer submission too.
+            if wake == processingWake, !processingQueued, let queued = pending.first(where: { $0.identifier == processingID }) {
+                processingQueued = true
+                queuedEarliest = queued.earliestBeginDate
+            }
+        }
+        do { try submitChargingRequest(earliest: earliest) }
+        catch { NSLog("Keeper could not queue the next recap run: %@", error.localizedDescription) }
     }
 
     /// `earliest` spaces a retry while the only transcription work waits on a temporarily unavailable
