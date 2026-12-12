@@ -52,6 +52,22 @@ final class RecapSourceGuardTests: XCTestCase {
         }
     }
 
+    /// A wake can consume the request while iOS is answering the lookup. Reusing that snapshot
+    /// would leave the next run unqueued, even on retry.
+    func testAChargingWakeInvalidatesAnOutstandingRecapLookup() throws {
+        let automation = try source("KeeperAutomation.swift")
+        let wake = section(automation, from: "scheduler.register(forTaskWithIdentifier: processingID", to: "let completion = TaskCompletion(task)")
+        XCTAssertTrue(wake.contains("self.processingWake &+= 1"))
+        let submit = section(automation, from: "func submitRecapChargingRequest(earliest: Date) async {", to: "\n    }\n")
+        let lookup = offset(of: "await BGTaskScheduler.shared.pendingTaskRequests()", in: submit)
+        XCTAssertLessThan(offset(of: "let wake = processingWake", in: submit), lookup)
+        let check = offset(of: "if wake == processingWake, !processingQueued, let queued = pending.first", in: submit)
+        XCTAssertGreaterThan(check, lookup)
+        XCTAssertLessThan(check, offset(of: "queuedEarliest = queued.earliestBeginDate", in: submit))
+        XCTAssertLessThan(offset(of: "queuedEarliest = queued.earliestBeginDate", in: submit),
+                          offset(of: "try submitChargingRequest(earliest: earliest)", in: submit))
+    }
+
     /// Every charging wake first queues the next recap run, before any transcription work; the recap step runs after
     /// the to-dos and before the wake reports transcription's error, through the same charging request, adding no
     /// task identifier or request of its own.
