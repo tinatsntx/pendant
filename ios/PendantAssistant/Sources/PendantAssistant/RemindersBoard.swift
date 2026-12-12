@@ -426,9 +426,10 @@ public struct RemindersRead<Value: Sendable & Equatable>: Sendable, Equatable {
 
     /// Sets the value aside until the next read lands: what it holds may no longer be so (a charging run changed
     /// the to-dos, or Keeper left the foreground), so it shows as stale meanwhile (review round 1 of PR #63, R4).
-    /// A read already begun still lands: the screen cancels the read it replaces, and setting this aside must never
-    /// drop the fresh read that may already have begun when it is called.
-    public mutating func invalidate() {
+    /// By default a replacement read may already be in flight and must still land. When the screen leaves
+    /// the foreground it can also retire outstanding manual refreshes that SwiftUI won't cancel.
+    public mutating func invalidate(discardPending: Bool = false) {
+        if discardPending { reads += 1 }
         readRevision = nil
     }
 

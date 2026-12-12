@@ -689,6 +689,8 @@ private struct AskScopeSheet: View {
 struct TodayAskEntry: View {
     let privacyRevision: Int
     let openStarred: () -> Void
+    /// Opens Recaps: its history, entries and schedules (phase 4b-2).
+    let openRecaps: () -> Void
     @Environment(KeeperAskService.self) private var service
     @Environment(KeeperNavigation.self) private var navigation
     @Environment(\.scenePhase) private var scenePhase
@@ -697,18 +699,38 @@ struct TodayAskEntry: View {
     /// How many recent chats Today lists.
     static let recentChats = 3
 
+    private var askButton: some View {
+        Button { navigation.openAsk(.newChat) } label: {
+            Label("Ask about your recordings", systemImage: "bubble.left.and.text.bubble.right")
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .buttonStyle(.bordered)
+    }
+
+    @ViewBuilder private var shortcuts: some View {
+        Button(action: openStarred) {
+            Label("Starred", systemImage: "star")
+        }
+        .buttonStyle(.bordered)
+        Button(action: openRecaps) {
+            Label(RecapScreenWording.todayButton, systemImage: "sun.horizon")
+        }
+        .buttonStyle(.bordered)
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 8) {
-                Button { navigation.openAsk(.newChat) } label: {
-                    Label("Ask about your recordings", systemImage: "bubble.left.and.text.bubble.right")
-                        .frame(maxWidth: .infinity, alignment: .leading)
+            // One row when the buttons fit side by side, else Ask above Starred and Recaps, so large text never
+            // clips them.
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 8) {
+                    askButton
+                    shortcuts
                 }
-                .buttonStyle(.bordered)
-                Button(action: openStarred) {
-                    Label("Starred", systemImage: "star")
+                VStack(alignment: .leading, spacing: 6) {
+                    askButton
+                    HStack(spacing: 8) { shortcuts }
                 }
-                .buttonStyle(.bordered)
             }
             if !recent.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {

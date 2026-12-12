@@ -161,7 +161,7 @@ Today shows each listed day's conversation cards above the day's existing conten
 
 ## Morning recap and scheduled prompts (Phase 4b-1)
 
-`PendantConversations` also writes the morning recap and scheduled prompts on charge, after the to-dos, and when Keeper opens (`RecapGenerator`, `RecapChargeRun`). Each run due reads its covered day as the to-dos do, keeps only the passages the shared source check allows now and that started before the run was due, and writes one history entry through PendantAssistant's `RecapStore`, rewriting it when a late transcript changes the day. It never reads the daily notes and never writes transcripts. `RecapPrivacy.removeTextNowPrivate` removes entry text drawn from a recording marked Private. `RecapGeneratorTests` runs it end to end over a real store; see §18 of [keeper-ai-design.md](../../docs/keeper-ai-design.md).
+`PendantConversations` also writes the morning recap and scheduled prompts on charge, after the to-dos, and when Keeper opens (`RecapGenerator`, `RecapChargeRun`). Each run due reads its covered day as the to-dos do, keeps only the passages the shared source check allows now and that started before the run was due, and writes one history entry through PendantAssistant's `RecapStore`, rewriting it when a late transcript changes the day. It never reads the daily notes and never writes transcripts. `RecapPrivacy.removeTextNowPrivate` removes entry text drawn from a recording marked Private. `RecapGeneratorTests` runs it end to end over a real store; see §18 of [keeper-ai-design.md](../../docs/keeper-ai-design.md). `TranscriptSearchView` can open with words already in its field (`query:`), which Keeper's Recaps use for a scheduled prompt no model answered (§19).
 
 ## Keeper app integration
 

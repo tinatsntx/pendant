@@ -7,10 +7,10 @@ import PendantModels
 import PendantTranscripts
 
 /// The morning recap and scheduled prompts on this iPhone (phase 4b-1, docs/keeper-ai-design.md §18): the engine
-/// the next slice's screens draw (`RecapBook`), the charging run's recap step, the catch-up when Keeper opens, and
-/// the removal of entry text as a Private mark is saved. No screen, no notification and no tap routing yet: those
-/// belong to the next slice, which reads `KeeperRecapsService.lastReady` and `RecapBook.pendingAnnouncements`. No copy
-/// or share (#32 is off).
+/// the Recaps screens draw (`RecapBook`; phase 4b-2's `RecapsViews.swift` and `RecapsSheets.swift`, §19), the charging
+/// run's recap step, the catch-up when Keeper opens, and the removal of entry text as a Private mark is saved. The
+/// opt-in alert and its tap routing are `KeeperRecapAlerts.swift`; this file holds no notification code. No copy or
+/// share (#32 is off).
 ///
 /// Schedules and history live in `Assistant Library/assistant.sqlite3` with Ask's history and the to-dos
 /// (`AssistantStore`, schema version 3): backed up, never rebuilt. Entries are written with Apple's on-device model
@@ -32,6 +32,11 @@ struct KeeperRecaps: Sendable {
         guard let privacy = KeeperPrivacy.shared, let transcripts = try KeeperTranscripts.existingStore() else { return nil }
         return make(privacy: privacy, transcripts: transcripts)
     }
+
+    /// Brings the privacy index up to date while a day is marked and the index is stale, through the refresh Today's
+    /// day pages, the Reminders tab and its badge share (`KeeperAutomation.todayPrivacyRefresh`): Recaps' reads call it
+    /// first (`RecapBook.history(refreshingIndex:)`, `lookUp(_:refreshingIndex:)`).
+    static let refreshPrivacyIndex: @Sendable () async -> Void = { await KeeperAutomation.todayPrivacyRefresh.run() }
 
     /// Whether the store's file exists yet. A wake or an open with no file has no schedule: nothing creates it then.
     static func storeExists() -> Bool {
@@ -87,7 +92,7 @@ struct KeeperRecaps: Sendable {
     /// The charging run's recap step, after the to-dos, within the same deadline, never during a sync batch. It first
     /// queues the next run due (`queueNext`), whatever happens after. When to write and when to ask for another
     /// charging run is `RecapChargeRun`'s decision; it asks through Keeper's one charging request. Returns what it
-    /// made, for the next slice's notification.
+    /// made, for the screens to read again; the alert reads what waits to be announced from the store.
     @MainActor
     static func chargeStep(engine: SyncEngine, store: TranscriptStore, deadline: Date, afterTranscription transcription: (any Error)?,
                            queueNext: @escaping @MainActor () async -> Void,
@@ -151,7 +156,7 @@ struct KeeperRecaps: Sendable {
     }
 }
 
-/// Recaps and scheduled prompts for this app run: the schedules the next slice's screens edit, the history they read,
+/// Recaps and scheduled prompts for this app run: the schedules the Recaps screens edit, the history they read,
 /// what the latest wake or catch-up made, and the queueing of the next run's charging request.
 @MainActor
 @Observable
@@ -163,8 +168,9 @@ final class KeeperRecapsService {
     private(set) var problem: String?
     /// Moves after a schedule or entry changes here, in a charging run or a catch-up, so screens read again.
     private(set) var revision = 0
-    /// The entries the latest charging wake or catch-up added or updated: IDs and counts only, never text. The next
-    /// slice decides from these (`RecapReady.notify`) whether to announce them, with `RecapWording.notification`.
+    /// The entries the latest charging wake or catch-up added or updated: IDs and counts only, never text. The alert
+    /// does not read these: it reads what waits to be announced from the store (`RecapBook.alertCandidates`), so an
+    /// entry is announced once whichever wake wrote it.
     private(set) var lastReady: [RecapReady] = []
     /// Submits the charging request for `earliest` without pushing back a request already queued
     /// (`IPhoneAutomation.submitRecapChargingRequest`). Set once at launch.
