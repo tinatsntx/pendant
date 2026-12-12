@@ -291,6 +291,7 @@ func aMixedDayLeavesThePrivateRecordingOutOnBothPaths(_ hasModel: Bool) async th
 }
 
 /// No wake came: Keeper opening catches up every missed run in the window once, and announces none of them.
+@MainActor
 @Test func aMissedWakeIsCaughtUpOnOpenOnceWithoutNotification() async throws {
     let world = try await makeRecapWorld(prompts: [], saved: recapAt("2026-11-28", "08:00:00"))
     defer { try? FileManager.default.removeItem(at: world.cards.root) }
