@@ -637,23 +637,32 @@ public enum TodoDedupe {
     public static let sharedWords = 0.5
 
     public static func key(_ text: String, sources: [TodoSource] = []) -> String {
-        let stop = QueryTerms.stopWords(for: QueryTerms.language(of: text))
+        let language = QueryTerms.language(of: text)
+        let stop = QueryTerms.stopWords(for: language)
         let words = QueryTerms.words(text)
         // Keep each action with its object. Otherwise "Call Alice" can hide
         // "Call Alice and email Bob" through the subset rule (PR #62, r4895215395).
-        if words.contains(where: TodoExtraction.joins.contains) {
+        if text.contains(",") || text.contains(";") || words.contains(where: TodoExtraction.joins.contains) {
             var actions: [[String]] = []
-            // Keep 3:30 intact until each action has classified its own numbers.
-            let tokens = TodoDueDates.tokens(text)
-            for part in tokens.split(whereSeparator: TodoExtraction.joins.contains) {
-                // A lone name or object can look like a verb ("Alice and Lee",
-                // "apples and water on Friday"). An explicit cue or object disambiguates it.
-                let listEnd = part.startIndex > 0 && TodoExtraction.continuesList(after: tokens[part.startIndex - 1], with: part)
-                let clause = Array(part)
-                if actions.isEmpty || !actionDirections(clause).isEmpty || (!listEnd && TodoExtraction.startsAction(part)) {
-                    actions.append(clause)
-                } else {
-                    actions[actions.count - 1] += clause
+            // Keep comma and semicolon boundaries until we can distinguish another
+            // instruction from a list entry or a leading date. Keep 3:30 intact.
+            let listJoin = language == .spanish ? "y" : "and"
+            var sawAction = false
+            for segment in text.split(whereSeparator: { $0 == "," || $0 == ";" }) {
+                let tokens = TodoDueDates.tokens(String(segment))
+                for part in tokens.split(whereSeparator: TodoExtraction.joins.contains) {
+                    let clause = Array(part)
+                    let explicitJoin = part.startIndex > 0
+                    let join = explicitJoin ? tokens[part.startIndex - 1] : listJoin
+                    let tail = part.dropFirst(TodoExtraction.leadingFiller(clause))
+                    let starts = !actionDirections(clause).isEmpty
+                        || (!TodoExtraction.continuesList(after: join, with: part) && TodoExtraction.startsAction(tail))
+                    if actions.isEmpty || (starts && (explicitJoin || sawAction)) {
+                        actions.append(clause)
+                    } else {
+                        actions[actions.count - 1] += clause
+                    }
+                    if clause.contains(where: TodoExtraction.isClauseVerb) { sawAction = true }
                 }
             }
             if actions.count > 1 {
@@ -666,7 +675,7 @@ public enum TodoDedupe {
         return singleKey(words, stop: stop, sources: sources, text: text)
     }
 
-    fileprivate static let contextualVerbs: Set<String> = ["book", "order", "water", "file", "open", "close"]
+    fileprivate static let contextualVerbs: Set<String> = ["book", "order", "water", "file", "open", "close", "lock", "unlock"]
 
     /// Preserve roles before sorting. "Book" starts an instruction in "please book a room"
     /// but remains an object in "get the book". A later Lee, Leo or Lea can be a recipient
@@ -982,6 +991,8 @@ public enum TodoDedupe {
                 // "book" looks like a noun, its presence makes the other reading possible.
                 // It can veto a paraphrase but cannot establish one by itself.
                 ambiguous.formUnion(words.filter(contextualVerbs.contains))
+                // A second Spanish instruction ("Lee el contrato") can look like a name.
+                if words.contains(where: { actionByForm[$0] == "leer" }) { ambiguous.insert("leer") }
             }
             let firstSpoken = !spoken.isDisjoint(with: firstOnly)
             let secondSpoken = !spoken.isDisjoint(with: secondOnly)
