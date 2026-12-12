@@ -75,7 +75,8 @@ public struct HistoryAudioLink: Hashable, Sendable {
     public let bytes: Int64
 
     public init?(startMilliseconds: Int64, endMilliseconds: Int64, digest: String, bytes: Int64) {
-        guard endMilliseconds > startMilliseconds,
+        // Match the export reader's epoch bound before subtracting the two timestamps.
+        guard startMilliseconds >= 0, endMilliseconds > startMilliseconds,
               endMilliseconds - startMilliseconds <= HistoryLimits.standard.maximumWindowMilliseconds,
               HistoryDigest.isHex(digest), bytes > 0 else { return nil }
         self.startMilliseconds = startMilliseconds

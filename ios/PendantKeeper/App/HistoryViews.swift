@@ -425,6 +425,7 @@ private struct HistoryDayPage: View {
         guard scenePhase == .active, !history.isImporting else { return }
         guard let store = history.storeIfPresent() else {
             entries = []
+            audioRows = []
             problem = nil
             return
         }

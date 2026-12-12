@@ -65,7 +65,8 @@ protocol OggOpusOutput: AnyObject {
 }
 
 /// Plays one checked Ogg Opus stream on this device: prepare, then play, pause, seek, skip and stop. Nothing plays until
-/// `play()` is called.
+/// `play()` is called. Call `close()` before discarding the player to release the audio session and remove its
+/// notification observers.
 ///
 /// - **One run at a time.** Every prepare, seek, pause and stop starts a new ticket, and a late result from an earlier
 ///   one (a slow check, a decoded chunk, a finished buffer) is dropped. Preparing again closes what was loaded, so two
