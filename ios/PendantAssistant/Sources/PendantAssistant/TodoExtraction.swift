@@ -442,7 +442,7 @@ public enum TodoExtraction {
     // Some words can open a clause but must remain possible objects in matching keys.
     static func isClauseVerb(_ word: String) -> Bool {
         TodoDedupe.actionByForm[word] != nil || TodoDedupe.directionalVerbs[word] != nil
-            || ["book", "order", "water", "file"].contains(word)
+            || TodoDedupe.contextualVerbs.contains(word)
     }
 
     /// Bound the matched occurrence at adjacent actions, keeping the original punctuation
@@ -666,8 +666,29 @@ public enum TodoDedupe {
         return singleKey(words, stop: stop, sources: sources, text: text)
     }
 
+    fileprivate static let contextualVerbs: Set<String> = ["book", "order", "water", "file", "open", "close"]
+
+    /// Preserve roles before sorting. "Book" starts an instruction in "please book a room"
+    /// but remains an object in "get the book". A later Lee, Leo or Lea can be a recipient
+    /// even though each spelling is also a form of leer. Neither prefix occurs in folded input.
+    private static func roleWords(_ words: [String]) -> [String] {
+        let open = TodoExtraction.leadingFiller(words)
+        return words.enumerated().map { index, word in
+            let ambiguous = contextualVerbs.contains(word)
+            let possibleName = actionByForm[word] == "leer" && word != "leer"
+            guard ambiguous || possibleName else { return word }
+            let joined = index > 0 && TodoExtraction.joins.contains(words[index - 1])
+                && !TodoExtraction.continuesList(after: words[index - 1], with: words[index...])
+            if index == open || joined || TodoExtraction.speakersCue(words, before: index, open: open) {
+                return ambiguous ? "!" + word : word
+            }
+            if possibleName { return "@" + word }
+            return word
+        }
+    }
+
     private static func singleKey(_ words: [String], stop: Set<String>, sources: [TodoSource], text: String) -> String {
-        var content = Set(words.filter { !stop.contains($0) && ($0.count > 1 || $0.allSatisfy(\.isNumber)) })
+        var content = Set(roleWords(words).filter { !stop.contains($0) && ($0.count > 1 || $0.allSatisfy(\.isNumber)) })
         // Mark identifiers before sorting loses the distinction between "invoice 12" and "December 12".
         var numbers = identifiers(in: text)
         if numbers.isEmpty {
@@ -825,7 +846,9 @@ public enum TodoDedupe {
             "give": ["gave", "given"], "find": ["found"], "speak": ["spoke", "spoken"], "drop": ["dropping"], "put": ["putting"],
         ]
         for (verb, spellings) in irregular { register(verb, spellings) }
-        let englishForms = Set(forms.keys)
+        for verb in contextualVerbs { forms["!" + verb] = verb }
+        // These English instructions are also inflections of reservar and revisar.
+        let englishForms = Set(forms.keys).union(["reserve", "revise"])
         let spanishAr = ["llamar", "comprar", "enviar", "mandar", "pagar", "llevar", "reservar", "arreglar", "preguntar",
                          "terminar", "limpiar", "lavar", "cocinar", "visitar", "renovar", "firmar", "cancelar",
                          "regar", "sacar", "buscar", "contestar", "avisar", "recordar", "entregar", "revisar", "hablar",
@@ -837,7 +860,10 @@ public enum TodoDedupe {
         register("ver", ["ver", "veo", "ves", "ve", "vemos", "ven", "vea", "vean", "visto", "viendo"])
         for verb in spanishAr where verb.hasSuffix("ar") {
             let stem = String(verb.dropLast(2))
-            let beforeE = stem.hasSuffix("g") ? stem + "u" : stem
+            let beforeE: String
+            if stem.hasSuffix("c") { beforeE = String(stem.dropLast()) + "qu" }
+            else if stem.hasSuffix("g") { beforeE = stem + "u" }
+            else { beforeE = stem }
             register(verb, [verb, stem + "o", stem + "a", stem + "as", stem + "amos", stem + "an", beforeE + "e", stem + "ado",
                             stem + "ando"])
         }
@@ -904,7 +930,10 @@ public enum TodoDedupe {
         // The separator cannot occur in folded words. Compare a later individual item
         // only with the matching part, never with quote marks from the other action.
         if key.contains("|") || otherKey.contains("|") {
-            if key == otherKey, !objects(content(QueryTerms.words(key))).isEmpty { return true }
+            if key == otherKey {
+                let terms = key.split { $0 == "|" || $0 == " " }.filter { !$0.hasPrefix("#") }
+                if !objects(content(terms.map(String.init))).isEmpty { return true }
+            }
             guard sources.contains(where: { one in otherSources.contains { overlaps(one, $0) } }) else { return false }
             let first = key.split(separator: "|"), second = otherKey.split(separator: "|")
             // The existing item must cover every action in the incoming suggestion.
@@ -920,6 +949,9 @@ public enum TodoDedupe {
         let leftIDs = left.filter { $0.hasPrefix("#") }
         let rightIDs = right.filter { $0.hasPrefix("#") }
         if !leftIDs.isEmpty, !rightIDs.isEmpty, leftIDs != rightIDs { return false }
+        let leftNames = left.filter { $0.hasPrefix("@") }
+        let rightNames = right.filter { $0.hasPrefix("@") }
+        if !leftNames.isEmpty, !rightNames.isEmpty, leftNames != rightNames { return false }
         let words = content(left.filter { !$0.hasPrefix("#") }.map(String.init))
         let others = content(right.filter { !$0.hasPrefix("#") }.map(String.init))
         // Shared objects and quote marks cannot override opposite actions.
@@ -941,7 +973,7 @@ public enum TodoDedupe {
             // Deleted markers keep the marks, so the new quote alone can supply the verb.
             guard !marks.isEmpty, marks == otherMarks else { return false }
             let spoken = Set((sources + otherSources).flatMap { source in
-                QueryTerms.words(source.quote).compactMap { actionByForm[$0] }
+                roleWords(QueryTerms.words(source.quote)).compactMap { actionByForm[$0] }
             })
             let firstSpoken = !spoken.isDisjoint(with: actions.subtracting(otherActions))
             let secondSpoken = !spoken.isDisjoint(with: otherActions.subtracting(actions))
