@@ -70,7 +70,14 @@ struct ExportFixture {
         var count = 0
         for (index, lifelogs) in pages.enumerated() {
             let isLast = index == pages.count - 1
-            let cursor: Any = isLast ? (lastCursor ?? NSNull()) : "cursor-\(day)-\(index + 2)"
+            let cursor: Any
+            if !isLast {
+                cursor = "cursor-\(day)-\(index + 2)"
+            } else if let lastCursor {
+                cursor = lastCursor
+            } else {
+                cursor = NSNull()
+            }
             let body: [String: Any] = ["data": ["lifelogs": lifelogs], "meta": ["lifelogs": ["nextCursor": cursor, "count": lifelogs.count]]]
             let data = try JSONSerialization.data(withJSONObject: body, options: [.sortedKeys])
             let name = LimitlessExportFolder.pageName(index + 1)

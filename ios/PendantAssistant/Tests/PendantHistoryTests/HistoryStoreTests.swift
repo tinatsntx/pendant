@@ -169,7 +169,7 @@ private final class Fault: @unchecked Sendable {
         #expect(complete.entriesRemoved == 1)
         let listed = try await rig.store.entries(onDay: "2026-10-03", timeZone: chicago)
         #expect(listed.map(\.title) == ["Early", "Evening"])
-        #expect(listed.allSatisfy(\.complete))
+        #expect(listed.allSatisfy { $0.complete })
         #expect(try await rig.store.search(phrase: "later merged").isEmpty)
 
         // The old provisional folder again: the complete day stays as it is.
