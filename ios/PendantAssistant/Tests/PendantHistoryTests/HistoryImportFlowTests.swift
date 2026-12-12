@@ -194,6 +194,33 @@ private struct Planted: Error {}
         #expect(summary.advice == nil)
     }
 
+    @Test func unfinishedDaysDoNotPromiseThatSkippedEntriesWereSaved() {
+        let day = "2026-10-03"
+        for reason in [HistoryProblem.Kind.dayNotSaved, .dayAlreadyComplete] {
+            var result = report(reason == .dayNotSaved ? .stopped : .complete)
+            result.problems = [HistoryProblem(.dayIncomplete, day: day), HistoryProblem(.dayTruncated, day: day),
+                               HistoryProblem(.lifelogTruncated, day: day), HistoryProblem(reason, day: day)]
+            let summary = HistoryImportSummary(report: result)
+            #expect(summary.problems.contains(day + ": " + HistoryImportSummary.sentence(reason)))
+            #expect(!summary.problems.contains { $0.contains("were saved") })
+        }
+    }
+
+    @Test func anEmptyWindowAndARejectedDayHaveDifferentExplanations() {
+        var empty = report(.complete)
+        empty.daysRead = 1
+        empty.emptyWindows = 4
+        let summary = HistoryImportSummary(report: empty)
+        #expect(summary.counts.first == "1 day read, 0 saved, 1 with nothing to save.")
+        #expect(summary.tone == .done)
+        var rejected = report(.partial)
+        rejected.daysRead = 1
+        rejected.problems = [HistoryProblem(.pageMissing, day: "2026-10-03")]
+        let gaps = HistoryImportSummary(report: rejected)
+        #expect(gaps.counts.first == "1 day read, 0 saved, 1 not saved.")
+        #expect(gaps.advice?.contains("No days were saved") == true)
+    }
+
     @Test func unsavedDaysAreNeverCountedAsSaved() {
         var stopped = report(.stopped)
         stopped.stopReason = .full
@@ -218,6 +245,8 @@ private struct Planted: Error {}
         #expect(HistoryImportSummary(report: cancelled).advice?.hasPrefix("Days saved before it stopped are kept") == true)
         let interrupted = HistoryImportSummary(report: report(.interrupted))
         #expect(interrupted.title == "Last import was interrupted")
+        #expect(interrupted.counts.isEmpty)
+        #expect(HistoryImportSummary(report: report(.running)).counts.isEmpty)
         #expect(interrupted.tone == .stopped)
         var unavailable = report(.stopped)
         unavailable.stopReason = .unavailable

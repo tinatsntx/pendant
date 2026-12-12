@@ -133,6 +133,23 @@ private func standup() -> HistoryEntry {
         #expect(search.results == .found(found))
     }
 
+    @Test func aFailedSearchCanRetryTheSamePhrase() throws {
+        var search = HistorySearchState()
+        let started = search.update("kite")
+        let first = try #require(started)
+        search.failed("locked", for: first)
+        #expect(search.results == .failed("locked"))
+        let retried = search.update("kite")
+        let retry = try #require(retried)
+        #expect(search.results == .searching)
+        let late = search.found([], for: first)
+        #expect(!late)
+        let accepted = search.found([], for: retry)
+        #expect(accepted)
+        let duplicate = search.update("kite")
+        #expect(duplicate == nil)
+    }
+
     @Test func clearingThePhraseDropsASearchUnderWay() throws {
         var search = HistorySearchState()
         let started = search.update("kite")

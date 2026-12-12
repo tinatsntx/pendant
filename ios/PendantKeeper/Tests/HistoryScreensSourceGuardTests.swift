@@ -128,6 +128,10 @@ final class HistoryScreensSourceGuardTests: XCTestCase {
         let exists = present.range(of: "guard FileManager.default.fileExists(atPath: file.path) else { return nil }")
         let make = present.range(of: "return makeStore(support)")
         XCTAssertNotNil(exists)
+        let reuse = present.range(of: "if let store { return store }")
+        if let exists, let reuse {
+            XCTAssertTrue(exists.lowerBound < reuse.lowerBound, "A refused import can cache a store before its file exists")
+        }
         XCTAssertNotNil(make)
         if let exists, let make { XCTAssertTrue(exists.lowerBound < make.lowerBound) }
         XCTAssertEqual(occurrences(of: "makeStore(support)", in: history), 2, "storeIfPresent and startImport only")
@@ -171,10 +175,35 @@ final class HistoryScreensSourceGuardTests: XCTestCase {
         XCTAssertEqual(occurrences(of: "guard reads.accepts(ticket), !Task.isCancelled else { return }", in: views), 3)
         XCTAssertEqual(occurrences(of: ".onChange(of: history.revision) { reads.historyChanged() }", in: views), 3)
         XCTAssertEqual(occurrences(of: ".task(id: Reload(revision: history.revision, importing: history.isImporting, active: scenePhase == .active,", in: views), 3)
+        let searchTask = section(views, from: ".task(id: SearchKey(", to: "await runSearch()")
+        XCTAssertTrue(searchTask.contains("active: scenePhase == .active"))
         XCTAssertTrue(views.contains("search.found(hits, for: ticket)"))
         XCTAssertTrue(views.contains("guard !history.isImporting else { return }"))
         let history = try code("KeeperHistory.swift")
         XCTAssertTrue(history.contains("return (history.isImporting ? nil : history.storeIfPresent(), cached)"))
+    }
+
+    func testHistorySearchAndTodayIgnoreSupersededReads() throws {
+        let views = try code("HistoryViews.swift")
+        XCTAssertTrue(views.contains("if HistorySearchState.normalized(query) == nil"))
+        let search = section(views, from: "private func runSearch(", to: "static func message(")
+        XCTAssertTrue(search.contains("!Task.isCancelled"))
+        XCTAssertTrue(search.contains("history.revision == revision"))
+        let history = try code("KeeperHistory.swift")
+        XCTAssertTrue(history.contains("todayClock.begin()"))
+        XCTAssertTrue(history.contains("todayClock.historyChanged()"))
+        let remember = section(history, from: "private func rememberTodayDays(", to: "todayDays = Set(days)")
+        XCTAssertTrue(remember.contains("!Task.isCancelled"))
+        XCTAssertTrue(remember.contains("todayClock.accepts(ticket)"))
+        XCTAssertTrue(history.contains("UIApplication.protectedDataDidBecomeAvailableNotification"))
+    }
+
+    func testSummaryProblemsAreSeparateAndEntryTimesFollowThePhone() throws {
+        let views = try code("HistoryViews.swift")
+        let summary = section(views, from: "struct HistoryImportSummaryView:", to: "struct HistoryHitRow:")
+        XCTAssertTrue(summary.contains(".accessibilityElement(children: .contain)"))
+        let entry = section(views, from: "struct HistoryEntryScreen:", to: "struct HistoryEntryHeading:")
+        XCTAssertTrue(entry.contains(#"@Environment(\.timeZone) private var zone"#))
     }
 
     /// The import belongs to `KeeperHistory`, not a screen: Stop, a lock and the end of background time cancel its task,
