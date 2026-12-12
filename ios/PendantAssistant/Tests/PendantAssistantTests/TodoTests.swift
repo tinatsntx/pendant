@@ -976,6 +976,12 @@ func todoItem(_ id: String, _ state: TodoState, due: String? = nil, day: String 
     }
     let monday = TodoDue(day: "2026-12-07"), friday = TodoDue(day: "2026-12-04")
     let sentence = "I need to call Alice on Monday and email Bob on Friday."
+    for line in ["Call Alice and when you get the book on Friday, email Bob on Monday.",
+                 "Call Alice, when you open the file on Friday, email Bob on Monday."] {
+        #expect(try dates(line, "Call Alice", "email Bob") == [nil, monday], "\(line)")
+        #expect(TodoDedupe.key(line) == TodoDedupe.key("Call Alice and email Bob on Monday"), "\(line)")
+    }
+    #expect(try dates("Call Alice and if you see the order on Friday, email Bob.", "Call Alice", "email Bob") == [nil, friday])
     #expect(try dates("Call Alice, on Friday, and email Bob on Monday.", "Call Alice", "email Bob") == [friday, monday])
     #expect(try dates("Call Alice, on Friday, Bob, and email Carol on Monday.", "Call Alice", "email Carol") == [friday, monday])
     #expect(try dates("Call Alice on Monday, on Friday, email Bob.", "Call Alice", "email Bob") == [monday, friday])
@@ -1123,6 +1129,9 @@ func todoItem(_ id: String, _ state: TodoState, due: String? = nil, day: String 
         ("I need to call Alice and Lee on Friday.", "call Alice", friday),
         ("Call Alice, Lee and Bob on Friday.", "Call Alice", friday),
         ("Call Alice, before the book club on Friday.", "Call Alice", friday),
+        ("Return the DVDs and books to the library on Friday.", "Return the DVDs", friday),
+        ("Pick up the dry cleaning and files from the office on Friday.", "Pick up the dry cleaning", friday),
+        ("Buy stamps and locks for the gym on Friday.", "Buy stamps", friday),
         ("Buy apples, water, and bread on Friday.", "Buy apples", friday),
         ("Call Alice, please email Bob tomorrow.", "Call Alice", nil),
         ("Call Alice on Monday, please email Bob on Friday.", "email Bob", friday),
@@ -1211,6 +1220,8 @@ func todoItem(_ id: String, _ state: TodoState, due: String? = nil, day: String 
 @Test func anotherListEntryKeepsTheOriginalDecision() {
     for (title, sentence) in [
         ("Call Alice and the plumber", "I need to call Alice and a plumber"),
+        ("Return the DVDs and books", "I need to return the DVDs and books to the library"),
+        ("Pick up milk and orders", "I need to pick up milk and orders for Bob"),
         ("Buy milk and bread", "I need to buy milk and a loaf of bread"),
         ("Call Alice and Lee", "I need to call Alice and Lee about the party"),
         ("Comprar pan y huevos", "Tengo que comprar pan y dos huevos"),
@@ -1398,6 +1409,9 @@ func todoItem(_ id: String, _ state: TodoState, due: String? = nil, day: String 
         ("Call Alice", "Email Bob", "When you call Alice, email Bob"),
         ("Call Alice", "Email Bob", "Okay, when you call Alice, email Bob"),
         ("Call Alice", "Email Bob", "Well, when you call Alice, email Bob"),
+        ("Call Alice", "Email Bob", "Oh, when you call Alice, email Bob"),
+        ("Call Alice", "Email Bob", "Hey Sam, when you call Alice, email Bob"),
+        ("Llama a Ana", "Escribe a Luis", "Mira, si llama a Ana, escribe a Luis"),
         ("Llama a Ana", "Escribe a Luis", "Bueno, si llama a Ana, escribe a Luis"),
         ("Call Alice", "Email Bob", "If you call Alice, email Bob"),
         ("Call Alice", "Call Bob", "When you call Alice, call Bob"),
@@ -1425,6 +1439,7 @@ func todoItem(_ id: String, _ state: TodoState, due: String? = nil, day: String 
         ("Bueno, cuando llames a Ana el lunes, escribe a Luis el viernes", "escribe a Luis"),
         ("Cuando llames a Ana el lunes, escribe a Luis el viernes", "escribe a Luis"),
         ("When you call Alice on Friday, email Bob", "email Bob"),
+        ("Actually, when you get the book on Monday, email Bob on Friday", "email Bob"),
     ] {
         let passage = todoPassage(37, sentence)
         let short = try #require(TodoExtraction.candidate(text: quote, quote: quote, in: sentence,
