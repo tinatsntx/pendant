@@ -976,6 +976,10 @@ func todoItem(_ id: String, _ state: TodoState, due: String? = nil, day: String 
     }
     let monday = TodoDue(day: "2026-12-07"), friday = TodoDue(day: "2026-12-04")
     let sentence = "I need to call Alice on Monday and email Bob on Friday."
+    #expect(try dates("Before Friday pay rent and call Alice.", "pay rent", "call Alice") == [friday, nil])
+    #expect(try dates("After work buy milk on Monday, call Alice on Friday.", "buy milk", "call Alice") == [monday, friday])
+    #expect(try dates("Call Alice on Monday and when you get home email Bob on Friday.", "Call Alice", "email Bob") == [monday, friday])
+    #expect(try dates("Call Alice on Monday and before Friday email Bob.", "Call Alice", "email Bob") == [monday, friday])
     for line in ["Call Alice on Monday and on Friday email Bob.",
                  "Call Alice on Monday and on Friday, email Bob.",
                  "Call Alice on Monday, then on Friday, please email Bob.",
@@ -1118,6 +1122,9 @@ func todoItem(_ id: String, _ state: TodoState, due: String? = nil, day: String 
         ("Call Alice, please email Bob tomorrow.", "Call Alice", nil),
         ("Call Alice on Monday, please email Bob on Friday.", "email Bob", friday),
         ("On Friday, then call Alice.", "call Alice", friday),
+        ("This Friday, then call Alice.", "call Alice", friday),
+        ("Para el viernes, luego llama a Ana.", "llama a Ana", friday),
+        ("El 12 de diciembre, luego llama a Ana.", "llama a Ana", TodoDue(day: "2026-12-12")),
         ("Llama a Ana el lunes, por favor escribe a Luis el viernes.", "escribe a Luis", friday),
         ("Tengo que comprar pan y dos huevos el viernes.", "comprar pan", friday),
         ("Buy soil and seed packets on Friday.", "Buy soil", friday),
@@ -1142,6 +1149,13 @@ func todoItem(_ id: String, _ state: TodoState, due: String? = nil, day: String 
 @Test func ordinaryCompoundRemindersRequireEveryAction() {
     for (first, second, sentence) in [
         ("Call Alice", "Email Bob", "I need to call Alice, email Bob tomorrow"),
+        ("Pay rent", "Call Alice", "Before Friday pay rent and call Alice"),
+        ("Call Alice", "Email Bob", "After lunch call Alice, email Bob"),
+        ("Call Alice", "Email Bob", "Call Alice and when you get home email Bob"),
+        ("Paga la renta", "Llama a Ana", "Antes del viernes paga la renta y llama a Ana"),
+        ("Llama a Ana", "Escribe a Luis", "Cuando llegues llama a Ana y escribe a Luis"),
+        ("Reserve el hotel", "Escribe a Luis", "Reserve el hotel, escribe a Luis"),
+        ("Revise el contrato", "Firma el acuerdo", "Revise el contrato, firma el acuerdo"),
         ("Call Alice", "Email Bob", "Call Alice; email Bob"),
         ("Call Alice", "Email Bob", "Call Alice, please email Bob tomorrow"),
         ("Call Alice", "Email Bob", "Call Alice at 3:30, I need to email Bob at 5:15"),
@@ -1330,6 +1344,10 @@ func todoItem(_ id: String, _ state: TodoState, due: String? = nil, day: String 
         ("Ask him about the keys", "If you see Bob, ask him about the keys"),
         ("Buy milk", "After you pick up the kids, buy milk"),
         ("Call Alice", "Look, I need to call Alice"),
+        ("Call Alice", "This Friday, then call Alice"),
+        ("Call Alice", "Well, then call Alice"),
+        ("Llama a Ana", "Para el viernes, luego llama a Ana"),
+        ("Llama a Ana", "Bueno, luego llama a Ana"),
         ("Call Alice", "Okay, then call Alice"),
         ("Call Alice", "On Monday, and call Alice"),
         ("Llama a Ana", "Cuando termines el informe, llama a Ana"),
