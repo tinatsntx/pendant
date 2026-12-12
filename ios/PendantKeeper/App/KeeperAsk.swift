@@ -16,7 +16,7 @@ import PendantTranscripts
 ///
 /// Phase 6a-4 (§23): Ask also reads the imported Limitless history, through `KeeperHistoryAskSource` only (the history's
 /// one lazy store, text only, on device). With no transcript library yet but a history on this iPhone, Ask opens over an
-/// empty passage index and answers from the history alone.
+/// initially empty index that picks up the first transcript without reopening the chat.
 struct KeeperAsk: Sendable {
     let engine: AskEngine
     let stars: AskStars
@@ -28,15 +28,8 @@ struct KeeperAsk: Sendable {
         // On device only: the built-in adapters, whatever the build's network flag.
         let registry = ModelRegistry(catalog: try library.loadCatalog(), factories: ModelRegistry.builtInFactories)
         let router = ModelRouter(registry: registry, state: RoutingState(policies: [.ask: .onDeviceOnly]))
-        let index: any PassageIndexReading
-        var phrases: (any PhraseSearching)?
-        if let transcripts {
-            index = KeeperPassageIndex(store: transcripts)
-            phrases = KeeperPhraseSearch(store: transcripts)
-        } else {
-            // The transcript store names days in the iPhone's zone when it opens; so does this.
-            index = EmptyPassageIndex(zone: .current)
-        }
+        let index = KeeperPassageIndex(store: transcripts)
+        let phrases = KeeperPhraseSearch(index: index)
         let history = AssistantStore(support: library.support)
         let engine = AskEngine(retriever: PassageRetriever(index: index, marks: privacy.marks),
                                model: OnDeviceAskModel(router: router), history: history,
@@ -68,15 +61,17 @@ struct KeeperAsk: Sendable {
 /// Phrase search over the transcript library (`TranscriptStore.search`), for words only an older index
 /// holds. The engine runs each hit through the shared source check; nothing here decides what is shown.
 struct KeeperPhraseSearch: PhraseSearching {
-    let store: TranscriptStore
+    let index: KeeperPassageIndex
 
     func phrase(_ text: String, limit: Int) async throws -> [PhraseHit] {
-        try await store.search(text, limit: limit).map {
+        guard let store = try index.currentStore() else { return [] }
+        return try await store.search(text, limit: limit).map {
             PhraseHit(recordingID: $0.recordingID, offset: $0.offsetSeconds, snippet: $0.snippet)
         }
     }
 
     func hasIndexOnlyRecordings() async throws -> Bool {
-        try await store.hasCarriedOverRecordings()
+        guard let store = try index.currentStore() else { return false }
+        return try await store.hasCarriedOverRecordings()
     }
 }
