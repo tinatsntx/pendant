@@ -592,6 +592,41 @@ private final class Fault: @unchecked Sendable {
         #expect(try Data(contentsOf: clip.fileURL) == fakeOgg("one"))
     }
 
+    @Test(arguments: [false, true])
+    func aFailedRecheckCannotBorrowAudioFromAnotherWindow(damaged: Bool) async throws {
+        let rig = StoreRig()
+        let folder = try rig.export()
+        let day = "2026-10-01", start = "2026-10-01T08:00:00-05:00"
+        let middle = milliseconds("2026-10-01T10:00:00-05:00")
+        let file = "0800-1000.recheck-1791000000.ogg"
+        let shared = fakeOgg("shared")
+        try folder.windowRecords(day, [folder.savedRecord(startMs: milliseconds(start), endMs: middle,
+                                                         file: file, audio: shared)])
+        if damaged { try folder.write(fakeOgg("wrong"), kind: "audio", day: day, name: file) }
+        // Only the later window supplies these bytes on the first import.
+        try folder.savedWindow(day, startMs: middle, endMs: milliseconds("2026-10-01T12:00:00-05:00"),
+                               file: "1000-1200.ogg", audio: shared)
+        let first = try await rig.store.importFolder(at: folder.root)
+        try #require(first.state == .complete && first.clipsAdded == 2)
+        let span = DateInterval(start: try #require(HistoryTime.parse(start)), duration: 4 * 3600)
+        let clips = try await rig.store.clips(overlapping: span)
+        try #require(clips.map(\.digest) == [HistoryDigest.hex(fakeOgg("one")), HistoryDigest.hex(shared)])
+        await rig.store.close()
+
+        let replay = try await rig.store.importFolder(at: folder.root)
+        #expect(replay.state == first.state)
+        #expect(replay.problems == first.problems)
+        #expect(replay.clipsUnchanged == 2 && replay.clipsAdded == 0)
+
+        // Once the earlier window's own recheck verifies, the conflict is genuine.
+        try folder.write(shared, kind: "audio", day: day, name: file)
+        let fixed = try await rig.store.importFolder(at: folder.root)
+        #expect(fixed.problems.contains(HistoryProblem(.audioConflict, day: day)))
+        #expect(try await rig.store.clips(overlapping: span) == clips)
+        #expect(try Data(contentsOf: clips[0].fileURL) == fakeOgg("one"))
+        #expect(try Data(contentsOf: clips[1].fileURL) == shared)
+    }
+
     @Test func onlySelectedLifelogsCountAsTruncated() throws {
         let rig = StoreRig()
         let folder = ExportFixture(in: rig.temp)
