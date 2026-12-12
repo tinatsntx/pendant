@@ -782,3 +782,41 @@ private actor RefreshCounter {
     problems.dismissAction()
     #expect(problems.action == nil && problems.shown == RemindersWording.couldNotRead)
 }
+
+@Test func retryingAPartialSaveCanRestoreTheOriginalText() async throws {
+    let store = MemoryTodoStore()
+    let book = book(store)
+    let opened = try await book.add("Post the forms")
+    var draft = RemindersDraft(opened, in: phone)
+    draft.text = "Post the forms by noon"
+    draft.listID = "missing"
+    // The text is saved before the move fails. The sheet stays open and follows the reload.
+    await #expect(throws: TodoNotFound.self) { try await book.save(draft, onto: opened, in: phone) }
+    let partial = try #require(await store.todo(opened.id))
+    #expect(partial.text == draft.text && partial.listID == opened.listID)
+    draft.follow(partial, in: phone)
+    #expect(draft.listID == "missing")
+    draft.text = opened.text
+    draft.listID = opened.listID
+    try await book.save(draft, onto: partial, in: phone)
+    #expect(await store.todo(opened.id)?.text == opened.text)
+}
+
+@Test func aReloadAfterSavingLetsTheOwnerRestoreTheListAndDate() {
+    let opened = todoItem("forms", .accepted, due: "2026-12-03")
+    var draft = RemindersDraft(opened, in: phone)
+    let originalDate = draft.due.date
+    draft.listID = home.id
+    draft.due.hasDue = false
+    // The save succeeded but the following action failed, so the sheet remains open.
+    var saved = opened
+    saved.listID = home.id
+    saved.due = nil
+    draft.follow(saved, in: phone)
+    draft.listID = opened.listID
+    draft.due.date = originalDate
+    draft.due.hasDue = true
+    let edits = draft.edits(onto: saved, in: phone)
+    #expect(edits.listID == opened.listID)
+    #expect(edits.due == opened.due)
+}
