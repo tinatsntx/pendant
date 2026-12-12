@@ -275,7 +275,8 @@ private struct HistoryWorld {
         let answer = try #require(await collect(engine.ask("What about the lantern budget?")).turn?.answer)
         guard case .noModel = answer.kind else { Issue.record("expected no model: \(answer.kind)"); return }
         #expect(answer.results.count == 2)
-        let imported = try #require(answer.results.first(where: \.isImported))
+        let firstImported = answer.results.first(where: \.isImported)
+        let imported = try #require(firstImported)
         #expect(imported.recordingID == entryA && imported.segment == 0 && imported.offset == 0)
         #expect(imported.segmentHash == hashOf(entryA, 0, "SYNTHETIC-HIST the lantern budget is ninety"))
         let hash = try #require(imported.segmentHash)
