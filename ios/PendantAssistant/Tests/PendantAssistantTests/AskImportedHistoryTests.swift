@@ -292,6 +292,58 @@ private struct HistoryWorld {
 
 @Suite struct AskImportedHistoryScopeTests {
     @Test(arguments: [false, true])
+    func unrelatedMentionsCannotCrowdOutADatedMatch(acrossMidnight: Bool) async {
+        let world = HistoryWorld()
+        world.history.add(entryA, start: at("2026-11-30T00:00:00Z"),
+                          Array(repeating: "Ada", count: ImportedHistoryRetriever.mentionLimit))
+        if acrossMidnight {
+            world.history.add(entryB, start: at("2026-11-29T23:59:00Z"), ["lantern", "Ada"])
+        } else {
+            world.history.add(entryB, start: askNoon("2026-11-29"), ["Ada", "lantern"])
+        }
+        let retriever = ImportedHistoryRetriever(reader: world.history, marks: world.marks)
+        let result = await retriever.retrieve(question: "lantern", previous: [], days: "2026-11-29"..."2026-11-29",
+                                              zone: utc, person: "Ada", limit: 6)
+        #expect(result.segments.map(\.text) == ["lantern"])
+        #expect(!result.capped)
+    }
+
+    @Test(arguments: [false, true])
+    func noMentionReadWhenThereIsNothingToQualify(speakerHit: Bool) async {
+        let world = HistoryWorld()
+        world.history.add(entryA, start: askNoon("2026-11-20"),
+                          Array(repeating: "Ada", count: ImportedHistoryRetriever.mentionLimit))
+        if speakerHit {
+            world.history.add(entryB, start: askNoon("2026-11-29"), ["lantern"], speaker: "Ada")
+        }
+        let retriever = ImportedHistoryRetriever(reader: world.history, marks: world.marks)
+        let result = await retriever.retrieve(question: "lantern", previous: [], days: "2026-11-29"..."2026-11-29",
+                                              zone: utc, person: "Ada", limit: 6)
+        #expect(result.segments.count == (speakerHit ? 1 : 0))
+        #expect(!result.capped)
+        #expect(world.history.phraseReads.map(\.phrase) == ["lantern"])
+    }
+
+    @Test(arguments: [false, true])
+    func privateOrBackwardsMentionsCannotQualifyAPublicHit(backwards: Bool) async {
+        let world = HistoryWorld()
+        let first = at("2026-11-29T00:00:00Z")
+        let last = first.addingTimeInterval(600)
+        let name = backwards ? first.addingTimeInterval(30) : first.addingTimeInterval(-60)
+        world.history.addRaw(ImportedSegment(entryID: entryA, ordinal: 0, segmentHash: "name", text: "Ada",
+                                             entryStart: first, entryEnd: last, start: name, end: name.addingTimeInterval(backwards ? -1 : 50)))
+        world.history.addRaw(ImportedSegment(entryID: entryA, ordinal: 1, segmentHash: "hit", text: "lantern",
+                                             entryStart: first, entryEnd: last, start: first.addingTimeInterval(60)))
+        world.history.add(entryB, start: askNoon("2026-11-29"), ["Ada", "lantern allowed"])
+        world.marks.setStretches([dayStretch("2026-11-28")])
+        let retriever = ImportedHistoryRetriever(reader: world.history, marks: world.marks)
+        let result = await retriever.retrieve(question: "lantern", previous: [], days: "2026-11-29"..."2026-11-29",
+                                              zone: utc, person: "Ada", limit: 6)
+        #expect(result.segments.map(\.text) == ["lantern allowed"])
+        #expect(result.privateLeftOut)
+    }
+
+    @Test(arguments: [false, true])
     func aPersonMentionCanQualifyAHitAcrossMidnight(followUp: Bool) async {
         let world = HistoryWorld()
         world.history.add(entryA, start: at("2026-11-28T23:59:00Z"), ["Ada lantern outside", "lantern early"])
