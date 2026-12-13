@@ -2,6 +2,19 @@ import Foundation
 @testable import PendantAssistant
 import Testing
 
+@Test func aClippedLabelCanUseTheCompleteRecordedAction() throws {
+    let source = "Before I forget, I must book the vet for the cat."
+    let prefix = "Before I forget, I must book the"
+    let task = TodoExtraction.candidate(text: "Model: " + prefix, quote: prefix, in: source,
+                                        passage: todoPassage(0, source), timeZone: todoZone)
+    let action = try #require(task)
+    #expect(action.text.hasPrefix(prefix))
+    #expect(action.text.contains("vet for the cat"))
+    #expect(!action.text.contains("Model:"))
+    #expect(TodoExtraction.candidate(text: prefix, quote: prefix, in: prefix,
+                                     passage: todoPassage(0, prefix), timeZone: todoZone) == nil)
+}
+
 @Test func aFailedCommitmentResponseCannotRevealAnUncitedClaim() async throws {
     let world = AskWorld()
     world.index.add(askID(10), day: world.today, ["I will send the report tomorrow."])
