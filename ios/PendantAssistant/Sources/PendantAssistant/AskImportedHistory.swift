@@ -146,7 +146,8 @@ public protocol ImportedHistoryReading: Sendable {
     func availability() async -> ImportedHistoryAvailability
     /// Segments holding `phrase` (its words in order, ignoring case and accents), best first, at most `limit`, and only
     /// those starting in `interval` when given (a segment's own start, else its entry's).
-    func segments(matching phrase: String, startingIn interval: DateInterval?, limit: Int) async throws -> [ImportedSegment]
+    /// Apply any entry filter before the limit so unrelated entries cannot displace a qualifying name.
+    func segments(matching phrase: String, startingIn interval: DateInterval?, entryIDs: Set<String>?, limit: Int) async throws -> [ImportedSegment]
     /// Every segment of one entry, in order; nil when it is no longer stored.
     func entry(_ id: String) async throws -> [ImportedSegment]?
 }
@@ -340,14 +341,21 @@ public struct ImportedHistoryRetriever: Sendable {
 
         var candidates: [ImportedSegment]
         var capped: Bool
+        var rejectedMention = false
         do {
             (candidates, capped) = try await hits(for: plan, in: interval)
-            if !personWords.isEmpty {
-                // A nearby name can cross midnight. Scope mentions by date only when they are the results.
-                let mentionInterval = plan.all.isEmpty ? interval : nil
-                let mentions = try await read(personWords.joined(separator: " "), in: mentionInterval, limit: Self.mentionLimit)
-                if mentions.count >= Self.mentionLimit { capped = true }
-                candidates = plan.all.isEmpty ? mentions : Self.near(candidates, mentions: mentions, person: personWords)
+            if !personWords.isEmpty, plan.all.isEmpty {
+                candidates = try await read(personWords.joined(separator: " "), in: interval, limit: Self.mentionLimit)
+                capped = candidates.count >= Self.mentionLimit
+            } else if !personWords.isEmpty {
+                let needsName = Set(candidates.filter { $0.speaker.map(QueryTerms.words) != personWords }.map(\.entryID))
+                if !needsName.isEmpty {
+                    // For dated hits, search their entries on both sides of midnight, before limiting mentions.
+                    let mentions = try await read(personWords.joined(separator: " "), in: nil,
+                                                  entryIDs: interval == nil ? nil : needsName, limit: Self.mentionLimit)
+                    if mentions.count >= Self.mentionLimit { capped = true }
+                    (candidates, rejectedMention) = Self.near(candidates, mentions: mentions, person: personWords)
+                }
             }
         } catch {
             return .skipped(AskWording.historyUnavailable)
@@ -358,14 +366,14 @@ public struct ImportedHistoryRetriever: Sendable {
         // An import that started or ended meanwhile makes everything read stale.
         guard await reader.availability() == .ready(revision: revision) else { return .skipped(AskWording.historyChanged) }
         return Result(status: .searched(revision: revision), segments: Array(judged.allowed.prefix(limit)),
-                      privateLeftOut: judged.privateLeftOut, capped: capped)
+                      privateLeftOut: judged.privateLeftOut || rejectedMention, capped: capped)
     }
 
     /// One read with the deadline.
-    func read(_ phrase: String, in interval: DateInterval?, limit: Int) async throws -> [ImportedSegment] {
+    func read(_ phrase: String, in interval: DateInterval?, entryIDs: Set<String>? = nil, limit: Int) async throws -> [ImportedSegment] {
         let reader = self.reader
         return try await ImportedHistoryDeadline.run(deadline) {
-            try await reader.segments(matching: phrase, startingIn: interval, limit: limit)
+            try await reader.segments(matching: phrase, startingIn: interval, entryIDs: entryIDs, limit: limit)
         }
     }
 
@@ -406,13 +414,24 @@ public struct ImportedHistoryRetriever: Sendable {
 
     /// The hits a person scope keeps: spoken by that name, or within `PassageRetriever.personRadius` segments of a
     /// mention of it in the same entry.
-    static func near(_ hits: [ImportedSegment], mentions: [ImportedSegment], person: [String]) -> [ImportedSegment] {
-        let byEntry = Dictionary(grouping: mentions.filter { $0.ordinal >= 0 }, by: \.entryID).mapValues { $0.map(\.ordinal) }
-        return hits.filter { hit in
-            guard hit.ordinal >= 0 else { return false }
-            if let speaker = hit.speaker, QueryTerms.words(speaker) == person { return true }
-            return (byEntry[hit.entryID] ?? []).contains { abs($0 - hit.ordinal) <= PassageRetriever.personRadius }
+    static func near(_ hits: [ImportedSegment], mentions: [ImportedSegment], person: [String]) -> ([ImportedSegment], Bool) {
+        let byEntry = Dictionary(grouping: mentions, by: \.entryID)
+        var rejected = false
+        let kept = hits.filter { hit in
+            if hit.speaker.map(QueryTerms.words) == person { return true }
+            guard hit.ordinal >= 0, let names = byEntry[hit.entryID] else { return false }
+            var invalid = false
+            for name in names where name.ordinal >= 0 && abs(name.ordinal - hit.ordinal) <= PassageRetriever.personRadius {
+                // The same source and the hit's span are checked again at assembly and on follow-ups.
+                // A name extending beyond that span would escape those checks.
+                if !name.segmentHash.isEmpty, let span = hit.span, let support = name.span,
+                   span.start <= support.start, support.end <= span.end { return true }
+                invalid = true
+            }
+            if invalid { rejected = true }
+            return false
         }
+        return (kept, rejected)
     }
 
     /// Whether every imported reading behind an earlier answer may go to the model again now (a follow-up): every

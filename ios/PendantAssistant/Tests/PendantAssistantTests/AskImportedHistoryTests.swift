@@ -86,7 +86,7 @@ final class MemoryImportedHistory: ImportedHistoryReading, @unchecked Sendable {
         }
     }
 
-    func segments(matching phrase: String, startingIn interval: DateInterval?, limit: Int) async throws -> [ImportedSegment] {
+    func segments(matching phrase: String, startingIn interval: DateInterval?, entryIDs: Set<String>?, limit: Int) async throws -> [ImportedSegment] {
         let (all, wait, failing) = lock.withLock { () -> ([ImportedSegment], Duration?, Bool) in
             reads.append((phrase, interval))
             return (rows, delay, fails)
@@ -94,7 +94,8 @@ final class MemoryImportedHistory: ImportedHistoryReading, @unchecked Sendable {
         if let wait { try await Task.sleep(for: wait) }
         if failing { throw CocoaError(.fileReadUnknown) }
         let found = all.filter { segment in
-            AskCitations.contains(segment.text, quote: phrase) && (interval.map { $0.start <= segment.date && segment.date < $0.end } ?? true)
+            (entryIDs?.contains(segment.entryID) ?? true) && AskCitations.contains(segment.text, quote: phrase)
+                && (interval.map { $0.start <= segment.date && segment.date < $0.end } ?? true)
         }
         return Array(found.prefix(limit))
     }
@@ -359,6 +360,23 @@ private struct HistoryWorld {
         let restricted = await retriever.retrieve(question: "lantern", previous: [], days: days, zone: utc, person: "Ada", limit: 6)
         #expect(restricted.segments.map(\.text) == ["lantern late"])
         #expect(restricted.privateLeftOut)
+    }
+
+    @Test(arguments: [false, true])
+    func aBadMentionDoesNotOverrideASpeakerOrAnotherValidMention(validName: Bool) async {
+        let world = HistoryWorld()
+        let first = askNoon("2026-11-29")
+        for id in [entryA, entryB] {
+            world.history.addRaw(ImportedSegment(entryID: id, ordinal: 2, segmentHash: "", text: "Ada",
+                                                 entryStart: first, entryEnd: first.addingTimeInterval(120)))
+        }
+        world.history.add(entryA, start: first, ["lantern spoken"], speaker: "Ada")
+        world.history.add(entryB, start: first, ["lantern nearby", validName ? "Ada" : "other"])
+        let retriever = ImportedHistoryRetriever(reader: world.history, marks: world.marks)
+        let result = await retriever.retrieve(question: "lantern", previous: [], days: nil, zone: utc, person: "Ada", limit: 6)
+        let expected = validName ? ["lantern spoken", "lantern nearby"] : ["lantern spoken"]
+        #expect(result.segments.map(\.text) == expected)
+        #expect(result.privateLeftOut == !validName)
     }
 
     @Test func aPersonOnlySearchKeepsMentionsWithinTheDay() async {
@@ -981,9 +999,9 @@ private struct ObservedImportedHistory: ImportedHistoryReading {
         return value
     }
 
-    func segments(matching phrase: String, startingIn interval: DateInterval?, limit: Int) async throws -> [ImportedSegment] {
+    func segments(matching phrase: String, startingIn interval: DateInterval?, entryIDs: Set<String>?, limit: Int) async throws -> [ImportedSegment] {
         onSearch()
-        return try await base.segments(matching: phrase, startingIn: interval, limit: limit)
+        return try await base.segments(matching: phrase, startingIn: interval, entryIDs: entryIDs, limit: limit)
     }
 
     func entry(_ id: String) async throws -> [ImportedSegment]? {

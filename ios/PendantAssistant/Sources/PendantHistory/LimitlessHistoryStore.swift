@@ -469,7 +469,13 @@ public actor LimitlessHistoryStore {
     ///
     /// With `interval` (phase 6a-4, on-device Ask's date scope), only segments that start in it are found: a segment's
     /// own start, or its entry's start when the segment has none. The same index is read; nothing is copied.
-    public func search(phrase: String, limit: Int = 50, startingIn interval: DateInterval? = nil) throws -> [HistorySearchHit] {
+    /// Ask can also confine name matches to the entries of its dated hits (at most 450 from nine 50-hit queries).
+    public func search(phrase: String, limit: Int = 50, startingIn interval: DateInterval? = nil,
+                       entryIDs: Set<String>? = nil) throws -> [HistorySearchHit] {
+        if let entryIDs {
+            guard !entryIDs.isEmpty else { return [] }
+            guard entryIDs.count <= 500 else { throw HistoryStoreError.unavailable("Too many history entries to search.") }
+        }
         let words = phrase.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !words.isEmpty, words.utf8.count <= 1_000, !words.utf8.contains(0) else { return [] }
         let expression = "\"" + words.replacingOccurrences(of: "\"", with: "\"\"") + "\""
@@ -480,6 +486,11 @@ public actor LimitlessHistoryStore {
         if let interval {
             scope = " AND COALESCE(s.start, e.start) >= ? AND COALESCE(s.start, e.start) < ?"
             bindings += [.real(interval.start.timeIntervalSince1970), .real(interval.end.timeIntervalSince1970)]
+        }
+        if let entryIDs {
+            let placeholders = Array(repeating: "?", count: entryIDs.count).joined(separator: ",")
+            scope += " AND s.entry_id IN (\(placeholders))"
+            bindings += entryIDs.map(HistoryValue.text)
         }
         bindings.append(.integer(Int64(min(max(limit, 1), 500))))
         try read(db) {

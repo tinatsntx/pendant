@@ -354,9 +354,9 @@ struct KeeperHistoryAskSource: ImportedHistoryReading {
         }
     }
 
-    func segments(matching phrase: String, startingIn interval: DateInterval?, limit: Int) async throws -> [ImportedSegment] {
+    func segments(matching phrase: String, startingIn interval: DateInterval?, entryIDs: Set<String>?, limit: Int) async throws -> [ImportedSegment] {
         let store = try await Self.readableStore()
-        let found = try await store.search(phrase: phrase, limit: min(max(limit, 1), 500), startingIn: interval)
+        let found = try await store.search(phrase: phrase, limit: min(max(limit, 1), 500), startingIn: interval, entryIDs: entryIDs)
         return await HistoryOnDevice.hits(found).compactMap(Self.segment)
     }
 

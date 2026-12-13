@@ -128,6 +128,25 @@ private final class Fault: @unchecked Sendable {
         #expect(try await rig.store.search(phrase: "past midnight", startingIn: nextMorning).isEmpty)
     }
 
+    @Test func searchFiltersEntriesBeforeLimitingMentions() async throws {
+        let rig = StoreRig()
+        _ = try await rig.store.importFolder(at: try rig.export().root)
+        let hits = try await rig.store.search(phrase: "synthetic")
+        let first = try #require(hits.first)
+        let other = try #require(hits.first { $0.entryID != first.entryID })
+        let scoped = try await rig.store.search(phrase: "synthetic", limit: 1, entryIDs: [other.entryID])
+        #expect(scoped == [other])
+        #expect(try await rig.store.search(phrase: "synthetic", entryIDs: []).isEmpty)
+        let ids = Set([first.entryID, other.entryID])
+        let day = DateInterval(start: first.entryStart, duration: 86400)
+        let filtered = try await rig.store.search(phrase: "synthetic", startingIn: day, entryIDs: ids)
+        let expected = hits.filter { hit in
+            let start = hit.segment.start ?? hit.entryStart
+            return ids.contains(hit.entryID) && day.start <= start && start < day.end
+        }
+        #expect(filtered == expected)
+    }
+
     @Test func importingTheSameFolderAgainAddsNothing() async throws {
         let rig = StoreRig()
         let export = try rig.export()
