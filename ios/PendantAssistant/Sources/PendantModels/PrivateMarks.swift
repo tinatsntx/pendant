@@ -704,17 +704,19 @@ public final class ArchivePageIndex: @unchecked Sendable {
     /// Returns whether it was taken. The epoch moves only if what is current changed.
     @discardableResult
     public func publish(_ clock: ArchivePageClock, from scan: Scan) -> Bool {
-        let (taken, changed): (Bool, Bool) = lock.withLock {
-            if scan.generation <= failedThrough { return (false, false) }
-            if let published, published.scan.generation >= scan.generation { return (false, false) }
+        lock.withLock {
+            if scan.generation <= failedThrough { return false }
+            if let published, published.scan.generation >= scan.generation { return false }
             // The archive's counter is read inside the decision, never before taking the lock.
-            if scan.changes != changes &+ archiveGeneration() { return (false, false) }
+            if scan.changes != changes &+ archiveGeneration() { return false }
             let unchanged = published.map { $0.clock == clock && $0.scan.changes == scan.changes } ?? false
+            // An accepted clock can change without a new archive generation. Invalidate old
+            // reads before the swap and any read begun during it before releasing the lock.
+            if !unchanged { epoch.advance() }
             published = (scan, clock)
-            return (true, !unchanged)
+            if !unchanged { epoch.advance() }
+            return true
         }
-        if changed { epoch.advance() }
-        return taken
     }
 
     /// Call when a scan failed (a lock or a read error). A clock from an earlier scan is dropped, and no

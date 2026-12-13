@@ -157,6 +157,30 @@ private final class ScriptedReader: TranscriptReading, @unchecked Sendable {
         }
     }
 
+    /// #32: a new scan can finish between reading the epoch and checking the archive.
+    @Test(arguments: [false, true])
+    func theLastCheckRejectsAReplacedClock(changed: Bool) async throws {
+        let epoch = PrivacyEpoch()
+        let index = ArchivePageIndex(epoch: epoch)
+        let first = ArchivePageClock(pages: [])
+        let range = RecordingRange.pages(device: "dev", session: 1, epoch: "e1", first: 10, last: 12)
+        let next = changed ? ArchivePageClock(pages: [], unreadable: [range]) : first
+        #expect(index.publish(first, from: index.beginScan()))
+        let composer = HandoffComposer(marks: DayMarked(), timeZone: utc,
+            archiveGeneration: { index.generation }, epoch: { epoch.value },
+            archiveIsCurrent: {
+                index.publish(next, from: index.beginScan())
+                return index.current != nil
+            }, exportEnabled: true)
+        let payload = try await composer.compose(question: nil, passages: [passage("Synthetic words.", source: nil)])
+        #expect(payload.archiveGeneration != nil)
+        #expect(payload.epoch == epoch.value)
+        let allowed = composer.isCurrent(payload)
+        #expect(index.current == next)
+        #expect((payload.epoch != epoch.value) == changed)
+        #expect(allowed == !changed)
+    }
+
     /// While a day is marked, the last check also needs an accepted scan to be current.
     @Test func whileADayIsMarkedTheLastCheckNeedsACurrentScan() async throws {
         let current = Flag(true)

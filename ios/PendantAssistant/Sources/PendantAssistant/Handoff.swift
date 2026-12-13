@@ -321,9 +321,12 @@ public struct HandoffComposer: Sendable {
         // Imported Limitless history never leaves, however the payload was made (phase 6a).
         guard !ImportedHistorySource.containsImported(payload.sourceRecordingIDs),
               !ImportedHistorySource.containsImported(payload.snapshots.keys) else { return false }
-        guard epoch() == payload.epoch, revision() == payload.revision else { return false }
-        guard let composedAt = payload.archiveGeneration else { return true }
-        return archiveGeneration() == composedAt && archiveIsCurrent()
+        if let composedAt = payload.archiveGeneration {
+            guard archiveIsCurrent(), archiveGeneration() == composedAt else { return false }
+        }
+        // A replacement scan can be current for the same generation. Read the epoch last
+        // so a replacement during the other checks also invalidates the prepared text.
+        return revision() == payload.revision && epoch() == payload.epoch
     }
 
     /// Whether a payload may still leave now: nothing it depended on has moved (`isCurrent`), none of
