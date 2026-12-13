@@ -317,7 +317,7 @@ public struct ImportedHistoryRetriever: Sendable {
     /// The history's segments for a question, at most `limit`. `days` is the date scope as day names in `zone`, the
     /// passage index's zone.
     public func retrieve(question: String, previous: [String], days: ClosedRange<String>?, zone: TimeZone, person: String?,
-                         limit: Int) async -> Result {
+                         limit: Int, commitmentsOnly: Bool = false) async -> Result {
         let revision: Int
         switch await reader.availability() {
         case .none: return .absent
@@ -325,7 +325,7 @@ public struct ImportedHistoryRetriever: Sendable {
         case .unavailable: return .skipped(AskWording.historyUnavailable)
         case .ready(let ready): revision = ready
         }
-        let plan = QueryTerms.plan(question: question, previous: previous)
+        let plan = QueryTerms.plan(question: question, previous: previous, commitmentsOnly: commitmentsOnly)
         let personWords = person.map(QueryTerms.words) ?? []
         guard limit > 0, !plan.all.isEmpty || !personWords.isEmpty else {
             return Result(status: .searched(revision: revision), segments: [], privateLeftOut: false)
@@ -344,6 +344,7 @@ public struct ImportedHistoryRetriever: Sendable {
         var rejectedMention = false
         do {
             (candidates, capped) = try await hits(for: plan, in: interval)
+            if commitmentsOnly { candidates.removeAll { !MeetingSignal.commitment($0.text) } }
             if !personWords.isEmpty, plan.all.isEmpty {
                 candidates = try await read(personWords.joined(separator: " "), in: interval, limit: Self.mentionLimit)
                 capped = candidates.count >= Self.mentionLimit

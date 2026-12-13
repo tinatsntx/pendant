@@ -26,7 +26,7 @@ struct WrittenNotes: Sendable, Equatable {
 /// never reach the writer (`ConversationGenerator`).
 public struct ConversationWriter: Sendable {
     /// Bump to rewrite every model-written card.
-    public static let promptVersion = "conversation-cards-1"
+    public static let promptVersion = "conversation-cards-2"
     /// Bump to rewrite every extractive card.
     public static let extractiveVersion = "extractive-1"
     /// The most passage text sent in one request. Apple's on-device model has a 4,096-token window.
@@ -119,6 +119,8 @@ struct PreparedWriter: Sendable {
         Reply with a JSON object with these keys:
         "title": a plain title of at most eight words;
         "summary": at most two short sentences;
+        "playback": true only when the context strongly suggests a scripted movie, show, ad or public \
+        announcement rather than a live discussion. Talking about a show does not count. Otherwise false;
         "topics": up to four objects, each with "title" (at most four words) and "passage" (the number of the
         passage where that topic first comes up).
         """
@@ -130,6 +132,7 @@ struct PreparedWriter: Sendable {
         }
         let title: String
         let summary: String
+        let playback: Bool?
         let topics: [Topic]?
     }
 
@@ -194,7 +197,8 @@ struct PreparedWriter: Sendable {
             guard topic.passage >= 1, topic.passage <= span.passages.count else { return nil }
             topics.append(ConversationTopic(title: name, anchor: span.passages[topic.passage - 1].anchor))
         }
-        return ConversationNotes(title: title, summary: summary, topics: topics)
+        let label = reply.playback == true ? "Likely playback · " + title : title
+        return ConversationNotes(title: tidy(label, characters: 80), summary: summary, topics: topics)
     }
 
     /// One line, at most `characters` long.

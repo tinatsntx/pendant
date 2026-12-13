@@ -419,12 +419,43 @@ final class HandoffSourceGuardTests: XCTestCase {
                 + "            _ = finish(nil)\n            throw CocoaError(.fileReadNoPermission)\n        }"))
     }
 
-    /// Transcript export is off in this release (`KeeperFeatures.transcriptExport`): no intent that
-    /// returns transcript or note text is compiled (App Intents registers every compiled `AppIntent`),
-    /// no screen offers a hand-off, the share release refuses, the Shortcuts setting is hidden, and the
-    /// outbound gate counts every recording Private.
-    func testNoTranscriptExportIsReachable() throws {
-        let shortcuts = try source("KeeperShortcuts.swift")
+    func testMeetingActionsAreNarrowAndCheckAgainAfterEveryAwait() throws {
+        let file = try source("KeeperShortcuts.swift")
+        let actions = try XCTUnwrap(file.components(separatedBy: "// MARK: Opt-in meeting automation\n").last)
+        XCTAssertTrue(actions.hasPrefix("#if canImport(AppIntents) && KEEPER_AI_NETWORK\n"))
+        XCTAssertTrue(actions.hasSuffix("#endif\n"))
+        XCTAssertEqual(occurrences(of: "#if ", in: actions), 1)
+        XCTAssertEqual(occurrences(of: "#endif", in: actions), 1)
+        XCTAssertEqual(occurrences(of: ": AppIntent {", in: actions), 3)
+        XCTAssertEqual(occurrences(of: "static let openAppWhenRun = false", in: actions), 3)
+        XCTAssertEqual(occurrences(of: "ReturnsValue<String>", in: actions), 1)
+        let get = section(actions, from: "struct NextKeeperMeetingIntent", to: "struct SaveKeeperMeetingNotesIntent")
+        XCTAssertFalse(get.contains("@Parameter"))
+        XCTAssertTrue(get.contains("MeetingShortcuts.issue(candidate)"))
+        XCTAssertTrue(actions.contains("MeetingShortcuts.prepare(original: original)"))
+        XCTAssertTrue(actions.contains("enabled > 0, KeeperMedia.isUnlocked"))
+        XCTAssertTrue(actions.contains("since > 0, since == MeetingShortcuts.since"))
+        XCTAssertTrue(actions.contains("lockRevision == KeeperMedia.protectedDataChanges"))
+        XCTAssertTrue(actions.contains("HandoffComposer(keeperMarks: privacy.exportMarks, versions: KeeperTranscriptVersions()"))
+        XCTAssertTrue(actions.contains("MeetingHandoff.prepare(lines: lines"))
+        XCTAssertTrue(actions.contains("readAt: epoch, composer: composer"))
+        XCTAssertTrue(actions.contains("return handoff.currentText()"))
+        XCTAssertTrue(actions.contains("try write(book)\n        guard let prompt = candidate.current"))
+        XCTAssertTrue(actions.contains("book.finish(original: original, verified: prompt"))
+        XCTAssertTrue(actions.contains(".completeFileProtection"))
+        XCTAssertTrue(actions.contains("isExcludedFromBackup = true"))
+        for word in ["UIPasteboard", "KeeperHistory", "KeeperFeatures.selectedMeeting", "exportEnabled: true"] {
+            XCTAssertFalse(actions.contains(word))
+        }
+    }
+
+    /// The general search, date, note and transcript actions stay compiled out. The only new text
+    /// output is the opt-in, locally authenticated meeting action checked separately above.
+    func testGeneralTranscriptExportRemainsOff() throws {
+        let file = try source("KeeperShortcuts.swift")
+        let blocks = file.components(separatedBy: "// MARK: Opt-in meeting automation\n")
+        XCTAssertEqual(blocks.count, 2)
+        let shortcuts = blocks[0]
         let compiledOut = section(shortcuts, from: "#if KEEPER_TRANSCRIPT_EXPORT", to: "#endif")
         XCTAssertTrue(compiledOut.contains("struct GetKeeperTranscriptsIntent: AppIntent {"))
         XCTAssertTrue(compiledOut.contains("enum KeeperTranscriptScope: String, AppEnum {"))
@@ -437,8 +468,7 @@ final class HandoffSourceGuardTests: XCTestCase {
         XCTAssertTrue(compiled.contains("struct SaveAIResultIntent: AppIntent {"))
         XCTAssertTrue(compiled.contains("return .result(value: message)"))
         XCTAssertEqual(occurrences(of: ".result(", in: compiled), 1)
-        // Review of 7dd4031, Codex finding 4: every Shortcuts action is off in this release, so the whole
-        // file, "Save AI result to Keeper" included, compiles only under `KEEPER_SHORTCUTS`, and its
+        // The legacy intents compile only under KEEPER_SHORTCUTS. Save AI result's
         // `perform` refuses while `KeeperFeatures.shortcuts` is off.
         let firstCondition = shortcuts.components(separatedBy: "\n").first { $0.hasPrefix("#if") }
         XCTAssertEqual(firstCondition, "#if canImport(AppIntents) && KEEPER_SHORTCUTS")

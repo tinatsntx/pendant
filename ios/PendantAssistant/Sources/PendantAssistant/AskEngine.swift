@@ -367,9 +367,11 @@ public struct AskEngine: Sendable {
         }
         if control.isStopped { return reply(.model, "", state: .stopped) }
 
-        let request = RetrievalRequest(question: turn.searchQuestion, previousQuestions: earlier.map(\.searchQuestion),
+        let commitments = MeetingSignal.asksForCommitments(turn.question)
+        var request = RetrievalRequest(question: Self.searchWords(turn), previousQuestions: earlier.map(\.searchQuestion),
                                        scope: turn.scope.dates, person: turn.scope.person, limit: Self.passagesOnDevice,
                                        contextRadius: 0)
+        request.commitmentsOnly = commitments
         let result: RetrievalResult
         do {
             result = try await retriever.retrieve(request)
@@ -450,7 +452,8 @@ public struct AskEngine: Sendable {
                         break
                     case .event(.text(let text)):
                         buffer.append(text)
-                        emit(.text(text))
+                        // Don't stream an unsupported commitment while the citations are still unchecked.
+                        if !commitments { emit(.text(text)) }
                     case .event(.finished(let stop)):
                         reason = stop
                     case .event(.usage), .event(.toolCall):
@@ -484,6 +487,16 @@ public struct AskEngine: Sendable {
             shown = AskDestination(locality: .onDevice, model: answeredBy, modelName: answeredBy.description)
         }
         let checked = AskCitations.check(buffer.text, numbered: assembled.numbered)
+        if commitments, checked.citations.isEmpty {
+            guard state == .complete else { return reply(.model, "", state: state, notices: notices) }
+            let offered = await allowedNow(passages, revision: imported.revision)
+            if control.isStopped { return reply(.model, "", state: .stopped) }
+            notices.removeAll { $0 == .quotesHistory }
+            for notice in offered.notices where !notices.contains(notice) { notices.append(notice) }
+            if offered.passages.contains(where: { $0.imported != nil }) { notices.append(.quotesHistory) }
+            return reply(.nothingUsable, "I couldn't verify a specific commitment. Check the matching passages for who said what.",
+                         notices: notices, results: offered.passages.map(\.searchResult))
+        }
         if checked.citations.isEmpty, !checked.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             notices.append(.notGrounded)
         }
@@ -525,6 +538,10 @@ public struct AskEngine: Sendable {
             }
             found.privateLeftOut = true
         }
+        if MeetingSignal.asksForCommitments(turn.question) {
+            let playback = PlaybackTimes.saved
+            found.results.removeAll { $0.date.map(playback.contains) == true || !MeetingSignal.commitment($0.text) }
+        }
         let leftOutPrivate = result.allMatchesPrivate || found.privateLeftOut
         // Marks that can't judge make everything Private: say so, never claim it. The first reason seen
         // counts, by retrieval, by phrase search or now: marks that can judge again by the end never vouch
@@ -550,6 +567,9 @@ public struct AskEngine: Sendable {
             return reply(.nothingFound, AskWording.nothingFound + " " + AskWording.phraseResults, .complete, notices, found.results)
         }
         if let cantJudge { return reply(.nothingUsable, AskWording.marksUnavailable(cantJudge), .complete, notices, []) }
+        if MeetingSignal.asksForCommitments(turn.question) {
+            return reply(.nothingFound, "I couldn't find a specific commitment in the recordings I could check.", .complete, notices, [])
+        }
         if result.nothingMatched || result.allMatchesPrivate {
             return reply(.nothingFound, AskWording.nothingFound, .complete, notices, [])
         }
@@ -777,6 +797,20 @@ public struct AskEngine: Sendable {
 
     // MARK: Imported history (phase 6a-4)
 
+    static func searchWords(_ turn: AskTurn) -> String {
+        if turn.searchText == nil, MeetingSignal.asksForCommitments(turn.question),
+           let starter = AskPrompts.starters.first(where: { $0.id == "agreed-this-week" }) {
+            // A topic is more selective than "will". Search for the topic and require an
+            // undertaking in the matching passage, before applying the on-device limit.
+            let generic: Set<String> = ["agree", "agreed", "promise", "promised", "commit", "committed",
+                                        "commitments", "today", "yesterday", "week", "month", "last", "this",
+                                        "past", "days", "recently", "about"]
+            let topic = QueryTerms.searchWords(turn.question).filter { !generic.contains($0) }
+            return topic.isEmpty ? starter.searchText : topic.joined(separator: " ")
+        }
+        return turn.searchQuestion
+    }
+
     /// The imported history's segments for a question, with its date and person scope and the follow-up's earlier
     /// words, at most `passagesOnDevice`. Absent without a reader or a history; skipped, with why, when it can't be read.
     func importedPassages(for turn: AskTurn, earlier: [AskTurn]) async -> ImportedHistoryRetriever.Result {
@@ -788,8 +822,9 @@ public struct AskEngine: Sendable {
         } catch {
             return .skipped(AskWording.historyUnavailable)
         }
-        return await history.retrieve(question: turn.searchQuestion, previous: earlier.map(\.searchQuestion), days: days,
-                                      zone: zone, person: turn.scope.person, limit: Self.passagesOnDevice)
+        return await history.retrieve(question: Self.searchWords(turn), previous: earlier.map(\.searchQuestion), days: days,
+                                      zone: zone, person: turn.scope.person, limit: Self.passagesOnDevice,
+                                      commitmentsOnly: MeetingSignal.asksForCommitments(turn.question))
     }
 
     /// Recording passages and imported segments in one list of at most `limit`, taking turns from the best of each, so

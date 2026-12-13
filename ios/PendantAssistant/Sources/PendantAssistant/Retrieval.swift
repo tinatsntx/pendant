@@ -217,11 +217,15 @@ public enum QueryTerms {
     /// Earlier questions carry what a follow-up leaves out ("And the deposit?" after a question about the
     /// lease). Retrieval ranks on `current` first and fills from `all`, so earlier topics never crowd out
     /// the question asked.
-    public static func plan(question: String, previous: [String] = []) -> Plan {
+    public static func plan(question: String, previous: [String] = [], commitmentsOnly: Bool = false) -> Plan {
         var seen: Set<String> = []
         var current: [String] = []
         for word in searchWords(question) where current.count < maximumTerms && seen.insert(word).inserted {
             current.append(word)
+        }
+        // The index splits I'll and we'll at the apostrophe. Keep this stop word only for undertakings.
+        if commitmentsOnly, words(question).contains("ll"), current.count < maximumTerms, seen.insert("ll").inserted {
+            current.append("ll")
         }
         var earlier: [String] = []
         for text in previous.suffix(earlierQuestions).reversed() {
@@ -276,6 +280,7 @@ public struct RetrievalRequest: Sendable, Equatable {
     public var limit: Int
     /// How many passages before and after each match are added for context.
     public var contextRadius: Int
+    var commitmentsOnly = false
 
     public init(question: String, previousQuestions: [String] = [], scope: DateScope = .allDays, person: String? = nil,
                 limit: Int = 12, contextRadius: Int = 1) {
@@ -432,7 +437,9 @@ public struct PassageRetriever: Sendable {
     }
 
     public func retrieve(_ request: RetrievalRequest) async throws -> RetrievalResult {
-        let plan = QueryTerms.plan(question: request.question, previous: request.previousQuestions)
+        let playback = request.commitmentsOnly ? PlaybackTimes.saved : PlaybackTimes()
+        let plan = QueryTerms.plan(question: request.question, previous: request.previousQuestions,
+                                   commitmentsOnly: request.commitmentsOnly)
         let terms = plan.all
         let zone = await index.timeZone()
         let days = try request.scope.days(now: now(), timeZone: zone)
@@ -582,6 +589,7 @@ public struct PassageRetriever: Sendable {
                     offset += read.passages.count
                     var found: [Hit] = []
                     for passage in read.passages {
+                        if request.commitmentsOnly && (playback.contains(passage.date) || !MeetingSignal.commitment(passage.text)) { continue }
                         if person == nil {
                             found.append(Hit(passage: passage, mention: []))
                         } else if let mention = nearestMention(to: passage) {
