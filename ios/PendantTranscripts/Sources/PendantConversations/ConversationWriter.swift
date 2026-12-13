@@ -26,7 +26,7 @@ struct WrittenNotes: Sendable, Equatable {
 /// never reach the writer (`ConversationGenerator`).
 public struct ConversationWriter: Sendable {
     /// Bump to rewrite every model-written card.
-    public static let promptVersion = "conversation-cards-1"
+    public static let promptVersion = "conversation-cards-2"
     /// Bump to rewrite every extractive card.
     public static let extractiveVersion = "extractive-1"
     /// The most passage text sent in one request. Apple's on-device model has a 4,096-token window.

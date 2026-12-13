@@ -20,12 +20,24 @@ public enum MeetingSignal {
     /// Reject dangling auxiliaries, predictions and missing objects, including when the model rewrites them.
     public static func hasActionDetail(_ text: String) -> Bool {
         let line = words(text)
-        if likelyPlayback(text) { return false }
+        if background.contains(where: { line.contains(" " + $0 + " ") }) { return false }
+        if [" will ", " must ", " need to ", " i ll ", " we ll "].contains(where: line.contains) {
+            let parts = line.split(separator: " ")
+            // A cut-off object or an abstract identity question is not enough to act on.
+            if let last = parts.last, ["a", "the", "an", "my", "your", "our", "their", "to", "for", "that"].contains(last) {
+                return false
+            }
+            if [" who we ", " where we ", " who i ", " where i "].contains(where: line.contains),
+               [" are ", " belong ", " am "].contains(where: line.hasSuffix) { return false }
+            if let will = parts.firstIndex(of: "will"), will > 0,
+               ["weather", "storm", "train", "flight", "doors", "door", "rain", "it", "there", "this", "that"]
+                .contains(parts[will - 1]) { return false }
+        }
         if ["will", "must", "need to", "have to", "going to", "i ll", "we ll", "should", "agreed to",
             "promise to", "need to talk", "need to do", "need to find", "must be", "need to be"]
             .contains(where: { line.hasSuffix(" " + $0 + " ") }) { return false }
-        return !["must be mistaken", "must have been", "must be dreaming", "find where we belong",
-                 "find who we are", "will always be", "will never be", "it will be", "there will be"]
+        return !["must be mistaken", "must have been", "must be dreaming", "must be lying", "must be wrong",
+                 "will always be", "will never", "ll never", "will always love", "will probably"]
             .contains { line.contains(" " + $0 + " ") }
     }
 
@@ -44,7 +56,8 @@ public enum MeetingSignal {
                 for cue in ["will", "ll", "agreed to", "agree to", "promised to", "promise to", "committed to", "commit to"] {
                     guard let match = line.range(of: " " + subject + " " + cue + " ") else { continue }
                     let tail = line[match.upperBound...].split(separator: " ")
-                    if tail.count >= 2, !["never", "not", "see", "be", "know", "feel", "probably"].contains(tail[0]) {
+                    if tail.count >= 2, !["never", "not", "see", "know", "feel", "probably"].contains(tail[0]),
+                       tail[0] != "be" || (tail.count >= 3 && tail[1].hasSuffix("ing")) {
                         return true
                     }
                 }

@@ -224,7 +224,9 @@ public enum QueryTerms {
             current.append(word)
         }
         // The index splits I'll and we'll at the apostrophe. Keep this stop word only for undertakings.
-        if commitmentsOnly, current.count < maximumTerms, seen.insert("ll").inserted { current.append("ll") }
+        if commitmentsOnly, words(question).contains("ll"), current.count < maximumTerms, seen.insert("ll").inserted {
+            current.append("ll")
+        }
         var earlier: [String] = []
         for text in previous.suffix(earlierQuestions).reversed() {
             for word in searchWords(text) where current.count + earlier.count < maximumTerms && seen.insert(word).inserted {

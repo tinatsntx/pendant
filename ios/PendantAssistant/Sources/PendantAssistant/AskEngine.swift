@@ -487,7 +487,8 @@ public struct AskEngine: Sendable {
             shown = AskDestination(locality: .onDevice, model: answeredBy, modelName: answeredBy.description)
         }
         let checked = AskCitations.check(buffer.text, numbered: assembled.numbered)
-        if commitments, state == .complete, checked.citations.isEmpty {
+        if commitments, checked.citations.isEmpty {
+            guard state == .complete else { return reply(.model, "", state: state, notices: notices) }
             let offered = await allowedNow(passages, revision: imported.revision)
             if control.isStopped { return reply(.model, "", state: .stopped) }
             notices.removeAll { $0 == .quotesHistory }
@@ -799,7 +800,13 @@ public struct AskEngine: Sendable {
     static func searchWords(_ turn: AskTurn) -> String {
         if turn.searchText == nil, MeetingSignal.asksForCommitments(turn.question),
            let starter = AskPrompts.starters.first(where: { $0.id == "agreed-this-week" }) {
-            return starter.searchText
+            // A topic is more selective than "will". Search for the topic and require an
+            // undertaking in the matching passage, before applying the on-device limit.
+            let generic: Set<String> = ["agree", "agreed", "promise", "promised", "commit", "committed",
+                                        "commitments", "today", "yesterday", "week", "month", "last", "this",
+                                        "past", "days", "recently", "about"]
+            let topic = QueryTerms.searchWords(turn.question).filter { !generic.contains($0) }
+            return topic.isEmpty ? starter.searchText : topic.joined(separator: " ")
         }
         return turn.searchQuestion
     }

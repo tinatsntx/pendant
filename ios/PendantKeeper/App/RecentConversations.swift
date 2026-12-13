@@ -36,7 +36,7 @@ private struct MeetingShortcutSetup: View {
                 Section("Set up once") {
                     Text("1. In Settings → Apple Intelligence & Siri → ChatGPT, sign in to your paid account.")
                     Text("2. In Shortcuts, make a shortcut with Get Next Keeper Meeting, then If the result has any value.")
-                    Text("3. Inside If, add Use Model. Choose ChatGPT as the extension model. Insert the meeting result as the prompt. Choose text output and turn off Show When Run if offered.")
+                    Text("3. Inside If, add Use Model. Choose ChatGPT as the extension model. Insert the meeting result as the prompt. Choose text output and leave Follow Up off.")
                     Text("4. Add Save Keeper Meeting Notes inside If. Set Original Meeting to the first action’s result and Notes to the model’s response.")
                     Text("5. In Automation, run this shortcut immediately when you open an app you use often, like Mail. Allow access when iOS asks.")
                 }
