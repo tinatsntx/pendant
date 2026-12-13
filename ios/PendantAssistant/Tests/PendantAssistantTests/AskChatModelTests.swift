@@ -281,7 +281,8 @@ private func observed(_ session: AskChatSession) -> Published {
     for prompt in AskPrompts.all {
         let world = AskWorld()
         let words = prompt.searchText.split(separator: " ").map(String.init)
-        world.index.add(askID(10), day: world.today, ["Synthetic talk: \(words.joined(separator: " ")) here."])
+        let speech = prompt.id == "agreed-this-week" ? "I will send the estimate on Friday." : "Synthetic talk: \(words.joined(separator: " ")) here."
+        world.index.add(askID(10), day: world.today, [speech])
         let engine = try world.engine(apple: [.text("An answer."), .finish])
         let session = AskChatSession(engine: engine)
         #expect(session.state.showsStarters)

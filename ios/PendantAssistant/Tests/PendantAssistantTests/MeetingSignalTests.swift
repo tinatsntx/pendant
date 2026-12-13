@@ -2,6 +2,33 @@ import Foundation
 @testable import PendantAssistant
 import Testing
 
+@Test func tvModeUsesTheTimeOfSpeechAndExpiresWithoutAStop() throws {
+    var state = PlaybackTimes()
+    let time = todoDate()
+    #expect(!state.contains(time))
+    state.setWatching(true, at: time)
+    state.setWatching(true, at: time.addingTimeInterval(300))
+    #expect(state.contains(time))
+    #expect(!state.contains(time.addingTimeInterval(4 * 3600)))
+    state.setWatching(false, at: time.addingTimeInterval(600))
+    let saved = try JSONDecoder().decode(PlaybackTimes.self, from: JSONEncoder().encode(state))
+    #expect(saved.contains(time.addingTimeInterval(599)))
+    #expect(!saved.contains(time.addingTimeInterval(600)))
+    #expect(saved.overlaps(from: time.addingTimeInterval(-300), through: time.addingTimeInterval(1200)))
+    #expect(!saved.overlaps(from: time.addingTimeInterval(600), through: time.addingTimeInterval(1200)))
+}
+
+@Test func aMadeUpCommitmentIsNotShownOrStreamed() async throws {
+    let world = AskWorld()
+    world.index.add(askID(10), day: world.today, ["I'll send the report tomorrow."])
+    let engine = try world.engine(apple: [.text("You promised to pay for lunch."), .finish])
+    let (events, turn) = await collect(engine.ask("What did I agree to this week?"))
+    let answer = try #require(turn?.answer)
+    #expect(!events.contains(.text("You promised to pay for lunch.")))
+    #expect(!answer.text.contains("lunch"))
+    #expect(answer.results.first?.recordingID == askID(10))
+}
+
 @Test(arguments: [
     "You are both correct but I will",
     "We all need to find where we belong",

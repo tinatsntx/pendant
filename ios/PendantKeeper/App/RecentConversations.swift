@@ -7,6 +7,64 @@ import PendantTranscriptsUI
 import SwiftUI
 import UIKit
 
+extension RecentConversation {
+    var possiblePlayback: Bool {
+        notes?.title.hasPrefix("Likely playback · ") == true ||
+        PlaybackTimes.saved.overlaps(from: start, through: end) ||
+        passages.contains { MeetingSignal.likelyPlayback($0.text) }
+    }
+}
+
+#if KEEPER_AI_NETWORK
+@available(iOS 26.0, *)
+private struct MeetingShortcutSetup: View {
+    @Environment(\.dismiss) private var dismiss
+    @AppStorage("keeper.meetingAutomation.enabledSince") private var since: Double = 0
+    @State private var watching = PlaybackTimes.saved.watching(at: Date())
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section {
+                    Toggle("Allow meeting text in Shortcuts", isOn: Binding(
+                        get: { since > 0 },
+                        set: { since = $0 ? Date().timeIntervalSince1970 : 0 }
+                    ))
+                } footer: {
+                    Text("While unlocked, any shortcut you run can get one recent meeting transcript per run without asking again. Only verified, non-Private conversations starting after you turn this on qualify. Your shortcut controls where the text goes. ChatGPT may save it to your account. Turning this off stops future requests.")
+                }
+                Section("Set up once") {
+                    Text("1. In Settings → Apple Intelligence & Siri → ChatGPT, sign in to your paid account.")
+                    Text("2. In Shortcuts, make a shortcut with Get Next Keeper Meeting, then If the result has any value.")
+                    Text("3. Inside If, add Use Model. Choose ChatGPT as the extension model. Insert the meeting result as the prompt. Choose text output and turn off Show When Run if offered.")
+                    Text("4. Add Save Keeper Meeting Notes inside If. Set Original Meeting to the first action’s result and Notes to the model’s response.")
+                    Text("5. In Automation, run this shortcut immediately when you open an app you use often, like Mail. Allow access when iOS asks.")
+                }
+                Section {
+                    Toggle("Watching TV", isOn: Binding(
+                        get: { watching },
+                        set: { next in
+                            PlaybackTimes.saved.setWatching(next, at: Date())
+                            watching = next
+                        }
+                    ))
+                } header: {
+                    Text("Skip background speech")
+                } footer: {
+                    Text("For Netflix on this phone, add two App automations in Shortcuts. Run Set Keeper TV Mode with Watching TV on when Netflix opens and off when it closes. For a separate TV, use this switch. Mode ends after four hours. Audio stays available. Real tasks during this time may also be skipped.")
+                }
+                Section("When notes appear") {
+                    Text("Each run looks back 24 hours for a new conversation with work or commitment cues, at least two minutes after its last transcript. Timing depends on sync, transcription and iOS. Open the conversation marked Notes ready. Keeper keeps the latest 128 requests and drafts on this phone.")
+                }
+            }
+            .navigationTitle("ChatGPT & TV mode")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar { Button("Done") { dismiss() } }
+        }
+    }
+}
+#endif
+
 struct MeetingRoute: Hashable {
     let day: String
     let anchor: PassageAnchor
@@ -66,6 +124,11 @@ struct RecentConversations: View {
     @State private var queued = 0
     @State private var speechIssue: String?
     @State private var setup = false
+    #if KEEPER_AI_NETWORK
+    @State private var showAutomation = false
+    @AppStorage("keeper.meetingAutomation.lastSave") private var lastSave: Double = 0
+    @State private var drafted: Set<String> = []
+    #endif
     @AppStorage("keeper.transcription.minimumDurationSeconds") private var skipUnder: Double = 0
 
     private var read: MeetingRead {
@@ -84,6 +147,17 @@ struct RecentConversations: View {
         if earlierDay == nil {
             Section {
                 status
+                #if KEEPER_AI_NETWORK
+                if #available(iOS 26.0, *) {
+                    Button { showAutomation = true } label: {
+                        Label("ChatGPT & TV mode", systemImage: "wand.and.stars")
+                    }
+                    .sheet(isPresented: $showAutomation, onDismiss: { retry &+= 1 }) {
+                        MeetingShortcutSetup()
+                    }
+                    .task(id: lastSave) { drafted = MeetingShortcuts.draftIDs() }
+                }
+                #endif
             }
             .sheet(isPresented: $setup) {
                 NavigationStack {
@@ -122,7 +196,14 @@ struct RecentConversations: View {
                         Label("Private · \(row.start.formatted(date: .abbreviated, time: .shortened))", systemImage: "lock")
                     } else if let anchor = row.passages.first?.anchor {
                         NavigationLink(value: MeetingRoute(day: row.day, anchor: anchor)) {
-                            ConversationRow(item: written?.fingerprint == row.fingerprint ? written ?? row : row)
+                            VStack(alignment: .leading) {
+                                ConversationRow(item: written?.fingerprint == row.fingerprint ? written ?? row : row)
+                                #if KEEPER_AI_NETWORK
+                                if drafted.contains(row.fingerprint) {
+                                    Label("Notes ready", systemImage: "doc.text").font(.caption).foregroundStyle(.tint)
+                                }
+                                #endif
+                            }
                         }
                     }
                 }
@@ -243,6 +324,9 @@ private struct ConversationRow: View {
             Text(item.start.formatted(date: .abbreviated, time: .shortened) + " – " + item.end.formatted(date: .omitted, time: .shortened))
                 .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
             Text(verbatim: item.notes?.title ?? "Conversation").font(.headline)
+            if item.possiblePlayback && item.notes?.title.hasPrefix("Likely playback · ") != true {
+                Label("Likely playback", systemImage: "tv").font(.caption).foregroundStyle(.secondary)
+            }
             Text(verbatim: item.notes?.summary ?? "").font(.subheadline).lineLimit(3).foregroundStyle(.secondary)
             if let cue {
                 Label(cue.text, systemImage: cue.action ? "checklist" : "flag")
@@ -341,6 +425,10 @@ private struct MeetingPage: View {
     @State private var share: ShareRequest?
     @State private var editor: ShareRequest?
     @State private var cues: [MeetingCue] = []
+    #if KEEPER_AI_NETWORK
+    @AppStorage("keeper.meetingAutomation.lastSave") private var lastSave: Double = 0
+    @State private var shortcutDraft: String?
+    #endif
 
     private enum Transfer: String, Identifiable {
         case copy = "Copy", share = "Share", writing = "Open in Writing Tools"
@@ -372,6 +460,17 @@ private struct MeetingPage: View {
                     Text((summary ?? item).modelWritten ? "On-device summary · Check against the transcript." : "Highlights from the transcript")
                 }
             }
+            #if KEEPER_AI_NETWORK
+            if let shortcutDraft, item.notes != nil {
+                Section {
+                    Text(verbatim: shortcutDraft)
+                } header: {
+                    Label("Meeting notes", systemImage: "doc.text")
+                } footer: {
+                    Text("Draft from your shortcut. Check the names, dates and decisions against the transcript.")
+                }
+            }
+            #endif
             if KeeperFeatures.selectedMeeting {
                 Section("Work with this meeting") {
                     if #available(iOS 18.2, *), UIWritingToolsCoordinator.isWritingToolsAvailable {
@@ -430,6 +529,11 @@ private struct MeetingPage: View {
                 }
             }
         }
+        #if KEEPER_AI_NETWORK
+        .task(id: lastSave) {
+            shortcutDraft = item.notes == nil ? nil : MeetingShortcuts.draft(for: item.fingerprint)
+        }
+        #endif
         .task {
             cues = await MeetingCue.find(in: item)
             guard !Task.isCancelled, !item.modelWritten, let reader = try? await Meetings.reader(store) else { return }
@@ -553,11 +657,13 @@ private struct MeetingCue: Identifiable, Sendable {
     }
 
     static func find(in meeting: RecentConversation) async -> [MeetingCue] {
+        guard !meeting.possiblePlayback else { return [] }
         var found: [MeetingCue] = []
         var seen: Set<String> = []
         for (index, passage) in meeting.passages.enumerated() {
             if Task.isCancelled { break }
             for sentence in TodoExtraction.sentences(in: passage.text) where seen.insert(sentence).inserted {
+                guard MeetingSignal.hasActionDetail(sentence) else { continue }
                 let decision = ["we agreed", "we decided", "we approved", "the decision is", "we settled on"]
                     .contains { sentence.localizedCaseInsensitiveContains($0) }
                 let action = ExtractiveActionItems.isAction(sentence)

@@ -124,7 +124,12 @@ extension TodoBook {
     /// (accepted, edited, done, New) always show; their sources show their time only (`sources(of:)`).
     public func remindersSnapshot() async throws -> RemindersSnapshot {
         let lists = try await store.todoLists()
-        let all = try await todos()
+        let playback = PlaybackTimes.saved
+        let all = try await todos().filter { todo in
+            // Apply the same filter to older pending suggestions and the badge. Owner decisions always win.
+            !todo.isUndecided || (MeetingSignal.hasActionDetail(todo.text) &&
+                !todo.sources.contains { playback.contains($0.date) })
+        }
         let undecided = all.filter(\.isUndecided)
         let checked = await SourceCheck.filter(undecided.map { SourcedItem(sources: Set($0.sources.map(\.recordingID)), value: $0.id) },
                                                marks: marks)

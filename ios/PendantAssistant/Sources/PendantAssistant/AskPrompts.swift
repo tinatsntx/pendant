@@ -37,7 +37,7 @@ public enum AskPrompts {
     public static let starters: [AskPrompt] = [
         AskPrompt(id: "agreed-this-week", kind: .starter, title: "What did I agree to this week?",
                   question: "What did I agree to this week?",
-                  searchText: "agree agreed promise promised deal will", scope: AskScope(dates: .last7Days)),
+                  searchText: "agree agreed promise promised committed commit will ll", scope: AskScope(dates: .last7Days)),
         AskPrompt(id: "follow-ups", kind: .starter, title: "What should I follow up on?",
                   question: "What do I need to follow up on?",
                   searchText: "follow remind reminder send call email later tomorrow", scope: AskScope(dates: .last7Days)),
