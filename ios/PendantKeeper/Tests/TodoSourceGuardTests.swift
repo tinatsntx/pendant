@@ -65,9 +65,12 @@ final class TodoSourceGuardTests: XCTestCase {
         XCTAssertLessThan(offset(of: "do { try requestCharging(nil) }", in: charging), cards)
         let pull = section(automation, from: "private func pullTodos(", to: "\n    }\n")
         XCTAssertTrue(pull.contains("requestCharging: { try self.requestCharging(nil) })"))
-        // One charging identifier: no fourth task and no new request.
-        XCTAssertEqual(occurrences(of: "register(forTaskWithIdentifier:", in: automation), 3)
-        XCTAssertEqual(occurrences(of: "BGProcessingTaskRequest(identifier:", in: automation), 2)
+        // The fourth identifier only handles recent conversations. The charging request stays separate.
+        XCTAssertEqual(occurrences(of: "register(forTaskWithIdentifier:", in: automation), 4)
+        XCTAssertEqual(occurrences(of: "BGProcessingTaskRequest(identifier:", in: automation), 3)
+        XCTAssertEqual(occurrences(of: "BGProcessingTaskRequest(identifier: processingID)", in: automation), 1)
+        XCTAssertEqual(occurrences(of: "BGProcessingTaskRequest(identifier: self.recentID)", in: automation), 1)
+        XCTAssertEqual(occurrences(of: "request.requiresExternalPower = true", in: automation), 2)
         let step = section(try source("KeeperTodos.swift"), from: "static func chargeStep(", to: "\n    }\n")
         XCTAssertTrue(step.contains("isSyncBatchRunning: { await MainActor.run { engine.isBusy } }"))
         XCTAssertTrue(step.contains("TodoChargeRun.perform("))

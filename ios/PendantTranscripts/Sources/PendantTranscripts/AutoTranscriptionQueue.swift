@@ -127,6 +127,7 @@ public actor AutoTranscriptionQueue {
     /// Set when every servable recording waits on a temporarily unavailable recognizer: the earliest
     /// time the next charging run should start.
     private var temporaryRetryAt: Date?
+    public var hasReadySpeech: Bool { (servableCount ?? 0) > 0 && temporaryRetryAt == nil }
     /// Bumped by every refresh and run. A refresh writes its counts only if no newer refresh or run
     /// started while it waited on engine checks, and never while a run owns the counts.
     private var countEpoch = 0
@@ -235,9 +236,10 @@ public actor AutoTranscriptionQueue {
         temporaryRetryAt = servable > 0 && ready == 0 ? Date().addingTimeInterval(Self.temporaryRetryDelay) : nil
     }
 
-    /// A foreground pass uses the same store, recognition routes and exclusion as charging.
-    /// Limit only the work we start. Counts and subsequent charging requests cover the whole archive.
+    /// Recent passes take the newest speech first, then a bounded slice of the older backlog.
+    /// Counts, retry limits and the charging cursor still describe the full archive.
     public func run(_ recordings: [TranscriptionRecording], deadline: Date, recentSince: Date? = nil,
+                    olderLimit: Int = 0,
                     exportWAV: @escaping @Sendable (String) async throws -> URL) async throws {
         guard !running else { throw TranscriptionWorkError.alreadyRunning }
         running = true
@@ -246,7 +248,7 @@ public actor AutoTranscriptionQueue {
         refreshAfterRun = nil
         do {
             try await withTranscriptionDeadline(deadline) {
-                try await self.process(recordings, recentSince: recentSince, exportWAV: exportWAV)
+                try await self.process(recordings, recentSince: recentSince, olderLimit: olderLimit, exportWAV: exportWAV)
             }
         } catch {
             running = false
@@ -270,16 +272,14 @@ public actor AutoTranscriptionQueue {
         }
     }
 
-    private func process(_ recordings: [TranscriptionRecording], recentSince: Date?,
+    private func process(_ recordings: [TranscriptionRecording], recentSince: Date?, olderLimit: Int,
                          exportWAV: @Sendable (String) async throws -> URL) async throws {
         let work = try await pending(in: recordings)
-        let selected: [TranscriptionRecording]
         if let recentSince {
-            selected = work.filter { $0.source.start.addingTimeInterval($0.source.duration) >= recentSince }
-                .sorted { ($0.source.start, $0.id) > ($1.source.start, $1.id) }
-            guard !selected.isEmpty, !(await store.isWaitingForSpace()) else { return }
-        } else {
-            selected = work
+            guard !work.isEmpty, !(await store.isWaitingForSpace()) else { return }
+            if olderLimit <= 0, !work.contains(where: { $0.source.start.addingTimeInterval($0.source.duration) >= recentSince }) {
+                return
+            }
         }
         var status = try await store.autoTranscriptionStatus()
         status.queuedCount = work.count
@@ -291,6 +291,23 @@ public actor AutoTranscriptionQueue {
         try await store.saveStatus(status)
         guard !work.isEmpty else { return }
         let issues = try await engineIssues(work.map(\.id))
+        // Resolve the languages before spending the older-work allowance. Keep one blocked
+        // example if nothing can run, so Today can still explain the missing setup.
+        let selected: [TranscriptionRecording]
+        if let recentSince {
+            var older = max(0, olderLimit)
+            let newest = work.sorted { ($0.source.start, $0.id) > ($1.source.start, $1.id) }
+            let eligible = newest.filter {
+                if $0.source.start.addingTimeInterval($0.source.duration) >= recentSince { return true }
+                guard older > 0, issues[$0.id] == nil else { return false }
+                older -= 1
+                return true
+            }
+            selected = eligible.isEmpty && olderLimit > 0 ? Array(newest.prefix(1)) : eligible
+            guard !selected.isEmpty else { return }
+        } else {
+            selected = work
+        }
         // Recordings with an engine issue never change queuedCount, so the servable rest is always the
         // difference. Tracking it at each status save leaves an accurate count if a deadline or
         // cancellation interrupts the run. A temporary issue still counts as servable for wakes.
@@ -301,9 +318,9 @@ public actor AutoTranscriptionQueue {
             publish(servable: servable, ready: max(0, servable - laterCount))
         }
         track()
-        if work.allSatisfy({ issues[$0.id] != nil }) {
+        if selected.allSatisfy({ issues[$0.id] != nil }) {
             var reasons: [String] = []
-            for reason in work.compactMap({ issues[$0.id]?.reason }) where !reasons.contains(reason) { reasons.append(reason) }
+            for reason in selected.compactMap({ issues[$0.id]?.reason }) where !reasons.contains(reason) { reasons.append(reason) }
             status.engineUnavailableReason = reasons.joined(separator: " ")
             try await store.saveStatus(status)
             return

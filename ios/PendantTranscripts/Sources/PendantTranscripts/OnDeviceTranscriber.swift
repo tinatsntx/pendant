@@ -60,12 +60,18 @@ public struct OnDeviceTranscriber: Transcriber {
         })
     }
 
-    /// Keeper's short-clip filter: recordings shorter than this many seconds (default 3) are not queued.
+    /// Short replies can carry a decision. Only skip them if the owner chose a cutoff.
     static func savedMinimumDuration() -> TimeInterval {
         let raw = UserDefaults.standard.object(forKey: AutoTranscriptionQueue.minimumDurationKey)
         if let value = raw as? Double { return max(0, value) }
         if let value = raw as? Int { return max(0, Double(value)) }
-        return 3
+        return 0
+    }
+
+    /// A single explicit setup action, separate from the queue which must never prompt.
+    public func prepareAutomaticSpeech() async throws -> String? {
+        if #available(iOS 26, macOS 26, *), case .installed = await assetInstaller().status() { return nil }
+        return try await authorizationIssue()
     }
 
     /// Checks each distinct language once; returns the issue for every ID whose language is unavailable.

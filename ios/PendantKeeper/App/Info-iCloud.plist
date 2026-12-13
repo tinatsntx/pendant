@@ -22,6 +22,7 @@
 	<array>
 		<string>com.tinatsntx.pendantkeeper.sync</string>
 		<string>com.tinatsntx.pendantkeeper.transcribe</string>
+		<string>com.tinatsntx.pendantkeeper.recent</string>
 		<string>com.tinatsntx.pendantkeeper.storage</string>
 	</array>
 	<key>NSUbiquitousContainers</key>

@@ -31,6 +31,43 @@ private func recording(_ id: String, _ time: Double, _ duration: Double = 1,
 
 private let wave: @Sendable (String) async throws -> URL = { _ in URL(fileURLWithPath: "/synthetic.wav") }
 
+@Test func unavailableSpeechDoesNotUseTheOlderClipAllowance() async throws {
+    let root = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let store = try TranscriptStore(directory: root)
+    let speech = QueueSpeech()
+    let queue = AutoTranscriptionQueue(store: store, transcriber: speech, blockedRecordings: { ids in
+        Dictionary(uniqueKeysWithValues: ids.filter { $0.hasPrefix("blocked") }.map { ($0, "Needs a model") })
+    })
+    let audio = (1...24).map { recording("blocked\($0)", Double($0)) } + [recording("available", 0)]
+    for _ in 0..<2 {
+        try await queue.run(audio, deadline: .now + 30, recentSince: Date(timeIntervalSince1970: 1000),
+                            olderLimit: 24, exportWAV: wave)
+    }
+    #expect(await speech.calls == ["available"])
+    let status = try await store.autoTranscriptionStatus()
+    #expect(status.queuedCount == 24)
+    #expect(status.engineUnavailableReason == "Needs a model")
+    #expect(status.cursor == nil)
+}
+
+@Test func recentSpeechIncludesShortRepliesAndGraduallyCatchesUpOnOlderMeetings() async throws {
+    let root = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let store = try TranscriptStore(directory: root)
+    let speech = QueueSpeech()
+    let queue = AutoTranscriptionQueue(store: store, transcriber: speech) { nil }
+    let audio = [recording("earliest", 1), recording("middle", 20), recording("yes", 110, 0.8),
+                 recording("meeting", 102, 6), recording("no", 113, 1.5)]
+    let cutoff = Date(timeIntervalSince1970: 100)
+    try await queue.run(audio, deadline: .now + 30, recentSince: cutoff, olderLimit: 1, exportWAV: wave)
+    #expect(await speech.calls == ["no", "yes", "meeting", "middle"])
+    #expect(try await store.autoTranscriptionStatus().queuedCount == 1)
+    try await queue.run(audio, deadline: .now + 30, recentSince: cutoff, olderLimit: 1, exportWAV: wave)
+    #expect(await speech.calls == ["no", "yes", "meeting", "middle", "earliest"])
+    #expect(try await store.autoTranscriptionStatus().queuedCount == 0)
+}
+
 @Test func foregroundUsesNewestEligibleAudioFirstWithoutMovingTheChargingQueue() async throws {
     let root = try temporaryDirectory()
     defer { try? FileManager.default.removeItem(at: root) }

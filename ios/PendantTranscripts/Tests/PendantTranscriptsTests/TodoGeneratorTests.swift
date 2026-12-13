@@ -222,6 +222,28 @@ func drawn(from id: String, _ list: [Todo]) -> [Todo] { list.filter { $0.sources
 
 // MARK: Pulling
 
+@Test func recentPassGroupsClipsAndPreparesSuggestionsBeforeDailyNotes() async throws {
+    let world = try await makeTodoWorld()
+    defer { try? FileManager.default.removeItem(at: world.cards.root) }
+    let reply = cardsID(992)
+    try await world.store.save(cardsTranscript(reply, start: cardsDate(cardsDay2, "09:00:51"), [(0, 1, "Yes.")]))
+    let days: Set<String> = [cardsDay2]
+    #expect(try await world.cards.generator().run(until: .distantFuture, onlyDays: days) == .finished)
+    #expect(try await world.generator().run(until: .distantFuture, onlyDays: days) == .finished)
+    #expect(try await world.store.daysWithSummaries().isEmpty)
+    #expect(try await world.cards.cache.days() == days)
+    let recent = try await world.cards.reader().recent(on: cardsDay2)
+    #expect(recent.count == 1)
+    let item = try #require(recent.first)
+    #expect(Set(item.passages.map(\.recordingID)) == [todoGarden, reply])
+    #expect(item.notes != nil)
+    let suggestions = try await world.todos.todos()
+    #expect(!suggestions.isEmpty)
+    #expect(suggestions.allSatisfy { $0.day == cardsDay2 && $0.isUndecided })
+    #expect(try await world.cards.generator().run(until: .distantFuture, onlyDays: [cardsDay1]) == .finished)
+    #expect(try await world.cards.cache.days() == [cardsDay1, cardsDay2])
+}
+
 @Test func theExtractiveEnginePullsToDosWithTheirSources() async throws {
     let world = try await makeTodoWorld()
     defer { try? FileManager.default.removeItem(at: world.cards.root) }

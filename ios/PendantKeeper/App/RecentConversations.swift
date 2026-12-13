@@ -9,10 +9,14 @@ import UIKit
 
 struct MeetingRoute: Hashable {
     let day: String
-    let id: String
+    let anchor: PassageAnchor
 }
 
-private enum Meetings {
+struct ConversationDayRoute: Hashable {
+    let day: String
+}
+
+enum Meetings {
     static func reader(_ store: TranscriptStore) async throws -> ConversationCardReader {
         guard let privacy = KeeperPrivacy.shared else { throw HandoffRefusal.stale }
         if await privacy.marks.unavailable() != nil { await KeeperAutomation.todayPrivacyRefresh.run() }
@@ -48,6 +52,7 @@ private struct MeetingRead: Equatable {
 struct RecentConversations: View {
     let store: TranscriptStore
     let refresh: Int
+    var earlierDay: String? = nil
     @Environment(SyncEngine.self) private var engine
     @Environment(KeeperAutomation.self) private var automation
     @Environment(\.scenePhase) private var phase
@@ -57,11 +62,16 @@ struct RecentConversations: View {
     @State private var unavailable = false
     @State private var retry = 0
     @State private var dayChange = 0
+    @State private var earlier: [String] = []
+    @State private var queued = 0
+    @State private var speechIssue: String?
+    @State private var setup = false
+    @AppStorage("keeper.transcription.minimumDurationSeconds") private var skipUnder: Double = 0
 
     private var read: MeetingRead {
         let state = KeeperAIState.shared
         return MeetingRead(active: phase == .active && state.privacyReadable && KeeperMedia.isUnlocked,
-                           revision: state.privacyRevision, refresh: refresh &+ dayChange &+ retry)
+                           revision: state.privacyRevision, refresh: refresh &+ dayChange &+ retry &+ automation.notesRevision)
     }
 
     private var idle: Bool {
@@ -71,34 +81,56 @@ struct RecentConversations: View {
     var body: some View {
         let key = read
         let latest = rows.first
+        if earlierDay == nil {
+            Section {
+                status
+            }
+            .sheet(isPresented: $setup) {
+                NavigationStack {
+                    List {
+                        KeeperSpeechLanguageSection()
+                        Section {
+                            Button("Allow on-device speech recognition") {
+                                let language = KeeperTranscriptionLanguage.shared.choice(for: nil).transcriptionLocale
+                                Task {
+                                    speechIssue = try? await OnDeviceTranscriber(language).prepareAutomaticSpeech()
+                                    automation.retryRecent()
+                                    setup = false
+                                }
+                            }
+                        } footer: {
+                            Text("For the standard speech recognizer, allow Speech Recognition once. If access was denied, turn it on in Settings → Privacy & Security → Speech Recognition.")
+                        }
+                    }
+                    .navigationTitle("Automatic transcription")
+                    .navigationBarTitleDisplayMode(.inline)
+                    .toolbar { Button("Done") { setup = false; automation.retryRecent() } }
+                }
+            }
+        }
         Section {
             if !key.active || unavailable {
                 Label("Unlock Keeper and check Private marks to see conversations.", systemImage: "lock")
             } else if loaded != key {
                 ProgressView("Reading recent conversations")
             } else if rows.isEmpty {
-                Text("Pull down to sync your pendant. Recent speech will appear here as it’s transcribed.")
+                Text(earlierDay == nil ? "Conversations appear here as Keeper finds speech. Nearby clips are grouped automatically." : "No conversations on this day.")
                     .foregroundStyle(.secondary)
             } else {
                 ForEach(rows) { row in
                     if row.notes == nil {
                         Label("Private · \(row.start.formatted(date: .abbreviated, time: .shortened))", systemImage: "lock")
-                    } else {
-                        NavigationLink(value: MeetingRoute(day: row.day, id: row.id)) {
-                            card(written?.fingerprint == row.fingerprint ? written ?? row : row)
+                    } else if let anchor = row.passages.first?.anchor {
+                        NavigationLink(value: MeetingRoute(day: row.day, anchor: anchor)) {
+                            ConversationRow(item: written?.fingerprint == row.fingerprint ? written ?? row : row)
                         }
                     }
                 }
             }
         } header: {
-            Text("Recent conversations")
+            Text(earlierDay ?? "Recent conversations")
         } footer: {
-            if !idle && key.active {
-                Text("Recent audio will be checked when Keeper is idle.")
-            } else if let status = automation.recentStatus {
-                Text(status)
-            }
-            if unavailable || (idle && automation.recentStatus != nil) {
+            if unavailable || (idle && !automation.recentRunning && automation.recentStatus != nil) {
                 Button("Check again") {
                     retry &+= 1
                     automation.retryRecent()
@@ -107,17 +139,30 @@ struct RecentConversations: View {
         }
         .onReceive(NotificationCenter.default.publisher(for: .NSCalendarDayChanged)) { _ in dayChange &+= 1 }
         .task(id: key) {
-            rows = []
-            written = nil
-            loaded = nil
+            if !key.active || loaded?.revision != key.revision {
+                rows = []
+                written = nil
+                earlier = []
+                loaded = nil
+            }
             unavailable = false
             guard key.active else { return }
             for await _ in await store.updates() {
                 do {
+                    let state = try await store.autoTranscriptionStatus()
+                    try Task.checkCancellation()
+                    queued = state.queuedCount
+                    speechIssue = state.queuedCount > 0 ? state.engineUnavailableReason : nil
                     let reader = try await Meetings.reader(store)
                     var values: [RecentConversation] = []
-                    for day in Meetings.days(await store.timeZone) {
+                    let recent = Meetings.days(await store.timeZone)
+                    for day in earlierDay.map({ [$0] }) ?? recent {
                         values += try await reader.recent(on: day)
+                    }
+                    if earlierDay == nil {
+                        let days = Set(try await store.daysWithSummaries()).union(try await store.daysNeedingSummary())
+                        try Task.checkCancellation()
+                        earlier = days.subtracting(recent).sorted(by: >)
                     }
                     guard !Task.isCancelled, read == key else { return }
                     rows = values
@@ -131,21 +176,87 @@ struct RecentConversations: View {
                 }
             }
         }
-        .task(id: idle && loaded == key ? latest?.fingerprint : nil) {
-            guard idle, loaded == key, let latest, latest.notes != nil, !latest.modelWritten else { return }
+        .task(id: idle && !automation.recentRunning && loaded == key ? latest?.fingerprint : nil) {
+            guard idle, !automation.recentRunning, loaded == key, let latest, latest.notes != nil, !latest.modelWritten else { return }
             let reader = try? await Meetings.reader(store)
             let result = try? await reader?.summarize(latest, with: Meetings.writer())
             if !Task.isCancelled && read == key { written = result }
         }
+        if earlierDay == nil, key.active, loaded == key, !earlier.isEmpty {
+            Section("Earlier conversations") {
+                ForEach(earlier, id: \.self) { day in
+                    NavigationLink(day, value: ConversationDayRoute(day: day))
+                }
+            }
+        }
     }
 
-    private func card(_ item: RecentConversation) -> some View {
+    @ViewBuilder private var status: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            if let sync = engine.automation, !sync.state.enabled {
+                if sync.state.qualified {
+                    Button("Turn on automatic sync") { engine.setAutomaticEnabled(true) }
+                } else {
+                    Label("Pull down for the first sync to start automatic updates.", systemImage: "arrow.down")
+                }
+            } else if engine.isBusy {
+                Label("Updating from your pendant…", systemImage: "arrow.triangle.2.circlepath")
+            } else if let last = engine.automation?.state.lastVerified {
+                Label("Last sync \(last.formatted(.relative(presentation: .named)))", systemImage: "checkmark.circle")
+            }
+            if let issue = speechIssue {
+                Label(issue, systemImage: "waveform.slash")
+                Button("Set up speech on this iPhone") { setup = true }
+            } else if let status = automation.recentStatus {
+                HStack {
+                    if automation.recentRunning { ProgressView().controlSize(.small) }
+                    Text(status)
+                }
+            } else if rows.isEmpty && queued == 0 {
+                Button("Check speech setup") { setup = true }
+            }
+            if queued > 0 {
+                Text("\(queued) clips waiting · Newest first").foregroundStyle(.secondary)
+            }
+            if skipUnder > 0 {
+                Button("Include replies under \(Int(skipUnder)) seconds") {
+                    skipUnder = 0
+                    automation.manualTranscriptSaved()
+                    automation.retryRecent()
+                }
+            }
+            if automation.backgroundUnavailable || UIApplication.shared.backgroundRefreshStatus != .available {
+                Text("Background processing is limited. Check Background App Refresh and Low Power Mode in Settings.")
+            }
+        }
+        .font(.subheadline)
+        .buttonStyle(.borderless)
+    }
+}
+
+private struct ConversationRow: View {
+    let item: RecentConversation
+    @State private var cue: MeetingCue?
+
+    var body: some View {
         VStack(alignment: .leading, spacing: 5) {
             Text(item.start.formatted(date: .abbreviated, time: .shortened) + " – " + item.end.formatted(date: .omitted, time: .shortened))
                 .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
             Text(verbatim: item.notes?.title ?? "Conversation").font(.headline)
             Text(verbatim: item.notes?.summary ?? "").font(.subheadline).lineLimit(3).foregroundStyle(.secondary)
-        }.padding(.vertical, 4)
+            if let cue {
+                Label(cue.text, systemImage: cue.action ? "checklist" : "flag")
+                    .font(.subheadline).lineLimit(2).foregroundStyle(.tint)
+            }
+            let clips = Set(item.passages.map(\.recordingID)).count
+            if clips > 1 { Text("\(clips) clips grouped").font(.caption).foregroundStyle(.secondary) }
+        }
+        .padding(.vertical, 4)
+        .task(id: item.fingerprint) {
+            cue = nil
+            let cues = await MeetingCue.find(in: item)
+            if !Task.isCancelled { cue = cues.first(where: \.action) ?? cues.first }
+        }
     }
 }
 
@@ -186,7 +297,9 @@ struct MeetingDetail: View {
             for await _ in await store.updates() {
                 do {
                     let reader = try await Meetings.reader(store)
-                    let value = try await reader.recent(on: route.day).first { $0.id == route.id && $0.notes != nil }
+                    // Newest-first recognition can prepend clips to this meeting, changing its ID.
+                    // Follow the passage that was tapped only while it is still readable.
+                    let value = try await reader.recent(on: route.day).first { $0.notes != nil && $0.passages.contains { $0.anchor == route.anchor } }
                     guard !Task.isCancelled, read == key else { return }
                     meeting = value
                     loaded = key

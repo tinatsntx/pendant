@@ -48,11 +48,10 @@ private struct KeeperRootView: View {
                     .badge(tab == .reminders ? reminders.badge : 0)
             }
         }
-        // Keep working while the owner opens a conversation or switches tabs. Sync takes precedence.
-        .task(id: RecentWork(active: canTranscribe, archive: automation.media?.refreshID,
-                             retry: automation.recentRetry)) {
-            guard canTranscribe else { return }
-            await automation.catchUpRecent()
+        // The worker belongs to the archive. Leaving this view must not cancel a recognition in flight.
+        .onChange(of: RecentWork(active: canTranscribe, archive: automation.media?.refreshID,
+                                 retry: automation.recentRetry), initial: true) { _, work in
+            automation.updateRecentWork(engine: engine, allowed: work.active)
         }
         // The Reminders badge, read in the foreground once the library is open (never while the archive opens at
         // launch), after a to-do changes here or in a charging run, and as soon as a Private mark is asked for.
@@ -110,7 +109,7 @@ private struct KeeperRootView: View {
     }
 
     private var canTranscribe: Bool {
-        scenePhase == .active && automation.media?.transcripts != nil && KeeperMedia.isUnlocked &&
+        automation.media?.transcripts != nil && KeeperMedia.isUnlocked &&
             engine.linkReadsAllowed && !engine.archiveOpening && !engine.exporting && !engine.diskFull && !engine.recoveryNeeded
     }
 
@@ -201,6 +200,7 @@ final class KeeperAppDelegate: NSObject, UIApplicationDelegate {
         // Synchronously, on the main actor, before the sync engine hears of it: text judged before a
         // lock is refused at its last check, and a scan spanning it is rejected.
         KeeperMedia.protectedDataChanged()
+        automation.stopRecentWork()
         engine.setProtectedDataAvailable(false)
         engine.noteLockState(idleTimerDisabled: application.isIdleTimerDisabled,
                              lowPowerMode: ProcessInfo.processInfo.isLowPowerModeEnabled,
@@ -210,6 +210,7 @@ final class KeeperAppDelegate: NSObject, UIApplicationDelegate {
     func applicationProtectedDataDidBecomeAvailable(_ application: UIApplication) {
         KeeperMedia.protectedDataChanged()
         engine.setProtectedDataAvailable(true)
+        automation.retryRecent()
     }
 
     func setEngineKeepAwake(_ active: Bool, resetTimer: Bool = false) {
@@ -288,7 +289,7 @@ struct IPhoneFilePolicy: KeeperFilePolicy {
 }
 
 @MainActor
-private final class IPhoneBackgroundTask: KeeperBackgroundTask {
+final class IPhoneBackgroundTask: KeeperBackgroundTask {
     private var task = UIBackgroundTaskIdentifier.invalid
     private let name: String
 
@@ -326,7 +327,7 @@ extension SyncEngine {
         let engine = SyncEngine(radio: radio, store: SyncJournalStore(directory: directory, policy: policy),
                           library: nil, protectedDataAvailable: available, openArchive: { unlocked in
             try KeeperArchive(root: directory.appending(path: "Archive"), protectedDataAvailable: unlocked, policy: policy)
-        }, background: IPhoneBackgroundTask(), automation: AutoSyncScheduler(services: services), revokePermit: {
+        }, background: IPhoneBackgroundTask(), automation: AutoSyncScheduler(services: services, interval: 5 * 60), revokePermit: {
             // The unverified-batch hold fails closed before the archive opens (a cold launch).
             // The resolved path: Core refuses a symlinked component (`/var` on iOS) if the fallback directory is used.
             try KeeperFreeing.revokePermit(in: policy.support.appending(path: "Archive"))

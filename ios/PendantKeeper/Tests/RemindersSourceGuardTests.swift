@@ -141,7 +141,10 @@ final class RemindersSourceGuardTests: XCTestCase {
         let step = offset(of: "await KeeperTodos.chargeStep(", in: pull)
         let reload = offset(of: "KeeperRemindersService.shared.changed()", in: pull)
         XCTAssertGreaterThan(reload, step)
-        XCTAssertEqual(occurrences(of: "KeeperRemindersService.shared.changed()", in: automation), 1)
+        let recent = section(automation, from: "private func processRecent(", to: "\n    }\n")
+        XCTAssertGreaterThan(offset(of: "KeeperRemindersService.shared.changed()", in: recent),
+                             offset(of: "try await todos.run(until: deadline, onlyDays: days)", in: recent))
+        XCTAssertEqual(occurrences(of: "KeeperRemindersService.shared.changed()", in: automation), 2)
         // The badge never creates the store's file.
         XCTAssertTrue(views.contains("let exists = await Task.detached(priority: .utility) { KeeperTodos.storeExists() }.value\n        guard exists, let todos = await open() else {"))
         // The to-dos are opened in one place, through the adapter.
