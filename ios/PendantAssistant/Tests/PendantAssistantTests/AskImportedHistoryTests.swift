@@ -1139,6 +1139,52 @@ private struct ObservedImportedHistory: ImportedHistoryReading {
         #expect(result.notices == [.historyPrivateLeftOut])
     }
 
+    /// An earlier answer can rely on a recording that becomes Private while a later entry is read.
+    /// Keep the independent history answer, and check that the original recording stays usable without a mark.
+    @Test(arguments: [false, true], [false, true])
+    func lateRecordingMarksCoverEarlierAnswers(mixed: Bool, markDuringRead: Bool) async throws {
+        let world = HistoryWorld()
+        let history = world.history
+        let marks = world.marks
+        let recording = askID(10)
+        world.index.add(recording, day: "2026-11-29", ["SYNTHETIC recording about the lantern"])
+        if mixed { history.add(entryA, start: askNoon("2026-11-20"), ["old lantern"]) }
+        let first = try world.engine(apple: [.text("FIRST-ANSWER"), .finish])
+        let opening = try #require(await collect(first.ask("lantern")).turn)
+        let original: Set<String> = mixed ? [recording, entryA] : [recording]
+        #expect(opening.answer?.sources == original)
+
+        // The second answer is independent of the first. The older imported entry is outside the date scope.
+        marks.setRecordings([recording])
+        history.add(entryB, start: askNoon("2026-11-28"), ["deposit amount"])
+        let scope = AskScope(dates: .last7Days)
+        let second = try world.engine(apple: [.text("SECOND-ANSWER"), .finish])
+        let middle = try #require(await collect(second.ask("deposit", scope: scope, chatID: opening.chatID)).turn)
+        #expect(middle.answer?.sources == [entryB])
+
+        marks.setRecordings([])
+        let reads = history.entryReadCount
+        let beforeB = reads + (mixed ? 1 : 0)
+        var third = try world.engine(apple: [.text("Final"), .finish])
+        third.importedHistory = ObservedImportedHistory(base: history, onEntry: {
+            if markDuringRead && history.entryReadCount == beforeB { marks.setRecordings([recording]) }
+        })
+        let followUp = await collect(third.ask("lantern deposit", scope: scope, chatID: opening.chatID))
+        let answer = try #require(followUp.turn?.answer)
+        #expect(history.entryReadCount == beforeB + 1)
+        #expect(world.probes.apple.requests.count == 3)
+        #expect(world.probes.offPhoneRequests == 0)
+        let request = try #require(world.probes.apple.requests.last)
+        let messages = request.messages.map(\.text)
+        let expected = markDuringRead ? AskPromptText.answerLeftOut : "FIRST-ANSWER"
+        #expect(Array(messages.prefix(4)) == ["lantern", expected, "deposit", "SECOND-ANSWER"])
+        #expect(sentText(request).contains("SYNTHETIC recording") == !markDuringRead)
+        let sources: Set<String> = markDuringRead ? [entryB] : original.union([entryB])
+        #expect(request.sources == .recordings(sources))
+        #expect(answer.sources == sources)
+        #expect(Set(answer.provenance.keys) == sources)
+    }
+
     @Test func reimportDuringFollowUpDropsTheCurrentStalePassage() async throws {
         let world = HistoryWorld()
         let history = world.history
