@@ -12,7 +12,7 @@ let package = Package(
             dependencies: [.product(name: "PendantCore", package: "PendantCore")],
             path: "App",
             exclude: ["AboutView.swift", "DiagnosticsView.swift", "Info.plist", "Info-Provisioning.plist", "KeeperViews.swift", "KeeperBluetooth.swift", "KeeperAutomation.swift",
-                      "PendantKeeperApp.swift", "RecordingsTab.swift", "StorageTrial.swift",
+                      "PendantKeeperApp.swift", "RecordingsTab.swift", "RecentConversations.swift", "StorageTrial.swift",
                       "Info-iCloud.plist", "PendantKeeper-iCloud.entitlements",
                       "AISettingsView.swift", "AIServices.swift",
                       "KeeperHandoff.swift", "HandoffViews.swift", "KeeperShortcuts.swift", "KeeperRetrieval.swift",

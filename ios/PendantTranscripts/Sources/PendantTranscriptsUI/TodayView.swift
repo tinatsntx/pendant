@@ -35,6 +35,7 @@ public struct TodayView<DayAccessory: View, NotesOnlyDay: View>: View {
     @State private var noteDays: Set<String> = []
     /// Every day, unfiltered by the search, for the date picker and day swipes.
     @State private var calendar = TodayCalendar()
+    private var recent: (@MainActor () -> AnyView)?
     @State private var zone = TimeZone.current
     @State private var problem: String?
     @State private var choosingDate = false
@@ -58,6 +59,7 @@ public struct TodayView<DayAccessory: View, NotesOnlyDay: View>: View {
                 extraDays: @escaping @Sendable (String) async -> [String], extrasRevision: Int = 0,
                 pullToSync: (@MainActor () async -> Void)? = nil, syncStatus: String? = nil,
                 openDay: ((TodayDaySelection) -> Void)? = nil, cards: TodayCards? = nil,
+                recent: (@MainActor () -> AnyView)? = nil,
                 @ViewBuilder listedDayAccessory: @escaping (TranscriptDay) -> DayAccessory,
                 @ViewBuilder notesOnlyDay: @escaping (String) -> NotesOnlyDay) {
         self.store = store
@@ -68,13 +70,27 @@ public struct TodayView<DayAccessory: View, NotesOnlyDay: View>: View {
         self.syncStatus = syncStatus
         self.openDay = openDay
         self.cards = cards
+        self.recent = recent
         self.dayAccessory = listedDayAccessory
         self.notesOnlyDay = notesOnlyDay
     }
 
     public var body: some View {
         Group {
-            if let problem {
+            if let recent, query.isEmpty {
+                List {
+                    recent()
+                    if let days, !days.isEmpty {
+                        Section("Daily notes and history") {
+                            ForEach(days, id: \.self) { day in
+                                NavigationLink(day, value: TodayDaySelection(
+                                    day: day, content: TodayListing.content(for: day, qualifying: qualifying, noteDays: noteDays)))
+                            }
+                        }
+                    }
+                    if let problem { Text(problem).foregroundStyle(.secondary) }
+                }
+            } else if let problem {
                 ContentUnavailableView("Daily Notes Unavailable", systemImage: "exclamationmark.circle",
                                        description: Text(problem))
             } else if let days, !days.isEmpty {
@@ -106,7 +122,7 @@ public struct TodayView<DayAccessory: View, NotesOnlyDay: View>: View {
                     .background(.bar)
             }
         }
-        .navigationTitle("Daily Notes")
+        .navigationTitle(recent == nil ? "Daily Notes" : "Today")
         .toolbar {
             ToolbarItem(placement: .primaryAction) {
                 Button { choosingDate = true } label: { Label("Go to Date", systemImage: "calendar") }

@@ -138,6 +138,32 @@ final class KeeperAutoTranscription {
         try requestCharging(chargingStart.earliest())
     }
 
+    /// Only while Today is visible. Leave older work to the ordinary charging pass.
+    func runRecent() async throws -> String? {
+        guard !running else { return "Already processing recordings…" }
+        running = true
+        defer { running = false }
+        let snapshot = try await refresh()
+        let inputs = snapshot.recordings.map(Self.input)
+        let since = Date().addingTimeInterval(-4 * 3600)
+        let pending = try await queue.pending(in: inputs)
+        guard pending.contains(where: { $0.source.start.addingTimeInterval($0.source.duration) >= since }) else {
+            return nil
+        }
+        let byID = Dictionary(uniqueKeysWithValues: snapshot.recordings.map { ($0.id, $0) })
+        let index = media.index
+        try await queue.run(inputs, deadline: Date().addingTimeInterval(8 * 60), recentSince: since) { id in
+            try Task.checkCancellation()
+            guard let recording = byID[id], !recording.inICloudDrive else { throw CocoaError(.fileReadNoSuchFile) }
+            return try await Self.background { try index.exportLocalWAV(recording) }
+        }
+        if try await needsCharging() { try requestChargingRun() }
+        let status = try await store.autoTranscriptionStatus()
+        if let reason = status.engineUnavailableReason { return reason }
+        if status.lastFailure != nil { return "Some audio needs attention. Open Recordings to retry transcription." }
+        return nil
+    }
+
     /// Cancel the enclosing task from the BGProcessingTask expiration handler.
     func runCharging(deadline: Date, expiration: ChargingExpiration) async throws {
         guard !running else { throw TranscriptionWorkError.alreadyRunning }

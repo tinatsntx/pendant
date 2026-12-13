@@ -61,6 +61,11 @@ final class KeeperAutomation {
         if let archive { schedule(in: archive) }
     }
 
+    func catchUpRecent() async throws -> String? {
+        guard let auto else { throw KeeperArchiveError.notIndexed }
+        return try await auto.runRecent()
+    }
+
     /// The media for the shared archive, waiting for the archive open that launch started, as a
     /// charging wake does. For a Shortcut run before Keeper's screens have opened anything.
     func openMedia(engine: SyncEngine) async throws -> KeeperMedia {

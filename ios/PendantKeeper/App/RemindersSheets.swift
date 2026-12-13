@@ -288,7 +288,8 @@ struct RemindersNewSheet: View {
     @State private var problem: String?
     @State private var working = false
 
-    init(lists: [TodoList], list: String, changed: @escaping () -> Void) {
+    init(lists: [TodoList], list: String, initialText: String = "", changed: @escaping () -> Void) {
+        _text = State(initialValue: initialText)
         self.lists = lists
         self.changed = changed
         _listID = State(initialValue: lists.contains { $0.id == list } ? list : TodoList.defaultID)

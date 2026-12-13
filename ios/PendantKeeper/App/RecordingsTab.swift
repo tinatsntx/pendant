@@ -291,6 +291,7 @@ struct KeeperLibraryTab: View {
                           openDay: { path.append($0) },
                           cards: TodayCards(loader: KeeperAutomation.todayCards(store: store),
                                             privacyRevision: aiState.privacyRevision, privacyReadable: aiState.privacyReadable),
+                          recent: { AnyView(RecentConversations(store: store, refresh: media.refreshID)) },
                           listedDayAccessory: { listed in
                     KeeperDayAccessory(listed: listed)
                     HistoryDaySection(day: listed.day)
@@ -300,6 +301,9 @@ struct KeeperLibraryTab: View {
                     AINotesSection(day: day)
                     HistoryDaySection(day: day)
                 })
+                .navigationDestination(for: MeetingRoute.self) { route in
+                    MeetingDetail(store: store, route: route, play: openPassage)
+                }
                 // Ask with recent chats, the Starred list (phase 3b-2), the Limitless history (phase 6a-2) and Recaps
                 // (phase 4b-2).
                 .safeAreaInset(edge: .top, spacing: 0) {
