@@ -58,10 +58,16 @@ public protocol PrivacyMarks: Sendable {
     /// they can. Meanwhile `privateRecordings` counts every recording it cannot judge as Private, so
     /// callers that show a message refuse with this one instead of "everything is Private".
     func unavailable() async -> String?
+    /// Every absolute stretch of time a Private day mark covers now, held marks included (phase 6a-4). On-device Ask
+    /// leaves out imported Limitless history that overlaps any of them. Nil when the marks can't say (unreadable, a
+    /// mark whose stretch can't be read, or marks that don't know days), which callers treat as covering everything.
+    /// Default nil: marks that don't implement it never vouch for imported history.
+    func privateDayStretches() async -> [DateInterval]?
 }
 
 extension PrivacyMarks {
     public func unavailable() async -> String? { nil }
+    public func privateDayStretches() async -> [DateInterval]? { nil }
     public func privateRecordings(among ids: Set<String>, snapshots: [String: TranscriptSource]) async -> Set<String> {
         await privateRecordings(among: ids)
     }

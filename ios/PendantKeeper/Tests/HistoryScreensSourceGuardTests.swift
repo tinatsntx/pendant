@@ -101,14 +101,14 @@ final class HistoryScreensSourceGuardTests: XCTestCase {
         XCTAssertTrue(audio.contains("if player.isPlaying { player.pause() } else { player.play() }"))
         // Closing and pausing.
         XCTAssertEqual(occurrences(of: ".onDisappear", in: audio), 1)
-        XCTAssertTrue(audio.contains(".onDisappear { history.closeAudio(link) }"))
+        XCTAssertTrue(audio.contains(".onDisappear { history.closeAudio(owner: audioOwner) }"))
         XCTAssertFalse(audio.contains("stopImport"))
         XCTAssertTrue(audio.contains("guard scenePhase == .active, !history.isImporting else { return }"))
         let start = section(history, from: "func startImport(_ folder: URL) {", to: "\n    }\n")
         XCTAssertTrue(start.contains("closeAudio()"))
         let ended = section(history, from: "private func importEnded(_ ticket: Int, _ outcome: HistoryImportOutcome) {", to: "\n    }\n")
         XCTAssertTrue(ended.contains("closeAudio()"))
-        let open = section(history, from: "func openAudio(_ link: HistoryAudioLink) {", to: "\n    }\n")
+        let open = section(history, from: "func openAudio(_ link: HistoryAudioLink, owner: UUID) {", to: "\n    }\n")
         XCTAssertTrue(open.contains("guard !isImporting else { return }"))
         let watch = section(history, from: "private func watchAudio() {", to: "\n    }\n")
         XCTAssertTrue(watch.contains("UIApplication.didEnterBackgroundNotification"))
@@ -223,9 +223,22 @@ final class HistoryScreensSourceGuardTests: XCTestCase {
         XCTAssertTrue(history.contains("return await HistoryOnDevice.hits(found)"))
         XCTAssertTrue(history.contains("let hits = await HistoryOnDevice.hits(try await store.search(phrase: words, limit: 500))"))
         XCTAssertEqual(occurrences(of: "store.entries(", in: history), 1)
-        XCTAssertEqual(occurrences(of: "store.entry(", in: history), 1)
-        // The history's own search and Today's day list; both pass their hits through the check above.
-        XCTAssertEqual(occurrences(of: "store.search(", in: history), 2)
+        // The entry page, and on-device Ask's check of an answer it quoted (phase 6a-4).
+        XCTAssertEqual(occurrences(of: "store.entry(", in: history), 2)
+        // The history's own search, Today's day list and on-device Ask (phase 6a-4); all pass their hits through the check.
+        XCTAssertEqual(occurrences(of: "store.search(", in: history), 3)
+        let ask = section(history, from: "struct KeeperHistoryAskSource: ImportedHistoryReading {", to: "\n}\n")
+        XCTAssertTrue(ask.contains("return await HistoryOnDevice.hits(found).compactMap(Self.segment)"))
+        XCTAssertTrue(ask.contains("guard let entry = await HistoryOnDevice.entry(try await store.entry(id: id)) else { return nil }"))
+        // Ask reads only while no import runs, and never makes the store.
+        XCTAssertTrue(ask.contains("return history.isImporting ? nil : history.storeIfPresent()"))
+        XCTAssertTrue(ask.contains("if history.isImporting { return .importing }"))
+        XCTAssertFalse(ask.contains("makeStore("))
+        XCTAssertFalse(ask.contains("LimitlessHistoryStore("))
+        // Text only: no audio reaches Ask.
+        for word in ["clips(", "playbackAudio(", "audio", "Clip"] {
+            XCTAssertFalse(ask.contains(word), "Ask's history source names \(word)")
+        }
         for read in ["func overview(", "func entries(", "func page(", "func search(", "func days(matching"] {
             XCTAssertTrue(history.contains("nonisolated static " + read), read)
         }
@@ -353,11 +366,30 @@ final class HistoryScreensSourceGuardTests: XCTestCase {
         for name in ["KeeperAsk.swift", "AskViews.swift", "KeeperRecaps.swift", "RecapsViews.swift", "KeeperTodos.swift",
                      "RemindersViews.swift", "KeeperAutomation.swift", "KeeperShortcuts.swift", "KeeperHandoff.swift",
                      "HandoffViews.swift", "KeeperRetrieval.swift"] {
-            let text = try code(name)
+            // Phase 6a-4: Ask reads the history only through `KeeperHistoryAskSource` (AskSourceGuardTests), so that one
+            // name is set aside here; nothing else of the history's may appear.
+            let text = try code(name).replacingOccurrences(of: "KeeperHistoryAskSource", with: "")
             for word in ["KeeperHistory", "HistoryOnDevice", "LimitlessHistory", "HistoryRoute"] {
                 XCTAssertFalse(text.contains(word), "\(name) names \(word)")
             }
         }
+    }
+
+    /// Ask and Today can show the same window. The departing page must not close the new page's player.
+    func testOnlyTheCurrentAudioPageCanCloseItsWindow() throws {
+        let audio = try code("HistoryAudioViews.swift")
+        let history = try code("KeeperHistory.swift")
+        XCTAssertTrue(audio.contains("@State private var audioOwner = UUID()"))
+        XCTAssertTrue(audio.contains("history.audioLink == link && history.audioOwner == audioOwner"))
+        XCTAssertTrue(audio.contains("history.openAudio(link, owner: audioOwner)"))
+        XCTAssertTrue(audio.contains(".onDisappear { history.closeAudio(owner: audioOwner) }"))
+        let load = section(audio, from: ".task(id: Reload(", to: ".task(id: player.isPlaying)")
+        XCTAssertTrue(load.contains("guard !Task.isCancelled else { return }"))
+        let open = section(history, from: "func openAudio(", to: "\n    }\n")
+        XCTAssertTrue(open.contains("audioOwner = owner"))
+        let close = section(history, from: "func closeAudio(", to: "\n    }\n")
+        XCTAssertTrue(close.contains("if let owner, owner != audioOwner { return }"))
+        XCTAssertTrue(close.contains("audioOwner = nil"))
     }
 
     /// The screens say plainly what the history is, that it stays here, and what Private switches cover.

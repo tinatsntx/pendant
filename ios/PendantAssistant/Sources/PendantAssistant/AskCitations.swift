@@ -28,6 +28,13 @@ public enum AskCitations {
 
     /// Checks `answer` against the passages it was sent, keyed by their number.
     public static func check(_ answer: String, passages: [Int: RetrievedPassage]) -> Checked {
+        check(answer, numbered: passages.mapValues(AskPassage.recording))
+    }
+
+    /// Checks `answer` against the recording passages and imported Limitless history segments it was sent (phase
+    /// 6a-4), keyed by their number. An imported segment is checked exactly as a passage is, and its citation names
+    /// its entry, segment and hash (`AskCitation.historyLink`), never a recording.
+    public static func check(_ answer: String, numbered passages: [Int: AskPassage]) -> Checked {
         var text = ""
         var citations: [AskCitation] = []
         var dropped = 0
@@ -47,10 +54,7 @@ public enum AskCitations {
                 continue
             }
             text += before + "[\(marker.number)]"
-            let citation = AskCitation(number: marker.number, recordingID: passage.recordingID, ordinal: passage.ordinal,
-                                       startOffset: passage.startOffset, endOffset: passage.endOffset, date: passage.date,
-                                       quote: quote, passageHash: passage.passageHash,
-                                       recordingRevision: passage.recordingRevision, sourceVersion: passage.recordingVersion)
+            let citation = passage.citation(number: marker.number, quote: quote)
             if !citations.contains(where: { $0.number == citation.number && $0.quote == citation.quote }) {
                 citations.append(citation)
             }

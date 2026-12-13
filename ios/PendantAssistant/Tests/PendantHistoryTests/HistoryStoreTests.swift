@@ -99,6 +99,54 @@ private final class Fault: @unchecked Sendable {
         #expect(try await rig.store.clips(overlapping: evening).isEmpty)
     }
 
+    /// Phase 6a-4: on-device Ask's date scope reads only segments that start in its interval (a segment's own start,
+    /// else its entry's), from the same index, and every hit carries its entry's end for judging Private days.
+    @Test func searchCanBeBoundedToSegmentsStartingInAnInterval() async throws {
+        let rig = StoreRig()
+        _ = try await rig.store.importFolder(at: try rig.export().root)
+        let synthetic = try await rig.store.search(phrase: "synthetic", limit: 500)
+        #expect(!synthetic.isEmpty)
+        #expect(synthetic.allSatisfy { hit in hit.entryEnd.map { $0 >= hit.entryStart } ?? false })
+        let call = try #require(try await rig.store.search(phrase: "past midnight").first)
+        #expect(call.entryEnd == HistoryTime.parse("2026-10-02T00:30:00-05:00"))
+
+        // The morning of Oct 1 in Chicago holds the standup, not lunch.
+        let morning = DateInterval(start: try #require(HistoryTime.parse("2026-10-01T08:00:00-05:00")),
+                                   end: try #require(HistoryTime.parse("2026-10-01T10:00:00-05:00")))
+        #expect(try await rig.store.search(phrase: "purple kite", startingIn: morning).count == 1)
+        #expect(try await rig.store.search(phrase: "noodles", startingIn: morning).isEmpty)
+        #expect(try await rig.store.search(phrase: "noodles").count == 1)
+        // The interval's start is included and its end excluded.
+        let kite = try #require(HistoryTime.parse("2026-10-01T09:01:00-05:00"))
+        #expect(try await rig.store.search(phrase: "purple kite", startingIn: DateInterval(start: kite, duration: 1)).count == 1)
+        #expect(try await rig.store.search(phrase: "purple kite",
+                                           startingIn: DateInterval(start: kite.addingTimeInterval(-60), end: kite)).isEmpty)
+        // The late call, which runs past midnight, is found by when it starts.
+        let lateCall = DateInterval(start: try #require(HistoryTime.parse("2026-10-01T23:00:00-05:00")), duration: 3600)
+        #expect(try await rig.store.search(phrase: "past midnight", startingIn: lateCall).count == 1)
+        let nextMorning = DateInterval(start: try #require(HistoryTime.parse("2026-10-02T06:00:00-05:00")), duration: 3600)
+        #expect(try await rig.store.search(phrase: "past midnight", startingIn: nextMorning).isEmpty)
+    }
+
+    @Test func searchFiltersEntriesBeforeLimitingMentions() async throws {
+        let rig = StoreRig()
+        _ = try await rig.store.importFolder(at: try rig.export().root)
+        let hits = try await rig.store.search(phrase: "synthetic")
+        let first = try #require(hits.first)
+        let other = try #require(hits.first { $0.entryID != first.entryID })
+        let scoped = try await rig.store.search(phrase: "synthetic", limit: 1, entryIDs: [other.entryID])
+        #expect(scoped == [other])
+        #expect(try await rig.store.search(phrase: "synthetic", entryIDs: []).isEmpty)
+        let ids = Set([first.entryID, other.entryID])
+        let day = DateInterval(start: first.entryStart, duration: 86400)
+        let filtered = try await rig.store.search(phrase: "synthetic", startingIn: day, entryIDs: ids)
+        let expected = hits.filter { hit in
+            let start = hit.segment.start ?? hit.entryStart
+            return ids.contains(hit.entryID) && day.start <= start && start < day.end
+        }
+        #expect(filtered == expected)
+    }
+
     @Test func importingTheSameFolderAgainAddsNothing() async throws {
         let rig = StoreRig()
         let export = try rig.export()

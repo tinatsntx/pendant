@@ -144,15 +144,19 @@ public struct HistorySearchHit: Sendable, Equatable {
     public var entryID: String
     public var entryTitle: String
     public var entryStart: Date
+    /// The entry's end, when the read had it (phase 6a-4: on-device Ask judges the whole entry against Private days).
+    public var entryEnd: Date?
     public var segment: HistorySegment
     /// `HistoryIdentifiers.segmentHash` of the segment as stored.
     public var segmentHash: String
     public var sourceLabel: String { ImportedHistorySource.label }
 
-    public init(entryID: String, entryTitle: String, entryStart: Date, segment: HistorySegment, segmentHash: String) {
+    public init(entryID: String, entryTitle: String, entryStart: Date, segment: HistorySegment, segmentHash: String,
+                entryEnd: Date? = nil) {
         self.entryID = entryID
         self.entryTitle = entryTitle
         self.entryStart = entryStart
+        self.entryEnd = entryEnd
         self.segment = segment
         self.segmentHash = segmentHash
     }

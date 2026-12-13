@@ -1,6 +1,6 @@
 # Keeper AI: translate, Ask, suggestions and pluggable models
 
-Status: design approved with the owner's decisions below, 2026-12-02. Phase 1a (the offline model layer) is implemented; see §9. Phase 1b (network adapters, keys, budgets, activity log and the rule 4 amendment) is implemented; see §10. Revised 2026-12-03 after the PR #14 review: budget rules for unpriced models, Private marks on derived text, the phase 5 embedding rule, the Ask ChatGPT handoff (decision 7) and clean-room inputs from the Limitless app's UI (§2.6). Revised again after the second review: the 2b linkage checks and the 2b shared source check (§2.2, §4.3). Revised 2026-12-04 with the owner's decisions 8–10 (Ask starts on device; hand-offs to the ChatGPT, Gemini and Claude apps). Phase 2b (Private marks, the shared source check, hand-offs and Shortcuts actions) is implemented; see §11. The parity plan's phase 4b-1 (the morning recap and scheduled prompts engine) is implemented; see §18.
+Status: design approved with the owner's decisions below, 2026-12-02. Phase 1a (the offline model layer) is implemented; see §9. Phase 1b (network adapters, keys, budgets, activity log and the rule 4 amendment) is implemented; see §10. Revised 2026-12-03 after the PR #14 review: budget rules for unpriced models, Private marks on derived text, the phase 5 embedding rule, the Ask ChatGPT handoff (decision 7) and clean-room inputs from the Limitless app's UI (§2.6). Revised again after the second review: the 2b linkage checks and the 2b shared source check (§2.2, §4.3). Revised 2026-12-04 with the owner's decisions 8–10 (Ask starts on device; hand-offs to the ChatGPT, Gemini and Claude apps). Phase 2b (Private marks, the shared source check, hand-offs and Shortcuts actions) is implemented; see §11. The parity plan's phase 4b-1 (the morning recap and scheduled prompts engine) is implemented; see §18. The parity plan's phase 6a-4 (on-device Ask over imported Limitless history) is implemented; see §23.
 
 ## 1. In plain language
 
@@ -686,3 +686,104 @@ This slice lets the owner play, on this iPhone, the Ogg Opus audio that a 6a-2 i
 - **Tests.** `PendantAudio` (macOS, manual): `OggOpusStreamTests` and `OggOpusPlayerTests`, on streams built in the test with an independent bitwise CRC. Stand-in packets check layout and timing. A 440 Hz tone from Apple's own Opus encoder must decode non-silent at 440 Hz with no concealment, from the start and from a position. The tests cover TOC lengths, pre-skip, end trim and start offsets, continued packets read from every seek point, bounded and short reads, every refusal, seek points and pre-roll, cancellation, and the player with a stand-in output (no audio hardware or sound). `PendantHistory`: `HistoryPlaybackTests` (Linux and macOS) covers the verified open file, links and rows. `HistoryPlaybackStoreTests` (macOS) covers gone, changed and damaged windows, repair by re-import, audio-only days, midnight and identical audio in two windows.
 - **Limits.** Mac tests use Apple's encoder for 10, 20 and 60 ms packets, including a stream with changing packet lengths, plus a stereo gain check. They do not establish compatibility with every Opus mode or real exporter files. The checks are strict: an export whose granule positions or layout break RFC 7845 is refused as damaged or unsupported rather than guessed at. The shown position comes from the engine's render time and may drift slightly after an underrun; seeking resets it. Output gain is applied by Keeper, not the decoder. There is no lock-screen or Control Center control, no playback speed and no background playback. The audio isn't aligned with entries or segments. No performance figures are claimed.
 - **Owner's real-phone checklist.** (1) Import an export folder that has audio, then open **Today → History**. A day with exported audio shows **Audio windows** with times labelled Limitless history, and a day with only audio is listed and says so. (2) Open a window. It says it is checking Keeper's copy, then shows the controls and plays nothing until you tap **Play**. (3) Play: you hear the exported audio, including in Silent mode, and the elapsed time moves. Pause and play again: it continues from the same place. Back 15, Forward 30 and the slider move through a long window. **Stop** returns to the start. Play to the end: it stops and offers **Play Again**. (4) While playing, go back: the sound stops. Open another window: only that one plays. (5) While playing, lock the iPhone, or switch to another app: it pauses and doesn't resume when you return. Unplug headphones while playing: it pauses and says why. Take a call: it pauses. (6) Start an import while a window is open: the page waits for the import, then opens the window again without playing. (7) A window that crosses midnight shows both dates and appears on both days. Two windows with identical audio both appear. (8) An entry page lists the windows overlapping it, and the footer says the audio isn't matched to its words. (9) There is no share, copy, export or open-in option for the audio anywhere, Ask, recaps and reminders never mention it, and Recordings doesn't list it. (10) With VoiceOver, the rows, the controls and the slider read their names and positions; with large text, the page fits.
+
+## 23. Phase 6a-4 implementation notes: on-device Ask over imported Limitless history
+
+This slice lets on-device Ask read the owner's imported Limitless history as well as Keeper's recordings. Ask labels each quoted history passage **Limitless history**, gives its date, and opens its entry at the cited segment. It reads through the one lazy store from 6a-2 and uses its existing phrase search. The history store's schema, the import, the screens, the recordings, the transcript ledger and Ask's own store schema are unchanged. Nothing is copied or indexed a second time, and reading writes nothing. Imported audio never goes to a model. Recaps, scheduled prompts, reminders, Shortcuts and hand-offs still don't read the history. Export (#32) and cloud Ask stay off. This supersedes what §21 and §22 say about Ask not using the history.
+
+- **Where.** `PendantAssistant/AskImportedHistory.swift` (Linux and macOS):
+  - `ImportedSegment` and `AskPassage`;
+  - the narrow read-only protocol `ImportedHistoryReading`;
+  - `ImportedHistoryAvailability`;
+  - `ImportedHistoryDeadline`;
+  - `ImportedHistoryPrivacy`;
+  - `ImportedHistoryRetriever`;
+  - `EmptyPassageIndex`.
+
+  `AskEngine` takes an optional reader (`importedHistory`). `PendantAssistant` still imports only Foundation and `PendantModels`. Keeper adapts the store in `KeeperHistory.swift` (`KeeperHistoryAskSource`). `KeeperAsk.swift` doesn't import `PendantHistory`. In `PendantModels`, `PrivacyMarks` gains `privateDayStretches()`, which defaults to nil. `StoredPrivacyMarks` returns its stored and held day marks' absolute stretches. In `PendantHistory`, `search(phrase:limit:startingIn:)` gains an optional interval, and `HistorySearchHit` gains `entryEnd`.
+- **Reading.** `KeeperHistoryAskSource` reads only when the history file already exists and no import is running. It uses `storeIfPresent()`, so it never creates the store, never opens Files and never makes a second store. Every hit passes `HistoryOnDevice`, the history's own on-device check. `availability()` reports one of four states:
+  - no history;
+  - ready at `KeeperHistory.revision`, which moves when an import ends;
+  - importing;
+  - unavailable, for example while the iPhone is locked.
+
+  An import occupies the store until it finishes. Each Ask read therefore has a 10-second deadline. At the deadline Ask cancels the read and continues without the history. Stop cancels the read and ends the turn. A store operation already in progress may finish later, but Ask ignores its result. Ask checks the history revision before and after retrieval and again after reading earlier answers and checking privacy. A changed revision invalidates both the selected segments and earlier answers that used history.
+- **Retrieval.** `ImportedHistoryRetriever` reuses the store's bounded phrase search, at most 50 hits per query:
+  - It queries the current question's words together, then up to eight distinct search terms individually. The current question takes priority over earlier questions.
+  - Hits rank first by the question's words appearing together. Next comes how many of the question's words they hold, then how many of the earlier questions' words. Ties keep the store's order.
+  - A date scope becomes an absolute interval from the first instant of its first day to the end of its last day. Days are named in the passage index's time zone. The store keeps segments that start in that interval: a segment's own start, else its entry's.
+  - A person scope keeps segments that person spoke or that fall within `PassageRetriever.personRadius` segments of their name in the same entry. In a person-only search the mentions themselves must start within the selected dates.
+  - With search terms, Ask skips the name lookup when every hit already matches the speaker or there are no hits. For dated searches, the store restricts the lookup to entries with hits that still need a name before applying the 200-mention limit. A nearby name across midnight can qualify a hit. Without a date scope, the 200-mention limit still applies across the whole history.
+  - A supporting mention needs a valid position, a nonempty hash and a time span fully covered by the hit's privacy check. If that evidence is missing, Ask leaves the hit out unless the speaker or another valid mention qualifies it.
+  - When a term falls outside those eight or a phrase or mention lookup reaches its limit, Ask reports an incomplete search. It cannot tell whether further matches exist or whether they are Private.
+
+  Recordings and history take turns, best first, within the on-device budget of six passages (`AskEngine.mixed`), so neither source crowds the other out. With only imported history, Ask answers from it alone. The passage index, phrase search and stars check for the shared transcript library on each read, so the same chat can use the first recording as soon as it has a transcript.
+- **Privacy default (pending the owner's decision).** Before a segment may take a place, `ImportedHistoryPrivacy` judges it in three steps:
+  1. It passes `SourceCheck.filter(…, destination: .onDevice)`.
+  2. Its only source must be a well-formed imported ID. A recording ID, a malformed or upper-case namespace claim, or a segment with no source is never treated as history, and an opaque imported ID is never treated as a recording.
+  3. The owner hasn't yet decided whether Private day marks should hide imported history from Ask. Until then, Ask leaves out any segment whose entry span, joined with the segment's own times, touches a Private day's absolute stretch, including the stretch's first instant.
+
+  Marks store absolute stretches, so an entry crossing midnight and a day marked while the iPhone was in another time zone are both judged by instants. Times that contradict themselves or span more than 49 hours count as touching. If the marks can't say, because the file is unreadable or the marks don't list days, every segment is left out and Ask says why. Assembly judges every segment again. Explicit History browsing is unchanged: Private switches still don't hide the history there.
+- **Never off this iPhone.** Every request that carries history lists its entry IDs among its sources. This holds whether the model cites the history or not, and for earlier answers drawn from it. The outbound gate, the off-phone source check, hand-offs and Shortcuts results refuse such sources whatever the marks, switches or export say (§20). `AskEngine` also refuses before sending if a model source reports a destination off the phone (`AskModelLeftPhone`). This guard keeps working even if a later release opens cloud Ask. Ask's router context still marks every request as including Private material, so only on-device candidates are kept.
+- **The prompt and the answer.** History passages appear in the prompt as `[n] Limitless history, <date>: "<text>"`, still quoted and inert, under an intro that names both sources. Citations are checked against the passage they name, as before (`AskCitations.check(_:numbered:)`). A history citation uses the existing citation columns with the following values. No schema migration is needed, and older rows decode as before.
+
+  | Field | Value |
+  | --- | --- |
+  | `recordingID` | the entry's imported ID |
+  | `ordinal` | the segment's position |
+  | `passageHash` | `HistoryIdentifiers.segmentHash` |
+  | `sourceVersion` | the namespace's name |
+  | offsets | zero |
+
+  Offered results (no model) carry optional `segment` and `segmentHash`. Answers note when they used history (`quotesHistory`), when Private days left history out (`historyPrivateLeftOut`), and when and why the history wasn't searched (`historyNotSearched`). If the history was skipped, Ask never claims every match was Private.
+- **Citations and rows.** A history row shows "Limitless history ·" before its date, a books icon and its own VoiceOver hint. A tap goes to `AskRoute.history(AskHistoryLink)`, which only a well-formed imported ID with a position and a non-empty hash makes. It opens the history's own entry page at that segment (`ImportedHistoryCitationPage` → `HistoryEntryScreen`), which marks it with the page's existing "Search match" marker. When the words have changed, the page says so and shows the entry from its start. When the entry is gone, the page says that instead. History citations have no star (`AskStars` refuses them with `AskStarRefused`) and are never played as recording audio. A malformed claim opens nothing.
+- **Provenance and follow-ups.** Each segment sent records its position, hash and span under its entry ID in the answer's sources and provenance (`AskSourceProvenance(importedSegment:hash:entrySpan:)`). This covers uncited segments too. A later answer that includes the earlier one carries those readings forward. Before reusing an answer in a follow-up or a reopened chat, Ask checks the following conditions.
+  - the history is ready at one revision throughout;
+  - every source is a well-formed imported ID with complete readings;
+  - each segment is still stored with the same hash;
+  - neither the span read then nor the entry as stored now touches a Private day.
+
+  If any check fails, for example after a re-import edited or removed the entry, Ask leaves out the answer and keeps its question. Ask finishes reading all earlier entries before checking the recordings behind any earlier answer. It checks each saved reading and the current recording, so a recording marked Private during an entry read also excludes answers based on it. Ask then checks the entries’ original and current spans against the same Private days as the new passages, even when only recordings matched the follow-up. A new mark excludes only the affected answers. If the days cannot be read or the history revision changes, Ask leaves out all earlier answers that used history. If retrieval skipped history, Ask keeps the original reason and omits earlier history answers for that turn even if the store becomes available again.
+- **Backup.** Ask chats stay in `Assistant Library`, which is in the iCloud device backup (see the Keeper README), with no change. An answer that quotes Limitless history therefore has those quoted words, its citations and its readings in the backup, like any other Ask chat. The history itself stays out of the backup. The Ask screen's footer, the answer's notice and the history screen's wording say this.
+- **Source guards.** `AskSourceGuardTests` checks the following wiring.
+  - History citations open their entry and have no star. The Ask navigation stack also accepts an audio page opened from that entry.
+  - Ask reads the history only through its on-device source.
+  - When Ask opens before the first transcript exists, retrieval, phrase search and stars can all find the shared library later.
+
+  `HistoryScreensSourceGuardTests`: the Ask adapter reads only through `HistoryOnDevice`, never during an import, never creates or opens a store, and names no audio or clip API. `KeeperAsk.swift` doesn't import `PendantHistory`, and Ask and recaps still reach no other history type.
+- **Tests.** `AskImportedHistoryTests` (Linux and macOS, synthetic) covers:
+  - history-only, mixed and ordinary answers;
+  - date and person scopes and ranking;
+  - Private days across midnight, zones and boundaries;
+  - unknown days failing closed;
+  - malformed and damaged segments;
+  - imports in progress, revision changes before and after assembly, deadlines and failing reads;
+  - uncited history in follow-ups;
+  - edits, removals and missing readers;
+  - JSON round-trips of saved answers, and decoding of older answers;
+  - exact citation routing, and star refusal;
+  - a destination off the phone;
+  - the gate, the off-phone check and a hand-off with export on, all refusing what Ask read;
+  - `StoredPrivacyMarks.privateDayStretches`.
+
+  On macOS, `anAnswerQuotingImportedHistorySurvivesARelaunch` and `answersStoredBefore6a4ReadBackUnchanged` check saved answers and older rows. `HistoryStoreTests.searchCanBeBoundedToSegmentsStartingInAnInterval` covers the bounded search.
+- **Limits.**
+  - Matching is phrase search only: no meaning-based search, no audio, and at most six passages per answer, shared with recordings.
+  - Ask searches older recordings that have only a phrase index when neither source provides a usable passage at retrieval. A history match therefore skips that fallback even when no recording passages match.
+  - The history is skipped during an import, after a 10-second read deadline, while the iPhone is locked, and when Private days can't be checked.
+  - The Private-day default is conservative and may change with the owner's decision.
+  - Entry pages call the cited segment a search match.
+  - No performance figures are claimed.
+- **Owner's real-phone checklist.**
+  1. With history imported, ask about something only the history holds. The answer says it is on device, labels the quote **Limitless history** with its date, and a tap opens that entry at the segment.
+  2. Ask about something in both a recording and the history. Both are cited. The recording plays and the history opens its entry.
+  3. Mark a day Private that holds history. Ask leaves that history out and says so, while **Today → History** still shows it.
+  4. Start an import and ask during it. Ask says the history wasn't used and answers from recordings.
+  5. Reopen an earlier chat that quoted the history after re-importing a changed export. A follow-up leaves the earlier answer out.
+  6. Confirm that no Share, Copy, hand-off or Shortcuts path offers history text.
+  7. Open the same audio window from a citation in Ask and from Today → History. Switch tabs and reopen the window quickly. Each page should finish loading and wait for Play. Leaving the old page must not close the new page's player.
+  8. Open Ask with only imported history, then transcribe the first recording. In the same chat, ask about words unique to the recording. Check that its citation opens and can be starred without restarting Keeper.
+- **Mac acceptance.**
+  - `swift test` in `ios/PendantAssistant`, `ios/PendantCore` and `ios/PendantKeeper`.
+  - The Keeper Xcode build in Debug and Release, as for §21 and §22.
+  - `ios/PendantKeeper/Scripts/check-network-sources.sh`.
