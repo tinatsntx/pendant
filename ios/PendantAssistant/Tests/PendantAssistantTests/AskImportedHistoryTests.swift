@@ -291,6 +291,36 @@ private struct HistoryWorld {
 // MARK: Scopes and ranking
 
 @Suite struct AskImportedHistoryScopeTests {
+    @Test(arguments: [false, true])
+    func aPersonMentionCanQualifyAHitAcrossMidnight(followUp: Bool) async {
+        let world = HistoryWorld()
+        world.history.add(entryA, start: at("2026-11-28T23:59:00Z"), ["Ada lantern outside", "lantern early"])
+        world.history.add(entryB, start: at("2026-11-29T23:59:00Z"), ["lantern late", "Ada lantern outside"])
+        let retriever = ImportedHistoryRetriever(reader: world.history, marks: world.marks)
+        let days = "2026-11-29"..."2026-11-29"
+        let result = await retriever.retrieve(question: followUp ? "what about" : "lantern",
+                                              previous: followUp ? ["lantern"] : [], days: days, zone: utc, person: "Ada", limit: 6)
+        #expect(result.status == .searched(revision: 1))
+        #expect(result.segments.map(\.text) == ["lantern early", "lantern late"])
+
+        world.marks.setStretches([dayStretch("2026-11-28")])
+        let restricted = await retriever.retrieve(question: "lantern", previous: [], days: days, zone: utc, person: "Ada", limit: 6)
+        #expect(restricted.segments.map(\.text) == ["lantern late"])
+        #expect(restricted.privateLeftOut)
+    }
+
+    @Test func aPersonOnlySearchKeepsMentionsWithinTheDay() async {
+        let world = HistoryWorld()
+        world.history.add(entryA, start: at("2026-11-28T23:59:00Z"), ["Ada before", "Ada today"])
+        world.history.add(entryB, start: at("2026-11-30T00:00:00Z"), ["Ada after"])
+        let retriever = ImportedHistoryRetriever(reader: world.history, marks: world.marks)
+        let result = await retriever.retrieve(question: "what about", previous: [], days: "2026-11-29"..."2026-11-29",
+                                              zone: utc, person: "Ada", limit: 6)
+        #expect(result.segments.map(\.text) == ["Ada today"])
+        #expect(world.history.phraseReads.count == 1)
+        #expect(world.history.phraseReads.first?.interval == dayStretch("2026-11-29"))
+    }
+
     /// A date scope reads only history starting in its days, in the passage index's zone.
     @Test func aDateScopeKeepsOlderHistoryOut() async throws {
         let world = HistoryWorld()
