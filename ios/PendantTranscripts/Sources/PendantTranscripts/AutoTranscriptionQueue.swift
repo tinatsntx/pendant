@@ -275,18 +275,11 @@ public actor AutoTranscriptionQueue {
     private func process(_ recordings: [TranscriptionRecording], recentSince: Date?, olderLimit: Int,
                          exportWAV: @Sendable (String) async throws -> URL) async throws {
         let work = try await pending(in: recordings)
-        let selected: [TranscriptionRecording]
         if let recentSince {
-            var older = max(0, olderLimit)
-            selected = work.sorted { ($0.source.start, $0.id) > ($1.source.start, $1.id) }.filter {
-                if $0.source.start.addingTimeInterval($0.source.duration) >= recentSince { return true }
-                guard older > 0 else { return false }
-                older -= 1
-                return true
+            guard !work.isEmpty, !(await store.isWaitingForSpace()) else { return }
+            if olderLimit <= 0, !work.contains(where: { $0.source.start.addingTimeInterval($0.source.duration) >= recentSince }) {
+                return
             }
-            guard !selected.isEmpty, !(await store.isWaitingForSpace()) else { return }
-        } else {
-            selected = work
         }
         var status = try await store.autoTranscriptionStatus()
         status.queuedCount = work.count
@@ -298,6 +291,23 @@ public actor AutoTranscriptionQueue {
         try await store.saveStatus(status)
         guard !work.isEmpty else { return }
         let issues = try await engineIssues(work.map(\.id))
+        // Resolve the languages before spending the older-work allowance. Keep one blocked
+        // example if nothing can run, so Today can still explain the missing setup.
+        let selected: [TranscriptionRecording]
+        if let recentSince {
+            var older = max(0, olderLimit)
+            let newest = work.sorted { ($0.source.start, $0.id) > ($1.source.start, $1.id) }
+            let eligible = newest.filter {
+                if $0.source.start.addingTimeInterval($0.source.duration) >= recentSince { return true }
+                guard older > 0, issues[$0.id] == nil else { return false }
+                older -= 1
+                return true
+            }
+            selected = eligible.isEmpty && olderLimit > 0 ? Array(newest.prefix(1)) : eligible
+            guard !selected.isEmpty else { return }
+        } else {
+            selected = work
+        }
         // Recordings with an engine issue never change queuedCount, so the servable rest is always the
         // difference. Tracking it at each status save leaves an accurate count if a deadline or
         // cancellation interrupts the run. A temporary issue still counts as servable for wakes.

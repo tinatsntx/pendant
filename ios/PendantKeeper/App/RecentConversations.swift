@@ -9,7 +9,7 @@ import UIKit
 
 struct MeetingRoute: Hashable {
     let day: String
-    let id: String
+    let anchor: PassageAnchor
 }
 
 struct ConversationDayRoute: Hashable {
@@ -120,8 +120,8 @@ struct RecentConversations: View {
                 ForEach(rows) { row in
                     if row.notes == nil {
                         Label("Private · \(row.start.formatted(date: .abbreviated, time: .shortened))", systemImage: "lock")
-                    } else {
-                        NavigationLink(value: MeetingRoute(day: row.day, id: row.id)) {
+                    } else if let anchor = row.passages.first?.anchor {
+                        NavigationLink(value: MeetingRoute(day: row.day, anchor: anchor)) {
                             ConversationRow(item: written?.fingerprint == row.fingerprint ? written ?? row : row)
                         }
                     }
@@ -297,7 +297,9 @@ struct MeetingDetail: View {
             for await _ in await store.updates() {
                 do {
                     let reader = try await Meetings.reader(store)
-                    let value = try await reader.recent(on: route.day).first { $0.id == route.id && $0.notes != nil }
+                    // Newest-first recognition can prepend clips to this meeting, changing its ID.
+                    // Follow the passage that was tapped only while it is still readable.
+                    let value = try await reader.recent(on: route.day).first { $0.notes != nil && $0.passages.contains { $0.anchor == route.anchor } }
                     guard !Task.isCancelled, read == key else { return }
                     meeting = value
                     loaded = key

@@ -57,7 +57,7 @@ final class KeeperAutomation {
                     try Task.checkCancellation()
                     problem = nil
                     if ready, !processingRecent, let requestRecent {
-                        do { try requestRecent() }
+                        do { try requestRecent(); backgroundUnavailable = false }
                         catch { backgroundUnavailable = true }
                     }
                 } catch {

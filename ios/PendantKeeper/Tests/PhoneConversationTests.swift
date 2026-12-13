@@ -7,6 +7,12 @@ final class PhoneConversationTests: XCTestCase {
         return try String(contentsOf: root.appendingPathComponent("App/" + file), encoding: .utf8)
     }
 
+    func testAnOpenConversationFollowsItsPassageAsEarlierClipsArrive() throws {
+        let screen = try app("RecentConversations.swift")
+        XCTAssertTrue(screen.contains("MeetingRoute(day: row.day, anchor: anchor)"))
+        XCTAssertTrue(screen.contains("$0.notes != nil && $0.passages.contains { $0.anchor == route.anchor }"))
+    }
+
     func testPhoneCanProcessNewSpeechWithoutAChargerOrAnOpenTab() throws {
         let app = try app("PendantKeeperApp.swift")
         let automation = try self.app("KeeperAutomation.swift")

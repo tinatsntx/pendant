@@ -171,7 +171,7 @@ public struct ConversationGenerator: Sendable {
             try Task.checkCancellation()
             if now() >= deadline { return .deadlineReached }
             if await isSyncBatchRunning() { return .stoppedForSync }
-            switch try await write(day, with: writer, deadline: deadline) {
+            switch try await write(day, with: writer, deadline: deadline, newestFirst: onlyDays != nil) {
             case .written, .unchanged, .skipped: break
             case .writtenModelBusy: if outcome == .finished { outcome = .modelBusy }
             case .transcriptsChanged: outcome = .transcriptsChanged
@@ -216,7 +216,7 @@ public struct ConversationGenerator: Sendable {
         case stopped(ConversationRunOutcome)
     }
 
-    private func write(_ key: String, with writer: PreparedWriter, deadline: Date) async throws -> DayResult {
+    private func write(_ key: String, with writer: PreparedWriter, deadline: Date, newestFirst: Bool) async throws -> DayResult {
         let day: ConversationDay
         do {
             day = try await ConversationDay.read(key, store: store, marks: marks, rules: rules)
@@ -277,7 +277,10 @@ public struct ConversationGenerator: Sendable {
 
         var rows: [StoredConversation] = []
         var modelBusy = false
-        for (position, span) in day.spans.enumerated() {
+        // A short background window may only cover one conversation. Keep its original cache position.
+        let positions = newestFirst ? Array(day.spans.indices.reversed()) : Array(day.spans.indices)
+        for position in positions {
+            let span = day.spans[position]
             if let row = privateCards[span.id] {
                 rows.append(row)
                 continue
@@ -306,6 +309,7 @@ public struct ConversationGenerator: Sendable {
             if written.retryLater { modelBusy = true } else { progress.recordCommit() }
             rows.append(row)
         }
+        if newestFirst { rows.reverse() }
         let seen = privacyEpoch?.value
         if let stop = await check(day, recordings: Set(day.versions.keys)) { return stop }
         do {

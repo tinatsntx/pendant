@@ -306,6 +306,23 @@ func replyProvider(_ reply: String = scriptedReply, locality: Locality = .onDevi
     #expect(try await world.cache.day(cardsDay1)?.conversations.count == 4)
 }
 
+@Test func aLimitedPassWritesTheLatestConversationFirstAndKeepsTheDayInOrder() async throws {
+    let world = try makeCardsWorld()
+    defer { try? FileManager.default.removeItem(at: world.root) }
+    try await seedCardsLibrary(world.store)
+    let probe = ScriptProbe()
+    let writer = ConversationWriter(provider: replyProvider(probe: probe))
+    #expect(try await world.generator(writer: writer).run(until: .distantFuture, onlyDays: [cardsDay1]) == .finished)
+    let order = probe.requests.compactMap { request -> String? in
+        guard case .recordings(let ids) = request.sources else { return nil }
+        return ids.first
+    }
+    #expect(order == [cardsID(30), cardsID(20), cardsID(10)])
+    let cards = try await world.reader().cards(for: cardsDay1).cards
+    #expect(cards.map(\.start) == [cardsDate(cardsDay1, "09:00:00"), cardsDate(cardsDay1, "09:30:00"),
+                                  cardsDate(cardsDay1, "11:00:00")])
+}
+
 @Test func theOnDeviceModelWritesTheNotesThroughTheProvider() async throws {
     let world = try makeCardsWorld()
     defer { try? FileManager.default.removeItem(at: world.root) }
