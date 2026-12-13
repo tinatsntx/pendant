@@ -170,7 +170,7 @@ final class KeeperAutoTranscription {
         }, needsCharging: { try await needsCharging() }, request: { try requestChargingRun() })
     }
 
-    private func process(deadline: Date, expiration: ChargingExpiration, recentSince: Date? = nil) async throws {
+    private func process(deadline: Date, expiration: ChargingExpiration?, recentSince: Date? = nil) async throws {
         let snapshot = try await refresh()
         // All later input is a local file read. Neither recognition nor summaries
         // enter the archive or an NSFileCoordinator accessor.

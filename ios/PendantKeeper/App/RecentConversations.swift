@@ -226,11 +226,19 @@ private struct MeetingPage: View {
     @State private var preparing = false
     @State private var transferTask: Task<Void, Never>?
     @State private var share: ShareRequest?
+    @State private var editor: ShareRequest?
     @State private var cues: [MeetingCue] = []
 
     private enum Transfer: String, Identifiable {
-        case copy = "Copy", share = "Share"
+        case copy = "Copy", share = "Share", writing = "Open in Writing Tools"
         var id: String { rawValue }
+        var explanation: String {
+            switch self {
+            case .copy: "Other apps can read your clipboard for 10 minutes. Paste it into ChatGPT or Codex."
+            case .share: "The app you choose can keep a copy. Review the transcript before sharing."
+            case .writing: "Releases an editable copy to the system editor. If you use Compose with ChatGPT, your text can be sent to OpenAI. Your ChatGPT account settings apply."
+            }
+        }
     }
 
     var body: some View {
@@ -252,7 +260,12 @@ private struct MeetingPage: View {
                 }
             }
             if KeeperFeatures.selectedMeeting {
-                Section("Take to your desk") {
+                Section("Work with this meeting") {
+                    if UIWritingToolsCoordinator.isWritingToolsAvailable {
+                        Button { transfer = .writing } label: {
+                            Label("Use ChatGPT in Writing Tools…", systemImage: "pencil.and.scribble")
+                        }
+                    }
                     Button { transfer = .copy } label: { Label("Copy meeting prompt and transcript", systemImage: "doc.on.doc") }
                     Button { transfer = .share } label: { Label("Share meeting…", systemImage: "square.and.arrow.up") }
                     if preparing { ProgressView("Checking the transcript") }
@@ -328,13 +341,14 @@ private struct MeetingPage: View {
         }
         .alert(item: $transfer) { choice in
             Alert(title: Text("\(choice.rawValue) this conversation?"),
-                  message: Text("Includes the transcript and a prompt for notes, actions and a follow-up email. " +
-                    (choice == .copy ? "Other apps can read your clipboard for 10 minutes. Paste it into ChatGPT or Codex." :
-                                       "The app you choose can keep a copy. Review the transcript before sharing.")),
+                  message: Text("Includes the transcript and a prompt for notes, actions and a follow-up email. " + choice.explanation),
                   primaryButton: .default(Text(choice.rawValue)) { send(choice) }, secondaryButton: .cancel())
         }
         .sheet(item: $share) { request in
             MeetingShare(request: request) { message = "The conversation changed. Share again from Today." }
+        }
+        .sheet(item: $editor) { request in
+            MeetingEditor(request: request)
         }
         .onDisappear { transferTask?.cancel() }
     }
@@ -398,6 +412,8 @@ private struct MeetingPage: View {
                     message = "Copied on this iPhone for 10 minutes. Paste in ChatGPT or Codex."
                 case .share:
                     share = ShareRequest(checked: checked)
+                case .writing:
+                    editor = ShareRequest(checked: checked)
                 }
             } catch HandoffRefusal.tooLarge {
                 message = "This conversation is too long to share in full. Nothing was sent."
@@ -442,6 +458,49 @@ private struct MeetingCue: Identifiable, Sendable {
 private struct ShareRequest: Identifiable, Sendable {
     let id = UUID()
     let checked: MeetingHandoff
+}
+
+/// An explicit hand-off to iOS. No account access, URL, pasteboard write or automatic submission.
+/// This working copy never writes back to the transcript or to the conversation cache.
+private struct MeetingEditor: View {
+    let request: ShareRequest
+    @Environment(\.dismiss) private var dismiss
+    @State private var draft = ""
+    @State private var opened = false
+    @State private var selection: TextSelection?
+
+    var body: some View {
+        NavigationStack {
+            VStack(alignment: .leading, spacing: 12) {
+                if opened {
+                    Text("Select the text, open Writing Tools, then choose Compose. Ask ChatGPT to follow the prompt above the transcript.")
+                    Text("Sign in under Settings → Apple Intelligence & Siri → ChatGPT to use your plan. Copy any results you want to keep before closing.")
+                        .font(.footnote).foregroundStyle(.secondary)
+                    TextEditor(text: $draft, selection: $selection)
+                        .writingToolsBehavior(.complete)
+                        .accessibilityLabel("Meeting prompt and editable transcript copy")
+                } else {
+                    ContentUnavailableView("Meeting unavailable", systemImage: "lock",
+                        description: Text("Reopen the conversation and check the transcript."))
+                }
+            }
+            .padding()
+            .navigationTitle("Writing Tools")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("Close") { dismiss() } }
+                ToolbarItem(placement: .primaryAction) {
+                    Button("Select all") { selection = TextSelection(range: draft.startIndex..<draft.endIndex) }
+                        .disabled(!opened || draft.isEmpty)
+                }
+            }
+            .onAppear {
+                guard !opened, KeeperMedia.isUnlocked, let text = request.checked.currentText() else { return }
+                draft = text
+                opened = true
+            }
+        }
+    }
 }
 
 /// Supply bytes only when requested. A refusal is an error, never an empty clipboard item.

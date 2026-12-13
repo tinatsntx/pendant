@@ -2,6 +2,8 @@
 
 ## After a meeting
 
+For interactive ChatGPT help inside Keeper on a supported iPhone, connect your account in **Settings → Apple Intelligence & Siri → ChatGPT**. Open a meeting, choose **Use ChatGPT in Writing Tools**, and confirm the editable copy. Select the text, then choose **Writing Tools → Compose** and ask it to follow the meeting prompt. This uses Apple's ChatGPT extension. Keeper never handles your login or submits a prompt for you. Copy the result before closing the temporary editor.
+
 Open **Today** and pull down to sync if the latest recording hasn't arrived. While Keeper is open and idle, it transcribes eligible local audio ending in the past four hours, newest first. Older audio and the full daily notes still run on charge. Leave the app open while speech recognition works. An initial speech permission or a missing language model may need attention in Recordings.
 
 **Recent conversations** shows today and yesterday, even before there is a daily summary. Open a conversation to review highlights, check possible decisions and follow-ups against the recording, or make an editable reminder in Keeper. Tap a time to listen. Ask uses excerpts from just this conversation with Apple Intelligence when available. Without it, you can still see matching passages.
