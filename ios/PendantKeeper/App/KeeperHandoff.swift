@@ -58,29 +58,43 @@ enum KeeperTranscripts {
     }
 }
 
-/// What each saved transcript says about its source, for the outbound gate's Private check: its ID and
-/// source revision, which `main`'s record already holds, checked against each other
-/// (`TranscriptSource.checked`), and the span of its own times. Nothing else is saved for it. A transcript that cannot be read is left out, and the check judges it by
-/// its ID alone, failing closed. Hand-offs and Shortcuts never use this: they judge the snapshot read
-/// with their text (`KeeperTranscriptReader`).
+/// Existing recordings stay available to local features. Off the phone, a revision alone is
+/// insufficient: the saved end must agree with the recording used for recognition (#32).
 struct KeeperTranscriptSources: TranscriptSourceReader {
+    enum Use: Sendable { case onDevice, export }
+    let use: Use
+
     func sources(of recordingIDs: Set<String>) async -> [String: TranscriptSource] {
-        guard let store = try? KeeperTranscripts.existingStore() else { return [:] }
+        let store = try? KeeperTranscripts.existingStore()
         var result: [String: TranscriptSource] = [:]
         for id in recordingIDs {
-            guard let snapshot = try? await store.snapshot(for: id) else { continue }
-            if let source = Self.source(of: snapshot, id: id) { result[id] = source }
+            guard let snapshot = try? await store?.snapshot(for: id) else {
+                // An absent source ordinarily falls back to the ID alone. That cannot authorize export.
+                if use == .export, var missing = TranscriptSource.unknown(id) {
+                    missing.untrusted = true
+                    result[id] = missing
+                }
+                continue
+            }
+            switch use {
+            case .export:
+                result[id] = Self.source(of: snapshot, id: id)
+            case .onDevice:
+                let transcript = snapshot.transcript
+                result[id] = TranscriptSource.checked(recordingID: id, audio: nil,
+                    revision: transcript.sourceRevision?.revision, span: transcript.coveredSpan,
+                    version: snapshot.version, untrusted: transcript.recordingID != id)
+            }
         }
         return result
     }
 
-    /// A snapshot's source, with its version, for the recording `id` it was read under. A contradictory
-    /// revision, or a saved transcript that names another recording, is untrusted and never leaves.
+    /// Hand-offs and Shortcuts judge the same snapshot they quote, without another lookup.
     static func source(of snapshot: TranscriptSnapshot, id: String) -> TranscriptSource? {
         let transcript = snapshot.transcript
         return TranscriptSource.checked(recordingID: id, audio: nil,
                                         revision: transcript.sourceRevision?.revision, span: transcript.coveredSpan,
-                                        version: snapshot.version, untrusted: transcript.recordingID != id)
+                                        version: snapshot.version, untrusted: !transcript.hasVerifiedCoverage(for: id))
     }
 }
 

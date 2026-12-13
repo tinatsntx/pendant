@@ -20,6 +20,8 @@ final class KeeperPrivacy: Sendable {
     let library: AssistantLibrary
     /// The owner's Private marks, read from Assistant Library on every check (§4.3).
     let marks: StoredPrivacyMarks
+    /// Same marks, holds, clock and epoch. Only the evidence required for a transcript differs.
+    let exportMarks: StoredPrivacyMarks
     /// Private marks tapped but not yet written. Every privacy check counts them (§4.3).
     let pendingMarks: PendingPrivateMarks
     /// Each archive page's wall-clock span from the newest accepted scan, current only until the archive
@@ -41,8 +43,10 @@ final class KeeperPrivacy: Sendable {
         // Stale the moment the archive commits a page, before any screen hears of it.
         let archive = ArchivePageIndex(archiveGeneration: { KeeperArchive.privacyGeneration }, epoch: .shared)
         archiveIndex = archive
-        marks = StoredPrivacyMarks(library: library, transcripts: KeeperTranscriptSources(), archive: archive, pending: pending,
-                                   epoch: .shared)
+        marks = StoredPrivacyMarks(library: library, transcripts: KeeperTranscriptSources(use: .onDevice),
+                                   archive: archive, pending: pending, epoch: .shared)
+        exportMarks = StoredPrivacyMarks(library: library, transcripts: KeeperTranscriptSources(use: .export),
+                                         archive: archive, pending: pending, epoch: .shared)
     }
 
     /// Builds hand-off and Shortcuts text through the shared source check, bound to the settings
@@ -50,7 +54,7 @@ final class KeeperPrivacy: Sendable {
     var composer: HandoffComposer {
         // The revision also moves when a Private mark is tapped, before its write lands, so text
         // composed before the tap is stale at once.
-        HandoffComposer(keeperMarks: marks, versions: KeeperTranscriptVersions())
+        HandoffComposer(keeperMarks: exportMarks, versions: KeeperTranscriptVersions())
     }
 }
 
@@ -97,7 +101,7 @@ final class AIServices: Sendable {
         // with (`StoredPrivacyMarks.settingsRevision`). With transcript export off, every recording
         // counts as Private for requests leaving the iPhone, as before phase 2b
         // (`KeeperFeatures.outboundGate`).
-        gate = KeeperFeatures.outboundGate(marks: privacy.marks, policies: { library.loadFeatureSettings().policies })
+        gate = KeeperFeatures.outboundGate(marks: privacy.exportMarks, policies: { library.loadFeatureSettings().policies })
         #if KEEPER_AI_NETWORK
         environment = TransportEnvironment(
             credentials: self.credentials, ledger: ledger, activity: activity, gate: gate,
