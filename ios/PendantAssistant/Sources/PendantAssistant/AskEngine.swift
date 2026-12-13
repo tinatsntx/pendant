@@ -592,16 +592,24 @@ public struct AskEngine: Sendable {
         let zone = await retriever.index.timeZone()
 
         let recent = Array(earlier.suffix(Self.historyTurns))
-        var allowedAnswers: [String: AskAnswer] = [:]
-        var earlierSpans: [String: [DateInterval]] = [:]
+        var candidates: [(turnID: String, answer: AskAnswer, spans: [DateInterval])] = []
         for earlierTurn in recent {
             guard let answer = earlierTurn.answer, answer.kind == .model,
                   !answer.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { continue }
             let usesHistory = answer.sources.contains(where: ImportedHistorySource.claimsNamespace)
             // If retrieval skipped history, keep its original reason even if the store has reopened.
-            guard !usesHistory || revision != nil, let spans = await allowedAnswerSpans(answer) else { continue }
-            allowedAnswers[earlierTurn.id] = answer
-            if usesHistory { earlierSpans[earlierTurn.id] = spans }
+            guard !usesHistory || revision != nil, let spans = await allowedHistorySpans(answer) else { continue }
+            candidates.append((earlierTurn.id, answer, spans))
+        }
+
+        // A later entry read can take long enough for an earlier recording to become Private.
+        // Finish all entry reads before checking any answer's recordings, including mixed answers.
+        var allowedAnswers: [String: AskAnswer] = [:]
+        var earlierSpans: [String: [DateInterval]] = [:]
+        for (id, answer, spans) in candidates {
+            guard await recordingsAllowed(answer) else { continue }
+            allowedAnswers[id] = answer
+            if !spans.isEmpty { earlierSpans[id] = spans }
         }
 
         // Recheck all imported spans together after the last entry read. A re-import invalidates them all.
@@ -730,22 +738,25 @@ public struct AskEngine: Sendable {
     /// each segment it was given must still be stored as read, and touch no Private day then or now. The recordings
     /// behind it are judged exactly as before.
     func answerMaySend(_ answer: AskAnswer) async -> Bool {
-        await allowedAnswerSpans(answer) != nil
+        guard await allowedHistorySpans(answer) != nil else { return false }
+        return await recordingsAllowed(answer)
     }
 
     /// Nil excludes the whole answer. A recording-only answer has no imported spans to recheck.
-    func allowedAnswerSpans(_ answer: AskAnswer) async -> [DateInterval]? {
+    private func allowedHistorySpans(_ answer: AskAnswer) async -> [DateInterval]? {
         guard !answer.sources.isEmpty,
               answer.sources.allSatisfy({ !(answer.provenance[$0] ?? []).isEmpty }) else { return nil }
         let imported = answer.sources.filter(ImportedHistorySource.claimsNamespace)
-        let recordings = answer.sources.subtracting(imported)
-        var spans: [DateInterval] = []
-        if !imported.isEmpty {
-            guard let history = importedRetriever,
-                  let checked = await history.allowedReadingSpans(imported, provenance: answer.provenance) else { return nil }
-            spans = checked
-            guard !recordings.isEmpty else { return spans }
-        }
+        guard !imported.isEmpty else { return [] }
+        guard let history = importedRetriever,
+              let spans = await history.allowedReadingSpans(imported, provenance: answer.provenance),
+              !spans.isEmpty else { return nil }
+        return spans
+    }
+
+    private func recordingsAllowed(_ answer: AskAnswer) async -> Bool {
+        let recordings = answer.sources.filter { !ImportedHistorySource.claimsNamespace($0) }
+        guard !recordings.isEmpty else { return true }
         // One check per reading depth: the first reading of every source, then the second of those with two,
         // and so on, so every reading is judged.
         let depth = recordings.map { answer.provenance[$0]?.count ?? 0 }.max() ?? 0
@@ -758,11 +769,10 @@ public struct AskEngine: Sendable {
                 if let source = readings[index].snapshot(of: id) { snapshots[id] = source }
             }
             let item = [SourcedItem(sources: ids, value: answer.id)]
-            guard !(await SourceCheck.filter(item, marks: marks, snapshots: snapshots)).allowed.isEmpty else { return nil }
+            guard !(await SourceCheck.filter(item, marks: marks, snapshots: snapshots)).allowed.isEmpty else { return false }
         }
         let item = [SourcedItem(sources: recordings, value: answer.id)]
-        guard !(await SourceCheck.filter(item, marks: marks)).allowed.isEmpty else { return nil }
-        return spans
+        return !(await SourceCheck.filter(item, marks: marks)).allowed.isEmpty
     }
 
     // MARK: Imported history (phase 6a-4)
