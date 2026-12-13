@@ -2,6 +2,26 @@ import Foundation
 @testable import PendantAssistant
 import Testing
 
+@Test func aFailedCommitmentResponseCannotRevealAnUncitedClaim() async throws {
+    let world = AskWorld()
+    world.index.add(askID(10), day: world.today, ["I will send the report tomorrow."])
+    let engine = try world.engine(apple: [.text("You promised to pay for lunch."), .fail(.server(status: 500))])
+    let (_, turn) = await collect(engine.ask(AskPrompts.starters[0]))
+    let answer = try #require(turn?.answer)
+    guard case .failed = answer.state else { Issue.record("Expected failure"); return }
+    #expect(answer.text.isEmpty)
+}
+
+@Test func aSpecificCommitmentKeepsItsTopic() async throws {
+    let world = AskWorld()
+    world.index.add(askID(20), day: world.today, Array(repeating: "We will call Sam tomorrow.", count: 12))
+    world.index.add(askID(10), day: "2026-11-28", ["I promised to send the budget."])
+    let engine = try world.engine(apple: [.text("Review it."), .finish])
+    _ = await collect(engine.ask("What did I promise about the budget?"))
+    let request = try #require(world.probes.apple.requests.first)
+    #expect(sentText(request).contains("send the budget"))
+}
+
 @Test func tvModeUsesTheTimeOfSpeechAndExpiresWithoutAStop() throws {
     var state = PlaybackTimes()
     let time = todoDate()
@@ -34,6 +54,11 @@ import Testing
     "We all need to find where we belong",
     "Some pass and they must be mistaken",
     "I know need to talk",
+    "The storm will pass by tomorrow",
+    "I will never forget you",
+    "They must be lying",
+    "We need to know who we really are",
+    "I will send the",
     "Next stop, Central. Doors will open to the left",
     "Previously on The Lighthouse, I will deliver the parcel",
     "We need to"
@@ -45,7 +70,8 @@ func speechWithoutAnActionDoesNotMakeAReminder(_ line: String) {
 }
 
 @Test(arguments: ["I will send the signed estimate by Friday", "We must call the bank",
-                  "I need to talk to Jules about the contract", "I'll cancel Netflix tomorrow"])
+                  "I need to talk to Jules about the contract", "I'll cancel Netflix tomorrow",
+                  "I will be sending the report tomorrow", "I must be at the clinic by 9"])
 func concreteActionsRemainAvailable(_ line: String) {
     #expect(TodoExtraction.extractive(sentence: line, passage: todoPassage(0, line), timeZone: todoZone) != nil)
 }

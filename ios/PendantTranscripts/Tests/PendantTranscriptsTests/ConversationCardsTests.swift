@@ -323,6 +323,19 @@ func replyProvider(_ reply: String = scriptedReply, locality: Locality = .onDevi
                                   cardsDate(cardsDay1, "11:00:00")])
 }
 
+@Test func playbackLabelsSurviveTheConversationCache() async throws {
+    let world = try makeCardsWorld()
+    defer { try? FileManager.default.removeItem(at: world.root) }
+    try await seedCardsLibrary(world.store)
+    let response = #"{"title":"The lighthouse","summary":"A scripted episode.","playback":true,"topics":[]}"#
+    let writer = ConversationWriter(provider: replyProvider(response))
+    #expect(ConversationWriter.promptVersion != "conversation-cards-1")
+    #expect(try await world.generator(writer: writer).run(until: .distantFuture) == .finished)
+    let card = try await world.reader().cards(for: cardsDay1).cards[0]
+    guard case .ready(let notes, _) = card.state else { Issue.record("missing notes"); return }
+    #expect(notes.title == "Likely playback · The lighthouse")
+}
+
 @Test func theOnDeviceModelWritesTheNotesThroughTheProvider() async throws {
     let world = try makeCardsWorld()
     defer { try? FileManager.default.removeItem(at: world.root) }
