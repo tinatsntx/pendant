@@ -54,7 +54,6 @@ struct RecentConversations: View {
     @State private var rows: [RecentConversation] = []
     @State private var written: RecentConversation?
     @State private var loaded: MeetingRead?
-    @State private var status: String?
     @State private var unavailable = false
     @State private var retry = 0
     @State private var dayChange = 0
@@ -94,13 +93,16 @@ struct RecentConversations: View {
         } header: {
             Text("Recent conversations")
         } footer: {
-            if let status {
-                Text(status)
-            } else if !idle && key.active {
+            if !idle && key.active {
                 Text("Recent audio will be checked when Keeper is idle.")
+            } else if let status = automation.recentStatus {
+                Text(status)
             }
-            if unavailable || status != nil {
-                Button("Check again") { retry &+= 1 }
+            if unavailable || (idle && automation.recentStatus != nil) {
+                Button("Check again") {
+                    retry &+= 1
+                    automation.retryRecent()
+                }
             }
         }
         .onReceive(NotificationCenter.default.publisher(for: .NSCalendarDayChanged)) { _ in dayChange &+= 1 }
@@ -127,17 +129,6 @@ struct RecentConversations: View {
                     written = nil
                     unavailable = true
                 }
-            }
-        }
-        .task(id: MeetingRead(active: idle, revision: key.revision, refresh: key.refresh)) {
-            status = nil
-            guard idle else { return }
-            status = "Checking recent audio and transcribing on this iPhone…"
-            do {
-                let message = try await automation.catchUpRecent()
-                if !Task.isCancelled { status = message }
-            } catch {
-                if !Task.isCancelled { status = "Recent audio couldn’t finish. Check Recordings or try again." }
             }
         }
         .task(id: idle && loaded == key ? latest?.fingerprint : nil) {
@@ -296,6 +287,15 @@ private struct MeetingPage: View {
                     Text("Review the wording and due date before saving. A saved reminder is your own separate copy in Keeper.")
                 }
             }
+            if let notes = (summary ?? item).notes {
+                Section {
+                    DisclosureGroup("Follow-up draft") {
+                        Text(verbatim: MeetingCue.draft(notes: notes, cues: cues))
+                    }
+                } footer: {
+                    Text("Check the quoted details before using this draft. Nothing is sent automatically.")
+                }
+            }
             Section {
                 DisclosureGroup("Transcript (\(item.passages.count) passages)", isExpanded: $transcriptOpen) {
                     ForEach(item.passages.indices, id: \.self) { index in
@@ -413,6 +413,15 @@ private struct MeetingCue: Identifiable, Sendable {
     let text: String
     let action: Bool
     var id: String { text }
+
+    static func draft(notes: ConversationNotes, cues: [MeetingCue]) -> String {
+        var blocks = ["Hi everyone,\n\nThanks for the conversation. Here’s what I took away.", notes.summary]
+        if !cues.isEmpty {
+            blocks.append("A few points to confirm\n" + cues.prefix(8).map { "• " + $0.text }.joined(separator: "\n"))
+        }
+        blocks.append("Please send any corrections and confirm who will take each next step and by when.")
+        return blocks.joined(separator: "\n\n")
+    }
 
     static func find(in meeting: RecentConversation) async -> [MeetingCue] {
         var found: [MeetingCue] = []

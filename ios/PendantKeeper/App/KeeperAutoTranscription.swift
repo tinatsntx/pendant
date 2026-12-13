@@ -138,27 +138,20 @@ final class KeeperAutoTranscription {
         try requestCharging(chargingStart.earliest())
     }
 
-    /// Only while Today is visible. Leave older work to the ordinary charging pass.
+    /// Only while the app is active. Leave older work to the ordinary charging pass.
     func runRecent() async throws -> String? {
-        guard !running else { return "Already processing recordings…" }
+        // A sync or a scene transition may have just cancelled the previous foreground pass.
+        while running { try await Task.sleep(for: .milliseconds(250)) }
+        try Task.checkCancellation()
         running = true
         defer { running = false }
-        let snapshot = try await refresh()
-        let inputs = snapshot.recordings.map(Self.input)
         let since = Date().addingTimeInterval(-4 * 3600)
-        let pending = try await queue.pending(in: inputs)
-        guard pending.contains(where: { $0.source.start.addingTimeInterval($0.source.duration) >= since }) else {
-            return nil
-        }
-        let byID = Dictionary(uniqueKeysWithValues: snapshot.recordings.map { ($0.id, $0) })
-        let index = media.index
-        try await queue.run(inputs, deadline: Date().addingTimeInterval(8 * 60), recentSince: since) { id in
-            try Task.checkCancellation()
-            guard let recording = byID[id], !recording.inICloudDrive else { throw CocoaError(.fileReadNoSuchFile) }
-            return try await Self.background { try index.exportLocalWAV(recording) }
-        }
+        let began = Date()
+        try await process(deadline: began.addingTimeInterval(8 * 60), expiration: nil, recentSince: since)
+        try Task.checkCancellation()
         if try await needsCharging() { try requestChargingRun() }
         let status = try await store.autoTranscriptionStatus()
+        guard let run = status.lastRun, run >= began else { return nil }
         if let reason = status.engineUnavailableReason { return reason }
         if status.lastFailure != nil { return "Some audio needs attention. Open Recordings to retry transcription." }
         return nil
@@ -177,22 +170,23 @@ final class KeeperAutoTranscription {
         }, needsCharging: { try await needsCharging() }, request: { try requestChargingRun() })
     }
 
-    private func process(deadline: Date, expiration: ChargingExpiration) async throws {
+    private func process(deadline: Date, expiration: ChargingExpiration, recentSince: Date? = nil) async throws {
         let snapshot = try await refresh()
         // All later input is a local file read. Neither recognition nor summaries
         // enter the archive or an NSFileCoordinator accessor.
-        expiration.finishedReadingArchive()
+        expiration?.finishedReadingArchive()
         let recordings = snapshot.recordings.map(Self.input)
         let byID = Dictionary(uniqueKeysWithValues: snapshot.recordings.map { ($0.id, $0) })
         let index = media.index
         let summarizer = DailySummarizer()
         // Finish notes left by an interrupted run before potentially slow recognition.
-        try await summarizer.regenerateChangedDays(in: store)
-        try await queue.run(recordings, deadline: deadline) { id in
+        if recentSince == nil { try await summarizer.regenerateChangedDays(in: store) }
+        try await queue.run(recordings, deadline: deadline, recentSince: recentSince) { id in
+            try Task.checkCancellation()
             guard let recording = byID[id], !recording.inICloudDrive else { throw CocoaError(.fileReadNoSuchFile) }
             return try await Self.background { try index.exportLocalWAV(recording) }
         }
-        try await summarizer.regenerateChangedDays(in: store)
+        if recentSince == nil { try await summarizer.regenerateChangedDays(in: store) }
     }
 
     /// This run's own scan, as on `main` (`KeeperTranscriptionScan.scan`), shown in the lists as on `main`

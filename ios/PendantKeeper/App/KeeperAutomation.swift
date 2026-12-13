@@ -61,9 +61,20 @@ final class KeeperAutomation {
         if let archive { schedule(in: archive) }
     }
 
-    func catchUpRecent() async throws -> String? {
-        guard let auto else { throw KeeperArchiveError.notIndexed }
-        return try await auto.runRecent()
+    private(set) var recentStatus: String?
+    private(set) var recentRetry = 0
+
+    func retryRecent() { recentRetry &+= 1 }
+
+    func catchUpRecent() async {
+        guard let auto else { return }
+        recentStatus = "Checking recent audio and transcribing on this iPhone…"
+        do {
+            let message = try await auto.runRecent()
+            if !Task.isCancelled { recentStatus = message }
+        } catch {
+            if !Task.isCancelled { recentStatus = "Recent audio couldn’t finish. Check Recordings or try again." }
+        }
     }
 
     /// The media for the shared archive, waiting for the archive open that launch started, as a
