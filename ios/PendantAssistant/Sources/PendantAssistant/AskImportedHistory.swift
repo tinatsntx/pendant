@@ -343,7 +343,9 @@ public struct ImportedHistoryRetriever: Sendable {
         do {
             (candidates, capped) = try await hits(for: plan, in: interval)
             if !personWords.isEmpty {
-                let mentions = try await read(personWords.joined(separator: " "), in: interval, limit: Self.mentionLimit)
+                // A nearby name can cross midnight. Scope mentions by date only when they are the results.
+                let mentionInterval = plan.all.isEmpty ? interval : nil
+                let mentions = try await read(personWords.joined(separator: " "), in: mentionInterval, limit: Self.mentionLimit)
                 if mentions.count >= Self.mentionLimit { capped = true }
                 candidates = plan.all.isEmpty ? mentions : Self.near(candidates, mentions: mentions, person: personWords)
             }
