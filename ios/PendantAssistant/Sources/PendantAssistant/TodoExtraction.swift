@@ -367,13 +367,27 @@ public enum TodoExtraction {
         guard !quoted.isEmpty, quoted.count <= maximumQuote, AskCitations.hasContentWord(quoted, in: checkedText),
               AskCitations.contains(checkedText, quote: quoted) else { return nil }
         let clause = said ?? sentence(of: quoted, in: checkedText)
-        guard MeetingSignal.hasActionDetail(clause), MeetingSignal.hasActionDetail(line) else { return nil }
+        guard MeetingSignal.hasActionDetail(clause) else { return nil }
+        let label: String
+        if MeetingSignal.hasActionDetail(line) {
+            label = line
+        } else {
+            // The model can cut its quote mid-action. Use only a short, complete source
+            // sentence that extends that exact prefix. Never fill gaps in the recording.
+            let prefix = QueryTerms.words(quoted)
+            let full = QueryTerms.words(clause)
+            guard said == nil, clause.count <= maximumText, prefix.count >= 3,
+                  full.count > prefix.count, full.starts(with: prefix),
+                  QueryTerms.words(line).suffix(prefix.count).elementsEqual(prefix),
+                  !MeetingSignal.hasActionDetail(quoted) else { return nil }
+            label = clause
+        }
         let action = instruction(in: clause)
         var due = TodoDueDates.resolve(action, spokenAt: passage.date, timeZone: timeZone)
         if due == nil, action != clause {
             due = TodoDueDates.resolve(clause, spokenAt: passage.date, timeZone: timeZone)
         }
-        return TodoCandidate(text: line, due: due, sources: [passage.source(quote: quoted)])
+        return TodoCandidate(text: label, due: due, sources: [passage.source(quote: quoted)])
     }
 
     /// The extractive engine's sentence as a to-do: the sentence, cut at a word to `maximumText` characters,
