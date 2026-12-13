@@ -96,6 +96,33 @@ func seedCardsLibrary(_ store: TranscriptStore) async throws {
     ]))
 }
 
+@Test func recentConversationsAppearBeforeDailyNotesAndDropPrivateWords() async throws {
+    let world = try makeCardsWorld()
+    defer { try? FileManager.default.removeItem(at: world.root) }
+    try await seedCardsLibrary(world.store)
+    let marks = TestMarks()
+    let reader = world.reader(marks: marks)
+    let rows = try await reader.recent(on: cardsDay1)
+    #expect(rows.map { $0.passages.first?.recordingID } == [cardsID(30), cardsID(20), cardsID(10)])
+    #expect(rows.allSatisfy { $0.notes != nil && !$0.modelWritten })
+    let item = try #require(rows.last)
+    #expect(item.matches("What was the budget?") == [1])
+    let local = ConversationWriter(provider: replyProvider("Two more volunteers [2]."))
+    #expect(try await reader.answer("What was the budget?", about: item, with: local) == "Two more volunteers [2].")
+    let cloud = ConversationWriter(provider: replyProvider(locality: .cloud))
+    #expect(try await reader.answer("Budget?", about: item, with: cloud) == nil)
+    #expect(try await world.store.daysWithSummaries().isEmpty)
+    marks.mark(cardsID(20))
+    let marked = try await reader.recent(on: cardsDay1)
+    #expect(marked.count == 3)
+    #expect(marked.filter { $0.notes == nil && $0.passages.isEmpty }.count == 1)
+    #expect(!marked.flatMap(\.passages).contains { $0.recordingID == cardsID(20) })
+    marks.mark(cardsID(10))
+    await #expect(throws: ConversationCacheError.privacyChanged) {
+        try await reader.answer("Budget?", about: item, with: local)
+    }
+}
+
 /// Every file under `folder` with a digest of its bytes.
 func fileDigests(_ folder: URL) -> [String: String] {
     var result: [String: String] = [:]

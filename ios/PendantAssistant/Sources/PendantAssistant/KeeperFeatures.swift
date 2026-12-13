@@ -2,13 +2,16 @@ import PendantModels
 
 /// Features this build of Keeper turns on or off (docs/keeper-ai-design.md §11).
 public enum KeeperFeatures {
-    /// Whether transcript or note text may leave Keeper by another app: the ChatGPT, Gemini and Claude
+    /// Only the verified conversation the owner confirms in Today. No automatic or provider access.
+    public static let selectedMeeting = true
+
+    /// General transcript and note export to another app: the ChatGPT, Gemini and Claude
     /// hand-offs, Share and Copy from the hand-off sheet, the "Get Keeper transcripts" Shortcuts action,
     /// and requests with transcript sources through the outbound gate.
     ///
     /// Off in this release: the export privacy design is still under review, so Keeper ships the
-    /// Private marks, transcripts, search, AI notes and on-device Ask without any way for transcript text
-    /// to leave. The export code stays in the tree for a later release to turn back on. With it off,
+    /// Private marks, transcripts, search, AI notes and on-device Ask without general hand-offs.
+    /// The single confirmed meeting above has a separate permission. With general export off,
     /// every way out fails closed twice: no screen or Shortcuts action offers it, and each release
     /// entry point refuses (`HandoffComposer.release`, `isReleasable` and `isCurrent`,
     /// `ShortcutHandlers.prepareTranscripts`, `release` and `checkCurrent`, and the app's

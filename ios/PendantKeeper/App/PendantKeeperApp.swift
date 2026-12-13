@@ -48,6 +48,12 @@ private struct KeeperRootView: View {
                     .badge(tab == .reminders ? reminders.badge : 0)
             }
         }
+        // Keep working while the owner opens a conversation or switches tabs. Sync takes precedence.
+        .task(id: RecentWork(active: canTranscribe, archive: automation.media?.refreshID,
+                             retry: automation.recentRetry)) {
+            guard canTranscribe else { return }
+            await automation.catchUpRecent()
+        }
         // The Reminders badge, read in the foreground once the library is open (never while the archive opens at
         // launch), after a to-do changes here or in a charging run, and as soon as a Private mark is asked for.
         // While the last badge read's marks couldn't judge, also when the archive opens or changes (S2).
@@ -101,6 +107,17 @@ private struct KeeperRootView: View {
                 engine.automation?.setReminderForeground(false)
             }
         }
+    }
+
+    private var canTranscribe: Bool {
+        scenePhase == .active && automation.media?.transcripts != nil && KeeperMedia.isUnlocked &&
+            engine.linkReadsAllowed && !engine.archiveOpening && !engine.exporting && !engine.diskFull && !engine.recoveryNeeded
+    }
+
+    private struct RecentWork: Equatable {
+        let active: Bool
+        let archive: Int?
+        let retry: Int
     }
 
     private struct RecapCatchUp: Hashable {

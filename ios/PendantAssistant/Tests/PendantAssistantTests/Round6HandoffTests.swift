@@ -81,6 +81,35 @@ private final class ScriptedReader: TranscriptReading, @unchecked Sendable {
 
     // MARK: Codex blocker 1: a transcript saved after the version check is refused.
 
+    @Test func meetingHandoffOnlyReleasesTheExactVerifiedSelectionWhileCurrent() async throws {
+        let (composer, epoch, _, support) = setUp()
+        defer { try? FileManager.default.removeItem(at: support) }
+        let selected = passage("Synthetic meeting.", source: source(10, 12, version: "v1"))
+        var other = passage("Other meeting.", source: selected.source!)
+        other.offset += 60
+        let lines = [MeetingHandoff.Line(id: selected.recordingID, offset: selected.offset,
+                                         date: selected.date, text: selected.text)]
+        let ready = try await MeetingHandoff.prepare(lines: lines, day: [other, selected],
+                                                     readAt: epoch.value, composer: composer)
+        let text = try #require(ready.currentText())
+        #expect(text.contains("Synthetic meeting."))
+        #expect(text.contains("follow-up email"))
+        #expect(!text.contains("Other meeting."))
+        epoch.advance()
+        #expect(ready.currentText() == nil)
+        var unverified = selected
+        unverified.source?.untrusted = true
+        var unknown = selected
+        unknown.source?.endKnown = false
+        var edited = selected
+        edited.text = "Changed"
+        for day in [[unverified], [unknown], [edited], [selected, selected], [other]] {
+            await #expect(throws: HandoffRefusal.stale) {
+                try await MeetingHandoff.prepare(lines: lines, day: day, readAt: epoch.value, composer: composer)
+            }
+        }
+    }
+
     @Test func aTranscriptSavedAfterTheVersionCheckIsRefused() async throws {
         let (composer, epoch, versions, support) = setUp()
         defer { try? FileManager.default.removeItem(at: support) }

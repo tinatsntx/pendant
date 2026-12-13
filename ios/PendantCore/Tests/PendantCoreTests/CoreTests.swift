@@ -732,6 +732,8 @@ final class FormatAndSafetyTests: XCTestCase {
             // The charging run also writes the conversation cards (Phase 2a), from this file only. PendantConversations
             // holds no network code (PendantTranscripts' offline source test) and no path to raw pages.
             if keeperFile == "KeeperAutomation.swift" { permitted += ["BackgroundTasks", "UserNotifications", "PendantConversations"] }
+            // Today's live reader uses the same on-device segmentation and writer as charging.
+            if keeperFile == "RecentConversations.swift" { permitted.append("PendantConversations") }
             if keeperFile == "StorageFreeingDecoder.swift" { permitted += ["AudioToolbox", "AVFoundation"] }
             // The fast archive export and usage check use POSIX file I/O (open/read/write/readdir/lstat) in this one file only.
             // Darwin and Glibc also expose BSD sockets and resolver calls, so none may appear here.

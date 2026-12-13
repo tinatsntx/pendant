@@ -40,6 +40,27 @@ final class HandoffSourceGuardTests: XCTestCase {
 
     /// Every Shortcuts action needs the iPhone itself unlocked. `.requiresAuthentication` would also
     /// accept an unlocked paired device, and `.alwaysAllowed` would run from the lock screen.
+    func testOnlyConfirmedMeetingsReachTheNewClipboardAndShareProvider() throws {
+        let page = try source("RecentConversations.swift")
+        XCTAssertTrue(page.contains("if KeeperFeatures.selectedMeeting {"))
+        XCTAssertTrue(page.contains("primaryButton: .default(Text(choice.rawValue)) { send(choice) }"))
+        XCTAssertTrue(page.contains("keeperMarks: privacy.exportMarks, versions: KeeperTranscriptVersions()"))
+        XCTAssertTrue(page.contains("exportEnabled: KeeperFeatures.selectedMeeting"))
+        XCTAssertTrue(page.contains("let checked = try await MeetingHandoff.prepare("))
+        XCTAssertTrue(page.contains("guard !Task.isCancelled, UIApplication.shared.applicationState == .active, KeeperMedia.isUnlocked,"))
+        XCTAssertEqual(occurrences(of: "checked.currentText()", in: page), 3)
+        XCTAssertTrue(page.contains("if #available(iOS 18.2, *), UIWritingToolsCoordinator.isWritingToolsAvailable"))
+        XCTAssertTrue(page.contains("if #available(iOS 18.2, *) { MeetingEditor(request: request) }"))
+        XCTAssertTrue(page.contains("guard !opened, KeeperMedia.isUnlocked, let text = request.checked.currentText() else { return }"))
+        XCTAssertTrue(page.contains(".writingToolsBehavior(.complete)"))
+        XCTAssertEqual(occurrences(of: "UIPasteboard.general.setItems", in: page), 1)
+        XCTAssertTrue(page.contains(".localOnly: true, .expirationDate:"))
+        XCTAssertTrue(page.contains("finish(nil, HandoffRefusal.stale)"))
+        XCTAssertTrue(page.contains("excludedActivityTypes = [.copyToPasteboard]"))
+        XCTAssertFalse(page.contains("assumeIsolated"))
+        XCTAssertFalse(page.contains("exportEnabled: true"))
+    }
+
     func testEveryIntentRequiresLocalDeviceAuthentication() throws {
         let shortcuts = try source("KeeperShortcuts.swift")
         let intents = occurrences(of: ": AppIntent {", in: shortcuts)

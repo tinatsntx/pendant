@@ -31,6 +31,45 @@ private func recording(_ id: String, _ time: Double, _ duration: Double = 1,
 
 private let wave: @Sendable (String) async throws -> URL = { _ in URL(fileURLWithPath: "/synthetic.wav") }
 
+@Test func foregroundUsesNewestEligibleAudioFirstWithoutMovingTheChargingQueue() async throws {
+    let root = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let store = try TranscriptStore(directory: root)
+    let speech = QueueSpeech()
+    let queue = AutoTranscriptionQueue(store: store, transcriber: speech, minimumDuration: { 3.0 }) { nil }
+    let audio = [recording("old", 1, 10), recording("middle", 95, 10), recording("latest", 200, 12),
+                 recording("tiny", 208, 1),
+                 TranscriptionRecording(id: "cloud", start: .now, duration: 15, revision: "1", inICloudDrive: true)]
+    for _ in 0..<2 {
+        try await queue.run(audio, deadline: .now + 30, recentSince: Date(timeIntervalSince1970: 100), exportWAV: wave)
+    }
+    #expect(await speech.calls == ["latest", "middle"])
+    let status = try await store.autoTranscriptionStatus()
+    #expect(status.cursor == nil)
+    #expect(status.queuedCount == 1)
+    try await queue.run(audio, deadline: .now + 30, exportWAV: wave)
+    #expect(await speech.calls == ["latest", "middle", "old"])
+}
+
+@Test func interruptedForegroundPassDoesNotSpendAChargingAttempt() async throws {
+    let root = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let store = try TranscriptStore(directory: root)
+    let speech = QueueSpeech()
+    await speech.delay("latest")
+    let queue = AutoTranscriptionQueue(store: store, transcriber: speech) { nil }
+    let work = Task {
+        try await queue.run([recording("latest", 200, 12)], deadline: .now + 30,
+                            recentSince: .distantPast, exportWAV: wave)
+    }
+    for await _ in speech.started.stream { break }
+    work.cancel()
+    await #expect(throws: CancellationError.self) { try await work.value }
+    let status = try await store.autoTranscriptionStatus()
+    #expect(status.attempts?["latest"] == nil)
+    #expect(status.queuedCount == 1)
+}
+
 @Test func cloudOnlyBacklogNeverExportsOrRequestsAChargingWake() async throws {
     let root = try temporaryDirectory()
     defer { try? FileManager.default.removeItem(at: root) }

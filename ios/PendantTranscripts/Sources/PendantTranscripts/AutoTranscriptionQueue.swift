@@ -235,7 +235,9 @@ public actor AutoTranscriptionQueue {
         temporaryRetryAt = servable > 0 && ready == 0 ? Date().addingTimeInterval(Self.temporaryRetryDelay) : nil
     }
 
-    public func run(_ recordings: [TranscriptionRecording], deadline: Date,
+    /// A foreground pass uses the same store, recognition routes and exclusion as charging.
+    /// Limit only the work we start. Counts and subsequent charging requests cover the whole archive.
+    public func run(_ recordings: [TranscriptionRecording], deadline: Date, recentSince: Date? = nil,
                     exportWAV: @escaping @Sendable (String) async throws -> URL) async throws {
         guard !running else { throw TranscriptionWorkError.alreadyRunning }
         running = true
@@ -244,7 +246,7 @@ public actor AutoTranscriptionQueue {
         refreshAfterRun = nil
         do {
             try await withTranscriptionDeadline(deadline) {
-                try await self.process(recordings, exportWAV: exportWAV)
+                try await self.process(recordings, recentSince: recentSince, exportWAV: exportWAV)
             }
         } catch {
             running = false
@@ -268,9 +270,17 @@ public actor AutoTranscriptionQueue {
         }
     }
 
-    private func process(_ recordings: [TranscriptionRecording],
+    private func process(_ recordings: [TranscriptionRecording], recentSince: Date?,
                          exportWAV: @Sendable (String) async throws -> URL) async throws {
         let work = try await pending(in: recordings)
+        let selected: [TranscriptionRecording]
+        if let recentSince {
+            selected = work.filter { $0.source.start.addingTimeInterval($0.source.duration) >= recentSince }
+                .sorted { ($0.source.start, $0.id) > ($1.source.start, $1.id) }
+            guard !selected.isEmpty, !(await store.isWaitingForSpace()) else { return }
+        } else {
+            selected = work
+        }
         var status = try await store.autoTranscriptionStatus()
         status.queuedCount = work.count
         status.lastRun = Date()
@@ -299,7 +309,7 @@ public actor AutoTranscriptionQueue {
             return
         }
 
-        for recording in work {
+        for recording in selected {
             try Task.checkCancellation()
             if let issue = issues[recording.id] {
                 // Not exported and not charged: it stays queued until an engine can serve it.
@@ -310,15 +320,17 @@ public actor AutoTranscriptionQueue {
             let prior = status.attempts?[recording.id]
             let input = recording.source.recognitionInput
             let count = (prior?.revision == input ? prior?.count ?? 0 : 0) + 1
-            status.cursor = .init(start: recording.source.start, id: recording.id)
+            if recentSince == nil { status.cursor = .init(start: recording.source.start, id: recording.id) }
             if status.attempts == nil { status.attempts = [:] }
-            status.attempts?[recording.id] = .init(revision: input, count: count)
-            let lastAttempt = count >= Self.attemptLimit
+            if recentSince == nil { status.attempts?[recording.id] = .init(revision: input, count: count) }
+            let lastAttempt = recentSince == nil && count >= Self.attemptLimit
             if lastAttempt { status.queuedCount -= 1 }
             track()
             // Persist rotation and charge the attempt before any slow call. Expiration
             // or process death can otherwise restart the same recording indefinitely.
-            try await store.saveStatus(status)
+            // An interruption (switching tabs, locking, or another sync) is routine in
+            // the foreground. Keep those attempts out of the charging retry budget.
+            if recentSince == nil { try await store.saveStatus(status) }
             do {
                 // A saved file that is damaged (not UTF-8, not JSON, or naming another recording) reads as
                 // no transcript, so the new transcript replaces it after the store moves it aside. JSON this
