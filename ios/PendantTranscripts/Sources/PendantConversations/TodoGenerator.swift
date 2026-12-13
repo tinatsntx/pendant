@@ -155,7 +155,7 @@ public struct TodoGenerator: Sendable {
         self.privacyEpoch = privacyEpoch ?? (marks as? StoredPrivacyMarks)?.epoch
     }
 
-    public func run(until deadline: Date) async throws -> ConversationRunOutcome {
+    public func run(until deadline: Date, onlyDays: Set<String>? = nil) async throws -> ConversationRunOutcome {
         guard activity.begin() else { return .alreadyRunning }
         defer { activity.end() }
         try Task.checkCancellation()
@@ -169,7 +169,7 @@ public struct TodoGenerator: Sendable {
         // re-transcription moved their last passage to another day, or left it with no words): each is cleared as an
         // empty day, so their undecided suggestions do not stay for good. Before the other days, as clearing one
         // drops the chunks leaning on it, which are then pulled again below.
-        for day in try await leftDays(listed: days) {
+        for day in try await leftDays(listed: days) where onlyDays?.contains(day) ?? true {
             try Task.checkCancellation()
             if now() >= deadline { return .deadlineReached }
             if await isSyncBatchRunning() { return .stoppedForSync }
@@ -179,7 +179,7 @@ public struct TodoGenerator: Sendable {
         // pulling one day can drop a day already pulled in this run (`AssistantStore.dropChunks`, review round 1,
         // C3). Each pass pulls again every day that ended pulled and has lost its record since; a day still open
         // after `maximumDayPasses` is left for the next run, which the outcome asks for.
-        var visit = days.sorted(by: >)
+        var visit = days.filter { onlyDays?.contains($0) ?? true }.sorted(by: >)
         var pulled: Set<String> = []
         var passes = 0
         while !visit.isEmpty {

@@ -54,6 +54,13 @@ struct KeeperTodos: Sendable {
 
     private static let retriesKey = "keeper.todos.retries.v1"
 
+    @MainActor
+    static func recentGenerator(privacy: KeeperPrivacy, store: TranscriptStore, engine: SyncEngine) -> TodoGenerator {
+        TodoGenerator(store: store, todos: AssistantStore(support: privacy.library.support), marks: privacy.marks,
+                      model: model(library: privacy.library),
+                      isSyncBatchRunning: { await MainActor.run { engine.isBusy } })
+    }
+
     /// The charging run's to-do step, after the conversation cards, within the same deadline, never during a sync
     /// batch. When to start and when to ask for another charging run is `TodoChargeRun`'s decision; it asks through
     /// Keeper's one charging request.

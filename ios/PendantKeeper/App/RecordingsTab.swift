@@ -304,6 +304,10 @@ struct KeeperLibraryTab: View {
                 .navigationDestination(for: MeetingRoute.self) { route in
                     MeetingDetail(store: store, route: route, play: openPassage)
                 }
+                .navigationDestination(for: ConversationDayRoute.self) { date in
+                    List { RecentConversations(store: store, refresh: media.refreshID, earlierDay: date.day) }
+                        .navigationTitle("Conversations")
+                }
                 // Ask with recent chats, the Starred list (phase 3b-2), the Limitless history (phase 6a-2) and Recaps
                 // (phase 4b-2).
                 .safeAreaInset(edge: .top, spacing: 0) {

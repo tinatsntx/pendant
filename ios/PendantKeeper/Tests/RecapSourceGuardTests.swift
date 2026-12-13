@@ -85,9 +85,12 @@ final class RecapSourceGuardTests: XCTestCase {
         XCTAssertTrue(write.contains("requestCharging: { try self.requestCharging(nil) })"))
         XCTAssertGreaterThan(offset(of: "KeeperRecapsService.shared.changed(made)", in: write),
                              offset(of: "await KeeperRecaps.chargeStep(", in: write))
-        // One charging identifier: no fourth task and no new request.
-        XCTAssertEqual(occurrences(of: "register(forTaskWithIdentifier:", in: automation), 3)
-        XCTAssertEqual(occurrences(of: "BGProcessingTaskRequest(identifier:", in: automation), 2)
+        // The fourth identifier only handles recent conversations. The charging request stays separate.
+        XCTAssertEqual(occurrences(of: "register(forTaskWithIdentifier:", in: automation), 4)
+        XCTAssertEqual(occurrences(of: "BGProcessingTaskRequest(identifier:", in: automation), 3)
+        XCTAssertEqual(occurrences(of: "BGProcessingTaskRequest(identifier: processingID)", in: automation), 1)
+        XCTAssertEqual(occurrences(of: "BGProcessingTaskRequest(identifier: self.recentID)", in: automation), 1)
+        XCTAssertEqual(occurrences(of: "request.requiresExternalPower = true", in: automation), 2)
         // The recap's request goes through the one gate, which never pushes back a request that may start sooner.
         let submit = section(automation, from: "func submitRecapChargingRequest(earliest: Date) async {", to: "\n    }\n")
         XCTAssertTrue(submit.contains("do { try submitChargingRequest(earliest: earliest) }"))

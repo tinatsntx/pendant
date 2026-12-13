@@ -155,7 +155,7 @@ public struct ConversationGenerator: Sendable {
         self.privacyEpoch = privacyEpoch ?? (marks as? StoredPrivacyMarks)?.epoch
     }
 
-    public func run(until deadline: Date) async throws -> ConversationRunOutcome {
+    public func run(until deadline: Date, onlyDays: Set<String>? = nil) async throws -> ConversationRunOutcome {
         guard activity.begin() else { return .alreadyRunning }
         defer { activity.end() }
         try Task.checkCancellation()
@@ -164,9 +164,10 @@ public struct ConversationGenerator: Sendable {
         try await cache.prepare()
         let writer = await self.writer.prepared()
         let days = Set(try await store.daysWithSummaries()).union(try await store.daysNeedingSummary())
-        try await cache.removeDays(notIn: days)
+        // Only a full run may prune other days.
+        if onlyDays == nil { try await cache.removeDays(notIn: days) }
         var outcome = ConversationRunOutcome.finished
-        for day in days.sorted(by: >) {
+        for day in days.sorted(by: >) where onlyDays?.contains(day) ?? true {
             try Task.checkCancellation()
             if now() >= deadline { return .deadlineReached }
             if await isSyncBatchRunning() { return .stoppedForSync }

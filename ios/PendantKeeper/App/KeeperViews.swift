@@ -273,7 +273,7 @@ private struct ProgressRows: View {
 struct ArchiveTab: View {
     @Environment(SyncEngine.self) private var engine
     @Environment(KeeperAutomation.self) private var automation
-    @AppStorage("keeper.transcription.minimumDurationSeconds") private var minTranscriptionSeconds: Double = 3
+    @AppStorage("keeper.transcription.minimumDurationSeconds") private var minTranscriptionSeconds: Double = 0
 
     private var skippedFileCount: Int {
         engine.summary.unverifiedFiles + engine.summary.conflictFiles +
@@ -366,6 +366,7 @@ struct ArchiveTab: View {
                     }
                     .onChange(of: minTranscriptionSeconds) { _, _ in
                         if let library = engine.library { automation.schedule(in: library) }
+                        automation.retryRecent()
                     }
                     if let problem = automation.problem ?? engine.libraryProblem {
                         Text(problem).font(.footnote)

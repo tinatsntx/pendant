@@ -122,11 +122,12 @@ final class KeeperAutoTranscription {
     }
 
     /// Call after the archive commits a sync. The owner submits its existing charging request.
-    func scheduleIfNeeded() async throws {
+    func scheduleIfNeeded() async throws -> Bool {
         let queue = queue
         try await KeeperTranscriptionScan.schedule(scan: { try await refresh() },
                                                    refreshQueue: { try await queue.refresh($0.recordings.map(Self.input)) },
                                                    needsCharging: { try await needsCharging() }, request: { try requestChargingRun() })
+        return await queue.hasReadySpeech
     }
 
     private func needsCharging() async throws -> Bool {
@@ -138,22 +139,25 @@ final class KeeperAutoTranscription {
         try requestCharging(chargingStart.earliest())
     }
 
-    /// Only while the app is active. Leave older work to the ordinary charging pass.
-    func runRecent() async throws -> String? {
-        // A sync or a scene transition may have just cancelled the previous foreground pass.
-        while running { try await Task.sleep(for: .milliseconds(250)) }
+    /// The live pass and iOS background deliveries share one writer with the charging pass.
+    func runRecent(deadline: Date, expiration: ChargingExpiration?) async throws -> String? {
+        defer { expiration?.finishedReadingArchive() }
+        while running {
+            guard Date() < deadline else { throw TranscriptionWorkError.deadlineReached }
+            try await Task.sleep(for: .milliseconds(250))
+        }
         try Task.checkCancellation()
         running = true
         defer { running = false }
-        let since = Date().addingTimeInterval(-4 * 3600)
         let began = Date()
-        try await process(deadline: began.addingTimeInterval(8 * 60), expiration: nil, recentSince: since)
+        let since = began.addingTimeInterval(-48 * 3600)
+        try await process(deadline: deadline, expiration: expiration, recentSince: since)
         try Task.checkCancellation()
-        if try await needsCharging() { try requestChargingRun() }
+        if try await needsCharging() { try? requestChargingRun() }
         let status = try await store.autoTranscriptionStatus()
         guard let run = status.lastRun, run >= began else { return nil }
         if let reason = status.engineUnavailableReason { return reason }
-        if status.lastFailure != nil { return "Some audio needs attention. Open Recordings to retry transcription." }
+        if status.lastFailure != nil { return "Some clips couldn’t be read. Other recordings will keep processing." }
         return nil
     }
 
@@ -181,7 +185,7 @@ final class KeeperAutoTranscription {
         let summarizer = DailySummarizer()
         // Finish notes left by an interrupted run before potentially slow recognition.
         if recentSince == nil { try await summarizer.regenerateChangedDays(in: store) }
-        try await queue.run(recordings, deadline: deadline, recentSince: recentSince) { id in
+        try await queue.run(recordings, deadline: deadline, recentSince: recentSince, olderLimit: 24) { id in
             try Task.checkCancellation()
             guard let recording = byID[id], !recording.inICloudDrive else { throw CocoaError(.fileReadNoSuchFile) }
             return try await Self.background { try index.exportLocalWAV(recording) }
