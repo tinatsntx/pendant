@@ -7,6 +7,23 @@ final class PhoneConversationTests: XCTestCase {
         return try String(contentsOf: root.appendingPathComponent("App/" + file), encoding: .utf8)
     }
 
+    func testMeetingSetupHasWorkingDestinationsAndSeparateTVControls() throws {
+        let today = try app("RecentConversations.swift")
+        XCTAssertFalse(today.contains("ChatGPT & TV mode"))
+        XCTAssertFalse(today.contains("Settings → Apple Intelligence & Siri → ChatGPT"))
+        let guide = try app("MeetingSetup.swift")
+        XCTAssertTrue(guide.contains("UIApplication.openSettingsURLString"))
+        XCTAssertTrue(guide.contains("shortcuts://create-shortcut"))
+        XCTAssertTrue(guide.contains("AppleOnDeviceProvider.systemAvailability()"))
+        XCTAssertTrue(guide.contains("Set Up Extensions"))
+        XCTAssertTrue(guide.contains("Set Keeper TV Mode"))
+        XCTAssertTrue(guide.contains("Get Next Keeper Meeting"))
+        XCTAssertTrue(guide.contains("Save Keeper Meeting Notes"))
+        for forbidden in ["App-Prefs:", "prefs:", "run-shortcut", "UIPasteboard", "MeetingHandoff", "KeeperTranscripts"] {
+            XCTAssertFalse(guide.contains(forbidden), forbidden)
+        }
+    }
+
     func testAnOpenConversationFollowsItsPassageAsEarlierClipsArrive() throws {
         let screen = try app("RecentConversations.swift")
         XCTAssertTrue(screen.contains("MeetingRoute(day: row.day, anchor: anchor)"))
