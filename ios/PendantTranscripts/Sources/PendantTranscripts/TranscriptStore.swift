@@ -342,7 +342,9 @@ public actor TranscriptStore {
     func saveAutomatically(_ input: Transcript, recording: TranscriptionRecording,
                            replacing previous: AutomaticRead) throws -> Bool {
         let current = try automaticRead(for: recording.id)
-        guard current.version == previous.version else { return current.transcript?.sourceRevision == recording.source }
+        guard current.version == previous.version else {
+            return current.transcript?.sourceRevision?.recognitionInput == recording.source.recognitionInput
+        }
         _ = try writing {
             try write(input, sourceRevision: recording.source, wallClockAt: recording.wallClockAt,
                       quarantining: current.damaged ? current.version : nil)

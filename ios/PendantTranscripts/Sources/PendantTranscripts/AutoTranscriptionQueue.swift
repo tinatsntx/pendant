@@ -4,11 +4,27 @@ public struct RecordingRevision: Codable, Equatable, Sendable {
     public let start: Date
     public let duration: TimeInterval
     public let revision: String
+    /// Only the archive initializer knows the recording ID and the actual last page of the WAV.
+    /// Old records and plain revision strings carry no such evidence.
+    let archiveEnd: String?
 
     public init(start: Date, duration: TimeInterval, revision: String) {
         self.start = start
         self.duration = duration
         self.revision = revision
+        archiveEnd = nil
+    }
+
+    fileprivate init(id: String, start: Date, duration: TimeInterval, firstPage: UInt32, lastPage: UInt32, pageCount: Int) {
+        self.start = start
+        self.duration = duration
+        revision = "\(firstPage):\(lastPage):\(pageCount)"
+        archiveEnd = "\(id):\(lastPage)"
+    }
+
+    /// Adding evidence for export must not cause the queue to replace existing words or reset retries.
+    var recognitionInput: Self {
+        Self(start: start, duration: duration, revision: revision)
     }
 }
 
@@ -23,6 +39,16 @@ public struct TranscriptionRecording: Sendable {
         self.id = id
         self.inICloudDrive = inICloudDrive
         self.source = RecordingRevision(start: start, duration: duration, revision: revision)
+        self.wallClockAt = wallClockAt
+    }
+
+    /// Supply the bounds of the same immutable recording that will be exported for recognition.
+    public init(id: String, start: Date, duration: TimeInterval, firstPage: UInt32, lastPage: UInt32,
+                pageCount: Int, inICloudDrive: Bool = false, wallClockAt: (@Sendable (TimeInterval) -> Date)? = nil) {
+        self.id = id
+        source = RecordingRevision(id: id, start: start, duration: duration, firstPage: firstPage,
+                                   lastPage: lastPage, pageCount: pageCount)
+        self.inICloudDrive = inICloudDrive
         self.wallClockAt = wallClockAt
     }
 }
@@ -149,9 +175,9 @@ public actor AutoTranscriptionQueue {
         let floor = max(0, minimumDuration())
         let eligible = recordings.filter { recording in
             guard !recording.inICloudDrive, recording.source.duration >= floor,
-                  saved[recording.id] != recording.source else { return false }
+                  saved[recording.id]?.recognitionInput != recording.source.recognitionInput else { return false }
             let prior = status.attempts?[recording.id]
-            return prior?.revision != recording.source || (prior?.count ?? 0) < Self.attemptLimit
+            return prior?.revision != recording.source.recognitionInput || (prior?.count ?? 0) < Self.attemptLimit
         }.sorted { ($0.source.start, $0.id) < ($1.source.start, $1.id) }
         guard let cursor = status.cursor,
               let split = eligible.firstIndex(where: { ($0.source.start, $0.id) > (cursor.start, cursor.id) })
@@ -282,10 +308,11 @@ public actor AutoTranscriptionQueue {
                 continue
             }
             let prior = status.attempts?[recording.id]
-            let count = (prior?.revision == recording.source ? prior?.count ?? 0 : 0) + 1
+            let input = recording.source.recognitionInput
+            let count = (prior?.revision == input ? prior?.count ?? 0 : 0) + 1
             status.cursor = .init(start: recording.source.start, id: recording.id)
             if status.attempts == nil { status.attempts = [:] }
-            status.attempts?[recording.id] = .init(revision: recording.source, count: count)
+            status.attempts?[recording.id] = .init(revision: input, count: count)
             let lastAttempt = count >= Self.attemptLimit
             if lastAttempt { status.queuedCount -= 1 }
             track()
@@ -297,7 +324,7 @@ public actor AutoTranscriptionQueue {
                 // no transcript, so the new transcript replaces it after the store moves it aside. JSON this
                 // build can't decode, or a file that can't be read now, throws and is never replaced.
                 let previous = try await store.automaticRead(for: recording.id)
-                if previous.transcript?.sourceRevision == recording.source {
+                if previous.transcript?.sourceRevision?.recognitionInput == input {
                     status.attempts?[recording.id] = nil
                     if !lastAttempt { status.queuedCount -= 1 }
                     track()

@@ -14,6 +14,15 @@ public struct Transcript: Codable, Equatable, Sendable {
     /// Absent from older transcripts and from saves without a source snapshot.
     public internal(set) var sourceRevision: RecordingRevision?
 
+    /// The export check also validates the page numbers and count against the ID in TranscriptSource.checked.
+    /// Never infer the end from a legacy revision alone, even on a later save of the same words.
+    public func hasVerifiedCoverage(for id: String) -> Bool {
+        guard recordingID == id, let sourceRevision, sourceRevision.start == recordingStart,
+              let end = sourceRevision.archiveEnd else { return false }
+        let fields = sourceRevision.revision.split(separator: ":", omittingEmptySubsequences: false)
+        return fields.count == 3 && end == "\(id):\(fields[1])"
+    }
+
     public init(
         recordingID: String,
         recordingStart: Date,

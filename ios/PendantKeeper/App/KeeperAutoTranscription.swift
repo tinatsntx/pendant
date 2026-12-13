@@ -184,7 +184,8 @@ final class KeeperAutoTranscription {
 
     nonisolated static func input(_ recording: Recording) -> TranscriptionRecording {
         TranscriptionRecording(id: recording.id, start: recording.start, duration: recording.duration,
-                               revision: "\(recording.firstIndex):\(recording.lastIndex):\(recording.pageCount)",
+                               firstPage: recording.firstIndex, lastPage: recording.lastIndex,
+                               pageCount: recording.pageCount,
                                inICloudDrive: recording.inICloudDrive,
                                wallClockAt: { recording.transcriptDate(at: $0) })
     }

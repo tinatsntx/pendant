@@ -320,6 +320,24 @@ final class HandoffSourceGuardTests: XCTestCase {
         }
     }
 
+    /// #32: a saved revision alone cannot establish the last page of the audio.
+    func testExportRequiresThePagesOfTheTranscribedRecording() throws {
+        let auto = try source("KeeperAutoTranscription.swift")
+        let input = section(auto, from: "static func input(_ recording: Recording)", to: "\n    }")
+        XCTAssertTrue(input.contains("firstPage: recording.firstIndex, lastPage: recording.lastIndex"))
+        XCTAssertTrue(input.contains("pageCount: recording.pageCount"))
+        XCTAssertTrue(try source("RecordingsTab.swift").contains("sourceRevision: KeeperAutoTranscription.input(recording).source"))
+        let handoff = try source("KeeperHandoff.swift")
+        let check = section(handoff, from: "static func source(of snapshot: TranscriptSnapshot, id: String)", to: "\n    }\n")
+        XCTAssertTrue(check.contains("!transcript.hasVerifiedCoverage(for: id)"))
+        let services = try source("AIServices.swift")
+        XCTAssertTrue(services.contains("exportMarks = StoredPrivacyMarks(library: library, transcripts: KeeperTranscriptSources(use: .export),"))
+        XCTAssertTrue(services.contains("HandoffComposer(keeperMarks: exportMarks, versions: KeeperTranscriptVersions())"))
+        XCTAssertTrue(services.contains("gate = KeeperFeatures.outboundGate(marks: privacy.exportMarks,"))
+        XCTAssertTrue(handoff.contains("if use == .export, var missing = TranscriptSource.unknown(id)"))
+        XCTAssertTrue(handoff.contains("missing.untrusted = true"))
+    }
+
     /// A transcript that names another recording than the one it was read under is untrusted (review
     /// rounds 13 to 15), and every lookup passes the ID it read under. Save AI result names the day in the store's zone, as Today does, without opening the store.
     func testUntrustedProvenanceFailsClosedAndAINotesUseTheStoreZone() throws {
@@ -327,13 +345,14 @@ final class HandoffSourceGuardTests: XCTestCase {
         let check = section(handoff, from: "static func source(of snapshot: TranscriptSnapshot, id: String)", to: "\n    }\n")
         XCTAssertTrue(check.contains("TranscriptSource.checked(recordingID: id,"))
         XCTAssertTrue(check.contains("audio: nil,"))
-        XCTAssertTrue(check.contains("untrusted: transcript.recordingID != id)"))
+        XCTAssertTrue(check.contains("untrusted: !transcript.hasVerifiedCoverage(for: id)"))
+        XCTAssertTrue(handoff.contains("untrusted: transcript.recordingID != id)"))
         // Passages carry the ID they were read under, never the one the saved file names (round 15).
         XCTAssertTrue(handoff.contains("HandoffPassage(recordingID: id, recordingStart: transcript.recordingStart,"))
         XCTAssertFalse(handoff.contains("HandoffPassage(recordingID: transcript.recordingID"))
         XCTAssertEqual(occurrences(of: "id: match.recordingID, source: source)", in: handoff), 1)
         XCTAssertEqual(occurrences(of: "in: snapshot.transcript, id: id, source: source)", in: handoff), 1)
-        // Nothing beyond `main`'s fields is saved with a transcript (round 15).
+        // The old optional audio and clock objects are still never written (round 15).
         for file in ["KeeperHandoff.swift", "RecordingsTab.swift", "KeeperAutoTranscription.swift"] {
             let text = try source(file)
             XCTAssertFalse(text.contains("sourceAudio") || text.contains("wallClockSpan:") || text.contains("provenanceUnreadable"), file)
@@ -456,7 +475,7 @@ final class HandoffSourceGuardTests: XCTestCase {
         XCTAssertTrue(toggle.contains("Let Shortcuts get transcripts without asking"))
         XCTAssertEqual(occurrences(of: "Toggle(\"Let Shortcuts get transcripts without asking\"", in: settings), 1)
         let services = try source("AIServices.swift")
-        XCTAssertTrue(services.contains("gate = KeeperFeatures.outboundGate(marks: privacy.marks, policies:"))
+        XCTAssertTrue(services.contains("gate = KeeperFeatures.outboundGate(marks: privacy.exportMarks, policies:"))
         XCTAssertFalse(services.contains("gate = marks.outboundGate("))
     }
 }
