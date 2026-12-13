@@ -261,7 +261,7 @@ private struct MeetingPage: View {
             }
             if KeeperFeatures.selectedMeeting {
                 Section("Work with this meeting") {
-                    if UIWritingToolsCoordinator.isWritingToolsAvailable {
+                    if #available(iOS 18.2, *), UIWritingToolsCoordinator.isWritingToolsAvailable {
                         Button { transfer = .writing } label: {
                             Label("Use ChatGPT in Writing Tools…", systemImage: "pencil.and.scribble")
                         }
@@ -348,7 +348,7 @@ private struct MeetingPage: View {
             MeetingShare(request: request) { message = "The conversation changed. Share again from Today." }
         }
         .sheet(item: $editor) { request in
-            MeetingEditor(request: request)
+            if #available(iOS 18.2, *) { MeetingEditor(request: request) }
         }
         .onDisappear { transferTask?.cancel() }
     }
@@ -462,6 +462,7 @@ private struct ShareRequest: Identifiable, Sendable {
 
 /// An explicit hand-off to iOS. No account access, URL, pasteboard write or automatic submission.
 /// This working copy never writes back to the transcript or to the conversation cache.
+@available(iOS 18.2, *)
 private struct MeetingEditor: View {
     let request: ShareRequest
     @Environment(\.dismiss) private var dismiss
