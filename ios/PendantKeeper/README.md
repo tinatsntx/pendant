@@ -150,6 +150,8 @@ Each run picks at most one work-like conversation from the past 24 hours, starti
 
 ### Reduce TV noise
 
+Keeper checks new and pending reminder suggestions for incomplete actions, negated requests and vague speech. The badge uses the same list. This can miss a real request. You can still find the original words in the transcript. The filter leaves reminders you created, accepted or edited alone.
+
 For Netflix on the iPhone, choose **Today → TV mode → Turn on TV mode automatically → Open Shortcuts**. Add two App automations in Shortcuts with **Run Immediately**. When Netflix opens, run **Set Keeper TV Mode** with **Watching TV** on. When Netflix closes, run it with **Watching TV** off. For a separate screen, use **Today → TV mode → Watching TV**. An open window expires after four hours. Keeper stores up to 200 recent viewing intervals. These affect pending suggestions, the weekly commitments search and automatic meeting drafts. Real conversation during viewing can be missed. The audio, transcript, normal search and accepted to-dos remain available.
 
 The on-device model can flag likely playback. Keeper also checks for announcements, credits and incomplete sentences. These are clues. Ambient dialogue alone cannot reliably identify a show or speaker.

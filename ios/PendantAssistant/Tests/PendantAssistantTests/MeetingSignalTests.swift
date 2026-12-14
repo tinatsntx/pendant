@@ -2,6 +2,38 @@ import Foundation
 @testable import PendantAssistant
 import Testing
 
+@Test(arguments: [
+    "All they need to know is whether we asked", "We still need to get done",
+    "I need to like get my own copy and like tell you", "need to establish a clear sight line too",
+    "So I will remind you all of you", "Must be some kind of mark over there",
+    "I need to be able to run a meeting and", "things that I need to have done",
+    "I need to be able to use that", "We don’t need to call it a calendar",
+    "prepare a small quantity", "see what is there", "see a breakdown on how that went", "check the room",
+    "I need to find some lunch", "I won't need to mail those forms", "I will not call Taylor",
+    "I need to send the contract and"
+])
+func incompleteOrNegatedSpeechIsNotAReminder(_ line: String) {
+    let task = TodoExtraction.extractive(sentence: line, passage: todoPassage(0, line), timeZone: todoZone)
+    #expect(task == nil)
+}
+
+@Test func aModelCannotReverseANegationByQuotingOnlyTheVerb() {
+    let line = "Actually, we don’t need to call the office."
+    #expect(TodoExtraction.candidate(text: "Call the office", quote: "call the office", in: line,
+                                     passage: todoPassage(0, line), timeZone: todoZone) == nil)
+}
+
+@Test(arguments: ["You need to call Morgan", "I’ll send the budget by noon",
+                  "Please check the house tomorrow", "I need to find the signed contract",
+                  "I will remind you to file the report", "I must be at the office by nine",
+                  "We need to get the slides done", "I need to get insurance quotes",
+                  "I need to know the final amount by Friday", "I will see the dentist on Tuesday",
+                  "Don’t forget to call the florist", "Need to call Alex", "I need to find some books by Friday"])
+func aClearActionSurvivesTheReminderFilter(_ line: String) {
+    let task = TodoExtraction.extractive(sentence: line, passage: todoPassage(0, line), timeZone: todoZone)
+    #expect(task != nil)
+}
+
 @Test func aClippedLabelCanUseTheCompleteRecordedAction() throws {
     let source = "Before I forget, I must book the vet for the cat."
     let prefix = "Before I forget, I must book the"

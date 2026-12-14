@@ -127,7 +127,7 @@ extension TodoBook {
         let playback = PlaybackTimes.saved
         let all = try await todos().filter { todo in
             // Apply the same filter to older pending suggestions and the badge. Owner decisions always win.
-            !todo.isUndecided || (MeetingSignal.hasActionDetail(todo.text) &&
+            !todo.isUndecided || (MeetingSignal.supportedSuggestion(todo.text, quotes: todo.sources.map(\.quote)) &&
                 !todo.sources.contains { playback.contains($0.date) })
         }
         let undecided = all.filter(\.isUndecided)
