@@ -194,14 +194,14 @@ final class AutoSyncScheduler {
             && old.freePages == snapshot.freePages && old.totalPages == snapshot.totalPages
     }
 
-    func succeeded(automatic: Bool, snapshot: TrialStorageSnapshot, recorder: UUID, now: Date, skipped: Bool) {
+    func succeeded(automatic: Bool, snapshot: TrialStorageSnapshot, recorder: UUID, now: Date, skipped: Bool, recordingGrew: Bool = false) {
         var next = state
         next.lastCheck = now
-        if !skipped {
+        if automatic && !skipped { next.lastAutomatic = now }
+        if !skipped && !recordingGrew {
             next.lastVerified = now
             next.verifiedSnapshot = snapshot
             next.verifiedRecorder = recorder
-            if automatic { next.lastAutomatic = now }
         }
         next.failures = 0
         next.retryAt = nil
@@ -227,14 +227,6 @@ final class AutoSyncScheduler {
         next.lastUnreachable = nil
         state = next
         alert(.failures, active: next.failures > 3)
-    }
-
-    func deferredForNewPages(now: Date) {
-        var next = state
-        next.lastCheck = now
-        if let retry = next.retryAt, retry <= now { next.retryAt = nil }
-        next.lastUnreachable = nil
-        state = next
     }
 
     /// Out of range is not a failure: no backoff and no alert. The check counts for spacing, so

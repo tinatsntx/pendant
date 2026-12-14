@@ -109,10 +109,20 @@ public struct StorageFreeingStatus: Sendable {
         return try Wire.scalar(Wire.fields(response), 1, default: 0) == UInt64(requestID)
     }
 
+    /// While STOP is pending a confirmed batch may still deliver pages for archive verification.
+    public static func isBatchEnvelope(_ payload: Data) -> Bool {
+        isValidEnvelope(payload, allowStorage: true)
+    }
+
     /// Only well-formed status and response messages may arrive between STOP and a write.
     public static func isControlEnvelope(_ payload: Data) -> Bool {
+        isValidEnvelope(payload, allowStorage: false)
+    }
+
+    private static func isValidEnvelope(_ payload: Data, allowStorage: Bool) -> Bool {
         guard let fields = try? Wire.fields(payload), !fields.isEmpty else { return false }
         return fields.allSatisfy { field in
+            if allowStorage && field.number == 2 { return field.type == 2 && field.bytes != nil }
             guard field.number == 5 || field.number == 6, let bytes = field.bytes,
                   field.type == 2 else { return false }
             return (try? Wire.fields(bytes)) != nil

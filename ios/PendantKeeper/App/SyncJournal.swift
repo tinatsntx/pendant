@@ -114,6 +114,9 @@ struct RememberedPendant: Codable, Equatable {
     var name: String
 }
 
+/// Optional on disk so recovery never infers the origin of an older batch from the current attempt.
+enum SyncOrigin: String, Codable { case manual, automatic }
+
 /// Written durably before the batch request and cleared only by a correlated OFF reply.
 struct SyncRecord: Codable, Equatable {
     let id: UUID
@@ -122,6 +125,7 @@ struct SyncRecord: Codable, Equatable {
     let window: SyncWindow?
     let started: Date
     var batchMayBeActive: Bool
+    var origin: SyncOrigin?
     /// The Pendant acknowledged this batch's START write with a successful GATT write response. Until then, and for
     /// any cleanup connection of a batch that never got one (nil for records from earlier builds), nothing that
     /// arrives on the radio may be persisted.
@@ -141,7 +145,7 @@ struct SyncRecord: Codable, Equatable {
     /// The key of every field any build has written. Each one this PR added is optional and fails toward holding when
     /// it is lost: no `startConfirmed` persists nothing, no `verified` is held and no `holdLocked` locks again.
     static let fieldKeys: Set<String> = [
-        "id", "peripheral", "window", "started", "batchMayBeActive", "startConfirmed", "verified", "holdLocked",
+        "id", "peripheral", "window", "started", "batchMayBeActive", "origin", "startConfirmed", "verified", "holdLocked",
     ]
 }
 
@@ -159,6 +163,8 @@ struct SyncOutcome: Codable, Equatable, Identifiable {
     var conflicts = 0
     var unverified = 0
     var outsideWindow = 0
+    var origin: SyncOrigin?
+    var confirmedRecordingGrowth: Bool?
     var missingRanges: [PageGap]?
     var needsCoverageReconciliation: Bool?
     var missing = 0

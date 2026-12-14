@@ -262,7 +262,14 @@ enum KeeperDiagnosticReport {
         lines.append("ioFaulted: \(engine.ioFaulted), archivePausedUnlocked: \(engine.archivePausedUnlocked), diskFull: \(engine.diskFull), recoveryNeeded: \(engine.recoveryNeeded)")
         lines.append("canSync: \(engine.canSync), canFreeArchivedBacklog: \(engine.canFreeArchivedBacklog)")
         lines.append("autoFreeAfterSync: \(engine.autoFreeAfterSync), storageTrialPassed: \(engine.storageTrialPassed), storagePending: \(engine.storagePending), ownerWantsStorageFreeing: \(engine.ownerWantsStorageFreeing)")
-        lines.append("Pages archived: \(engine.summary.pages), Days covered: \(engine.summary.days.count), Sessions: \(engine.summary.sessions)")
+        if let state = engine.automation?.state {
+            lines.append("Automatic sync: enabled=\(state.enabled) lastAutomatic=\(state.lastAutomatic.map(ts) ?? "none") lastCheck=\(state.lastCheck.map(ts) ?? "none") failures=\(state.failures) retryAt=\(state.retryAt.map(ts) ?? "none") next=\(engine.automaticExpectation)")
+        }
+        if engine.archiveOpening && engine.library == nil {
+            lines.append("Archive counts unavailable while opening the archive.")
+        } else {
+            lines.append("Pages archived: \(engine.summary.pages), Days covered: \(engine.summary.days.count), Sessions: \(engine.summary.sessions)")
+        }
         lines.append("Evidence counts: unverified=\(engine.summary.unverifiedFiles), conflicts=\(engine.summary.conflictFiles), quarantine=\(engine.summary.quarantinedFiles), pending=\(engine.summary.recoveredPendingFiles)")
         if let v = engine.libraryProblem { lines.append("libraryProblem: \(v)") }
         if let v = engine.journalProblem { lines.append("journalProblem: \(v)") }
@@ -326,7 +333,7 @@ enum KeeperDiagnosticReport {
         lines.append("Journal path: \(engine.journalURL.path)")
         if let active = engine.journal.active {
             let win = active.window.map { "\($0.oldest)-\($0.newest) session=\($0.session) free=\($0.freePages)/\($0.totalPages)" } ?? "nil"
-            lines.append("Active record: id=\(active.id.uuidString) started=\(ts(active.started)) batchMayBeActive=\(active.batchMayBeActive) startConfirmed=\(String(describing: active.startConfirmed)) held=\(active.held) holdLocked=\(String(describing: active.holdLocked)) window=\(win)")
+            lines.append("Active record: origin=\(active.origin?.rawValue ?? "unknown") id=\(active.id.uuidString) started=\(ts(active.started)) batchMayBeActive=\(active.batchMayBeActive) startConfirmed=\(String(describing: active.startConfirmed)) held=\(active.held) holdLocked=\(String(describing: active.holdLocked)) window=\(win)")
         } else {
             lines.append("Active record: none")
         }
@@ -349,7 +356,7 @@ enum KeeperDiagnosticReport {
         lines.append("Recent sync outcomes (last \(min(20, engine.journal.history.count)) of \(engine.journal.history.count)):")
         for outcome in engine.journal.history.suffix(20) {
             let win = outcome.window.map { "[\($0.oldest)-\($0.newest) s=\($0.session) free=\($0.freePages)/\($0.totalPages)]" } ?? "no-window"
-            lines.append("  \(ts(outcome.started)) -> \(ts(outcome.finished)) \(outcome.result.rawValue) \(win) rx=\(outcome.received) new=\(outcome.newPages) replay=\(outcome.replayed) missing=\(outcome.missing) unverified=\(outcome.unverified) conflicts=\(outcome.conflicts) note=\(outcome.note)")
+            lines.append("  \(ts(outcome.started)) -> \(ts(outcome.finished)) \(outcome.result.rawValue) \(win) origin=\(outcome.origin?.rawValue ?? "unknown") outsideWindow=\(outcome.outsideWindow) confirmedGrowth=\(outcome.confirmedRecordingGrowth.map { String($0) } ?? "unknown") rx=\(outcome.received) new=\(outcome.newPages) replay=\(outcome.replayed) missing=\(outcome.missing) unverified=\(outcome.unverified) conflicts=\(outcome.conflicts) note=\(outcome.note)")
         }
 
         lines.append("")
