@@ -100,6 +100,46 @@ enum KeeperRadioPower: Equatable {
         case .unknown, .resetting, .poweredOn: return nil
         }
     }
+
+    // A new central starts in .unknown and can report .resetting before .poweredOn.
+    // The existing find deadline bounds this wait. Never wait through a loss on a live link.
+    func canWaitForSearch(_ lookup: KeeperLookup, connecting: Bool) -> Bool {
+        !connecting && lookup.wanted != nil && (self == .unknown || self == .resetting)
+    }
+}
+
+/// A live search for the journal's recorder must skip the cache without becoming a chooser.
+enum KeeperLookup: Equatable {
+    case choose, saved(UUID), nearbyOriginal(UUID)
+
+    var cachedID: UUID? {
+        if case let .saved(id) = self { return id }
+        return nil
+    }
+
+    var wanted: UUID? {
+        if case let .nearbyOriginal(id) = self { return id }
+        return cachedID
+    }
+
+    func requiresAdvertisedService(foreground: Bool) -> Bool {
+        if case .nearbyOriginal = self { return !foreground }
+        return true
+    }
+}
+
+/// Only the presence of a signal is kept. Never record bystanders' identifiers or names.
+enum KeeperSearchState {
+    case waitingForBluetooth, scanning, heardOtherSignal, connecting
+
+    var timeout: String {
+        switch self {
+        case .waitingForBluetooth: return "iPhone Bluetooth didn’t become ready to search."
+        case .scanning: return "Keeper couldn’t find your original Pendant nearby. No Bluetooth signals reached this search."
+        case .heardOtherSignal: return "Keeper heard other Bluetooth signals but couldn’t find your original Pendant nearby."
+        case .connecting: return "The Pendant didn’t finish connecting."
+        }
+    }
 }
 
 /// A restored connection can already be connected or still be awaiting range.
@@ -124,7 +164,9 @@ protocol KeeperRadio: AnyObject {
     /// Bluetooth is off, unauthorized or unsupported. A silent search then is not a recorder out of range.
     var unavailable: String? { get }
     func standby(_ id: UUID?, connected: @escaping (UUID, KeeperStandbyLink) -> Void)
-    func find(previous: UUID?, fresh: Bool)
+    var searchForeground: Bool { get set }
+    var searchState: KeeperSearchState { get }
+    func find(_ lookup: KeeperLookup, fresh: Bool)
     func connect(_ id: UUID)
     func beginGeneration(_ generation: UUID)
     func write(_ command: KeeperCommand) throws -> UInt32

@@ -24,6 +24,9 @@ private final class FakeRadio: KeeperRadio {
     }
     private(set) var commands: [KeeperCommand] = []
     private(set) var lookups: [UUID?] = []
+    private(set) var searches: [KeeperLookup] = []
+    var searchForeground = false
+    var searchState = KeeperSearchState.scanning
     private(set) var connects: [UUID] = []
     private(set) var connected = false
     private(set) var connecting = false
@@ -33,8 +36,8 @@ private final class FakeRadio: KeeperRadio {
     var restorationActions: [KeeperLinkAction] = []
     func restore(_ id: UUID, state: KeeperLinkState) {
         restored = (id, state)
-        if let wanted = lookups.last, let fresh = freshLookups.last {
-            adoptRestored(wanted: wanted, fresh: fresh)
+        if let lookup = searches.last, let fresh = freshLookups.last {
+            adoptRestored(wanted: lookup.wanted, fresh: fresh)
         }
     }
 
@@ -61,10 +64,11 @@ private final class FakeRadio: KeeperRadio {
         standing = id
         onConnection = connected
     }
-    func find(previous: UUID?, fresh: Bool) {
-        lookups.append(previous)
+    func find(_ lookup: KeeperLookup, fresh: Bool) {
+        searches.append(lookup)
+        lookups.append(lookup.cachedID)
         freshLookups.append(fresh)
-        adoptRestored(wanted: previous, fresh: fresh)
+        adoptRestored(wanted: lookup.wanted, fresh: fresh)
     }
     func connect(_ id: UUID) { connects.append(id); connecting = true }
     /// Added to every request ID, so a test can reproduce the IDs a real recorder echoed.
@@ -827,6 +831,7 @@ final class SyncEngineTests: XCTestCase, @unchecked Sendable {
             if checkOnly { h.radio.drop() } else { h.scheduler.fire() }
             // A nil lookup skips the saved peripheral. The engine still requires the journal's exact ID.
             XCTAssertEqual(h.radio.lookups, [device, nil])
+            XCTAssertEqual(h.radio.searches, [.saved(device), .nearbyOriginal(device)])
             XCTAssertEqual(h.radio.retirements, 1)
             XCTAssertEqual(h.radio.freshLookups, [true, true])
             XCTAssertEqual(h.engine.phase, .finding)
@@ -855,6 +860,58 @@ final class SyncEngineTests: XCTestCase, @unchecked Sendable {
             XCTAssertNil(h.engine.interruptedSyncMessage)
             XCTAssertEqual(h.engine.phase, .idle)
             XCTAssertEqual(h.engine.summary.pages, 1)
+        }
+    }
+
+    @MainActor
+    func testOnlyForegroundRecoveryCanFindTheOriginalWithoutAnAdvertisedService() async throws {
+        for lookup in [KeeperLookup.choose, .saved(device), .nearbyOriginal(device)] {
+            XCTAssertTrue(lookup.requiresAdvertisedService(foreground: false))
+            XCTAssertEqual(lookup.requiresAdvertisedService(foreground: true), lookup != .nearbyOriginal(device))
+        }
+        let nearby = KeeperLookup.nearbyOriginal(device)
+        XCTAssertNil(nearby.cachedID)
+        XCTAssertEqual(nearby.wanted, device)
+        XCTAssertEqual(KeeperLinkAction.decide(recorder: UUID(), wanted: nearby.wanted,
+                                              state: .connected, fresh: true), .ignore)
+        for power in [KeeperRadioPower.unknown, .resetting] {
+            XCTAssertTrue(power.canWaitForSearch(nearby, connecting: false))
+            XCTAssertTrue(power.canWaitForSearch(.saved(device), connecting: false))
+            XCTAssertFalse(power.canWaitForSearch(nearby, connecting: true))
+            XCTAssertFalse(power.canWaitForSearch(.choose, connecting: false))
+        }
+        for power in [KeeperRadioPower.poweredOff, .unauthorized, .unsupported, .poweredOn] {
+            XCTAssertFalse(power.canWaitForSearch(nearby, connecting: false))
+        }
+    }
+
+    @MainActor
+    func testRecoveryReportsWhatTheRadioSawWithoutClearingTheJournal() async throws {
+        for (scan, reason) in [(KeeperSearchState.waitingForBluetooth, "didn’t become ready"),
+                               (.scanning, "No Bluetooth signals"), (.heardOtherSignal, "other Bluetooth signals")] {
+            let first = try Harness()
+            defer { try? FileManager.default.removeItem(at: first.root) }
+            startSync(first, oldest: 1, newest: 3)
+            first.close()
+            let h = try Harness(root: first.root)
+            defer { h.close() }
+            let original = try XCTUnwrap(h.engine.journal.active?.id)
+            h.engine.launch()
+            h.radio.send(.found(device, "Saved"))
+            h.scheduler.fire()
+            XCTAssertEqual(h.radio.searches, [.saved(device), .nearbyOriginal(device)])
+            h.engine.setStorageForeground(true)
+            XCTAssertTrue(h.radio.searchForeground)
+            h.engine.setStorageForeground(false)
+            XCTAssertFalse(h.radio.searchForeground)
+            h.radio.searchState = scan
+            h.scheduler.fire()
+            XCTAssertTrue(h.engine.interruptedSyncMessage?.contains(reason) == true)
+            XCTAssertTrue(h.engine.diagnostics.bluetoothEvents?.last?.detail.contains(reason) == true)
+            XCTAssertEqual(h.radio.searches.count, 2)
+            XCTAssertEqual(h.engine.phase, .idle)
+            XCTAssertEqual(h.engine.journal.active?.id, original)
+            XCTAssertTrue(h.radio.commands.isEmpty)
         }
     }
 
@@ -2971,6 +3028,29 @@ final class AutoSyncTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(h.engine.phase, .idle)
         XCTAssertEqual(h.engine.message, permission)
         XCTAssertEqual(services.state.failures, 2)
+        XCTAssertNil(services.state.lastUnreachable)
+    }
+
+    func testUnreadyBluetoothDoesNotCountAsACompletedOutOfRangeCheck() async throws {
+        let services = AutomationSpy()
+        let h = try Harness(services: services)
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        h.engine.launch()
+        startSync(h, oldest: 1, newest: 1)
+        deliver(h, [1])
+        confirmStop(h)
+        h.clock.date += 3600
+        var completions: [Bool] = []
+        h.engine.backgroundRefresh { completions.append($0) }
+        XCTAssertEqual(h.engine.phase, .finding)
+        XCTAssertEqual(h.radio.searches.last, .saved(device))
+        h.radio.searchState = .waitingForBluetooth
+        h.scheduler.fire()
+        XCTAssertEqual(h.engine.phase, .idle)
+        XCTAssertEqual(h.engine.message, KeeperSearchState.waitingForBluetooth.timeout)
+        XCTAssertEqual(completions, [false])
+        XCTAssertEqual(services.state.failures, 1)
+        XCTAssertEqual(services.state.retryAt, h.clock.date + 300)
         XCTAssertNil(services.state.lastUnreachable)
     }
 

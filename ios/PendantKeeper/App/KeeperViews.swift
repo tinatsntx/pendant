@@ -20,6 +20,9 @@ struct SyncTab: View {
                             } else {
                                 Button("Stop interrupted sync") { engine.stopInterruptedSync() }
                                 Button("Check connection") { engine.checkOnFreshConnection() }
+                                Text("Keep your Pendant paired. A factory reset erases recordings that haven’t synced.")
+                                    .font(.footnote)
+                                    .foregroundStyle(.secondary)
                             }
                         } else {
                             HStack {

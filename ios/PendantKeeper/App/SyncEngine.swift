@@ -1587,6 +1587,7 @@ final class SyncEngine {
 
     func setStorageForeground(_ active: Bool) {
         foreground = active
+        radio.searchForeground = active
         if active, let current = progress { setProgress(current, forceDisplay: true) }
         if !active {
             if syncAfterExport { keptTapDropped = true }
@@ -2298,7 +2299,8 @@ final class SyncEngine {
         outOfRange = nil
         linked = false
         arm(timing.find) { [weak self] in
-            self?.giveUp(rediscover ? "Keeper couldn’t find your original Pendant nearby."
+            guard let self else { return }
+            self.giveUp(rediscover ? self.radio.searchState.timeout
                 : "Couldn’t find the Pendant. Keep it close to the iPhone and make sure the Limitless app is closed.")
         }
         if attempt == .automatic || next == .reconcile {
@@ -2322,9 +2324,7 @@ final class SyncEngine {
             message = "Searching nearby for your original Pendant…"
             recordBluetoothDiagnostic(detail: message)
         }
-        // With no cached lookup, the radio checks live connections and scans for the service.
-        // Stay in .finding with the journal's target. Only .choosing can offer other Pendants.
-        find(previous: rediscover ? nil : wanted)
+        find(rediscover ? .nearbyOriginal(wanted) : .saved(wanted))
     }
 
     /// An attempt that cannot start because the stopped record cannot be retired: no search. The background time and
@@ -2349,7 +2349,7 @@ final class SyncEngine {
             ? "Identify the original recorder used for the interrupted download. Select it only if you recognize it."
             : "Choose your Pendant. It appears here when this iPhone is already paired with it. \(KeeperAppName.display) syncs it right away."
         arm(timing.choose) { [weak self] in self?.end("No Pendant was chosen.") }
-        find(previous: nil)
+        find(.choose)
     }
 
     private func bindNewGeneration() {
@@ -2363,9 +2363,9 @@ final class SyncEngine {
         }
     }
 
-    private func find(previous: UUID?) {
+    private func find(_ lookup: KeeperLookup) {
         bindNewGeneration()
-        radio.find(previous: previous, fresh: purpose != .sync)
+        radio.find(lookup, fresh: purpose != .sync)
     }
 
     private func connect() {
@@ -2387,6 +2387,15 @@ final class SyncEngine {
     /// A find or connect timeout. Only an attempt that never reached the physical link is out of range.
     private func giveUp(_ reason: String, alreadyLogged: Bool = false) {
         if let problem = radio.unavailable { fail(problem); return }
+        // A manager that never became ready says nothing about the recorder's range.
+        // Fail the refresh so it backs off instead of recording a completed range check.
+        if !linked, radio.searchState == .waitingForBluetooth {
+            let problem = radio.searchState.timeout
+            if recoveryNeeded { recordBluetoothDiagnostic(detail: problem) }
+            automaticCleanupUsed = true
+            fail(problem)
+            return
+        }
         if recoveryNeeded && !alreadyLogged {
             recordBluetoothDiagnostic(detail: linked ? "Bluetooth connected, but setup did not finish." : reason)
         }
