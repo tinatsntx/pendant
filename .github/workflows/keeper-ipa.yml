@@ -42,20 +42,6 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - name: Prepare the empty Keeper Notes shortcut for sharing
-        if: github.event_name == 'pull_request' && github.head_ref == 't3/keeper-notes-shortcut'
-        run: |
-          python3 ios/PendantKeeper/Scripts/keeper_notes.py "$RUNNER_TEMP/template.shortcut"
-          plutil -lint "$RUNNER_TEMP/template.shortcut"
-          /usr/bin/shortcuts sign --mode anyone --input "$RUNNER_TEMP/template.shortcut" --output "$RUNNER_TEMP/Keeper Notes.shortcut"
-          test -s "$RUNNER_TEMP/Keeper Notes.shortcut"
-
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        if: github.event_name == 'pull_request' && github.head_ref == 't3/keeper-notes-shortcut'
-        with:
-          name: Keeper-Notes-template
-          path: ${{ runner.temp }}/Keeper Notes.shortcut
-
       - name: Show Xcode
         run: |
           xcodebuild -version

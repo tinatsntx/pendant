@@ -28,6 +28,14 @@ enum NotesSetupStep: String, CaseIterable {
     var next: Self? { Self.allCases.drop { $0 != self }.dropFirst().first }
     var previous: Self? { Self.allCases.prefix { $0 != self }.last }
 
+    func next(installer: Bool) -> Self? {
+        self == .shortcut && installer ? .schedule : next
+    }
+
+    func previous(installer: Bool) -> Self? {
+        self == .schedule && installer ? .shortcut : previous
+    }
+
     static func resume(_ saved: String, hasDraft: Bool) -> Self {
         Self(rawValue: saved) ?? (hasDraft ? .access : .account)
     }
@@ -215,6 +223,11 @@ private struct MeetingNotesSetup: View {
     @AppStorage("keeper.notesGuide.page") private var page = ""
     @AppStorage("keeper.meetingAutomation.enabledSince") private var since: Double = 0
     @AppStorage("keeper.meetingAutomation.lastSave") private var lastSave: Double = 0
+    @AppStorage("keeper.notesGuide.manual") private var manual = false
+    private let template = Bundle.main.url(forResource: "Keeper Notes", withExtension: "shortcut",
+                                           subdirectory: "Shortcuts")
+
+    private var installer: Bool { template != nil && !manual }
 
     private var step: NotesSetupStep {
         .resume(page, hasDraft: lastSave > 0)
@@ -227,7 +240,7 @@ private struct MeetingNotesSetup: View {
                     VStack(alignment: .leading, spacing: 8) {
                         Text("Step \(step.number) of 4").font(.subheadline).foregroundStyle(.secondary)
                         ProgressView(value: Double(step.number), total: 4).accessibilityHidden(true)
-                        Text(step.title).font(.title2.bold())
+                        Text(installer && step == .shortcut ? "Add Keeper Notes" : step.title).font(.title2.bold())
                     }
                     .listRowInsets(EdgeInsets())
                     .listRowBackground(Color.clear)
@@ -240,23 +253,64 @@ private struct MeetingNotesSetup: View {
                     }
                 }
                 switch step {
-                case .account: ChatGPTAccountGuide()
+                case .account:
+                    if installer {
+                        Section {
+                            GuideRow("person.crop.circle", "Sign in to the ChatGPT app",
+                                     "Open ChatGPT on this iPhone and check that you’re using the account with your plan. Return here to add Keeper Notes.")
+                            Button("Use Apple’s ChatGPT extension instead") { manual = true }
+                        }
+                    } else {
+                        ChatGPTAccountGuide()
+                        if template != nil {
+                            Button("Use the ready-made shortcut") { manual = false }
+                        }
+                    }
+                case .shortcut where installer:
+                    if let template {
+                        Section {
+                            ShareLink(item: template) {
+                                Label("Add to Shortcuts", systemImage: "plus.app")
+                                    .frame(maxWidth: .infinity, minHeight: 36)
+                            }
+                            .buttonStyle(.borderedProminent)
+                            Text("Choose Shortcuts and confirm Add Shortcut. If Shortcuts isn’t listed, choose Save to Files and open Keeper Notes there.")
+                            Text("This adds the steps to get a meeting, ask ChatGPT in a new chat and save the draft in Keeper. No meeting is sent when you add it.")
+                            Button("Set up manually instead") {
+                                manual = true
+                                page = NotesSetupStep.account.rawValue
+                            }
+                        }
+                    }
                 case .shortcut, .condition, .model, .save: buildShortcut
                 case .schedule: schedule
                 case .access: access
+                }
+                if step == .account || step == .access {
+                    Section {
+                        DisclosureGroup("What does ChatGPT get?") {
+                            GuideRow("iphone", "Transcription stays on iPhone",
+                                     "Apple turns speech into text locally. Keeper sends no audio or saved speaker labels to ChatGPT.")
+                            GuideRow("text.bubble", "Optional meeting drafts",
+                                     "When you allow access, a shortcut can send one eligible transcript, timestamps and a note-writing prompt per run. Private and unverified recordings are excluded.")
+                            Text("Notes ready means a shortcut saved a draft. Keeper can’t check your ChatGPT account or see how much of your plan you’ve used.")
+                        }
+                    }
                 }
             }
             .listSectionSpacing(.compact)
             .id(step)
             .safeAreaInset(edge: .bottom) {
-                if let next = step.next {
+                if let next = step.next(installer: installer) {
                     VStack(spacing: 6) {
                         Text("Return here after each step. Keeper saves your place.")
                             .font(.caption).foregroundStyle(.secondary)
                         Button {
                             page = next.rawValue
                         } label: {
-                            Label(step == .account ? "I’m signed in" : "Next", systemImage: "arrow.right.circle")
+                            Label(step == .account ? "I’m signed in" :
+                                    (installer && step == .shortcut ? "I added Keeper Notes" : "Next"),
+                                  systemImage: "arrow.right.circle")
                                 .frame(maxWidth: .infinity, minHeight: 32)
                         }
                         .buttonStyle(.bordered)
@@ -269,7 +323,7 @@ private struct MeetingNotesSetup: View {
             .navigationTitle("ChatGPT meeting notes")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                if let previous = step.previous {
+                if let previous = step.previous(installer: installer) {
                     ToolbarItem(placement: .topBarLeading) {
                         Button { page = previous.rawValue } label: { Label("Back", systemImage: "chevron.left") }
                     }

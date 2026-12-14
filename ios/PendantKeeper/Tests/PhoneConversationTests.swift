@@ -38,6 +38,10 @@ final class PhoneConversationTests: XCTestCase {
     }
 
     func testSetupReturnsToTheRightPageAndExplainsThePhonesOwnMenu() {
+        XCTAssertEqual(NotesSetupStep.shortcut.next(installer: true), .schedule)
+        XCTAssertEqual(NotesSetupStep.schedule.previous(installer: true), .shortcut)
+        XCTAssertEqual(NotesSetupStep.shortcut.next(installer: false), .condition)
+        XCTAssertEqual(NotesSetupStep.schedule.previous(installer: false), .save)
         XCTAssertEqual(NotesSetupStep.accountMenu(major: 26), "Apple Intelligence & Siri")
         XCTAssertEqual(NotesSetupStep.accountMenu(major: 27), "Siri")
         XCTAssertEqual(NotesSetupStep.resume("", hasDraft: false), .account)

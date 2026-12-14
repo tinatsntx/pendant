@@ -19,6 +19,7 @@ class KeeperNotesTests(unittest.TestCase):
         self.assertEqual((check["WFControlFlowMode"], check["WFCondition"], end["WFControlFlowMode"]), (0, 100, 2))
         self.assertEqual(check["GroupingIdentifier"], end["GroupingIdentifier"])
         self.assertTrue(ask["newChat"])
+        self.assertEqual(ask["AppIntentDescriptor"]["TeamIdentifier"], "2DC432GLL2")
         self.assertFalse(ask["continuous"])
         self.assertFalse(ask["ShowWhenRun"])
         self.assertEqual(ask["prompt"], check["WFInput"]["Variable"])

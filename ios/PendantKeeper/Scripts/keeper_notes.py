@@ -26,7 +26,8 @@ def action(key, bundle, intent, **parameters):
     # Keeper is re-signed by its owner. There is no single team ID for all installs.
     descriptor = {"AppIntentIdentifier": intent, "BundleIdentifier": bundle, "Name": app}
     if bundle == CHATGPT:
-        descriptor["TeamIdentifier"] = "XN94N9AMD4"
+        # Exact public app pair from chatgpt.com/.well-known/apple-app-site-association.
+        descriptor["TeamIdentifier"] = "2DC432GLL2"
     return {
         "WFWorkflowActionIdentifier": bundle + "." + intent,
         "WFWorkflowActionParameters": {
