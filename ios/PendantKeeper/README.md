@@ -125,9 +125,19 @@ Out-of-range checks never delay the return sync or the check that starts when Ke
 
 The legacy Get Keeper Transcripts and Save AI Result actions remain off. The three actions below have their own limits.
 
+### Who’s speaking?
+
+In **Recordings**, tap a passage to listen, then tap **Who’s speaking?** below it. You can do the same in a conversation’s transcript on Today. Enter your name and choose **This is me**, or choose another saved person. A label belongs to those words at that point in the recording. It also appears on the matching passage in the other view. Tap a name to change or remove the label. The menu beside a saved person can rename them or forget them and remove all their labels.
+
+Names and labels are stored separately on this phone, protected when locked and excluded from backup. They are not added to ChatGPT prompts or the words searched by Ask. Labelling a passage does not enroll a voice or identify the speaker in new audio.
+
 ### Set up automatic meeting drafts on iPhone
 
 Use the standard Keeper build on iOS 26 or later. In **Today → ChatGPT meeting notes**, the guide saves your place while you switch apps. No computer or API key is needed. Apple’s permission prompts and your account limits apply.
+
+Apple transcribes audio on the iPhone. ChatGPT can draft notes from eligible meeting text when the shortcut runs. It does not transcribe audio. The guide explains what is shared and shows the last successful save.
+
+If the build contains the [signed Keeper Notes template](Shortcuts/README.md), sign in to the ChatGPT app on this phone and tap **Add to Shortcuts**. Open it in Shortcuts or save the file and tap it in Files. Confirm the actions and continue with steps 5 and 6. Apple requires you to choose your personal trigger separately. The template starts a new chat for each meeting. If the template is absent or you prefer Apple’s ChatGPT extension, use the manual route below.
 
 1. Tap **Open iPhone Settings**. Apple opens Keeper’s page. Go back to the main Settings list. On iOS 26, tap **Apple Intelligence & Siri**, scroll to **Extensions** and tap **ChatGPT → Set Up → Use ChatGPT with an Account**. On iOS 27, tap **Siri → ChatGPT → Set Up**. With Siri AI, use **Siri → Set Up Extensions → ChatGPT → Use Extension**. If it’s already enabled, choose **Sign In**. Use the account with your plan. [See OpenAI’s illustrated guide](https://help.openai.com/en/articles/10269382-setting-up-chatgpt-with-apple-intelligence). Keeper can’t see your sign-in status.
 2. Return to Keeper and tap **I’m signed in → Create a shortcut**. Name the blank shortcut **Keeper Notes**. Add **Get Next Keeper Meeting**. Add **If** and choose **has any value** for the result. An empty result means there is nothing ready to send. Use **Back to Shortcuts** to continue editing.

@@ -669,7 +669,7 @@ private struct AskScopeSheet: View {
                 } header: {
                     Text("Person")
                 } footer: {
-                    Text("Keeper has no speaker labels, so this finds passages near a mention of the name.")
+                    Text("This looks for mentions of the name in the transcript. Saved speaker labels stay on the recording.")
                 }
             }
             .navigationTitle("Search scope")

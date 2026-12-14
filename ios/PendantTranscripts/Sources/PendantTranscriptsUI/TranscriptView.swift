@@ -5,13 +5,16 @@ public struct TranscriptView: View {
     private let recordingID: String
     private let transcript: Transcript?
     private let embeddedInList: Bool
+    private let accessory: (@MainActor (TranscriptSegment) -> AnyView)?
     private let seek: (TimeInterval) -> Void
 
     public init(recordingID: String, transcript: Transcript?, embeddedInList: Bool = false,
+                accessory: (@MainActor (TranscriptSegment) -> AnyView)? = nil,
                 seek: @escaping (TimeInterval) -> Void) {
         self.recordingID = recordingID
         self.transcript = transcript
         self.embeddedInList = embeddedInList
+        self.accessory = accessory
         self.seek = seek
     }
 
@@ -37,10 +40,13 @@ public struct TranscriptView: View {
     private func rows(_ transcript: Transcript) -> some View {
         ForEach(transcript.segments.indices, id: \.self) { index in
             let segment = transcript.segments[index]
-            Button { seek(segment.startOffset) } label: {
-                TranscriptRow(offset: segment.startOffset, text: segment.text)
+            VStack(alignment: .leading, spacing: 0) {
+                Button { seek(segment.startOffset) } label: {
+                    TranscriptRow(offset: segment.startOffset, text: segment.text)
+                }
+                .buttonStyle(.plain)
+                if let accessory { accessory(segment) }
             }
-            .buttonStyle(.plain)
         }
     }
 }
