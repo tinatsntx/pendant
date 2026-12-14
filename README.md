@@ -2,7 +2,7 @@
 
 Pendant Keeper is an iPhone app that keeps a Limitless Pendant working after the Limitless service ends. It copies recordings from the Pendant over Bluetooth, transcribes them on the iPhone so you can search them and jump to the moment you heard, and writes daily notes with Apple's on-device models. Its AI settings can also connect Claude, OpenAI or a model on your Mac, but every feature starts on the iPhone, and text leaves it only for a feature you switch over. The app's code is in [`ios/`](ios/), and setup and everyday use are explained in [`ios/PendantKeeper/README.md`](ios/PendantKeeper/README.md).
 
-[Logos and app icon](docs/brand/)
+[**Pendant Keeper website**](https://pendant-keeper.tinatsntx.chatgpt.site/) · [Logos and app icon](docs/brand/)
 
 ## Installing and updating
 
