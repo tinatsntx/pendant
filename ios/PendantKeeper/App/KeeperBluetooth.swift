@@ -42,7 +42,18 @@ final class KeeperBluetooth: NSObject, KeeperRadio, @preconcurrency CBCentralMan
     }
     private var inboundBytes = 0
     private var closing = false
-    private var resumeID: UUID?
+    private var lookup = KeeperLookup.choose
+    private(set) var searchState = KeeperSearchState.waitingForBluetooth
+    var searchForeground = false {
+        didSet {
+            guard oldValue != searchForeground, case .nearbyOriginal = lookup,
+                  let central, central.state == .poweredOn, !closing, event != nil,
+                  target == nil, draining == nil else { return }
+            // Background discovery requires a service filter. Keep the same search deadline.
+            central.stopScan()
+            scan(central)
+        }
+    }
     /// A sanity bound per connection. A full Pendant holds far less than this.
     private let receiveLimit = 2 * 1024 * 1024 * 1024
 
@@ -77,6 +88,11 @@ final class KeeperBluetooth: NSObject, KeeperRadio, @preconcurrency CBCentralMan
     // Recreate this manager during didFinishLaunching, including a headless restoration launch.
     func openForRestoration() {
         if central == nil {
+            // Never restore an unfiltered foreground search into a later launch.
+            if case .nearbyOriginal = lookup {
+                central = CBCentralManager(delegate: self, queue: .main)
+                return
+            }
             central = CBCentralManager(delegate: self, queue: .main, options: [
                 CBCentralManagerOptionRestoreIdentifierKey: "com.tinatsntx.pendantkeeper.central"
             ])
@@ -90,10 +106,11 @@ final class KeeperBluetooth: NSObject, KeeperRadio, @preconcurrency CBCentralMan
             if watching != nil || (event == nil && (target != nil || draining != nil || restartingPending != nil)) { retire() }
             return
         }
+        if case .nearbyOriginal = lookup { retire() }
         onConnection = connected
         if watching == id { return }
         watching = id
-        resumeID = id
+        lookup = .saved(id)
         returnedAfterLoss = false
         fresh = false
         closing = false
@@ -101,7 +118,10 @@ final class KeeperBluetooth: NSObject, KeeperRadio, @preconcurrency CBCentralMan
         locate()
     }
 
-    func find(previous: UUID?, fresh: Bool) {
+    func find(_ next: KeeperLookup, fresh: Bool) {
+        // Fence off queued callbacks from the broader scan before reusing the radio for a chooser.
+        if case .nearbyOriginal = lookup { retire() }
+        let previous = next.cachedID
         // Promote a standing connection without issuing a second connect. Only retire
         // the central when an earlier link or drain is still live; recreating a restored
         // CBCentralManager on every clean sync churns CoreBluetooth unnecessarily.
@@ -118,7 +138,8 @@ final class KeeperBluetooth: NSObject, KeeperRadio, @preconcurrency CBCentralMan
         watching = nil
         onConnection = nil
         self.fresh = fresh
-        resumeID = previous
+        lookup = next
+        searchState = .waitingForBluetooth
         closing = false
         openForRestoration()
         if promote, let p = target {
@@ -139,12 +160,21 @@ final class KeeperBluetooth: NSObject, KeeperRadio, @preconcurrency CBCentralMan
 
     func centralManagerDidUpdateState(_ central: CBCentralManager) {
         guard central === self.central else { return }
-        guard central.state == .poweredOn else {
+        let power = KeeperRadioPower(central.state)
+        guard power == .poweredOn else {
             if watching != nil {
                 returnedAfterLoss = true
                 clear()
             } else if !closing && event != nil {
-                disconnect(reason: central.state == .unauthorized ? KeeperRadioPower.permissionOff : KeeperRadioPower.off)
+                // restartingPending only remembers which recorder to request once powered on.
+                let busy = target != nil || draining != nil
+                if power.canWaitForSearch(lookup, connecting: busy) {
+                    candidates = [:]
+                    restored = [:]
+                    searchState = .waitingForBluetooth
+                    return
+                }
+                disconnect(reason: power.problem ?? "The iPhone’s Bluetooth service was interrupted.")
             }
             return
         }
@@ -154,14 +184,22 @@ final class KeeperBluetooth: NSObject, KeeperRadio, @preconcurrency CBCentralMan
     private func locate() {
         guard let central, central.state == .poweredOn, target == nil, draining == nil, !closing,
               watching != nil || event != nil else { return }
-        if let id = resumeID {
+        if let id = lookup.cachedID {
             if let p = restored.removeValue(forKey: id) ?? central.retrievePeripherals(withIdentifiers: [id]).first {
                 found(p)
                 return
             }
         }
         for p in central.retrieveConnectedPeripherals(withServices: [Self.service]) { found(p) }
-        if target == nil && draining == nil { central.scanForPeripherals(withServices: [Self.service]) }
+        if target == nil && draining == nil && !closing && central === self.central { scan(central) }
+    }
+
+    private func scan(_ central: CBCentralManager) {
+        // An advertisement need not list every service. Only the original ID can reach
+        // connect, and service/characteristic discovery still has to succeed before .ready.
+        if searchState == .waitingForBluetooth { searchState = .scanning }
+        let filtered = lookup.requiresAdvertisedService(foreground: searchForeground)
+        central.scanForPeripherals(withServices: filtered ? [Self.service] : nil)
     }
 
     private func linkAction(_ p: CBPeripheral) -> KeeperLinkAction {
@@ -172,7 +210,7 @@ final class KeeperBluetooth: NSObject, KeeperRadio, @preconcurrency CBCentralMan
         case .connected: state = .connected
         default: state = .disconnecting
         }
-        return .decide(recorder: p.identifier, wanted: resumeID, state: state, fresh: fresh)
+        return .decide(recorder: p.identifier, wanted: lookup.wanted, state: state, fresh: fresh)
     }
 
     private func found(_ p: CBPeripheral) {
@@ -187,18 +225,29 @@ final class KeeperBluetooth: NSObject, KeeperRadio, @preconcurrency CBCentralMan
 
     func centralManager(_ central: CBCentralManager, didDiscover peripheral: CBPeripheral,
                         advertisementData: [String: Any], rssi RSSI: NSNumber) {
-        guard central === self.central else { return }
+        guard central === self.central, central.state == .poweredOn, !closing else { return }
+        if case let .nearbyOriginal(id) = lookup, peripheral.identifier != id {
+            searchState = .heardOtherSignal
+            return
+        }
         found(peripheral)
     }
 
     func connect(_ id: UUID) {
+        // After a confirmed stop, Sync now can go straight to connect without another find.
+        // Leave the temporary search manager behind before starting that background-capable link.
+        if closing, case .nearbyOriginal = lookup {
+            retire()
+            lookup = .saved(id)
+        }
         openForRestoration()
         guard let central else {
             event?(.failed("The selected Pendant is unavailable.")); return
         }
         if central.state == .unknown || central.state == .resetting {
+            searchState = .waitingForBluetooth
             restartingPending = id
-            resumeID = id
+            lookup = .saved(id)
             closing = false
             return
         }
@@ -207,6 +256,7 @@ final class KeeperBluetooth: NSObject, KeeperRadio, @preconcurrency CBCentralMan
             event?(.failed("The selected Pendant is unavailable.")); return
         }
         candidates[id] = p
+        searchState = .connecting
         central.stopScan()
         closing = false
         pending = []
@@ -229,8 +279,9 @@ final class KeeperBluetooth: NSObject, KeeperRadio, @preconcurrency CBCentralMan
             // Cancelling a pending connect need not produce a disconnect callback.
             // A new central also fences off any late failure from the old request.
             retire()
+            searchState = .waitingForBluetooth
             restartingPending = id
-            resumeID = id
+            lookup = .saved(id)
             closing = false
             openForRestoration()
         case .drain:
@@ -497,6 +548,7 @@ final class KeeperBluetooth: NSObject, KeeperRadio, @preconcurrency CBCentralMan
 
     func retire() {
         closing = true
+        lookup = .choose
         watching = nil
         onConnection = nil
         if let central, central.state == .poweredOn {
