@@ -160,6 +160,7 @@ final class SyncEngine {
     private(set) var candidates: [UUID: String] = [:]
     private(set) var pendant: RememberedPendant?
     private(set) var recoveryNeeded = false
+    private var recoveryFailure: String?
     private(set) var journalProblem: String?
     private(set) var lastOutcome: SyncOutcome?
     private(set) var summary = ArchiveSummary()
@@ -433,6 +434,7 @@ final class SyncEngine {
     private var endingBatch: UUID?
 
     static let idleHint = "Close the Limitless app, keep the Pendant near this iPhone, then tap Sync now."
+    private static let recoveryHint = "The last sync was interrupted. Keep your Pendant nearby and tap “Stop interrupted sync”."
     static let notInRange = "Pendant not in range. Automatic sync resumes when it reconnects."
 
     /// A status whose occupied-slot count fits neither the open nor the inclusive reading of its bounds.
@@ -511,10 +513,22 @@ final class SyncEngine {
         return libraryProblem ?? archiveSetupMessage ?? summary.state
     }
 
+    /// Keep recovery visible until the recorder confirms the stop. A normal, in-progress
+    /// download also has a journal entry, but it belongs in the regular sync progress rows.
+    var interruptedSyncMessage: String? {
+        if phase == .idle { return journalProblem ?? (recoveryNeeded ? recoveryFailure ?? Self.recoveryHint : nil) }
+        guard recoveryNeeded else { return nil }
+        switch purpose {
+        case .cleanup, .freshStatus: return message
+        default: return cleanupScheduled ? message : nil
+        }
+    }
+
     // MARK: Journal
 
     func reloadJournal() {
         guard phase == .idle else { return }
+        recoveryFailure = nil
         lastReconciledGeneration = nil
         do {
             let loaded = try store.load()
@@ -543,9 +557,7 @@ final class SyncEngine {
             lastOutcome = journal.history.last
             outstanding = journal.outstanding ?? []
             recoveryNeeded = journal.active?.batchMayBeActive == true
-            message = journalProblem ?? (recoveryNeeded
-                ? "The last sync was interrupted. \(KeeperAppName.display) must first stop the Pendant’s download on a fresh connection."
-                : Self.idleHint)
+            message = journalProblem ?? (recoveryNeeded ? Self.recoveryHint : Self.idleHint)
         } catch {
             journalProblem = "The sync journal could not be read. Unlock the iPhone and tap Retry. Syncing is blocked until then."
             message = journalProblem ?? ""
@@ -2250,7 +2262,8 @@ final class SyncEngine {
 
     /// An automatic sync passes the grant its wake was checked against. A second reading could fall below the
     /// reserve and expire the attempt before any search, after its wake was spent.
-    private func begin(_ next: Purpose, grant: BackgroundGrant? = nil) {
+    private func begin(_ next: Purpose, grant: BackgroundGrant? = nil, rediscover: Bool = false) {
+        recoveryFailure = nil
         // No discovery, sync or reconciliation while a stopped record cannot be retired.
         guard retireStoppedRecord() else { abandonAttemptBeforeDiscovery(); return }
         holdRelease = nil
@@ -2285,7 +2298,8 @@ final class SyncEngine {
         outOfRange = nil
         linked = false
         arm(timing.find) { [weak self] in
-            self?.giveUp("Couldn’t find the Pendant. Keep it close to the iPhone and make sure the Limitless app is closed.")
+            self?.giveUp(rediscover ? "Keeper couldn’t find your original Pendant nearby."
+                : "Couldn’t find the Pendant. Keep it close to the iPhone and make sure the Limitless app is closed.")
         }
         if attempt == .automatic || next == .reconcile {
             let remaining: TimeInterval?
@@ -2301,7 +2315,16 @@ final class SyncEngine {
         }
         // Bluetooth that is already off or unauthorized is the owner's problem, not the recorder's range.
         if let problem = radio.unavailable { fail(problem); return }
-        find(previous: wanted)
+        if rediscover {
+            // A cancelled pending connect may still report a late failure for the same peripheral.
+            // Retire its central before binding the search to a new generation.
+            radio.retire()
+            message = "Searching nearby for your original Pendant…"
+            recordBluetoothDiagnostic(detail: message)
+        }
+        // With no cached lookup, the radio checks live connections and scans for the service.
+        // Stay in .finding with the journal's target. Only .choosing can offer other Pendants.
+        find(previous: rediscover ? nil : wanted)
     }
 
     /// An attempt that cannot start because the stopped record cannot be retired: no search. The background time and
@@ -2362,8 +2385,11 @@ final class SyncEngine {
     }
 
     /// A find or connect timeout. Only an attempt that never reached the physical link is out of range.
-    private func giveUp(_ reason: String) {
+    private func giveUp(_ reason: String, alreadyLogged: Bool = false) {
         if let problem = radio.unavailable { fail(problem); return }
+        if recoveryNeeded && !alreadyLogged {
+            recordBluetoothDiagnostic(detail: linked ? "Bluetooth connected, but setup did not finish." : reason)
+        }
         if !linked { outOfRange = .timedOut }
         fail(reason)
     }
@@ -2475,7 +2501,13 @@ final class SyncEngine {
                 if phase == .choosing { candidates[id] = name }
                 else if phase == .finding, id == target { connect() }
             case .linked:
-                if phase == .connecting { linked = true }
+                if phase == .connecting {
+                    linked = true
+                    if recoveryNeeded {
+                        message = "Bluetooth connected. Waiting for the Pendant to respond…"
+                        recordBluetoothDiagnostic(detail: message)
+                    }
+                }
             case .ready:
                 guard phase == .connecting else { return }
                 linked = true
@@ -2562,7 +2594,7 @@ final class SyncEngine {
                     end(reason, retryBacklogAfterDisconnect: true)
                 } else {
                     // The system gave up on the connect request before the physical link, like a connect timeout.
-                    giveUp(reason)
+                    giveUp(reason, alreadyLogged: true)
                 }
             }
         } catch {
@@ -3445,9 +3477,13 @@ final class SyncEngine {
         candidates = [:]
         preflightRequest = nil
         stopStatusRequest = nil
-        if gate && purpose != .freshStatus && !automaticCleanupUsed {
+        // A saved peripheral can exist even when it no longer answers. Spend the one cleanup
+        // retry on live discovery if we lost it before link-up. A status check stays status-only.
+        let rediscover = phase == .connecting && !linked && (outOfRange == .timedOut || radioClosed)
+            && target != nil && target == journal.active?.peripheral
+        if gate && !automaticCleanupUsed && (purpose != .freshStatus || rediscover) {
             automaticCleanupUsed = true
-            lastInterruptionDetail = text
+            lastInterruptionDetail = rediscover ? nil : text
             let thenSync = allowRetry && journal.active?.held != true
             if thenSync {
                 manualReconnectRetries -= 1
@@ -3456,9 +3492,11 @@ final class SyncEngine {
                 message = text + " Reconnecting to stop and continue (\(activeManualRetryLabel ?? ""))…"
             } else {
                 activeManualRetryLabel = nil
-                message = text + " Reconnecting to make sure the Pendant stopped sending…"
+                message = purpose == .freshStatus ? "Reconnecting to check the Pendant…"
+                    : text + " Reconnecting to make sure the Pendant stopped sending…"
             }
-            disconnect(then: { [weak self] in self?.begin(.cleanup(thenSync: thenSync)) }, cleanup: true)
+            let retry: Purpose = purpose == .freshStatus ? .freshStatus : .cleanup(thenSync: thenSync)
+            disconnect(then: { [weak self] in self?.begin(retry, rediscover: rediscover) }, cleanup: true)
             return
         }
         if !gate && allowBacklogRetry && radioClosed {
@@ -3511,6 +3549,7 @@ final class SyncEngine {
         message = gate
             ? text + " The Pendant may still be sending. Tap “Stop interrupted sync” with the Pendant nearby."
             : text
+        recoveryFailure = gate ? message : nil
         afterDisconnect = nil
         backgroundDeadline?.cancel()
         backgroundDeadline = nil

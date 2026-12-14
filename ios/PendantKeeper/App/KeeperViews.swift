@@ -10,16 +10,22 @@ struct SyncTab: View {
         NavigationStack {
             List {
                 PendantSectionPickerSection()
-                if engine.phase == .idle, engine.recoveryNeeded || engine.journalProblem != nil {
+                if let recovery = engine.interruptedSyncMessage {
                     Section {
-                        Label(engine.journalProblem ?? "The last sync was interrupted. Stop it on your Pendant before syncing again.",
-                              systemImage: "exclamationmark.triangle.fill")
-                            .foregroundStyle(.orange)
-                        if engine.journalProblem != nil {
-                            Button("Retry") { engine.reloadJournal(); engine.launch() }
+                        if engine.phase == .idle {
+                            Label(recovery, systemImage: "exclamationmark.triangle.fill")
+                                .foregroundStyle(.orange)
+                            if engine.journalProblem != nil {
+                                Button("Retry") { engine.reloadJournal(); engine.launch() }
+                            } else {
+                                Button("Stop interrupted sync") { engine.stopInterruptedSync() }
+                                Button("Check connection") { engine.checkOnFreshConnection() }
+                            }
                         } else {
-                            Button("Stop interrupted sync") { engine.stopInterruptedSync() }
-                            Button("Check connection") { engine.checkOnFreshConnection() }
+                            HStack {
+                                ProgressView()
+                                Text(recovery)
+                            }
                         }
                     }
                 }
@@ -56,7 +62,9 @@ struct SyncTab: View {
                 }
 
                 Section("Sync") {
-                    Text(engine.syncStatusMessage).font(.callout)
+                    if engine.interruptedSyncMessage != engine.syncStatusMessage {
+                        Text(engine.syncStatusMessage).font(.callout)
+                    }
                     if let progress = engine.displayedProgress, engine.phase != .idle || progress.received > 0 {
                         ProgressRows(progress: progress, running: engine.phase != .idle)
                     }
