@@ -515,6 +515,54 @@ private func confirmStop(_ h: Harness, file: StaticString = #filePath, line: UIn
 
 @MainActor
 final class SyncEngineTests: XCTestCase, @unchecked Sendable {
+    @MainActor
+    func testLiveReadingsDuringConfirmedDownloadOnly() async throws {
+        let h = try Harness()
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        h.engine.launch()
+        h.engine.setStorageForeground(true)
+        let link = PendantLinkStatus()
+        link.readAccess = { [weak engine = h.engine] in engine?.pendantLinkAccess ?? .blocked }
+        var samples: [PendantLinkSchedule.Due] = []
+        link.request = { due in samples.append(due); return due }
+        let now = h.clock.date
+        startSync(h, oldest: 1, newest: 3)
+        link.linked()
+        link.tick(now: now)
+        XCTAssertTrue(samples.isEmpty, "START outstanding")
+        h.radio.send(.wrote(.startBatch))
+        link.tick(now: now)
+        XCTAssertTrue(samples.isEmpty, "no pages yet")
+        deliver(h, [1])
+        XCTAssertFalse(h.engine.linkReadsAllowed, "background automation must still wait for idle")
+        let generation = try XCTUnwrap(h.radio.generation)
+        XCTAssertEqual(link.readAccess(), .receiving(recorder: device, generation: generation))
+        link.tick(now: now)
+        XCTAssertEqual(samples, [.init(signal: true, battery: true)])
+        link.battery(Data([78]))
+        link.signal(-57)
+        XCTAssertEqual(link.batteryLabel, "78%")
+        XCTAssertEqual(link.signalLabel, "Strong (−57 dBm)")
+        link.tick(now: now + 5)
+        XCTAssertEqual(samples.count, 1)
+        link.tick(now: now + 15)
+        XCTAssertEqual(samples.last, .init(signal: true, battery: false))
+        h.engine.setStorageForeground(false)
+        link.tick(now: now + 120)
+        XCTAssertEqual(samples.count, 2)
+        h.engine.setStorageForeground(true)
+        link.tick(now: now + 120)
+        XCTAssertEqual(samples.count, 3)
+        XCTAssertEqual(samples.last, .init(signal: true, battery: true))
+        deliver(h, [2, 3])
+        XCTAssertEqual(h.engine.phase, .stopping)
+        link.tick(now: now + 250)
+        XCTAssertEqual(samples.count, 3)
+        confirmStop(h)
+        XCTAssertEqual(h.radio.commands, [.status, .startBatch, .stopBatch, .status])
+        XCTAssertEqual(h.engine.lastOutcome?.received, 3)
+    }
+
     func testReturningToForegroundRestartsScansOnlyWhenProtectedAccessChanges() async throws {
         final class Consumer: ArchiveConsumer {
             var notifications = 0
@@ -2156,6 +2204,89 @@ final class KeeperAutoTranscriptionTests: XCTestCase, @unchecked Sendable {
 
 @MainActor
 final class AutoSyncTests: XCTestCase, @unchecked Sendable {
+    func testUnchangedAutomaticChecksSendOnlyStatusWithoutExtendingTheVerification() async throws {
+        let services = AutomationSpy()
+        let h = try Harness(services: services)
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        h.engine.launch()
+        startSync(h, oldest: 1, newest: 3)
+        deliver(h, [1, 2, 3])
+        h.radio.send(.wrote(.stopBatch))
+        h.radio.send(.payload(status(oldest: 1, newest: 3, request: h.radio.lastRequest)))
+        let verified = try XCTUnwrap(services.state.lastVerified)
+        let history = h.engine.journal.history
+        for elapsed: TimeInterval in [601, 1_200, 3_599, 3_600] {
+            h.clock.date = verified + elapsed
+            let before = h.radio.commands.count
+            h.engine.wakeAutomatic(.foreground)
+            h.radio.send(.found(device, "Synthetic"))
+            h.radio.ready()
+            let request = h.radio.lastRequest
+            h.radio.send(.payload(status(oldest: 1, newest: 3, request: request - 1)))
+            XCTAssertEqual(h.engine.phase, .checkingStatus)
+            h.radio.send(.payload(status(oldest: 1, newest: 3, request: request)))
+            if elapsed < 3_600 {
+                XCTAssertEqual(Array(h.radio.commands.dropFirst(before)), [.status])
+                XCTAssertEqual(h.engine.phase, .idle)
+                XCTAssertEqual(services.state.lastVerified, verified)
+                XCTAssertNil(services.state.lastAutomatic)
+                XCTAssertEqual(services.state.lastCheck, h.clock.date)
+                XCTAssertEqual(h.engine.journal.history, history)
+                XCTAssertNil(h.engine.journal.active)
+            } else {
+                XCTAssertEqual(h.engine.phase, .receiving)
+                deliver(h, [1, 2, 3])
+                confirmStop(h)
+            }
+        }
+    }
+
+    func testAutomaticChecksSkipOnlyCompleteStopCoverage() async throws {
+        enum Scenario: CaseIterable { case coveredGrowth, hole, conflict, sealed, changedSession, capacity, archiveChanged, manual }
+        for scenario in Scenario.allCases {
+            let services = AutomationSpy()
+            let h = try Harness(services: services)
+            defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+            h.engine.launch()
+            startSync(h, oldest: 1, newest: 1)
+            deliver(h, [1])
+            confirmStop(h)
+            let verified = try XCTUnwrap(services.state.lastVerified)
+            h.engine.setAutoFreeAfterSync(true)
+            // 3 starts open. The final status says 1...4 are sealed and 5 is open.
+            h.clock.date += 1_200
+            h.engine.wakeAutomatic(.foreground)
+            h.radio.send(.found(device, "Synthetic"))
+            h.radio.ready()
+            h.radio.send(.payload(status(oldest: 1, newest: 3, request: h.radio.lastRequest, free: 98, total: 100)))
+            deliver(h, [1, 2])
+            h.radio.send(.wrote(.stopBatch))
+            deliver(h, scenario == .hole ? [4, 4] : [3, 4])
+            if scenario == .conflict { deliver(h, [4], override: [4: page(4, stamp: 1_767_225_610_000)]) }
+            h.radio.send(.payload(status(oldest: 1, newest: 5, request: h.radio.lastRequest, free: 96, total: 100)))
+            XCTAssertEqual(h.engine.lastOutcome?.confirmedRecordingGrowth, true)
+            if scenario == .conflict { XCTAssertEqual(h.engine.lastOutcome?.conflicts, 1) }
+            h.clock.date += 1_200
+            if scenario == .archiveChanged { KeeperArchive.archiveChanged() }
+            let before = h.radio.commands.count
+            if scenario == .manual { h.engine.syncNow() } else { h.engine.wakeAutomatic(.foreground) }
+            h.radio.send(.found(device, "Synthetic"))
+            h.radio.ready()
+            h.radio.send(.payload(status(oldest: 1, newest: 5, request: h.radio.lastRequest,
+                                         free: scenario == .sealed ? 95 : scenario == .capacity ? 97 : 96,
+                                         total: scenario == .capacity ? 101 : 100, session: scenario == .changedSession ? 4 : 3)))
+            if scenario == .coveredGrowth {
+                XCTAssertEqual(Array(h.radio.commands.dropFirst(before)), [.status])
+                XCTAssertEqual(h.engine.phase, .idle)
+                XCTAssertEqual(services.state.lastVerified, verified)
+            } else {
+                XCTAssertEqual(h.engine.phase, .receiving, "\(scenario)")
+                h.engine.cancel()
+                confirmStop(h)
+            }
+        }
+    }
+
     func testReopenReminderWorksWithManualOrAutomaticSync() async throws {
         let services = AutomationSpy()
         services.state.enabled = true

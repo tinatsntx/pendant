@@ -25,6 +25,7 @@ final class KeeperBluetooth: NSObject, KeeperRadio, @preconcurrency CBCentralMan
     private var target: CBPeripheral?
     private var tx: CBCharacteristic?
     private var rx: CBCharacteristic?
+    private var notificationsReady: Bool { rx?.isNotifying == true }
     private var assembler = FragmentReassembler(allowUnindexedSingle: true)
     // pendant-cli@5e0eace94042096a74944861cc4d60060cd3aa8f proto/server.proto:140-150.
     // Seed the request IDs to reduce reuse across relaunches. UNVERIFIED across firmware.
@@ -361,7 +362,7 @@ final class KeeperBluetooth: NSObject, KeeperRadio, @preconcurrency CBCentralMan
     }
 
     func write(_ command: KeeperCommand) throws -> UInt32 {
-        guard !closing, let p = target, p.state == .connected, let tx, rx?.isNotifying == true,
+        guard !closing, let p = target, p.state == .connected, let tx, notificationsReady,
               index < UInt32.max, pending.count < 3 else { throw CoreError.conflict }
         let requestID = index
         let data = try command.packet(index: requestID)
@@ -457,19 +458,20 @@ final class KeeperBluetooth: NSObject, KeeperRadio, @preconcurrency CBCentralMan
     }
 
     /// The link the card may read on, or nil: every battery and signal GATT operation, the follow-ups from
-    /// callbacks included, passes this one fence (`PendantLinkFence`): an idle standby link only.
+    /// callbacks included, passes this one fence for standby or a confirmed page stream.
     private func linkStatusPeripheral() -> CBPeripheral? {
         guard let p = target,
               PendantLinkFence.open(closing: closing, draining: draining != nil, standby: watching == p.identifier,
                                     engineAttempt: event != nil, unansweredWrites: pending.count,
-                                    pendantDiscoveries: pendantDiscoveries, connected: p.state == .connected)
+                                    pendantDiscoveries: pendantDiscoveries, connected: p.state == .connected,
+                                    access: link.readAccess(), recorder: p.identifier, generation: generation,
+                                    subscribed: notificationsReady)
         else { return nil }
         return p
     }
 
-    /// The visible Pendant card's reads: `readRSSI`, and the standard battery level. Never a write. Asked only while
-    /// the engine is idle (`SyncEngine.linkReadsAllowed`) and started only through the radio's fence. Returns what
-    /// it started, so a refused read is retried on the next tick.
+    /// The card rate-limits and times out samples. Only service discovery must await its own callback
+    /// even on timeout, since CoreBluetooth does not tag service-discovery replies with a request ID.
     private func readLinkStatus(_ due: PendantLinkSchedule.Due) -> PendantLinkSchedule.Due {
         guard let p = linkStatusPeripheral() else { return .nothing }
         var started = PendantLinkSchedule.Due.nothing
@@ -477,7 +479,7 @@ final class KeeperBluetooth: NSObject, KeeperRadio, @preconcurrency CBCentralMan
             p.readRSSI()
             started.signal = true
         }
-        guard due.battery, !batteryUnavailable else { return started }
+        guard due.battery, !batteryUnavailable, !batteryDiscovery else { return started }
         if let level = batteryCharacteristic {
             p.readValue(for: level)
             started.battery = true
@@ -485,7 +487,7 @@ final class KeeperBluetooth: NSObject, KeeperRadio, @preconcurrency CBCentralMan
             batteryServiceFound = service
             p.discoverCharacteristics([Self.batteryLevel], for: service)
             started.battery = true
-        } else if !batteryDiscovery {
+        } else {
             batteryDiscovery = true
             p.discoverServices([Self.batteryService])
             started.battery = true
@@ -496,8 +498,7 @@ final class KeeperBluetooth: NSObject, KeeperRadio, @preconcurrency CBCentralMan
     private func discoveredBattery(_ p: CBPeripheral, failed: Bool) {
         let service = failed ? nil : (p.services ?? []).first(where: { $0.uuid == Self.batteryService })
         guard linkStatusPeripheral() === p else {
-            // The fence closed meanwhile (an attempt began): keep what was found, start nothing. The next idle tick
-            // resumes from here; nothing is marked unavailable.
+            // Keep what was found, start nothing. The next allowed tick resumes from here.
             if let service { batteryServiceFound = service }
             return
         }
@@ -511,7 +512,7 @@ final class KeeperBluetooth: NSObject, KeeperRadio, @preconcurrency CBCentralMan
     }
 
     private func discoveredBatteryLevel(_ p: CBPeripheral, in s: CBService, failed: Bool) {
-        guard !closing, target === p else { return }
+        guard !closing, target === p, s === batteryServiceFound else { return }
         let found = failed ? nil : (s.characteristics ?? []).first(where: { $0.uuid == Self.batteryLevel })
         let level = found?.properties.contains(.read) == true ? found : nil
         guard linkStatusPeripheral() === p else {
