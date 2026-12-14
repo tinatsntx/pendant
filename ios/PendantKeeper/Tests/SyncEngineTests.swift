@@ -2123,7 +2123,7 @@ final class AutoSyncTests: XCTestCase, @unchecked Sendable {
         policy.unreachable(now: now + 300)
         XCTAssertEqual(policy.state.failures, 1)
         XCTAssertNil(policy.state.retryAt)
-        policy.deferredForNewPages(now: now + 600)
+        policy.succeeded(automatic: true, snapshot: sample, recorder: device, now: now + 600, skipped: false, recordingGrew: true)
         XCTAssertNil(policy.state.lastUnreachable)
         policy.unreachable(now: now + 900)
         policy.succeeded(automatic: true, snapshot: sample, recorder: device, now: now + 1200, skipped: false)
@@ -2210,6 +2210,58 @@ final class AutoSyncTests: XCTestCase, @unchecked Sendable {
         }
     }
 
+    func testStopEnvelopeDistinguishesTrailingPagesFromControlAndUnknownTraffic() async {
+        let ack = message(6, scalar(1, 123))
+        let trailing = notification([page(1)])
+        XCTAssertTrue(StorageFreeingStatus.isBatchEnvelope(ack))
+        XCTAssertTrue(StorageFreeingStatus.isBatchEnvelope(ack + trailing))
+        XCTAssertFalse(StorageFreeingStatus.isControlEnvelope(ack + trailing))
+        for invalid in [Data(), Data([0xff]), scalar(2, 1), message(6, Data([0xff])), ack + message(9, Data())] {
+            XCTAssertFalse(StorageFreeingStatus.isBatchEnvelope(invalid))
+        }
+    }
+
+    func testAutomaticBacklogSyncCreditsOnlyGrowthCoveredByStop() async throws {
+        for extra: UInt32 in [4, 5, 0] {
+            let services = AutomationSpy()
+            let h = try Harness(services: services)
+            defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+            h.engine.launch()
+            startSync(h, oldest: 1, newest: 1)
+            deliver(h, [1])
+            confirmStop(h)
+            XCTAssertEqual(h.engine.lastOutcome?.origin, .manual)
+            XCTAssertNil(services.state.lastAutomatic)
+            let prior = services.state.lastVerified
+            h.engine.setAutoFreeAfterSync(true)
+            XCTAssertTrue(h.engine.autoFreeAfterSync)
+            h.clock.date += 1200
+            h.engine.wakeAutomatic(.foreground)
+            h.radio.send(.found(device, "Synthetic"))
+            h.radio.ready()
+            h.radio.send(.payload(status(oldest: 1, newest: 3, request: h.radio.lastRequest, free: 99998)))
+            XCTAssertEqual(h.engine.automaticExpectation, "In progress")
+            XCTAssertEqual(h.engine.journal.active?.origin, .automatic)
+            deliver(h, [1, 2])
+            h.radio.send(.wrote(.stopBatch))
+            let request = h.radio.lastRequest
+            h.radio.send(.payload(message(6, scalar(1, UInt64(request - 1)))))
+            deliver(h, [extra])
+            // A new session has begun. Page 4 is sealed, 5 is still open, 0 predates the window.
+            h.radio.send(.payload(status(oldest: 1, newest: 5, request: request, free: 99996, session: 4)))
+            XCTAssertEqual(h.engine.lastOutcome?.origin, .automatic)
+            XCTAssertEqual(h.engine.lastOutcome?.outsideWindow, 1)
+            XCTAssertEqual(h.engine.lastOutcome?.confirmedRecordingGrowth, extra == 4)
+            let report = KeeperDiagnosticReport.build(engine: h.engine)
+            XCTAssertTrue(report.contains("origin=manual outsideWindow=0"))
+            XCTAssertTrue(report.contains("origin=automatic outsideWindow=1 confirmedGrowth=\(extra == 4)"))
+            XCTAssertEqual(services.state.lastAutomatic, extra == 4 ? h.clock.date : nil)
+            XCTAssertEqual(services.state.failures, extra == 4 ? 0 : 1)
+            XCTAssertEqual(services.state.lastVerified, prior)
+            XCTAssertFalse(h.engine.recoveryNeeded)
+        }
+    }
+
     func testAutomaticAnomalyKeepsPreviousVerificationAndIncreasesBackoff() async throws {
         let services = AutomationSpy()
         let h = try Harness(services: services)
@@ -2242,10 +2294,14 @@ final class AutoSyncTests: XCTestCase, @unchecked Sendable {
         deliver(h, [1])
         confirmStop(h)
         startSync(h, oldest: 1, newest: 3)
+        XCTAssertEqual(h.engine.automaticExpectation, "After current sync")
         h.close()
         h = try Harness(root: h.root, services: services)
+        XCTAssertEqual(h.engine.automaticExpectation, "After recovery")
+        XCTAssertEqual(h.engine.journal.active?.origin, .manual)
         h.radio.restore(UUID(), state: .connected)
         h.engine.launch()
+        XCTAssertEqual(h.engine.automaticExpectation, "Recovering interrupted sync")
         XCTAssertEqual(h.radio.restorationActions, [.ignore])
         h.radio.restore(device, state: .connected)
         XCTAssertEqual(h.radio.restorationActions.last, .drain)
@@ -2259,6 +2315,7 @@ final class AutoSyncTests: XCTestCase, @unchecked Sendable {
         XCTAssertTrue(h.engine.recoveryNeeded)
         h.radio.send(.payload(offStatus(request: 2)))
         XCTAssertFalse(h.engine.recoveryNeeded)
+        XCTAssertEqual(h.engine.lastOutcome?.origin, .manual)
         XCTAssertEqual(h.radio.commands, [.stopBatch, .status])
         XCTAssertEqual(h.radio.standing, device)
     }
@@ -7038,6 +7095,7 @@ final class StorageSyncIntegrationTests: XCTestCase, @unchecked Sendable {
         record.startConfirmed = true
         record.verified = true
         record.holdLocked = true
+        record.origin = .automatic
         journal.active = record
         journal.outstanding = []
         journal.storageLockPending = "Synthetic"
@@ -8144,6 +8202,8 @@ final class StorageSyncIntegrationTests: XCTestCase, @unchecked Sendable {
         XCTAssertFalse(engine.storagePending)
         XCTAssertEqual(f.writes, [32])
         XCTAssertEqual(engine.lastOutcome?.outsideWindow, 1)
+        XCTAssertEqual(engine.automation?.state.lastAutomatic, f.h.clock.date)
+        XCTAssertEqual(engine.lastOutcome?.confirmedRecordingGrowth, true)
         XCTAssertEqual(engine.automation?.state.lastVerified, prior)
         XCTAssertEqual(engine.automation?.state.lastCheck, f.h.clock.date)
         XCTAssertEqual(engine.automation?.state.failures, 0)
@@ -10289,6 +10349,7 @@ final class DownloadsOnRecoveryTests: XCTestCase, @unchecked Sendable {
             var record = try XCTUnwrap(legacy["active"] as? [String: Any])
             XCTAssertEqual(record["startConfirmed"] as? Bool, true)
             record.removeValue(forKey: "startConfirmed")
+            record.removeValue(forKey: "origin")
             legacy["active"] = record
             let old = h.root.appending(path: "Legacy")
             try FileManager.default.createDirectory(at: old, withIntermediateDirectories: true)
@@ -10297,6 +10358,7 @@ final class DownloadsOnRecoveryTests: XCTestCase, @unchecked Sendable {
             XCTAssertEqual(decoded.active?.id, saved.active?.id)
             XCTAssertEqual(decoded.active?.batchMayBeActive, true)
             XCTAssertNil(decoded.active?.startConfirmed, "a legacy record is unconfirmed")
+            XCTAssertNil(decoded.active?.origin)
         }
     }
 
@@ -11345,6 +11407,10 @@ final class DownloadsOnRecoveryTests: XCTestCase, @unchecked Sendable {
         h.radio.send(.wrote(.stopBatch))
         let stopReq = h.radio.lastRequest
         let commandsBeforeAutoFree = h.radio.commands.count
+        // Hardware sends a response for STOP before the full status for the next request.
+        h.radio.send(.payload(message(6, scalar(1, UInt64(stopReq - 1)))))
+        XCTAssertTrue(h.engine.recoveryNeeded)
+        XCTAssertTrue(acks.isEmpty)
         h.radio.send(.payload(openNewestStatus(requestID: stopReq)))
 
         // Auto-free stays on the same open connection in .freeing (does NOT disconnect).
@@ -11619,6 +11685,10 @@ final class DownloadsOnRecoveryTests: XCTestCase, @unchecked Sendable {
         h.radio.send(.wrote(.stopBatch))
         let stopReq = h.radio.lastRequest
         let commandsBeforeAutoFree = h.radio.commands.count
+        // Hardware sends a response for STOP before the full status for the next request.
+        h.radio.send(.payload(message(6, scalar(1, UInt64(stopReq - 1)))))
+        XCTAssertTrue(h.engine.recoveryNeeded)
+        XCTAssertTrue(acks.isEmpty)
         h.radio.send(.payload(openNewestStatus(requestID: stopReq)))
 
         func waitGET(after priorCount: Int) async throws -> UInt32 {

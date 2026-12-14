@@ -103,8 +103,20 @@ final class SyncEngine {
         var conflicts = 0
         var unverified = 0
         var outsideWindow = 0
-        var confirmedRecordingGrowth = false
         var malformedNotifications = 0
+        var oldestExtra: UInt32?
+        var newestExtra: UInt32?
+        var stopWindow: SyncWindow?
+
+        // Evaluate after draining the archive queue, including pages that arrived during STOP.
+        // The recorder may have started another session while the original range downloaded.
+        var confirmedRecordingGrowth: Bool {
+            guard let oldestExtra, let newestExtra, let stopWindow,
+                  oldestExtra > window.newest, stopWindow.oldest == window.oldest,
+                  stopWindow.totalPages == window.totalPages, stopWindow.agreesWithOccupiedSlots,
+                  let stored = stopWindow.stored else { return false }
+            return newestExtra <= stored.last
+        }
 
         var fraction: Double { window.count == 0 ? 1 : min(1, Double(received) / Double(window.count)) }
         var rate: Double? {
@@ -279,12 +291,11 @@ final class SyncEngine {
     }
     var onArchiveNeedsScheduling: (@MainActor (KeeperArchive) -> Void)?
     let automation: AutoSyncScheduler?
-    private enum Attempt { case manual, automatic }
-    private var attempt: Attempt?
+    private var attempt: SyncOrigin?
     private var checkedSnapshot: TrialStorageSnapshot?
     private var verified = false
     private var skippedRecent = false
-    private var deferredForNewPages = false
+    private var completedWithGrowth = false
     /// This attempt gave up before the recorder's physical link: out of range, not a failure.
     private enum OutOfRange { case timedOut, expired }
     private var outOfRange: OutOfRange?
@@ -765,7 +776,14 @@ final class SyncEngine {
     }
 
     var automaticExpectation: String {
-        if attempt == .automatic { return "In progress" }
+        if isBusy {
+            if cleanupScheduled { return "Recovering interrupted sync" }
+            switch purpose {
+            case .cleanup, .freshStatus: return "Recovering interrupted sync"
+            case .freeBacklog, .reconcile: return "After storage check"
+            case .sync: return attempt == .automatic ? "In progress" : "After current sync"
+            }
+        }
         if recoveryNeeded || journalProblem != nil { return "After recovery" }
         if diskFull { return "After freeing space" }
         if !automaticArchiveReady { return protectedDataAvailable ? "Waiting for archive" : "After unlock" }
@@ -2423,12 +2441,17 @@ final class SyncEngine {
                     storageAnomaly(reason)
                     if freeing == nil, makeFreeing != nil { preserveUnexpected(data, index: outside, detail: reason) }
                 }
-            } else if batch != nil, phase == .stopping, !sawUnresolvedFragment,
+            } else if batch != nil, phase == .stopping, !mayPersistBatchTraffic, !sawUnresolvedFragment,
                       !(StorageFreeingStatus.isControlEnvelope(data) && stopStatusRequest.map({
                           (try? TrialStorageSnapshot.confirmsBatchStopped(data, requestID: $0)) == true }) == true) {
                 // An unconfirmed batch already locked at STOP; this only backs that up. The correlated, control-only OFF
                 // reply the STOP asked for is exempt, so a START that was never submitted does not lock.
                 unresolvedTraffic("Traffic after STOP of a batch whose START was never confirmed")
+            } else if batch != nil, phase == .stopping, usesBacklogAutoFree, mayPersistBatchTraffic,
+                      !sawUnresolvedFragment, !StorageFreeingStatus.isBatchEnvelope(data) {
+                // A separate STOP acknowledgement is normal. Pages still go through capture below.
+                // Unknown or malformed traffic must never authorize a storage write.
+                unresolvedTraffic("Unexpected traffic while confirming STOP")
             } else if phase == .freeing, let reserved, quiescentDelivery(data, on: reserved) { return }
         }
         if endingBatch != nil {
@@ -2721,7 +2744,7 @@ final class SyncEngine {
 
     private func startBatch(state: StorageState, target: UUID) throws {
         let window = SyncWindow(state)
-        let record = SyncRecord(id: UUID(), peripheral: target, window: window, started: now(), batchMayBeActive: true)
+        let record = SyncRecord(id: UUID(), peripheral: target, window: window, started: now(), batchMayBeActive: true, origin: attempt)
         // The journal entry is durable before the batch request is written.
         let scope = try PageScope(device: target.uuidString, session: window.session, epoch: KeeperArchive.epoch)
         // So is the sync's provenance mark, written first: its window is never mistaken for an earlier build's.
@@ -3051,6 +3074,8 @@ final class SyncEngine {
                     }
                 } else {
                     current.outsideWindow += 1
+                    current.oldestExtra = min(current.oldestExtra ?? index, index)
+                    current.newestExtra = max(current.newestExtra ?? index, index)
                 }
             }
         }
@@ -3160,6 +3185,11 @@ final class SyncEngine {
             let confirmed = mayPersistBatchTraffic
             // Before any other condition, so an earlier disqualification never skips it.
             let resolved = fragmentsResolved(at: "the stop status")
+            // Record the matching OFF bounds even when locked or storage freeing is unavailable.
+            // This is evidence for sync reporting only, never a storage-freeing witness.
+            if confirmed, resolved, let stop = try? StorageState(payload: data) {
+                progress?.stopWindow = SyncWindow(stop)
+            }
             if !usesBacklogAutoFree, let witness = batch, confirmed, resolved, freeingAvailable, !reconciliationBlocked,
                protectedDataAvailable, !suppressStorageWork {
                 do {
@@ -3168,7 +3198,6 @@ final class SyncEngine {
                     if reserved == nil { _ = reserve(witness.scope) }
                     stoppedWitness = batch
                 } catch StorageFreeingError.recordingGrew where reserved?.observing != true {
-                    progress?.confirmedRecordingGrowth = true
                     storageFreeingNotice = "The Pendant recorded new pages. Storage freeing will wait for the next sync."
                 } catch {
                     if witness.rejection == nil { storageAnomaly("Invalid batch observation on \(target): \(error)") }
@@ -3248,12 +3277,13 @@ final class SyncEngine {
         result.conflicts = current.conflicts
         result.unverified = current.unverified + current.malformedNotifications
         result.outsideWindow = current.outsideWindow
+        result.confirmedRecordingGrowth = current.confirmedRecordingGrowth
         result.missing = missing
         result.missingRanges = missingRanges
         do { try commit(result, covered: covered) }
         catch { end("The sync stopped cleanly but its record could not be saved (\(error))."); return }
         verified = result.isClean
-        deferredForNewPages = current.confirmedRecordingGrowth && result.hasVerifiedCoverage && !verified
+        completedWithGrowth = current.confirmedRecordingGrowth && result.hasVerifiedCoverage && !verified
         if verified { maintenanceDue = true }
         lastOutcome = result
         outstanding = journal.outstanding ?? []
@@ -3268,9 +3298,8 @@ final class SyncEngine {
             pendingAutoBacklogFree = false
             endingBatch = nil
             stoppedWitness = nil
-            if result.hasVerifiedCoverage, let link = reserved, link.failure == nil,
+            if verified || completedWithGrowth, let link = reserved, link.failure == nil,
                let target, let library, archiveReady, protectedDataAvailable, !maintainingStorage, !exporting {
-                if current.conflicts == 0 && current.unverified == 0 { verified = true }
                 purpose = .freeBacklog
                 resetBacklogSessionState(automatic: true, prefix: complete ? "Synced \(current.newPages.formatted()) new pages." : nil)
                 runBacklogFreeing(link, target: target, library: library)
@@ -3319,7 +3348,7 @@ final class SyncEngine {
 
     private func outcome(for record: SyncRecord, result: SyncOutcome.Result, note: String) -> SyncOutcome {
         var outcome = SyncOutcome(id: record.id, peripheral: record.peripheral, window: record.window, started: record.started,
-                                  finished: now(), result: result, note: note)
+                                  finished: now(), result: result, origin: record.origin, note: note)
         if let window = record.window {
             outcome.needsCoverageReconciliation = result == .interrupted
             outcome.missing = window.count
@@ -3488,7 +3517,9 @@ final class SyncEngine {
         // Only sync attempts hold background time. A queued diagnostics write may be lost on suspension; the
         // file is replaced atomically, so it keeps its earlier contents.
         background?.end()
-        let success = !gate && (verified || skippedRecent)
+        // A complete automatic download with explained growth counts as a sync, but its
+        // original snapshot must not let a later wake skip checking the new recordings.
+        let success = !gate && (verified || skippedRecent || (attempt == .automatic && completedWithGrowth))
         // A verified check satisfies any wake deferred while it ran or before it.
         if success { pendingWakes = [] }
         // A completed check that found no recorder is not a failed refresh. An expired one did not complete.
@@ -3496,10 +3527,9 @@ final class SyncEngine {
         if let automation, let attempt {
             if success, let snapshot = checkedSnapshot, let target {
                 automation.succeeded(automatic: attempt == .automatic, snapshot: snapshot,
-                                     recorder: target, now: now(), skipped: skippedRecent)
+                                     recorder: target, now: now(), skipped: skippedRecent, recordingGrew: completedWithGrowth)
             } else if attempt == .automatic && !waitForUnlock && automation.state.enabled {
-                if !gate && deferredForNewPages { automation.deferredForNewPages(now: now()) }
-                else if !gate, let outOfRange {
+                if !gate, let outOfRange {
                     automation.unreachable(now: now())
                     message = Self.notInRange
                     checkedOutOfRange = outOfRange == .timedOut
@@ -3511,7 +3541,7 @@ final class SyncEngine {
         checkedSnapshot = nil
         verified = false
         skippedRecent = false
-        deferredForNewPages = false
+        completedWithGrowth = false
         outOfRange = nil
         linked = false
         requestedCharging = false

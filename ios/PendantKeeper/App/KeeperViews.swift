@@ -138,6 +138,9 @@ struct SyncTab: View {
                     Section("Last sync") {
                         LabeledContent("Finished", value: last.finished.formatted(date: .abbreviated, time: .shortened))
                         LabeledContent("Status", value: last.result.label)
+                        if let origin = last.origin {
+                            LabeledContent("Started by", value: origin == .automatic ? "Automatic sync" : "Manual sync")
+                        }
                         if last.result != .interrupted {
                             LabeledContent("New", value: "\(last.newPages.formatted()) pages")
                             LabeledContent("Already saved", value: "\(last.replayed.formatted()) pages")
