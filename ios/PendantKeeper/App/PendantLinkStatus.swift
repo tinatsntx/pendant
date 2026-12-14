@@ -60,14 +60,21 @@ enum PendantSignal {
     }
 }
 
-/// When the visible card asks the radio for fresh readings: signal every few seconds, battery once per
-/// connection and then about once a minute. Nothing is read while the card is hidden, nothing is connected, or the
-/// sync engine is doing anything with the Pendant (a batch, a stop or cleanup, a storage check or storage-free
-/// write): the card keeps its last values meanwhile.
+/// Permission for the visible card only. A download must still be on the same physical link when a
+/// discovery callback arrives. A standby permission cannot authorize reads on an attempt.
+enum PendantLinkAccess: Equatable {
+    case blocked
+    case standby
+    case receiving(recorder: UUID, generation: UUID)
+}
+
+/// During a download sample less often to leave the link to the page stream.
 struct PendantLinkSchedule: Equatable {
     static let tick: TimeInterval = 5
     static let signalInterval: TimeInterval = 5
     static let batteryInterval: TimeInterval = 60
+    static let downloadSignalInterval: TimeInterval = 15
+    static let downloadBatteryInterval: TimeInterval = 120
 
     struct Due: Equatable {
         var signal: Bool
@@ -75,27 +82,33 @@ struct PendantLinkSchedule: Equatable {
         static let nothing = Due(signal: false, battery: false)
     }
 
-    static func due(now: Date, connected: Bool, engineIdle: Bool, lastSignal: Date?, lastBattery: Date?) -> Due {
-        guard connected, engineIdle else { return .nothing }
+    static func due(now: Date, connected: Bool, access: PendantLinkAccess, lastSignal: Date?, lastBattery: Date?) -> Due {
+        guard connected, access != .blocked else { return .nothing }
         // A small allowance so a tick that fires a moment early still reads.
         let slack: TimeInterval = 0.5
         func elapsed(_ last: Date?, _ interval: TimeInterval) -> Bool {
             guard let last else { return true }
             return now.timeIntervalSince(last) >= interval - slack || now < last
         }
-        return Due(signal: elapsed(lastSignal, signalInterval), battery: elapsed(lastBattery, batteryInterval))
+        return Due(signal: elapsed(lastSignal, access == .standby ? signalInterval : downloadSignalInterval),
+                   battery: elapsed(lastBattery, access == .standby ? batteryInterval : downloadBatteryInterval))
     }
 }
 
 /// The radio's own fence for every battery and signal GATT operation, including the follow-up steps that run from
-/// callbacks (characteristic discovery, the level read): only an idle standby link. That is a link kept for automatic
-/// sync and not promoted to an attempt (`standby`), with no engine attempt bound (`engineAttempt`), no write
-/// unanswered, no Pendant-service discovery outstanding, not closing or draining, and connected. It stands alongside
-/// `SyncEngine.linkReadsAllowed`, which the card checks before asking.
+/// callbacks (characteristic discovery, the level read). Neither path may overlap a write, Pendant
+/// discovery, drain or disconnect. A download additionally needs a live subscription on the approved link.
 enum PendantLinkFence {
     static func open(closing: Bool, draining: Bool, standby: Bool, engineAttempt: Bool, unansweredWrites: Int,
-                     pendantDiscoveries: Int, connected: Bool) -> Bool {
-        !closing && !draining && standby && !engineAttempt && unansweredWrites == 0 && pendantDiscoveries == 0 && connected
+                     pendantDiscoveries: Int, connected: Bool, access: PendantLinkAccess, recorder: UUID,
+                     generation: UUID?, subscribed: Bool) -> Bool {
+        guard !closing, !draining, unansweredWrites == 0, pendantDiscoveries == 0, connected else { return false }
+        switch access {
+        case .blocked: return false
+        case .standby: return standby && !engineAttempt
+        case .receiving(let id, let attempt):
+            return !standby && engineAttempt && subscribed && id == recorder && attempt == generation
+        }
     }
 }
 
@@ -144,27 +157,58 @@ enum PendantServiceDiscovery {
 @Observable
 final class PendantLinkStatus {
 
+    private enum Sample: Equatable {
+        case waiting, pending(Date), finished
+
+        func expired(at now: Date) -> Bool {
+            guard case .pending(let started) = self else { return false }
+            return now < started || now.timeIntervalSince(started) >= PendantLinkSchedule.tick
+        }
+
+        func display(_ label: String, connected: Bool) -> String {
+            guard connected, label == PendantLinkText.unread else { return label }
+            switch self {
+            case .waiting: return "Waiting"
+            case .pending: return "Reading…"
+            case .finished: return "Unavailable"
+            }
+        }
+    }
+    private var signalSample = Sample.waiting
+    private var batterySample = Sample.waiting
     private(set) var connected = false
     private(set) var batteryPercent: Int?
     private(set) var rssi: Int?
     @ObservationIgnored private var lastSignalRequest: Date?
     @ObservationIgnored private var lastBatteryRequest: Date?
+    /// Installed only by the active card. The radio asks again for each step of a battery read.
+    @ObservationIgnored var readAccess: @MainActor () -> PendantLinkAccess = { .blocked }
     /// Set by the radio: read signal and/or battery now, if the link is still open.
     /// Returns what it actually started; a read the radio's fence refused is retried on the next tick.
     @ObservationIgnored var request: (@MainActor (PendantLinkSchedule.Due) -> PendantLinkSchedule.Due)?
 
     var batteryLabel: String { connected ? PendantBattery.label(batteryPercent) : PendantLinkText.unread }
     var signalLabel: String { connected ? PendantSignal.label(rssi) : PendantLinkText.unread }
+    var displayedBattery: String { batterySample.display(batteryLabel, connected: connected) }
+    var displayedSignal: String { signalSample.display(signalLabel, connected: connected) }
 
-    /// Called by the visible card on each `PendantLinkSchedule.tick`, with `SyncEngine.linkReadsAllowed`.
-    func tick(now: Date = Date(), engineIdle: Bool) {
-        let due = PendantLinkSchedule.due(now: now, connected: connected, engineIdle: engineIdle,
+    func tick(now: Date = Date()) {
+        // A missing callback must not freeze an earlier value. Retry at the ordinary cadence.
+        if signalSample.expired(at: now) { signal(nil) }
+        if batterySample.expired(at: now) { battery(nil) }
+        let due = PendantLinkSchedule.due(now: now, connected: connected, access: readAccess(),
                                           lastSignal: lastSignalRequest, lastBattery: lastBatteryRequest)
         guard due != .nothing, let request else { return }
         // Only a read the radio started waits out its interval.
         let started = request(due)
-        if due.signal, started.signal { lastSignalRequest = now }
-        if due.battery, started.battery { lastBatteryRequest = now }
+        if due.signal, started.signal {
+            lastSignalRequest = now
+            signalSample = .pending(now)
+        }
+        if due.battery, started.battery {
+            lastBatteryRequest = now
+            batterySample = .pending(now)
+        }
     }
 
     func linked() {
@@ -178,6 +222,8 @@ final class PendantLinkStatus {
 
     func closed() {
         connected = false
+        batterySample = .waiting
+        signalSample = .waiting
         batteryPercent = nil
         rssi = nil
         lastSignalRequest = nil
@@ -187,12 +233,14 @@ final class PendantLinkStatus {
     /// A battery read finished: the raw value, or nil for an error or a missing service.
     func battery(_ value: Data?) {
         guard connected else { return }
+        batterySample = .finished
         batteryPercent = PendantBattery.percent(value)
     }
 
     /// A signal read finished: the RSSI, or nil for an error.
     func signal(_ value: Int?) {
         guard connected else { return }
+        signalSample = .finished
         rssi = PendantSignal.dBm(value)
     }
 }

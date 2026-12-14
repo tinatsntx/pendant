@@ -107,6 +107,23 @@ final class SyncEngine {
         var oldestExtra: UInt32?
         var newestExtra: UInt32?
         var stopWindow: SyncWindow?
+        /// Consecutive extra pages seen beyond the original bounds. This never increases batch
+        /// progress, repairs a gap in the journal or qualifies a storage-freeing request.
+        var extraPrefix = 0
+        var invalidatedPage = false
+
+        /// Only after every required page passed verification. A STOP can describe a larger range
+        /// than START. The former open page and every new sealed page must have arrived too.
+        func coversStop(_ stop: SyncWindow, receivedNewest: Bool) -> Bool {
+            guard !invalidatedPage, window.agreesWithOccupiedSlots, stop.agreesWithOccupiedSlots,
+                  stop.oldest == window.oldest, stop.newest >= window.newest,
+                  stop.session == window.session, stop.totalPages == window.totalPages,
+                  stop.count >= window.count, received == window.count,
+                  outsideWindow == 0 || confirmedRecordingGrowth else { return false }
+            if stop.count == window.count { return true }
+            guard receivedNewest else { return false }
+            return stop.count == Int(window.newest - window.oldest) + 1 + extraPrefix
+        }
 
         // Evaluate after draining the archive queue, including pages that arrived during STOP.
         // The recorder may have started another session while the original range downloaded.
@@ -296,6 +313,15 @@ final class SyncEngine {
     private var checkedSnapshot: TrialStorageSnapshot?
     private var verified = false
     private var skippedRecent = false
+    /// Volatile, status-only optimization for recurring automatic checks. Never authorizes freeing.
+    /// Manual sync can always request a full replay, including for a missing local file.
+    private struct CoveredDownload {
+        let recorder: UUID
+        let window: SyncWindow
+        let finished: Date
+        let archiveGeneration: UInt64
+    }
+    private var coveredDownload: CoveredDownload?
     private var completedWithGrowth = false
     /// This attempt gave up before the recorder's physical link: out of range, not a failure.
     private enum OutOfRange { case timedOut, expired }
@@ -486,9 +512,20 @@ final class SyncEngine {
     var journal: SyncJournal { store.journal }
     var journalURL: URL { store.file }
     var isBusy: Bool { phase != .idle }
-    /// The Pendant card may read battery and signal: no batch, stop, cleanup, storage check or storage-free write is
-    /// running or in flight. Read-only; nothing in sync consults it.
+    /// Idle-only gate also used by transcription and other work. Never open it for a download.
     var linkReadsAllowed: Bool { phase == .idle && activeFreeingJobs == 0 && !maintainingStorage }
+    /// Only the visible Pendant card uses this permission. Wait for both the START confirmation
+    /// and an archived page before sampling. Recheck even for follow-up discovery callbacks.
+    var pendantLinkAccess: PendantLinkAccess {
+        guard foreground, protectedDataAvailable, activeFreeingJobs == 0, !maintainingStorage else { return .blocked }
+        if phase == .idle { return .standby }
+        guard phase == .receiving, purpose == .sync, let target, target == pendant?.id,
+              !startResponsePending, let confirmedBatch, confirmedBatch == journal.active?.id,
+              journal.active?.startConfirmed == true, holdRelease == nil, !sawUnresolvedFragment,
+              trialRecorder == nil, reserved == nil, !storagePending, (progress?.received ?? 0) > 0
+        else { return .blocked }
+        return .receiving(recorder: target, generation: connection)
+    }
     var canSync: Bool {
         phase == .idle && activeFreeingJobs == 0 && !maintainingStorage && journalProblem == nil &&
             (recoveryNeeded || (archiveReady && protectedDataAvailable))
@@ -2708,6 +2745,18 @@ final class SyncEngine {
             return
         }
         guard canStartArchive, let library else { end("The archive is unavailable."); return }
+        // A fresh, correlated downloads-off status is required even when we don't need a batch.
+        // Keep this separate from the ten-minute rule above, which can also initiate storage work.
+        if attempt == .automatic, let saved = coveredDownload, saved.recorder == target,
+           saved.window == SyncWindow(state), (0..<3600).contains(receivedAt.timeIntervalSince(saved.finished)),
+           saved.archiveGeneration == KeeperArchive.privacyGeneration, archiveReady, protectedDataAvailable,
+           !storagePending, !storageTrialStarted, !storageTrialPassed, reserved == nil,
+           !downloadsOnStopUsed, !sawUnresolvedFragment, radio.unfinishedMessages.isEmpty,
+           automation?.state.failures == 0, !ioFaulted, !summary.hasEvidence {
+            skippedRecent = true
+            end("Up to date. No new pages to download.")
+            return
+        }
         message = "Preparing the iPhone archive…"
         let generation = connection
         let allowOpenFiles = attempt == .automatic || (attempt == .manual && activeManualRetryLabel != nil)
@@ -2784,6 +2833,7 @@ final class SyncEngine {
     static let downloadsLeftOn = "The Pendant was left downloading outside a Pendant Keeper sync."
 
     private func startBatch(state: StorageState, target: UUID) throws {
+        coveredDownload = nil
         let window = SyncWindow(state)
         let record = SyncRecord(id: UUID(), peripheral: target, window: window, started: now(), batchMayBeActive: true, origin: attempt)
         // The journal entry is durable before the batch request is written.
@@ -3115,6 +3165,14 @@ final class SyncEngine {
                     }
                 } else {
                     current.outsideWindow += 1
+                    // Out-of-order extras may cost a later replay. Never bridge a hole or count a repeat.
+                    switch result {
+                    case .stored, .replay, .restored:
+                        if UInt64(index) == UInt64(current.window.newest) + 1 + UInt64(current.extraPrefix) {
+                            current.extraPrefix += 1
+                        }
+                    case .unverified, .conflict: break
+                    }
                     current.oldestExtra = min(current.oldestExtra ?? index, index)
                     current.newestExtra = max(current.newestExtra ?? index, index)
                 }
@@ -3124,8 +3182,11 @@ final class SyncEngine {
             automation?.addedAudio(seconds: newAudioSeconds, now: time, firstInBatch: !requestedCharging)
             requestedCharging = true
         }
-        if let invalidated, receivedIndices.remove(invalidated) != nil, current.window.requires(invalidated) {
-            current.received -= 1
+        if let invalidated {
+            current.invalidatedPage = true
+            if receivedIndices.remove(invalidated) != nil, current.window.requires(invalidated) {
+                current.received -= 1
+            }
         }
         setProgress(current)
         if let failure {
@@ -3325,6 +3386,12 @@ final class SyncEngine {
         catch { end("The sync stopped cleanly but its record could not be saved (\(error))."); return }
         verified = result.isClean
         completedWithGrowth = current.confirmedRecordingGrowth && result.hasVerifiedCoverage && !verified
+        if let recorder = record.peripheral, let stop = current.stopWindow,
+           result.hasVerifiedCoverage, !sawUnresolvedFragment, !downloadsOnStopUsed,
+           current.coversStop(stop, receivedNewest: receivedIndices.contains(window.newest)) {
+            coveredDownload = CoveredDownload(recorder: recorder, window: stop, finished: result.finished,
+                                              archiveGeneration: KeeperArchive.privacyGeneration)
+        }
         if verified { maintenanceDue = true }
         lastOutcome = result
         outstanding = journal.outstanding ?? []

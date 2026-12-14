@@ -220,30 +220,39 @@ struct SyncTab: View {
     }
 }
 
-/// The Pendant card: battery from the standard Battery Service and signal from `readRSSI`, read on the open link
-/// only while this is on screen with Keeper in the foreground, and only while the sync engine is idle (the last
-/// values stay meanwhile). "—" when nothing is connected or a read fails. Read-only; sync is untouched.
+/// Only this visible, active card requests readings. Discovery callbacks consult the same live permission.
 private struct PendantStatusRows: View {
     @Environment(PendantLinkStatus.self) private var link
     @Environment(SyncEngine.self) private var engine
     @Environment(\.scenePhase) private var scenePhase
 
     var body: some View {
-        LabeledContent("Battery", value: link.batteryLabel)
-            .accessibilityValue(link.batteryLabel == PendantLinkText.unread ? "Not available" : link.batteryLabel)
+        if link.connected {
+            LabeledContent("Bluetooth") {
+                Label("Connected", systemImage: "checkmark.circle.fill").foregroundStyle(.green)
+            }
+        }
+        LabeledContent("Battery", value: link.displayedBattery)
+            .accessibilityValue(link.connected ? link.displayedBattery : "Not connected")
             // Restarted on every scene change; SwiftUI doesn't cancel a task when Keeper goes to the background.
             .task(id: scenePhase) {
-                guard scenePhase == .active else { return }
+                guard !Task.isCancelled else { return }
+                guard scenePhase == .active else {
+                    link.readAccess = { .blocked }
+                    return
+                }
+                link.readAccess = { [weak engine] in engine?.pendantLinkAccess ?? .blocked }
                 while !Task.isCancelled, scenePhase == .active {
-                    link.tick(engineIdle: engine.linkReadsAllowed)
+                    link.tick()
                     try? await Task.sleep(for: .seconds(PendantLinkSchedule.tick))
                 }
             }
+            .onDisappear { link.readAccess = { .blocked } }
             // A new link, or a sync just ended: read now rather than at the next tick (the schedule rate-limits).
             .onChange(of: link.connected) { readNowIfActive() }
             .onChange(of: engine.linkReadsAllowed) { readNowIfActive() }
-        LabeledContent("Signal", value: link.signalLabel)
-            .accessibilityValue(link.signalLabel == PendantLinkText.unread ? "Not available" : link.signalLabel)
+        LabeledContent("Signal", value: link.displayedSignal)
+            .accessibilityValue(link.connected ? link.displayedSignal : "Not connected")
         if !link.connected {
             Text("Battery and signal show while the Pendant is connected.")
                 .font(.footnote).foregroundStyle(.secondary)
@@ -252,7 +261,7 @@ private struct PendantStatusRows: View {
 
     private func readNowIfActive() {
         guard scenePhase == .active else { return }
-        link.tick(engineIdle: engine.linkReadsAllowed)
+        link.tick()
     }
 }
 
@@ -279,6 +288,10 @@ private struct ProgressRows: View {
                  + (progress.conflicts + progress.unverified > 0 ? " · \((progress.conflicts + progress.unverified).formatted()) skipped" : ""))
                 .font(.caption)
                 .foregroundStyle(.secondary)
+            if running, progress.replayed > progress.newPages, progress.received < progress.window.count {
+                Text("The Pendant sends older pages too. Keeper checks them without adding duplicate recordings.")
+                    .font(.footnote).foregroundStyle(.secondary)
+            }
         }
         .padding(.vertical, 4)
     }

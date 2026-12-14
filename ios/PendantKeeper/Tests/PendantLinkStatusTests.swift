@@ -78,29 +78,30 @@ final class PendantLinkStatusTests: XCTestCase {
 
     func testScheduleReadsSignalEveryTickAndBatteryAboutOnceAMinute() {
         let start = Date(timeIntervalSince1970: 1_000_000)
-        XCTAssertEqual(PendantLinkSchedule.due(now: start, connected: false, engineIdle: true, lastSignal: nil, lastBattery: nil), .nothing)
-        XCTAssertEqual(PendantLinkSchedule.due(now: start, connected: true, engineIdle: true, lastSignal: nil, lastBattery: nil),
+        XCTAssertEqual(PendantLinkSchedule.due(now: start, connected: false, access: .standby, lastSignal: nil, lastBattery: nil), .nothing)
+        XCTAssertEqual(PendantLinkSchedule.due(now: start, connected: true, access: .standby, lastSignal: nil, lastBattery: nil),
                        .init(signal: true, battery: true))
         let tick = start.addingTimeInterval(PendantLinkSchedule.tick)
-        XCTAssertEqual(PendantLinkSchedule.due(now: tick, connected: true, engineIdle: true, lastSignal: start, lastBattery: start),
+        XCTAssertEqual(PendantLinkSchedule.due(now: tick, connected: true, access: .standby, lastSignal: start, lastBattery: start),
                        .init(signal: true, battery: false))
-        XCTAssertEqual(PendantLinkSchedule.due(now: start.addingTimeInterval(1), connected: true, engineIdle: true, lastSignal: start, lastBattery: start),
+        XCTAssertEqual(PendantLinkSchedule.due(now: start.addingTimeInterval(1), connected: true, access: .standby, lastSignal: start, lastBattery: start),
                        .nothing)
-        XCTAssertEqual(PendantLinkSchedule.due(now: start.addingTimeInterval(60), connected: true, engineIdle: true, lastSignal: start, lastBattery: start),
+        XCTAssertEqual(PendantLinkSchedule.due(now: start.addingTimeInterval(60), connected: true, access: .standby, lastSignal: start, lastBattery: start),
                        .init(signal: true, battery: true))
-        // Nothing is read while the engine is busy (batch, stop, cleanup, storage check or storage-free write).
-        XCTAssertEqual(PendantLinkSchedule.due(now: start, connected: true, engineIdle: false, lastSignal: nil, lastBattery: nil),
+        // Blocked during setup, stop, cleanup and storage work.
+        XCTAssertEqual(PendantLinkSchedule.due(now: start, connected: true, access: .blocked, lastSignal: nil, lastBattery: nil),
                        .nothing)
-        XCTAssertEqual(PendantLinkSchedule.due(now: start.addingTimeInterval(600), connected: true, engineIdle: false,
+        XCTAssertEqual(PendantLinkSchedule.due(now: start.addingTimeInterval(600), connected: true, access: .blocked,
                                                lastSignal: start, lastBattery: start), .nothing)
         // A clock set backwards doesn't stall the reads.
-        XCTAssertEqual(PendantLinkSchedule.due(now: start.addingTimeInterval(-30), connected: true, engineIdle: true, lastSignal: start, lastBattery: start),
+        XCTAssertEqual(PendantLinkSchedule.due(now: start.addingTimeInterval(-30), connected: true, access: .standby, lastSignal: start, lastBattery: start),
                        .init(signal: true, battery: true))
     }
 
     @MainActor
     func testLinkStatusShowsReadingsOnlyWhileConnected() async throws {
         let link = PendantLinkStatus()
+        link.readAccess = { .standby }
         var requests: [PendantLinkSchedule.Due] = []
         link.request = { due in
             requests.append(due)
@@ -109,7 +110,7 @@ final class PendantLinkStatusTests: XCTestCase {
         let start = Date(timeIntervalSince1970: 2_000_000)
 
         // Nothing connected: dashes, and no read is asked for.
-        link.tick(now: start, engineIdle: true)
+        link.tick(now: start)
         XCTAssertTrue(requests.isEmpty)
         link.battery(Data([90]))
         link.signal(-60)
@@ -118,7 +119,7 @@ final class PendantLinkStatusTests: XCTestCase {
 
         link.linked()
         XCTAssertEqual(link.batteryLabel, "—", "nothing read yet on this link")
-        link.tick(now: start, engineIdle: true)
+        link.tick(now: start)
         XCTAssertEqual(requests, [.init(signal: true, battery: true)])
         link.battery(Data([96]))
         link.signal(-58)
@@ -126,21 +127,23 @@ final class PendantLinkStatusTests: XCTestCase {
         XCTAssertEqual(link.signalLabel, "Strong (−58 dBm)")
 
         // Signal updates on later ticks while connected; battery waits for its own interval.
-        link.tick(now: start.addingTimeInterval(5), engineIdle: true)
+        link.tick(now: start.addingTimeInterval(5))
         XCTAssertEqual(requests.last, .init(signal: true, battery: false))
         link.signal(-83)
         XCTAssertEqual(link.signalLabel, "Weak (−83 dBm)")
-        link.tick(now: start.addingTimeInterval(6), engineIdle: true)
+        link.tick(now: start.addingTimeInterval(6))
         XCTAssertEqual(requests.count, 2, "no read before the next interval")
 
-        // While the engine is busy, no read is asked for and the last values stay; the first idle tick reads.
+        // While sampling is blocked, no read is asked for and the last values stay; the first idle tick reads.
         let before = requests.count
-        link.tick(now: start.addingTimeInterval(120), engineIdle: false)
-        link.tick(now: start.addingTimeInterval(180), engineIdle: false)
+        link.readAccess = { .blocked }
+        link.tick(now: start.addingTimeInterval(120))
+        link.tick(now: start.addingTimeInterval(180))
         XCTAssertEqual(requests.count, before)
         XCTAssertEqual(link.signalLabel, "Weak (−83 dBm)")
         XCTAssertEqual(link.batteryLabel, "96%")
-        link.tick(now: start.addingTimeInterval(181), engineIdle: true)
+        link.readAccess = { .standby }
+        link.tick(now: start.addingTimeInterval(181))
         XCTAssertEqual(requests.last, .init(signal: true, battery: true))
 
         // A failed read shows a dash rather than the old value.
@@ -159,7 +162,7 @@ final class PendantLinkStatusTests: XCTestCase {
         XCTAssertEqual(link.signalLabel, "—")
         XCTAssertFalse(link.connected)
         link.linked()
-        link.tick(now: start.addingTimeInterval(200), engineIdle: true)
+        link.tick(now: start.addingTimeInterval(200))
         XCTAssertEqual(requests.last, .init(signal: true, battery: true))
     }
 
@@ -167,6 +170,7 @@ final class PendantLinkStatusTests: XCTestCase {
     @MainActor
     func testARefusedReadIsRetriedOnTheNextTick() async throws {
         let link = PendantLinkStatus()
+        link.readAccess = { .standby }
         var requests: [PendantLinkSchedule.Due] = []
         var accept = PendantLinkSchedule.Due.nothing
         link.request = { due in
@@ -175,29 +179,61 @@ final class PendantLinkStatusTests: XCTestCase {
         }
         let start = Date(timeIntervalSince1970: 3_000_000)
         link.linked()
-        link.tick(now: start, engineIdle: true)
-        link.tick(now: start.addingTimeInterval(5), engineIdle: true)
+        link.tick(now: start)
+        link.tick(now: start.addingTimeInterval(5))
         XCTAssertEqual(requests, [.init(signal: true, battery: true), .init(signal: true, battery: true)])
         // Signal accepted, battery refused (a Pendant discovery outstanding): only the battery is asked again.
         accept = .init(signal: true, battery: false)
-        link.tick(now: start.addingTimeInterval(10), engineIdle: true)
-        link.tick(now: start.addingTimeInterval(11), engineIdle: true)
+        link.tick(now: start.addingTimeInterval(10))
+        link.tick(now: start.addingTimeInterval(11))
         XCTAssertEqual(requests.last, .init(signal: false, battery: true))
         accept = .init(signal: true, battery: true)
-        link.tick(now: start.addingTimeInterval(12), engineIdle: true)
+        link.tick(now: start.addingTimeInterval(12))
         XCTAssertEqual(requests.last, .init(signal: false, battery: true))
         let count = requests.count
-        link.tick(now: start.addingTimeInterval(13), engineIdle: true)
+        link.tick(now: start.addingTimeInterval(13))
         XCTAssertEqual(requests.count, count, "both accepted: nothing due again yet")
     }
 
-    /// The radio's fence: only an idle standby link. Any attempt, unanswered write, Pendant discovery, closing,
-    /// draining or missing link closes it.
-    func testTheRadioFenceOpensOnlyOnAnIdleStandbyLink() {
+    @MainActor
+    func testMissingCallbacksExpireAndDownloadSamplingRecovers() async throws {
+        let link = PendantLinkStatus()
+        link.linked()
+        XCTAssertEqual(link.displayedBattery, "Waiting")
+        let recorder = UUID(), generation = UUID()
+        link.readAccess = { .receiving(recorder: recorder, generation: generation) }
+        var requests: [PendantLinkSchedule.Due] = []
+        link.request = { due in requests.append(due); return due }
+        let now = Date(timeIntervalSince1970: 1_000_000)
+        link.tick(now: now)
+        XCTAssertEqual(link.displayedBattery, "Reading…")
+        link.battery(Data([89]))
+        link.signal(-55)
+        link.tick(now: now + 120)
+        XCTAssertEqual(link.displayedBattery, "89%")
+        link.tick(now: now + 125)
+        XCTAssertEqual(link.displayedBattery, "Unavailable")
+        XCTAssertEqual(link.displayedSignal, "Unavailable")
+        XCTAssertEqual(requests.count, 2)
+        link.tick(now: now + 240)
+        XCTAssertEqual(requests.count, 3)
+        XCTAssertEqual(requests.last, .init(signal: true, battery: true))
+        link.battery(Data([84]))
+        link.signal(-70)
+        XCTAssertEqual(link.displayedBattery, "84%")
+        XCTAssertEqual(link.displayedSignal, "Fair (−70 dBm)")
+        link.closed()
+        XCTAssertEqual(link.displayedBattery, "—")
+        link.linked()
+        XCTAssertEqual(link.displayedSignal, "Waiting")
+    }
+
+    func testStandbyPermissionOpensOnlyOnAnIdleStandbyLink() {
         func fence(closing: Bool = false, draining: Bool = false, standby: Bool = true, engineAttempt: Bool = false,
                    writes: Int = 0, discoveries: Int = 0, connected: Bool = true) -> Bool {
             PendantLinkFence.open(closing: closing, draining: draining, standby: standby, engineAttempt: engineAttempt,
-                                  unansweredWrites: writes, pendantDiscoveries: discoveries, connected: connected)
+                                  unansweredWrites: writes, pendantDiscoveries: discoveries, connected: connected,
+                                  access: .standby, recorder: UUID(), generation: nil, subscribed: false)
         }
         XCTAssertTrue(fence())
         XCTAssertFalse(fence(closing: true))
@@ -209,17 +245,40 @@ final class PendantLinkStatusTests: XCTestCase {
         XCTAssertFalse(fence(connected: false))
     }
 
-    /// Reads are asked for only while the engine is idle, only in the foreground; every battery and signal GATT
-    /// operation in the radio, the follow-ups from callbacks included, passes the one fence, and a follow-up that
-    /// finds it closed starts nothing.
-    func testReadsAreBlockedWhileTheEngineIsNotIdleOrKeeperIsInTheBackground() throws {
+    func testDownloadPermissionRequiresTheSameLiveStreamAndNoRadioWork() {
+        let recorder = UUID(), generation = UUID()
+        func fence(closing: Bool = false, draining: Bool = false, standby: Bool = false, engineAttempt: Bool = true,
+                   writes: Int = 0, discoveries: Int = 0, connected: Bool = true, subscribed: Bool = true,
+                   permission: PendantLinkAccess? = nil) -> Bool {
+            PendantLinkFence.open(closing: closing, draining: draining, standby: standby, engineAttempt: engineAttempt,
+                                  unansweredWrites: writes, pendantDiscoveries: discoveries, connected: connected,
+                                  access: permission ?? .receiving(recorder: recorder, generation: generation),
+                                  recorder: recorder, generation: generation, subscribed: subscribed)
+        }
+        XCTAssertTrue(fence())
+        XCTAssertFalse(fence(permission: .blocked))
+        XCTAssertFalse(fence(permission: .standby))
+        XCTAssertFalse(fence(permission: .receiving(recorder: UUID(), generation: generation)))
+        XCTAssertFalse(fence(permission: .receiving(recorder: recorder, generation: UUID())))
+        XCTAssertFalse(fence(closing: true))
+        XCTAssertFalse(fence(draining: true))
+        XCTAssertFalse(fence(standby: true))
+        XCTAssertFalse(fence(engineAttempt: false))
+        XCTAssertFalse(fence(writes: 1))
+        XCTAssertFalse(fence(discoveries: 1))
+        XCTAssertFalse(fence(connected: false))
+        XCTAssertFalse(fence(subscribed: false))
+    }
+
+    func testOnlyTheActiveCardCanStartReadsAndAllFollowUpsRecheckTheFence() throws {
         let engine = try keeperSource("SyncEngine.swift")
         XCTAssertTrue(engine.contains("var linkReadsAllowed: Bool { phase == .idle && activeFreeingJobs == 0 && !maintainingStorage }"))
         XCTAssertEqual(engine.components(separatedBy: "linkReadsAllowed").count - 1, 1, "sync never consults it")
         let views = try keeperSource("KeeperViews.swift")
         let card = section(views, from: "private struct PendantStatusRows: View {", to: "\n}\n")
-        XCTAssertTrue(card.contains(".task(id: scenePhase) {\n                guard scenePhase == .active else { return }"))
-        XCTAssertEqual(card.components(separatedBy: "link.tick(engineIdle: engine.linkReadsAllowed)").count - 1, 2)
+        XCTAssertTrue(card.contains("guard scenePhase == .active else {\n                    link.readAccess = { .blocked }"))
+        XCTAssertTrue(card.contains("link.readAccess = { [weak engine] in engine?.pendantLinkAccess ?? .blocked }"))
+        XCTAssertTrue(card.contains(".onDisappear { link.readAccess = { .blocked } }"))
         XCTAssertEqual(card.components(separatedBy: "link.tick(").count - 1, 2)
         XCTAssertTrue(card.contains("private func readNowIfActive() {\n        guard scenePhase == .active else { return }"))
 
@@ -227,7 +286,10 @@ final class PendantLinkStatusTests: XCTestCase {
         let fence = section(radio, from: "    private func linkStatusPeripheral() -> CBPeripheral? {", to: "\n    }\n")
         XCTAssertTrue(fence.contains("PendantLinkFence.open(closing: closing, draining: draining != nil, standby: watching == p.identifier,"))
         XCTAssertTrue(fence.contains("engineAttempt: event != nil, unansweredWrites: pending.count,"))
-        XCTAssertTrue(fence.contains("pendantDiscoveries: pendantDiscoveries, connected: p.state == .connected)"))
+        XCTAssertTrue(fence.contains("pendantDiscoveries: pendantDiscoveries, connected: p.state == .connected,"))
+        XCTAssertTrue(fence.contains("access: link.readAccess(), recorder: p.identifier, generation: generation,"))
+        XCTAssertTrue(fence.contains("subscribed: notificationsReady"))
+        XCTAssertTrue(radio.contains("private var notificationsReady: Bool { rx?.isNotifying == true }"))
         let read = section(radio, from: "    private func readLinkStatus(", to: "\n    }\n")
         XCTAssertTrue(read.contains("guard let p = linkStatusPeripheral() else { return .nothing }"))
         for (name, end) in [("    private func discoveredBattery(", "\n    }\n"), ("    private func discoveredBatteryLevel(", "\n    }\n")] {
@@ -313,7 +375,7 @@ final class PendantLinkStatusTests: XCTestCase {
         }
         XCTAssertTrue(reads.contains("p.readRSSI()"))
         XCTAssertTrue(reads.contains("p.readValue(for: level)"))
-        XCTAssertTrue(reads.contains("} else if !batteryDiscovery {"))
+        XCTAssertTrue(reads.contains("guard due.battery, !batteryUnavailable, !batteryDiscovery else { return started }"))
         XCTAssertTrue(reads.contains("p.discoverServices([Self.batteryService])"))
         // The battery value's branch never sees the Pendant's notifications.
         XCTAssertTrue(value.contains("guard !closing, target === p, c === batteryCharacteristic else { return }"))
