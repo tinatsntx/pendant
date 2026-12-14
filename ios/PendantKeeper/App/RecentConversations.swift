@@ -15,56 +15,6 @@ extension RecentConversation {
     }
 }
 
-#if KEEPER_AI_NETWORK
-@available(iOS 26.0, *)
-private struct MeetingShortcutSetup: View {
-    @Environment(\.dismiss) private var dismiss
-    @AppStorage("keeper.meetingAutomation.enabledSince") private var since: Double = 0
-    @State private var watching = PlaybackTimes.saved.watching(at: Date())
-
-    var body: some View {
-        NavigationStack {
-            List {
-                Section {
-                    Toggle("Allow meeting text in Shortcuts", isOn: Binding(
-                        get: { since > 0 },
-                        set: { since = $0 ? Date().timeIntervalSince1970 : 0 }
-                    ))
-                } footer: {
-                    Text("While unlocked, any shortcut you run can get one recent meeting transcript per run without asking again. Only verified, non-Private conversations starting after you turn this on qualify. Your shortcut controls where the text goes. ChatGPT may save it to your account. Turning this off stops future requests.")
-                }
-                Section("Set up once") {
-                    Text("1. In Settings → Apple Intelligence & Siri → ChatGPT, sign in to your paid account.")
-                    Text("2. In Shortcuts, make a shortcut with Get Next Keeper Meeting, then If the result has any value.")
-                    Text("3. Inside If, add Use Model. Choose ChatGPT as the extension model. Insert the meeting result as the prompt. Choose text output and leave Follow Up off.")
-                    Text("4. Add Save Keeper Meeting Notes inside If. Set Original Meeting to the first action’s result and Notes to the model’s response.")
-                    Text("5. In Automation, run this shortcut immediately when you open an app you use often, like Mail. Allow access when iOS asks.")
-                }
-                Section {
-                    Toggle("Watching TV", isOn: Binding(
-                        get: { watching },
-                        set: { next in
-                            PlaybackTimes.saved.setWatching(next, at: Date())
-                            watching = next
-                        }
-                    ))
-                } header: {
-                    Text("Skip background speech")
-                } footer: {
-                    Text("For Netflix on this phone, add two App automations in Shortcuts. Run Set Keeper TV Mode with Watching TV on when Netflix opens and off when it closes. For a separate TV, use this switch. Mode ends after four hours. Audio stays available. Real tasks during this time may also be skipped.")
-                }
-                Section("When notes appear") {
-                    Text("Each run looks back 24 hours for a new conversation with work or commitment cues, at least two minutes after its last transcript. Timing depends on sync, transcription and iOS. Open the conversation marked Notes ready. Keeper keeps the latest 128 requests and drafts on this phone.")
-                }
-            }
-            .navigationTitle("ChatGPT & TV mode")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar { Button("Done") { dismiss() } }
-        }
-    }
-}
-#endif
-
 struct MeetingRoute: Hashable {
     let day: String
     let anchor: PassageAnchor
@@ -125,7 +75,6 @@ struct RecentConversations: View {
     @State private var speechIssue: String?
     @State private var setup = false
     #if KEEPER_AI_NETWORK
-    @State private var showAutomation = false
     @AppStorage("keeper.meetingAutomation.lastSave") private var lastSave: Double = 0
     @State private var drafted: Set<String> = []
     #endif
@@ -147,17 +96,6 @@ struct RecentConversations: View {
         if earlierDay == nil {
             Section {
                 status
-                #if KEEPER_AI_NETWORK
-                if #available(iOS 26.0, *) {
-                    Button { showAutomation = true } label: {
-                        Label("ChatGPT & TV mode", systemImage: "wand.and.stars")
-                    }
-                    .sheet(isPresented: $showAutomation, onDismiss: { retry &+= 1 }) {
-                        MeetingShortcutSetup()
-                    }
-                    .task(id: lastSave) { drafted = MeetingShortcuts.draftIDs() }
-                }
-                #endif
             }
             .sheet(isPresented: $setup) {
                 NavigationStack {
@@ -181,6 +119,12 @@ struct RecentConversations: View {
                     .toolbar { Button("Done") { setup = false; automation.retryRecent() } }
                 }
             }
+            #if KEEPER_AI_NETWORK
+            if #available(iOS 26.0, *) {
+                MeetingSetupRows { retry &+= 1 }
+                    .task(id: lastSave) { drafted = MeetingShortcuts.draftIDs() }
+            }
+            #endif
         }
         Section {
             if !key.active || unavailable {
@@ -694,8 +638,15 @@ private struct MeetingEditor: View {
             VStack(alignment: .leading, spacing: 12) {
                 if opened {
                     Text("Select the text, open Writing Tools, then choose Compose. Ask ChatGPT to follow the prompt above the transcript.")
-                    Text("Sign in under Settings → Apple Intelligence & Siri → ChatGPT to use your plan. Copy any results you want to keep before closing.")
+                    Text("Copy any results you want to keep before closing.")
                         .font(.footnote).foregroundStyle(.secondary)
+                    #if KEEPER_AI_NETWORK
+                    NavigationLink("Connect a ChatGPT account") {
+                        List { ChatGPTAccountGuide() }
+                            .navigationTitle("Connect ChatGPT")
+                            .navigationBarTitleDisplayMode(.inline)
+                    }
+                    #endif
                     TextEditor(text: $draft, selection: $selection)
                         .writingToolsBehavior(.complete)
                         .accessibilityLabel("Meeting prompt and editable transcript copy")

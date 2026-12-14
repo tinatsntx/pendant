@@ -1,10 +1,55 @@
 import Foundation
 import XCTest
+@testable import PendantKeeper
 
 final class PhoneConversationTests: XCTestCase {
     private func app(_ file: String) throws -> String {
         let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
         return try String(contentsOf: root.appendingPathComponent("App/" + file), encoding: .utf8)
+    }
+
+    func testMeetingSetupHasWorkingDestinationsAndSeparateTVControls() throws {
+        let today = try app("RecentConversations.swift")
+        XCTAssertTrue(today.contains("MeetingSetupRows"))
+        XCTAssertTrue(today.contains("ChatGPTAccountGuide()"))
+        XCTAssertFalse(today.contains("ChatGPT & TV mode"))
+        XCTAssertFalse(today.contains("Settings → Apple Intelligence & Siri → ChatGPT"))
+        let guide = try app("MeetingSetup.swift")
+        XCTAssertTrue(guide.contains("keeper.meetingAutomation.enabledSince"))
+        XCTAssertTrue(guide.contains("keeper.meetingAutomation.lastSave"))
+        XCTAssertTrue(guide.contains("keeper.notesGuide.page"))
+        XCTAssertTrue(guide.contains("UIApplication.openSettingsURLString"))
+        XCTAssertTrue(guide.contains("shortcuts://create-shortcut"))
+        XCTAssertTrue(guide.contains("AppleOnDeviceProvider.systemAvailability()"))
+        XCTAssertTrue(guide.contains("Set Up Extensions"))
+        XCTAssertTrue(guide.contains("Set Keeper TV Mode"))
+        XCTAssertTrue(guide.contains("Get Next Keeper Meeting"))
+        XCTAssertTrue(guide.contains("Save Keeper Meeting Notes"))
+        for forbidden in ["App-Prefs:", "prefs:", "run-shortcut", "UIPasteboard", "MeetingHandoff", "KeeperTranscripts"] {
+            XCTAssertFalse(guide.contains(forbidden), forbidden)
+        }
+    }
+
+    func testSetupOpensOnlySettingsAndTheShortcutsEditorsWithoutMeetingData() throws {
+        let settings = "app-settings:"
+        XCTAssertEqual(SetupDestination.settings.url(settingsURL: settings)?.absoluteString, settings)
+        XCTAssertEqual(SetupDestination.create.url(settingsURL: settings)?.absoluteString, "shortcuts://create-shortcut")
+        XCTAssertEqual(SetupDestination.shortcuts.url(settingsURL: settings)?.absoluteString, "shortcuts://")
+    }
+
+    func testSetupReturnsToTheRightPageAndExplainsThePhonesOwnMenu() {
+        XCTAssertEqual(NotesSetupStep.accountMenu(major: 26), "Apple Intelligence & Siri")
+        XCTAssertEqual(NotesSetupStep.accountMenu(major: 27), "Siri")
+        XCTAssertEqual(NotesSetupStep.resume("", hasDraft: false), .account)
+        XCTAssertEqual(NotesSetupStep.resume("missing", hasDraft: false), .account)
+        XCTAssertEqual(NotesSetupStep.resume("", hasDraft: true), .access)
+        XCTAssertNil(NotesSetupStep.account.previous)
+        XCTAssertNil(NotesSetupStep.access.next)
+        XCTAssertEqual(NotesSetupStep.allCases.map(\.number), [1, 2, 2, 2, 2, 3, 4])
+        for page in NotesSetupStep.allCases {
+            XCTAssertEqual(NotesSetupStep.resume(page.rawValue, hasDraft: true), page)
+            if let next = page.next { XCTAssertEqual(next.previous, page) }
+        }
     }
 
     func testAnOpenConversationFollowsItsPassageAsEarlierClipsArrive() throws {
