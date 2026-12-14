@@ -239,6 +239,29 @@ private func board(_ book: TodoBook, filter: RemindersFilter = .all) async throw
 
 // MARK: Private sources
 
+@Test func filterPreviouslySavedFragmentsWithoutDiscardingTheOwnersChoices() async throws {
+    let store = MemoryTodoStore()
+    var fragment = pulled("fragment")
+    fragment.text = "I need to be able to use this"
+    var negated = pulled("negated")
+    negated.text = "Call the office"
+    negated.sources = [todoPassage(0, "We don't need to call the office.").source(quote: "We don't need to call the office")]
+    var accepted = pulled("accepted", .accepted)
+    accepted.text = fragment.text
+    var edited = pulled("edited")
+    edited.edited = true
+    edited.text = fragment.text
+    var actionable = pulled("specific")
+    actionable.text = "You need to call Morgan"
+    let rows = [fragment, negated, accepted, edited, actionable]
+    await store.seed(rows)
+    let snapshot = try await book(store).remindersSnapshot()
+    #expect(Set(snapshot.todos.map(\.id)) == ["accepted", "edited", "specific"])
+    #expect(RemindersBoard.badge(snapshot) == 2)
+    #expect(snapshot.heldBack == 0)
+    #expect(try await store.todos().count == rows.count)
+}
+
 @Test func aSuggestionFromAPrivateRecordingNeverShows() async throws {
     let store = MemoryTodoStore()
     let open = askID(10), marked = askID(20)

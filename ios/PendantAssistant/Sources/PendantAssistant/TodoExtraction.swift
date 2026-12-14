@@ -260,7 +260,8 @@ public enum TodoExtraction {
         A to-do is something the owner or someone talking with them said they will do, need to do, or were asked \
         to do. Require a specific unfinished action with enough detail to act on it. Omit TV or movie dialogue, \
         ads, announcements, vague aspirations, incomplete sentences, predictions and work already done. \
-        Do not turn someone else's speculation into an assignment. When unsure, omit it.
+        Skip descriptions of what a product should do. Never turn a denial or a cancelled plan into a task. \
+        The quote must support the action and include the request or commitment. When unsure, omit it.
         Reply with one JSON object only: {"todos": [{"text": ..., "passage": ..., "quote": ...}]}, where
         "text" is the to-do as a short instruction of at most twelve words, in the passage's language;
         "passage" is the number of the passage it comes from;
@@ -382,6 +383,7 @@ public enum TodoExtraction {
                   !MeetingSignal.hasActionDetail(quoted) else { return nil }
             label = clause
         }
+        guard MeetingSignal.supportedSuggestion(label, quotes: [quoted]) else { return nil }
         let action = instruction(in: clause)
         var due = TodoDueDates.resolve(action, spokenAt: passage.date, timeZone: timeZone)
         if due == nil, action != clause {

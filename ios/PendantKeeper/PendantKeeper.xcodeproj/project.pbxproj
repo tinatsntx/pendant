@@ -159,6 +159,26 @@
       isa = PBXBuildFile;
       fileRef = A17300000000000000000001;
     };
+    A17400000000000000000001 = {
+      isa = PBXFileReference;
+      lastKnownFileType = sourcecode.swift;
+      path = SpeakerLabels.swift;
+      sourceTree = "<group>";
+    };
+    A17400000000000000000002 = {
+      isa = PBXBuildFile;
+      fileRef = A17400000000000000000001;
+    };
+    A17500000000000000000001 = {
+      isa = PBXFileReference;
+      lastKnownFileType = folder;
+      path = Shortcuts;
+      sourceTree = "<group>";
+    };
+    A17500000000000000000002 = {
+      isa = PBXBuildFile;
+      fileRef = A17500000000000000000001;
+    };
     00000000000000000000003C = {
       isa = PBXFileReference;
       lastKnownFileType = sourcecode.swift;
@@ -704,6 +724,7 @@
         00000000000000000000003C,
         A17200000000000000000001,
         A17300000000000000000001,
+        A17400000000000000000001,
         000000000000000000000048,
         000000000000000000000052,
         000000000000000000000054,
@@ -770,6 +791,7 @@
       isa = PBXGroup;
       children = (
         000000000000000000000008,
+        A17500000000000000000001,
         000000000000000000000009,
         00000000000000000000000A,
       );
@@ -831,6 +853,7 @@
         00000000000000000000003D,
         A17200000000000000000002,
         A17300000000000000000002,
+        A17400000000000000000002,
         000000000000000000000049,
         000000000000000000000053,
         000000000000000000000055,
@@ -912,7 +935,9 @@
     00000000000000000000001A = {
       isa = PBXResourcesBuildPhase;
       buildActionMask = 2147483647;
-      files = ();
+      files = (
+        A17500000000000000000002,
+      );
       runOnlyForDeploymentPostprocessing = 0;
     };
     00000000000000000000001B = {

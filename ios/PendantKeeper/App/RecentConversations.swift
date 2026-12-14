@@ -363,6 +363,7 @@ private struct MeetingPage: View {
     @State private var askID = 0
     @State private var message: String?
     @State private var transcriptOpen = false
+    @State private var selectedSpeaker: SpeakerPassage?
     @State private var transfer: Transfer?
     @State private var preparing = false
     @State private var transferTask: Task<Void, Never>?
@@ -468,11 +469,18 @@ private struct MeetingPage: View {
             Section {
                 DisclosureGroup("Transcript (\(item.passages.count) passages)", isExpanded: $transcriptOpen) {
                     ForEach(item.passages.indices, id: \.self) { index in
-                        passage(index, text: item.passages[index].text)
+                        let line = item.passages[index]
+                        VStack(alignment: .leading, spacing: 0) {
+                            passage(index, text: line.text)
+                            SpeakerButton(passage: SpeakerPassage(recordingID: line.recordingID,
+                                start: line.offset, end: line.endOffset, text: line.text),
+                                select: { selectedSpeaker = $0 })
+                        }
                     }
                 }
             }
         }
+        .modifier(SpeakerLabels(selected: $selectedSpeaker))
         #if KEEPER_AI_NETWORK
         .task(id: lastSave) {
             shortcutDraft = item.notes == nil ? nil : MeetingShortcuts.draft(for: item.fingerprint)

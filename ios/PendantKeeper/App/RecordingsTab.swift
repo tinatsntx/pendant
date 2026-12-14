@@ -89,6 +89,7 @@ final class KeeperMedia: ArchiveConsumer {
     /// generation and with it the privacy epoch (`KeeperArchive.archiveChanged`).
     static func protectedDataChanged() {
         protectedDataChanges += 1
+        KeeperSpeakers.shared.lock()
         KeeperArchive.archiveChanged()
         active?.recordingLibrary.invalidate()
     }
@@ -452,12 +453,14 @@ private struct KeeperRecordingDetail: View {
     var initialOffset: TimeInterval?
     /// Transcripts this screen saved, so the Stars section reads the new passages.
     @State private var transcriptSaves = 0
+    @State private var selectedSpeaker: SpeakerPassage?
 
     var body: some View {
         RecordingDetailView(recording: recording, index: index, initialOffset: initialOffset) { seek in
             Section("Transcript") {
                 if let store = transcripts {
                     KeeperTranscript(recording: recording, index: index, store: store, seek: seek,
+                                     selectSpeaker: { selectedSpeaker = $0 },
                                      saved: { transcriptSaves += 1 })
                 } else {
                     Label(automation.problem ?? "Transcripts unavailable", systemImage: "exclamationmark.triangle")
@@ -473,6 +476,7 @@ private struct KeeperRecordingDetail: View {
                 AskAppsSection(selection: .recording(recording.id))
             }
         }
+        .modifier(SpeakerLabels(selected: $selectedSpeaker))
     }
 }
 
@@ -481,6 +485,7 @@ private struct KeeperTranscript: View {
     let index: RecordingIndex
     let store: TranscriptStore
     let seek: (TimeInterval) -> Void
+    let selectSpeaker: (SpeakerPassage) -> Void
     /// Called after a transcript of this recording is saved here.
     let saved: () -> Void
     @Environment(KeeperAutomation.self) private var automation
@@ -535,7 +540,12 @@ private struct KeeperTranscript: View {
         if let transcript {
             LabeledContent("Transcribed in", value: Self.languageLabel(transcript.localeIdentifier))
                 .font(.footnote)
-            TranscriptView(recordingID: recording.id, transcript: transcript, embeddedInList: true, seek: seek)
+            TranscriptView(recordingID: recording.id, transcript: transcript, embeddedInList: true,
+                           accessory: { segment in
+                AnyView(SpeakerButton(passage: SpeakerPassage(recordingID: recording.id,
+                    start: segment.startOffset, end: segment.endOffset, text: segment.text),
+                    select: selectSpeaker))
+            }, seek: seek)
         }
     }
 

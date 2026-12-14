@@ -17,10 +17,51 @@ public enum MeetingSignal {
         return background.contains { line.contains(" " + $0 + " ") }
     }
 
+    // QueryTerms splits contractions at either kind of apostrophe. Check the source too:
+    // a model may quote just the verb and object of a declined task.
+    private static func negated(_ line: String) -> Bool {
+        let normalized = line.replacingOccurrences(of: " don t forget to ", with: " remember to ")
+            .replacingOccurrences(of: " do not forget to ", with: " remember to ")
+        return [" no need to ", " no longer need to ", " don t ", " dont ", " do not ",
+                " doesn t need to ", " didn t need to ", " not required to ", " not going to ",
+                " won t ", " will not ", " ll not ", " should not ", " shouldn t ", " must not "]
+            .contains(where: normalized.contains)
+    }
+
+    // Short commands can be reworded summaries of real requests, or snippets of narration.
+    // For an ambiguous fragment, require evidence of intent in the recorded words.
+    static func supportedSuggestion(_ label: String, quotes: [String]) -> Bool {
+        guard hasActionDetail(label), !quotes.contains(where: { negated(words($0)) }) else { return false }
+        let line = words(label)
+        let parts = line.split(separator: " ")
+        // The clause splitter leaves the join on the first action of a compound sentence.
+        // Only reject it when it's actually the end of the proposed reminder.
+        if let last = parts.last, ["and", "or", "but", "with", "because"].contains(last) { return false }
+        if line.hasPrefix(" need to ") && !TodoExtraction.isClauseVerb(String(parts.dropFirst(2).first ?? "")) {
+            return false
+        }
+        guard (line.hasPrefix(" check the ") && parts.count == 3) || line.hasPrefix(" see ") else { return true }
+        return quotes.contains { quote in
+            let source = words(quote)
+            return [" please ", " will ", " ll ", " must ", " need to ", " have to ", " remember to ",
+                    " remind me ", " can you ", " could you ", " would you ", " action item ", " todo ",
+                    " tomorrow ", " today ", " tonight ", " by ", " before "]
+                .contains(where: source.contains)
+        }
+    }
+
     /// Reject dangling auxiliaries, predictions and missing objects, including when the model rewrites them.
     public static func hasActionDetail(_ text: String) -> Bool {
         let line = words(text)
-        if background.contains(where: { line.contains(" " + $0 + " ") }) { return false }
+        if negated(line) || background.contains(where: { line.contains(" " + $0 + " ") }) { return false }
+        // Explanations of needs, predictions and stumbles are commonly misread as assignments.
+        if [" need to be able to ", " need to know is ", " must be some ", " need to like "]
+            .contains(where: line.contains) { return false }
+        if let vague = line.range(of: " need to find some "),
+           line[vague.upperBound...].split(separator: " ").count <= 1 { return false }
+        if ["need to get done", "need to have done", "need to be done", "remind you", "remind me",
+            "all of you", "see what s there", "see what is there", "a large quantity", "a small quantity"]
+            .contains(where: { line.hasSuffix(" " + $0 + " ") }) { return false }
         if [" will ", " must ", " need to ", " i ll ", " we ll "].contains(where: line.contains) {
             let parts = line.split(separator: " ")
             // A cut-off object or an abstract identity question is not enough to act on.
