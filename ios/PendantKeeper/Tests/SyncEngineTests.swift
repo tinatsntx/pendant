@@ -808,6 +808,135 @@ final class SyncEngineTests: XCTestCase, @unchecked Sendable {
     }
 
     @MainActor
+    func testInterruptedSyncSearchesNearbyAfterSavedConnectionMisses() async throws {
+        for checkOnly in [true, false] {
+            let first = try Harness()
+            defer { try? FileManager.default.removeItem(at: first.root) }
+            startSync(first, oldest: 1, newest: 3)
+            deliver(first, [1])
+            XCTAssertNil(first.engine.interruptedSyncMessage)
+            first.close()
+            let h = try Harness(root: first.root)
+            defer { h.close() }
+            let original = try XCTUnwrap(h.engine.journal.active?.id)
+            XCTAssertTrue(h.engine.interruptedSyncMessage?.contains("Stop interrupted sync") == true)
+            if checkOnly { h.engine.checkOnFreshConnection() } else { h.engine.stopInterruptedSync() }
+            h.radio.send(.found(device, "Saved"))
+            XCTAssertEqual(h.engine.interruptedSyncMessage, "Connecting…")
+            let stale = try XCTUnwrap(h.radio.event)
+            if checkOnly { h.radio.drop() } else { h.scheduler.fire() }
+            // A nil lookup skips the saved peripheral. The engine still requires the journal's exact ID.
+            XCTAssertEqual(h.radio.lookups, [device, nil])
+            XCTAssertEqual(h.radio.retirements, 1)
+            XCTAssertEqual(h.radio.freshLookups, [true, true])
+            XCTAssertEqual(h.engine.phase, .finding)
+            XCTAssertEqual(h.engine.interruptedSyncMessage, "Searching nearby for your original Pendant…")
+            XCTAssertEqual(h.engine.diagnostics.bluetoothEvents?.last?.detail, h.engine.interruptedSyncMessage)
+            XCTAssertEqual(h.scheduler.live?.seconds, h.engine.timing.find)
+            stale(.found(device, "Old request"))
+            stale(.ready)
+            h.radio.send(.found(UUID(), "Saved"))
+            XCTAssertEqual(h.radio.connects, [device])
+            XCTAssertTrue(h.radio.commands.isEmpty)
+            XCTAssertEqual(h.engine.journal.active?.id, original)
+            h.radio.send(.found(device, "Original"))
+            XCTAssertEqual(h.radio.connects, [device, device])
+            h.radio.link()
+            XCTAssertTrue(h.engine.interruptedSyncMessage?.contains("Bluetooth connected") == true)
+            h.radio.send(.ready)
+            if !checkOnly { h.radio.send(.wrote(.stopBatch)) }
+            XCTAssertEqual(h.radio.commands, checkOnly ? [.status] : [.stopBatch, .status])
+            let request = h.radio.lastRequest
+            stale(.payload(offStatus(request: request)))
+            h.radio.send(.payload(offStatus(request: request + 1)))
+            XCTAssertTrue(h.engine.recoveryNeeded)
+            h.radio.send(.payload(offStatus(request: request)))
+            XCTAssertFalse(h.engine.recoveryNeeded)
+            XCTAssertNil(h.engine.interruptedSyncMessage)
+            XCTAssertEqual(h.engine.phase, .idle)
+            XCTAssertEqual(h.engine.summary.pages, 1)
+        }
+    }
+
+    @MainActor
+    func testNearbyRecoveryEndsWithoutClearingTheTransfer() async throws {
+        for cancel in [true, false] {
+            let first = try Harness()
+            defer { try? FileManager.default.removeItem(at: first.root) }
+            startSync(first, oldest: 1, newest: 3)
+            first.close()
+            let h = try Harness(root: first.root)
+            defer { h.close() }
+            let original = try XCTUnwrap(h.engine.journal.active?.id)
+            h.engine.stopInterruptedSync()
+            h.radio.send(.found(device, "Saved"))
+            h.radio.send(.unreachable("No answer"))
+            XCTAssertEqual(h.engine.diagnostics.bluetoothEvents?.filter { $0.detail == "No answer" }.count, 1)
+            XCTAssertEqual(h.radio.lookups, [device, nil])
+            let stale = try XCTUnwrap(h.radio.event)
+            if cancel { h.engine.cancel() } else { h.scheduler.fire() }
+            stale(.found(device, "Late"))
+            stale(.ready)
+            XCTAssertEqual(h.engine.phase, .idle)
+            XCTAssertEqual(h.radio.lookups.count, 2)
+            XCTAssertEqual(h.radio.connects, [device])
+            XCTAssertTrue(h.radio.commands.isEmpty)
+            XCTAssertEqual(h.engine.journal.active?.id, original)
+            XCTAssertTrue(h.engine.recoveryNeeded)
+            if !cancel {
+                XCTAssertTrue(h.engine.interruptedSyncMessage?.contains("couldn’t find your original Pendant nearby") == true)
+            }
+            h.engine.reloadJournal()
+            XCTAssertTrue(h.engine.interruptedSyncMessage?.hasPrefix("The last sync was interrupted") == true)
+        }
+    }
+
+    @MainActor
+    func testBluetoothOffDuringRecoveryDoesNotStartDiscovery() async throws {
+        let first = try Harness()
+        defer { try? FileManager.default.removeItem(at: first.root) }
+        startSync(first, oldest: 1, newest: 3)
+        first.close()
+        let h = try Harness(root: first.root)
+        defer { h.close() }
+        h.engine.launch()
+        h.radio.send(.found(device, "Saved"))
+        h.radio.poweredOn = false
+        h.radio.disconnect()
+        XCTAssertEqual(h.engine.phase, .idle)
+        XCTAssertTrue(h.engine.interruptedSyncMessage?.contains("Bluetooth is off") == true)
+        XCTAssertEqual(h.radio.lookups, [device])
+        XCTAssertEqual(h.radio.retirements, 0)
+        XCTAssertTrue(h.radio.commands.isEmpty)
+        XCTAssertTrue(h.engine.recoveryNeeded)
+    }
+
+    @MainActor
+    func testRecoverySearchNeverRepeatsOrFollowsAConnectedStatusProbe() async throws {
+        for linked in [false, true] {
+            let first = try Harness()
+            defer { try? FileManager.default.removeItem(at: first.root) }
+            startSync(first, oldest: 1, newest: 3)
+            first.close()
+            let h = try Harness(root: first.root)
+            defer { h.close() }
+            h.engine.checkOnFreshConnection()
+            h.radio.send(.found(device, "Saved"))
+            if linked {
+                h.radio.link()
+            } else {
+                h.scheduler.fire()
+                h.radio.send(.found(device, "Original"))
+            }
+            h.scheduler.fire()
+            XCTAssertEqual(h.radio.lookups, linked ? [device] : [device, nil])
+            XCTAssertEqual(h.engine.phase, .idle)
+            XCTAssertTrue(h.engine.recoveryNeeded)
+            XCTAssertTrue(h.radio.commands.isEmpty)
+        }
+    }
+
+    @MainActor
     func testLaunchStopsInterruptedBatchAutomatically() async throws {
         let first = try Harness()
         defer { try? FileManager.default.removeItem(at: first.root) }
