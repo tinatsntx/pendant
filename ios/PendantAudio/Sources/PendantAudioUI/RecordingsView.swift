@@ -113,7 +113,7 @@ private struct RecordingLibrary: View {
                     Section {
                         NavigationLink {
                             List {
-                                Text("A page is a small block of data from your Pendant. One recording can span many pages. Keeper skips the pages below during playback and transcription.")
+                                Text("A page is a small block of data from your Pendant. One recording can span many pages. The pages below aren’t included in playback or transcripts.")
                                     .font(.subheadline)
                                     .foregroundStyle(.secondary)
                                 ArchiveIssueRows(issues: snapshot.issues)
@@ -246,7 +246,7 @@ private struct IssueRow: View {
         case .identityMismatch: "Page doesn’t match the archive entry"
         case .encryptedPage: "Audio marked as encrypted"
         case .unrecognizedData: "No audio recognized"
-        case .unavailableAudio: "Audio unavailable"
+        case .unavailableAudio: "Page details unavailable"
         case .unsupportedPackets: "Unsupported Opus audio"
         }
     }

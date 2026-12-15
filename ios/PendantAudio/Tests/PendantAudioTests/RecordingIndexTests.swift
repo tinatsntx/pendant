@@ -172,6 +172,11 @@ final class RecordingIndexTests: XCTestCase {
                         issue(epoch, 6), issue(epoch, 7, .hashMismatch), issue(epoch, 8),
                         issue(epoch, .max), issue(epoch, 0)]
         XCTAssertEqual(RecordingIssue.groupedForDisplay(separate), separate)
+        let gaps = [RecordingIssue(scope: base, indices: 2...5, reason: .missingPages),
+                    issue(base, 6, .missingPages)]
+        XCTAssertEqual(RecordingIssue.groupedForDisplay(gaps), [
+            RecordingIssue(scope: base, indices: 2...6, reason: .missingPages)
+        ])
         let run = (1...10_000).map { issue(base, UInt32($0)) }
         XCTAssertEqual(RecordingIssue.groupedForDisplay(run), [
             RecordingIssue(scope: base, indices: 1...10_000, reason: .encryptedPage)
