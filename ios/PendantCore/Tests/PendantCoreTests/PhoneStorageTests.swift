@@ -1079,16 +1079,49 @@ final class PhoneStorageTests: XCTestCase, @unchecked Sendable {
             XCTFail("must not authorize past 64-page margin")
         })
 
+        // A caller cannot lower the reserve, even with a wide plan.
+        XCTAssertThrowsError(try archive.authorizeBacklogAck(status: status, plan: widePlan, through: 1036, keepMargin: 63) { _ in
+            XCTFail("caller reduced the reserve")
+        })
+        // A plan is not proof. Damage to even the LAST local file must veto the entire chunk.
+        let last = try XCTUnwrap(archive.committedEntry(scope: s1, index: 1031))
+        let raw = directory.appending(path: "archive").appending(path: last.rawPath)
+        let original = try Data(contentsOf: raw)
+        var damaged = original
+        damaged[damaged.count - 1] ^= 1
+        try damaged.write(to: raw)
+        XCTAssertThrowsError(try archive.authorizeBacklogAck(status: status, plan: plan, through: 1031, keepMargin: 64) { _ in
+            XCTFail("a file of the right length is not proof")
+        })
+        try FileManager.default.removeItem(at: raw)
+        XCTAssertThrowsError(try archive.authorizeBacklogAck(status: status, plan: plan, through: 1031, keepMargin: 64) { _ in
+            XCTFail("the phone copy must still exist")
+        })
+        try original.write(to: raw)
+
         // A gap stops eligibleUpTo right before the missing index.
         let gapped = try archive.prepareBacklogFreeing(device: "real-pendant", epoch: "keeper",
                                                        sessionLimit: 3, range: 1000...1120)
         XCTAssertEqual(gapped.eligibleUpTo, 1099)
+
+        // A later append under a different session invalidates a cached plan. A fresh plan stops
+        // before the reused slot instead of guessing which recording the Pendant will remove.
+        try archive.capture(storageBuffer: realPage(1013, session: 2), scope: s2, index: 1013, day: "2026-12-09")
+        XCTAssertThrowsError(try archive.authorizeBacklogAck(status: status, plan: widePlan, through: 1031, keepMargin: 64) { _ in
+            XCTFail("the archive changed after planning")
+        })
+        let reused = try archive.prepareBacklogFreeing(device: "real-pendant", epoch: "keeper",
+                                                       sessionLimit: 3, range: 1000...1035)
+        XCTAssertEqual(reused.eligibleUpTo, 1012)
 
         // A conflict file blocks backlog freeing fail-closed.
         try archive.preserveUnverifiedCapture(Data([0xDE, 0xAD]), index: 1000, conflictingReplay: true)
         XCTAssertThrowsError(try archive.prepareBacklogFreeing(device: "real-pendant", epoch: "keeper",
                                                                sessionLimit: 3, range: 1000...1035))
         XCTAssertThrowsError(try archive.authorizeBacklogAck(status: status, plan: widePlan, through: 1031, keepMargin: 64) { _ in
+            XCTFail("must not authorize when conflicts exist")
+        })
+        XCTAssertThrowsError(try archive.authorizeBacklogAck(status: status, plan: reused, through: 1012, keepMargin: 64) { _ in
             XCTFail("must not authorize when conflicts exist")
         })
     }

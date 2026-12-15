@@ -1584,6 +1584,8 @@ extension Archive {
         public let firstIndex: UInt32
         public let eligibleUpTo: UInt32?
         fileprivate let entries: [UInt32: LedgerEntry]
+        fileprivate let writerID: UUID
+        fileprivate let entryCount: Int
 
         public var eligibleCount: Int {
             guard let eligibleUpTo, eligibleUpTo >= firstIndex else { return 0 }
@@ -1596,10 +1598,16 @@ extension Archive {
               try !LocalFiles.exists(faultURL), try ackTrialDisposition() != .pending else {
             throw StorageFreeingError.unavailable
         }
-        for folder in [conflicts, quarantine] {
-            if try LocalFiles.exists(folder),
-               try !FileManager.default.contentsOfDirectory(atPath: folder.path).isEmpty {
-                throw StorageFreeingError.evidence
+        try ledger?.validateSegmentLengths()
+        for folder in [conflicts, quarantine, unverified, root.appending(path: "recovery/pending"),
+                       root.appending(path: "recovery/ledger"), root.appending(path: "evidence-inventory/conflicts"),
+                       root.appending(path: "evidence-inventory/unverified")] {
+            if try LocalFiles.exists(folder) {
+                try LocalFiles.checkPath(folder)
+                guard try fileType(folder) == .typeDirectory,
+                      try FileManager.default.contentsOfDirectory(atPath: folder.path).isEmpty else {
+                    throw StorageFreeingError.evidence
+                }
             }
         }
     }
@@ -1614,32 +1622,35 @@ extension Archive {
         try requireBacklogArchiveHealthy()
         guard let ledger else { throw StorageFreeingError.unavailable }
         var candidates: [UInt32: LedgerEntry] = [:]
+        var ambiguous = Set<UInt32>()
         try ledger.forEachEntry { entry in
-            guard entry.scope.device == device, entry.scope.epoch == epoch,
-                  entry.scope.session <= sessionLimit, range.contains(entry.index),
-                  entry.verified, entry.classification != .malformed else { return }
-            if let existing = candidates[entry.index] {
-                if entry.scope.session >= existing.scope.session { candidates[entry.index] = entry }
-            } else {
-                candidates[entry.index] = entry
+            guard entry.scope.device == device, range.contains(entry.index) else { return }
+            // A cumulative acknowledgement cannot skip an ambiguous, reused or repaired slot.
+            guard entry.scope.epoch == epoch, entry.scope.session <= sessionLimit,
+                  entry.verified, entry.classification == .audio || entry.classification == .unverified,
+                  candidates[entry.index].map({ $0 == entry }) ?? true else {
+                ambiguous.insert(entry.index)
+                return
             }
+            candidates[entry.index] = entry
         }
         var eligible: [UInt32: LedgerEntry] = [:]
         var cursor = range.lowerBound
         var highest: UInt32?
         while true {
-            guard let entry = candidates[cursor] else { break }
+            guard !ambiguous.contains(cursor), let entry = candidates[cursor] else { break }
             eligible[cursor] = entry
             highest = cursor
             if cursor == range.upperBound { break }
             cursor += 1
         }
         return BacklogFreeingPlan(device: device, epoch: epoch, sessionLimit: sessionLimit,
-                                  firstIndex: range.lowerBound, eligibleUpTo: highest, entries: eligible)
+                                  firstIndex: range.lowerBound, eligibleUpTo: highest, entries: eligible,
+                                  writerID: ledger.writerID, entryCount: ledger.entryCount)
     }
 
     /// Verifies that every page in `stored.lowerBound...through` has a verified ledger lookup and
-    /// archived copy on this iPhone (or offload receipt) while keeping `keepMargin` newest stored pages,
+    /// hash-matching local copy on this iPhone while keeping at least the newest 64 stored pages,
     /// then mints a single-use scoped `AckBoundary.Token` and synchronously submits it under the writer lock.
     @_spi(KeeperStorageFreeing)
     public func authorizeBacklogAck(status: StorageFreeingStatus, plan: BacklogFreeingPlan,
@@ -1650,8 +1661,11 @@ extension Archive {
         try requireBacklogArchiveHealthy()
         guard let ledger else { throw StorageFreeingError.unavailable }
         try status.requireFresh(since: status.received)
-        guard let stored = status.storedRange,
+        // Even a second session claiming one of these indices invalidates the whole plan.
+        guard ledger.writerID == plan.writerID, ledger.entryCount == plan.entryCount,
+              let stored = status.storedRange,
               status.scope.device == plan.device, status.scope.epoch == plan.epoch,
+              status.scope.session == plan.sessionLimit, stored.lowerBound >= plan.firstIndex, keepMargin >= 64,
               through >= stored.lowerBound, through <= stored.upperBound,
               stored.upperBound - through >= keepMargin,
               let eligibleUpTo = plan.eligibleUpTo, through <= eligibleUpTo else {
@@ -1668,18 +1682,27 @@ extension Archive {
                   entry.verified, entry.classification != .malformed else {
                 throw StorageFreeingError.missingPage(index)
             }
-            guard try ledger.hasLookup(entry.scope, entry.index) else {
+            // Re-read the ledger record and bytes under the same lock as submission.
+            // A capture-time flag, a lookup file or a cloud receipt alone cannot prove this.
+            guard try ledger.entry(entry.scope, index) == entry else {
                 throw StorageFreeingError.missingPage(index)
             }
-            let primary = try rawURL(entry.rawPath, in: root, scope: entry.scope, index: entry.index)
-            if try !LocalFiles.exists(primary), try uploadedReceipt(entry) == nil {
-                throw StorageFreeingError.missingPage(index)
+            let bytes = try readVerified(entry, in: root, using: local)
+            let page = FlashPage(storageBuffer: bytes)
+            guard page.index == index, page.session == entry.scope.session,
+                  page.classification == entry.classification, !page.frames.isEmpty,
+                  page.classification == .audio || page.classification == .unverified else {
+                throw StorageFreeingError.unsafePage(index)
+            }
+            if backupRoot != nil, try !secondCopyVerified(entry, final: true) {
+                throw StorageFreeingError.unsafePage(index)
             }
             return nil
         }
+        defer { boundary.token?.revoke() }
+        try requireBacklogArchiveHealthy()
         try status.requireFresh(since: status.received)
         guard let token = boundary.token, token.upTo == through else { throw StorageFreeingError.noLongerEligible }
-        defer { token.revoke() }
         try write(token)
     }
 }

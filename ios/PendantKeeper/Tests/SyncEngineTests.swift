@@ -11688,6 +11688,38 @@ final class DownloadsOnRecoveryTests: XCTestCase, @unchecked Sendable {
 
     @MainActor
     func testAutoFreeAfterSyncPersistsAndAutomaticallyFreesMultiSessionOpenNewestPages() async throws {
+        try await runAutoFree(.unlocked)
+    }
+
+    @MainActor
+    func testAutoFreeAfterLockedDownloadRechecksWithoutDownloadingAgain() async throws {
+        try await runAutoFree(.locked)
+        try await runAutoFree(.earlyUnlock)
+        try await runAutoFree(.relaunch)
+        try await runAutoFree(.automatic)
+    }
+
+    @MainActor
+    func testAutoFreeAfterLockHonorsOptOutAndRejectsChangedRecorderOrSession() async throws {
+        try await runAutoFree(.disabled)
+        try await runAutoFree(.changedRecorder)
+        try await runAutoFree(.changedSession)
+    }
+
+    @MainActor
+    func testReLockDoesNotRepeatAnUnconfirmedWrite() async throws {
+        try await runAutoFree(.writeInterrupted)
+        try await runAutoFree(.lockedAgain)
+        try await runAutoFree(.changedCapacity)
+    }
+
+    private enum AutoFreeCase {
+        case unlocked, locked, earlyUnlock, relaunch, automatic, disabled, changedRecorder, changedSession,
+        writeInterrupted, lockedAgain, changedCapacity
+    }
+
+    @MainActor
+    private func runAutoFree(_ scenario: AutoFreeCase) async throws {
         var h = try Harness()
         let root = h.root
         defer { h.close(); try? FileManager.default.removeItem(at: root) }
@@ -11703,7 +11735,7 @@ final class DownloadsOnRecoveryTests: XCTestCase, @unchecked Sendable {
 
         // Verify persistence across relaunch.
         h.close()
-        h = try Harness(root: root)
+        h = try Harness(root: root, services: scenario == .automatic ? AutomationSpy() : nil)
         h.engine.setStorageForeground(true)
         XCTAssertTrue(h.engine.autoFreeAfterSync)
 
@@ -11720,18 +11752,28 @@ final class DownloadsOnRecoveryTests: XCTestCase, @unchecked Sendable {
         let simNewest: UInt32 = 1100
         let simTotal: UInt64 = 1000
         var acks: [UInt32] = []
-        h.radio.storageWriter = { token in
+        let writer: (AckBoundary.Token) throws -> Void = { token in
             try CommandPolicy.ack(token, scope: token.scope, connection: try XCTUnwrap(h.radio.generation), index: UInt32(acks.count + 1)) { _ in
                 acks.append(token.upTo)
                 simOldest = token.upTo + 1
             }
         }
+        h.radio.storageWriter = writer
         func openNewestStatus(requestID: UInt32, newest: UInt32 = simNewest) -> Data {
             let free = simTotal - UInt64(newest - simOldest)
             return status(oldest: simOldest, newest: newest, request: requestID, free: free, total: simTotal, session: 52)
         }
 
-        h.engine.syncNow()
+        if scenario == .automatic {
+            h.engine.launch()
+            startSync(h, oldest: 1, newest: 1)
+            deliver(h, [1])
+            confirmStop(h)
+            h.clock.date += 1200
+            h.engine.wakeAutomatic(.foreground)
+        } else {
+            h.engine.syncNow()
+        }
         h.radio.send(.found(device, "Real Pendant"))
         h.radio.ready()
         h.radio.send(.payload(openNewestStatus(requestID: h.radio.lastRequest)))
@@ -11739,6 +11781,16 @@ final class DownloadsOnRecoveryTests: XCTestCase, @unchecked Sendable {
         h.radio.send(.wrote(.startBatch))
 
         for i in UInt32(1000)...1099 {
+            if i == 1050 && scenario != .unlocked && scenario != .changedCapacity {
+                h.engine.setStorageForeground(false)
+                h.engine.setProtectedDataAvailable(false)
+                XCTAssertEqual(h.engine.phase, .receiving)
+            }
+            if i == 1080 && scenario == .earlyUnlock {
+                h.engine.setStorageForeground(true)
+                h.engine.setProtectedDataAvailable(true)
+                XCTAssertEqual(h.engine.phase, .receiving)
+            }
             let s: UInt32 = i < 1050 ? 50 : 51
             h.radio.send(.payload(notification([makePage(i, session: s)])))
         }
@@ -11746,14 +11798,67 @@ final class DownloadsOnRecoveryTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(h.engine.phase, .stopping)
         h.radio.send(.wrote(.stopBatch))
         let stopReq = h.radio.lastRequest
-        let commandsBeforeAutoFree = h.radio.commands.count
+        var commandsBeforeAutoFree = h.radio.commands.count
         // Hardware sends a response for STOP before the full status for the next request.
         h.radio.send(.payload(message(6, scalar(1, UInt64(stopReq - 1)))))
         XCTAssertTrue(h.engine.recoveryNeeded)
         XCTAssertTrue(acks.isEmpty)
+        if scenario == .changedCapacity {
+            h.radio.send(.payload(status(oldest: simOldest, newest: simNewest, request: stopReq,
+                                         free: 901, total: 1001, session: 52)))
+            for _ in 0..<200 where h.engine.phase != .idle { await Task.yield() }
+            XCTAssertEqual(h.engine.phase, .idle)
+            XCTAssertTrue(acks.isEmpty)
+            XCTAssertFalse(h.engine.autoFreeWaitingForUnlock)
+            return
+        }
         h.radio.send(.payload(openNewestStatus(requestID: stopReq)))
 
-        // Auto-free stays on the same open connection in .freeing (does NOT disconnect).
+        let freshNewest = scenario == .unlocked ? simNewest : simNewest + 1
+        if scenario != .unlocked {
+            XCTAssertTrue(acks.isEmpty)
+            XCTAssertEqual(h.engine.lastOutcome?.result, .complete)
+            if scenario == .automatic { XCTAssertEqual(h.engine.lastOutcome?.origin, .automatic) }
+            if scenario != .earlyUnlock {
+                XCTAssertEqual(h.engine.phase, .idle)
+                XCTAssertTrue(h.engine.autoFreeWaitingForUnlock)
+                if scenario == .disabled { h.engine.setAutoFreeAfterSync(false) }
+                if scenario == .changedRecorder {
+                    try h.store.remember(.init(id: UUID(), name: "Other"))
+                    h.engine.reloadJournal()
+                }
+                if scenario == .relaunch {
+                    h.close()
+                    h = try Harness(root: root)
+                    h.radio.storageWriter = writer
+                    XCTAssertTrue(h.engine.autoFreeWaitingForUnlock)
+                    commandsBeforeAutoFree = 0
+                    h.engine.launch()
+                } else {
+                    h.engine.setStorageForeground(true)
+                    h.engine.setProtectedDataAvailable(true)
+                }
+                XCTAssertFalse(h.engine.autoFreeWaitingForUnlock)
+                if scenario == .disabled || scenario == .changedRecorder {
+                    XCTAssertEqual(h.engine.phase, .idle)
+                    XCTAssertTrue(acks.isEmpty)
+                    return
+                }
+            }
+            XCTAssertEqual(h.engine.phase, .finding, h.engine.message)
+            if scenario == .lockedAgain {
+                h.engine.setProtectedDataAvailable(false)
+                XCTAssertTrue(h.engine.autoFreeWaitingForUnlock)
+                XCTAssertTrue(acks.isEmpty)
+                h.engine.setProtectedDataAvailable(true)
+                XCTAssertEqual(h.engine.phase, .finding)
+                XCTAssertFalse(h.engine.autoFreeWaitingForUnlock)
+            }
+            h.radio.send(.found(device, "Synthetic Pendant"))
+            h.radio.ready()
+        } else {
+            XCTAssertEqual(h.engine.phase, .freeing)
+        }
         func waitGET(after priorCount: Int) async throws -> UInt32 {
             for _ in 0..<200 {
                 if h.radio.commands.count > priorCount && h.radio.commands.last == .status { return h.radio.lastRequest }
@@ -11764,16 +11869,40 @@ final class DownloadsOnRecoveryTests: XCTestCase, @unchecked Sendable {
         }
         let get1 = try await waitGET(after: commandsBeforeAutoFree)
         h.radio.send(.statusWritten(get1))
-        h.radio.send(.payload(openNewestStatus(requestID: get1)))
+        XCTAssertTrue(acks.isEmpty)
+        if scenario == .changedSession {
+            h.radio.send(.payload(status(oldest: simOldest, newest: simNewest, request: get1,
+                                         free: 900, total: simTotal, session: 53)))
+            for _ in 0..<200 where h.engine.phase != .idle { await Task.yield() }
+            XCTAssertEqual(h.engine.phase, .idle)
+            XCTAssertTrue(acks.isEmpty)
+            return
+        }
+        h.radio.send(.payload(openNewestStatus(requestID: get1, newest: freshNewest)))
 
         // 100 pages stored (1000...1099) keeping 64 -> frees 36 pages (1000...1035): 32 probe + 4 remainder.
         for _ in 0..<200 where acks.count < 1 { await Task.yield() }
         XCTAssertEqual(acks, [1031])
+        if scenario == .writeInterrupted {
+            h.engine.setProtectedDataAvailable(false)
+            for _ in 0..<200 where h.engine.phase != .idle { await Task.yield() }
+            XCTAssertFalse(h.engine.autoFreeWaitingForUnlock)
+            h.engine.setProtectedDataAvailable(true)
+            XCTAssertEqual(h.engine.phase, .idle)
+            XCTAssertEqual(acks, [1031])
+            h.close()
+            h = try Harness(root: root)
+            h.engine.launch()
+            XCTAssertFalse(h.engine.autoFreeWaitingForUnlock)
+            XCTAssertEqual(h.engine.phase, .idle)
+            XCTAssertTrue(h.radio.commands.isEmpty)
+            return
+        }
         let commandsBeforeGet2 = h.radio.commands.count
         h.radio.send(.storageFreeWritten)
         let get2 = try await waitGET(after: commandsBeforeGet2)
         h.radio.send(.statusWritten(get2))
-        h.radio.send(.payload(openNewestStatus(requestID: get2)))
+        h.radio.send(.payload(openNewestStatus(requestID: get2, newest: freshNewest)))
 
         for _ in 0..<200 where acks.count < 2 { await Task.yield() }
         XCTAssertEqual(acks, [1031, 1035])
@@ -11781,15 +11910,19 @@ final class DownloadsOnRecoveryTests: XCTestCase, @unchecked Sendable {
         h.radio.send(.storageFreeWritten)
         let get3 = try await waitGET(after: commandsBeforeGet3)
         h.radio.send(.statusWritten(get3))
-        h.radio.send(.payload(openNewestStatus(requestID: get3)))
+        h.radio.send(.payload(openNewestStatus(requestID: get3, newest: freshNewest)))
 
         for _ in 0..<200 where h.engine.phase != .idle { await Task.yield() }
         XCTAssertEqual(h.engine.phase, .idle)
         XCTAssertEqual(simOldest, 1036)
         XCTAssertTrue(h.engine.storageFreeingNotice?.contains("Auto-freed 36 archived pages") == true,
                       h.engine.storageFreeingNotice ?? "")
-        XCTAssertTrue(h.engine.storageFreeingNotice?.contains("64 pages remain") == true,
+        XCTAssertTrue(h.engine.storageFreeingNotice?.contains(scenario == .unlocked ? "64 pages remain" : "65 pages remain") == true,
                       h.engine.storageFreeingNotice ?? "")
+        XCTAssertFalse(h.radio.commands.dropFirst(commandsBeforeAutoFree).contains(.startBatch))
+        h.engine.setProtectedDataAvailable(true)
+        await Task.yield()
+        XCTAssertEqual(h.engine.phase, .idle, "repeated unlock must not reconnect")
         // Ensure no legacy single-session lock noise was created.
         XCTAssertFalse(h.engine.storageFreeingNotice?.contains("Run the first storage-free trial again") == true)
     }

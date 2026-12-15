@@ -71,7 +71,7 @@ struct StorageFreeingSettings: View {
             .confirmationDialog("Turn on auto-free?", isPresented: $confirmingAutoFree) {
                 Button("Turn on auto-free", role: .destructive) { setAutoFree(true) }
             } message: {
-                Text("After each complete sync saves recordings to this iPhone, Keeper will automatically clear older saved pages from your Pendant, keeping the newest 64 pages.")
+                Text("After a complete sync, Keeper checks the recordings saved on this iPhone before clearing older pages from your Pendant. It keeps at least the newest 64 pages. If your iPhone locks, Keeper can check again after unlock.")
             }
             if hasPassedTrial || pending {
                 if pending && !hasPassedTrial && ownerWantsAutomatic {
@@ -98,7 +98,7 @@ struct StorageFreeingSettings: View {
         } header: {
             Text("Pendant storage")
         } footer: {
-            Text("When Auto-free Pendant space is on, Keeper clears older recordings from your Pendant after each complete sync while keeping the newest 64 pages.")
+            Text("Auto-free checks the copies on this iPhone before clearing older pages from your Pendant. It keeps at least the newest 64 pages and can resume after unlock.")
         }
     }
 }

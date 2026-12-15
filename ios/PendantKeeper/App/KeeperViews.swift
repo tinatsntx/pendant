@@ -196,7 +196,12 @@ struct SyncTab: View {
                         .confirmationDialog("Turn on auto-free?", isPresented: $confirmingAutoFree) {
                             Button("Turn on auto-free", role: .destructive) { engine.setAutoFreeAfterSync(true) }
                         } message: {
-                            Text("After each complete sync saves recordings to this iPhone, Keeper will automatically clear older saved pages from your Pendant, keeping the newest 64 pages.")
+                            Text("After a complete sync, Keeper checks the recordings saved on this iPhone before clearing older pages from your Pendant. It keeps at least the newest 64 pages. If your iPhone locks, Keeper can check again after unlock.")
+                        }
+                        if engine.autoFreeWaitingForUnlock {
+                            Text("Auto-free is waiting to recheck your saved recordings. Keep your Pendant nearby when you unlock your iPhone.")
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
                         }
                         Toggle("Reopen reminder", isOn: Binding(
                             get: { auto.state.reopenReminderEnabled == true }, set: { auto.setReopenReminderEnabled($0) }))
