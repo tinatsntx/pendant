@@ -2442,8 +2442,13 @@ final class AutoSyncTests: XCTestCase, @unchecked Sendable {
         XCTAssertNil(policy.state.retryAt)
         policy.succeeded(automatic: true, snapshot: sample, recorder: device, now: now + 600, skipped: false, recordingGrew: true)
         XCTAssertNil(policy.state.lastUnreachable)
+        XCTAssertEqual(policy.lastSuccessfulCheck, now + 600)
         policy.unreachable(now: now + 900)
+        XCTAssertNil(policy.lastSuccessfulCheck)
         policy.succeeded(automatic: true, snapshot: sample, recorder: device, now: now + 1200, skipped: false)
+        policy.succeeded(automatic: true, snapshot: sample, recorder: device, now: now + 1300, skipped: true)
+        XCTAssertEqual(policy.lastSuccessfulCheck, now + 1300)
+        XCTAssertEqual(policy.state.lastVerified, now + 1200)
         XCTAssertNil(policy.state.lastUnreachable)
         // Saved state from before this field existed still loads.
         let legacy = try JSONEncoder().encode(AutoSyncScheduler.State())
@@ -2687,6 +2692,75 @@ final class AutoSyncTests: XCTestCase, @unchecked Sendable {
             XCTAssertEqual(h.engine.lastOutcome?.missing, 2)
             XCTAssertNil(services.state.lastAutomatic)
         }
+    }
+
+    func testRefreshHandsOffOnlyAfterSustainedArchivedProgressAndFinishesOnce() async throws {
+        let services = AutomationSpy()
+        let h = try Harness(services: services)
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        var audio: [UInt32: Data] = [:]
+        for index: UInt32 in 1...4 {
+            let packet = Data([0xb8]) + Data(repeating: UInt8(index), count: 39)
+            let frame = message(3, scalar(1, 0) + message(2, message(4, packet) + scalar(11, 1)))
+            audio[index] = scalar(2, 3) + scalar(4, UInt64(index)) + scalar(5, UInt64(index))
+                + message(6, scalar(1, 1_750_000_000_000) + frame)
+        }
+        h.engine.launch()
+        startSync(h, oldest: 1, newest: 2)
+        deliver(h, [1, 2], override: audio)
+        confirmStop(h)
+        let lastSync = services.state.lastAutomatic
+        var refresh: [Bool] = []
+        h.engine.backgroundRefresh { refresh.append($0) }
+        h.radio.send(.found(device, "Original"))
+        h.radio.ready()
+        h.radio.send(.payload(status(oldest: 1, newest: 4, request: UInt32(h.radio.commands.count))))
+        deliver(h, [1], override: audio)
+        deliver(h, [1], override: audio)
+        XCTAssertTrue(refresh.isEmpty, "One archived index, even twice, does not prove a stream")
+        h.engine.setProtectedDataAvailable(false)
+        deliver(h, [2], override: audio)
+        XCTAssertEqual(refresh, [true])
+        XCTAssertEqual(services.state.lastAutomatic, lastSync, "The download has not finished")
+        XCTAssertTrue(h.engine.recoveryNeeded)
+        h.engine.expireRefresh()
+        h.background.expiration?()
+        XCTAssertEqual(h.engine.phase, .receiving)
+        XCTAssertEqual(h.radio.commands.last, .startBatch)
+        guard h.engine.phase == .receiving else { return }
+        deliver(h, [3, 4], override: audio)
+        confirmStop(h)
+        XCTAssertEqual(refresh, [true])
+        XCTAssertEqual(h.engine.lastOutcome?.received, 4)
+        XCTAssertEqual(h.engine.lastOutcome?.result, .complete)
+        XCTAssertFalse(h.engine.recoveryNeeded)
+        XCTAssertNotNil(services.state.lastAutomatic)
+    }
+
+    func testRefreshExpiryStopsDespiteProgressOnUnexpectedPages() async throws {
+        let services = AutomationSpy()
+        let h = try Harness(services: services)
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        h.engine.launch()
+        startSync(h, oldest: 1, newest: 2)
+        deliver(h, [1, 2])
+        confirmStop(h)
+        var refresh: [Bool] = []
+        h.engine.backgroundRefresh { refresh.append($0) }
+        h.radio.send(.found(device, "Original"))
+        h.radio.ready()
+        h.radio.send(.payload(status(oldest: 1, newest: 4, request: UInt32(h.radio.commands.count))))
+        deliver(h, [1])
+        deliver(h, [1])
+        XCTAssertTrue(refresh.isEmpty, "One archived index, even twice, does not prove a stream")
+        h.engine.setProtectedDataAvailable(false)
+        deliver(h, [2])
+        XCTAssertTrue(refresh.isEmpty)
+        h.engine.expireRefresh()
+        XCTAssertEqual(h.engine.phase, .stopping)
+        XCTAssertEqual(h.radio.commands.last, .stopBatch)
+        confirmStop(h)
+        XCTAssertEqual(refresh, [false])
     }
 
     func testLockDuringAutomaticWriteContinuesOpenArchiveSync() async throws {
@@ -3354,6 +3428,29 @@ final class AutoSyncTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(h.engine.phase, .finding)
     }
 
+    func testLockedCaptureQueuesSpeechOnceWithoutReadingProtectedFiles() async throws {
+        let services = AutomationSpy()
+        let h = try Harness(services: services)
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        var wakes = 0
+        var reads = 0
+        startSync(h, oldest: 1, newest: 2)
+        h.engine.setProtectedDataAvailable(false)
+        h.engine.onNewAudioArchived = { wakes += 1 }
+        h.engine.onArchiveNeedsScheduling = { _ in reads += 1 }
+        let packet = Data([0xb8]) + Data(repeating: 1, count: 39)
+        let audio = message(3, message(2, message(4, packet) + scalar(11, 1)))
+        for i: UInt32 in [1, 2] {
+            let bytes = scalar(2, 3) + scalar(5, UInt64(i)) + message(6, scalar(1, 1_750_000_000_000) + audio)
+            deliver(h, [i], override: [i: bytes])
+        }
+        confirmStop(h)
+        XCTAssertEqual(wakes, 1)
+        XCTAssertEqual(reads, 0)
+        h.engine.setProtectedDataAvailable(true)
+        XCTAssertGreaterThan(reads, 0)
+    }
+
     func testChargingAndOptionalDailyAudioSummaryCountOnlyNewAudio() async throws {
         let services = AutomationSpy()
         let h = try Harness(services: services)
@@ -3361,12 +3458,15 @@ final class AutoSyncTests: XCTestCase, @unchecked Sendable {
         let packet = Data([0xb8]) + Data(repeating: 1, count: 39)
         let audio = message(3, message(2, message(4, packet) + scalar(11, 1)))
         let buffer = scalar(2, 3) + scalar(5, 1) + message(6, scalar(1, 1_750_000_000_000) + audio)
+        var wakes = 0
+        h.engine.onNewAudioArchived = { wakes += 1 }
         for _ in 0..<2 {
             startSync(h, oldest: 1, newest: 1)
             deliver(h, [1], override: [1: buffer])
             confirmStop(h)
         }
         XCTAssertEqual(services.chargingRequests, 1)
+        XCTAssertEqual(wakes, 1, "Replaying a saved clip cannot request another wake")
         XCTAssertEqual(services.state.audioSeconds, 0.02, accuracy: 0.0001)
         XCTAssertTrue(services.summaries.isEmpty)
         let auto = try XCTUnwrap(h.engine.automation)

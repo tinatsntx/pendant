@@ -3,4 +3,6 @@ docs/** -text
 
 # Keep the Linux-tested Swift package and shell checks byte-stable on Windows.
 ios/** text eol=lf
+# Preserve PNG signatures and image data in Keeper's asset catalog.
+ios/PendantKeeper/Assets.xcassets/**/*.png binary -eol
 .github/workflows/pendant-core.yml text eol=lf

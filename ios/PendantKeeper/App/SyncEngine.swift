@@ -343,6 +343,9 @@ final class SyncEngine {
         purpose == .freeBacklog && phase != .idle
     }
     var onArchiveNeedsScheduling: (@MainActor (KeeperArchive) -> Void)?
+    /// A scheduling hint only. A locked sync can ask iOS for a later speech pass
+    /// without opening protected files or waiting for Today to be visible.
+    var onNewAudioArchived: (@MainActor () -> Void)?
     let automation: AutoSyncScheduler?
     private var attempt: SyncOrigin?
     private var checkedSnapshot: TrialStorageSnapshot?
@@ -3320,6 +3323,7 @@ final class SyncEngine {
             }
         }
         if newAudioSeconds > 0 {
+            if !requestedCharging { onNewAudioArchived?() }
             automation?.addedAudio(seconds: newAudioSeconds, now: time, firstInBatch: !requestedCharging)
             requestedCharging = true
         }
@@ -3352,6 +3356,22 @@ final class SyncEngine {
             stoppedForUnverified = phase == .stopping
         } else if current.received > previousCount || delivering {
             armStallTimer()
+            // A refresh's job is to establish a working Bluetooth stream. Wait for
+            // separate archive callbacks advancing distinct required pages so one
+            // buffered response or duplicate cannot release the refresh. The live
+            // BLE stream keeps its stall timer, journal and normal STOP handshake.
+            // This completes only the scheduler request, never the sync itself.
+            if refreshCompletion != nil, previousCount > 0, current.received > previousCount,
+               attempt == .automatic, purpose == .sync, linked, canContinueLockedCapture,
+               let confirmedBatch, confirmedBatch == journal.active?.id, journal.active?.startConfirmed == true,
+               !startResponsePending, holdRelease == nil, !replayingHeldTraffic,
+               !sawUnresolvedFragment, !anomalyReported, batchProblem == nil,
+               current.conflicts == 0, current.unverified == 0, current.malformedNotifications == 0,
+               !current.invalidatedPage, reserved == nil, trialRecorder == nil, !storagePending,
+               activeFreeingJobs == 0, !maintainingStorage {
+                recordBluetoothDiagnostic(detail: "Refresh established an active Bluetooth download")
+                completeRefresh(true)
+            }
         }
     }
 

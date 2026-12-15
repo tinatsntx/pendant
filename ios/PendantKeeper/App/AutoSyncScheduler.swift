@@ -120,6 +120,14 @@ final class AutoSyncScheduler {
         return .start
     }
 
+    /// Today reports successful contact even on a verified no-change check
+    /// or a complete sync while recording continued. Display only. Deciding whether
+    /// to skip a transfer still requires a verified snapshot.
+    var lastSuccessfulCheck: Date? {
+        guard state.lastUnreachable == nil, state.failures == 0 else { return nil }
+        return state.lastCheck ?? state.lastVerified
+    }
+
     var nextExpected: Date? {
         guard state.enabled else { return nil }
         if let retry = state.retryAt { return retry }
