@@ -72,6 +72,8 @@ final class PhoneConversationTests: XCTestCase {
         XCTAssertTrue(automation.contains("try await automation.onRecentProcessing("))
         XCTAssertTrue(automation.contains("try requestRecent()"))
         XCTAssertTrue(app.contains("automation.updateRecentWork("))
+        XCTAssertTrue(app.contains("engine.onNewAudioArchived = automation.queueRecentWake"))
+        XCTAssertTrue(automation.contains("if !completed { queueRecentWake() }"))
         XCTAssertTrue(automation.contains("background.begin(expiration:"))
         XCTAssertTrue(automation.contains("defer { background.end() }"))
         XCTAssertTrue(worker.contains("olderLimit:"))

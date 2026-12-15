@@ -185,6 +185,7 @@ final class KeeperAppDelegate: NSObject, UIApplicationDelegate {
             self?.setEngineKeepAwake(active)
         }
         services.register(engine: engine, automation: automation)
+        engine.onNewAudioArchived = automation.queueRecentWake
         // Phase 4b-1: recaps and scheduled prompts queue their next run through the one charging request.
         KeeperRecapsService.shared.queueCharging = { [services] earliest in await services.submitRecapChargingRequest(earliest: earliest) }
         // A Shortcut can run while Keeper is still opening its archive after a cold launch.

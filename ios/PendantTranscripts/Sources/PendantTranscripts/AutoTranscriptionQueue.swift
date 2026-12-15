@@ -65,7 +65,12 @@ public struct AutoTranscriptionStatus: Codable, Equatable, Sendable {
     // Optional so existing status files decode without a migration.
     var cursor: Cursor?
     var attempts: [String: Attempts]?
+    // Separate from the charging cursor and its retry budget. Only an interrupted
+    // recent export or recognition leaves this marker behind.
+    var recentInFlight: String?
     public internal(set) var queuedCount = 0
+    public internal(set) var recentQueuedCount: Int?
+    public internal(set) var lastTranscribedAt: Date?
     public internal(set) var lastRun: Date?
     public internal(set) var engineUnavailableReason: String?
     public internal(set) var lastFailure: String?
@@ -107,6 +112,7 @@ public func withTranscriptionDeadline<T: Sendable>(
 }
 
 public actor AutoTranscriptionQueue {
+    public static let recentWindow: TimeInterval = 48 * 3600
     public static let minimumDurationKey = "keeper.transcription.minimumDurationSeconds"
     private static let attemptLimit = 3
     /// While the only servable work waits on an installed recognizer that is temporarily unavailable,
@@ -128,6 +134,8 @@ public actor AutoTranscriptionQueue {
     /// time the next charging run should start.
     private var temporaryRetryAt: Date?
     public var hasReadySpeech: Bool { (servableCount ?? 0) > 0 && temporaryRetryAt == nil }
+    /// Count real progress even if a concurrent sync adds more recordings than we finish.
+    public private(set) var completedClips = 0
     /// Bumped by every refresh and run. A refresh writes its counts only if no newer refresh or run
     /// started while it waited on engine checks, and never while a run owns the counts.
     private var countEpoch = 0
@@ -198,7 +206,9 @@ public actor AutoTranscriptionQueue {
         // A newer refresh or run has fresher counts; this one's snapshot is stale.
         guard epoch == countEpoch, !running else { return work.count }
         publish(servable: servable.servable, ready: servable.ready)
-        try await store.updateQueuedCount(work.count)
+        let cutoff = Date().addingTimeInterval(-Self.recentWindow)
+        let recent = work.filter { $0.source.start.addingTimeInterval($0.source.duration) >= cutoff }
+        try await store.updateQueuedCount(work.count, recent: recent.count)
         return work.count
     }
 
@@ -276,13 +286,21 @@ public actor AutoTranscriptionQueue {
                          exportWAV: @Sendable (String) async throws -> URL) async throws {
         let work = try await pending(in: recordings)
         if let recentSince {
-            guard !work.isEmpty, !(await store.isWaitingForSpace()) else { return }
+            guard !(await store.isWaitingForSpace()) else { return }
+            if work.isEmpty {
+                publish(servable: 0, ready: 0)
+                try await store.updateQueuedCount(0, recent: 0)
+                return
+            }
             if olderLimit <= 0, !work.contains(where: { $0.source.start.addingTimeInterval($0.source.duration) >= recentSince }) {
                 return
             }
         }
         var status = try await store.autoTranscriptionStatus()
         status.queuedCount = work.count
+        let cutoff = Date().addingTimeInterval(-Self.recentWindow)
+        var recentCount = work.filter { $0.source.start.addingTimeInterval($0.source.duration) >= cutoff }.count
+        status.recentQueuedCount = recentCount
         status.lastRun = Date()
         status.engineUnavailableReason = nil
         if !work.isEmpty { status.lastFailure = nil }
@@ -297,11 +315,21 @@ public actor AutoTranscriptionQueue {
         if let recentSince {
             var older = max(0, olderLimit)
             let newest = work.sorted { ($0.source.start, $0.id) > ($1.source.start, $1.id) }
-            let eligible = newest.filter {
+            var eligible = newest.filter {
                 if $0.source.start.addingTimeInterval($0.source.duration) >= recentSince { return true }
                 guard older > 0, issues[$0.id] == nil else { return false }
                 older -= 1
                 return true
+            }
+            // A long clip may outlast every short wake. Give other recent clips a
+            // turn on the next pass, then retry it before working through history.
+            if let interrupted = status.recentInFlight,
+               let index = eligible.firstIndex(where: { $0.id == interrupted }) {
+                let clip = eligible.remove(at: index)
+                let insertion = clip.source.start.addingTimeInterval(clip.source.duration) < recentSince
+                    ? eligible.endIndex
+                    : eligible.firstIndex { $0.source.start.addingTimeInterval($0.source.duration) < recentSince } ?? eligible.endIndex
+                eligible.insert(clip, at: insertion)
             }
             selected = eligible.isEmpty && olderLimit > 0 ? Array(newest.prefix(1)) : eligible
             guard !selected.isEmpty else { return }
@@ -341,13 +369,26 @@ public actor AutoTranscriptionQueue {
             if status.attempts == nil { status.attempts = [:] }
             if recentSince == nil { status.attempts?[recording.id] = .init(revision: input, count: count) }
             let lastAttempt = recentSince == nil && count >= Self.attemptLimit
-            if lastAttempt { status.queuedCount -= 1 }
+            func adjustQueue(_ delta: Int) {
+                status.queuedCount += delta
+                if recording.source.start.addingTimeInterval(recording.source.duration) >= cutoff {
+                    recentCount += delta
+                    status.recentQueuedCount = recentCount
+                }
+            }
+            if lastAttempt { adjustQueue(-1) }
             track()
             // Persist rotation and charge the attempt before any slow call. Expiration
             // or process death can otherwise restart the same recording indefinitely.
             // An interruption (switching tabs, locking, or another sync) is routine in
             // the foreground. Keep those attempts out of the charging retry budget.
-            if recentSince == nil { try await store.saveStatus(status) }
+            if recentSince == nil {
+                try await store.saveStatus(status)
+            } else {
+                status.recentInFlight = recording.id
+                try await store.saveStatus(status, notify: false)
+                status.recentInFlight = nil
+            }
             do {
                 // A saved file that is damaged (not UTF-8, not JSON, or naming another recording) reads as
                 // no transcript, so the new transcript replaces it after the store moves it aside. JSON this
@@ -355,7 +396,7 @@ public actor AutoTranscriptionQueue {
                 let previous = try await store.automaticRead(for: recording.id)
                 if previous.transcript?.sourceRevision?.recognitionInput == input {
                     status.attempts?[recording.id] = nil
-                    if !lastAttempt { status.queuedCount -= 1 }
+                    if !lastAttempt { adjustQueue(-1) }
                     track()
                     try await store.saveStatus(status)
                     continue
@@ -372,12 +413,15 @@ public actor AutoTranscriptionQueue {
                     }
                     let saved = try await store.saveAutomatically(transcript, recording: recording, replacing: previous)
                     status.attempts?[recording.id] = nil
-                    if saved && !lastAttempt { status.queuedCount -= 1 }
-                    if !saved && lastAttempt { status.queuedCount += 1 }
+                    if saved {
+                        completedClips &+= 1
+                        status.lastTranscribedAt = Date()
+                        if !lastAttempt { adjustQueue(-1) }
+                    } else if lastAttempt { adjustQueue(1) }
                 case .unavailable(let reason):
                     status.engineUnavailableReason = reason
                     status.attempts?[recording.id] = prior
-                    if lastAttempt { status.queuedCount += 1 }
+                    if lastAttempt { adjustQueue(1) }
                 }
             } catch is CancellationError {
                 throw CancellationError()

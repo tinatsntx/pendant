@@ -374,13 +374,13 @@ public actor TranscriptStore {
         }
     }
 
-    func saveStatus(_ status: AutoTranscriptionStatus) throws {
+    func saveStatus(_ status: AutoTranscriptionStatus, notify: Bool = true) throws {
         let data = try JSONEncoder().encode(status)
         try writing(endingWait: false) {
             try checkpoint("status.write")
             try data.write(to: queueStatusFile, options: .atomic)
         }
-        notifyObservers()
+        if notify { notifyObservers() }
     }
 
     /// Yields immediately and after each committed change, coalescing slow consumers.
@@ -396,10 +396,15 @@ public actor TranscriptStore {
     private func stopObserving(_ id: UUID) { observers.removeValue(forKey: id) }
     private func notifyObservers() { for observer in observers.values { observer.yield(()) } }
 
-    func updateQueuedCount(_ count: Int) throws {
+    func updateQueuedCount(_ count: Int, recent: Int) throws {
         var status = try autoTranscriptionStatus()
-        guard status.queuedCount != count else { return }
+        guard status.queuedCount != count || status.recentQueuedCount != recent else { return }
         status.queuedCount = count
+        status.recentQueuedCount = recent
+        if count == 0 {
+            status.engineUnavailableReason = nil
+            status.recentInFlight = nil
+        }
         try saveStatus(status)
     }
 

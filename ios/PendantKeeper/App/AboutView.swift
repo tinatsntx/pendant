@@ -8,6 +8,13 @@ struct AboutView: View {
     var body: some View {
         List {
             Section {
+                Image("KeeperLogo")
+                    .resizable()
+                    .scaledToFit()
+                    .frame(maxWidth: 270)
+                    .clipShape(RoundedRectangle(cornerRadius: 16))
+                    .frame(maxWidth: .infinity)
+                    .accessibilityHidden(true)
                 LabeledContent("App", value: info.appName)
                 LabeledContent("Version", value: info.versionLabel)
                 LabeledContent("Build", value: info.buildLabel)

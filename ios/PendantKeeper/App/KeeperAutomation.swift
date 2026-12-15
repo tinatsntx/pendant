@@ -21,6 +21,13 @@ final class KeeperAutomation {
     private var recentJob: Task<Void, Never>?
     private var recentGeneration: UInt64 = 0
     private var processingRecent = false
+    private var recentRequested = false
+
+    func queueRecentWake() {
+        guard let requestRecent else { return }
+        do { try requestRecent(); backgroundUnavailable = false }
+        catch { backgroundUnavailable = true }
+    }
 
     init(requestCharging: @escaping @MainActor (_ earliest: Date?) throws -> Void) {
         self.requestCharging = requestCharging
@@ -56,10 +63,7 @@ final class KeeperAutomation {
                     let ready = try await auto.scheduleIfNeeded()
                     try Task.checkCancellation()
                     problem = nil
-                    if ready, !processingRecent, let requestRecent {
-                        do { try requestRecent(); backgroundUnavailable = false }
-                        catch { backgroundUnavailable = true }
-                    }
+                    if ready, !processingRecent { queueRecentWake() }
                 } catch {
                     if !Task.isCancelled { problem = error.localizedDescription }
                 }
@@ -82,6 +86,7 @@ final class KeeperAutomation {
 
     func stopRecentWork() {
         recentGeneration &+= 1
+        recentRequested = false
         recentJob?.cancel()
         recentJob = nil
         recentRunning = false
@@ -92,12 +97,20 @@ final class KeeperAutomation {
     /// finish after switching apps. Expiration leaves unsaved work in the durable speech queue.
     func updateRecentWork(engine: SyncEngine, allowed: Bool) {
         guard allowed, KeeperMedia.isUnlocked else { stopRecentWork(); return }
-        guard !processingRecent, let auto else { return }
-        stopRecentWork()
+        guard let auto else { return }
+        // An archive notification or a manual retry must not restart a clip
+        // already being recognized. Coalesce changes into one fresh scan.
+        if recentJob != nil || processingRecent {
+            recentRequested = true
+            return
+        }
+        recentRequested = false
+        recentGeneration &+= 1
         let generation = recentGeneration
         let background = IPhoneBackgroundTask(name: "Finish recent conversations")
         background.begin(expiration: { [weak self] in
             guard let self, self.recentGeneration == generation else { return }
+            self.queueRecentWake()
             self.stopRecentWork()
         })
         recentJob = Task {
@@ -105,47 +118,80 @@ final class KeeperAutomation {
             defer { if generation == recentGeneration { recentJob = nil; recentRunning = false } }
             guard !Task.isCancelled else { return }
             do {
-                try await processRecent(auto, engine: engine, deadline: .now + 4 * 60, expiration: nil)
+                var retried = false
+                while canReadRecent(engine) {
+                    try Task.checkCancellation()
+                    let pass = try await processRecent(auto, engine: engine, deadline: .now + 4 * 60, expiration: nil)
+                    try Task.checkCancellation()
+                    let active = UIApplication.shared.applicationState == .active
+                    guard (active && recentRequested) || pass.continueNow(active: active, retried: retried) else {
+                        if recentRequested { queueRecentWake() }
+                        break
+                    }
+                    recentRequested = false
+                    retried = !pass.progressed
+                    await Task.yield()
+                }
             } catch {
-                if !Task.isCancelled { recentStatus = "More audio is waiting. Keeper will resume on its next check." }
+                if !Task.isCancelled {
+                    recentStatus = "Transcription paused. Keeper will retry."
+                    queueRecentWake()
+                }
             }
         }
     }
 
+    private func canReadRecent(_ engine: SyncEngine) -> Bool {
+        KeeperMedia.isUnlocked && engine.linkReadsAllowed && !engine.archiveOpening &&
+            !engine.exporting && !engine.diskFull && !engine.recoveryNeeded
+    }
+
     func onRecentProcessing(engine: SyncEngine, deadline: Date, expiration: ChargingExpiration) async throws {
         defer { expiration.finishedReadingArchive() }
+        // iOS consumed the request at delivery, even if sync, a lock or another
+        // worker prevents this pass from starting. Keep a replacement in those cases.
+        var completed = false
+        defer { if !completed { queueRecentWake() } }
         guard recentJob == nil, !processingRecent else { return }
         processingRecent = true
-        defer { processingRecent = false; recentRunning = false }
+        defer {
+            processingRecent = false
+            recentRunning = false
+            if !completed { recentStatus = nil }
+            if recentRequested {
+                recentRequested = false
+                if UIApplication.shared.applicationState == .active { retryRecent() }
+                else { queueRecentWake() }
+            }
+        }
         let library = try await withTranscriptionDeadline(deadline) { try await engine.archiveForProcessing() }
         try Task.checkCancellation()
-        guard engine.linkReadsAllowed, !engine.exporting, !engine.diskFull, !engine.recoveryNeeded,
-              KeeperMedia.isUnlocked else { return }
-        try await processRecent(coordinator(for: library), engine: engine, deadline: deadline, expiration: expiration)
+        guard canReadRecent(engine) else { return }
+        let pass = try await processRecent(coordinator(for: library), engine: engine, deadline: deadline, expiration: expiration)
+        try Task.checkCancellation()
+        completed = true
+        if pass.requestWake && UIApplication.shared.applicationState == .active { recentRequested = true }
     }
 
     private func processRecent(_ auto: KeeperAutoTranscription, engine: SyncEngine, deadline: Date,
-                               expiration: ChargingExpiration?) async throws {
+                               expiration: ChargingExpiration?) async throws -> RecentSpeechPass {
         recentRunning = true
         recentStatus = "Transcribing on this iPhone…"
         let speechDeadline = deadline.addingTimeInterval(-45)
-        let message: String?
-        do {
-            message = try await auto.runRecent(deadline: speechDeadline, expiration: expiration)
-        } catch TranscriptionWorkError.deadlineReached {
-            message = "More audio is waiting. Keeper will resume on its next check."
-        }
+        let pass = try await auto.runRecent(deadline: speechDeadline, expiration: expiration)
         try Task.checkCancellation()
-        recentStatus = message
+        // Schedule before notes: iOS can expire this wake during either step.
+        if pass.requestWake { queueRecentWake() }
+        recentStatus = pass.message
         guard let store = media?.transcripts, let privacy = KeeperPrivacy.shared,
-              KeeperMedia.isUnlocked, engine.linkReadsAllowed, Date() < deadline else { return }
+              canReadRecent(engine), Date() < deadline else { return pass }
         let days = Set(Meetings.days(await store.timeZone))
         let support = try SyncJournalStore.defaultDirectory()
         let cards = ConversationGenerator(store: store, cache: ConversationCache(support: support),
             marks: privacy.marks, writer: await Meetings.writer(),
             isSyncBatchRunning: { await MainActor.run { engine.isBusy } })
         let todos = KeeperTodos.recentGenerator(privacy: privacy, store: store, engine: engine)
-        if message == nil { recentStatus = "Preparing notes and follow-ups…" }
+        recentStatus = "Preparing notes and follow-ups…"
         // Reserve time for suggestions even when a long conversation takes the full notes budget.
         let cardsDeadline = deadline.addingTimeInterval(-20)
         _ = try? await withTranscriptionDeadline(cardsDeadline) {
@@ -160,7 +206,8 @@ final class KeeperAutomation {
             try Task.checkCancellation()
             KeeperRemindersService.shared.changed()
         }
-        recentStatus = message
+        recentStatus = pass.message
+        return pass
     }
 
     /// The media for the shared archive, waiting for the archive open that launch started, as a
@@ -379,6 +426,9 @@ final class IPhoneAutomation: KeeperAutomationServices {
                 }
                 task.expirationHandler = {
                     job.cancel()
+                    // Recognition may take longer to unwind than the expiration
+                    // grace period. Request the next wake before releasing iOS.
+                    DispatchQueue.main.async { automation.queueRecentWake() }
                     DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { expiration.endedGracePeriod() }
                 }
             }

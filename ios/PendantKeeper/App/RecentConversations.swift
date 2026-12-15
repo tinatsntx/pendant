@@ -72,6 +72,8 @@ struct RecentConversations: View {
     @State private var dayChange = 0
     @State private var earlier: [String] = []
     @State private var queued = 0
+    @State private var recentQueued: Int?
+    @State private var lastTranscribedAt: Date?
     @State private var speechIssue: String?
     @State private var setup = false
     #if KEEPER_AI_NETWORK
@@ -177,6 +179,8 @@ struct RecentConversations: View {
                     let state = try await store.autoTranscriptionStatus()
                     try Task.checkCancellation()
                     queued = state.queuedCount
+                    recentQueued = state.recentQueuedCount
+                    lastTranscribedAt = state.lastTranscribedAt
                     speechIssue = state.queuedCount > 0 ? state.engineUnavailableReason : nil
                     let reader = try await Meetings.reader(store)
                     var values: [RecentConversation] = []
@@ -218,18 +222,13 @@ struct RecentConversations: View {
 
     @ViewBuilder private var status: some View {
         VStack(alignment: .leading, spacing: 7) {
-            if let sync = engine.automation, !sync.state.enabled {
-                if sync.state.qualified {
-                    Button("Turn on automatic sync") { engine.setAutomaticEnabled(true) }
-                } else {
-                    Label("Pull down for the first sync to start automatic updates.", systemImage: "arrow.down")
-                }
-            } else if engine.isBusy {
-                Label("Updating from your pendant…", systemImage: "arrow.triangle.2.circlepath")
-            } else if let last = engine.automation?.state.lastVerified {
-                Label("Last sync \(last.formatted(.relative(presentation: .named)))", systemImage: "checkmark.circle")
+            PendantUpdateStatus()
+            if let lastTranscribedAt {
+                Label("Last transcript saved \(lastTranscribedAt.formatted(date: .abbreviated, time: .shortened))",
+                      systemImage: "text.bubble")
+                    .font(.subheadline)
             }
-            if let issue = speechIssue {
+            if let issue = speechIssue, !automation.recentRunning {
                 Label(issue, systemImage: "waveform.slash")
                 Button("Set up speech on this iPhone") { setup = true }
             } else if let status = automation.recentStatus {
@@ -237,11 +236,21 @@ struct RecentConversations: View {
                     if automation.recentRunning { ProgressView().controlSize(.small) }
                     Text(status)
                 }
-            } else if rows.isEmpty && queued == 0 {
+            } else if let problem = automation.problem {
+                Label(problem, systemImage: "exclamationmark.triangle")
+            } else if rows.isEmpty && queued == 0 && loaded == read {
                 Button("Check speech setup") { setup = true }
             }
             if queued > 0 {
-                Text("\(queued) clips waiting · Newest first").foregroundStyle(.secondary)
+                if let recentQueued {
+                    Text("Waiting for transcription · \(recentQueued) from the last 48 hours, \(max(0, queued - recentQueued)) older")
+                        .foregroundStyle(.secondary)
+                } else {
+                    Text("\(queued) clips waiting for transcription").foregroundStyle(.secondary)
+                }
+                if idle && !automation.recentRunning && speechIssue == nil && automation.recentStatus == nil {
+                    Button("Resume transcription") { automation.retryRecent() }
+                }
             }
             if skipUnder > 0 {
                 Button("Include replies under \(Int(skipUnder)) seconds") {
@@ -256,6 +265,49 @@ struct RecentConversations: View {
         }
         .font(.subheadline)
         .buttonStyle(.borderless)
+    }
+}
+
+/// Recompute relative times without restarting the conversation reader or
+/// reusing the stricter unchanged-download timestamp as a freshness signal.
+private struct PendantUpdateStatus: View {
+    @Environment(SyncEngine.self) private var engine
+
+    var body: some View {
+        if engine.isBusy {
+            Label("Updating from your Pendant…", systemImage: "arrow.triangle.2.circlepath")
+        } else if engine.recoveryNeeded || engine.journalProblem != nil || engine.diskFull {
+            Label("Sync paused. Open Pendant → Sync for details.", systemImage: "exclamationmark.triangle")
+        } else if let sync = engine.automation {
+            if !sync.state.enabled {
+                if sync.state.qualified {
+                    Button("Turn on automatic sync") { engine.setAutomaticEnabled(true) }
+                } else {
+                    Label("Pull down for the first sync to start automatic updates.", systemImage: "arrow.down")
+                }
+            } else {
+                TimelineView(.periodic(from: .now, by: 60)) { context in
+                    let due = sync.nextExpected.map { $0 <= context.date } ?? true
+                    VStack(alignment: .leading, spacing: 6) {
+                        if let missed = sync.state.lastUnreachable {
+                            Label("Pendant out of range \(missed.formatted(.relative(presentation: .named)))",
+                                  systemImage: "antenna.radiowaves.left.and.right.slash")
+                        } else if sync.state.failures > 0 {
+                            Label("Couldn’t sync. Next check \(engine.automaticExpectation)",
+                                  systemImage: "exclamationmark.triangle")
+                        } else if let last = sync.lastSuccessfulCheck {
+                            Label("Pendant checked \(last.formatted(.relative(presentation: .named)))",
+                                  systemImage: due ? "clock" : "checkmark.circle")
+                        } else {
+                            Label("Waiting for the first check", systemImage: "clock")
+                        }
+                        if due && engine.canSync {
+                            Button("Check for new recordings") { engine.wakeAutomatic(.foreground) }
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 

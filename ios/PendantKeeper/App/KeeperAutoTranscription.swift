@@ -1,5 +1,20 @@
 import Foundation
 
+/// Continue successful passes while the app is active. A deadline with no
+/// progress gets one immediate retry so an interrupted clip can yield its turn.
+struct RecentSpeechPass {
+    let ready: Bool
+    let progressed: Bool
+    let expired: Bool
+    let message: String?
+
+    var requestWake: Bool { ready && (progressed || expired) }
+
+    func continueNow(active: Bool, retried: Bool) -> Bool {
+        active && ready && (progressed || (expired && !retried))
+    }
+}
+
 @MainActor
 enum KeeperChargingRun {
     static func perform(work: () async throws -> Void, needsCharging: () async throws -> Bool,
@@ -140,7 +155,7 @@ final class KeeperAutoTranscription {
     }
 
     /// The live pass and iOS background deliveries share one writer with the charging pass.
-    func runRecent(deadline: Date, expiration: ChargingExpiration?) async throws -> String? {
+    func runRecent(deadline: Date, expiration: ChargingExpiration?) async throws -> RecentSpeechPass {
         defer { expiration?.finishedReadingArchive() }
         while running {
             guard Date() < deadline else { throw TranscriptionWorkError.deadlineReached }
@@ -150,15 +165,28 @@ final class KeeperAutoTranscription {
         running = true
         defer { running = false }
         let began = Date()
-        let since = began.addingTimeInterval(-48 * 3600)
-        try await process(deadline: deadline, expiration: expiration, recentSince: since)
+        let since = began.addingTimeInterval(-AutoTranscriptionQueue.recentWindow)
+        let before = await queue.completedClips
+        var expired = false
+        do {
+            try await process(deadline: deadline, expiration: expiration, recentSince: since)
+        } catch TranscriptionWorkError.deadlineReached {
+            expired = true
+        }
         try Task.checkCancellation()
-        if try await needsCharging() { try? requestChargingRun() }
+        let pending = try await needsCharging()
+        if pending { try? requestChargingRun() }
         let status = try await store.autoTranscriptionStatus()
-        guard let run = status.lastRun, run >= began else { return nil }
-        if let reason = status.engineUnavailableReason { return reason }
-        if status.lastFailure != nil { return "Some clips couldn’t be read. Other recordings will keep processing." }
-        return nil
+        let progressed = await queue.completedClips != before
+        let ready = await queue.hasReadySpeech
+        let message: String?
+        if status.queuedCount == 0 { message = nil }
+        else if let reason = status.engineUnavailableReason { message = reason }
+        else if expired { message = "More audio is waiting for transcription." }
+        else if status.lastFailure != nil { message = "Some clips couldn’t be transcribed." }
+        else { message = nil }
+        return RecentSpeechPass(ready: pending && ready && status.queuedCount > 0 && status.engineUnavailableReason == nil,
+                                progressed: progressed, expired: expired, message: message)
     }
 
     /// Cancel the enclosing task from the BGProcessingTask expiration handler.

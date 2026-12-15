@@ -8,6 +8,22 @@ final class KeeperChargingStartTests: XCTestCase, @unchecked Sendable {
     private struct CheckFailed: Error {}
     private enum Failure: Error { case work }
 
+    func testRecentPassesContinueAfterProgressAndYieldToIOSInBackground() async {
+        let more = RecentSpeechPass(ready: true, progressed: true, expired: false, message: nil)
+        XCTAssertTrue(more.requestWake)
+        XCTAssertTrue(more.continueNow(active: true, retried: true))
+        XCTAssertFalse(more.continueNow(active: false, retried: false))
+        let interrupted = RecentSpeechPass(ready: true, progressed: false, expired: true, message: nil)
+        XCTAssertTrue(interrupted.requestWake)
+        XCTAssertTrue(interrupted.continueNow(active: true, retried: false))
+        XCTAssertFalse(interrupted.continueNow(active: true, retried: true))
+        for stop in [RecentSpeechPass(ready: false, progressed: true, expired: false, message: nil),
+                     RecentSpeechPass(ready: true, progressed: false, expired: false, message: nil)] {
+            XCTAssertFalse(stop.requestWake)
+            XCTAssertFalse(stop.continueNow(active: true, retried: false))
+        }
+    }
+
     /// Item 4: a failed check never leaves an earlier check's spaced start on the retry request that
     /// `KeeperChargingRun.perform` submits after a work error.
     func testAFailedCheckNeverLeavesAnEarlierSpacedStart() async throws {
