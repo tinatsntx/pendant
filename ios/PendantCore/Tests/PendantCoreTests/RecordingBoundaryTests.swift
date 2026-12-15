@@ -519,8 +519,15 @@ final class RecordingBoundaryTests: XCTestCase {
             }
         }
         // Without a structural failure the heuristics still apply.
-        XCTAssertEqual(FlashPage(storageBuffer: page(encryptedSibling)).classification, .suspectedEncrypted)
-        XCTAssertEqual(FlashPage(storageBuffer: page(entropyLog)).classification, .suspectedEncrypted)
+        for parse in [FlashPage.init(storageBuffer:), FlashPage.trialPage(storageBuffer:)] {
+            let marked = parse(page(encryptedSibling))
+            let log = parse(page(entropyLog))
+            XCTAssertEqual(marked.classification, .suspectedEncrypted)
+            XCTAssertEqual(log.classification, .suspectedEncrypted)
+            XCTAssertTrue(marked.hasEncryptedAudioRecord)
+            XCTAssertFalse(log.hasEncryptedAudioRecord)
+            XCTAssertFalse(parse(page(audio(Wire.bytes(13, Data())))).hasEncryptedAudioRecord)
+        }
         XCTAssertEqual(FlashPage(storageBuffer: page(audio(Wire.integer(9, 1)), encryptedSibling)).classification, .suspectedEncrypted)
     }
 

@@ -47,6 +47,10 @@ jobs:
           xcodebuild -version
           xcrun --sdk iphoneos --show-sdk-version
 
+      - name: Test recording index and archive issue reporting with synthetic pages
+        if: github.event_name == 'pull_request'
+        run: swift test --package-path ios/PendantAudio --filter 'RecordingIndexTests|SourceSafetyTests'
+
       # The networking checks in the app's build phase read every source file and every linked object.
       # Xcode's script sandbox only lets them read the folders they declare, not the files inside, and
       # an archive keeps package objects outside those folders. So the sandbox is off here, which lets

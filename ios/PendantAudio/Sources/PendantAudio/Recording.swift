@@ -78,12 +78,30 @@ public struct RecordingPageSpan: Hashable, Sendable {
 public struct RecordingIssue: Identifiable, Hashable, Sendable {
     public enum Reason: String, Sendable {
         case missingPages, unreadablePage, hashMismatch, malformedPage, identityMismatch, encryptedPage, unsupportedPackets
+        case unrecognizedData, unavailableAudio
     }
 
     public var id: Self { self }
     public let scope: PageScope
     public let indices: ClosedRange<UInt32>
     public let reason: Reason
+
+    /// Display only. Keep the original per-page reports intact for the privacy index.
+    package static func groupedForDisplay(_ issues: [Self]) -> [Self] {
+        var groups: [Self] = []
+        for issue in issues {
+            if let last = groups.last, last.scope == issue.scope, last.reason == issue.reason,
+               last.indices.upperBound < issue.indices.lowerBound,
+               issue.indices.lowerBound - last.indices.upperBound == 1 {
+                groups[groups.count - 1] = Self(scope: issue.scope,
+                                                indices: last.indices.lowerBound...issue.indices.upperBound,
+                                                reason: issue.reason)
+            } else {
+                groups.append(issue)
+            }
+        }
+        return groups
+    }
 }
 
 struct PageSlice: Sendable {
