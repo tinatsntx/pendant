@@ -248,7 +248,7 @@ struct RecentConversations: View {
                 } else {
                     Text("\(queued) clips waiting for transcription").foregroundStyle(.secondary)
                 }
-                if idle && !automation.recentRunning && speechIssue == nil && automation.recentStatus == nil {
+                if idle && !automation.recentRunning && speechIssue == nil {
                     Button("Resume transcription") { automation.retryRecent() }
                 }
             }

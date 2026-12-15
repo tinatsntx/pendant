@@ -121,7 +121,8 @@ final class AutoSyncScheduler {
     }
 
     /// Today reports successful contact even on a verified no-change check
-    /// or a complete sync while recording continued. Never use this for a skip.
+    /// or a complete sync while recording continued. Display only. Deciding whether
+    /// to skip a transfer still requires a verified snapshot.
     var lastSuccessfulCheck: Date? {
         guard state.lastUnreachable == nil, state.failures == 0 else { return nil }
         return state.lastCheck ?? state.lastVerified

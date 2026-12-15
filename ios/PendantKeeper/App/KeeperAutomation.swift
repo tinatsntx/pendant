@@ -17,15 +17,17 @@ final class KeeperAutomation {
     private var auto: KeeperAutoTranscription?
     private var scheduling: Task<Void, Never>?
     private let requestCharging: @MainActor (_ earliest: Date?) throws -> Void
-    var requestRecent: (@MainActor () throws -> Void)?
+    var requestRecent: (@MainActor (Date?) throws -> Void)?
     private var recentJob: Task<Void, Never>?
     private var recentGeneration: UInt64 = 0
     private var processingRecent = false
     private var recentRequested = false
 
-    func queueRecentWake() {
+    func queueRecentWake() { submitRecent(earliest: nil) }
+
+    private func submitRecent(earliest: Date?) {
         guard let requestRecent else { return }
-        do { try requestRecent(); backgroundUnavailable = false }
+        do { try requestRecent(earliest); backgroundUnavailable = false }
         catch { backgroundUnavailable = true }
     }
 
@@ -110,12 +112,18 @@ final class KeeperAutomation {
         let background = IPhoneBackgroundTask(name: "Finish recent conversations")
         background.begin(expiration: { [weak self] in
             guard let self, self.recentGeneration == generation else { return }
-            self.queueRecentWake()
+            self.retryBlockedWake(engine)
             self.stopRecentWork()
         })
         recentJob = Task {
             defer { background.end() }
-            defer { if generation == recentGeneration { recentJob = nil; recentRunning = false } }
+            defer {
+                if generation == recentGeneration {
+                    recentJob = nil
+                    recentRunning = false
+                    recentRequested = false
+                }
+            }
             guard !Task.isCancelled else { return }
             do {
                 var retried = false
@@ -134,8 +142,7 @@ final class KeeperAutomation {
                 }
             } catch {
                 if !Task.isCancelled {
-                    recentStatus = "Transcription paused. Keeper will retry."
-                    queueRecentWake()
+                    recentStatus = "Transcription paused. Keeper will try again on the next check."
                 }
             }
         }
@@ -146,13 +153,28 @@ final class KeeperAutomation {
             !engine.exporting && !engine.diskFull && !engine.recoveryNeeded
     }
 
+    private func recentWake(_ engine: SyncEngine, occupied: Bool) -> RecentWake {
+        RecentWake.decision(fault: engine.diskFull || engine.journalProblem != nil ||
+                                (engine.recoveryNeeded && !engine.isBusy),
+                            unlocked: KeeperMedia.isUnlocked,
+                            busy: occupied || !engine.linkReadsAllowed || engine.exporting)
+    }
+
+    func retryBlockedWake(_ engine: SyncEngine) {
+        guard recentWake(engine, occupied: false) != .pause else { return }
+        submitRecent(earliest: Date().addingTimeInterval(RecentWake.delay))
+    }
+
     func onRecentProcessing(engine: SyncEngine, deadline: Date, expiration: ChargingExpiration) async throws {
         defer { expiration.finishedReadingArchive() }
-        // iOS consumed the request at delivery, even if sync, a lock or another
-        // worker prevents this pass from starting. Keep a replacement in those cases.
+        // A delivery consumes the pending request. Space out replacements for a
+        // transient blocker and leave permanent faults to the recovery pathway.
+        switch recentWake(engine, occupied: recentJob != nil || processingRecent) {
+        case .pause: return
+        case .retryLater: retryBlockedWake(engine); return
+        case .process: break
+        }
         var completed = false
-        defer { if !completed { queueRecentWake() } }
-        guard recentJob == nil, !processingRecent else { return }
         processingRecent = true
         defer {
             processingRecent = false
@@ -160,13 +182,13 @@ final class KeeperAutomation {
             if !completed { recentStatus = nil }
             if recentRequested {
                 recentRequested = false
-                if UIApplication.shared.applicationState == .active { retryRecent() }
-                else { queueRecentWake() }
+                if completed && UIApplication.shared.applicationState == .active { retryRecent() }
+                else if completed { queueRecentWake() }
             }
         }
         let library = try await withTranscriptionDeadline(deadline) { try await engine.archiveForProcessing() }
         try Task.checkCancellation()
-        guard canReadRecent(engine) else { return }
+        guard canReadRecent(engine) else { retryBlockedWake(engine); return }
         let pass = try await processRecent(coordinator(for: library), engine: engine, deadline: deadline, expiration: expiration)
         try Task.checkCancellation()
         completed = true
@@ -181,7 +203,10 @@ final class KeeperAutomation {
         let pass = try await auto.runRecent(deadline: speechDeadline, expiration: expiration)
         try Task.checkCancellation()
         // Schedule before notes: iOS can expire this wake during either step.
-        if pass.requestWake { queueRecentWake() }
+        if pass.requestWake {
+            if pass.progressed { queueRecentWake() }
+            else { retryBlockedWake(engine) }
+        }
         recentStatus = pass.message
         guard let store = media?.transcripts, let privacy = KeeperPrivacy.shared,
               canReadRecent(engine), Date() < deadline else { return pass }
@@ -379,6 +404,7 @@ final class IPhoneAutomation: KeeperAutomationServices {
     private let processingID = "com.tinatsntx.pendantkeeper.transcribe"
     private let recentID = "com.tinatsntx.pendantkeeper.recent"
     private var recentQueued = false
+    private var recentEarliest: Date?
     private let storageID = "com.tinatsntx.pendantkeeper.storage"
     private let summaryID = "keeper.daily-summary"
     private let reopenID = "keeper.reopen-reminder"
@@ -404,18 +430,22 @@ final class IPhoneAutomation: KeeperAutomationServices {
 
     func register(engine: SyncEngine, automation: KeeperAutomation) {
         let scheduler = BGTaskScheduler.shared
-        automation.requestRecent = { [weak self] in
-            guard let self, !self.recentQueued else { return }
+        automation.requestRecent = { [weak self] earliest in
+            guard let self, KeeperChargingStart.submits(queued: self.recentQueued,
+                queuedEarliest: self.recentEarliest, earliest: earliest) else { return }
             let request = BGProcessingTaskRequest(identifier: self.recentID)
+            request.earliestBeginDate = earliest
             request.requiresExternalPower = false
             request.requiresNetworkConnectivity = false
             try BGTaskScheduler.shared.submit(request)
             self.recentQueued = true
+            self.recentEarliest = earliest
         }
         scheduler.register(forTaskWithIdentifier: recentID, using: .main) { task in
             MainActor.assumeIsolated {
                 guard let task = task as? BGProcessingTask else { task.setTaskCompleted(success: false); return }
                 self.recentQueued = false
+                self.recentEarliest = nil
                 let completion = TaskCompletion(task)
                 let expiration = ChargingExpiration { completion.finish(false) }
                 let job = Task { @MainActor in
@@ -428,7 +458,7 @@ final class IPhoneAutomation: KeeperAutomationServices {
                     job.cancel()
                     // Recognition may take longer to unwind than the expiration
                     // grace period. Request the next wake before releasing iOS.
-                    DispatchQueue.main.async { automation.queueRecentWake() }
+                    Task { @MainActor in automation.retryBlockedWake(engine) }
                     DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { expiration.endedGracePeriod() }
                 }
             }

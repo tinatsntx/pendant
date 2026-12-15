@@ -1,5 +1,18 @@
 import Foundation
 
+/// A blocked speech delivery must not submit an immediate copy of itself.
+/// Disk and recovery faults wait for the engine to signal that work can resume.
+enum RecentWake: Equatable {
+    case process, retryLater, pause
+
+    static let delay: TimeInterval = 15 * 60
+
+    static func decision(fault: Bool, unlocked: Bool, busy: Bool) -> Self {
+        if fault { return .pause }
+        return unlocked && !busy ? .process : .retryLater
+    }
+}
+
 /// Continue successful passes while the app is active. A deadline with no
 /// progress gets one immediate retry so an interrupted clip can yield its turn.
 struct RecentSpeechPass {
@@ -182,6 +195,9 @@ final class KeeperAutoTranscription {
         let message: String?
         if status.queuedCount == 0 { message = nil }
         else if let reason = status.engineUnavailableReason { message = reason }
+        else if !ready, pending, await queue.hasDeferredSpeech {
+            message = "Some clips need a longer session. Keeper will try them while charging."
+        }
         else if expired { message = "More audio is waiting for transcription." }
         else if status.lastFailure != nil { message = "Some clips couldn’t be transcribed." }
         else { message = nil }

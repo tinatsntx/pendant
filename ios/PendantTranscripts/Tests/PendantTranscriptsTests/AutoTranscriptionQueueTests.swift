@@ -59,6 +59,47 @@ private let wave: @Sendable (String) async throws -> URL = { _ in URL(fileURLWit
     #expect(await !next.hasReadySpeech)
 }
 
+@Test(arguments: [false, true])
+func twiceInterruptedSpeechLeavesShortPassesForOtherClips(changedInput: Bool) async throws {
+    let root = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let now = Date().timeIntervalSince1970
+    let cutoff = Date(timeIntervalSince1970: now - AutoTranscriptionQueue.recentWindow)
+    let long = recording("long", now - 900, 800)
+    for _ in 0..<2 {
+        let speech = QueueSpeech()
+        await speech.delay("long")
+        let q = AutoTranscriptionQueue(store: try TranscriptStore(directory: root), transcriber: speech) { nil }
+        let pass = Task { try await q.run([long], deadline: .now + 30, recentSince: cutoff, exportWAV: wave) }
+        for await _ in speech.started.stream { break }
+        pass.cancel()
+        await #expect(throws: CancellationError.self) { try await pass.value }
+    }
+    let store = try TranscriptStore(directory: root)
+    let speech = QueueSpeech()
+    let queue = AutoTranscriptionQueue(store: store, transcriber: speech) { nil }
+    let sameOrNew = changedInput ? recording("long", now - 900, 801, "b") : long
+    _ = try await queue.refresh([sameOrNew])
+    #expect(await queue.hasReadySpeech == changedInput)
+    #expect(try await queue.needsCharging())
+    let work = [sameOrNew, recording("older", now - 200_000), recording("new", now - 10)]
+    try await queue.run(work, deadline: .now + 30, recentSince: cutoff, olderLimit: 1, exportWAV: wave)
+    let status = try await store.autoTranscriptionStatus()
+    #expect(status.cursor == nil && status.attempts?["long"] == nil)
+    #expect(status.queuedCount == (changedInput ? 0 : 1))
+    #expect(await !queue.hasReadySpeech)
+    if changedInput {
+        #expect(await speech.calls == ["new", "long", "older"])
+    } else {
+        try await queue.run(work, deadline: .now + 30, recentSince: cutoff, olderLimit: 1, exportWAV: wave)
+        #expect(await speech.calls == ["new", "older"])
+        #expect(try await queue.needsCharging())
+        try await queue.run(work, deadline: .now + 30, exportWAV: wave)
+        #expect(await speech.calls == ["new", "older", "long"])
+        #expect(try await store.autoTranscriptionStatus().queuedCount == 0)
+    }
+}
+
 @Test func aLargeArchiveSeparatesNewAudioAndKeepsAnOlderBacklogReady() async throws {
     let root = try temporaryDirectory()
     defer { try? FileManager.default.removeItem(at: root) }

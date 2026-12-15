@@ -68,6 +68,13 @@ public struct AutoTranscriptionStatus: Codable, Equatable, Sendable {
     // Separate from the charging cursor and its retry budget. Only an interrupted
     // recent export or recognition leaves this marker behind.
     var recentInFlight: String?
+    var recentInterruptions: [String: Attempts]?
+
+    func shortPassCount(for recording: TranscriptionRecording) -> Int {
+        guard let prior = recentInterruptions?[recording.id],
+              prior.revision == recording.source.recognitionInput else { return 0 }
+        return prior.count
+    }
     public internal(set) var queuedCount = 0
     public internal(set) var recentQueuedCount: Int?
     public internal(set) var lastTranscribedAt: Date?
@@ -133,7 +140,11 @@ public actor AutoTranscriptionQueue {
     /// Set when every servable recording waits on a temporarily unavailable recognizer: the earliest
     /// time the next charging run should start.
     private var temporaryRetryAt: Date?
-    public var hasReadySpeech: Bool { (servableCount ?? 0) > 0 && temporaryRetryAt == nil }
+    /// Short passes yield a repeatedly interrupted revision to the longer charging run.
+    /// The charging cursor and its independent attempt limit are unchanged.
+    public private(set) var hasReadySpeech = false
+    public private(set) var hasDeferredSpeech = false
+    private static let shortPassLimit = 2
     /// Count real progress even if a concurrent sync adds more recordings than we finish.
     public private(set) var completedClips = 0
     /// Bumped by every refresh and run. A refresh writes its counts only if no newer refresh or run
@@ -205,7 +216,7 @@ public actor AutoTranscriptionQueue {
         try Task.checkCancellation()
         // A newer refresh or run has fresher counts; this one's snapshot is stale.
         guard epoch == countEpoch, !running else { return work.count }
-        publish(servable: servable.servable, ready: servable.ready)
+        publish(servable: servable.servable, ready: servable.ready, deferred: servable.deferred)
         let cutoff = Date().addingTimeInterval(-Self.recentWindow)
         let recent = work.filter { $0.source.start.addingTimeInterval($0.source.duration) >= cutoff }
         try await store.updateQueuedCount(work.count, recent: recent.count)
@@ -234,14 +245,18 @@ public actor AutoTranscriptionQueue {
     }
 
     /// Recordings an engine can serve now or after a temporary outage, and those it can serve now.
-    private func servable(_ work: [TranscriptionRecording]) async throws -> (servable: Int, ready: Int) {
-        guard !work.isEmpty else { return (0, 0) }
+    private func servable(_ work: [TranscriptionRecording]) async throws -> (servable: Int, ready: Int, deferred: Int) {
+        guard !work.isEmpty else { return (0, 0, 0) }
         let issues = try await engineIssues(work.map(\.id))
-        let ready = work.filter { issues[$0.id] == nil }.count
-        return (ready + work.filter { issues[$0.id]?.retryLater == true }.count, ready)
+        let status = try await store.autoTranscriptionStatus()
+        let ready = work.filter { issues[$0.id] == nil }
+        let deferred = ready.filter { status.shortPassCount(for: $0) >= Self.shortPassLimit }.count
+        return (ready.count + work.filter { issues[$0.id]?.retryLater == true }.count, ready.count, deferred)
     }
 
-    private func publish(servable: Int, ready: Int) {
+    private func publish(servable: Int, ready: Int, deferred: Int = 0) {
+        hasReadySpeech = ready > deferred
+        hasDeferredSpeech = deferred > 0
         servableCount = servable
         temporaryRetryAt = servable > 0 && ready == 0 ? Date().addingTimeInterval(Self.temporaryRetryDelay) : nil
     }
@@ -266,6 +281,8 @@ public actor AutoTranscriptionQueue {
                 refreshAfterRun = nil
                 // Unknown, so wakes count the whole queue, unless the refresh below can still run.
                 servableCount = nil
+                hasReadySpeech = false
+                hasDeferredSpeech = false
                 temporaryRetryAt = nil
                 _ = try? await refresh(latest)
             }
@@ -277,6 +294,8 @@ public actor AutoTranscriptionQueue {
             // The run's count predates that refresh. Unknown, so wakes count the whole queue, unless the
             // refresh below publishes (it may be cancelled or fail first).
             servableCount = nil
+            hasReadySpeech = false
+            hasDeferredSpeech = false
             temporaryRetryAt = nil
             try await refresh(latest)
         }
@@ -297,6 +316,10 @@ public actor AutoTranscriptionQueue {
             }
         }
         var status = try await store.autoTranscriptionStatus()
+        if status.recentInterruptions?.isEmpty == false {
+            let pendingIDs = Set(work.map(\.id))
+            status.recentInterruptions = status.recentInterruptions?.filter { pendingIDs.contains($0.key) }
+        }
         status.queuedCount = work.count
         let cutoff = Date().addingTimeInterval(-Self.recentWindow)
         var recentCount = work.filter { $0.source.start.addingTimeInterval($0.source.duration) >= cutoff }.count
@@ -312,27 +335,28 @@ public actor AutoTranscriptionQueue {
         // Resolve the languages before spending the older-work allowance. Keep one blocked
         // example if nothing can run, so Today can still explain the missing setup.
         let selected: [TranscriptionRecording]
+        var deferred = 0
         if let recentSince {
             var older = max(0, olderLimit)
-            let newest = work.sorted { ($0.source.start, $0.id) > ($1.source.start, $1.id) }
+            let newest = work.filter {
+                guard status.shortPassCount(for: $0) >= Self.shortPassLimit else { return true }
+                if issues[$0.id] == nil { deferred += 1 }
+                return false
+            }.sorted { ($0.source.start, $0.id) > ($1.source.start, $1.id) }
             var eligible = newest.filter {
                 if $0.source.start.addingTimeInterval($0.source.duration) >= recentSince { return true }
                 guard older > 0, issues[$0.id] == nil else { return false }
                 older -= 1
                 return true
             }
-            // A long clip may outlast every short wake. Give other recent clips a
-            // turn on the next pass, then retry it before working through history.
+            // A long clip may outlast every short wake. Let the rest of the
+            // selected batch (including its older allowance) make progress first.
             if let interrupted = status.recentInFlight,
-               let index = eligible.firstIndex(where: { $0.id == interrupted }) {
+               let index = eligible.firstIndex(where: { $0.id == interrupted && status.shortPassCount(for: $0) > 0 }) {
                 let clip = eligible.remove(at: index)
-                let insertion = clip.source.start.addingTimeInterval(clip.source.duration) < recentSince
-                    ? eligible.endIndex
-                    : eligible.firstIndex { $0.source.start.addingTimeInterval($0.source.duration) < recentSince } ?? eligible.endIndex
-                eligible.insert(clip, at: insertion)
+                eligible.append(clip)
             }
             selected = eligible.isEmpty && olderLimit > 0 ? Array(newest.prefix(1)) : eligible
-            guard !selected.isEmpty else { return }
         } else {
             selected = work
         }
@@ -341,11 +365,13 @@ public actor AutoTranscriptionQueue {
         // cancellation interrupts the run. A temporary issue still counts as servable for wakes.
         let ownerCount = work.filter { issues[$0.id]?.retryLater == false }.count
         let laterCount = work.filter { issues[$0.id]?.retryLater == true }.count
-        func track() {
+        func track(interruptingLastTry: Bool = false) {
             let servable = max(0, status.queuedCount - ownerCount)
-            publish(servable: servable, ready: max(0, servable - laterCount))
+            publish(servable: servable, ready: max(0, servable - laterCount),
+                    deferred: deferred + (interruptingLastTry ? 1 : 0))
         }
         track()
+        guard !selected.isEmpty else { return }
         if selected.allSatisfy({ issues[$0.id] != nil }) {
             var reasons: [String] = []
             for reason in selected.compactMap({ issues[$0.id]?.reason }) where !reasons.contains(reason) { reasons.append(reason) }
@@ -385,10 +411,17 @@ public actor AutoTranscriptionQueue {
             if recentSince == nil {
                 try await store.saveStatus(status)
             } else {
+                let attempt = status.shortPassCount(for: recording) + 1
+                if status.recentInterruptions == nil { status.recentInterruptions = [:] }
+                status.recentInterruptions?[recording.id] = .init(revision: input, count: attempt)
                 status.recentInFlight = recording.id
                 try await store.saveStatus(status, notify: false)
-                status.recentInFlight = nil
+                track(interruptingLastTry: attempt >= Self.shortPassLimit)
             }
+            // Only the in-memory copy is cleared here. If the task dies during
+            // export or recognition the durable marker survives for the next pass.
+            status.recentInterruptions?[recording.id] = nil
+            if status.recentInFlight == recording.id { status.recentInFlight = nil }
             do {
                 // A saved file that is damaged (not UTF-8, not JSON, or naming another recording) reads as
                 // no transcript, so the new transcript replaces it after the store moves it aside. JSON this
