@@ -23,6 +23,9 @@ public struct FlashPage {
     public private(set) var timestampMilliseconds: UInt64?
     public private(set) var frames: [Data] = []
     public private(set) var classification: PageClassification = .malformed
+    /// A structurally valid encrypted audio field was found. High entropy alone never sets this.
+    /// This is diagnostic only. A malformed page still takes precedence over any valid siblings.
+    public private(set) var hasEncryptedAudioRecord = false
     /// Recording-boundary flags carried by a chunk's audio record. They mark where a recording
     /// starts or stops inside an otherwise ordinary page and carry no audio of their own.
     public private(set) var didStartRecording = false
@@ -57,7 +60,6 @@ public struct FlashPage {
             var unknown = !result.complete || !Self.hasKnownEnvelopeShape(fields)
             if result.fields.filter({ $0.number == 2 }).count > 1 { unknown = true }
             if let error = try Wire.unique(fields, 7), error.value != 0 { unknown = true }
-            var encrypted = false
             // A structural parse failure: truncated wire data, a declared audio field with another wire type, an invalid
             // boundary flag or encrypted record, or an audio record that yields no packet from fields 4/5 where the
             // schema expects one (see `carriesNoPacketByDesign`). Once recorded it decides
@@ -125,7 +127,7 @@ public struct FlashPage {
                             failed = true
                             continue
                         }
-                        encrypted = true
+                        hasEncryptedAudioRecord = true
                     }
                     // Frames are salvaged from the packet fields 4 and 5, and in a record with no boundary flag also
                     // from Omi's sample fields (see `salvageSources`). A boundary record's PCM never yields a frame,
@@ -160,7 +162,7 @@ public struct FlashPage {
             }
             // A recorded structural failure takes precedence over the encryption and entropy heuristics below.
             if !result.complete || failed { classification = .malformed }
-            else if encrypted || (frames.isEmpty && Self.looksEncrypted(page)) { classification = .suspectedEncrypted }
+            else if hasEncryptedAudioRecord || (frames.isEmpty && Self.looksEncrypted(page)) { classification = .suspectedEncrypted }
             else if frames.isEmpty { classification = unknown ? .unverified : .noAudio }
             else { classification = unknown || timestampMilliseconds == nil ? .unverified : .audio }
         } catch { classification = .malformed }

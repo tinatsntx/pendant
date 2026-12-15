@@ -194,7 +194,10 @@ public struct RecordingIndex: Sendable {
                               cursor: ArchivePages.DirectoryCursor,
                               hasOffloadDir: Bool) -> (PageOutcome, Bool, CachedPage?) {
         let candidate = saved[entry.rawPath] ?? legacyPages?[entry.rawPath]
-        if let candidate, candidate.sha256 == entry.sha256 {
+        // Older caches collapsed a validated marker and a byte-pattern guess. Only those
+        // flagged pages need the normal hash-checked read to recover the distinction.
+        if let candidate, candidate.sha256 == entry.sha256,
+           candidate.classification != .suspectedEncrypted || candidate.hasEncryptedAudioRecord != nil {
             do {
                 if try cursor.matchesCacheStamp(entry, expectedStamp: candidate.stamp) {
                     return (candidate.outcome(for: entry), false, candidate)
@@ -351,7 +354,9 @@ final class LedgerReader: @unchecked Sendable {
 
 private extension OffloadedPage {
     var audioOutcome: PageOutcome {
-        if classification == .suspectedEncrypted { return .issue(.encryptedPage) }
+        // Offload receipts do not distinguish the two causes. Don't fetch a private original
+        // or infer an encryption marker just to show an issue.
+        if classification == .suspectedEncrypted { return .issue(.unavailableAudio) }
         guard classification == .audio || classification == .unverified, packetCount > 0 else { return .skipped }
         guard packetTOCs.allSatisfy({ PendantOpus.supports(Data([$0])) }) else { return .issue(.unsupportedPackets) }
         guard let timestampMilliseconds else { return .issue(.malformedPage) }
@@ -376,6 +381,7 @@ private struct CachedPage: Codable, Equatable, Sendable {
     let sha256: String
     let stamp: ArchivePages.FileStamp
     let classification: PageClassification
+    let hasEncryptedAudioRecord: Bool?
     let index: UInt32?
     let session: UInt32?
     let timestampMilliseconds: UInt64?
@@ -386,6 +392,7 @@ private struct CachedPage: Codable, Equatable, Sendable {
         self.sha256 = sha256
         self.stamp = stamp
         classification = page.classification
+        hasEncryptedAudioRecord = page.classification == .suspectedEncrypted ? page.hasEncryptedAudioRecord : nil
         index = page.index
         session = page.session
         timestampMilliseconds = page.timestampMilliseconds
@@ -396,7 +403,9 @@ private struct CachedPage: Codable, Equatable, Sendable {
     func outcome(for entry: LedgerEntry) -> PageOutcome {
         if classification == .malformed { return .issue(.malformedPage) }
         guard index == entry.index, session == entry.scope.session else { return .issue(.identityMismatch) }
-        if classification == .suspectedEncrypted { return .issue(.encryptedPage) }
+        if classification == .suspectedEncrypted {
+            return .issue(hasEncryptedAudioRecord == true ? .encryptedPage : .unrecognizedData)
+        }
         guard (classification == .audio || classification == .unverified), packetCount > 0 else { return .skipped }
         guard supportedPackets else { return .issue(.unsupportedPackets) }
         guard let timestampMilliseconds, packetCount <= stamp.size else {

@@ -57,26 +57,27 @@ final class RecordingIndexTests: XCTestCase {
         XCTAssertEqual(load.library?.snapshot.recordings.first?.pageCount, 2)
     }
 
+    private final class Drive: ArchiveCloudStore, @unchecked Sendable {
+        var available = true
+        var data = Data()
+        var manifest = Data()
+        var downloaded = false
+        var pendingReads = 0
+        var requests = 0
+        func stage(_ bytes: Data, manifest: Data, for entry: LedgerEntry) { data = bytes; self.manifest = manifest }
+        func withSnapshot(for entry: LedgerEntry, _ body: (Data, Data, () throws -> Bool) throws -> Void) throws {
+            try body(data, manifest, { true })
+        }
+        func contentsOrRequestDownload(for entry: LedgerEntry) -> Data? {
+            requests += 1
+            if pendingReads > 0 { pendingReads -= 1; return nil }
+            return downloaded ? data : nil
+        }
+        func evictCachedPage(for entry: LedgerEntry) {}
+    }
+
     @MainActor
     func testOffloadPreservesRecordingAndTranscriptIdentityAfterIndexCacheRemoval() async throws {
-        final class Drive: ArchiveCloudStore, @unchecked Sendable {
-            var available = true
-            var data = Data()
-            var manifest = Data()
-            var downloaded = false
-            var pendingReads = 0
-            var requests = 0
-            func stage(_ bytes: Data, manifest: Data, for entry: LedgerEntry) { data = bytes; self.manifest = manifest }
-            func withSnapshot(for entry: LedgerEntry, _ body: (Data, Data, () throws -> Bool) throws -> Void) throws {
-                try body(data, manifest, { true })
-            }
-            func contentsOrRequestDownload(for entry: LedgerEntry) -> Data? {
-                requests += 1
-                if pendingReads > 0 { pendingReads -= 1; return nil }
-                return downloaded ? data : nil
-            }
-            func evictCachedPage(for entry: LedgerEntry) {}
-        }
         let rig = try SyntheticArchive()
         defer { rig.close() }
         try rig.capture(1)
@@ -106,6 +107,75 @@ final class RecordingIndexTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: try index.exportOgg(remote).path))
         drive.data = Data([9])
         XCTAssertThrowsError(try index.prepareDownload(remote, page: 0))
+    }
+
+    func testEncryptionMarkerAndUnrecognizedDataStayDistinctAcrossCacheUpgrade() throws {
+        let rig = try SyntheticArchive()
+        defer { rig.close() }
+        // pendant-cli@5e0eace94042096a74944861cc4d60060cd3aa8f proto/server.proto:268-276,
+        // proto/flash_page.proto:14-20,23-64. Same synthetic log and encrypted field as RecordingBoundaryTests.
+        func capture(_ number: UInt32, chunk: Data) throws {
+            let page = rig.integer(1, SyntheticArchive.timestamp) + rig.message(3, chunk)
+            let raw = rig.integer(2, UInt64(rig.scope.session)) + rig.integer(5, UInt64(number)) + rig.message(6, page)
+            try rig.capture(number, bytes: raw)
+        }
+        let log = rig.message(10, Data((0...255).map(UInt8.init)))
+        let marked = rig.message(2, rig.message(13, rig.message(2, Data(repeating: 77, count: 100))))
+        try rig.capture(1)
+        try capture(2, chunk: log)
+        try capture(3, chunk: log)
+        try capture(4, chunk: marked)
+        try rig.capture(5, offset: 1_000)
+        let index = try RecordingIndex(archive: rig.archive, derivedRoot: rig.derivedRoot)
+        let first = try index.refresh()
+        XCTAssertEqual(first.issues.map(\.reason), [.unrecognizedData, .unrecognizedData, .encryptedPage])
+        XCTAssertEqual(first.recordings.map(\.firstIndex), [5, 1])
+        XCTAssertTrue(first.recordings.allSatisfy { $0.pageCount == 1 && $0.issues == first.issues })
+        XCTAssertEqual(RecordingIssue.groupedForDisplay(first.issues).map(\.indices), [2...3, 4...4])
+        XCTAssertEqual(first.issues.map(\.indices), [2...2, 3...3, 4...4])
+
+        // Simulate a pre-upgrade checkpoint with matching file stamps but no marker evidence.
+        let url = try XCTUnwrap(checkpointFiles(index).first)
+        var json = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
+        var pages = try XCTUnwrap(json["pages"] as? [String: [String: Any]])
+        for key in pages.keys { pages[key]?.removeValue(forKey: "hasEncryptedAudioRecord") }
+        json["pages"] = pages
+        try JSONSerialization.data(withJSONObject: json).write(to: url, options: .atomic)
+        let reopened = try RecordingIndex(archive: rig.archive, derivedRoot: rig.derivedRoot)
+        XCTAssertEqual(try reopened.refresh().issues, first.issues)
+        let updated = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
+        let saved = try XCTUnwrap(updated["pages"] as? [String: [String: Any]])
+        let markers = saved.values.compactMap { $0["hasEncryptedAudioRecord"] as? Bool }
+        XCTAssertEqual(markers.count, 3)
+        XCTAssertEqual(markers.filter { $0 }.count, 1)
+        XCTAssertEqual(try reopened.refresh().issues, first.issues)
+
+        // Offload receipts carry the original conservative classification only.
+        let drive = Drive()
+        rig.archive.setOffloadStore(drive)
+        let entry = try XCTUnwrap(rig.archive.entries.first { $0.index == 2 })
+        XCTAssertEqual(try rig.archive.offload(entry, now: Date(timeIntervalSince1970: 1_800_000_000)) { true }, .offloaded)
+        let remote = try reopened.refresh()
+        XCTAssertEqual(remote.issues.map(\.reason), [.unavailableAudio, .unrecognizedData, .encryptedPage])
+        XCTAssertEqual(drive.requests, 0)
+    }
+
+    func testDisplayGroupsRespectScopeReasonGapsAndIndexLimits() throws {
+        let base = try PageScope(device: "first", session: 1, epoch: "one")
+        let device = try PageScope(device: "second", session: 1, epoch: "one")
+        let session = try PageScope(device: "second", session: 2, epoch: "one")
+        let epoch = try PageScope(device: "second", session: 2, epoch: "two")
+        func issue(_ scope: PageScope, _ index: UInt32, _ reason: RecordingIssue.Reason = .encryptedPage) -> RecordingIssue {
+            RecordingIssue(scope: scope, indices: index...index, reason: reason)
+        }
+        let separate = [issue(base, 1), issue(device, 2), issue(session, 3), issue(epoch, 4),
+                        issue(epoch, 6), issue(epoch, 7, .hashMismatch), issue(epoch, 8),
+                        issue(epoch, .max), issue(epoch, 0)]
+        XCTAssertEqual(RecordingIssue.groupedForDisplay(separate), separate)
+        let run = (1...10_000).map { issue(base, UInt32($0)) }
+        XCTAssertEqual(RecordingIssue.groupedForDisplay(run), [
+            RecordingIssue(scope: base, indices: 1...10_000, reason: .encryptedPage)
+        ])
     }
 
     func testGroupsPagesAndReportsIssues() throws {

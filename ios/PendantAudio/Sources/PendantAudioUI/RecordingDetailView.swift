@@ -117,7 +117,7 @@ private struct RecordingDetail: View {
 
             if !recording.issues.isEmpty {
                 Section("Archive Issues") {
-                    ForEach(recording.issues) { IssueRow(issue: $0) }
+                    ArchiveIssueRows(issues: recording.issues)
                 }
             }
         }

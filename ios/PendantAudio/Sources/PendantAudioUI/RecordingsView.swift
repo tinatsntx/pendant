@@ -112,10 +112,15 @@ private struct RecordingLibrary: View {
                 if !snapshot.issues.isEmpty {
                     Section {
                         NavigationLink {
-                            List(snapshot.issues) { IssueRow(issue: $0) }
-                                .navigationTitle("Archive Issues")
+                            List {
+                                Text("A page is a small block of data from your Pendant. One recording can span many pages. Keeper skips the pages below during playback and transcription.")
+                                    .font(.subheadline)
+                                    .foregroundStyle(.secondary)
+                                ArchiveIssueRows(issues: snapshot.issues)
+                            }
+                            .navigationTitle("Archive Issues")
                         } label: {
-                            Label("Archive Issues (\(snapshot.issues.count))", systemImage: "exclamationmark.triangle")
+                            Label("Archive Issues", systemImage: "exclamationmark.triangle")
                         }
                     }
                 }
@@ -192,30 +197,69 @@ private struct RecordingLibrary: View {
     }
 }
 
-struct IssueRow: View {
+struct ArchiveIssueRows: View {
+    let issues: [RecordingIssue]
+
+    var body: some View {
+        ForEach(RecordingIssue.groupedForDisplay(issues)) { IssueRow(issue: $0) }
+    }
+}
+
+private struct IssueRow: View {
     let issue: RecordingIssue
 
     var body: some View {
-        VStack(alignment: .leading) {
-            Text(reason)
-            Text("\(issue.scope.device) · Session \(issue.scope.session) · Epoch \(issue.scope.epoch)")
-                .font(.caption)
-                .foregroundStyle(.secondary)
+        DisclosureGroup {
+            VStack(alignment: .leading, spacing: 4) {
+                Text("Session \(String(issue.scope.session)) · Epoch \(issue.scope.epoch)")
+                Text("Pendant \(issue.scope.device)")
+            }
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .textSelection(.enabled)
+        } label: {
+            VStack(alignment: .leading, spacing: 5) {
+                Text(title).font(.headline)
+                if let explanation {
+                    Text(explanation).font(.subheadline)
+                }
+                Text(pageRange).font(.caption).foregroundStyle(.secondary)
+            }
+            .padding(.vertical, 4)
         }
     }
 
-    private var reason: String {
-        let index = issue.indices.lowerBound
+    private var pageRange: String {
+        let first = issue.indices.lowerBound
+        let last = issue.indices.upperBound
+        if first == last { return "Page \(first)" }
+        let count = UInt64(last) - UInt64(first) + 1
+        return "\(count.formatted()) pages · \(first)–\(last)"
+    }
+
+    private var title: String {
         switch issue.reason {
-        case .missingPages:
-            if issue.indices.lowerBound == issue.indices.upperBound { return "Missing page \(index)" }
-            return "Missing pages \(index)–\(issue.indices.upperBound)"
-        case .unreadablePage: return "Unreadable page \(index)"
-        case .hashMismatch: return "Page \(index) failed its integrity check"
-        case .malformedPage: return "Malformed page \(index)"
-        case .identityMismatch: return "Page \(index) does not match its ledger entry"
-        case .encryptedPage: return "Page \(index) may be encrypted"
-        case .unsupportedPackets: return "Page \(index) contains unsupported Opus packets"
+        case .missingPages: "Missing data"
+        case .unreadablePage: "Can’t read saved data"
+        case .hashMismatch: "Integrity check failed"
+        case .malformedPage: "Invalid page format"
+        case .identityMismatch: "Page doesn’t match the archive entry"
+        case .encryptedPage: "Audio marked as encrypted"
+        case .unrecognizedData: "No audio recognized"
+        case .unavailableAudio: "Audio unavailable"
+        case .unsupportedPackets: "Unsupported Opus audio"
+        }
+    }
+
+    private var explanation: String? {
+        switch issue.reason {
+        case .encryptedPage:
+            "Keeper found an encrypted audio field. It can’t play or transcribe this part."
+        case .unrecognizedData:
+            "Keeper found no playable audio or encryption marker. This could be device data."
+        case .unavailableAudio:
+            "The archive lists this data in iCloud Drive. The saved details don’t say why Keeper skipped it."
+        default: nil
         }
     }
 }
