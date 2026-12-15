@@ -70,8 +70,10 @@ final class KeeperFreeing {
 
     static func authorizeBacklogAck(archive: Archive, status: StorageFreeingStatus,
                                     plan: KeeperBacklogPlan, through: UInt32,
-                                    keepMargin: UInt32 = 64, on link: KeeperFreeingConnection) throws {
+                                    keepMargin: UInt32 = 64, on link: KeeperFreeingConnection,
+                                    willSubmit: () throws -> Void) throws {
         try archive.authorizeBacklogAck(status: status, plan: plan.core, through: through, keepMargin: keepMargin) { token in
+            try willSubmit()
             try link.write(token)
         }
     }

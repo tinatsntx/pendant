@@ -69,6 +69,9 @@ final class Ledger {
     private let decoder = JSONDecoder()
     /// Verified committed entries kept in memory while this exclusive writer holds the archive lock.
     private var committedEntries: [LedgerEntry] = []
+    /// Committed entries are append-only after this writer finishes opening.
+    let writerID = UUID()
+    var entryCount: Int { committedEntries.count }
     private var lastValidatedScope: PageScope?
     private var lastValidatedScopeDirectory: String = ""
 

@@ -87,7 +87,41 @@ final class SyncEngine {
         }
     }
 
-    private struct AutoFreeSetting: Codable { var enabled: Bool }
+    private struct AutoFreeSetting: Codable {
+        var enabled: Bool
+        var retry: AutoFreeRetry?
+    }
+
+    /// A reason to reconnect, never permission to clear a page. No plan, token or link survives a lock.
+    private struct AutoFreeRetry: Codable {
+        let sync: UUID
+        let recorder: UUID
+        let stop: SyncWindow
+        var oldest: UInt32
+
+        func limit(for outcome: SyncOutcome?) -> UInt32? {
+            guard let outcome, outcome.id == sync, outcome.peripheral == recorder,
+                  outcome.hasVerifiedCoverage, outcome.isClean || outcome.confirmedRecordingGrowth == true,
+                  let window = outcome.window, window.count > 64, outcome.received == window.count,
+                  let stored = window.stored, stop.agreesWithOccupiedSlots,
+                  stop.totalPages == window.totalPages, stop.session >= window.session,
+                  stop.oldest == window.oldest, stop.count >= window.count,
+                  oldest >= window.oldest, oldest <= stored.last - 64 else { return nil }
+            return stored.last - 64
+        }
+
+        func matches(_ status: StorageFreeingStatus) -> Bool {
+            status.scope.device == recorder.uuidString && status.state.session == stop.session &&
+                status.state.totalPages == stop.totalPages && status.state.oldest == oldest &&
+                status.storedRange.map { $0.upperBound >= (stop.stored?.last ?? UInt32.max) } == true
+        }
+    }
+
+    private var waitingAutoFree: AutoFreeRetry?
+    private var activeAutoFree: AutoFreeRetry?
+    private var lockedDuringSync = false
+    private var backlogWriteUnconfirmed = false
+    var autoFreeWaitingForUnlock: Bool { waitingAutoFree != nil }
 
     struct Progress: Equatable {
         let window: SyncWindow
@@ -107,6 +141,7 @@ final class SyncEngine {
         var oldestExtra: UInt32?
         var newestExtra: UInt32?
         var stopWindow: SyncWindow?
+        var backlogStopValidated = false
         /// Consecutive extra pages seen beyond the original bounds. This never increases batch
         /// progress, repairs a gap in the journal or qualifies a storage-freeing request.
         var extraPrefix = 0
@@ -782,7 +817,13 @@ final class SyncEngine {
         manualReconnectRetries = 0
         activeManualRetryLabel = nil
         retryAfterStall = false
-        if purpose == .freeBacklog { backlogUserCancelled = true }
+        if purpose == .freeBacklog {
+            backlogUserCancelled = true
+            if waitingAutoFree != nil {
+                do { try saveAutoFree(autoFreeAfterSync, retry: nil) }
+                catch { storageFreeingNotice = "Couldn’t cancel the saved Auto-free check. Turn off Auto-free before trying again." }
+            }
+        }
         switch phase {
         case .freeing: suspendFreeing()
         case .receiving: stopBatch(reason: "Stopped. Tap Sync now to continue; pages already saved are kept.")
@@ -881,6 +922,7 @@ final class SyncEngine {
             }
             return
         }
+        if resumeAutoFreeIfReady() { return }
         guard let automation, launched else { return }
         let decision = automation.decision(trigger, now: now(), busy: isBusy,
             ready: pendant != nil && automaticArchiveReady && !exporting,
@@ -986,6 +1028,11 @@ final class SyncEngine {
             if library == nil && journalProblem == nil { launch() }
         }
         if !available {
+            if purpose == .sync && usesBacklogAutoFree && !suppressStorageWork { lockedDuringSync = true }
+            if purpose == .freeBacklog, backlogAutomatic, !backlogUserCancelled, !suppressStorageWork,
+               reserved?.failure == nil, radio.unfinishedMessages.isEmpty, let activeAutoFree {
+                deferAutoFree(activeAutoFree)
+            }
             library?.archive.markProtectedDataUnavailable()
             cancelHistoryCheck()
             maintenanceProgress?.cancel()
@@ -993,6 +1040,9 @@ final class SyncEngine {
             suspendFreeing()
             archiveReady = false
             archivePausedUnlocked = false
+            if activeAutoFree != nil, phase == .finding || phase == .connecting {
+                end("Auto-free paused while the iPhone is locked.")
+            }
             if phase == .receiving {
                 if lockedCaptureReady && !waitForUnlock && library != nil && reserved == nil {
                     recordBluetoothDiagnostic(detail: "Screen locked; continuing sync with open archive")
@@ -1153,6 +1203,7 @@ final class SyncEngine {
                 }
                 self.startDueMaintenance()
                 if self.maintainingStorage { return }
+                if !deferred, self.resumeAutoFreeIfReady() { return }
                 if !deferred, !self.pendingWakes.isEmpty, self.automaticArchiveReady {
                     let wakes = self.pendingWakes
                     self.pendingWakes = []
@@ -1296,7 +1347,7 @@ final class SyncEngine {
         suspendFreeing()
         if phase == .receiving {
             stopBatch(reason: "Background time expired. Tap Sync now to resume.")
-        } else if (purpose == .sync || purpose == .reconcile) && [.finding, .choosing, .connecting, .checkingStatus].contains(phase) {
+        } else if (purpose == .sync || purpose == .reconcile || activeAutoFree != nil) && [.finding, .choosing, .connecting, .checkingStatus].contains(phase) {
             if (phase == .finding || (phase == .connecting && !linked)) && radio.unavailable == nil { outOfRange = .expired }
             cancel()
         }
@@ -1331,7 +1382,7 @@ final class SyncEngine {
         backgroundDeadline = nil
         guard let delay = searchTime(remaining),
               phase == .receiving || phase == .checkingStatus || phase == .connecting
-                || phase == .freeing || (phase == .finding && (attempt == .automatic || purpose == .reconcile)) else { return }
+                || phase == .freeing || (phase == .finding && (attempt == .automatic || purpose == .reconcile || activeAutoFree != nil)) else { return }
         if delay <= 0 { backgroundTaskExpired() }
         else {
             backgroundDeadline = scheduler.after(delay) { [weak self] in self?.backgroundTaskExpired() }
@@ -1576,6 +1627,62 @@ final class SyncEngine {
             return
         }
         autoFreeAfterSync = saved.enabled
+        waitingAutoFree = saved.enabled ? saved.retry : nil
+    }
+
+    private func saveAutoFree(_ enabled: Bool, retry: AutoFreeRetry?) throws {
+        let setting = AutoFreeSetting(enabled: enabled, retry: retry)
+        try SyncJournalStore.prepare(store.directory, policy: store.policy)
+        try store.policy.writeSyncMetadata(JSONEncoder.keeper.encode(setting), to: autoFreeSettingURL)
+        waitingAutoFree = retry
+        autoFreeAfterSync = enabled
+    }
+
+    private func deferAutoFree(_ retry: AutoFreeRetry) {
+        guard usesBacklogAutoFree, retry.limit(for: journal.history.last) != nil,
+              !backlogWriteUnconfirmed, !anomalyReported, !sawUnresolvedFragment, batchProblem == nil,
+              !storagePending, !reconciliationBlocked, !storageTrialStarted else { return }
+        do {
+            try saveAutoFree(true, retry: retry)
+            storageFreeingNotice = "Auto-free will check the saved recordings again after unlock."
+            recordBluetoothDiagnostic(detail: "Auto-free waiting for unlock")
+        } catch {
+            storageFreeingNotice = "Couldn’t save the Auto-free check. Keeper will try again after the next sync."
+        }
+    }
+
+    /// Consume the hint before connecting. A fresh, downloads-off status and a new archive
+    /// check are required even if the phone was already unlocked when the download finished.
+    private func resumeAutoFreeIfReady() -> Bool {
+        guard let retry = waitingAutoFree, launched || foreground,
+              phase == .idle, activeFreeingJobs == 0, protectedDataAvailable, archiveReady,
+              !archiveOpening, !recoveringArchive, !maintainingStorage, !exporting,
+              journalProblem == nil, libraryProblem == nil, !recoveryNeeded, journal.active == nil,
+              !storagePending, !reconciliationBlocked, makeFreeing == nil || freeingAvailable else { return false }
+        let eligible = usesBacklogAutoFree && !storageTrialStarted && pendant?.id == retry.recorder &&
+            !ioFaulted && !diskFull && !summary.hasEvidence && retry.limit(for: journal.history.last) != nil
+        let grant = eligible ? backgroundGrant() : nil
+        if eligible && grant == nil { return false }
+        do { try saveAutoFree(autoFreeAfterSync, retry: nil) }
+        catch {
+            if eligible { background?.end() }
+            storageFreeingNotice = "Couldn’t update the Auto-free check. No space was freed."
+            return false
+        }
+        guard eligible else { return false }
+        // This is a standalone storage check like reconciliation. Counting it as an automatic
+        // download would charge a connection failure to sync backoff or overwrite a successful sync.
+        attempt = nil
+        automaticCleanupUsed = false
+        manualReconnectRetries = 0
+        activeManualRetryLabel = nil
+        pendingWakes.remove(.unlock)
+        resetBacklogSessionState(automatic: true)
+        activeAutoFree = retry
+        storageFreeingNotice = "Checking saved recordings after unlock…"
+        recordBluetoothDiagnostic(detail: "Rechecking Auto-free after unlock")
+        begin(.freeBacklog, grant: grant)
+        return true
     }
 
     func setAutoFreeAfterSync(_ enabled: Bool) {
@@ -1584,11 +1691,10 @@ final class SyncEngine {
             return
         }
         do {
-            try SyncJournalStore.prepare(store.directory, policy: store.policy)
-            try store.policy.writeSyncMetadata(JSONEncoder.keeper.encode(AutoFreeSetting(enabled: enabled)), to: autoFreeSettingURL)
-            autoFreeAfterSync = enabled
+            try saveAutoFree(enabled, retry: nil)
+            if !enabled && backlogAutomatic { cancel() }
             storageFreeingNotice = enabled
-                ? "Automatic storage freeing is on. Keeper will free archived pages on your Pendant after each complete sync, keeping the newest 64 pages."
+                ? "Auto-free is on. Keeper checks the saved copies on this iPhone and keeps at least the newest 64 pages on your Pendant."
                 : "Automatic storage freeing is off."
         } catch {
             storageFreeingNotice = "Automatic storage freeing setting could not be saved: \(error.localizedDescription)"
@@ -1605,6 +1711,8 @@ final class SyncEngine {
         backlogTotalRetries = 0
         backlogUserCancelled = false
         backlogProgressThisConnection = false
+        activeAutoFree = nil
+        backlogWriteUnconfirmed = false
         backlogAutomatic = automatic
         autoBacklogFreePrefix = prefix
     }
@@ -1771,7 +1879,11 @@ final class SyncEngine {
         try Task.checkCancellation()
         guard !maintainingStorage, reserved === link, link.generation == connection,
               target?.uuidString == link.scope.device, !radioClosed,
-              archiveReady, protectedDataAvailable, !suppressStorageWork else {
+              archiveReady, protectedDataAvailable, !suppressStorageWork, !backlogUserCancelled,
+              !sawUnresolvedFragment, !anomalyReported, batchProblem == nil, !reconciliationBlocked,
+              !storagePending, !exporting, !recoveryNeeded, journalProblem == nil, libraryProblem == nil,
+              !ioFaulted, !diskFull, !summary.hasEvidence,
+              !backlogAutomatic || (usesBacklogAutoFree && activeAutoFree != nil) else {
             throw CancellationError()
         }
         if let error = link.failure { throw error }
@@ -1814,6 +1926,7 @@ final class SyncEngine {
     private var canAutoRetryBacklog: Bool {
         let maxRetries = foreground ? 60 : 3
         return purpose == .freeBacklog && !backlogUserCancelled && protectedDataAvailable && archiveReady &&
+            (!backlogAutomatic || !backlogWriteUnconfirmed) &&
             !suppressStorageWork && !maintainingStorage && !exporting &&
             backlogZeroProgressRetries < 5 && backlogTotalRetries < maxRetries
     }
@@ -1876,7 +1989,13 @@ final class SyncEngine {
                     return
                 }
 
-                let maxUpTo = initialStored.upperBound - keepMargin
+                var maxUpTo = initialStored.upperBound - keepMargin
+                if let retry = self.activeAutoFree {
+                    guard retry.matches(currentStatus), let limit = retry.limit(for: self.journal.history.last) else {
+                        throw StorageFreeingError.noLongerEligible
+                    }
+                    maxUpTo = min(maxUpTo, limit)
+                }
                 self.message = "Checking archived pages on this iPhone…"
                 let device = target.uuidString
                 let sessionLimit = currentStatus.state.session
@@ -1895,7 +2014,7 @@ final class SyncEngine {
                     let percentFree = Int((Double(currentStatus.state.freePages) / Double(totalSlots) * 100.0).rounded())
                     finalMessage = self.backlogSessionFreed > 0
                         ? "Freed \(self.backlogSessionFreed.formatted()) archived pages on Pendant (\(percentFree)% free). Remaining pages need Sync now first."
-                        : "Page \(initialStored.lowerBound.formatted()) on your Pendant isn’t archived on this iPhone yet. Run Sync now first."
+                        : "Keeper couldn’t verify a unique saved copy of page \(initialStored.lowerBound.formatted()). Nothing was cleared."
                     self.storageFreeingNotice = finalMessage
                     if self.reserved === link { self.end(finalMessage) }
                     return
@@ -1942,9 +2061,17 @@ final class SyncEngine {
                     let beforeFree = currentStatus.state.freePages
                     let chunkStarted = ContinuousClock.now
 
+                    if let retry = self.activeAutoFree {
+                        guard retry.matches(currentStatus), let limit = retry.limit(for: self.journal.history.last),
+                              chunkEnd <= limit else { throw StorageFreeingError.noLongerEligible }
+                    }
                     try KeeperFreeing.authorizeBacklogAck(archive: library.archive, status: currentStatus,
                                                           plan: plan, through: chunkEnd,
-                                                          keepMargin: keepMargin, on: link)
+                                                          keepMargin: keepMargin, on: link) {
+                        try self.checkBacklogReservation(link)
+                        try self.requireResolvedFragments(at: "the archived storage write")
+                        self.backlogWriteUnconfirmed = true
+                    }
 
                     var after = try await link.readStatus()
                     var polls = 0
@@ -1959,6 +2086,10 @@ final class SyncEngine {
 
                     let elapsed = chunkStarted.duration(to: .now)
                     let expectedNext = chunkEnd + 1
+                    if after.state.oldest > beforeOldest, after.state.oldest <= expectedNext {
+                        self.activeAutoFree?.oldest = after.state.oldest
+                        self.backlogWriteUnconfirmed = false
+                    }
                     if after.state.oldest == expectedNext {
                         let delta = Int(after.state.oldest - beforeOldest)
                         freedThisRun += delta
@@ -2303,10 +2434,16 @@ final class SyncEngine {
     private func begin(_ next: Purpose, grant: BackgroundGrant? = nil, rediscover: Bool = false) {
         recoveryFailure = nil
         // No discovery, sync or reconciliation while a stopped record cannot be retired.
-        guard retireStoppedRecord() else { abandonAttemptBeforeDiscovery(); return }
+        guard retireStoppedRecord() else {
+            activeAutoFree = nil
+            backlogAutomatic = false
+            abandonAttemptBeforeDiscovery()
+            return
+        }
         holdRelease = nil
         retryAfterStall = false
         purpose = next
+        lockedDuringSync = next == .sync && usesBacklogAutoFree && !protectedDataAvailable
         suppressStorageWork = false
         anomalyReported = false
         sawUnresolvedFragment = false
@@ -2340,7 +2477,7 @@ final class SyncEngine {
             self.giveUp(rediscover ? self.radio.searchState.timeout
                 : "Couldn’t find the Pendant. Keep it close to the iPhone and make sure the Limitless app is closed.")
         }
-        if attempt == .automatic || next == .reconcile {
+        if attempt == .automatic || next == .reconcile || grant != nil {
             let remaining: TimeInterval?
             if let grant { remaining = grant.remaining }
             else {
@@ -2719,10 +2856,14 @@ final class SyncEngine {
                let liveScope = try? PageScope(device: target.uuidString, session: state.session, epoch: KeeperArchive.epoch),
                let status = try? StorageFreeingStatus(backlogPayload: data, scope: liveScope, connection: connection, requestID: request),
                let stored = status.storedRange, UInt64(stored.upperBound) - UInt64(stored.lowerBound) >= 64,
+               let prior = journal.history.last, prior.window == SyncWindow(state), prior.isClean,
+               prior.peripheral == target, prior.received == prior.window?.count,
+               !downloadsOnStopUsed, !sawUnresolvedFragment, !suppressStorageWork, !reconciliationBlocked,
                let library {
                 skippedRecent = true
                 purpose = .freeBacklog
                 resetBacklogSessionState(automatic: true, prefix: "Already archived.")
+                activeAutoFree = AutoFreeRetry(sync: prior.id, recorder: target, stop: SyncWindow(state), oldest: state.oldest)
                 let link = reserve(liveScope, allowBacklogStatus: true, timeout: max(timing.status, 25))
                 runBacklogFreeing(link, target: target, library: library)
                 return
@@ -3304,15 +3445,18 @@ final class SyncEngine {
                 } catch {
                     if witness.rejection == nil { storageAnomaly("Invalid batch observation on \(target): \(error)") }
                 }
-            } else if reserved == nil, usesBacklogAutoFree, confirmed, resolved, !suppressStorageWork,
-                      archiveReady, protectedDataAvailable, !maintainingStorage, !exporting, !storagePending,
+            } else if reserved == nil, usesBacklogAutoFree, confirmed, resolved,
+                      !maintainingStorage, !exporting, !storagePending, !reconciliationBlocked,
                       let stopState = try? StorageState(payload: data),
                       let stopScope = try? PageScope(device: target.uuidString, session: stopState.session, epoch: KeeperArchive.epoch),
                       let stopStatus = try? StorageFreeingStatus(backlogPayload: data, scope: stopScope, connection: connection, requestID: request),
                       let stored = stopStatus.storedRange,
                       UInt64(stored.upperBound) - UInt64(stored.lowerBound) >= 64 {
-                _ = reserve(stopScope, allowBacklogStatus: true, timeout: max(timing.status, 25))
-                pendingAutoBacklogFree = true
+                progress?.backlogStopValidated = true
+                if !lockedDuringSync, !suppressStorageWork, archiveReady, protectedDataAvailable {
+                    _ = reserve(stopScope, allowBacklogStatus: true, timeout: max(timing.status, 25))
+                    pendingAutoBacklogFree = true
+                }
             }
             batch = nil
             // `.freeing` needs every one of these; anything else is the plain cleanup path.
@@ -3402,14 +3546,29 @@ final class SyncEngine {
         if current.conflicts > 0 {
             text += " \(current.conflicts) page(s) differed from the archived copy and were kept separately for review."
         }
+        var retry: AutoFreeRetry?
+        if verified || completedWithGrowth, usesBacklogAutoFree, current.backlogStopValidated,
+           !current.invalidatedPage, !record.held, record.holdLocked != true,
+           !downloadsOnStopUsed, !anomalyReported, !sawUnresolvedFragment,
+           batchProblem == nil, let stop = current.stopWindow, let device = record.peripheral, device == target {
+            let candidate = AutoFreeRetry(sync: id, recorder: device, stop: stop, oldest: window.oldest)
+            if candidate.limit(for: result) != nil {
+                retry = candidate
+                if lockedDuringSync {
+                    deferAutoFree(candidate)
+                    if waitingAutoFree != nil { text += " Auto-free will recheck after unlock." }
+                }
+            }
+        }
         if pendingAutoBacklogFree {
             pendingAutoBacklogFree = false
             endingBatch = nil
             stoppedWitness = nil
-            if verified || completedWithGrowth, let link = reserved, link.failure == nil,
+            if let retry, !lockedDuringSync, !suppressStorageWork, let link = reserved, link.failure == nil,
                let target, let library, archiveReady, protectedDataAvailable, !maintainingStorage, !exporting {
                 purpose = .freeBacklog
                 resetBacklogSessionState(automatic: true, prefix: complete ? "Synced \(current.newPages.formatted()) new pages." : nil)
+                activeAutoFree = retry
                 runBacklogFreeing(link, target: target, library: library)
                 return
             }
@@ -3537,6 +3696,8 @@ final class SyncEngine {
         freeingJob?.cancel()
         freeingJob = nil
         if !allowBacklogRetry {
+            activeAutoFree = nil
+            backlogWriteUnconfirmed = false
             backlogFreeingProgress = nil
             backlogAutomatic = false
             autoBacklogFreePrefix = nil
