@@ -1056,6 +1056,8 @@ final class SyncEngine {
             if library == nil && journalProblem == nil { launch() }
         }
         if !available {
+            // Capture eligibility before suspendFreeing() suppresses every locked attempt.
+            // A previous opt-out, even one whose save failed, must not re-arm the retry.
             if purpose == .sync && usesBacklogAutoFree && !suppressStorageWork { lockedDuringSync = true }
             if purpose == .freeBacklog, backlogAutomatic, !backlogUserCancelled, !suppressStorageWork,
                reserved?.failure == nil, radio.unfinishedMessages.isEmpty, let activeAutoFree {

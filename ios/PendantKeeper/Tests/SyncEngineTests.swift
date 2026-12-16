@@ -5010,13 +5010,30 @@ final class StorageSyncIntegrationTests: XCTestCase, @unchecked Sendable {
             h.engine.setAutoFreeAfterSync(false)
             policy.failing = false
             XCTAssertEqual(h.engine.autoFreeAfterSync, failWrite)
-            if failWrite { XCTAssertTrue(h.engine.storageFreeingNotice?.contains("could not be saved") == true) }
+            if failWrite {
+                XCTAssertTrue(h.engine.storageFreeingNotice?.contains("could not be saved") == true)
+                h.engine.setStorageForeground(false)
+                h.engine.setProtectedDataAvailable(false)
+                XCTAssertEqual(h.engine.phase, .receiving)
+            }
             f.deliverAndStop(oldest: 1)
             // Immediate archive work. A reservation would leave us in .freeing.
             XCTAssertEqual(h.engine.phase, .idle)
             XCTAssertEqual(h.engine.lastOutcome?.result, .complete)
             XCTAssertFalse(h.engine.autoFreeWaitingForUnlock)
             XCTAssertTrue(f.writes.isEmpty)
+            if failWrite {
+                h.engine.setStorageForeground(true)
+                h.engine.setProtectedDataAvailable(true)
+                XCTAssertFalse(h.engine.autoFreeWaitingForUnlock)
+                XCTAssertTrue(f.writes.isEmpty)
+                h.close()
+                // Inspect the persisted hint before a normal launch wake can consume it.
+                let resumed = try Harness(root: h.root, policy: policy)
+                defer { resumed.close() }
+                XCTAssertTrue(resumed.engine.autoFreeAfterSync)
+                XCTAssertFalse(resumed.engine.autoFreeWaitingForUnlock)
+            }
         }
     }
 
