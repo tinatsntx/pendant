@@ -109,6 +109,7 @@ private struct RecordingLibrary: View {
                     : snapshot.recordings
                 let hiddenCount = snapshot.recordings.count - visible.count
                 let grouped = recordingsByDay(visible)
+                RecordingCoverageRows(days: snapshot.audioByDay)
                 if !snapshot.issues.isEmpty {
                     Section {
                         NavigationLink {
@@ -194,6 +195,27 @@ private struct RecordingLibrary: View {
     @MainActor
     private func refresh(force: Bool = false) async {
         await load.refresh(id: refreshID, force: force, makeIndex: makeIndex, onRefresh: onRefresh)
+    }
+}
+
+/// A list filter must never make an indexed recording look like a failed sync.
+private struct RecordingCoverageRows: View {
+    let days: [String: RecordingDayCoverage]
+
+    var body: some View {
+        let recent = days.keys.sorted(by: >).prefix(2)
+        if let newest = recent.first, days[newest]?.missingAudioExplanation != nil {
+            Section("Latest archive days") {
+                ForEach(Array(recent), id: \.self) { day in
+                    if let detail = days[day], let explanation = detail.missingAudioExplanation {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("\(day) · \(detail.total.formatted()) pages").font(.subheadline.bold())
+                            Text(explanation).font(.subheadline)
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 

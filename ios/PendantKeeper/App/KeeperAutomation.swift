@@ -22,6 +22,9 @@ final class KeeperAutomation {
     private var recentGeneration: UInt64 = 0
     private var processingRecent = false
     private var recentRequested = false
+    let catchUp = SpeechCatchUp()
+    private(set) var lastBackgroundSave: Date?
+    private var speechRefresh: TaskCompletion?
 
     func queueRecentWake() { submitRecent(earliest: nil) }
 
@@ -86,7 +89,15 @@ final class KeeperAutomation {
 
     func retryRecent() { recentRetry &+= 1 }
 
+    fileprivate func startCatchUpIfIdle(_ engine: SyncEngine) {
+        // An existing pass adopts the grant on its next save or pass
+        // boundary. Leave it alone so it doesn't rescan a drained queue.
+        if recentJob == nil { updateRecentWork(engine: engine, access: speechAccess(engine)) }
+    }
+
     func stopRecentWork() {
+        catchUp.finish(success: false)
+        finishSpeechRefresh()
         recentGeneration &+= 1
         recentRequested = false
         recentJob?.cancel()
@@ -95,11 +106,49 @@ final class KeeperAutomation {
         recentStatus = nil
     }
 
-    /// Start immediately once sync is idle. UIKit gives the in-flight pass a short window to
-    /// finish after switching apps. Expiration leaves unsaved work in the durable speech queue.
-    func updateRecentWork(engine: SyncEngine, allowed: Bool) {
-        guard allowed, KeeperMedia.isUnlocked else { stopRecentWork(); return }
-        guard let auto else { return }
+    /// A quick, successful Bluetooth check sometimes leaves part of a
+    /// background refresh available. Give that time to the single writer
+    /// until the first save, the end of its pass or the refresh deadline.
+    fileprivate func useRefreshTime(engine: SyncEngine, completion: TaskCompletion, until: ContinuousClock.Instant) async {
+        guard completion.isPending, .now < until, canReadRecent(engine), !processingRecent, !catchUp.running,
+              UIApplication.shared.applicationState == .background, let store = media?.transcripts else {
+            completion.finish(true)
+            return
+        }
+        let waiting = (try? await store.autoTranscriptionStatus().queuedCount) ?? 0
+        guard completion.isPending, .now < until, canReadRecent(engine), !processingRecent, !catchUp.running,
+              UIApplication.shared.applicationState == .background, recentJob != nil || waiting > 0 else {
+            completion.finish(true)
+            return
+        }
+        if recentJob == nil { updateRecentWork(engine: engine, access: .ready) }
+        guard recentJob != nil else { completion.finish(true); return }
+        finishSpeechRefresh()
+        speechRefresh = completion
+        try? await Task.sleep(until: until, clock: .continuous)
+        if speechRefresh === completion { finishSpeechRefresh() }
+    }
+
+    private func finishSpeechRefresh() {
+        speechRefresh?.finish(true)
+        speechRefresh = nil
+    }
+
+    func speechAccess(_ engine: SyncEngine) -> RecentSpeechObserver.Work.Access {
+        RecentSpeechObserver.access(engine: engine, available: media?.transcripts != nil && KeeperMedia.isUnlocked)
+    }
+
+    /// Automatic work can use UIKit's short grace period. On a user request
+    /// adopt the same writer under the longer grant (including mid-clip).
+    func updateRecentWork(engine: SyncEngine, access: RecentSpeechObserver.Work.Access) {
+        switch access {
+        case .blocked: stopRecentWork(); return
+        case .betweenClips:
+            if recentJob != nil || catchUp.running { retryBlockedWake(engine) }
+            return
+        case .ready: break
+        }
+        guard let auto else { catchUp.finish(success: false); return }
         // An archive notification or a manual retry must not restart a clip
         // already being recognized. Coalesce changes into one fresh scan.
         if recentJob != nil || processingRecent {
@@ -110,15 +159,20 @@ final class KeeperAutomation {
         recentGeneration &+= 1
         let generation = recentGeneration
         let background = IPhoneBackgroundTask(name: "Finish recent conversations")
-        background.begin(expiration: { [weak self] in
-            guard let self, self.recentGeneration == generation else { return }
-            self.retryBlockedWake(engine)
-            self.stopRecentWork()
-        })
+        if !catchUp.running {
+            background.begin(expiration: { [weak self] in
+                // IPhoneBackgroundTask ends the UIKit assertion itself after
+                // this callback, including when a continued task took over.
+                guard let self, self.recentGeneration == generation, !self.catchUp.running else { return }
+                self.retryBlockedWake(engine)
+                self.stopRecentWork()
+            })
+        }
         recentJob = Task {
             defer { background.end() }
             defer {
                 if generation == recentGeneration {
+                    finishSpeechRefresh()
                     recentJob = nil
                     recentRunning = false
                     recentRequested = false
@@ -132,16 +186,26 @@ final class KeeperAutomation {
                     let pass = try await processRecent(auto, engine: engine, deadline: .now + 4 * 60, expiration: nil)
                     try Task.checkCancellation()
                     let active = UIApplication.shared.applicationState == .active
-                    guard (active && recentRequested) || pass.continueNow(active: active, retried: retried) else {
+                    guard canReadRecent(engine) else { break }
+                    guard ((active || catchUp.running) && recentRequested) ||
+                            pass.continueNow(active: active, continued: catchUp.running, retried: retried) else {
                         if recentRequested { queueRecentWake() }
+                        catchUp.finish(success: pass.drained && !recentRequested)
                         break
                     }
                     recentRequested = false
                     retried = !pass.progressed
                     await Task.yield()
                 }
+                // A sync that interrupted the pass will wake us directly on
+                // returning to idle, even when no view is being drawn.
+                if generation == recentGeneration, !canReadRecent(engine) {
+                    updateRecentWork(engine: engine, access: speechAccess(engine))
+                }
             } catch {
                 if !Task.isCancelled {
+                    catchUp.finish(success: false)
+                    retryBlockedWake(engine)
                     recentStatus = "Transcription paused. Keeper will try again on the next check."
                 }
             }
@@ -149,8 +213,7 @@ final class KeeperAutomation {
     }
 
     private func canReadRecent(_ engine: SyncEngine) -> Bool {
-        KeeperMedia.isUnlocked && engine.linkReadsAllowed && !engine.archiveOpening &&
-            !engine.exporting && !engine.diskFull && !engine.recoveryNeeded
+        speechAccess(engine) == .ready
     }
 
     private func recentWake(_ engine: SyncEngine, occupied: Bool) -> RecentWake {
@@ -179,17 +242,24 @@ final class KeeperAutomation {
         defer {
             processingRecent = false
             recentRunning = false
-            if !completed { recentStatus = nil }
-            if recentRequested {
+            if !completed {
+                recentStatus = nil
+                retryBlockedWake(engine)
+            }
+            if catchUp.running {
                 recentRequested = false
-                if completed && UIApplication.shared.applicationState == .active { retryRecent() }
+                retryRecent()
+            } else if recentRequested {
+                recentRequested = false
+                if UIApplication.shared.applicationState == .active { retryRecent() }
                 else if completed { queueRecentWake() }
             }
         }
         let library = try await withTranscriptionDeadline(deadline) { try await engine.archiveForProcessing() }
         try Task.checkCancellation()
-        guard canReadRecent(engine) else { retryBlockedWake(engine); return }
-        let pass = try await processRecent(coordinator(for: library), engine: engine, deadline: deadline, expiration: expiration)
+        let coordinator = try coordinator(for: library)
+        guard canReadRecent(engine) else { return }
+        let pass = try await processRecent(coordinator, engine: engine, deadline: deadline, expiration: expiration)
         try Task.checkCancellation()
         completed = true
         if pass.requestWake && UIApplication.shared.applicationState == .active { recentRequested = true }
@@ -200,7 +270,13 @@ final class KeeperAutomation {
         recentRunning = true
         recentStatus = "Transcribing on this iPhone…"
         let speechDeadline = deadline.addingTimeInterval(-45)
-        let pass = try await auto.runRecent(deadline: speechDeadline, expiration: expiration)
+        let pass = try await auto.runRecent(deadline: speechDeadline, expiration: expiration,
+            extended: catchUp.running, mayStartClip: { self.canReadRecent(engine) },
+            didSaveClip: { remaining in
+                if UIApplication.shared.applicationState == .background { self.lastBackgroundSave = Date() }
+                self.catchUp.saved(remaining: remaining)
+                self.finishSpeechRefresh()
+            })
         try Task.checkCancellation()
         // Schedule before notes: iOS can expire this wake during either step.
         if pass.requestWake {
@@ -385,8 +461,107 @@ final class KeeperAutomation {
     }
 }
 
+/// One explicit, visible backlog run. The system owns its lifetime. The
+/// existing automatic requests stay independent and remain the fallback.
 @MainActor
-private final class TaskCompletion {
+@Observable
+final class SpeechCatchUp {
+    private var identifier: String?
+    private var request: UUID?
+    private var task: BGTask?
+    private var initialCount = 0
+    private(set) var savedCount = 0
+    private(set) var notice: String?
+    var starting: Bool { request != nil && task == nil }
+    var running: Bool { task != nil }
+
+    @available(iOS 26.0, *)
+    func register(_ scheduler: BGTaskScheduler, started: @escaping @MainActor () -> Void,
+                  expired: @escaping @MainActor () -> Void) {
+        guard let bundle = Bundle.main.bundleIdentifier else { return }
+        let id = bundle + ".speech.catchup"
+        let registered = scheduler.register(forTaskWithIdentifier: id, using: .main) { [weak self] delivery in
+            MainActor.assumeIsolated {
+                guard let self, let token = self.request, self.task == nil,
+                      let job = delivery as? BGContinuedProcessingTask else {
+                    delivery.setTaskCompleted(success: false)
+                    return
+                }
+                self.task = job
+                job.progress.totalUnitCount = Int64(self.initialCount) + 1
+                job.progress.completedUnitCount = 0
+                job.expirationHandler = { @Sendable [weak self] in
+                    Task { @MainActor in
+                        guard self?.request == token else { return }
+                        expired()
+                    }
+                }
+                started()
+            }
+        }
+        if registered { identifier = id }
+    }
+
+    /// Called only by Today's button, never by a timer, wake or unlock.
+    @available(iOS 26.0, *)
+    func start(queued: Int) {
+        guard request == nil, queued > 0 else { return }
+        let unavailable = "iOS couldn’t start a longer run. Keeper can keep transcribing while open."
+        guard let identifier, UIApplication.shared.applicationState == .active, KeeperMedia.isUnlocked else {
+            notice = unavailable
+            return
+        }
+        let token = UUID()
+        request = token
+        initialCount = queued
+        savedCount = 0
+        notice = nil
+        let job = BGContinuedProcessingTaskRequest(identifier: identifier, title: "Transcribing recordings",
+                                                   subtitle: "Newest first · \(queued) waiting")
+        job.strategy = .fail
+        do { try BGTaskScheduler.shared.submit(job) }
+        catch {
+            request = nil
+            notice = unavailable
+            return
+        }
+        Task { [weak self] in
+            try? await Task.sleep(for: .seconds(15))
+            guard let self, self.request == token, self.starting else { return }
+            self.finish(success: false)
+            self.notice = unavailable
+        }
+    }
+
+    func saved(remaining: Int) {
+        guard #available(iOS 26.0, *), let job = task as? BGContinuedProcessingTask else { return }
+        savedCount += 1
+        // A sync can add clips. Reserve one final step for preparing notes.
+        job.progress.totalUnitCount = Int64(savedCount + remaining) + 1
+        job.progress.completedUnitCount = Int64(savedCount)
+        job.updateTitle("Transcribing recordings", subtitle: "\(savedCount) saved · \(remaining) waiting")
+    }
+
+    func finish(success: Bool) {
+        guard request != nil else { return }
+        request = nil
+        let delivered = task
+        task = nil
+        if let delivered {
+            delivered.expirationHandler = nil
+            if success, #available(iOS 26.0, *), let job = delivered as? BGContinuedProcessingTask {
+                job.progress.completedUnitCount = job.progress.totalUnitCount
+            }
+            delivered.setTaskCompleted(success: success)
+        } else if let identifier {
+            BGTaskScheduler.shared.cancel(taskRequestWithIdentifier: identifier)
+        }
+        notice = success ? nil : "Background run ended. Saved transcripts are kept. Keeper will retry remaining clips automatically."
+    }
+}
+
+@MainActor
+fileprivate final class TaskCompletion {
     private var task: BGTask?
     var isPending: Bool { task != nil }
     init(_ task: BGTask) { self.task = task }
@@ -430,6 +605,14 @@ final class IPhoneAutomation: KeeperAutomationServices {
 
     func register(engine: SyncEngine, automation: KeeperAutomation) {
         let scheduler = BGTaskScheduler.shared
+        if #available(iOS 26.0, *) {
+            automation.catchUp.register(scheduler, started: {
+                automation.startCatchUpIfIdle(engine)
+            }, expired: {
+                automation.retryBlockedWake(engine)
+                automation.stopRecentWork()
+            })
+        }
         automation.requestRecent = { [weak self] earliest in
             guard let self, KeeperChargingStart.submits(queued: self.recentQueued,
                 queuedEarliest: self.recentEarliest, earliest: earliest) else { return }
@@ -467,6 +650,7 @@ final class IPhoneAutomation: KeeperAutomationServices {
             MainActor.assumeIsolated {
                 guard let task = task as? BGAppRefreshTask else { task.setTaskCompleted(success: false); return }
                 let completion = TaskCompletion(task)
+                let deadline = ContinuousClock.now.advanced(by: .seconds(22))
                 self.refreshQueued = false
                 self.setRefreshEnabled(engine.automation?.state.enabled == true)
                 task.expirationHandler = {
@@ -474,9 +658,16 @@ final class IPhoneAutomation: KeeperAutomationServices {
                     MainActor.assumeIsolated {
                         guard completion.isPending else { return }
                         engine.expireRefresh()
+                        completion.finish(false)
                     }
                 }
-                engine.backgroundRefresh { success in completion.finish(success) }
+                engine.backgroundRefresh { success in
+                    guard success else { completion.finish(false); return }
+                    // Sync finalizes its phase after this callback returns.
+                    Task { @MainActor in
+                        await automation.useRefreshTime(engine: engine, completion: completion, until: deadline)
+                    }
+                }
             }
         }
         scheduler.register(forTaskWithIdentifier: processingID, using: .main) { task in

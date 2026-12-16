@@ -1,4 +1,49 @@
 import Foundation
+import Observation
+
+/// Owned by the application delegate. A Bluetooth or protected-data event can
+/// deliver work without SwiftUI rendering another frame. Observe again after
+/// the mutation, coalescing a burst of changes into one current decision.
+@MainActor
+final class RecentSpeechObserver {
+    struct Work: Equatable {
+        enum Access { case ready, betweenClips, blocked }
+        let access: Access
+        let archive: Int?
+        let retry: Int
+    }
+
+    static func access(engine: SyncEngine, available: Bool) -> Work.Access {
+        // Track the engine's observable lock even when UIKit's synchronous
+        // protected-data check (included in available) is false.
+        guard engine.protectedDataAvailable, available, engine.archiveReady,
+              !engine.archiveOpening, !engine.exporting, !engine.diskFull, !engine.ioFaulted,
+              engine.journalProblem == nil else { return .blocked }
+        // A live batch sets recoveryNeeded until STOP is verified. It must
+        // still block the next clip, even while the previous WAV finishes.
+        if !engine.linkReadsAllowed { return .betweenClips }
+        return engine.recoveryNeeded ? .blocked : .ready
+    }
+
+    private var last: Work?
+    private let read: @MainActor () -> Work
+    private let changed: @MainActor (Work.Access) -> Void
+
+    init(read: @escaping @MainActor () -> Work, changed: @escaping @MainActor (Work.Access) -> Void) {
+        self.read = read
+        self.changed = changed
+        observe()
+    }
+
+    private func observe() {
+        let current = withObservationTracking { read() } onChange: { [weak self] in
+            Task { @MainActor in self?.observe() }
+        }
+        guard last != current else { return }
+        last = current
+        changed(current.access)
+    }
+}
 
 /// A blocked speech delivery must not submit an immediate copy of itself.
 /// Disk and recovery faults wait for the engine to signal that work can resume.
@@ -13,18 +58,19 @@ enum RecentWake: Equatable {
     }
 }
 
-/// Continue successful passes while the app is active. A deadline with no
+/// Continue successful passes in the foreground or under an explicit iOS grant. A deadline with no
 /// progress gets one immediate retry so an interrupted clip can yield its turn.
 struct RecentSpeechPass {
     let ready: Bool
     let progressed: Bool
     let expired: Bool
     let message: String?
+    var drained = false
 
     var requestWake: Bool { ready && (progressed || expired) }
 
-    func continueNow(active: Bool, retried: Bool) -> Bool {
-        active && ready && (progressed || (expired && !retried))
+    func continueNow(active: Bool, continued: Bool = false, retried: Bool) -> Bool {
+        (active || continued) && ready && (progressed || (expired && !retried))
     }
 }
 
@@ -168,13 +214,20 @@ final class KeeperAutoTranscription {
     }
 
     /// The live pass and iOS background deliveries share one writer with the charging pass.
-    func runRecent(deadline: Date, expiration: ChargingExpiration?) async throws -> RecentSpeechPass {
+    func runRecent(deadline: Date, expiration: ChargingExpiration?, extended: Bool,
+                   mayStartClip: @escaping @MainActor @Sendable () -> Bool,
+                   didSaveClip: @escaping @MainActor @Sendable (Int) -> Void) async throws -> RecentSpeechPass {
         defer { expiration?.finishedReadingArchive() }
         while running {
             guard Date() < deadline else { throw TranscriptionWorkError.deadlineReached }
             try await Task.sleep(for: .milliseconds(250))
         }
         try Task.checkCancellation()
+        // The charging writer can hold the queue across a sync start. Do
+        // not begin another archive scan until the idle observer retries.
+        guard mayStartClip() else {
+            return RecentSpeechPass(ready: true, progressed: false, expired: false, message: nil)
+        }
         running = true
         defer { running = false }
         let began = Date()
@@ -182,7 +235,8 @@ final class KeeperAutoTranscription {
         let before = await queue.completedClips
         var expired = false
         do {
-            try await process(deadline: deadline, expiration: expiration, recentSince: since)
+            try await process(deadline: deadline, expiration: expiration, recentSince: since,
+                              olderLimit: extended ? 200 : 24, mayStartClip: mayStartClip, didSaveClip: didSaveClip)
         } catch TranscriptionWorkError.deadlineReached {
             expired = true
         }
@@ -202,7 +256,7 @@ final class KeeperAutoTranscription {
         else if status.lastFailure != nil { message = "Some clips couldn’t be transcribed." }
         else { message = nil }
         return RecentSpeechPass(ready: pending && ready && status.queuedCount > 0 && status.engineUnavailableReason == nil,
-                                progressed: progressed, expired: expired, message: message)
+                                progressed: progressed, expired: expired, message: message, drained: status.queuedCount == 0)
     }
 
     /// Cancel the enclosing task from the BGProcessingTask expiration handler.
@@ -218,18 +272,24 @@ final class KeeperAutoTranscription {
         }, needsCharging: { try await needsCharging() }, request: { try requestChargingRun() })
     }
 
-    private func process(deadline: Date, expiration: ChargingExpiration?, recentSince: Date? = nil) async throws {
+    private func process(deadline: Date, expiration: ChargingExpiration?, recentSince: Date? = nil,
+                         olderLimit: Int = 24, mayStartClip: @escaping @MainActor @Sendable () -> Bool = { true },
+                         didSaveClip: @escaping @MainActor @Sendable (Int) -> Void = { _ in }) async throws {
         let snapshot = try await refresh()
         // All later input is a local file read. Neither recognition nor summaries
         // enter the archive or an NSFileCoordinator accessor.
         expiration?.finishedReadingArchive()
+        // A Bluetooth sync can start while an index scan is finishing.
+        // Recheck before queue work. The queue checks again at WAV export.
+        guard mayStartClip() else { return }
         let recordings = snapshot.recordings.map(Self.input)
         let byID = Dictionary(uniqueKeysWithValues: snapshot.recordings.map { ($0.id, $0) })
         let index = media.index
         let summarizer = DailySummarizer()
         // Finish notes left by an interrupted run before potentially slow recognition.
         if recentSince == nil { try await summarizer.regenerateChangedDays(in: store) }
-        try await queue.run(recordings, deadline: deadline, recentSince: recentSince, olderLimit: 24) { id in
+        try await queue.run(recordings, deadline: deadline, recentSince: recentSince, olderLimit: olderLimit,
+                            mayStartClip: { await mayStartClip() }, didSaveClip: { await didSaveClip($0) }) { id in
             try Task.checkCancellation()
             guard let recording = byID[id], !recording.inICloudDrive else { throw CocoaError(.fileReadNoSuchFile) }
             return try await Self.background { try index.exportLocalWAV(recording) }

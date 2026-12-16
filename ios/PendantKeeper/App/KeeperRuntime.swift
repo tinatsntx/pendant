@@ -268,6 +268,7 @@ enum KeeperDiagnosticReport {
                       buildInfo: KeeperBuildInfo = .current,
                       device: DeviceSnapshot? = nil,
                       automationProblem: String? = nil,
+                      audioCoverage: [String: String] = [:],
                       now: Date = Date()) -> String {
         let iso = ISO8601DateFormatter()
         iso.formatOptions = [.withInternetDateTime, .withTimeZone]
@@ -317,6 +318,9 @@ enum KeeperDiagnosticReport {
         if let v = engine.journalProblem { lines.append("journalProblem: \(v)") }
         if let v = engine.diagnosticsProblem { lines.append("diagnosticsProblem: \(v)") }
         if let v = automationProblem { lines.append("automationProblem: \(v)") }
+        if let reading = engine.recordingAtCheck {
+            lines.append("Recording mode at check: \(reading.label) at \(ts(reading.observed))")
+        }
         if let v = engine.storageFreeingNotice { lines.append("storageFreeingNotice: \(v)") }
         if let v = engine.storageFreeingAlert { lines.append("storageFreeingAlert: \(v)") }
         if let v = engine.maintenanceProblem { lines.append("maintenanceProblem: \(v)") }
@@ -362,6 +366,9 @@ enum KeeperDiagnosticReport {
             lines.append("--- Recent Archive Days ---")
             for day in engine.summary.days.suffix(30) {
                 lines.append("\(day.day): \(day.pages) pages")
+                if let coverage = audioCoverage[day.day] {
+                    lines.append("  Recording index: \(coverage)")
+                }
             }
         }
 

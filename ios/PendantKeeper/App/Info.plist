@@ -23,6 +23,7 @@
     <string>com.tinatsntx.pendantkeeper.sync</string>
     <string>com.tinatsntx.pendantkeeper.transcribe</string>
     <string>com.tinatsntx.pendantkeeper.recent</string>
+    <string>$(PRODUCT_BUNDLE_IDENTIFIER).speech.catchup</string>
     <string>com.tinatsntx.pendantkeeper.storage</string>
   </array>
   <key>NSLocalNetworkUsageDescription</key>

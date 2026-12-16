@@ -448,11 +448,12 @@ private func message(_ field: UInt64, _ value: Data) -> Data { varint(field << 3
 
 /// By default the free-page count agrees with the bounds: one occupied slot per reported index.
 private func status(oldest: UInt32, newest: UInt32, request: UInt32?, mode: UInt64? = 0, hasAllFields: Bool? = true,
-                    free: UInt64? = nil, total: UInt64 = 100_000, session: UInt32 = 3) -> Data {
+                    free: UInt64? = nil, total: UInt64 = 100_000, session: UInt32 = 3, recordingMode: UInt64? = nil) -> Data {
     let free = free ?? total - (newest >= oldest ? UInt64(newest - oldest) + 1 : 0)
     let storage = scalar(1, UInt64(oldest)) + scalar(2, UInt64(newest)) + scalar(3, UInt64(session)) + scalar(4, free) + scalar(5, total)
     var content = message(5, storage)
     if let mode { content += scalar(6, mode) }
+    if let recordingMode { content += message(7, scalar(1, recordingMode)) }
     if let hasAllFields { content += scalar(8, hasAllFields ? 1 : 0) }
     return message(5, content) + (request.map { message(6, scalar(1, UInt64($0))) } ?? Data())
 }
@@ -1098,6 +1099,24 @@ final class SyncEngineTests: XCTestCase, @unchecked Sendable {
         confirmStop(h)
         XCTAssertEqual(h.engine.lastOutcome?.result, .incomplete)
         XCTAssertEqual(h.engine.lastOutcome?.missing, 10)
+    }
+
+    @MainActor
+    func testReportedRecordingModeDoesNotStartOrChangeCommands() async throws {
+        let h = try Harness()
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        h.engine.syncNow()
+        h.radio.send(.found(device, "Test Pendant"))
+        h.engine.choose(device)
+        h.radio.ready()
+        h.radio.send(.payload(status(oldest: 0, newest: 9, request: 42, recordingMode: 1)))
+        XCTAssertNil(h.engine.recordingAtCheck)
+        XCTAssertEqual(h.radio.commands, [.status])
+        h.radio.send(.payload(status(oldest: 0, newest: 9, request: 1, recordingMode: 2)))
+        XCTAssertEqual(h.engine.recordingAtCheck?.label, "Listening")
+        XCTAssertEqual(h.radio.commands, [.status, .startBatch])
+        let report = KeeperDiagnosticReport.build(engine: h.engine, audioCoverage: [:])
+        XCTAssertTrue(report.contains("Recording mode at check: Listening"))
     }
 
     @MainActor
@@ -2071,6 +2090,40 @@ final class SyncEngineTests: XCTestCase, @unchecked Sendable {
 
 @MainActor
 final class KeeperAutoTranscriptionTests: XCTestCase, @unchecked Sendable {
+    func testSpeechRearmsAfterSyncAndUnlockWithoutAView() async throws {
+        let h = try Harness()
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        h.engine.launch()
+        var deliveries: [RecentSpeechObserver.Work.Access] = []
+        final class Availability { var unlocked = true }
+        let phone = Availability()
+        let observer = RecentSpeechObserver(read: {
+            .init(access: RecentSpeechObserver.access(engine: h.engine, available: phone.unlocked), archive: 0, retry: 0)
+        }, changed: { deliveries.append($0) })
+        defer { withExtendedLifetime(observer) {} }
+        func waitForDelivery(_ count: Int) async throws {
+            for _ in 0..<100 where deliveries.count < count { try await Task.sleep(for: .milliseconds(5)) }
+            XCTAssertEqual(deliveries.count, count)
+        }
+        XCTAssertEqual(deliveries, [.ready])
+        startSync(h, oldest: 1, newest: 2)
+        try await waitForDelivery(2)
+        XCTAssertEqual(deliveries.last, .betweenClips)
+        deliver(h, [1, 2])
+        confirmStop(h)
+        try await waitForDelivery(3)
+        XCTAssertEqual(deliveries.last, .ready)
+        phone.unlocked = false
+        h.engine.setProtectedDataAvailable(false)
+        try await waitForDelivery(4)
+        XCTAssertEqual(deliveries.last, .blocked)
+        phone.unlocked = true
+        h.engine.setProtectedDataAvailable(true)
+        try await waitForDelivery(5)
+        XCTAssertEqual(deliveries, [.ready, .betweenClips, .ready, .blocked, .ready])
+        XCTAssertEqual(RecentSpeechObserver.access(engine: h.engine, available: false), .blocked)
+    }
+
     func testOnlyRemainingWorkRequestsAnotherWakeAndSubmissionCannotMaskAWorkError() async throws {
         enum Failure: Error { case work, submission }
         for remaining in [false, true] {

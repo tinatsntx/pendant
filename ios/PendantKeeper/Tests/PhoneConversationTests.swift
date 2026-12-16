@@ -72,6 +72,19 @@ final class PhoneConversationTests: XCTestCase {
         XCTAssertTrue(automation.contains("try await automation.onRecentProcessing("))
         XCTAssertTrue(automation.contains("try requestRecent(earliest)"))
         XCTAssertTrue(app.contains("automation.updateRecentWork("))
+        XCTAssertTrue(app.contains("speechObserver = RecentSpeechObserver("))
+        XCTAssertFalse(app.contains(".onChange(of: RecentWork("))
+        XCTAssertTrue(automation.contains("mayStartClip: { self.canReadRecent(engine) }"))
+        XCTAssertTrue(automation.contains("case .betweenClips:"))
+        XCTAssertTrue(automation.contains("job.strategy = .fail"))
+        XCTAssertTrue(automation.contains("job.expirationHandler ="))
+        XCTAssertTrue(automation.contains("job.progress.completedUnitCount"))
+        XCTAssertTrue(automation.contains("automation.catchUp.register("))
+        XCTAssertTrue(automation.contains("await automation.useRefreshTime(engine: engine"))
+        XCTAssertTrue(automation.contains("if speechRefresh === completion"))
+        XCTAssertTrue(automation.contains("self.lastBackgroundSave = Date()"))
+        XCTAssertTrue(try self.app("RecentConversations.swift").contains("automation.catchUp.start(queued: queued)"))
+        XCTAssertFalse(automation.contains("catchUp.start("))
         XCTAssertTrue(app.contains("engine.onNewAudioArchived = automation.queueRecentWake"))
         XCTAssertTrue(automation.contains("case .retryLater: retryBlockedWake(engine)"))
         XCTAssertTrue(automation.contains("request.earliestBeginDate = earliest"))
@@ -87,6 +100,7 @@ final class PhoneConversationTests: XCTestCase {
             let plist = try PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any]
             let ids = try XCTUnwrap(plist?["BGTaskSchedulerPermittedIdentifiers"] as? [String])
             XCTAssertTrue(ids.contains("com.tinatsntx.pendantkeeper.recent"), file)
+            XCTAssertTrue(ids.contains("$(PRODUCT_BUNDLE_IDENTIFIER).speech.catchup"), file)
         }
     }
 }

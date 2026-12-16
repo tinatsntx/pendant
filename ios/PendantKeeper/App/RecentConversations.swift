@@ -1,5 +1,6 @@
 import Foundation
 import PendantAssistant
+import PendantAudio
 import PendantConversations
 import PendantModels
 import PendantTranscripts
@@ -74,6 +75,7 @@ struct RecentConversations: View {
     @State private var queued = 0
     @State private var recentQueued: Int?
     @State private var lastTranscribedAt: Date?
+    @State private var lastTranscribedRecordingStart: Date?
     @State private var speechIssue: String?
     @State private var setup = false
     #if KEEPER_AI_NETWORK
@@ -134,7 +136,9 @@ struct RecentConversations: View {
             } else if loaded != key {
                 ProgressView("Reading recent conversations")
             } else if rows.isEmpty {
-                Text(earlierDay == nil ? "Conversations appear here as Keeper finds speech. Nearby clips are grouped automatically." : "No conversations on this day.")
+                Text(earlierDay != nil ? "No conversations on this day." :
+                    missingAudio.isEmpty ? "No conversations yet for today or yesterday. Check Recordings for a clip you can play." :
+                    "A conversation needs a recording with speech. The pages listed above haven’t produced playable audio.")
                     .foregroundStyle(.secondary)
             } else {
                 ForEach(rows) { row in
@@ -181,6 +185,7 @@ struct RecentConversations: View {
                     queued = state.queuedCount
                     recentQueued = state.recentQueuedCount
                     lastTranscribedAt = state.lastTranscribedAt
+                    lastTranscribedRecordingStart = state.lastTranscribedRecordingStart
                     speechIssue = state.queuedCount > 0 ? state.engineUnavailableReason : nil
                     let reader = try await Meetings.reader(store)
                     var values: [RecentConversation] = []
@@ -220,13 +225,48 @@ struct RecentConversations: View {
         }
     }
 
+    private var missingAudio: [String] {
+        guard read.active, loaded == read, !unavailable, let media = automation.media else { return [] }
+        // Match the archive's local folder day, not a rolling 48-hour
+        // transcription cutoff. Don't diagnose a partial or stale scan.
+        return Meetings.days(.current).enumerated().compactMap { offset, day in
+            guard offset == 0 || rows.isEmpty, let stats = media.audioByDay[day],
+                  engine.summary.days.first(where: { $0.day == day })?.pages == stats.total,
+                  let reason = stats.missingAudioExplanation else { return nil }
+            return (offset == 0 ? "Today" : "Yesterday") + " · \(stats.total.formatted()) pages. " + reason
+        }
+    }
+
     @ViewBuilder private var status: some View {
         VStack(alignment: .leading, spacing: 7) {
             PendantUpdateStatus()
-            if let lastTranscribedAt {
-                Label("Last transcript saved \(lastTranscribedAt.formatted(date: .abbreviated, time: .shortened))",
+            let warnings = missingAudio
+            if !warnings.isEmpty {
+                Label("No playable audio found", systemImage: "waveform.slash")
+                    .font(.headline)
+                ForEach(warnings, id: \.self) { explanation in
+                    Text(explanation).font(.subheadline)
+                }
+                if let latest = automation.media?.latestRecordingStart {
+                    Text("Latest recording starts \(latest.formatted(date: .abbreviated, time: .shortened))")
+                        .font(.footnote).foregroundStyle(.secondary)
+                }
+            }
+            if read.active, loaded == read, !unavailable, let lastTranscribedAt {
+                Label("Last automatic save \(lastTranscribedAt.formatted(date: .abbreviated, time: .shortened))",
                       systemImage: "text.bubble")
                     .font(.subheadline)
+                if let date = lastTranscribedRecordingStart {
+                    Text("Recorded \(date.formatted(date: .abbreviated, time: .shortened))")
+                        .font(.footnote).foregroundStyle(.secondary)
+                } else {
+                    Text("The recording may be older.").font(.footnote).foregroundStyle(.secondary)
+                }
+            }
+            if let saved = automation.lastBackgroundSave {
+                Label("Saved in background \(saved.formatted(date: .abbreviated, time: .shortened))",
+                      systemImage: "checkmark.circle")
+                    .foregroundStyle(.secondary)
             }
             if let issue = speechIssue, !automation.recentRunning {
                 Label(issue, systemImage: "waveform.slash")
@@ -238,7 +278,7 @@ struct RecentConversations: View {
                 }
             } else if let problem = automation.problem {
                 Label(problem, systemImage: "exclamationmark.triangle")
-            } else if rows.isEmpty && queued == 0 && loaded == read {
+            } else if warnings.isEmpty && rows.isEmpty && queued == 0 && loaded == read {
                 Button("Check speech setup") { setup = true }
             }
             if queued > 0 {
@@ -248,7 +288,22 @@ struct RecentConversations: View {
                 } else {
                     Text("\(queued) clips waiting for transcription").foregroundStyle(.secondary)
                 }
-                if idle && !automation.recentRunning && speechIssue == nil {
+                if #available(iOS 26.0, *), speechIssue == nil {
+                    if automation.catchUp.running {
+                        Label(engine.isBusy ? "Waiting for sync to finish…" :
+                            "Background run · \(automation.catchUp.savedCount) saved", systemImage: "waveform")
+                        Button("Stop background run") { automation.stopRecentWork() }
+                    } else if automation.catchUp.starting {
+                        ProgressView("Starting background run…")
+                    } else {
+                        Button("Catch up in background") { automation.catchUp.start(queued: queued) }
+                            .disabled(automation.speechAccess(engine) == .blocked)
+                        Text(automation.catchUp.notice ?? "Use other apps while Keeper transcribes. Locking your iPhone or iOS limits can pause the run.")
+                            .font(.footnote).foregroundStyle(.secondary)
+                    }
+                }
+                if idle && !automation.recentRunning && speechIssue == nil &&
+                    !automation.catchUp.running && !automation.catchUp.starting {
                     Button("Resume transcription") { automation.retryRecent() }
                 }
             }

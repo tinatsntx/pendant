@@ -7,12 +7,69 @@ enum PageOutcome: Sendable {
     case issue(RecordingIssue.Reason)
 }
 
+/// A page is counted once, including when the recording splits inside it.
+/// Missing page ranges have no saved data and are not counted.
+public struct RecordingDayCoverage: Sendable, Equatable {
+    public private(set) var audio = 0
+    public private(set) var deviceData = 0
+    public private(set) var encrypted = 0
+    public private(set) var unsupported = 0
+    public private(set) var audioFieldOnly = 0
+    public private(set) var unknown = 0
+    public private(set) var unavailable = 0
+
+    public var total: Int { audio + deviceData + encrypted + unsupported + audioFieldOnly + unknown + unavailable }
+
+    public var diagnosticCounts: String {
+        "checked=\(total) audio=\(audio) deviceOnly=\(deviceData) encrypted=\(encrypted) " +
+        "unsupported=\(unsupported) audioFieldWithoutPackets=\(audioFieldOnly) unknown=\(unknown) unavailable=\(unavailable)"
+    }
+
+    /// Restrict conclusions to what the index actually recognized. In particular,
+    /// a control flag can be present in an audio field without any sound.
+    public var missingAudioExplanation: String? {
+        guard total > 0, audio == 0 else { return nil }
+        if deviceData == total {
+            return "All saved pages contain device data only. There’s no audio here to transcribe."
+        }
+        if unavailable > 0 {
+            return "Keeper couldn’t check all the audio. Unlock this iPhone and check Archive Issues in Recordings."
+        }
+        if encrypted > 0 {
+            return "Some audio is marked as encrypted. Keeper couldn’t find any playable clips."
+        }
+        if unsupported > 0 {
+            return "Keeper found audio in a format it can’t play or transcribe."
+        }
+        if audioFieldOnly > 0 {
+            return "Audio fields can include start and stop markers. Keeper found no playable sound."
+        }
+        return "Keeper found no playable audio in these pages. Check the recording light and try a short test recording."
+    }
+
+    mutating func add(_ result: PageOutcome, layout: FlashPage.PacketlessLayout?) {
+        switch result {
+        case .audio: audio += 1
+        case .issue(.encryptedPage): encrypted += 1
+        case .issue(.unsupportedPackets): unsupported += 1
+        case .skipped, .issue(.unrecognizedData):
+            switch layout {
+            case .deviceData: deviceData += 1
+            case .audioField: audioFieldOnly += 1
+            case .unknown, nil: unknown += 1
+            }
+        case .issue: unavailable += 1
+        }
+    }
+}
+
 struct RecordingGroups {
     let root: URL
     let maximumGap: TimeInterval
     private let maximumPackets = Int(PendantOpus.maximumDuration) * PendantOpus.packetsPerSecond
 
     private var recordings: [Recording] = []
+    private var audioByDay: [String: RecordingDayCoverage] = [:]
     private var allIssues: [RecordingIssue] = []
     private var pendingIssues: [RecordingIssue] = []
     private var currentIssues: [RecordingIssue] = []
@@ -27,7 +84,14 @@ struct RecordingGroups {
         self.maximumGap = maximumGap
     }
 
-    mutating func add(_ entry: LedgerEntry, result: PageOutcome, inCloud: Bool = false) {
+    mutating func add(_ entry: LedgerEntry, result: PageOutcome, inCloud: Bool = false,
+                      layout: FlashPage.PacketlessLayout? = nil) {
+        // Use the ledger route just like the archive summary. Never infer a
+        // recording time from the arrival of a Bluetooth message.
+        if entry.rawPath.hasPrefix("raw/") {
+            let day = entry.rawPath.dropFirst(4).prefix { $0 != "/" }
+            audioByDay[String(day), default: RecordingDayCoverage()].add(result, layout: layout)
+        }
         if scope != entry.scope {
             endRecording()
             attachIssuesToPrevious()
@@ -108,6 +172,6 @@ struct RecordingGroups {
             if $0.start != $1.start { return $0.start > $1.start }
             return $0.id < $1.id
         }
-        return RecordingIndex.Snapshot(recordings: recordings, issues: allIssues)
+        return RecordingIndex.Snapshot(recordings: recordings, issues: allIssues, audioByDay: audioByDay)
     }
 }

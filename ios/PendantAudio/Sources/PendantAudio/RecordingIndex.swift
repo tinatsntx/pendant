@@ -9,6 +9,9 @@ public struct RecordingIndex: Sendable {
         public let recordings: [Recording]
         /// Includes issues in scopes with no playable recordings.
         public let issues: [RecordingIssue]
+        /// Counts from this exact scan, keyed by archive folder day, which
+        /// may be the receipt date when a page has no usable clock.
+        public let audioByDay: [String: RecordingDayCoverage]
     }
 
     package enum IndexProgress: Equatable, Sendable {
@@ -102,7 +105,7 @@ public struct RecordingIndex: Sendable {
                     let (outcome, inCloud, cached) = evaluatePage(entry, saved: saved, legacyPages: legacyPages,
                                                                   cursor: dirCursor, hasOffloadDir: hasOffloadDir)
                     if let cached { verified[entry.rawPath] = cached }
-                    grouping.add(entry, result: outcome, inCloud: inCloud)
+                    grouping.add(entry, result: outcome, inCloud: inCloud, layout: cached?.packetlessLayout)
                     if offset == 0 || (offset + 1).isMultiple(of: 64) || offset + 1 == entries.count {
                         report(offset + 1)
                     }
@@ -139,7 +142,7 @@ public struct RecordingIndex: Sendable {
                         let cacheURL = cacheDirectory.appending(path: range.batch.filename)
                         let saved = self.readCache(at: cacheURL)?.pages ?? [:]
                         var verified: [String: CachedPage] = [:]
-                        var outcomes: [(PageOutcome, Bool)] = []
+                        var outcomes: [ScannedPage] = []
                         outcomes.reserveCapacity(range.end - range.start)
                         for offset in range.start..<range.end {
                             if worker == 0 && (offset - range.start) & 31 == 0 && Task.isCancelled { cancelFlag.set() }
@@ -150,7 +153,7 @@ public struct RecordingIndex: Sendable {
                                 cursor: dirCursor, hasOffloadDir: hasOffloadDir
                             )
                             if let cached { verified[entry.rawPath] = cached }
-                            outcomes.append((outcome, inCloud))
+                            outcomes.append((outcome, inCloud, cached?.packetlessLayout))
                         }
                         if cancelFlag.isSet { return }
                         let changes = verified.filter { saved[$0.key] != $0.value }
@@ -170,8 +173,8 @@ public struct RecordingIndex: Sendable {
                     guard let outcomes = results.outcomes(at: slot) else { throw CancellationError() }
                     let range = waveSlice[slot]
                     for (i, offset) in (range.start..<range.end).enumerated() {
-                        let (outcome, inCloud) = outcomes[i]
-                        grouping.add(allEntries[offset], result: outcome, inCloud: inCloud)
+                        let (outcome, inCloud, layout) = outcomes[i]
+                        grouping.add(allEntries[offset], result: outcome, inCloud: inCloud, layout: layout)
                     }
                     completed += range.end - range.start
                 }
@@ -194,10 +197,8 @@ public struct RecordingIndex: Sendable {
                               cursor: ArchivePages.DirectoryCursor,
                               hasOffloadDir: Bool) -> (PageOutcome, Bool, CachedPage?) {
         let candidate = saved[entry.rawPath] ?? legacyPages?[entry.rawPath]
-        // Older caches collapsed a validated marker and a byte-pattern guess. Only those
-        // flagged pages need the normal hash-checked read to recover the distinction.
-        if let candidate, candidate.sha256 == entry.sha256,
-           candidate.classification != .suspectedEncrypted || candidate.hasEncryptedAudioRecord != nil {
+        // Recheck only old entries that lack the page evidence needed below.
+        if let candidate, candidate.sha256 == entry.sha256, candidate.hasCurrentEvidence {
             do {
                 if try cursor.matchesCacheStamp(entry, expectedStamp: candidate.stamp) {
                     return (candidate.outcome(for: entry), false, candidate)
@@ -382,17 +383,25 @@ private struct CachedPage: Codable, Equatable, Sendable {
     let stamp: ArchivePages.FileStamp
     let classification: PageClassification
     let hasEncryptedAudioRecord: Bool?
+    let packetlessLayout: FlashPage.PacketlessLayout?
     let index: UInt32?
     let session: UInt32?
     let timestampMilliseconds: UInt64?
     let packetCount: Int
     let supportedPackets: Bool
 
+    var hasCurrentEvidence: Bool {
+        if classification == .suspectedEncrypted && hasEncryptedAudioRecord == nil { return false }
+        return packetCount > 0 || classification == .malformed || hasEncryptedAudioRecord == true ||
+            packetlessLayout != nil
+    }
+
     init(sha256: String, stamp: ArchivePages.FileStamp, page: FlashPage) {
         self.sha256 = sha256
         self.stamp = stamp
         classification = page.classification
         hasEncryptedAudioRecord = page.classification == .suspectedEncrypted ? page.hasEncryptedAudioRecord : nil
+        packetlessLayout = page.packetlessLayout
         index = page.index
         session = page.session
         timestampMilliseconds = page.timestampMilliseconds
@@ -443,9 +452,11 @@ private final class AtomicFlag: @unchecked Sendable {
     func set() { lock.withLock { value = true } }
 }
 
+private typealias ScannedPage = (PageOutcome, Bool, FlashPage.PacketlessLayout?)
+
 private final class WaveResults: @unchecked Sendable {
     private let lock = NSLock()
-    private var outcomeSlots: [[(PageOutcome, Bool)]?]
+    private var outcomeSlots: [[ScannedPage]?]
     private var errorSlots: [Error?]
 
     init(count: Int) {
@@ -453,7 +464,7 @@ private final class WaveResults: @unchecked Sendable {
         errorSlots = Array(repeating: nil, count: count)
     }
 
-    func store(_ index: Int, outcomes: [(PageOutcome, Bool)]) {
+    func store(_ index: Int, outcomes: [ScannedPage]) {
         lock.withLock { outcomeSlots[index] = outcomes }
     }
 
@@ -461,7 +472,7 @@ private final class WaveResults: @unchecked Sendable {
         lock.withLock { errorSlots[index] = error }
     }
 
-    func outcomes(at index: Int) -> [(PageOutcome, Bool)]? {
+    func outcomes(at index: Int) -> [ScannedPage]? {
         lock.withLock { outcomeSlots[index] }
     }
 

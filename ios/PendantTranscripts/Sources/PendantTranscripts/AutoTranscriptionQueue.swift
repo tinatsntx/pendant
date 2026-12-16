@@ -78,6 +78,8 @@ public struct AutoTranscriptionStatus: Codable, Equatable, Sendable {
     public internal(set) var queuedCount = 0
     public internal(set) var recentQueuedCount: Int?
     public internal(set) var lastTranscribedAt: Date?
+    /// May be days older than the time an automatic backlog save finished.
+    public internal(set) var lastTranscribedRecordingStart: Date?
     public internal(set) var lastRun: Date?
     public internal(set) var engineUnavailableReason: String?
     public internal(set) var lastFailure: String?
@@ -265,6 +267,8 @@ public actor AutoTranscriptionQueue {
     /// Counts, retry limits and the charging cursor still describe the full archive.
     public func run(_ recordings: [TranscriptionRecording], deadline: Date, recentSince: Date? = nil,
                     olderLimit: Int = 0,
+                    mayStartClip: @escaping @Sendable () async -> Bool = { true },
+                    didSaveClip: @escaping @Sendable (Int) async -> Void = { _ in },
                     exportWAV: @escaping @Sendable (String) async throws -> URL) async throws {
         guard !running else { throw TranscriptionWorkError.alreadyRunning }
         running = true
@@ -273,7 +277,8 @@ public actor AutoTranscriptionQueue {
         refreshAfterRun = nil
         do {
             try await withTranscriptionDeadline(deadline) {
-                try await self.process(recordings, recentSince: recentSince, olderLimit: olderLimit, exportWAV: exportWAV)
+                try await self.process(recordings, recentSince: recentSince, olderLimit: olderLimit,
+                                       mayStartClip: mayStartClip, didSaveClip: didSaveClip, exportWAV: exportWAV)
             }
         } catch {
             running = false
@@ -302,6 +307,7 @@ public actor AutoTranscriptionQueue {
     }
 
     private func process(_ recordings: [TranscriptionRecording], recentSince: Date?, olderLimit: Int,
+                         mayStartClip: @Sendable () async -> Bool, didSaveClip: @Sendable (Int) async -> Void,
                          exportWAV: @Sendable (String) async throws -> URL) async throws {
         let work = try await pending(in: recordings)
         if let recentSince {
@@ -382,13 +388,19 @@ public actor AutoTranscriptionQueue {
 
         for recording in selected {
             try Task.checkCancellation()
+            // A sync can begin during recognition. Yield between clips, before
+            // recording an attempt or moving the cursor for the next one.
+            guard await mayStartClip() else { return }
+            try Task.checkCancellation()
             if let issue = issues[recording.id] {
                 // Not exported and not charged: it stays queued until an engine can serve it.
                 status.lastFailure = "\(recording.id): \(issue.reason)"
                 try await store.saveStatus(status)
                 continue
             }
+            let savedBefore = completedClips
             let prior = status.attempts?[recording.id]
+            let priorInterruption = status.recentInterruptions?[recording.id]
             let input = recording.source.recognitionInput
             let count = (prior?.revision == input ? prior?.count ?? 0 : 0) + 1
             if recentSince == nil { status.cursor = .init(start: recording.source.start, id: recording.id) }
@@ -434,6 +446,16 @@ public actor AutoTranscriptionQueue {
                     try await store.saveStatus(status)
                     continue
                 }
+                // Persisting a marker and reading the prior transcript both
+                // suspend. A sync may have acquired the archive in between.
+                // Yield without spending an interruption on an unstarted clip.
+                if recentSince != nil, !(await mayStartClip()) {
+                    status.recentInterruptions?[recording.id] = priorInterruption
+                    track()
+                    try await store.saveStatus(status)
+                    return
+                }
+                try Task.checkCancellation()
                 let url = try await exportWAV(recording.id)
                 try Task.checkCancellation()
                 let result = try await transcriber.transcribe(audioURL: url, recordingID: recording.id,
@@ -449,6 +471,7 @@ public actor AutoTranscriptionQueue {
                     if saved {
                         completedClips &+= 1
                         status.lastTranscribedAt = Date()
+                        status.lastTranscribedRecordingStart = recording.source.start
                         if !lastAttempt { adjustQueue(-1) }
                     } else if lastAttempt { adjustQueue(1) }
                 case .unavailable(let reason):
@@ -464,6 +487,7 @@ public actor AutoTranscriptionQueue {
             }
             track()
             try await store.saveStatus(status)
+            if completedClips != savedBefore { await didSaveClip(status.queuedCount) }
             if status.engineUnavailableReason != nil { return }
         }
     }

@@ -20,6 +20,8 @@ final class KeeperMedia: ArchiveConsumer {
     private(set) var transcripts: TranscriptStore?
     private(set) var refreshID = 0
     private(set) var hasIndexed = false
+    private(set) var audioByDay: [String: RecordingDayCoverage] = [:]
+    private(set) var latestRecordingStart: Date?
     private var recordings: [String: Recording] = [:]
     /// The privacy index (`KeeperPrivacy.archiveIndex`). Scans tell it how they ended so it can judge
     /// Private days; it never changes which recordings a list, Transcribe or scheduling sees: each of
@@ -68,6 +70,8 @@ final class KeeperMedia: ArchiveConsumer {
 
     func update(_ snapshot: RecordingIndex.Snapshot) {
         recordings = Dictionary(uniqueKeysWithValues: snapshot.recordings.map { ($0.id, $0) })
+        audioByDay = snapshot.audioByDay
+        latestRecordingStart = snapshot.recordings.first?.start
         hasIndexed = true
     }
 
