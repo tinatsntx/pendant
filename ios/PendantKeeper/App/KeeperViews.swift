@@ -186,11 +186,15 @@ struct SyncTab: View {
                         }
                         if auto.state.enabled {
                             LabeledContent("Last auto-sync", value: auto.state.lastAutomatic?.formatted(date: .abbreviated, time: .shortened) ?? "None yet")
-                            LabeledContent("Last background sync", value: auto.lastBackgroundSync(for: engine.pendant?.id)?.formatted(date: .abbreviated, time: .shortened) ?? "None yet")
                             if let missed = auto.state.lastUnreachable {
                                 LabeledContent("Not in range", value: missed.formatted(date: .abbreviated, time: .shortened))
                             }
                             LabeledContent("Next check", value: engine.automaticExpectation)
+                        }
+                        if let finished = auto.lastBackgroundSync(for: engine.pendant?.id) {
+                            LabeledContent("Last background sync", value: finished.formatted(date: .abbreviated, time: .shortened))
+                        } else if auto.state.enabled {
+                            LabeledContent("Last background sync", value: "None yet")
                         }
                         Toggle("Auto-free Pendant space", isOn: Binding(
                             get: { engine.autoFreeAfterSync },

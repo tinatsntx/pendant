@@ -233,7 +233,9 @@ final class AutoSyncScheduler {
         var next = state
         next.lastCheck = now
         if automatic && !skipped { next.lastAutomatic = now }
-        if !skipped && services.isInBackground {
+        // The open page can be the only page in the reported range. A
+        // successful check of an empty Pendant didn't transfer a recording.
+        if !skipped && snapshot.freePages < snapshot.totalPages && services.isInBackground {
             next.backgroundDownload = BackgroundDownload(recorder: recorder, finished: now)
         }
         if !skipped && !recordingGrew {

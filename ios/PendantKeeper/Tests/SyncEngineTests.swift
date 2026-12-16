@@ -2615,6 +2615,9 @@ final class AutoSyncTests: XCTestCase, @unchecked Sendable {
         services.isInBackground = true
         policy.succeeded(automatic: true, snapshot: sample, recorder: device, now: now, skipped: true)
         XCTAssertNil(policy.lastBackgroundSync(for: device))
+        policy.succeeded(automatic: true, snapshot: try snapshot(free: 100, newest: 1),
+                         recorder: device, now: now + 30, skipped: false)
+        XCTAssertNil(policy.lastBackgroundSync(for: device))
         policy.succeeded(automatic: false, snapshot: sample, recorder: device, now: now + 60, skipped: false)
         services.isInBackground = false
         policy.succeeded(automatic: true, snapshot: sample, recorder: device, now: now + 90, skipped: false)
