@@ -1018,6 +1018,34 @@ final class PhoneStorageTests: XCTestCase, @unchecked Sendable {
         }
     }
 
+    func testRecordingStatusWithoutAudioBlocksAutoFreeEvenWithVerifiedCopy() async throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let archive = try Archive(root: directory.appending(path: "archive"), backupRoot: nil)
+        defer { archive.close() }
+        let scope = try PageScope(device: "synthetic", session: 3, epoch: "keeper")
+        let recording = Wire.integer(1, 1)
+        let page = Wire.integer(1, 1_700_000_000_000) + Wire.bytes(3, Wire.bytes(9, recording))
+        let raw = Wire.integer(2, 3) + Wire.integer(5, 1000) + Wire.bytes(6, page)
+        XCTAssertEqual(FlashPage(storageBuffer: raw).packetlessLayout, .deviceData)
+        try archive.capture(storageBuffer: raw, scope: scope, index: 1000, day: "2026-01-01")
+
+        let storage = Wire.integer(1, 1000) + Wire.integer(2, 1100) + Wire.integer(3, 3)
+            + Wire.integer(4, 100) + Wire.integer(5, 200)
+        let state = Wire.bytes(5, storage) + Wire.integer(6, 0) + Wire.bytes(7, recording)
+        let reply = Wire.bytes(5, state) + Wire.bytes(6, Wire.integer(1, 42))
+        XCTAssertEqual(TrialStorageSnapshot.recordingMode(reply, requestID: 42), .recording)
+        let status = try StorageFreeingStatus(backlogPayload: reply, scope: scope, connection: UUID(), requestID: 42)
+        let plan = try archive.prepareBacklogFreeing(device: scope.device, epoch: scope.epoch,
+                                                     sessionLimit: 3, range: 1000...1000)
+        XCTAssertEqual(plan.eligibleUpTo, 1000)
+        XCTAssertThrowsError(try archive.authorizeBacklogAck(status: status, plan: plan, through: 1000) { _ in
+            XCTFail("A status report is not evidence of playable sound")
+        }) { error in
+            XCTAssertEqual(error as? StorageFreeingError, .unsafePage(1000))
+        }
+    }
+
     func testBacklogFreeingAcceptsOpenNewestMultiSessionStatusAndHonors64PageMargin() async throws {
         let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }

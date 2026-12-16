@@ -242,10 +242,14 @@ struct RecentConversations: View {
             PendantUpdateStatus()
             let warnings = missingAudio
             if !warnings.isEmpty {
-                Label("No playable audio found", systemImage: "waveform.slash")
+                Label("Missing audio in recent syncs", systemImage: "waveform.slash")
                     .font(.headline)
                 ForEach(warnings, id: \.self) { explanation in
                     Text(explanation).font(.subheadline)
+                }
+                if let reading = engine.recordingAtCheck {
+                    Text("Your Pendant reported “\(reading.label)” on \(reading.observed.formatted(date: .abbreviated, time: .shortened)). Its mode alone can’t confirm that audio reached this iPhone.")
+                        .font(.footnote).foregroundStyle(.secondary)
                 }
                 if let latest = automation.media?.latestRecordingStart {
                     Text("Latest recording starts \(latest.formatted(date: .abbreviated, time: .shortened))")

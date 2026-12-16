@@ -30,7 +30,7 @@ public struct RecordingDayCoverage: Sendable, Equatable {
     public var missingAudioExplanation: String? {
         guard total > 0, audio == 0 else { return nil }
         if deviceData == total {
-            return "All saved pages contain device data only. There’s no audio here to transcribe."
+            return "Keeper recognized device updates but couldn’t find audio in the saved pages."
         }
         if unavailable > 0 {
             return "Keeper couldn’t check all the audio. Unlock this iPhone and check Archive Issues in Recordings."

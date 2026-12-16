@@ -348,8 +348,16 @@ final class SyncEngine {
             !maintainingStorage && journalProblem == nil && libraryProblem == nil &&
             summary.pages > 64
     }
+    // An ordinary download can still opt out before the STOP reply chooses
+    // storage work. Do not interrupt a trial, reconciliation or reserved link.
+    private var canOptOutDuringDownload: Bool {
+        phase == .receiving && purpose == .sync && usesBacklogAutoFree &&
+            reserved == nil && activeFreeingJobs == 0 && !storagePending &&
+            !backlogAutomatic && protectedDataAvailable
+    }
     var canToggleAutoFreeAfterSync: Bool {
-        guard !isBusy, !maintainingStorage, !exporting, journalProblem == nil else { return false }
+        guard !maintainingStorage, !exporting, journalProblem == nil else { return false }
+        if isBusy { return canOptOutDuringDownload }
         if autoFreeAfterSync { return true }
         return pendant != nil && archiveReady && protectedDataAvailable && libraryProblem == nil && !recoveryNeeded && !storagePending
     }
@@ -1706,9 +1714,14 @@ final class SyncEngine {
     }
 
     func setAutoFreeAfterSync(_ enabled: Bool) {
-        if enabled && !canToggleAutoFreeAfterSync {
+        if enabled && (isBusy || !canToggleAutoFreeAfterSync) {
             storageFreeingNotice = "Wait for the archive to be ready and current work to finish, then turn on automatic freeing."
             return
+        }
+        if !enabled && canOptOutDuringDownload {
+            // Disabling the backlog path must not select the other storage
+            // path at STOP. Even a failed preference write skips this batch.
+            suppressStorageWork = true
         }
         do {
             try saveAutoFree(enabled, retry: nil)

@@ -187,7 +187,8 @@ final class RecordingIndexTests: XCTestCase {
         let day = try XCTUnwrap(empty.audioByDay["2025-06-15"])
         XCTAssertTrue(empty.recordings.isEmpty)
         XCTAssertEqual(day.deviceData, 513)
-        XCTAssertTrue(day.missingAudioExplanation?.contains("device data only") == true)
+        XCTAssertEqual(day.missingAudioExplanation,
+                       "Keeper recognized device updates but couldn’t find audio in the saved pages.")
         XCTAssertEqual(try index.refresh().audioByDay, empty.audioByDay)
         try rig.capture(514, offset: 514 * 60_000)
         let updated = try index.refresh()
@@ -201,7 +202,7 @@ final class RecordingIndexTests: XCTestCase {
         day.add(.skipped, layout: .deviceData)
         day.add(.issue(.unrecognizedData), layout: .unknown)
         XCTAssertEqual(day.unknown, 1)
-        XCTAssertFalse(day.missingAudioExplanation?.contains("device data only") == true)
+        XCTAssertFalse(day.missingAudioExplanation?.contains("device updates") == true)
         day.add(.issue(.unreadablePage), layout: nil)
         XCTAssertTrue(day.missingAudioExplanation?.contains("couldn’t check") == true)
         day.add(.issue(.unsupportedPackets), layout: nil)

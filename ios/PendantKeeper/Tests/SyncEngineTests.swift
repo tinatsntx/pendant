@@ -11866,7 +11866,13 @@ final class DownloadsOnRecoveryTests: XCTestCase, @unchecked Sendable {
         try await runAutoFree(.changedCapacity)
     }
 
+    @MainActor
+    func testOptOutDuringAutomaticDownloadCompletesSyncWithoutFreeing() async throws {
+        try await runAutoFree(.optOutDuringDownload)
+    }
+
     private enum AutoFreeCase {
+        case optOutDuringDownload
         case unlocked, locked, earlyUnlock, relaunch, automatic, disabled, changedRecorder, changedSession,
         writeInterrupted, lockedAgain, changedCapacity
     }
@@ -11888,7 +11894,8 @@ final class DownloadsOnRecoveryTests: XCTestCase, @unchecked Sendable {
 
         // Verify persistence across relaunch.
         h.close()
-        h = try Harness(root: root, services: scenario == .automatic ? AutomationSpy() : nil)
+        let automatic = scenario == .automatic || scenario == .optOutDuringDownload
+        h = try Harness(root: root, services: automatic ? AutomationSpy() : nil)
         h.engine.setStorageForeground(true)
         XCTAssertTrue(h.engine.autoFreeAfterSync)
 
@@ -11917,7 +11924,7 @@ final class DownloadsOnRecoveryTests: XCTestCase, @unchecked Sendable {
             return status(oldest: simOldest, newest: newest, request: requestID, free: free, total: simTotal, session: 52)
         }
 
-        if scenario == .automatic {
+        if automatic {
             h.engine.launch()
             startSync(h, oldest: 1, newest: 1)
             deliver(h, [1])
@@ -11934,7 +11941,15 @@ final class DownloadsOnRecoveryTests: XCTestCase, @unchecked Sendable {
         h.radio.send(.wrote(.startBatch))
 
         for i in UInt32(1000)...1099 {
-            if i == 1050 && scenario != .unlocked && scenario != .changedCapacity {
+            if i == 1050 && scenario == .optOutDuringDownload {
+                XCTAssertTrue(h.engine.canToggleAutoFreeAfterSync)
+                h.engine.setAutoFreeAfterSync(false)
+                XCTAssertFalse(h.engine.autoFreeAfterSync)
+                XCTAssertFalse(h.engine.canToggleAutoFreeAfterSync)
+                h.engine.setAutoFreeAfterSync(true)
+                XCTAssertFalse(h.engine.autoFreeAfterSync)
+                XCTAssertEqual(h.engine.phase, .receiving)
+            } else if i == 1050 && scenario != .unlocked && scenario != .changedCapacity {
                 h.engine.setStorageForeground(false)
                 h.engine.setProtectedDataAvailable(false)
                 XCTAssertEqual(h.engine.phase, .receiving)
@@ -11967,6 +11982,19 @@ final class DownloadsOnRecoveryTests: XCTestCase, @unchecked Sendable {
         }
         h.radio.send(.payload(openNewestStatus(requestID: stopReq)))
 
+        if scenario == .optOutDuringDownload {
+            XCTAssertEqual(h.engine.phase, .idle)
+            XCTAssertEqual(h.engine.lastOutcome?.origin, .automatic)
+            XCTAssertEqual(h.engine.lastOutcome?.result, .complete)
+            XCTAssertEqual(h.engine.lastOutcome?.received, 100)
+            XCTAssertTrue(acks.isEmpty)
+            XCTAssertFalse(h.engine.autoFreeWaitingForUnlock)
+            h.close()
+            h = try Harness(root: root)
+            XCTAssertFalse(h.engine.autoFreeAfterSync)
+            XCTAssertFalse(h.engine.autoFreeWaitingForUnlock)
+            return
+        }
         let freshNewest = scenario == .unlocked ? simNewest : simNewest + 1
         if scenario != .unlocked {
             XCTAssertTrue(acks.isEmpty)
