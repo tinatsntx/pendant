@@ -186,6 +186,7 @@ struct SyncTab: View {
                         }
                         if auto.state.enabled {
                             LabeledContent("Last auto-sync", value: auto.state.lastAutomatic?.formatted(date: .abbreviated, time: .shortened) ?? "None yet")
+                            LabeledContent("Last background sync", value: auto.lastBackgroundSync(for: engine.pendant?.id)?.formatted(date: .abbreviated, time: .shortened) ?? "None yet")
                             if let missed = auto.state.lastUnreachable {
                                 LabeledContent("Not in range", value: missed.formatted(date: .abbreviated, time: .shortened))
                             }
@@ -221,7 +222,7 @@ struct SyncTab: View {
                     } header: {
                         Text("Automatic sync")
                     } footer: {
-                        Text("Leave the Limitless app closed so Keeper can sync in the background. If you swipe Keeper closed, reopen it to resume background sync.")
+                        Text("Last background sync shows when a download finished while Keeper was offscreen. iOS decides when Keeper can run again. Leave the Limitless app closed. If you swipe Keeper closed, reopen it to resume background sync.")
                     }
                 }
             }

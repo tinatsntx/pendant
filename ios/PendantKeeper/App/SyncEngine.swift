@@ -393,6 +393,7 @@ final class SyncEngine {
     private var linked = false
     private var requestedCharging = false
     private var autoTimer: (any SyncTimer)?
+    private var lastCancellation: Date?
     /// Wakes that could not start an attempt yet. Each is kept on its own until a search is dispatched or a
     /// verified check satisfies it, so one wake's expiry cannot erase another's.
     private var pendingWakes: Set<AutoSyncScheduler.Trigger> = []
@@ -842,6 +843,7 @@ final class SyncEngine {
 
     /// The user's Stop button. A running batch is stopped cleanly and stays resumable.
     func cancel() {
+        if isBusy { lastCancellation = now() }
         manualReconnectRetries = 0
         activeManualRetryLabel = nil
         retryAfterStall = false
@@ -922,6 +924,19 @@ final class SyncEngine {
 
     func wakeAutomatic(_ requested: AutoSyncScheduler.Trigger) {
         wake(pendingWakes.union([requested]))
+    }
+
+    func enteredBackground() {
+        let time = now()
+        guard let automation, automation.endForegroundVisit(at: time),
+              launched, canSync, !recoveryNeeded, !storagePending, !exporting,
+              !autoFreeWaitingForUnlock, !diskFull, pendant != nil, !backoffPending else { return }
+        if let lastCancellation, time.timeIntervalSince(lastCancellation) < AutoSyncScheduler.appSwitchSpacing { return }
+        // Reuse the automatic budget, saved-device, verification and STOP
+        // checks. This short opportunity must never displace an active sync
+        // or turn into an unspaced wake after a short background grant.
+        wakeAutomatic(.appSwitch)
+        pendingWakes.remove(.appSwitch)
     }
 
     /// Deferred wakes are honored together by the next one. Only `.interval` waits for spacing, so any other

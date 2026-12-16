@@ -363,6 +363,7 @@ private final class FaultPolicy: KeeperFilePolicy, @unchecked Sendable {
 
 @MainActor
 private final class AutomationSpy: KeeperAutomationServices {
+    var isInBackground = false
     var state = AutoSyncScheduler.State()
     var notifications: [AutoSyncScheduler.Alert] = []
     var permissionRequests = 0
@@ -2513,6 +2514,115 @@ final class AutoSyncTests: XCTestCase, @unchecked Sendable {
         let legacy = try JSONEncoder().encode(AutoSyncScheduler.State())
         XCTAssertFalse(String(decoding: legacy, as: UTF8.self).contains("lastUnreachable"))
         XCTAssertNil(try JSONDecoder().decode(AutoSyncScheduler.State.self, from: legacy).lastUnreachable)
+    }
+
+    func testAppSwitchUsesOneBudgetedCheckAndTimestampsOnlyCompletedDownload() async throws {
+        let services = AutomationSpy()
+        let h = try Harness(services: services)
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        h.engine.launch()
+        startSync(h, oldest: 1, newest: 1)
+        deliver(h, [1])
+        confirmStop(h)
+        let policy = try XCTUnwrap(h.engine.automation)
+        let lookups = h.radio.lookups.count
+        services.isInBackground = true
+        h.background.remainingBackgroundTime = 30
+        policy.setReminderForeground(true)
+        h.clock.date += 119
+        h.engine.enteredBackground()
+        h.clock.date += 1
+        h.engine.enteredBackground() // duplicate delivery without a new active scene
+        XCTAssertEqual(h.radio.lookups.count, lookups)
+        policy.setReminderForeground(true)
+        h.engine.enteredBackground()
+        XCTAssertEqual(h.radio.lookups.count, lookups + 1)
+        XCTAssertNotNil(h.background.expiration)
+        h.radio.restore(device, state: .connected)
+        h.radio.send(.payload(status(oldest: 1, newest: 3, request: h.radio.lastRequest)))
+        deliver(h, [1, 2])
+        XCTAssertNil(policy.lastBackgroundSync(for: device))
+        policy.setReminderForeground(true)
+        h.engine.enteredBackground()
+        XCTAssertEqual(h.radio.lookups.count, lookups + 1)
+        h.background.expiration?()
+        XCTAssertEqual(h.engine.phase, .receiving)
+        deliver(h, [3])
+        confirmStop(h)
+        XCTAssertEqual(h.engine.lastOutcome?.origin, .automatic)
+        XCTAssertEqual(h.engine.lastOutcome?.newPages, 2)
+        XCTAssertEqual(policy.lastBackgroundSync(for: device), h.clock.date)
+    }
+
+    func testAppSwitchDoesNotUndoStop() async throws {
+        let services = AutomationSpy()
+        let h = try Harness(services: services)
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        h.engine.launch()
+        startSync(h, oldest: 1, newest: 1)
+        deliver(h, [1])
+        confirmStop(h)
+        h.clock.date += 180
+        h.engine.automation?.setReminderForeground(true)
+        h.engine.syncNow()
+        XCTAssertEqual(h.engine.phase, .finding)
+        h.engine.cancel()
+        XCTAssertEqual(h.engine.phase, .idle)
+        let lookups = h.radio.lookups.count
+        h.engine.enteredBackground()
+        XCTAssertEqual(h.radio.lookups.count, lookups)
+        XCTAssertEqual(h.engine.phase, .idle)
+    }
+
+    func testAppSwitchSkipsShortGrantDisabledSyncAndBackoff() async throws {
+        let services = AutomationSpy()
+        let h = try Harness(services: services)
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        h.engine.launch()
+        startSync(h, oldest: 1, newest: 1)
+        deliver(h, [1])
+        confirmStop(h)
+        let policy = try XCTUnwrap(h.engine.automation)
+        let lookups = h.radio.lookups.count
+        h.clock.date += 150
+        h.background.remainingBackgroundTime = 2
+        policy.setReminderForeground(true)
+        h.engine.enteredBackground()
+        XCTAssertNil(h.background.expiration)
+        h.background.remainingBackgroundTime = 30
+        h.engine.wakeAutomatic(.interval) // the short grant must not leave a pending fast retry
+        XCTAssertEqual(h.radio.lookups.count, lookups)
+        policy.failed(now: h.clock.date)
+        policy.setReminderForeground(true)
+        h.engine.enteredBackground()
+        XCTAssertEqual(h.radio.lookups.count, lookups)
+        h.engine.setAutomaticEnabled(false)
+        h.clock.date += 1300
+        policy.setReminderForeground(true)
+        h.engine.enteredBackground()
+        XCTAssertFalse(services.refreshEnabled)
+        XCTAssertEqual(h.radio.lookups.count, lookups)
+        XCTAssertNil(policy.lastBackgroundSync(for: device))
+    }
+
+    func testBackgroundDownloadSurvivesRelaunchWithoutCountingSkipsOrOtherRecorders() async throws {
+        let services = AutomationSpy()
+        let sample = try snapshot(free: 98)
+        let policy = AutoSyncScheduler(services: services)
+        let now = Date()
+        let legacy = try JSONDecoder().decode(AutoSyncScheduler.State.self, from: Data(#"{"enabled":true,"qualified":true,"requestedPermission":false,"dailyEnabled":false,"failures":0,"alerts":[],"audioSeconds":0}"#.utf8))
+        XCTAssertNil(legacy.backgroundDownload)
+        services.isInBackground = true
+        policy.succeeded(automatic: true, snapshot: sample, recorder: device, now: now, skipped: true)
+        XCTAssertNil(policy.lastBackgroundSync(for: device))
+        policy.succeeded(automatic: false, snapshot: sample, recorder: device, now: now + 60, skipped: false)
+        services.isInBackground = false
+        policy.succeeded(automatic: true, snapshot: sample, recorder: device, now: now + 90, skipped: false)
+        services.state = try JSONDecoder().decode(AutoSyncScheduler.State.self, from: JSONEncoder().encode(services.state))
+        let restored = AutoSyncScheduler(services: services)
+        XCTAssertEqual(restored.lastBackgroundSync(for: device), now + 60)
+        XCTAssertNil(restored.lastBackgroundSync(for: UUID()))
+        XCTAssertNil(restored.lastBackgroundSync(for: nil))
     }
 
     func testManualOnboardingRestoredLinkRecentSkipAndNewPages() async throws {

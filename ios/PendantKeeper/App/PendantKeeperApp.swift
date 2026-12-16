@@ -98,7 +98,7 @@ private struct KeeperRootView: View {
                 // A dictation language or speech model added in Settings may unblock queued recordings.
                 automation.transcriptionEnginesChanged()
             } else if next == .background {
-                engine.automation?.setReminderForeground(false)
+                engine.enteredBackground()
             }
         }
     }

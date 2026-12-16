@@ -575,6 +575,7 @@ fileprivate final class TaskCompletion {
 
 @MainActor
 final class IPhoneAutomation: KeeperAutomationServices {
+    var isInBackground: Bool { UIApplication.shared.applicationState == .background }
     private let refreshID = "com.tinatsntx.pendantkeeper.sync"
     private let processingID = "com.tinatsntx.pendantkeeper.transcribe"
     private let recentID = "com.tinatsntx.pendantkeeper.recent"

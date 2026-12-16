@@ -307,6 +307,7 @@ enum KeeperDiagnosticReport {
         lines.append("autoFreeAfterSync: \(engine.autoFreeAfterSync), storageTrialPassed: \(engine.storageTrialPassed), storagePending: \(engine.storagePending), ownerWantsStorageFreeing: \(engine.ownerWantsStorageFreeing)")
         if let state = engine.automation?.state {
             lines.append("Automatic sync: enabled=\(state.enabled) lastAutomatic=\(state.lastAutomatic.map(ts) ?? "none") lastCheck=\(state.lastCheck.map(ts) ?? "none") failures=\(state.failures) retryAt=\(state.retryAt.map(ts) ?? "none") next=\(engine.automaticExpectation)")
+            lines.append("Last background sync: \(engine.automation?.lastBackgroundSync(for: engine.pendant?.id).map(ts) ?? "none")")
         }
         if engine.archiveOpening && engine.library == nil {
             lines.append("Archive counts unavailable while opening the archive.")
