@@ -265,6 +265,8 @@ public actor AutoTranscriptionQueue {
     /// Counts, retry limits and the charging cursor still describe the full archive.
     public func run(_ recordings: [TranscriptionRecording], deadline: Date, recentSince: Date? = nil,
                     olderLimit: Int = 0,
+                    mayStartClip: @escaping @Sendable () async -> Bool = { true },
+                    didSaveClip: @escaping @Sendable (Int) async -> Void = { _ in },
                     exportWAV: @escaping @Sendable (String) async throws -> URL) async throws {
         guard !running else { throw TranscriptionWorkError.alreadyRunning }
         running = true
@@ -273,7 +275,8 @@ public actor AutoTranscriptionQueue {
         refreshAfterRun = nil
         do {
             try await withTranscriptionDeadline(deadline) {
-                try await self.process(recordings, recentSince: recentSince, olderLimit: olderLimit, exportWAV: exportWAV)
+                try await self.process(recordings, recentSince: recentSince, olderLimit: olderLimit,
+                                       mayStartClip: mayStartClip, didSaveClip: didSaveClip, exportWAV: exportWAV)
             }
         } catch {
             running = false
@@ -302,6 +305,7 @@ public actor AutoTranscriptionQueue {
     }
 
     private func process(_ recordings: [TranscriptionRecording], recentSince: Date?, olderLimit: Int,
+                         mayStartClip: @Sendable () async -> Bool, didSaveClip: @Sendable (Int) async -> Void,
                          exportWAV: @Sendable (String) async throws -> URL) async throws {
         let work = try await pending(in: recordings)
         if let recentSince {
@@ -382,12 +386,17 @@ public actor AutoTranscriptionQueue {
 
         for recording in selected {
             try Task.checkCancellation()
+            // A sync can begin during recognition. Yield between clips, before
+            // recording an attempt or moving the cursor for the next one.
+            guard await mayStartClip() else { return }
+            try Task.checkCancellation()
             if let issue = issues[recording.id] {
                 // Not exported and not charged: it stays queued until an engine can serve it.
                 status.lastFailure = "\(recording.id): \(issue.reason)"
                 try await store.saveStatus(status)
                 continue
             }
+            let savedBefore = completedClips
             let prior = status.attempts?[recording.id]
             let input = recording.source.recognitionInput
             let count = (prior?.revision == input ? prior?.count ?? 0 : 0) + 1
@@ -464,6 +473,7 @@ public actor AutoTranscriptionQueue {
             }
             track()
             try await store.saveStatus(status)
+            if completedClips != savedBefore { await didSaveClip(status.queuedCount) }
             if status.engineUnavailableReason != nil { return }
         }
     }

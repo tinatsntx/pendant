@@ -85,8 +85,9 @@ final class RecapSourceGuardTests: XCTestCase {
         XCTAssertTrue(write.contains("requestCharging: { try self.requestCharging(nil) })"))
         XCTAssertGreaterThan(offset(of: "KeeperRecapsService.shared.changed(made)", in: write),
                              offset(of: "await KeeperRecaps.chargeStep(", in: write))
-        // The fourth identifier only handles recent conversations. The charging request stays separate.
-        XCTAssertEqual(occurrences(of: "register(forTaskWithIdentifier:", in: automation), 4)
+        // The fifth registration is the user-initiated catch-up job. Charging remains separate.
+        XCTAssertEqual(occurrences(of: "register(forTaskWithIdentifier:", in: automation), 5)
+        XCTAssertEqual(occurrences(of: "BGContinuedProcessingTaskRequest(identifier:", in: automation), 1)
         XCTAssertEqual(occurrences(of: "BGProcessingTaskRequest(identifier:", in: automation), 3)
         XCTAssertEqual(occurrences(of: "BGProcessingTaskRequest(identifier: processingID)", in: automation), 1)
         XCTAssertEqual(occurrences(of: "BGProcessingTaskRequest(identifier: self.recentID)", in: automation), 1)

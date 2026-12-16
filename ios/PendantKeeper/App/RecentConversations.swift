@@ -228,6 +228,11 @@ struct RecentConversations: View {
                       systemImage: "text.bubble")
                     .font(.subheadline)
             }
+            if let saved = automation.lastBackgroundSave {
+                Label("Saved in background \(saved.formatted(date: .abbreviated, time: .shortened))",
+                      systemImage: "checkmark.circle")
+                    .foregroundStyle(.secondary)
+            }
             if let issue = speechIssue, !automation.recentRunning {
                 Label(issue, systemImage: "waveform.slash")
                 Button("Set up speech on this iPhone") { setup = true }
@@ -248,7 +253,22 @@ struct RecentConversations: View {
                 } else {
                     Text("\(queued) clips waiting for transcription").foregroundStyle(.secondary)
                 }
-                if idle && !automation.recentRunning && speechIssue == nil {
+                if #available(iOS 26.0, *), speechIssue == nil {
+                    if automation.catchUp.running {
+                        Label(engine.isBusy ? "Waiting for sync to finish…" :
+                            "Background run · \(automation.catchUp.savedCount) saved", systemImage: "waveform")
+                        Button("Stop background run") { automation.stopRecentWork() }
+                    } else if automation.catchUp.starting {
+                        ProgressView("Starting background run…")
+                    } else {
+                        Button("Catch up in background") { automation.catchUp.start(queued: queued) }
+                            .disabled(automation.speechAccess(engine) == .blocked)
+                        Text(automation.catchUp.notice ?? "Use other apps while Keeper transcribes. Locking your iPhone or iOS limits can pause the run.")
+                            .font(.footnote).foregroundStyle(.secondary)
+                    }
+                }
+                if idle && !automation.recentRunning && speechIssue == nil &&
+                    !automation.catchUp.running && !automation.catchUp.starting {
                     Button("Resume transcription") { automation.retryRecent() }
                 }
             }

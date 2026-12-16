@@ -28,14 +28,18 @@ final class KeeperChargingStartTests: XCTestCase, @unchecked Sendable {
         XCTAssertTrue(more.requestWake)
         XCTAssertTrue(more.continueNow(active: true, retried: true))
         XCTAssertFalse(more.continueNow(active: false, retried: false))
+        XCTAssertTrue(more.continueNow(active: false, continued: true, retried: true))
         let interrupted = RecentSpeechPass(ready: true, progressed: false, expired: true, message: nil)
         XCTAssertTrue(interrupted.requestWake)
         XCTAssertTrue(interrupted.continueNow(active: true, retried: false))
         XCTAssertFalse(interrupted.continueNow(active: true, retried: true))
+        XCTAssertTrue(interrupted.continueNow(active: false, continued: true, retried: false))
+        XCTAssertFalse(interrupted.continueNow(active: false, continued: true, retried: true))
         for stop in [RecentSpeechPass(ready: false, progressed: true, expired: false, message: nil),
                      RecentSpeechPass(ready: true, progressed: false, expired: false, message: nil)] {
             XCTAssertFalse(stop.requestWake)
             XCTAssertFalse(stop.continueNow(active: true, retried: false))
+            XCTAssertFalse(stop.continueNow(active: false, continued: true, retried: false))
         }
     }
 

@@ -31,6 +31,38 @@ private func recording(_ id: String, _ time: Double, _ duration: Double = 1,
 
 private let wave: @Sendable (String) async throws -> URL = { _ in URL(fileURLWithPath: "/synthetic.wav") }
 
+@Test func syncYieldsBetweenClipsThenResumesWithFreshAudioFirst() async throws {
+    actor Gate {
+        var available = true
+        var remaining: [Int] = []
+        func interrupt() { available = false }
+        func saved(_ count: Int) { remaining.append(count) }
+    }
+    let root = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let store = try TranscriptStore(directory: root)
+    let speech = QueueSpeech()
+    let queue = AutoTranscriptionQueue(store: store, transcriber: speech) { nil }
+    let gate = Gate()
+    let work = [recording("older", 1), recording("inflight", 2)]
+    try await queue.run(work, deadline: .now + 30, recentSince: .distantPast,
+                        mayStartClip: { await gate.available }, didSaveClip: { await gate.saved($0) }) { id in
+        await gate.interrupt()
+        return try await wave(id)
+    }
+    let paused = try await store.autoTranscriptionStatus()
+    #expect(await speech.calls == ["inflight"])
+    #expect(await gate.remaining == [1])
+    #expect(paused.queuedCount == 1 && paused.recentInFlight == nil)
+    #expect(paused.recentInterruptions?["older"] == nil && paused.attempts?["older"] == nil)
+    #expect(await queue.hasReadySpeech)
+    try await queue.run(work + [recording("new", 3)], deadline: .now + 30, recentSince: .distantPast,
+                        didSaveClip: { await gate.saved($0) }, exportWAV: wave)
+    #expect(await speech.calls == ["inflight", "new", "older"])
+    #expect(await gate.remaining == [1, 1, 0])
+    #expect(try await store.autoTranscriptionStatus().queuedCount == 0)
+}
+
 @Test func anInterruptedRecentClipYieldsToOtherSpeechAcrossRelaunch() async throws {
     let root = try temporaryDirectory()
     defer { try? FileManager.default.removeItem(at: root) }

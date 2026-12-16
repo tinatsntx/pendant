@@ -2071,6 +2071,36 @@ final class SyncEngineTests: XCTestCase, @unchecked Sendable {
 
 @MainActor
 final class KeeperAutoTranscriptionTests: XCTestCase, @unchecked Sendable {
+    func testSpeechRearmsAfterSyncAndUnlockWithoutAView() async throws {
+        let h = try Harness()
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        h.engine.launch()
+        var deliveries: [RecentSpeechObserver.Work.Access] = []
+        let observer = RecentSpeechObserver(read: {
+            .init(access: RecentSpeechObserver.access(engine: h.engine, available: true), archive: 0, retry: 0)
+        }, changed: { deliveries.append($0) })
+        defer { withExtendedLifetime(observer) {} }
+        func waitForDelivery(_ count: Int) async throws {
+            for _ in 0..<100 where deliveries.count < count { try await Task.sleep(for: .milliseconds(5)) }
+            XCTAssertEqual(deliveries.count, count)
+        }
+        XCTAssertEqual(deliveries, [.ready])
+        startSync(h, oldest: 1, newest: 2)
+        try await waitForDelivery(2)
+        XCTAssertEqual(deliveries.last, .betweenClips)
+        deliver(h, [1, 2])
+        confirmStop(h)
+        try await waitForDelivery(3)
+        XCTAssertEqual(deliveries.last, .ready)
+        h.engine.setProtectedDataAvailable(false)
+        try await waitForDelivery(4)
+        XCTAssertEqual(deliveries.last, .blocked)
+        h.engine.setProtectedDataAvailable(true)
+        try await waitForDelivery(5)
+        XCTAssertEqual(deliveries, [.ready, .betweenClips, .ready, .blocked, .ready])
+        XCTAssertEqual(RecentSpeechObserver.access(engine: h.engine, available: false), .blocked)
+    }
+
     func testOnlyRemainingWorkRequestsAnotherWakeAndSubmissionCannotMaskAWorkError() async throws {
         enum Failure: Error { case work, submission }
         for remaining in [false, true] {

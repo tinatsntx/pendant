@@ -48,11 +48,6 @@ private struct KeeperRootView: View {
                     .badge(tab == .reminders ? reminders.badge : 0)
             }
         }
-        // The worker belongs to the archive. Leaving this view must not cancel a recognition in flight.
-        .onChange(of: RecentWork(active: canTranscribe, archive: automation.media?.refreshID,
-                                 retry: automation.recentRetry), initial: true) { _, work in
-            automation.updateRecentWork(engine: engine, allowed: work.active)
-        }
         // The Reminders badge, read in the foreground once the library is open (never while the archive opens at
         // launch), after a to-do changes here or in a charging run, and as soon as a Private mark is asked for.
         // While the last badge read's marks couldn't judge, also when the archive opens or changes (S2).
@@ -108,17 +103,6 @@ private struct KeeperRootView: View {
         }
     }
 
-    private var canTranscribe: Bool {
-        automation.media?.transcripts != nil && KeeperMedia.isUnlocked &&
-            engine.linkReadsAllowed && !engine.archiveOpening && !engine.exporting && !engine.diskFull && !engine.recoveryNeeded
-    }
-
-    private struct RecentWork: Equatable {
-        let active: Bool
-        let archive: Int?
-        let retry: Int
-    }
-
     private struct RecapCatchUp: Hashable {
         let active: Bool
         let libraryOpen: Bool
@@ -146,6 +130,7 @@ private struct KeeperRootView: View {
 
 @MainActor
 final class KeeperAppDelegate: NSObject, UIApplicationDelegate {
+    private var speechObserver: RecentSpeechObserver?
     private let radio = KeeperBluetooth()
     private let services = IPhoneAutomation()
     private let libraryBackground = IPhoneBackgroundTask(name: "Open recording library")
@@ -186,6 +171,12 @@ final class KeeperAppDelegate: NSObject, UIApplicationDelegate {
         }
         services.register(engine: engine, automation: automation)
         engine.onNewAudioArchived = automation.queueRecentWake
+        speechObserver = RecentSpeechObserver(read: { [automation, engine] in
+            .init(access: automation.speechAccess(engine), archive: automation.media?.refreshID,
+                  retry: automation.recentRetry)
+        }, changed: { [automation, engine] access in
+            automation.updateRecentWork(engine: engine, access: access)
+        })
         // Phase 4b-1: recaps and scheduled prompts queue their next run through the one charging request.
         KeeperRecapsService.shared.queueCharging = { [services] earliest in await services.submitRecapChargingRequest(earliest: earliest) }
         // A Shortcut can run while Keeper is still opening its archive after a cold launch.
