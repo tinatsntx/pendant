@@ -400,6 +400,7 @@ public actor AutoTranscriptionQueue {
             }
             let savedBefore = completedClips
             let prior = status.attempts?[recording.id]
+            let priorInterruption = status.recentInterruptions?[recording.id]
             let input = recording.source.recognitionInput
             let count = (prior?.revision == input ? prior?.count ?? 0 : 0) + 1
             if recentSince == nil { status.cursor = .init(start: recording.source.start, id: recording.id) }
@@ -445,6 +446,16 @@ public actor AutoTranscriptionQueue {
                     try await store.saveStatus(status)
                     continue
                 }
+                // Persisting a marker and reading the prior transcript both
+                // suspend. A sync may have acquired the archive in between.
+                // Yield without spending an interruption on an unstarted clip.
+                if recentSince != nil, !(await mayStartClip()) {
+                    status.recentInterruptions?[recording.id] = priorInterruption
+                    track()
+                    try await store.saveStatus(status)
+                    return
+                }
+                try Task.checkCancellation()
                 let url = try await exportWAV(recording.id)
                 try Task.checkCancellation()
                 let result = try await transcriber.transcribe(audioURL: url, recordingID: recording.id,

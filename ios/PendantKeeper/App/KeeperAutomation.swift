@@ -148,7 +148,7 @@ final class KeeperAutomation {
             return
         case .ready: break
         }
-        guard let auto else { return }
+        guard let auto else { catchUp.finish(success: false); return }
         // An archive notification or a manual retry must not restart a clip
         // already being recognized. Coalesce changes into one fresh scan.
         if recentJob != nil || processingRecent {
@@ -161,6 +161,8 @@ final class KeeperAutomation {
         let background = IPhoneBackgroundTask(name: "Finish recent conversations")
         if !catchUp.running {
             background.begin(expiration: { [weak self] in
+                // IPhoneBackgroundTask ends the UIKit assertion itself after
+                // this callback, including when a continued task took over.
                 guard let self, self.recentGeneration == generation, !self.catchUp.running else { return }
                 self.retryBlockedWake(engine)
                 self.stopRecentWork()
@@ -488,7 +490,7 @@ final class SpeechCatchUp {
                 self.task = job
                 job.progress.totalUnitCount = Int64(self.initialCount) + 1
                 job.progress.completedUnitCount = 0
-                job.expirationHandler = { [weak self] in
+                job.expirationHandler = { @Sendable [weak self] in
                     Task { @MainActor in
                         guard self?.request == token else { return }
                         expired()

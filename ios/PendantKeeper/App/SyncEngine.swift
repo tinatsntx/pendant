@@ -266,7 +266,7 @@ final class SyncEngine {
     /// starts; dropped when the owner leaves Keeper, since nothing they asked for in the foreground starts later.
     private var syncAfterExport = false
     private(set) var archiveReady = false
-    private var protectedDataAvailable: Bool
+    private(set) var protectedDataAvailable: Bool
     private var lockedCaptureReady = false
     private var waitForUnlock = false
     private(set) var archiveOpening = false { didSet { notifyKeepScreenAwakeIfNeeded() } }

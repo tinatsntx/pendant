@@ -14,7 +14,9 @@ final class RecentSpeechObserver {
     }
 
     static func access(engine: SyncEngine, available: Bool) -> Work.Access {
-        guard available, engine.archiveReady,
+        // Track the engine's observable lock even when UIKit's synchronous
+        // protected-data check (included in available) is false.
+        guard engine.protectedDataAvailable, available, engine.archiveReady,
               !engine.archiveOpening, !engine.exporting, !engine.diskFull, !engine.ioFaulted,
               engine.journalProblem == nil else { return .blocked }
         // A live batch sets recoveryNeeded until STOP is verified. It must
@@ -277,6 +279,9 @@ final class KeeperAutoTranscription {
         // All later input is a local file read. Neither recognition nor summaries
         // enter the archive or an NSFileCoordinator accessor.
         expiration?.finishedReadingArchive()
+        // A Bluetooth sync can start while an index scan is finishing.
+        // Recheck before queue work. The queue checks again at WAV export.
+        guard mayStartClip() else { return }
         let recordings = snapshot.recordings.map(Self.input)
         let byID = Dictionary(uniqueKeysWithValues: snapshot.recordings.map { ($0.id, $0) })
         let index = media.index

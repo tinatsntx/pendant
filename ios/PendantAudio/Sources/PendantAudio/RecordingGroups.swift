@@ -42,7 +42,7 @@ public struct RecordingDayCoverage: Sendable, Equatable {
             return "Keeper found audio in a format it can’t play or transcribe."
         }
         if audioFieldOnly > 0 {
-            return "The Pendant sent audio fields, but Keeper couldn’t extract playable sound."
+            return "Audio fields can include start and stop markers. Keeper found no playable sound."
         }
         return "Keeper found no playable audio in these pages. Check the recording light and try a short test recording."
     }

@@ -2095,8 +2095,10 @@ final class KeeperAutoTranscriptionTests: XCTestCase, @unchecked Sendable {
         defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
         h.engine.launch()
         var deliveries: [RecentSpeechObserver.Work.Access] = []
+        final class Availability { var unlocked = true }
+        let phone = Availability()
         let observer = RecentSpeechObserver(read: {
-            .init(access: RecentSpeechObserver.access(engine: h.engine, available: true), archive: 0, retry: 0)
+            .init(access: RecentSpeechObserver.access(engine: h.engine, available: phone.unlocked), archive: 0, retry: 0)
         }, changed: { deliveries.append($0) })
         defer { withExtendedLifetime(observer) {} }
         func waitForDelivery(_ count: Int) async throws {
@@ -2111,9 +2113,11 @@ final class KeeperAutoTranscriptionTests: XCTestCase, @unchecked Sendable {
         confirmStop(h)
         try await waitForDelivery(3)
         XCTAssertEqual(deliveries.last, .ready)
+        phone.unlocked = false
         h.engine.setProtectedDataAvailable(false)
         try await waitForDelivery(4)
         XCTAssertEqual(deliveries.last, .blocked)
+        phone.unlocked = true
         h.engine.setProtectedDataAvailable(true)
         try await waitForDelivery(5)
         XCTAssertEqual(deliveries, [.ready, .betweenClips, .ready, .blocked, .ready])

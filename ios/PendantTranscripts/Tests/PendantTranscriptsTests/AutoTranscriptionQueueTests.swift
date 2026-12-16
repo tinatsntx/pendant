@@ -64,6 +64,31 @@ private let wave: @Sendable (String) async throws -> URL = { _ in URL(fileURLWit
     #expect(try await store.autoTranscriptionStatus().queuedCount == 0)
 }
 
+@Test func syncStartingDuringTranscriptReadDoesNotExportOrSpendARetry() async throws {
+    actor Gate {
+        var checks = 0
+        func allowed() -> Bool { checks += 1; return checks == 1 }
+    }
+    let root = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let store = try TranscriptStore(directory: root)
+    let speech = QueueSpeech()
+    let queue = AutoTranscriptionQueue(store: store, transcriber: speech) { nil }
+    let gate = Gate()
+    let work = [recording("recent", 1)]
+    try await queue.run(work, deadline: .now + 30, recentSince: .distantPast,
+                        mayStartClip: { await gate.allowed() }) { _ in
+        Issue.record("Started an export while syncing")
+        throw CancellationError()
+    }
+    let paused = try await store.autoTranscriptionStatus()
+    #expect(paused.queuedCount == 1 && paused.recentInFlight == nil)
+    #expect(paused.recentInterruptions?["recent"] == nil && paused.attempts?["recent"] == nil)
+    #expect(await speech.calls.isEmpty)
+    try await queue.run(work, deadline: .now + 30, recentSince: .distantPast, exportWAV: wave)
+    #expect(await speech.calls == ["recent"])
+}
+
 @Test func anInterruptedRecentClipYieldsToOtherSpeechAcrossRelaunch() async throws {
     let root = try temporaryDirectory()
     defer { try? FileManager.default.removeItem(at: root) }

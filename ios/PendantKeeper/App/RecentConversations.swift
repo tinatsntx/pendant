@@ -1,5 +1,6 @@
 import Foundation
 import PendantAssistant
+import PendantAudio
 import PendantConversations
 import PendantModels
 import PendantTranscripts
