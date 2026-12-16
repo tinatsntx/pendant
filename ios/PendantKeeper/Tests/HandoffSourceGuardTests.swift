@@ -197,6 +197,8 @@ final class HandoffSourceGuardTests: XCTestCase {
         XCTAssertTrue(media.contains("onRefresh: media.update) { recording, index in"))
         XCTAssertTrue(media.contains("    func update(_ snapshot: RecordingIndex.Snapshot) {\n"
             + "        recordings = Dictionary(uniqueKeysWithValues: snapshot.recordings.map { ($0.id, $0) })\n"
+            + "        audioByDay = snapshot.audioByDay\n"
+            + "        latestRecordingStart = snapshot.recordings.first?.start\n"
             + "        hasIndexed = true\n    }\n"))
         XCTAssertEqual(occurrences(of: "recordings = ", in: media), 1)
         XCTAssertTrue(media.contains("    private var recordings: [String: Recording] = [:]\n"))
