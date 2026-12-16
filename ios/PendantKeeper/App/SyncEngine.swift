@@ -348,8 +348,16 @@ final class SyncEngine {
             !maintainingStorage && journalProblem == nil && libraryProblem == nil &&
             summary.pages > 64
     }
+    // An ordinary download can still opt out before the STOP reply chooses
+    // storage work. Do not interrupt a trial, reconciliation or reserved link.
+    private var canOptOutDuringDownload: Bool {
+        phase == .receiving && purpose == .sync && usesBacklogAutoFree &&
+            reserved == nil && activeFreeingJobs == 0 && !storagePending &&
+            !backlogAutomatic && protectedDataAvailable
+    }
     var canToggleAutoFreeAfterSync: Bool {
-        guard !isBusy, !maintainingStorage, !exporting, journalProblem == nil else { return false }
+        guard !maintainingStorage, !exporting, journalProblem == nil else { return false }
+        if isBusy { return canOptOutDuringDownload }
         if autoFreeAfterSync { return true }
         return pendant != nil && archiveReady && protectedDataAvailable && libraryProblem == nil && !recoveryNeeded && !storagePending
     }
@@ -1048,6 +1056,8 @@ final class SyncEngine {
             if library == nil && journalProblem == nil { launch() }
         }
         if !available {
+            // Capture eligibility before suspendFreeing() suppresses every locked attempt.
+            // A previous opt-out, even one whose save failed, must not re-arm the retry.
             if purpose == .sync && usesBacklogAutoFree && !suppressStorageWork { lockedDuringSync = true }
             if purpose == .freeBacklog, backlogAutomatic, !backlogUserCancelled, !suppressStorageWork,
                reserved?.failure == nil, radio.unfinishedMessages.isEmpty, let activeAutoFree {
@@ -1706,13 +1716,25 @@ final class SyncEngine {
     }
 
     func setAutoFreeAfterSync(_ enabled: Bool) {
-        if enabled && !canToggleAutoFreeAfterSync {
+        if enabled && (isBusy || !canToggleAutoFreeAfterSync) {
             storageFreeingNotice = "Wait for the archive to be ready and current work to finish, then turn on automatic freeing."
             return
         }
+        if !enabled && isBusy {
+            // A tap can arrive after the UI last checked the gate, including
+            // after STOP or the start of a supervised storage operation.
+            guard canToggleAutoFreeAfterSync else {
+                storageFreeingNotice = "Auto-free hasn’t changed. Try again after the current step finishes."
+                return
+            }
+            // Disabling the backlog path must not select the other storage
+            // path at STOP. Clear the lock hint too, so a failed preference
+            // write cannot schedule this batch for another try after unlock.
+            suppressStorageWork = true
+            lockedDuringSync = false
+        }
         do {
             try saveAutoFree(enabled, retry: nil)
-            if !enabled && backlogAutomatic { cancel() }
             storageFreeingNotice = enabled
                 ? "Auto-free is on. Keeper checks the saved copies on this iPhone and keeps at least the newest 64 pages on your Pendant."
                 : "Automatic storage freeing is off."
