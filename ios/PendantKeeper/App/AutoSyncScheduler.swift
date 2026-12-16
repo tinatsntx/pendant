@@ -124,6 +124,14 @@ final class AutoSyncScheduler {
         return download.finished
     }
 
+    /// Called at the download commit, before optional storage work and disconnect.
+    /// Either can outlast a scene change. Status-only checks never reach this point.
+    func downloadCommitted(_ outcome: SyncOutcome) {
+        guard services.isInBackground, let recorder = outcome.peripheral, outcome.received > 0,
+              outcome.hasVerifiedCoverage, outcome.isClean || outcome.confirmedRecordingGrowth == true else { return }
+        state.backgroundDownload = BackgroundDownload(recorder: recorder, finished: outcome.finished)
+    }
+
     private func updateReopenReminder() {
         guard state.reopenReminderEnabled == true else { return }
         let delay = reminderForeground ? nil : TimeInterval(Self.reopenReminderHours * 3600)
@@ -233,11 +241,6 @@ final class AutoSyncScheduler {
         var next = state
         next.lastCheck = now
         if automatic && !skipped { next.lastAutomatic = now }
-        // The open page can be the only page in the reported range. A
-        // successful check of an empty Pendant didn't transfer a recording.
-        if !skipped && snapshot.freePages < snapshot.totalPages && services.isInBackground {
-            next.backgroundDownload = BackgroundDownload(recorder: recorder, finished: now)
-        }
         if !skipped && !recordingGrew {
             next.lastVerified = now
             next.verifiedSnapshot = snapshot

@@ -3606,6 +3606,7 @@ final class SyncEngine {
         result.missingRanges = missingRanges
         do { try commit(result, covered: covered) }
         catch { end("The sync stopped cleanly but its record could not be saved (\(error))."); return }
+        automation?.downloadCommitted(result)
         verified = result.isClean
         completedWithGrowth = current.confirmedRecordingGrowth && result.hasVerifiedCoverage && !verified
         if let recorder = record.peripheral, let stop = current.stopWindow,

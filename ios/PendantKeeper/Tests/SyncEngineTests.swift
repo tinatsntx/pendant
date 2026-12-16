@@ -2618,7 +2618,15 @@ final class AutoSyncTests: XCTestCase, @unchecked Sendable {
         policy.succeeded(automatic: true, snapshot: try snapshot(free: 100, newest: 1),
                          recorder: device, now: now + 30, skipped: false)
         XCTAssertNil(policy.lastBackgroundSync(for: device))
-        policy.succeeded(automatic: false, snapshot: sample, recorder: device, now: now + 60, skipped: false)
+        var result = SyncOutcome(id: UUID(), peripheral: device, window: nil,
+                                 started: now, finished: now + 60, result: .complete)
+        policy.downloadCommitted(result)
+        result.received = 2
+        result.missing = 1
+        policy.downloadCommitted(result)
+        XCTAssertNil(policy.lastBackgroundSync(for: device))
+        result.missing = 0
+        policy.downloadCommitted(result)
         services.isInBackground = false
         policy.succeeded(automatic: true, snapshot: sample, recorder: device, now: now + 90, skipped: false)
         services.state = try JSONDecoder().decode(AutoSyncScheduler.State.self, from: JSONEncoder().encode(services.state))
@@ -12047,6 +12055,13 @@ final class DownloadsOnRecoveryTests: XCTestCase, @unchecked Sendable {
     }
 
     @MainActor
+    func testBackgroundDownloadTracksCommitBeforeChangingAppsDuringAutoFree() async throws {
+        for background in [true, false] {
+            try await runAutoFree(.unlocked, backgroundAtCommit: background)
+        }
+    }
+
+    @MainActor
     func testAutoFreeAfterLockedDownloadRechecksWithoutDownloadingAgain() async throws {
         try await runAutoFree(.locked)
         try await runAutoFree(.earlyUnlock)
@@ -12080,7 +12095,7 @@ final class DownloadsOnRecoveryTests: XCTestCase, @unchecked Sendable {
     }
 
     @MainActor
-    private func runAutoFree(_ scenario: AutoFreeCase) async throws {
+    private func runAutoFree(_ scenario: AutoFreeCase, backgroundAtCommit: Bool? = nil) async throws {
         var h = try Harness()
         let root = h.root
         defer { h.close(); try? FileManager.default.removeItem(at: root) }
@@ -12097,7 +12112,8 @@ final class DownloadsOnRecoveryTests: XCTestCase, @unchecked Sendable {
         // Verify persistence across relaunch.
         h.close()
         let automatic = scenario == .automatic || scenario == .optOutDuringDownload
-        h = try Harness(root: root, services: automatic ? AutomationSpy() : nil)
+        let services = AutomationSpy()
+        h = try Harness(root: root, services: automatic || backgroundAtCommit != nil ? services : nil)
         h.engine.setStorageForeground(true)
         XCTAssertTrue(h.engine.autoFreeAfterSync)
 
@@ -12188,7 +12204,15 @@ final class DownloadsOnRecoveryTests: XCTestCase, @unchecked Sendable {
             XCTAssertFalse(h.engine.autoFreeWaitingForUnlock)
             return
         }
+        let finished = h.clock.date
+        services.isInBackground = backgroundAtCommit ?? false
         h.radio.send(.payload(openNewestStatus(requestID: stopReq)))
+        if let backgroundAtCommit {
+            XCTAssertEqual(h.engine.phase, .freeing)
+            XCTAssertEqual(h.engine.automation?.lastBackgroundSync(for: device), backgroundAtCommit ? finished : nil)
+            services.isInBackground = !backgroundAtCommit
+            h.clock.date += 1
+        }
 
         if scenario == .optOutDuringDownload {
             XCTAssertEqual(h.engine.phase, .idle)
@@ -12304,6 +12328,9 @@ final class DownloadsOnRecoveryTests: XCTestCase, @unchecked Sendable {
         for _ in 0..<200 where h.engine.phase != .idle { await Task.yield() }
         XCTAssertEqual(h.engine.phase, .idle)
         XCTAssertEqual(simOldest, 1036)
+        if let backgroundAtCommit {
+            XCTAssertEqual(h.engine.automation?.lastBackgroundSync(for: device), backgroundAtCommit ? finished : nil)
+        }
         XCTAssertTrue(h.engine.storageFreeingNotice?.contains("Auto-freed 36 archived pages") == true,
                       h.engine.storageFreeingNotice ?? "")
         XCTAssertTrue(h.engine.storageFreeingNotice?.contains(scenario == .unlocked ? "64 pages remain" : "65 pages remain") == true,
