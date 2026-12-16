@@ -78,6 +78,8 @@ public struct AutoTranscriptionStatus: Codable, Equatable, Sendable {
     public internal(set) var queuedCount = 0
     public internal(set) var recentQueuedCount: Int?
     public internal(set) var lastTranscribedAt: Date?
+    /// May be days older than the time an automatic backlog save finished.
+    public internal(set) var lastTranscribedRecordingStart: Date?
     public internal(set) var lastRun: Date?
     public internal(set) var engineUnavailableReason: String?
     public internal(set) var lastFailure: String?
@@ -458,6 +460,7 @@ public actor AutoTranscriptionQueue {
                     if saved {
                         completedClips &+= 1
                         status.lastTranscribedAt = Date()
+                        status.lastTranscribedRecordingStart = recording.source.start
                         if !lastAttempt { adjustQueue(-1) }
                     } else if lastAttempt { adjustQueue(1) }
                 case .unavailable(let reason):

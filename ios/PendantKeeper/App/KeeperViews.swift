@@ -37,6 +37,11 @@ struct SyncTab: View {
                     if let pendant = engine.pendant {
                         LabeledContent(pendant.name, value: "…" + pendant.id.uuidString.suffix(6))
                         PendantStatusRows()
+                        if let reading = engine.recordingAtCheck {
+                            LabeledContent("Recording mode", value: reading.label)
+                            Text("Reported by the Pendant \(reading.observed.formatted(date: .abbreviated, time: .shortened)). Check Recordings for saved audio.")
+                                .font(.footnote).foregroundStyle(.secondary)
+                        }
                         if let auto = engine.automation {
                             LabeledContent("Storage used", value: AutoSyncScheduler.storageUsedLabel(
                                 fraction: auto.state.storageFraction, observed: auto.state.storageObserved))

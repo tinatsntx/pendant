@@ -129,6 +129,34 @@ final class StatusDiagnosisTests: XCTestCase {
         }
     }
 
+    func testRecordingModeIsAnExplicitReadingOnlyOnAcceptedStatus() {
+        let ok = storage + Wire.integer(8, 1)
+        func mode(_ value: UInt64) -> Data { Wire.bytes(7, Wire.integer(1, value)) }
+        for value: UInt64 in 0...2 {
+            XCTAssertEqual(TrialStorageSnapshot.recordingMode(reply(ok + mode(value)), requestID: 42)?.rawValue, value)
+        }
+        for extra in [Data(), Wire.bytes(7, Data()), Wire.bytes(7, Wire.integer(3, 1)),
+                      mode(3), mode(1) + mode(2), mode(1) + Wire.integer(6, 2)] {
+            XCTAssertNil(TrialStorageSnapshot.recordingMode(reply(ok + extra), requestID: 42))
+        }
+        XCTAssertNil(TrialStorageSnapshot.recordingMode(reply(ok + mode(1)), requestID: 41))
+    }
+
+    func testPacketlessDiagnosticNeedsKnownChunkShapesAndNeverInfersEncryption() {
+        func layout(_ chunks: [Data]) -> FlashPage.PacketlessLayout? {
+            let page = chunks.reduce(Wire.integer(1, 500)) { $0 + Wire.bytes(3, $1) }
+            return FlashPage(storageBuffer: Wire.integer(2, 3) + Wire.integer(5, 7) + Wire.bytes(6, page)).packetlessLayout
+        }
+        let log = Wire.bytes(10, Data((0...255).map(UInt8.init)))
+        let flag = Wire.bytes(2, Wire.integer(8, 1))
+        XCTAssertEqual(layout([log, Wire.integer(1, 1) + Wire.bytes(6, Data())]), .deviceData)
+        XCTAssertEqual(layout([log, flag]), .audioField)
+        XCTAssertEqual(layout([log, Wire.bytes(14, Data())]), .unknown)
+        XCTAssertEqual(layout([log + flag]), .unknown)
+        XCTAssertEqual(layout([]), .unknown)
+        XCTAssertNil(layout([Wire.bytes(2, Wire.bytes(13, Wire.bytes(2, Data(repeating: 77, count: 100))))]))
+    }
+
     func testCorrelatedDownloadsOnModeRequiresAnOtherwiseValidReply() {
         for mode: UInt64 in 1...3 {
             XCTAssertEqual(TrialStorageSnapshot.correlatedDownloadsOnMode(reply(storage + Wire.integer(6, mode)), requestID: 42), mode)

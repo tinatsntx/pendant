@@ -129,6 +129,12 @@ final class RecordingIndexTests: XCTestCase {
         let index = try RecordingIndex(archive: rig.archive, derivedRoot: rig.derivedRoot)
         let first = try index.refresh()
         XCTAssertEqual(first.issues.map(\.reason), [.unrecognizedData, .unrecognizedData, .encryptedPage])
+        let coverage = try XCTUnwrap(first.audioByDay["2025-06-15"])
+        XCTAssertEqual(coverage.total, 5)
+        XCTAssertEqual(coverage.audio, 2)
+        XCTAssertEqual(coverage.deviceData, 2)
+        XCTAssertEqual(coverage.encrypted, 1)
+        XCTAssertNil(coverage.missingAudioExplanation)
         XCTAssertEqual(first.recordings.map(\.firstIndex), [5, 1])
         XCTAssertTrue(first.recordings.allSatisfy { $0.pageCount == 1 && $0.issues == first.issues })
         XCTAssertEqual(RecordingIssue.groupedForDisplay(first.issues).map(\.indices), [2...3, 4...4])
@@ -138,11 +144,15 @@ final class RecordingIndexTests: XCTestCase {
         let url = try XCTUnwrap(checkpointFiles(index).first)
         var json = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
         var pages = try XCTUnwrap(json["pages"] as? [String: [String: Any]])
-        for key in pages.keys { pages[key]?.removeValue(forKey: "hasEncryptedAudioRecord") }
+        for key in pages.keys {
+            pages[key]?.removeValue(forKey: "hasEncryptedAudioRecord")
+            pages[key]?.removeValue(forKey: "packetlessLayout")
+        }
         json["pages"] = pages
         try JSONSerialization.data(withJSONObject: json).write(to: url, options: .atomic)
         let reopened = try RecordingIndex(archive: rig.archive, derivedRoot: rig.derivedRoot)
         XCTAssertEqual(try reopened.refresh().issues, first.issues)
+        XCTAssertEqual(try reopened.refresh().audioByDay, first.audioByDay)
         let updated = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
         let saved = try XCTUnwrap(updated["pages"] as? [String: [String: Any]])
         let markers = saved.values.compactMap { $0["hasEncryptedAudioRecord"] as? Bool }
@@ -157,7 +167,48 @@ final class RecordingIndexTests: XCTestCase {
         XCTAssertEqual(try rig.archive.offload(entry, now: Date(timeIntervalSince1970: 1_800_000_000)) { true }, .offloaded)
         let remote = try reopened.refresh()
         XCTAssertEqual(remote.issues.map(\.reason), [.unavailableAudio, .unrecognizedData, .encryptedPage])
+        XCTAssertEqual(remote.audioByDay["2025-06-15"]?.unavailable, 1)
         XCTAssertEqual(drive.requests, 0)
+    }
+
+    func testDeviceOnlyDayBecomesPlayableWhenAudioArrivesInSameSession() throws {
+        let rig = try SyntheticArchive()
+        defer { rig.close() }
+        // Exercise the multi-batch path and then its cached results. No
+        // recording boundaries or synthetic packets in the status pages.
+        let chunk = rig.message(6, rig.integer(1, 10))
+        for index: UInt32 in 1...513 {
+            let page = rig.integer(1, SyntheticArchive.timestamp + UInt64(index) * 60_000) + rig.message(3, chunk)
+            let raw = rig.integer(2, UInt64(rig.scope.session)) + rig.integer(5, UInt64(index)) + rig.message(6, page)
+            try rig.capture(index, bytes: raw)
+        }
+        let index = try RecordingIndex(archive: rig.archive, derivedRoot: rig.derivedRoot)
+        let empty = try index.refresh()
+        let day = try XCTUnwrap(empty.audioByDay["2025-06-15"])
+        XCTAssertTrue(empty.recordings.isEmpty)
+        XCTAssertEqual(day.deviceData, 513)
+        XCTAssertTrue(day.missingAudioExplanation?.contains("device data only") == true)
+        XCTAssertEqual(try index.refresh().audioByDay, empty.audioByDay)
+        try rig.capture(514, offset: 514 * 60_000)
+        let updated = try index.refresh()
+        XCTAssertEqual(updated.recordings.map(\.firstIndex), [514])
+        XCTAssertEqual(updated.audioByDay["2025-06-15"]?.total, 514)
+        XCTAssertNil(updated.audioByDay["2025-06-15"]?.missingAudioExplanation)
+    }
+
+    func testUnknownOrUnreadablePageCannotBeCalledDeviceOnly() {
+        var day = RecordingDayCoverage()
+        day.add(.skipped, layout: .deviceData)
+        day.add(.issue(.unrecognizedData), layout: .unknown)
+        XCTAssertEqual(day.unknown, 1)
+        XCTAssertFalse(day.missingAudioExplanation?.contains("device data only") == true)
+        day.add(.issue(.unreadablePage), layout: nil)
+        XCTAssertTrue(day.missingAudioExplanation?.contains("couldn’t check") == true)
+        day.add(.issue(.unsupportedPackets), layout: nil)
+        day.add(.skipped, layout: .audioField)
+        XCTAssertEqual(day.unsupported, 1)
+        XCTAssertEqual(day.audioFieldOnly, 1)
+        XCTAssertEqual(day.total, 5)
     }
 
     func testDisplayGroupsRespectScopeReasonGapsAndIndexLimits() throws {

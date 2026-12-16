@@ -448,11 +448,12 @@ private func message(_ field: UInt64, _ value: Data) -> Data { varint(field << 3
 
 /// By default the free-page count agrees with the bounds: one occupied slot per reported index.
 private func status(oldest: UInt32, newest: UInt32, request: UInt32?, mode: UInt64? = 0, hasAllFields: Bool? = true,
-                    free: UInt64? = nil, total: UInt64 = 100_000, session: UInt32 = 3) -> Data {
+                    free: UInt64? = nil, total: UInt64 = 100_000, session: UInt32 = 3, recordingMode: UInt64? = nil) -> Data {
     let free = free ?? total - (newest >= oldest ? UInt64(newest - oldest) + 1 : 0)
     let storage = scalar(1, UInt64(oldest)) + scalar(2, UInt64(newest)) + scalar(3, UInt64(session)) + scalar(4, free) + scalar(5, total)
     var content = message(5, storage)
     if let mode { content += scalar(6, mode) }
+    if let recordingMode { content += message(7, scalar(1, recordingMode)) }
     if let hasAllFields { content += scalar(8, hasAllFields ? 1 : 0) }
     return message(5, content) + (request.map { message(6, scalar(1, UInt64($0))) } ?? Data())
 }
@@ -1098,6 +1099,24 @@ final class SyncEngineTests: XCTestCase, @unchecked Sendable {
         confirmStop(h)
         XCTAssertEqual(h.engine.lastOutcome?.result, .incomplete)
         XCTAssertEqual(h.engine.lastOutcome?.missing, 10)
+    }
+
+    @MainActor
+    func testReportedRecordingModeDoesNotStartOrChangeCommands() async throws {
+        let h = try Harness()
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        h.engine.syncNow()
+        h.radio.send(.found(device, "Test Pendant"))
+        h.engine.choose(device)
+        h.radio.ready()
+        h.radio.send(.payload(status(oldest: 0, newest: 9, request: 42, recordingMode: 1)))
+        XCTAssertNil(h.engine.recordingAtCheck)
+        XCTAssertEqual(h.radio.commands, [.status])
+        h.radio.send(.payload(status(oldest: 0, newest: 9, request: 1, recordingMode: 2)))
+        XCTAssertEqual(h.engine.recordingAtCheck?.label, "Listening")
+        XCTAssertEqual(h.radio.commands, [.status, .startBatch])
+        let report = KeeperDiagnosticReport.build(engine: h.engine, audioCoverage: [:])
+        XCTAssertTrue(report.contains("Recording mode at check: Listening"))
     }
 
     @MainActor

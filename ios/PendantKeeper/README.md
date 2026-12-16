@@ -1,5 +1,11 @@
 # Pendant Keeper
 
+## When a sync finishes but Recent is empty
+
+Today groups conversations by the day of the speech. The automatic save time can refer to a much older recording. New saves show both dates. If a recent archive day has pages and zero playable audio pages, Today and Recordings explain what the recording index found before applying any length filter. A recording mode reported on the Sync screen is a snapshot at the last check. It does not establish that sound reached the archive.
+
+Diagnostics includes counts from the most recent recording scan beside the archive day totals. Compare the checked count to the page count before drawing conclusions. These are archive folder dates, which can fall back to the day of receipt. Device-only pages have known non-audio chunk tags. Audio fields can contain control flags without packets. Unknown layouts stay separate from marked encryption. No device settings, stored recordings or storage-freeing rules are changed by these checks.
+
 ## After a meeting
 
 For interactive ChatGPT help inside Keeper on a supported iPhone, connect your account in iPhone Settings using the [setup guide below](#set-up-automatic-meeting-drafts-on-iphone). Open a meeting, choose **Use ChatGPT in Writing Tools**, and confirm the editable copy. Select the text, then choose **Writing Tools → Compose** and ask it to follow the meeting prompt. This uses Apple's ChatGPT extension. Keeper never handles your login or submits a prompt for you. Copy the result before closing the temporary editor.

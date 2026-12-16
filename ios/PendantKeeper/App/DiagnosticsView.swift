@@ -141,7 +141,9 @@ struct DiagnosticsView: View {
             engine: engine,
             buildInfo: .current,
             device: device,
-            automationProblem: automation.problem
+            automationProblem: automation.problem,
+            audioCoverage: device.protectedDataAvailable
+                ? automation.media?.audioByDay.mapValues { $0.diagnosticCounts } ?? [:] : [:]
         )
     }
 

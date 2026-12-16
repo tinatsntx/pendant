@@ -211,6 +211,23 @@ final class SyncEngine {
     private var lastProgressPublish: Date?
     private(set) var candidates: [UUID: String] = [:]
     private(set) var pendant: RememberedPendant?
+    struct RecordingObservation {
+        let pendantID: UUID
+        let mode: TrialStorageSnapshot.RecordingMode
+        let observed: Date
+
+        var label: String {
+            switch mode {
+            case .notRecording: "Not recording"
+            case .listening: "Listening"
+            case .recording: "Recording"
+            }
+        }
+    }
+    private var observedRecording: RecordingObservation?
+    var recordingAtCheck: RecordingObservation? {
+        observedRecording?.pendantID == pendant?.id ? observedRecording : nil
+    }
     private(set) var recoveryNeeded = false
     private var recoveryFailure: String?
     private(set) var journalProblem: String?
@@ -2839,6 +2856,10 @@ final class SyncEngine {
         preflightRequest = nil
         cancelTimer()
         guard let target else { throw JournalError.wrongRecorder }
+        // Display only. Don't infer that audio was received from the mode.
+        observedRecording = TrialStorageSnapshot.recordingMode(data, requestID: request).map {
+            RecordingObservation(pendantID: target, mode: $0, observed: receivedAt)
+        }
         if case .awaitingOff(let stopped) = downloadsOnRecovery, stopped == request {
             // The STOP for downloads left on is confirmed by the same unchanged OFF check. Record it before the
             // ordinary preflight continues; a batch still needs its own journal entry first. Recovery exclusion stays

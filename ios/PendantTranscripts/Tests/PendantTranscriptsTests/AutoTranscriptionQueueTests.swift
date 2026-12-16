@@ -54,6 +54,7 @@ private let wave: @Sendable (String) async throws -> URL = { _ in URL(fileURLWit
     #expect(await speech.calls == ["inflight"])
     #expect(await gate.remaining == [1])
     #expect(paused.queuedCount == 1 && paused.recentInFlight == nil)
+    #expect(paused.lastTranscribedRecordingStart == work.first { $0.id == "inflight" }?.source.start)
     #expect(paused.recentInterruptions?["older"] == nil && paused.attempts?["older"] == nil)
     #expect(await queue.hasReadySpeech)
     try await queue.run(work + [recording("new", 3)], deadline: .now + 30, recentSince: .distantPast,
@@ -80,6 +81,7 @@ private let wave: @Sendable (String) async throws -> URL = { _ in URL(fileURLWit
     let interrupted = try await store.autoTranscriptionStatus()
     #expect(interrupted.recentInFlight == "long")
     #expect(interrupted.lastTranscribedAt == nil)
+    #expect(interrupted.lastTranscribedRecordingStart == nil)
     #expect(interrupted.recentQueuedCount == 2)
     let next = AutoTranscriptionQueue(store: store, transcriber: speech) { nil }
     try await next.run(audio + [recording("new", now - 20)], deadline: .now + 30, recentSince: cutoff, exportWAV: wave)
@@ -87,6 +89,7 @@ private let wave: @Sendable (String) async throws -> URL = { _ in URL(fileURLWit
     let done = try await store.autoTranscriptionStatus()
     #expect(done.recentInFlight == nil && done.cursor == nil && done.attempts?["long"] == nil)
     #expect(done.lastTranscribedAt != nil && done.queuedCount == 0 && done.recentQueuedCount == 0)
+    #expect(done.lastTranscribedRecordingStart == audio[1].source.start)
     #expect(await next.completedClips == 3)
     #expect(await !next.hasReadySpeech)
 }
