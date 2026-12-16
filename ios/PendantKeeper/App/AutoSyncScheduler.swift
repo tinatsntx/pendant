@@ -5,6 +5,7 @@ import PendantCore
 /// Only the iOS adapter knows about system task requests, preferences and local notifications.
 @MainActor
 protocol KeeperAutomationServices: AnyObject {
+    var isInBackground: Bool { get }
     func load() -> AutoSyncScheduler.State
     func save(_ state: AutoSyncScheduler.State)
     func requestNotifications()
@@ -19,7 +20,8 @@ protocol KeeperAutomationServices: AnyObject {
 @Observable
 final class AutoSyncScheduler {
     static let reopenReminderHours = 6
-    enum Trigger: CaseIterable { case launch, foreground, reconnect, refresh, interval, unlock }
+    static let appSwitchSpacing: TimeInterval = 120
+    enum Trigger: CaseIterable { case launch, foreground, reconnect, refresh, interval, unlock, appSwitch }
     enum Decision: Equatable { case start, wait, busy, recovery, diskFull }
     enum Alert: String, Codable { case storage75, storage90, recovery, diskFull, failures }
 
@@ -30,6 +32,7 @@ final class AutoSyncScheduler {
         var dailyEnabled = false
         var reopenReminderEnabled: Bool?
         var lastAutomatic: Date?
+        var backgroundDownload: BackgroundDownload?
         var lastCheck: Date?
         var lastVerified: Date?
         var verifiedRecorder: UUID?
@@ -45,6 +48,11 @@ final class AutoSyncScheduler {
         var alerts: Set<Alert> = []
         var audioDay: Date?
         var audioSeconds: Double = 0
+    }
+
+    struct BackgroundDownload: Codable {
+        let recorder: UUID
+        let finished: Date
     }
 
     private(set) var state: State {
@@ -95,6 +103,33 @@ final class AutoSyncScheduler {
         guard foreground != reminderForeground else { return }
         reminderForeground = foreground
         updateReopenReminder()
+    }
+
+    /// One opportunity as the owner leaves the app. Don't replay a fresh sync
+    /// on a quick switch or make a failed connection retry sooner.
+    func endForegroundVisit(at now: Date) -> Bool {
+        guard reminderForeground else { return false }
+        setReminderForeground(false)
+        guard state.enabled, state.qualified else { return false }
+        // Retry a previously rejected request. The iOS adapter leaves an
+        // already scheduled refresh in place, preserving its earliest date.
+        services.setRefreshEnabled(true)
+        if let last = state.lastCheck, now.timeIntervalSince(last) < Self.appSwitchSpacing { return false }
+        if state.lastUnreachable != nil, let due = nextExpected, due > now { return false }
+        return true
+    }
+
+    func lastBackgroundSync(for recorder: UUID?) -> Date? {
+        guard let download = state.backgroundDownload, download.recorder == recorder else { return nil }
+        return download.finished
+    }
+
+    /// Called at the download commit, before optional storage work and disconnect.
+    /// Either can outlast a scene change. Status-only checks never reach this point.
+    func downloadCommitted(_ outcome: SyncOutcome) {
+        guard services.isInBackground, let recorder = outcome.peripheral, outcome.received > 0,
+              outcome.hasVerifiedCoverage, outcome.isClean || outcome.confirmedRecordingGrowth == true else { return }
+        state.backgroundDownload = BackgroundDownload(recorder: recorder, finished: outcome.finished)
     }
 
     private func updateReopenReminder() {

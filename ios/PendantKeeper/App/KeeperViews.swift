@@ -191,6 +191,11 @@ struct SyncTab: View {
                             }
                             LabeledContent("Next check", value: engine.automaticExpectation)
                         }
+                        if let finished = auto.lastBackgroundSync(for: engine.pendant?.id) {
+                            LabeledContent("Last background sync", value: finished.formatted(date: .abbreviated, time: .shortened))
+                        } else if auto.state.enabled {
+                            LabeledContent("Last background sync", value: "None yet")
+                        }
                         Toggle("Auto-free Pendant space", isOn: Binding(
                             get: { engine.autoFreeAfterSync },
                             set: { next in
@@ -221,7 +226,7 @@ struct SyncTab: View {
                     } header: {
                         Text("Automatic sync")
                     } footer: {
-                        Text("Leave the Limitless app closed so Keeper can sync in the background. If you swipe Keeper closed, reopen it to resume background sync.")
+                        Text("Last background sync shows when a download finished while Keeper was offscreen. iOS decides when Keeper can run again. Leave the Limitless app closed. If you swipe Keeper closed, reopen it to resume background sync.")
                     }
                 }
             }
