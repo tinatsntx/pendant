@@ -1046,14 +1046,20 @@ final class SyncEngineTests: XCTestCase, @unchecked Sendable {
     func testLaunchStopsInterruptedBatchAutomatically() async throws {
         let first = try Harness()
         defer { try? FileManager.default.removeItem(at: first.root) }
+        try first.store.remember(.init(id: device, name: "Test Pendant"))
+        first.engine.reloadJournal()
+        first.engine.setAutoFreeAfterSync(true)
         startSync(first, oldest: 0, newest: 19)
         first.close()
         let h = try Harness(root: first.root)
         defer { h.close() }
         h.engine.launch()
+        XCTAssertTrue(h.engine.autoFreeAfterSync)
+        XCTAssertFalse(h.engine.canToggleAutoFreeAfterSync)
         XCTAssertEqual(h.radio.lookups, [device])
         h.radio.send(.found(device, "Test Pendant"))
         h.radio.ready()
+        XCTAssertFalse(h.engine.canToggleAutoFreeAfterSync)
         confirmStop(h)
         XCTAssertEqual(h.engine.phase, .idle)
         XCTAssertFalse(h.engine.recoveryNeeded)
@@ -4987,6 +4993,68 @@ private final class StorageSyncFixture {
 
 @MainActor
 final class StorageSyncIntegrationTests: XCTestCase, @unchecked Sendable {
+    func testManualOptOutWithCoordinatorSkipsReservationEvenOnPreferenceFailure() async throws {
+        for failWrite in [false, true] {
+            let policy = ThreadRecordingPolicy()
+            let f = try StorageSyncFixture(policy: policy)
+            let h = f.h
+            defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+            try await f.initialSync()
+            XCTAssertTrue(h.engine.canStartStorageTrial)
+            h.engine.setAutoFreeAfterSync(true)
+            h.engine.syncNow()
+            f.connect()
+            f.reply(oldest: 1)
+            XCTAssertTrue(h.engine.canToggleAutoFreeAfterSync)
+            policy.failing = failWrite
+            h.engine.setAutoFreeAfterSync(false)
+            policy.failing = false
+            XCTAssertEqual(h.engine.autoFreeAfterSync, failWrite)
+            if failWrite { XCTAssertTrue(h.engine.storageFreeingNotice?.contains("could not be saved") == true) }
+            f.deliverAndStop(oldest: 1)
+            // Immediate archive work. A reservation would leave us in .freeing.
+            XCTAssertEqual(h.engine.phase, .idle)
+            XCTAssertEqual(h.engine.lastOutcome?.result, .complete)
+            XCTAssertFalse(h.engine.autoFreeWaitingForUnlock)
+            XCTAssertTrue(f.writes.isEmpty)
+        }
+    }
+
+    func testStaleOptOutCannotInterfereWithTrialOrPendingReconciliation() async throws {
+        let f = try StorageSyncFixture()
+        let h = f.h
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        try await f.initialSync()
+        h.engine.setAutoFreeAfterSync(true)
+        func blocked() {
+            XCTAssertTrue(h.engine.isBusy)
+            XCTAssertFalse(h.engine.canToggleAutoFreeAfterSync)
+            h.engine.setAutoFreeAfterSync(false)
+            XCTAssertTrue(h.engine.autoFreeAfterSync)
+        }
+        h.engine.startStorageTrial()
+        f.connect()
+        f.reply(oldest: 1)
+        blocked()
+        f.deliverAndStop(oldest: 1)
+        let request = try await f.waitForGET(after: h.radio.commands.count)
+        blocked()
+        h.radio.send(.statusWritten(request))
+        f.reply(oldest: 1)
+        try await f.until("pending") { h.engine.storagePending }
+        blocked()
+        h.radio.drop()
+        try await f.until("job finished") { h.engine.canSync || h.engine.phase == .finding }
+        if h.engine.phase == .idle {
+            h.clock.date += 301
+            h.engine.wakeAutomatic(.foreground)
+        }
+        XCTAssertEqual(h.engine.phase, .finding)
+        blocked()
+        h.radio.drop()
+        try await f.until("check ended") { h.engine.phase == .idle }
+    }
+
     /// Round 4 finding 1: after a START write that throws, the STOP is only cleanup. The correlated OFF finishes no
     /// batch observation and opens no storage-freeing reservation, and nothing delivered while the attempt drains
     /// on the asynchronous archive queue is written: neither a late page nor a malformed fragment, not even as
@@ -11474,6 +11542,7 @@ final class DownloadsOnRecoveryTests: XCTestCase, @unchecked Sendable {
         h.engine.refreshSummary()
         XCTAssertEqual(h.engine.summary.pages, 400)
         XCTAssertTrue(h.engine.canFreeArchivedBacklog)
+        h.engine.setAutoFreeAfterSync(true)
 
         // Simulated Pendant: session 3, open-newest 1400, oldest 1000, total 500, free 100 (400 stored: 1000...1399).
         var simOldest: UInt32 = 1000
@@ -11515,6 +11584,9 @@ final class DownloadsOnRecoveryTests: XCTestCase, @unchecked Sendable {
 
         h.engine.freeArchivedPendantStorage()
         XCTAssertEqual(h.engine.phase, .finding)
+        XCTAssertFalse(h.engine.canToggleAutoFreeAfterSync)
+        h.engine.setAutoFreeAfterSync(false)
+        XCTAssertTrue(h.engine.autoFreeAfterSync)
         h.radio.send(.found(device, "Real Pendant"))
         h.radio.ready()
         XCTAssertEqual(h.engine.phase, .freeing)
@@ -11953,6 +12025,7 @@ final class DownloadsOnRecoveryTests: XCTestCase, @unchecked Sendable {
                 h.engine.setStorageForeground(false)
                 h.engine.setProtectedDataAvailable(false)
                 XCTAssertEqual(h.engine.phase, .receiving)
+                XCTAssertFalse(h.engine.canToggleAutoFreeAfterSync)
             }
             if i == 1080 && scenario == .earlyUnlock {
                 h.engine.setStorageForeground(true)
@@ -11964,6 +12037,11 @@ final class DownloadsOnRecoveryTests: XCTestCase, @unchecked Sendable {
         }
         // Sync finishes receiving 100 required pages and requests STOP.
         XCTAssertEqual(h.engine.phase, .stopping)
+        XCTAssertFalse(h.engine.canToggleAutoFreeAfterSync)
+        if scenario == .unlocked {
+            h.engine.setAutoFreeAfterSync(false)
+            XCTAssertTrue(h.engine.autoFreeAfterSync)
+        }
         h.radio.send(.wrote(.stopBatch))
         let stopReq = h.radio.lastRequest
         var commandsBeforeAutoFree = h.radio.commands.count
