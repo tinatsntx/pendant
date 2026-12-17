@@ -308,6 +308,9 @@ enum KeeperDiagnosticReport {
         if let state = engine.automation?.state {
             lines.append("Automatic sync: enabled=\(state.enabled) lastAutomatic=\(state.lastAutomatic.map(ts) ?? "none") lastCheck=\(state.lastCheck.map(ts) ?? "none") failures=\(state.failures) retryAt=\(state.retryAt.map(ts) ?? "none") next=\(engine.automaticExpectation)")
             lines.append("Last background sync: \(engine.automation?.lastBackgroundSync(for: engine.pendant?.id).map(ts) ?? "none")")
+            for event in state.backgroundEvents ?? [] {
+                lines.append("  \(ts(event.date)) [background] \(event.detail)")
+            }
         }
         if engine.archiveOpening && engine.library == nil {
             lines.append("Archive counts unavailable while opening the archive.")

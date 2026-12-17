@@ -21,6 +21,9 @@ protocol KeeperAutomationServices: AnyObject {
 final class AutoSyncScheduler {
     static let reopenReminderHours = 6
     static let appSwitchSpacing: TimeInterval = 120
+    /// A second opportunity for an overdue sync during an idle period.
+    /// This is a lower bound on eligibility, never a promised wake time.
+    static let catchUpSpacing: TimeInterval = 30 * 60
     enum Trigger: CaseIterable { case launch, foreground, reconnect, refresh, interval, unlock, appSwitch }
     enum Decision: Equatable { case start, wait, busy, recovery, diskFull }
     enum Alert: String, Codable { case storage75, storage90, recovery, diskFull, failures }
@@ -33,6 +36,8 @@ final class AutoSyncScheduler {
         var reopenReminderEnabled: Bool?
         var lastAutomatic: Date?
         var backgroundDownload: BackgroundDownload?
+        var lastCatchUpWake: Date?
+        var backgroundEvents: [BackgroundEvent]?
         var lastCheck: Date?
         var lastVerified: Date?
         var verifiedRecorder: UUID?
@@ -53,6 +58,31 @@ final class AutoSyncScheduler {
     struct BackgroundDownload: Codable {
         let recorder: UUID
         let finished: Date
+    }
+
+    struct BackgroundEvent: Codable {
+        let date: Date
+        let detail: String
+    }
+
+    /// Keep this deadline stable across cold launches. A delivery also spaces
+    /// the next request if no check was possible (e.g. a closed, locked archive).
+    func nextCatchUp(at now: Date) -> Date {
+        let anchor = [state.lastCheck, state.lastCatchUpWake].compactMap { $0 }.max()
+        let due = anchor.map { min($0, now).addingTimeInterval(Self.catchUpSpacing) } ?? now
+        return max(due, state.retryAt ?? now, now)
+    }
+
+    func noteBackground(_ detail: String, at date: Date) {
+        var events = state.backgroundEvents ?? []
+        // Repeated scheduling failures must not crowd out actual deliveries.
+        if detail.contains("submission failed") { events.removeAll { $0.detail == detail } }
+        events.append(BackgroundEvent(date: date, detail: detail))
+        state.backgroundEvents = Array(events.suffix(24))
+    }
+
+    func catchUpDelivered(at date: Date) {
+        state.lastCatchUpWake = date
     }
 
     private(set) var state: State {

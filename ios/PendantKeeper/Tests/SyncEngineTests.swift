@@ -2516,6 +2516,119 @@ final class AutoSyncTests: XCTestCase, @unchecked Sendable {
         XCTAssertNil(try JSONDecoder().decode(AutoSyncScheduler.State.self, from: legacy).lastUnreachable)
     }
 
+    func testIdleSyncCatchesUpWithOpenLockedArchiveAndDoesNotStealAnotherWake() async throws {
+        let services = AutomationSpy()
+        let h = try Harness(services: services)
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        let audio = refreshAudioPages()
+        h.engine.launch()
+        startSync(h, oldest: 1, newest: 1)
+        deliver(h, [1], override: audio)
+        confirmStop(h)
+        services.isInBackground = true
+        h.engine.setProtectedDataAvailable(false)
+        h.clock.date += 13 * 3600
+        h.background.remainingBackgroundTime = 30
+        let count = h.radio.lookups.count
+        let id = UUID(), other = UUID()
+        var results: [Bool] = []
+        h.engine.backgroundRefresh(id: id, idle: true) { results.append($0) }
+        XCTAssertEqual(h.radio.lookups.count, count + 1)
+        XCTAssertTrue(services.refreshEnabled)
+        h.engine.backgroundRefresh(id: other) { XCTAssertFalse($0) }
+        h.engine.expireRefresh(id: other)
+        XCTAssertTrue(results.isEmpty)
+        h.radio.restore(device, state: .connected)
+        h.radio.send(.payload(status(oldest: 1, newest: 4, request: h.radio.lastRequest)))
+        deliver(h, [1], override: audio)
+        XCTAssertTrue(results.isEmpty)
+        deliver(h, [2], override: audio)
+        XCTAssertEqual(results, [true])
+        XCTAssertNil(services.state.backgroundDownload)
+        h.engine.expireRefresh(id: id)
+        h.background.expiration?()
+        XCTAssertEqual(h.engine.phase, .receiving)
+        deliver(h, [3, 4], override: audio)
+        confirmStop(h)
+        XCTAssertEqual(results, [true])
+        XCTAssertEqual(services.state.backgroundDownload?.finished, h.clock.date)
+        XCTAssertEqual(h.engine.lastOutcome?.origin, .automatic)
+        XCTAssertEqual(h.engine.lastOutcome?.newPages, 3)
+        XCTAssertEqual(h.radio.lookups.count, count + 1)
+    }
+
+    func testIdleSyncWaitsForColdUnlockedArchiveAndExpiresOnlyItsOwnSearch() async throws {
+        let services = AutomationSpy()
+        let first = try Harness(services: services)
+        defer { try? FileManager.default.removeItem(at: first.root) }
+        startSync(first, oldest: 1, newest: 1)
+        deliver(first, [1])
+        confirmStop(first)
+        first.close()
+        let work = BufferedWork()
+        work.hold = true
+        let h = try Harness(root: first.root, work: work, services: services, cold: true)
+        defer { h.close() }
+        h.clock.date += 3600
+        services.isInBackground = true
+        var results: [Bool] = []
+        let owner = UUID()
+        h.engine.backgroundRefresh(id: owner, idle: true) { results.append($0) }
+        XCTAssertTrue(h.engine.archiveOpening)
+        XCTAssertTrue(h.radio.lookups.isEmpty)
+        XCTAssertTrue(results.isEmpty)
+        work.drain()
+        XCTAssertEqual(h.radio.lookups, [device])
+        h.engine.expireRefresh(id: UUID())
+        XCTAssertTrue(results.isEmpty)
+        h.engine.expireRefresh(id: owner)
+        h.engine.expireRefresh(id: owner)
+        XCTAssertEqual(results, [false])
+        XCTAssertNil(services.state.backgroundDownload)
+        XCTAssertTrue(services.state.backgroundEvents?.contains { $0.detail.contains("expired") } == true)
+    }
+
+    func testIdleSyncHonorsFreshChecksRetryOptOutAndShortGrantAcrossLaunches() async throws {
+        let services = AutomationSpy()
+        let h = try Harness(services: services)
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        h.engine.launch()
+        startSync(h, oldest: 1, newest: 1)
+        deliver(h, [1])
+        confirmStop(h)
+        services.isInBackground = true
+        let policy = try XCTUnwrap(h.engine.automation)
+        let count = h.radio.lookups.count
+        let start = h.clock.date
+        XCTAssertEqual(policy.nextCatchUp(at: start), start + 1800)
+        h.clock.date += 1799
+        var results: [Bool] = []
+        h.engine.backgroundRefresh(idle: true) { results.append($0) }
+        XCTAssertTrue(services.state.backgroundEvents?.last?.detail.contains("recent check") == true)
+        XCTAssertEqual(AutoSyncScheduler(services: services).nextCatchUp(at: start + 1800), start + 3599)
+        h.clock.date += 1800
+        policy.failed(now: h.clock.date)
+        h.engine.backgroundRefresh(idle: true) { results.append($0) }
+        XCTAssertEqual(services.state.failures, 1)
+        XCTAssertTrue(services.state.backgroundEvents?.last?.detail.contains("retry delay") == true)
+        h.clock.date += 1800
+        h.background.remainingBackgroundTime = 2
+        h.engine.backgroundRefresh(idle: true) { results.append($0) }
+        XCTAssertNil(h.background.expiration)
+        XCTAssertTrue(services.state.backgroundEvents?.contains { $0.detail.contains("Too little time") } == true)
+        h.engine.setAutomaticEnabled(false)
+        h.background.remainingBackgroundTime = 30
+        h.clock.date += 3600
+        h.engine.backgroundRefresh(idle: true) { results.append($0) }
+        XCTAssertFalse(services.refreshEnabled)
+        XCTAssertEqual(h.radio.lookups.count, count)
+        XCTAssertEqual(results, [true, true, true, true])
+        XCTAssertNil(services.state.backgroundDownload)
+        for _ in 0..<30 { policy.noteBackground("wake", at: h.clock.date) }
+        let data = try JSONEncoder().encode(services.state)
+        XCTAssertEqual(try JSONDecoder().decode(AutoSyncScheduler.State.self, from: data).backgroundEvents?.count, 24)
+    }
+
     func testAppSwitchUsesOneBudgetedCheckAndTimestampsOnlyCompletedDownload() async throws {
         let services = AutomationSpy()
         let h = try Harness(services: services)
@@ -2874,10 +2987,7 @@ final class AutoSyncTests: XCTestCase, @unchecked Sendable {
         }
     }
 
-    func testRefreshHandsOffOnlyAfterSustainedArchivedProgressAndFinishesOnce() async throws {
-        let services = AutomationSpy()
-        let h = try Harness(services: services)
-        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+    private func refreshAudioPages() -> [UInt32: Data] {
         var audio: [UInt32: Data] = [:]
         for index: UInt32 in 1...4 {
             let packet = Data([0xb8]) + Data(repeating: UInt8(index), count: 39)
@@ -2885,6 +2995,14 @@ final class AutoSyncTests: XCTestCase, @unchecked Sendable {
             audio[index] = scalar(2, 3) + scalar(4, UInt64(index)) + scalar(5, UInt64(index))
                 + message(6, scalar(1, 1_750_000_000_000) + frame)
         }
+        return audio
+    }
+
+    func testRefreshHandsOffOnlyAfterSustainedArchivedProgressAndFinishesOnce() async throws {
+        let services = AutomationSpy()
+        let h = try Harness(services: services)
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        let audio = refreshAudioPages()
         h.engine.launch()
         startSync(h, oldest: 1, newest: 2)
         deliver(h, [1, 2], override: audio)
@@ -3026,6 +3144,11 @@ final class AutoSyncTests: XCTestCase, @unchecked Sendable {
         XCTAssertTrue(radio.lookups.isEmpty)
         XCTAssertEqual(radio.standing, device)
         XCTAssertEqual(completions, [false])
+        services.isInBackground = true
+        h.clock.date += 3600
+        engine.backgroundRefresh(idle: true) { XCTAssertTrue($0) }
+        XCTAssertTrue(services.state.backgroundEvents?.last?.detail.contains("waiting for unlock") == true)
+        XCTAssertTrue(radio.lookups.isEmpty)
         engine.setProtectedDataAvailable(true)
         engine.wakeAutomatic(.foreground)
         XCTAssertEqual(radio.lookups, [device])
