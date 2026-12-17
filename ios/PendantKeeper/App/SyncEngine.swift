@@ -398,6 +398,7 @@ final class SyncEngine {
     /// verified check satisfies it, so one wake's expiry cannot erase another's.
     private var pendingWakes: Set<AutoSyncScheduler.Trigger> = []
     private var refreshCompletion: ((Bool) -> Void)?
+    private var refreshOwner: UUID?
     private let openArchive: (@Sendable (Bool) throws -> KeeperArchive)?
     /// Removes the owner permit without an open archive or a coordinator (Core's `revokePermit(in:)`), so the
     /// unverified-batch hold can fail closed on a cold launch. Without it, only an open archive can.
@@ -972,8 +973,15 @@ final class SyncEngine {
             recovery: recoveryNeeded || journalProblem != nil, diskFull: diskFull)
         switch decision {
         case .start:
-            guard let grant = backgroundGrant() else { pendingWakes = wakes; return }
+            guard let grant = backgroundGrant() else {
+                if wakes.contains(.refresh) { automation.noteBackground("Too little time to search safely", at: now()) }
+                pendingWakes = wakes
+                return
+            }
             // The search is dispatched below with this grant, so the wakes are spent on it.
+            if automation.services.isInBackground {
+                automation.noteBackground("Starting automatic sync (\(trigger))", at: now())
+            }
             pendingWakes = []
             attempt = .automatic
             automaticCleanupUsed = false
@@ -986,8 +994,49 @@ final class SyncEngine {
         }
     }
 
-    func backgroundRefresh(completion: @escaping (Bool) -> Void) {
-        guard refreshCompletion == nil else { completion(false); return }
+    /// Processing and app refresh can be delivered together. An idle wake
+    /// must never take ownership of another search, storage job or live stream.
+    func backgroundRefresh(id: UUID = UUID(), idle: Bool = false, completion: @escaping (Bool) -> Void) {
+        let time = now()
+        let source = idle ? "Idle processing" : "App refresh"
+        if idle {
+            guard let automation else { completion(false); return }
+            let due = automation.nextCatchUp(at: time)
+            automation.catchUpDelivered(at: time)
+            // Requeue even if this opportunity is too early or blocked.
+            automation.services.setRefreshEnabled(automation.state.enabled)
+            let skip: String?
+            if !automation.state.enabled || !automation.state.qualified { skip = "automatic sync off" }
+            else if !automation.services.isInBackground { skip = "app active" }
+            else if backoffPending { skip = "retry delay" }
+            else if time < due { skip = "recent check or wake" }
+            else if let lastCancellation, time.timeIntervalSince(lastCancellation) < AutoSyncScheduler.appSwitchSpacing {
+                skip = "recent stop"
+            } else if isBusy || refreshCompletion != nil { skip = "sync already running" }
+            else if recoveryNeeded || journalProblem != nil { skip = "waiting for recovery" }
+            else if diskFull { skip = "disk full" }
+            else if pendant == nil { skip = "no saved Pendant" }
+            else if storagePending || activeFreeingJobs > 0 || maintainingStorage || exporting ||
+                        (protectedDataAvailable && autoFreeWaitingForUnlock) { skip = "storage work pending" }
+            // A cold, unlocked launch can still be indexing. Join the same
+            // deferred refresh below instead of wasting this opportunity.
+            else if !automaticArchiveReady && !(protectedDataAvailable && (!launched || archiveOpening)) {
+                skip = protectedDataAvailable ? "archive not ready" : "waiting for unlock"
+            }
+            else { skip = nil }
+            if let skip {
+                automation.noteBackground("\(source) skipped: \(skip)", at: time)
+                completion(true)
+                return
+            }
+        }
+        guard refreshCompletion == nil else {
+            automation?.noteBackground("\(source) overlapped another wake", at: time)
+            completion(false)
+            return
+        }
+        automation?.noteBackground("\(source) delivered: \(automaticExpectation)", at: time)
+        refreshOwner = id
         refreshCompletion = completion
         launch()
         wakeAutomatic(.refresh)
@@ -995,8 +1044,11 @@ final class SyncEngine {
         if attempt != .automatic, !(purpose == .reconcile && isBusy), !deferred { completeRefresh(true) }
     }
 
-    func expireRefresh() {
+    func expireRefresh(id: UUID? = nil) {
+        guard id == nil || id == refreshOwner else { return }
         guard let completion = refreshCompletion else { return }
+        automation?.noteBackground("Sync wake expired before handoff", at: now())
+        refreshOwner = nil
         refreshCompletion = nil
         // Expiry withdraws only this refresh's own wake. A launch, unlock or return wake that was waiting,
         // such as for the archive to open, is independent of it and stays pending.
@@ -1007,7 +1059,12 @@ final class SyncEngine {
 
     private func completeRefresh(_ success: Bool) {
         let completion = refreshCompletion
+        refreshOwner = nil
         refreshCompletion = nil
+        if completion != nil {
+            let result = success ? (phase == .receiving ? "Bluetooth handoff" : "wake finished") : "wake failed"
+            automation?.noteBackground("Sync \(result)", at: now())
+        }
         completion?(success)
     }
 

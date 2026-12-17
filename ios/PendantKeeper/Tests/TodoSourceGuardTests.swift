@@ -65,10 +65,12 @@ final class TodoSourceGuardTests: XCTestCase {
         XCTAssertLessThan(offset(of: "do { try requestCharging(nil) }", in: charging), cards)
         let pull = section(automation, from: "private func pullTodos(", to: "\n    }\n")
         XCTAssertTrue(pull.contains("requestCharging: { try self.requestCharging(nil) })"))
-        // The fifth registration is the user-initiated catch-up job. Charging remains separate.
-        XCTAssertEqual(occurrences(of: "register(forTaskWithIdentifier:", in: automation), 5)
+        // User-initiated speech and idle Bluetooth catch-up are independent of the charging job.
+        XCTAssertEqual(occurrences(of: "register(forTaskWithIdentifier:", in: automation), 6)
+        XCTAssertEqual(occurrences(of: "register(forTaskWithIdentifier: idleSyncID", in: automation), 1)
         XCTAssertEqual(occurrences(of: "BGContinuedProcessingTaskRequest(identifier:", in: automation), 1)
-        XCTAssertEqual(occurrences(of: "BGProcessingTaskRequest(identifier:", in: automation), 3)
+        XCTAssertEqual(occurrences(of: "BGProcessingTaskRequest(identifier:", in: automation), 4)
+        XCTAssertEqual(occurrences(of: "BGProcessingTaskRequest(identifier: idleSyncID)", in: automation), 1)
         XCTAssertEqual(occurrences(of: "BGProcessingTaskRequest(identifier: processingID)", in: automation), 1)
         XCTAssertEqual(occurrences(of: "BGProcessingTaskRequest(identifier: self.recentID)", in: automation), 1)
         XCTAssertEqual(occurrences(of: "request.requiresExternalPower = true", in: automation), 2)

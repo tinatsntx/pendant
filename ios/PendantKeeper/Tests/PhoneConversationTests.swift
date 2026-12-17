@@ -100,6 +100,9 @@ final class PhoneConversationTests: XCTestCase {
             let plist = try PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any]
             let ids = try XCTUnwrap(plist?["BGTaskSchedulerPermittedIdentifiers"] as? [String])
             XCTAssertTrue(ids.contains("com.tinatsntx.pendantkeeper.recent"), file)
+            XCTAssertTrue(ids.contains("com.tinatsntx.pendantkeeper.idlesync"), file)
+            let modes = try XCTUnwrap(plist?["UIBackgroundModes"] as? [String])
+            XCTAssertTrue(modes.contains("processing") && modes.contains("bluetooth-central"), file)
             XCTAssertTrue(ids.contains("$(PRODUCT_BUNDLE_IDENTIFIER).speech.catchup"), file)
         }
     }

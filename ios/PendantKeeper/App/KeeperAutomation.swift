@@ -565,6 +565,15 @@ fileprivate final class TaskCompletion {
     private var task: BGTask?
     var isPending: Bool { task != nil }
     init(_ task: BGTask) { self.task = task }
+    func handleSyncExpiration(engine: SyncEngine, id: UUID) {
+        task?.expirationHandler = { @Sendable in
+            Task { @MainActor in
+                guard self.isPending else { return }
+                engine.expireRefresh(id: id)
+                self.finish(false)
+            }
+        }
+    }
     func finish(_ success: Bool) {
         guard let task else { return }
         self.task = nil
@@ -577,6 +586,9 @@ fileprivate final class TaskCompletion {
 final class IPhoneAutomation: KeeperAutomationServices {
     var isInBackground: Bool { UIApplication.shared.applicationState == .background }
     private let refreshID = "com.tinatsntx.pendantkeeper.sync"
+    private let idleSyncID = "com.tinatsntx.pendantkeeper.idlesync"
+    private weak var syncPolicy: AutoSyncScheduler?
+    private var idleSyncQueued = false
     private let processingID = "com.tinatsntx.pendantkeeper.transcribe"
     private let recentID = "com.tinatsntx.pendantkeeper.recent"
     private var recentQueued = false
@@ -606,6 +618,7 @@ final class IPhoneAutomation: KeeperAutomationServices {
 
     func register(engine: SyncEngine, automation: KeeperAutomation) {
         let scheduler = BGTaskScheduler.shared
+        syncPolicy = engine.automation
         if #available(iOS 26.0, *) {
             automation.catchUp.register(scheduler, started: {
                 automation.startCatchUpIfIdle(engine)
@@ -647,22 +660,26 @@ final class IPhoneAutomation: KeeperAutomationServices {
                 }
             }
         }
+        scheduler.register(forTaskWithIdentifier: idleSyncID, using: .main) { task in
+            MainActor.assumeIsolated {
+                guard let task = task as? BGProcessingTask else { task.setTaskCompleted(success: false); return }
+                self.idleSyncQueued = false
+                let completion = TaskCompletion(task)
+                let id = UUID()
+                completion.handleSyncExpiration(engine: engine, id: id)
+                engine.backgroundRefresh(id: id, idle: true) { completion.finish($0) }
+            }
+        }
         scheduler.register(forTaskWithIdentifier: refreshID, using: .main) { task in
             MainActor.assumeIsolated {
                 guard let task = task as? BGAppRefreshTask else { task.setTaskCompleted(success: false); return }
                 let completion = TaskCompletion(task)
                 let deadline = ContinuousClock.now.advanced(by: .seconds(22))
+                let id = UUID()
                 self.refreshQueued = false
                 self.setRefreshEnabled(engine.automation?.state.enabled == true)
-                task.expirationHandler = {
-                    // The scheduler uses the main queue for this task and its expiration.
-                    MainActor.assumeIsolated {
-                        guard completion.isPending else { return }
-                        engine.expireRefresh()
-                        completion.finish(false)
-                    }
-                }
-                engine.backgroundRefresh { success in
+                completion.handleSyncExpiration(engine: engine, id: id)
+                engine.backgroundRefresh(id: id) { success in
                     guard success else { completion.finish(false); return }
                     // Sync finalizes its phase after this callback returns.
                     Task { @MainActor in
@@ -721,14 +738,36 @@ final class IPhoneAutomation: KeeperAutomationServices {
     func setRefreshEnabled(_ enabled: Bool) {
         if !enabled {
             BGTaskScheduler.shared.cancel(taskRequestWithIdentifier: refreshID)
+            BGTaskScheduler.shared.cancel(taskRequestWithIdentifier: idleSyncID)
             refreshQueued = false
-        } else if !refreshQueued {
+            idleSyncQueued = false
+            return
+        }
+        if !refreshQueued {
             let request = BGAppRefreshTaskRequest(identifier: refreshID)
             request.earliestBeginDate = Date(timeIntervalSinceNow: 5 * 60)
             do {
                 try BGTaskScheduler.shared.submit(request)
                 refreshQueued = true
-            } catch { NSLog("Keeper background refresh unavailable: %@", error.localizedDescription) }
+            } catch {
+                syncPolicy?.noteBackground("App refresh submission failed (\((error as NSError).code))", at: Date())
+                NSLog("Keeper background refresh unavailable: %@", error.localizedDescription)
+            }
+        }
+        if !idleSyncQueued, let syncPolicy {
+            let request = BGProcessingTaskRequest(identifier: idleSyncID)
+            request.requiresExternalPower = false
+            request.requiresNetworkConnectivity = false
+            let now = Date()
+            let earliest = syncPolicy.nextCatchUp(at: now)
+            request.earliestBeginDate = earliest
+            do {
+                try BGTaskScheduler.shared.submit(request)
+                idleSyncQueued = true
+                syncPolicy.noteBackground("Idle sync requested, eligible in \(Int(earliest.timeIntervalSince(now)))s", at: now)
+            } catch {
+                syncPolicy.noteBackground("Idle sync submission failed (\((error as NSError).code))", at: now)
+            }
         }
     }
 
