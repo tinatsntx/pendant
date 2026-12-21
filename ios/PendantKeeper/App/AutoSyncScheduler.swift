@@ -36,6 +36,7 @@ final class AutoSyncScheduler {
         var reopenReminderEnabled: Bool?
         var lastAutomatic: Date?
         var backgroundDownload: BackgroundDownload?
+        var automaticAudioDownload: BackgroundDownload?
         var lastCatchUpWake: Date?
         var backgroundEvents: [BackgroundEvent]?
         var lastCheck: Date?
@@ -114,6 +115,7 @@ final class AutoSyncScheduler {
 
     func setEnabled(_ value: Bool) {
         guard state.qualified else { return }
+        if !value { state.automaticAudioDownload = nil }
         state.enabled = value
         services.setRefreshEnabled(value)
     }
@@ -171,6 +173,16 @@ final class AutoSyncScheduler {
     func setDailyEnabled(_ value: Bool, now: Date) {
         state.dailyEnabled = value
         updateSummary(now)
+    }
+
+    /// Opening the app or receiving a second wake just after an automatic download
+    /// used to start another replay before the first WAV could be prepared.
+    /// Leave the normal interval timer and explicit sync/reconnect paths intact.
+    func leaveTimeForSpeech(_ wakes: Set<Trigger>, recorder: UUID?, now: Date) -> Bool {
+        guard !wakes.isEmpty, wakes.isSubset(of: [.launch, .foreground, .unlock, .refresh]),
+              let saved = state.automaticAudioDownload, saved.recorder == recorder,
+              lastSuccessfulCheck == saved.finished else { return false }
+        return (0..<min(interval, Self.appSwitchSpacing)).contains(now.timeIntervalSince(saved.finished))
     }
 
     func decision(_ trigger: Trigger, now: Date, busy: Bool, ready: Bool,
@@ -267,9 +279,12 @@ final class AutoSyncScheduler {
             && old.freePages == snapshot.freePages && old.totalPages == snapshot.totalPages
     }
 
-    func succeeded(automatic: Bool, snapshot: TrialStorageSnapshot, recorder: UUID, now: Date, skipped: Bool, recordingGrew: Bool = false) {
+    func succeeded(automatic: Bool, snapshot: TrialStorageSnapshot, recorder: UUID, now: Date, skipped: Bool,
+                   recordingGrew: Bool = false, addedAudio: Bool = false) {
         var next = state
         next.lastCheck = now
+        next.automaticAudioDownload = automatic && !skipped && addedAudio
+            ? BackgroundDownload(recorder: recorder, finished: now) : nil
         if automatic && !skipped { next.lastAutomatic = now }
         if !skipped && !recordingGrew {
             next.lastVerified = now

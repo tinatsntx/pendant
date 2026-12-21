@@ -160,6 +160,54 @@ func twiceInterruptedSpeechLeavesShortPassesForOtherClips(changedInput: Bool) as
     }
 }
 
+@Test func chargingPrioritizesTheLastHourBeforeNotesWithoutSkippingTheBacklog() async throws {
+    let root = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let speech = QueueSpeech()
+    let store = try TranscriptStore(directory: root)
+    let queue = AutoTranscriptionQueue(store: store, transcriber: speech) { nil }
+    let cutoff = Date(timeIntervalSince1970: 10_000)
+    let old = [recording("one", 2), recording("two", 3)]
+    let recent = (1...13).map { recording("new-\($0)", 10_000 + Double($0)) }
+    let priority = (2...13).reversed().map { "new-\($0)" }
+    try await queue.run(recent + old, deadline: .now + 30, chargingPrioritySince: cutoff,
+                        beforeChargingBacklog: {
+        #expect(await speech.calls == priority)
+        let status = try await store.autoTranscriptionStatus()
+        #expect(status.cursor == nil && status.queuedCount == 3)
+    }, exportWAV: wave)
+    #expect(await speech.calls == priority + ["one", "two", "new-1"])
+    #expect(try await store.autoTranscriptionStatus().queuedCount == 0)
+}
+
+@Test func interruptedChargingPriorityReturnsToOrdinaryRotationOnRelaunch() async throws {
+    let root = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let speech = QueueSpeech()
+    let store = try TranscriptStore(directory: root)
+    let queue = AutoTranscriptionQueue(store: store, transcriber: speech) { nil }
+    let cutoff = Date(timeIntervalSince1970: 10_000)
+    let work = [recording("old", 10), recording("new", 10_001)]
+    await speech.delay("new")
+    let pass = Task {
+        try await queue.run(work, deadline: .now + 30, chargingPrioritySince: cutoff, exportWAV: wave)
+    }
+    for await _ in speech.started.stream { break }
+    pass.cancel()
+    _ = try? await pass.value
+    let after = try await store.autoTranscriptionStatus()
+    #expect(after.cursor == nil && after.attempts?["new"]?.count == 1)
+    #expect(after.repairBeforePriority == true)
+    let reopened = try TranscriptStore(directory: root)
+    let next = AutoTranscriptionQueue(store: reopened, transcriber: speech) { nil }
+    try await next.run(work + [recording("incoming", 10_002)], deadline: .now + 30,
+                       chargingPrioritySince: cutoff, beforeChargingBacklog: {
+        #expect(await speech.calls == ["new"])
+    }, exportWAV: wave)
+    #expect(await speech.calls == ["new", "incoming", "old", "new"])
+    #expect(try await reopened.autoTranscriptionStatus().repairBeforePriority == nil)
+}
+
 @Test func aLargeArchiveSeparatesNewAudioAndKeepsAnOlderBacklogReady() async throws {
     let root = try temporaryDirectory()
     defer { try? FileManager.default.removeItem(at: root) }

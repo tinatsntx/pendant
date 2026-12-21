@@ -68,6 +68,7 @@ struct RecentConversations: View {
     @State private var rows: [RecentConversation] = []
     @State private var written: RecentConversation?
     @State private var loaded: MeetingRead?
+    @State private var preview: MeetingRead?
     @State private var unavailable = false
     @State private var retry = 0
     @State private var dayChange = 0
@@ -133,7 +134,7 @@ struct RecentConversations: View {
         Section {
             if !key.active || unavailable {
                 Label("Unlock Keeper and check Private marks to see conversations.", systemImage: "lock")
-            } else if loaded != key {
+            } else if loaded != key && preview != key {
                 ProgressView("Reading recent conversations")
             } else if rows.isEmpty {
                 Text(earlierDay != nil ? "No conversations on this day." :
@@ -170,6 +171,7 @@ struct RecentConversations: View {
         }
         .onReceive(NotificationCenter.default.publisher(for: .NSCalendarDayChanged)) { _ in dayChange &+= 1 }
         .task(id: key) {
+            preview = nil
             if !key.active || loaded?.revision != key.revision {
                 rows = []
                 written = nil
@@ -192,6 +194,14 @@ struct RecentConversations: View {
                     let recent = Meetings.days(await store.timeZone)
                     for day in earlierDay.map({ [$0] }) ?? recent {
                         values += try await reader.recent(on: day)
+                        // First paint needn't wait for yesterday or the archive day list.
+                        // Only publish through the same active, unlocked privacy revision.
+                        guard !Task.isCancelled, read == key else { return }
+                        if loaded != key, preview != key, earlierDay == nil, !values.isEmpty {
+                            rows = values
+                            preview = key
+                            unavailable = false
+                        }
                     }
                     if earlierDay == nil {
                         let days = Set(try await store.daysWithSummaries()).union(try await store.daysNeedingSummary())
@@ -201,11 +211,13 @@ struct RecentConversations: View {
                     guard !Task.isCancelled, read == key else { return }
                     rows = values
                     loaded = key
+                    preview = nil
                     unavailable = false
                 } catch {
                     guard !Task.isCancelled else { return }
                     rows = []
                     written = nil
+                    preview = nil
                     unavailable = true
                 }
             }
@@ -300,15 +312,11 @@ struct RecentConversations: View {
                     } else if automation.catchUp.starting {
                         ProgressView("Starting background run…")
                     } else {
-                        Button("Catch up in background") { automation.catchUp.start(queued: queued) }
+                        Button("Start a longer run (optional)") { automation.catchUp.start(queued: queued) }
                             .disabled(automation.speechAccess(engine) == .blocked)
-                        Text(automation.catchUp.notice ?? "Use other apps while Keeper transcribes. Locking your iPhone or iOS limits can pause the run.")
+                        Text(automation.catchUp.notice ?? "Keeper transcribes automatically, newest clips first. For a large backlog, you can request extra time while using other apps. Locking your iPhone or iOS limits can pause it.")
                             .font(.footnote).foregroundStyle(.secondary)
                     }
-                }
-                if idle && !automation.recentRunning && speechIssue == nil &&
-                    !automation.catchUp.running && !automation.catchUp.starting {
-                    Button("Resume transcription") { automation.retryRecent() }
                 }
             }
             if skipUnder > 0 {

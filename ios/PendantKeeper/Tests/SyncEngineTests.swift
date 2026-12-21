@@ -2097,6 +2097,79 @@ final class SyncEngineTests: XCTestCase, @unchecked Sendable {
 
 @MainActor
 final class KeeperAutoTranscriptionTests: XCTestCase, @unchecked Sendable {
+    func testProcessingExtendsAutomaticSpeechWithoutAButtonOrDuplicateWriter() async {
+        for shortFirst in [true, false] {
+            let budget = RecentSpeechBudget()
+            var finishes: [Bool] = []
+            XCTAssertTrue(budget.adopt { finishes.append($0) })
+            XCTAssertFalse(budget.adopt { _ in XCTFail("Duplicate processing delivery") })
+            if shortFirst {
+                XCTAssertFalse(budget.expireShort())
+                XCTAssertTrue(finishes.isEmpty)
+                XCTAssertTrue(budget.expireProcessing())
+            } else {
+                XCTAssertFalse(budget.expireProcessing())
+                XCTAssertTrue(budget.expireShort())
+            }
+            budget.finish(true)
+            XCTAssertEqual(finishes, [false])
+            XCTAssertFalse(budget.expireProcessing())
+        }
+        let live = RecentSpeechBudget()
+        var saved: [Bool] = []
+        XCTAssertTrue(live.adopt { saved.append($0) })
+        XCTAssertFalse(live.expireShort())
+        live.finish(true)
+        XCTAssertFalse(live.expireProcessing())
+        XCTAssertFalse(live.adopt { _ in XCTFail() })
+        XCTAssertEqual(saved, [true])
+
+        let returning = RecentSpeechBudget()
+        XCTAssertTrue(returning.adopt { saved.append($0) })
+        XCTAssertFalse(returning.expireShort())
+        XCTAssertFalse(returning.rearmShort(), "Still covered by processing")
+        XCTAssertTrue(returning.expireProcessing())
+        XCTAssertTrue(returning.rearmShort(), "App is active again")
+        XCTAssertFalse(returning.rearmShort())
+        XCTAssertTrue(returning.expireShort(), "Next switch must stop an uncovered writer")
+        returning.finish(false)
+        XCTAssertFalse(returning.rearmShort())
+        XCTAssertEqual(saved, [true, false])
+    }
+
+    func testOverlappingSchedulingAndSpeechShareOnlyTheCurrentArchiveRead() async throws {
+        let scans = AutomaticSpeechRead<Int>()
+        let (gate, release) = AsyncStream<Void>.makeStream()
+        var reads = 0
+        let first = Task { @MainActor in
+            try await scans.read(generation: 1) {
+                reads += 1
+                for await _ in gate { break }
+                try Task.checkCancellation()
+                return 11
+            }
+        }
+        while reads == 0 { await Task.yield() }
+        var joining = false
+        let writer = Task { @MainActor in
+            joining = true
+            return try await scans.read(generation: 1) { reads += 1; return -1 }
+        }
+        while !joining { await Task.yield() }
+        first.cancel()
+        let changed = try await scans.read(generation: 2) { reads += 1; return 22 }
+        XCTAssertEqual(changed, 22)
+        release.finish()
+        let value = try await writer.value
+        XCTAssertEqual(value, 11)
+        do { _ = try await first.value; XCTFail("Cancelled scheduling used a result") }
+        catch is CancellationError {}
+        XCTAssertEqual(reads, 2)
+        let retry = try await scans.read(generation: 2) { reads += 1; return 33 }
+        XCTAssertEqual(retry, 33)
+        XCTAssertEqual(reads, 3)
+    }
+
     func testSpeechRearmsAfterSyncAndUnlockWithoutAView() async throws {
         let h = try Harness()
         defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
@@ -2264,6 +2337,74 @@ final class KeeperAutoTranscriptionTests: XCTestCase, @unchecked Sendable {
 
 @MainActor
 final class AutoSyncTests: XCTestCase, @unchecked Sendable {
+    func testAutomaticAudioGetsTimeToTranscribeWithoutDelayingReconnectOrManualSync() async throws {
+        let services = AutomationSpy()
+        let h = try Harness(services: services)
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        let audio = refreshAudioPages()
+        h.engine.launch()
+        startSync(h, oldest: 1, newest: 1)
+        deliver(h, [1], override: audio)
+        confirmStop(h)
+        h.engine.wakeAutomatic(.foreground)
+        h.radio.restore(device, state: .connected)
+        h.radio.send(.payload(status(oldest: 1, newest: 4, request: h.radio.lastRequest)))
+        deliver(h, [1, 2, 3, 4], override: audio)
+        confirmStop(h)
+        let saved = h.clock.date
+        let policy = AutoSyncScheduler(services: services)
+        let count = h.radio.lookups.count
+        XCTAssertTrue(policy.leaveTimeForSpeech([.launch, .foreground, .unlock], recorder: device, now: saved + 119))
+        XCTAssertFalse(policy.leaveTimeForSpeech([.foreground], recorder: UUID(), now: saved))
+        XCTAssertFalse(policy.leaveTimeForSpeech([.foreground], recorder: device, now: saved - 1))
+        XCTAssertFalse(policy.leaveTimeForSpeech([.unlock, .reconnect], recorder: device, now: saved))
+        XCTAssertFalse(policy.leaveTimeForSpeech([.foreground], recorder: device, now: saved + 120))
+        h.engine.returnToForeground(protectedDataAvailable: true)
+        var refresh: [Bool] = []
+        h.engine.backgroundRefresh { refresh.append($0) }
+        XCTAssertEqual(refresh, [true])
+        XCTAssertEqual(h.radio.lookups.count, count)
+        XCTAssertEqual(services.state.lastCheck, saved)
+        XCTAssertTrue(h.engine.linkReadsAllowed)
+        _ = h.engine.syncNow()
+        XCTAssertEqual(h.radio.lookups.count, count + 1)
+        policy.succeeded(automatic: true, snapshot: try snapshot(), recorder: device, now: saved, skipped: false)
+        XCTAssertFalse(policy.leaveTimeForSpeech([.foreground], recorder: device, now: saved))
+    }
+
+    func testSpeechWakeChecksOnlyOverdueSyncAndReleasesOnlyItsOwnSearch() async throws {
+        let services = AutomationSpy()
+        let h = try Harness(services: services)
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        h.engine.launch()
+        startSync(h, oldest: 1, newest: 1)
+        deliver(h, [1], override: refreshAudioPages())
+        confirmStop(h)
+        let count = h.radio.lookups.count
+        let policy = try XCTUnwrap(h.engine.automation)
+        services.isInBackground = true
+        h.engine.checkAfterSpeech(id: UUID()) { XCTAssertTrue($0) }
+        h.clock.date += policy.interval
+        services.isInBackground = false
+        h.engine.checkAfterSpeech(id: UUID()) { XCTAssertTrue($0) }
+        XCTAssertEqual(h.radio.lookups.count, count)
+        services.isInBackground = true
+        h.background.remainingBackgroundTime = 30
+        let id = UUID()
+        var results: [Bool] = []
+        h.engine.checkAfterSpeech(id: id) { results.append($0) }
+        h.engine.checkAfterSpeech(id: UUID()) { XCTAssertTrue($0) }
+        XCTAssertEqual(h.radio.lookups.count, count + 1)
+        h.engine.expireRefresh(id: UUID())
+        XCTAssertTrue(results.isEmpty)
+        h.engine.expireRefresh(id: id)
+        XCTAssertEqual(results, [false])
+        policy.setEnabled(false)
+        h.clock.date += 3600
+        h.engine.checkAfterSpeech(id: UUID()) { XCTAssertTrue($0) }
+        XCTAssertEqual(h.radio.lookups.count, count + 1)
+    }
+
     func testUnchangedAutomaticChecksSendOnlyStatusWithoutExtendingTheVerification() async throws {
         let services = AutomationSpy()
         let h = try Harness(services: services)
@@ -9030,6 +9171,15 @@ final class StorageSyncIntegrationTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(engine.automation?.state.lastCheck, f.h.clock.date)
         XCTAssertEqual(engine.automation?.state.failures, 0)
 
+        // A duplicate foreground wake leaves the newly archived audio time
+        // for speech. It must not credit the growth as verified or free it.
+        let lookups = f.h.radio.lookups.count
+        engine.wakeAutomatic(.foreground)
+        XCTAssertEqual(engine.phase, .idle)
+        XCTAssertEqual(f.h.radio.lookups.count, lookups)
+        XCTAssertEqual(engine.automation?.state.lastVerified, prior)
+        XCTAssertEqual(f.writes, [32])
+        f.h.clock.date += AutoSyncScheduler.appSwitchSpacing
         engine.wakeAutomatic(.foreground)
         f.connect()
         f.reply(oldest: 33, newest: 101)
