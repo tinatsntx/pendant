@@ -398,7 +398,7 @@ private struct Harness {
     init(root: URL? = nil, policy: any KeeperFilePolicy = TestFilePolicy(), work: any ArchiveWork = ImmediateWork(),
          services: AutomationSpy? = nil, diagnosticsWork: any ArchiveWork = ImmediateWork(),
          afterJournalWrite: ((SyncJournal) -> Void)? = nil, cold: Bool = false,
-         revokePermit: (@MainActor () throws -> Void)? = nil) throws {
+         revokePermit: (@MainActor () throws -> Void)? = nil, reusing existing: KeeperArchive? = nil) throws {
         let base = root ?? FileManager.default.temporaryDirectory.resolvingSymlinksInPath()
             .appending(path: "PendantKeeper-" + UUID().uuidString)
         self.root = base
@@ -412,7 +412,7 @@ private struct Harness {
                 try KeeperArchive(root: archiveRoot, protectedDataAvailable: available, policy: policy, now: { clock.date })
             }
         } else {
-            library = try KeeperArchive(root: archiveRoot, protectedDataAvailable: true, policy: policy, now: { clock.date })
+            library = try existing ?? KeeperArchive(root: archiveRoot, protectedDataAvailable: true, policy: policy, now: { clock.date })
             openArchive = nil
         }
         let journalStore = SyncJournalStore(directory: base.appending(path: "Support"), policy: policy, now: { clock.date })
@@ -12741,14 +12741,32 @@ final class DownloadsOnRecoveryTests: XCTestCase, @unchecked Sendable {
         try await runAutoFree(.optOutDuringDownload)
     }
 
+    @MainActor
+    func testAutoFreeVerifiesInterruptedFilesAndStatusCopiesAfterUnlock() async throws {
+        try await runAutoFree(.automatic, interrupted: .duplicates)
+        try await runAutoFree(.unlocked, interrupted: .duplicates)
+        try await runAutoFree(.locked, interrupted: .different)
+        try await runAutoFree(.relaunch, interrupted: .duplicates)
+    }
+
+    @MainActor
+    func testAutoFreeStatusWithoutPendingStillRequiresCurrentBatch() async throws {
+        try await runAutoFree(.relaunch, interrupted: .statusOnly)
+        try await runAutoFree(.manualFree, interrupted: .statusOnly)
+        try await runAutoFree(.legacyHint, interrupted: .statusOnly)
+    }
+
+    private enum InterruptedCopies { case duplicates, different, statusOnly }
+
     private enum AutoFreeCase {
-        case optOutDuringDownload
+        case optOutDuringDownload, manualFree, legacyHint
         case unlocked, locked, earlyUnlock, relaunch, automatic, disabled, changedRecorder, changedSession,
         writeInterrupted, lockedAgain, changedCapacity
     }
 
     @MainActor
-    private func runAutoFree(_ scenario: AutoFreeCase, backgroundAtCommit: Bool? = nil) async throws {
+    private func runAutoFree(_ scenario: AutoFreeCase, backgroundAtCommit: Bool? = nil,
+                             interrupted: InterruptedCopies? = nil) async throws {
         var h = try Harness()
         let root = h.root
         defer { h.close(); try? FileManager.default.removeItem(at: root) }
@@ -12773,8 +12791,29 @@ final class DownloadsOnRecoveryTests: XCTestCase, @unchecked Sendable {
         func makePage(_ index: UInt32, session: UInt32) -> Data {
             let frame = Data([0xb8]) + Data(repeating: UInt8(index % 200), count: 39)
             let audioChunk = scalar(1, 0) + message(2, message(4, frame) + scalar(11, 1))
-            let body = scalar(1, 1_700_000_000_000 + UInt64(index) * 1_000) + message(3, audioChunk)
+            let chunk = interrupted != nil && index == 1000 ? message(9, scalar(1, 1)) : audioChunk
+            let body = scalar(1, 1_700_000_000_000 + UInt64(index) * 1_000) + message(3, chunk)
             return scalar(2, UInt64(session)) + scalar(4, UInt64(index)) + scalar(5, UInt64(index)) + message(6, body)
+        }
+
+        var originals: [URL: Data] = [:]
+        if let interrupted, interrupted != .statusOnly {
+            let pending = h.archiveRoot.appending(path: "recovery/pending")
+            try FileManager.default.createDirectory(at: pending, withIntermediateDirectories: true)
+            for index in UInt32(1000)...1001 {
+                let file = pending.appending(path: "\(UUID().uuidString)-.pending-\(UUID().uuidString)")
+                var bytes = makePage(index, session: 50)
+                // Exercise a fresh replay for both pages, not just a first-time capture.
+                _ = try XCTUnwrap(h.engine.library).ingest(bytes, device: device)
+                if index == 1001 && interrupted == .different { bytes.removeLast() }
+                try bytes.write(to: file)
+                originals[file] = bytes
+            }
+            h.engine.refreshSummary()
+            XCTAssertEqual(h.engine.summary.recoveredPendingFiles, 2)
+        }
+        defer {
+            for (url, bytes) in originals { XCTAssertEqual(try? Data(contentsOf: url), bytes) }
         }
 
         // Real Pendant open-newest window: 1000...1099 stored, 1100 open, status session=52,
@@ -12859,7 +12898,12 @@ final class DownloadsOnRecoveryTests: XCTestCase, @unchecked Sendable {
         }
         let finished = h.clock.date
         services.isInBackground = backgroundAtCommit ?? false
-        h.radio.send(.payload(openNewestStatus(requestID: stopReq)))
+        let grew = interrupted == .duplicates && scenario == .automatic
+        if grew {
+            h.radio.send(.payload(notification([makePage(1100, session: 52), makePage(1101, session: 52)])))
+        }
+        h.radio.send(.payload(openNewestStatus(requestID: stopReq, newest: grew ? simNewest + 2 : simNewest)))
+        if grew { XCTAssertEqual(h.engine.lastOutcome?.confirmedRecordingGrowth, true) }
         if let backgroundAtCommit {
             XCTAssertEqual(h.engine.phase, .freeing)
             XCTAssertEqual(h.engine.automation?.lastBackgroundSync(for: device), backgroundAtCommit ? finished : nil)
@@ -12880,7 +12924,7 @@ final class DownloadsOnRecoveryTests: XCTestCase, @unchecked Sendable {
             XCTAssertFalse(h.engine.autoFreeWaitingForUnlock)
             return
         }
-        let freshNewest = scenario == .unlocked ? simNewest : simNewest + 1
+        let freshNewest = grew ? simNewest + 2 : (scenario == .unlocked ? simNewest : simNewest + 1)
         if scenario != .unlocked {
             XCTAssertTrue(acks.isEmpty)
             XCTAssertEqual(h.engine.lastOutcome?.result, .complete)
@@ -12888,14 +12932,30 @@ final class DownloadsOnRecoveryTests: XCTestCase, @unchecked Sendable {
             if scenario != .earlyUnlock {
                 XCTAssertEqual(h.engine.phase, .idle)
                 XCTAssertTrue(h.engine.autoFreeWaitingForUnlock)
-                if scenario == .disabled { h.engine.setAutoFreeAfterSync(false) }
+                if scenario == .disabled || scenario == .manualFree { h.engine.setAutoFreeAfterSync(false) }
                 if scenario == .changedRecorder {
                     try h.store.remember(.init(id: UUID(), name: "Other"))
                     h.engine.reloadJournal()
                 }
-                if scenario == .relaunch {
-                    h.close()
-                    h = try Harness(root: root)
+                if scenario == .relaunch || scenario == .legacyHint {
+                    if scenario == .legacyHint {
+                        // Reload just the engine with a legacy retry. Leave the matching in-memory
+                        // bytes in the open archive to isolate the completedBatch check.
+                        let library = try XCTUnwrap(h.engine.library)
+                        try library.setProtectedDataAvailable(true)
+                        let sync = try XCTUnwrap(h.engine.lastOutcome?.id)
+                        XCTAssertEqual(library.statusCopies(for: sync)?[1000], makePage(1000, session: 50))
+                        let file = h.store.directory.appending(path: "auto-free-setting.json")
+                        var setting = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: file)) as? [String: Any])
+                        var hint = try XCTUnwrap(setting["retry"] as? [String: Any])
+                        XCTAssertEqual(hint.removeValue(forKey: "completedBatch") as? Bool, true)
+                        setting["retry"] = hint
+                        try JSONSerialization.data(withJSONObject: setting).write(to: file)
+                        h = try Harness(root: root, reusing: library)
+                    } else {
+                        h.close()
+                        h = try Harness(root: root)
+                    }
                     h.radio.storageWriter = writer
                     XCTAssertTrue(h.engine.autoFreeWaitingForUnlock)
                     commandsBeforeAutoFree = 0
@@ -12905,6 +12965,10 @@ final class DownloadsOnRecoveryTests: XCTestCase, @unchecked Sendable {
                     h.engine.setProtectedDataAvailable(true)
                 }
                 XCTAssertFalse(h.engine.autoFreeWaitingForUnlock)
+                if scenario == .manualFree {
+                    XCTAssertTrue(h.engine.canFreeArchivedBacklog)
+                    h.engine.freeArchivedPendantStorage()
+                }
                 if scenario == .disabled || scenario == .changedRecorder {
                     XCTAssertEqual(h.engine.phase, .idle)
                     XCTAssertTrue(acks.isEmpty)
@@ -12946,6 +13010,22 @@ final class DownloadsOnRecoveryTests: XCTestCase, @unchecked Sendable {
         }
         h.radio.send(.payload(openNewestStatus(requestID: get1, newest: freshNewest)))
 
+        if interrupted == .statusOnly {
+            XCTAssertEqual(h.engine.summary.recoveredPendingFiles, 0)
+            for _ in 0..<200 where h.engine.phase != .idle { await Task.yield() }
+            XCTAssertEqual(h.engine.phase, .idle)
+            XCTAssertTrue(acks.isEmpty)
+            XCTAssertNotNil(h.engine.storageFreeingNotice)
+            return
+        }
+        if interrupted == .different || (interrupted != nil && scenario == .relaunch) {
+            for _ in 0..<200 where h.engine.phase != .idle { await Task.yield() }
+            XCTAssertEqual(h.engine.phase, .idle)
+            XCTAssertTrue(acks.isEmpty, "Unmatched bytes or a stale retry alone must never authorize a write")
+            XCTAssertTrue(h.engine.storageFreeingNotice?.contains("Auto-free paused") == true)
+            return
+        }
+
         // 100 pages stored (1000...1099) keeping 64 -> frees 36 pages (1000...1035): 32 probe + 4 remainder.
         for _ in 0..<200 where acks.count < 1 { await Task.yield() }
         XCTAssertEqual(acks, [1031])
@@ -12981,12 +13061,16 @@ final class DownloadsOnRecoveryTests: XCTestCase, @unchecked Sendable {
         for _ in 0..<200 where h.engine.phase != .idle { await Task.yield() }
         XCTAssertEqual(h.engine.phase, .idle)
         XCTAssertEqual(simOldest, 1036)
+        if interrupted == .duplicates {
+            XCTAssertEqual(h.engine.summary.recoveredPendingFiles, 2)
+            XCTAssertNil(h.engine.autoFreeEvidenceNotice)
+        }
         if let backgroundAtCommit {
             XCTAssertEqual(h.engine.automation?.lastBackgroundSync(for: device), backgroundAtCommit ? finished : nil)
         }
         XCTAssertTrue(h.engine.storageFreeingNotice?.contains("Auto-freed 36 archived pages") == true,
                       h.engine.storageFreeingNotice ?? "")
-        XCTAssertTrue(h.engine.storageFreeingNotice?.contains(scenario == .unlocked ? "64 pages remain" : "65 pages remain") == true,
+        XCTAssertTrue(h.engine.storageFreeingNotice?.contains("\(freshNewest - 1036) pages remain") == true,
                       h.engine.storageFreeingNotice ?? "")
         XCTAssertFalse(h.radio.commands.dropFirst(commandsBeforeAutoFree).contains(.startBatch))
         h.engine.setProtectedDataAvailable(true)
@@ -12998,6 +13082,20 @@ final class DownloadsOnRecoveryTests: XCTestCase, @unchecked Sendable {
 
     @MainActor
     func testAutoFreeAfterSyncSkipsFreeingWhenSyncHasConflict() async throws {
+        try await runConflict(.audio)
+    }
+
+    @MainActor
+    func testAutoFreeRejectsChangedOrAmbiguousStatusInWindow() async throws {
+        for conflict in [StatusConflict.preexisting, .changed, .reversed, .otherSession] {
+            try await runConflict(conflict)
+        }
+    }
+
+    private enum StatusConflict { case audio, preexisting, changed, reversed, otherSession }
+
+    @MainActor
+    private func runConflict(_ conflict: StatusConflict) async throws {
         let h = try Harness()
         defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
         h.engine.setStorageForeground(true)
@@ -13006,14 +13104,16 @@ final class DownloadsOnRecoveryTests: XCTestCase, @unchecked Sendable {
         h.engine.refreshSummary()
         h.engine.setAutoFreeAfterSync(true)
 
-        func makePage(_ index: UInt32, stamp: UInt64 = 1_700_000_000_000) -> Data {
+        func makePage(_ index: UInt32, stamp: UInt64 = 1_700_000_000_000, session: UInt64 = 50) -> Data {
             let frame = Data([0xb8]) + Data(repeating: UInt8(index % 200), count: 39)
             let audioChunk = scalar(1, 0) + message(2, message(4, frame) + scalar(11, 1))
-            let body = scalar(1, stamp + UInt64(index) * 1_000) + message(3, audioChunk)
-            return scalar(2, 50) + scalar(4, UInt64(index)) + scalar(5, UInt64(index)) + message(6, body)
+            let chunk = index == 1000 && conflict != .audio ? message(9, scalar(1, 1)) : audioChunk
+            let body = scalar(1, stamp + UInt64(index) * 1_000) + message(3, chunk)
+            return scalar(2, session) + scalar(4, UInt64(index)) + scalar(5, UInt64(index)) + message(6, body)
         }
-        // Pre-archive page 1000 with original bytes so delivering differing bytes triggers a conflict.
-        _ = try XCTUnwrap(h.engine.library).ingest(makePage(1000, stamp: 1_700_000_000_000), device: device)
+        if conflict == .audio || conflict == .preexisting {
+            _ = try XCTUnwrap(h.engine.library).ingest(makePage(1000), device: device)
+        }
 
         var acks: [UInt32] = []
         h.radio.storageWriter = { token in
@@ -13028,13 +13128,30 @@ final class DownloadsOnRecoveryTests: XCTestCase, @unchecked Sendable {
         h.radio.ready()
         h.radio.send(.payload(openNewestStatus(requestID: h.radio.lastRequest)))
         h.radio.send(.wrote(.startBatch))
-        for i in UInt32(1000)...1079 {
-            let bytes = (i == 1000) ? makePage(1000, stamp: 1_700_000_999_000) : makePage(i)
-            h.radio.send(.payload(notification([bytes])))
+        let original = makePage(1000)
+        let changed = makePage(1000, stamp: 1_700_000_999_000)
+        switch conflict {
+        case .audio, .preexisting: h.radio.send(.payload(notification([changed])))
+        case .changed: h.radio.send(.payload(notification([original, changed])))
+        case .reversed: h.radio.send(.payload(notification([changed, original])))
+        case .otherSession: h.radio.send(.payload(notification([original, makePage(1000, session: 51)])))
+        }
+        for i in UInt32(1001)...1079 {
+            h.radio.send(.payload(notification([makePage(i)])))
         }
         XCTAssertEqual(h.engine.phase, .stopping)
         h.radio.send(.wrote(.stopBatch))
-        h.radio.send(.payload(openNewestStatus(requestID: h.radio.lastRequest)))
+        let stop = h.radio.lastRequest
+        h.radio.send(.payload(openNewestStatus(requestID: stop)))
+        for _ in 0..<200 where h.engine.phase != .idle {
+            if h.radio.commands.last == .status, h.radio.lastRequest != stop {
+                let request = h.radio.lastRequest
+                h.radio.send(.statusWritten(request))
+                h.radio.send(.payload(openNewestStatus(requestID: request)))
+                break
+            }
+            await Task.yield()
+        }
         for _ in 0..<200 where h.engine.phase != .idle { await Task.yield() }
         XCTAssertEqual(h.engine.phase, .idle)
         XCTAssertTrue(acks.isEmpty, "auto-free must never ACK pages when a conflict occurred")

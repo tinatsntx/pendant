@@ -63,9 +63,11 @@ final class KeeperFreeing {
     }
 
     nonisolated static func prepareBacklogPlan(archive: Archive, device: String, epoch: String,
-                                               sessionLimit: UInt32, range: ClosedRange<UInt32>) throws -> KeeperBacklogPlan {
+                                               sessionLimit: UInt32, range: ClosedRange<UInt32>,
+                                               completedSyncStatusCopies: [UInt32: Data]? = nil) throws -> KeeperBacklogPlan {
         KeeperBacklogPlan(core: try archive.prepareBacklogFreeing(device: device, epoch: epoch,
-                                                                  sessionLimit: sessionLimit, range: range))
+                                                                  sessionLimit: sessionLimit, range: range,
+                                                                  completedSyncStatusCopies: completedSyncStatusCopies))
     }
 
     static func authorizeBacklogAck(archive: Archive, status: StorageFreeingStatus,
@@ -84,6 +86,7 @@ struct KeeperBacklogPlan: Sendable {
     fileprivate let core: Archive.BacklogFreeingPlan
     var eligibleUpTo: UInt32? { core.eligibleUpTo }
     var eligibleCount: Int { core.eligibleCount }
+    var verifiedPendingCount: Int { core.verifiedPendingCount }
 }
 
 /// The general packet allowlist stays closed to operation 7. This overload accepts

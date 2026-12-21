@@ -274,6 +274,50 @@ public struct FlashPage {
         }
     }
 
+    /// Strict, positive identification for a byte-matched backlog replay only. Keep playback
+    /// classification and packetlessLayout independent. Reject even an empty audio field.
+    /// pendant-cli@5e0eace94042096a74944861cc4d60060cd3aa8f proto/flash_page.proto:39-78,
+    /// shared.proto:64-111 and server.proto:268-275. Skip opaque/stub status definitions.
+    var isStrictDeviceStatus: Bool {
+        guard classification == .unverified, frames.isEmpty, !hasEncryptedAudioRecord,
+              let envelope = try? Wire.fields(raw), Self.hasKnownEnvelopeShape(envelope),
+              (try? Wire.scalar(envelope, 7, default: 0)) == 0,
+              let ingest = try? Wire.scalar(envelope, 1, default: 0), ingest == 0 || ingest == 2,
+              let body = flashPageBytes, let fields = try? Wire.fields(body),
+              let timestampMilliseconds, timestampMilliseconds > 0,
+              fields.filter({ $0.number == 2 }).count <= 1 else { return false }
+        var found = false
+        for field in fields {
+            if (field.number == 1 || field.number == 2) && field.type == 0 { continue }
+            guard field.number == 3, field.type == 2, let bytes = field.bytes,
+                  let chunk = try? Wire.fields(bytes),
+                  let offset = try? Wire.scalar(chunk, 1, default: 0),
+                  Int32(exactly: Int64(bitPattern: offset)) != nil else { return false }
+            let statuses = chunk.filter { $0.number != 1 }
+            guard statuses.count == 1, let status = statuses.first, status.type == 2,
+                  let schema = Self.statusSchemas[status.number], let payload = status.bytes,
+                  let members = try? Wire.fields(payload), !members.isEmpty,
+                  Set(members.map(\.number)).count == members.count,
+                  members.allSatisfy({ $0.number <= schema.count && schema[Int($0.number) - 1].accepts($0) })
+            else { return false }
+            found = true
+        }
+        return found
+    }
+
+    private static let statusSchemas: [UInt64: [TrialStorageSnapshot.StatusField]] = {
+        let u32 = TrialStorageSnapshot.StatusField.unsigned(UInt64(UInt32.max))
+        let bool = TrialStorageSnapshot.StatusField.unsigned(1)
+        return [
+            3: [.unsigned(4), bool, u32, u32, u32, .unsigned(UInt64.max), u32, .signed32],
+            4: [.unsigned(3), .signed32, .signed32, .string],
+            6: [.unsigned(2), .signed32, .signed32, .signed32, .signed32, .signed32, bool, bool, bool],
+            7: [bool],
+            9: [.unsigned(2), bool, u32],
+            12: [bool, bool]
+        ]
+    }()
+
     private static func hasKnownEnvelopeShape(_ fields: [Wire.Field]) -> Bool {
         Set(fields.map(\.number)).count == fields.count && fields.allSatisfy {
             (1...7).contains($0.number) && $0.type == ($0.number == 6 ? 2 : 0)
@@ -575,7 +619,7 @@ public struct TrialStorageSnapshot: Codable, Equatable {
         return mode
     }
 
-    private enum StatusField {
+    fileprivate enum StatusField: Sendable {
         case unsigned(UInt64), signed32, string
 
         func accepts(_ field: Wire.Field) -> Bool {

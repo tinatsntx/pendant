@@ -98,6 +98,9 @@ final class SyncEngine {
         let recorder: UUID
         let stop: SyncWindow
         var oldest: UInt32
+        // Set only at a fully validated batch STOP. A recent-status shortcut (or a legacy
+        // retry hint) must never grant the packetless exception.
+        var completedBatch: Bool?
 
         func limit(for outcome: SyncOutcome?) -> UInt32? {
             guard let outcome, outcome.id == sync, outcome.peripheral == recorder,
@@ -315,6 +318,8 @@ final class SyncEngine {
     private(set) var ownerWantsStorageFreeing = false
     private(set) var autoFreeAfterSync = false
     private(set) var storageFreeingNotice: String?
+    // Display only. Core always verifies the actual files at every write.
+    private var lastVerifiedPendingCount = 0
     private(set) var backlogFreeingProgress: BacklogFreeingProgress?
     private var backlogSessionFreed = 0
     private var backlogSessionTarget: Int?
@@ -652,10 +657,11 @@ final class SyncEngine {
     var autoFreeEvidenceNotice: String? {
         guard usesBacklogAutoFree, summary.hasEvidence else { return nil }
         let pending = summary.recoveredPendingFiles
-        let reason = pending > 0
-            ? "\(pending.formatted()) pending archive \(pending == 1 ? "file needs" : "files need") verification."
-            : "Some saved data still needs verification."
-        return "Auto-free paused. " + reason + " Sync can repeat pages still on your Pendant."
+        guard !summary.hasNonPendingEvidence else {
+            return "Auto-free paused. Some saved data still needs verification. Sync can repeat pages still on your Pendant."
+        }
+        guard pending != lastVerifiedPendingCount else { return nil }
+        return "\(pending.formatted()) pending archive \(pending == 1 ? "file needs" : "files need") verification. Keeper checks for identical saved copies before Auto-free."
     }
 
     /// Keep recovery visible until the recorder confirms the stop. A normal, in-progress
@@ -1920,7 +1926,7 @@ final class SyncEngine {
               journalProblem == nil, libraryProblem == nil, !recoveryNeeded, journal.active == nil,
               !storagePending, !reconciliationBlocked, makeFreeing == nil || freeingAvailable else { return false }
         let eligible = usesBacklogAutoFree && !storageTrialStarted && pendant?.id == retry.recorder &&
-            !ioFaulted && !diskFull && !summary.hasEvidence && retry.limit(for: journal.history.last) != nil
+            !ioFaulted && !diskFull && !summary.hasNonPendingEvidence && retry.limit(for: journal.history.last) != nil
         let grant = eligible ? backgroundGrant() : nil
         if eligible && grant == nil { return false }
         do { try saveAutoFree(autoFreeAfterSync, retry: nil) }
@@ -2154,7 +2160,8 @@ final class SyncEngine {
               archiveReady, protectedDataAvailable, !suppressStorageWork, !backlogUserCancelled,
               !sawUnresolvedFragment, !anomalyReported, batchProblem == nil, !reconciliationBlocked,
               !storagePending, !exporting, !recoveryNeeded, journalProblem == nil, libraryProblem == nil,
-              !ioFaulted, !diskFull, !summary.hasEvidence,
+              !ioFaulted, !diskFull, !summary.hasNonPendingEvidence,
+              backlogAutomatic || summary.recoveredPendingFiles == 0,
               !backlogAutomatic || (usesBacklogAutoFree && activeAutoFree != nil) else {
             throw CancellationError()
         }
@@ -2268,18 +2275,28 @@ final class SyncEngine {
                     }
                     maxUpTo = min(maxUpTo, limit)
                 }
+                self.lastVerifiedPendingCount = 0
                 self.message = "Checking archived pages on this iPhone…"
                 let device = target.uuidString
                 let sessionLimit = currentStatus.state.session
                 let scanRange = initialStored.lowerBound...maxUpTo
+                // The original window must be complete and clean. The only allowed growth
+                // is confirmed recording beyond it, excluded by retry.limit and the margin.
+                let observedSync = self.backlogAutomatic && self.activeAutoFree?.completedBatch == true
+                    ? self.activeAutoFree?.sync : nil
                 let plan: KeeperBacklogPlan = try await withCheckedThrowingContinuation { waiter in
                     self.work.submit({
                         try KeeperFreeing.prepareBacklogPlan(archive: library.archive, device: device,
                                                              epoch: KeeperArchive.epoch,
-                                                             sessionLimit: sessionLimit, range: scanRange)
+                                                             sessionLimit: sessionLimit, range: scanRange,
+                                                             completedSyncStatusCopies: observedSync.flatMap { library.statusCopies(for: $0) })
                     }) { waiter.resume(with: $0) }
                 }
                 try self.checkBacklogReservation(link)
+                self.lastVerifiedPendingCount = plan.verifiedPendingCount
+                if plan.verifiedPendingCount > 0 {
+                    self.recordBluetoothDiagnostic(detail: "Auto-free verified \(plan.verifiedPendingCount) interrupted writes against local copies")
+                }
 
                 guard let eligibleUpTo = plan.eligibleUpTo, plan.eligibleCount > 0 else {
                     let totalSlots = max(1, currentStatus.state.totalPages)
@@ -2450,11 +2467,17 @@ final class SyncEngine {
                         : "Could not free Pendant storage: The recorder did not complete the requested write or status check in time."
                     self.storageFreeingNotice = finalMessage
                 }
+            } catch StorageFreeingError.evidence where self.summary.recoveredPendingFiles > 0 {
+                self.lastVerifiedPendingCount = 0
+                finalMessage = "Auto-free paused. Keeper couldn’t verify all archive data. The interrupted files are still on this iPhone."
+                self.recordBluetoothDiagnostic(detail: finalMessage)
+                self.storageFreeingNotice = finalMessage
             } catch StorageFreeingError.unexpectedStatus where self.backlogSessionFreed == 0 {
                 finalMessage = "Could not confirm downloads are off on the Pendant. Tap Sync now once, then try again."
                 self.recordBluetoothDiagnostic(detail: "Backlog free refused initial status (unexpectedStatus)")
                 self.storageFreeingNotice = finalMessage
             } catch {
+                self.lastVerifiedPendingCount = 0
                 self.recordBluetoothDiagnostic(detail: "Backlog free error after \(self.backlogSessionFreed) pages: \(error)")
                 finalMessage = self.backlogSessionFreed > 0
                     ? "Freed \(self.backlogSessionFreed.formatted()) pages before stopping: \(error.localizedDescription). Tap Free space on Pendant again to finish."
@@ -3880,7 +3903,8 @@ final class SyncEngine {
            !current.invalidatedPage, !record.held, record.holdLocked != true,
            !downloadsOnStopUsed, !anomalyReported, !sawUnresolvedFragment,
            batchProblem == nil, let stop = current.stopWindow, let device = record.peripheral, device == target {
-            let candidate = AutoFreeRetry(sync: id, recorder: device, stop: stop, oldest: window.oldest)
+            let candidate = AutoFreeRetry(sync: id, recorder: device, stop: stop, oldest: window.oldest,
+                                          completedBatch: true)
             if candidate.limit(for: result) != nil {
                 retry = candidate
                 if lockedDuringSync {
