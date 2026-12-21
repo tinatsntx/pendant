@@ -1018,6 +1018,123 @@ final class PhoneStorageTests: XCTestCase, @unchecked Sendable {
         }
     }
 
+    func testOnlyStrictDeviceStatusCanQualifyAsPacketless() async throws {
+        let timestamp = Wire.integer(1, 1_700_000_000_000)
+        let recording = Wire.bytes(9, Wire.integer(1, 1))
+        let header = Wire.integer(2, 3) + Wire.integer(5, 1000)
+        func status(_ chunk: Data, extra: Data = Data(), prefix: Data = Data()) -> Bool {
+            FlashPage(storageBuffer: header + prefix + Wire.bytes(6, timestamp + Wire.bytes(3, chunk) + extra)).isStrictDeviceStatus
+        }
+        XCTAssertTrue(status(recording, extra: Wire.bytes(3, Wire.bytes(6, Wire.integer(5, 99)))))
+        XCTAssertTrue(status(Wire.integer(1, 250) + Wire.bytes(12, Wire.integer(2, 1))))
+        for chunk in [Data(), recording + recording, Wire.bytes(9, Data()), Wire.bytes(9, Data([8])),
+                      Wire.bytes(9, Wire.integer(1, 3)), Wire.bytes(9, Wire.integer(4, 1)),
+                      Wire.bytes(9, Wire.integer(1, 1) + Wire.integer(1, 1)),
+                      Wire.bytes(9, Wire.bytes(1, Data([1]))), Wire.bytes(10, Wire.integer(1, 1)),
+                      Wire.bytes(14, Wire.integer(1, 1)), Wire.integer(1, 1), recording + Wire.bytes(2, Data())] {
+            XCTAssertFalse(status(chunk))
+        }
+        for extra in [timestamp, Wire.integer(4, 1), Data([8]), Wire.bytes(3, Wire.bytes(2, Wire.integer(11, 1)))] {
+            XCTAssertFalse(status(recording, extra: extra))
+        }
+        for prefix in [Wire.integer(7, 1), Wire.integer(1, 1), Wire.integer(8, 1), Wire.integer(2, 3)] {
+            XCTAssertFalse(status(recording, prefix: prefix))
+        }
+    }
+
+    func testRecoveredPendingDuplicatesRequireFreshStatusCopyAndRecheckEachWrite() async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        let manager = FileManager.default
+        defer { try? manager.removeItem(at: root) }
+        let scope = try PageScope(device: "synthetic", session: 3, epoch: "keeper")
+        let page = Wire.integer(1, 1_700_000_000_000) + Wire.bytes(3, Wire.bytes(9, Wire.integer(1, 1)))
+        let raw = Wire.integer(2, 3) + Wire.integer(5, 1000) + Wire.bytes(6, page)
+        let seed = try Archive(root: root, backupRoot: nil)
+        let entry = try seed.captureEntry(storageBuffer: raw, scope: scope, index: 1000, day: "2026-01-01").entry
+        seed.close()
+        let primary = root.appending(path: entry.rawPath)
+        let route = root.appending(path: "ledger/locations/\(scope.directoryName)/1000.path")
+        let lookup = root.appending(path: "ledger/index/\(scope.directoryName)/1000.json")
+        let originals = try [primary, route, lookup].map { file -> Data in
+            let data = try Data(contentsOf: file)
+            try data.write(to: file.deletingLastPathComponent().appending(path: ".pending-" + UUID().uuidString))
+            return data
+        }
+        let archive = try Archive(root: root, backupRoot: nil)
+        defer { archive.close() }
+        let folder = root.appending(path: "recovery/pending")
+        let files = try manager.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)
+        XCTAssertEqual(files.count, 3)
+        func plan(_ copies: [UInt32: Data]?) throws -> Archive.BacklogFreeingPlan {
+            try archive.prepareBacklogFreeing(device: scope.device, epoch: scope.epoch, sessionLimit: 3,
+                                              range: 1000...1000, completedSyncStatusCopies: copies)
+        }
+        let storage = Wire.integer(1, 1000) + Wire.integer(2, 1100) + Wire.integer(3, 3)
+            + Wire.integer(4, 100) + Wire.integer(5, 200)
+        let reply = Wire.bytes(5, Wire.bytes(5, storage) + Wire.integer(6, 0)) + Wire.bytes(6, Wire.integer(1, 42))
+        var writes = 0
+        func submit(_ plan: Archive.BacklogFreeingPlan) throws {
+            let status = try StorageFreeingStatus(backlogPayload: reply, scope: scope, connection: UUID(), requestID: 42)
+            try archive.authorizeBacklogAck(status: status, plan: plan, through: 1000) { _ in writes += 1 }
+        }
+        XCTAssertThrowsError(try plan(nil))
+        XCTAssertThrowsError(try archive.prepareBacklogFreeing(device: scope.device, epoch: scope.epoch, sessionLimit: 2,
+                                                                range: 1000...1000, completedSyncStatusCopies: [1000: raw]))
+        XCTAssertThrowsError(try submit(plan([:])))
+        XCTAssertThrowsError(try submit(plan([1000: raw + Wire.integer(7, 0)])))
+        XCTAssertThrowsError(try archive.prepareBacklogFreeing(device: "other", epoch: "keeper", sessionLimit: 3,
+                                                                range: 1000...1000, completedSyncStatusCopies: [1000: raw]))
+        let verified = try plan([1000: raw])
+        XCTAssertEqual(verified.verifiedPendingCount, 3)
+        try submit(verified)
+        XCTAssertEqual(writes, 1)
+        XCTAssertEqual(Set(try files.map { try Data(contentsOf: $0) }), Set(originals))
+        let item = try XCTUnwrap(files.first)
+        let saved = try Data(contentsOf: item)
+        func expectEvidence(file: StaticString = #filePath, line: UInt = #line) {
+            XCTAssertThrowsError(try submit(verified), file: file, line: line) { error in
+                XCTAssertEqual(error as? StorageFreeingError, .evidence, file: file, line: line)
+            }
+        }
+        try manager.removeItem(at: item)
+        expectEvidence()
+        let different = raw + Wire.integer(7, 0)
+        XCTAssertTrue(FlashPage(storageBuffer: different).isStrictDeviceStatus)
+        let wrongRoute = Data(entry.rawPath.replacingOccurrences(of: "2026-01-01", with: "2026-01-02").utf8)
+        let noncanonical = try Data(contentsOf: lookup) + Data([10])
+        for data in [Data(), raw.dropLast(), different, raw + Data([1]), Data("raw/../../bad/1.page".utf8),
+                     wrongRoute, noncanonical, Data(repeating: 0, count: 4_194_305)] {
+            try data.write(to: item)
+            XCTAssertThrowsError(try plan([1000: raw]))
+            expectEvidence()
+            XCTAssertEqual(try Data(contentsOf: item), data)
+        }
+        try manager.removeItem(at: item)
+        try manager.linkItem(at: primary, to: item)
+        XCTAssertThrowsError(try plan([1000: raw]))
+        expectEvidence()
+        try manager.removeItem(at: item)
+        try manager.createSymbolicLink(at: item, withDestinationURL: primary)
+        XCTAssertThrowsError(try plan([1000: raw]))
+        XCTAssertThrowsError(try submit(verified)) { error in
+            XCTAssertEqual(error as? CoreError, .unsafePath)
+        }
+        try manager.removeItem(at: item)
+        try saved.write(to: item)
+        try submit(verified)
+        XCTAssertEqual(writes, 2)
+        let extra = folder.appending(path: "\(UUID().uuidString)-.pending-\(UUID().uuidString)")
+        try raw.write(to: extra)
+        expectEvidence()
+        try manager.removeItem(at: extra)
+        try raw.dropLast().write(to: primary)
+        XCTAssertThrowsError(try plan([1000: raw]))
+        XCTAssertThrowsError(try submit(verified)) { error in
+            XCTAssertEqual(error as? CoreError, .corruptLedger)
+        }
+        XCTAssertEqual(writes, 2)
+    }
+
     func testRecordingStatusWithoutAudioBlocksAutoFreeEvenWithVerifiedCopy() async throws {
         let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }

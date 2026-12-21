@@ -29,7 +29,8 @@ struct ArchiveSummary: Equatable {
     var recoveredPendingFiles = 0
     var hasOnlyReceipts = false
     var state = "Checking the recording archive…"
-    var hasEvidence: Bool { unverifiedFiles + conflictFiles + quarantinedFiles + recoveredPendingFiles > 0 }
+    var hasNonPendingEvidence: Bool { unverifiedFiles + conflictFiles + quarantinedFiles > 0 }
+    var hasEvidence: Bool { hasNonPendingEvidence || recoveredPendingFiles > 0 }
     var canExport: Bool { pages > 0 || hasEvidence || hasOnlyReceipts }
 }
 
@@ -518,9 +519,25 @@ public final class KeeperArchive: @unchecked Sendable {
 
     private func witnesses(for sync: UUID) -> URL { root.appending(path: "windows/" + sync.uuidString) }
 
+    // On the archive queue, retain only bounded packetless observations from this download.
+    // Never reconstruct them from disk, a saved outcome, or erased replay headers. Core checks
+    // the schema and compares the complete received envelope again at each destructive write.
+    private var observedSync: UUID?
+    private var observedCopies: [UInt32: Data] = [:]
+    private var observedBytes = 0
+
+    func statusCopies(for sync: UUID) -> [UInt32: Data]? {
+        observedSync == sync ? observedCopies : nil
+    }
+
     func ingest(_ bytes: Data, during record: SyncRecord) throws -> IngestResult {
         guard let device = record.peripheral, let window = record.window else { throw JournalError.wrongRecorder }
-        let (result, matchedSession) = try ingestWithSession(bytes, device: device)
+        if observedSync != record.id {
+            observedSync = record.id
+            observedCopies.removeAll()
+            observedBytes = 0
+        }
+        let (result, matchedSession) = try ingestWithSession(bytes, device: device, window: window)
         // Provenance for this sync's window (see `remaining(in:)`): the sync is marked at its first capture, and
         // every page that arrives unverified at a unique index inside the window gets an arrival witness.
         try markProvenance(of: record.id, device: device)
@@ -608,9 +625,9 @@ public final class KeeperArchive: @unchecked Sendable {
         try ingestWithSession(bytes, device: device).result
     }
 
-    private func ingestWithSession(_ bytes: Data, device: UUID) throws -> (result: IngestResult, matchedSession: UInt32?) {
+    private func ingestWithSession(_ bytes: Data, device: UUID, window: SyncWindow? = nil) throws -> (result: IngestResult, matchedSession: UInt32?) {
         do {
-            let outcome = try ingestPage(bytes, device: device)
+            let outcome = try ingestPage(bytes, device: device, window: window)
             if outcome.result.changesArchive { Self.archiveChanged() }
             return outcome
         } catch {
@@ -641,7 +658,7 @@ public final class KeeperArchive: @unchecked Sendable {
         return nil
     }
 
-    private func ingestPage(_ bytes: Data, device: UUID) throws -> (result: IngestResult, matchedSession: UInt32?) {
+    private func ingestPage(_ bytes: Data, device: UUID, window: SyncWindow?) throws -> (result: IngestResult, matchedSession: UInt32?) {
         guard indexed else { throw KeeperArchiveError.notIndexed }
         guard canCapture else { throw KeeperArchiveError.unavailable(String(describing: archive.state)) }
         guard let page = Self.validPage(bytes), let index = page.index, let session = page.session else {
@@ -653,6 +670,11 @@ public final class KeeperArchive: @unchecked Sendable {
             let unique = try? FlashPage.trialIndex(of: bytes)
             try preserve(bytes, index: unique ?? FlashPage.trialIndexCandidates(of: bytes).first ?? 0, conflict: false)
             return (.unverified(unique), nil)
+        }
+        if let window, window.contains(index), page.frames.isEmpty, page.classification == .unverified,
+           observedCopies[index] == nil, bytes.count <= 8 * 1024 * 1024 - observedBytes {
+            observedCopies[index] = bytes
+            observedBytes += bytes.count
         }
         let key = Key(device: device.uuidString, session: session, index: index)
         let hash = Self.hash(bytes)

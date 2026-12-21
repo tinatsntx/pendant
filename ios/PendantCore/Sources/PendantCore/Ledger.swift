@@ -130,8 +130,26 @@ final class Ledger {
     }
 
     private func readEntry(at location: Location, scopeDirectory: String, index: UInt32) throws -> LedgerEntry {
+        let entry = try record(at: location)
+        guard entry.scope.directoryName == scopeDirectory, entry.index == index else { throw CoreError.corruptLedger }
+        return entry
+    }
+
+    /// Accept only the exact canonical pointer that is currently published for this record.
+    func duplicateLookup(_ bytes: Data) throws -> LedgerEntry {
+        let location = try decoder.decode(Location.self, from: bytes)
+        guard try encoder.encode(location) == bytes else { throw CoreError.corruptLedger }
+        let entry = try record(at: location)
+        guard try files.read(lookup(entry.scope.directoryName, entry.index)) == bytes else {
+            throw CoreError.corruptLedger
+        }
+        return entry
+    }
+
+    private func record(at location: Location) throws -> LedgerEntry {
         let name = location.segment
         guard name == "ledger.jsonl" || (name.hasSuffix(".jsonl") && UUID(uuidString: String(name.dropLast(6))) != nil),
+              location.offset <= UInt64(Int64.max) - UInt64(Self.maximumRecordSize),
               (1...Self.maximumRecordSize).contains(location.length) else { throw CoreError.corruptLedger }
         let log = directory.appendingPathComponent(name)
         try LocalFiles.checkPath(log)
@@ -140,9 +158,7 @@ final class Ledger {
         try reader.seek(toOffset: location.offset)
         guard let bytes = try reader.read(upToCount: location.length), bytes.count == location.length,
               SHA256.hex(bytes) == location.digest else { throw CoreError.corruptLedger }
-        let entry = try decode(bytes)
-        guard entry.scope.directoryName == scopeDirectory, entry.index == index else { throw CoreError.corruptLedger }
-        return entry
+        return try decode(bytes)
     }
 
     private func decode(_ bytes: Data) throws -> LedgerEntry {
