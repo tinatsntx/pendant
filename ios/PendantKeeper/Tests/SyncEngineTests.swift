@@ -2337,6 +2337,386 @@ final class KeeperAutoTranscriptionTests: XCTestCase, @unchecked Sendable {
 
 @MainActor
 final class AutoSyncTests: XCTestCase, @unchecked Sendable {
+    /// A previously qualified recorder goes out of range during a real automatic batch.
+    private func streaming(_ h: Harness) {
+        h.engine.launch()
+        startSync(h, oldest: 1, newest: 1)
+        deliver(h, [1])
+        confirmStop(h)
+        h.engine.wakeAutomatic(.foreground)
+        h.radio.restore(device, state: .connected)
+        h.radio.send(.payload(status(oldest: 1, newest: 6, request: h.radio.lastRequest)))
+        deliver(h, [1, 2])
+        XCTAssertEqual(h.engine.phase, .receiving)
+        XCTAssertEqual(h.engine.journal.active?.startConfirmed, true)
+        XCTAssertEqual(h.engine.journal.active?.held, false)
+    }
+
+    func testWalkAwayDuringAutomaticSyncReturnsThroughFreshOffAndPreflight() async throws {
+        let services = AutomationSpy()
+        let h = try Harness(services: services)
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        streaming(h)
+        let batch = try XCTUnwrap(h.engine.journal.active?.id)
+        let stale = h.radio.event
+        h.radio.drop(detail: "CBError 6: The connection timed out.")
+        XCTAssertEqual(h.engine.phase, .finding)
+        h.radio.send(.found(device, "Original"))
+        h.radio.send(.unreachable("Lost range"))
+        XCTAssertTrue(h.engine.recoveryNeeded)
+        XCTAssertEqual(h.engine.phase, .idle)
+        XCTAssertEqual(h.radio.standing, device)
+        XCTAssertNil(services.state.lastAutomatic)
+        let count = h.radio.commands.count
+        h.radio.onConnection?(UUID(), .returned)
+        h.radio.onConnection?(device, .adopted)
+        XCTAssertEqual(h.engine.phase, .idle)
+        h.clock.date += 5
+        let returned = try XCTUnwrap(h.radio.onConnection)
+        returned(device, .connected)
+        guard h.engine.phase == .finding else { return XCTFail("The original came back but recovery never started") }
+        XCTAssertEqual(h.radio.searches.last, .saved(device))
+        XCTAssertEqual(h.radio.freshLookups.last, true)
+        h.radio.send(.found(UUID(), "Other"))
+        XCTAssertEqual(h.engine.phase, .finding)
+        h.radio.restore(device, state: .disconnected)
+        h.radio.ready()
+        h.radio.send(.wrote(.stopBatch))
+        let off = h.radio.lastRequest
+        stale?(.payload(offStatus(request: off)))
+        h.radio.send(.payload(offStatus(request: off - 1)))
+        h.radio.send(.payload(offStatus(request: off, mode: 1)))
+        XCTAssertEqual(h.engine.journal.active?.id, batch)
+        XCTAssertTrue(h.engine.recoveryNeeded)
+        XCTAssertEqual(Array(h.radio.commands.dropFirst(count)), [.stopBatch, .status])
+        h.radio.send(.payload(offStatus(request: off)))
+        XCTAssertEqual(h.engine.lastOutcome?.result, .interrupted)
+        XCTAssertNil(services.state.lastAutomatic)
+        XCTAssertFalse(h.engine.recoveryNeeded)
+        guard h.engine.phase == .finding else { return XCTFail("Awaiting a new search for normal sync") }
+        h.radio.restore(device, state: .connected)
+        XCTAssertEqual(h.radio.commands.last, .status)
+        h.radio.send(.payload(status(oldest: 1, newest: 7, request: h.radio.lastRequest)))
+        XCTAssertEqual(h.engine.phase, .receiving)
+        XCTAssertEqual(h.engine.journal.active?.origin, .automatic)
+        XCTAssertNotEqual(h.engine.journal.active?.id, batch)
+        deliver(h, [1, 2, 3, 4, 5, 6, 7])
+        confirmStop(h)
+        XCTAssertEqual(h.engine.summary.pages, 7)
+        XCTAssertEqual(services.state.lastAutomatic, h.clock.date)
+        returned(device, .returned)
+        XCTAssertEqual(h.engine.phase, .idle, "An old standby callback must not interrupt the new one")
+    }
+
+    func testBluetoothUnavailableAfterPartialMessageResumesAutomaticallyWithStorageStillLocked() async throws {
+        let services = AutomationSpy()
+        let h = try Harness(services: services)
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        streaming(h)
+        // Simulate a configured but unavailable coordinator. The lock must
+        // stay in the journal even after fresh STOP confirmation.
+        h.engine.makeFreeing = { _, _ in throw StorageFreeingError.unavailable }
+        XCTAssertTrue(h.engine.todayTransferStatus?.contains("already saved") == true)
+        h.radio.notify(scalar(1, 45) + scalar(2, 0) + scalar(3, 2) + message(4, Data([1, 2, 3])))
+        XCTAssertFalse(h.radio.unfinishedMessages.isEmpty)
+        h.radio.unavailable = KeeperRadioPower.off
+        h.radio.drop()
+        XCTAssertEqual(h.engine.phase, .idle)
+        XCTAssertTrue(h.engine.recoveryNeeded)
+        XCTAssertTrue(h.engine.todayTransferStatus?.contains("retry automatically") == true)
+        XCTAssertTrue(h.engine.journal.storageLockPending != nil)
+        XCTAssertEqual(services.state.failures, 0)
+        let requests = h.radio.searches.count
+        h.engine.wakeAutomatic(.foreground)
+        XCTAssertEqual(h.radio.searches.count, requests)
+        h.radio.unavailable = nil
+        h.radio.onConnection?(device, .returned)
+        XCTAssertEqual(h.radio.standing, nil)
+        XCTAssertEqual(h.radio.searches.count, requests + 1)
+        h.radio.restore(device, state: .disconnected)
+        h.radio.ready()
+        confirmStop(h)
+        XCTAssertEqual(h.engine.phase, .finding)
+        XCTAssertTrue(h.engine.journal.storageLockPending != nil)
+        XCTAssertTrue(services.state.enabled)
+    }
+
+    func testPendingFilesExplainRepeatedCopiesWithoutChangingAutoFree() async throws {
+        let h = try Harness(services: AutomationSpy())
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        h.engine.launch()
+        startSync(h, oldest: 1, newest: 1)
+        deliver(h, [1])
+        confirmStop(h)
+        h.engine.setAutoFreeAfterSync(true)
+        XCTAssertNil(h.engine.autoFreeEvidenceNotice)
+        let folder = h.archiveRoot.appending(path: "recovery/pending")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        try Data([1]).write(to: folder.appending(path: "example"))
+        h.engine.refreshSummary()
+        XCTAssertTrue(h.engine.autoFreeEvidenceNotice?.contains("1 pending archive file needs verification") == true)
+        XCTAssertTrue(h.engine.autoFreeAfterSync)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: folder.appending(path: "example").path))
+        h.engine.setAutoFreeAfterSync(false)
+        XCTAssertNil(h.engine.autoFreeEvidenceNotice)
+    }
+
+    func testManualRecoveryReleasesStandbyAndStatusOnlyRemainsStatusOnly() async throws {
+        for checkOnly in [true, false] {
+            let h = try Harness(services: AutomationSpy())
+            defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+            streaming(h)
+            h.radio.drop()
+            h.scheduler.fire()
+            XCTAssertEqual(h.radio.standing, device)
+            let stale = h.radio.onConnection
+            let before = h.radio.commands.count
+            if checkOnly { h.engine.checkOnFreshConnection() } else { h.engine.stopInterruptedSync() }
+            XCTAssertNil(h.radio.standing)
+            XCTAssertTrue(h.engine.automation?.state.enabled == true)
+            stale?(device, .returned)
+            h.radio.restore(device, state: .disconnected)
+            h.radio.ready()
+            if checkOnly {
+                h.radio.send(.payload(offStatus(request: h.radio.lastRequest)))
+                XCTAssertEqual(Array(h.radio.commands.dropFirst(before)), [.status])
+            } else {
+                confirmStop(h)
+                XCTAssertEqual(Array(h.radio.commands.dropFirst(before)), [.stopBatch, .status])
+            }
+            XCTAssertEqual(h.engine.phase, .idle)
+            XCTAssertFalse(h.engine.recoveryNeeded)
+            XCTAssertNil(h.engine.syncInterruptionNotice)
+            XCTAssertEqual(h.radio.standing, device)
+        }
+    }
+
+    func testServiceInterruptionCanUseTheFirstReturnWithoutBackoff() async throws {
+        let services = AutomationSpy()
+        let h = try Harness(services: services)
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        streaming(h)
+        h.radio.send(.disconnected("Bluetooth service interrupted"))
+        XCTAssertEqual(h.engine.phase, .idle)
+        XCTAssertTrue(h.engine.recoveryNeeded)
+        XCTAssertEqual(services.state.failures, 0)
+        XCTAssertNil(services.state.retryAt)
+        h.radio.onConnection?(device, .connected)
+        XCTAssertEqual(h.engine.phase, .finding)
+    }
+
+    func testSecondDropAfterReturnAndMissCannotStartAnotherImmediateCycle() async throws {
+        let h = try Harness(services: AutomationSpy())
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        streaming(h)
+        h.radio.drop()
+        h.scheduler.fire()
+        h.radio.onConnection?(device, .returned)
+        h.radio.restore(device, state: .disconnected)
+        h.radio.ready()
+        confirmStop(h)
+        h.radio.restore(device, state: .connected)
+        h.radio.send(.payload(status(oldest: 1, newest: 7, request: h.radio.lastRequest)))
+        deliver(h, [1, 2])
+        h.radio.drop()
+        h.scheduler.fire()
+        XCTAssertTrue(h.engine.recoveryNeeded)
+        let count = h.radio.searches.count
+        h.radio.onConnection?(device, .returned)
+        XCTAssertEqual(h.radio.searches.count, count)
+        XCTAssertEqual(h.engine.phase, .idle)
+        h.clock.date += AutoSyncScheduler.appSwitchSpacing
+        h.scheduler.fire()
+        XCTAssertEqual(h.radio.searches.count, count + 1)
+    }
+
+    func testExpiryAfterLinkBeforeReadyKeepsRecoveryWithoutFault() async throws {
+        let services = AutomationSpy()
+        let h = try Harness(services: services)
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        streaming(h)
+        h.radio.drop()
+        h.radio.restore(device, state: .disconnected)
+        h.radio.link()
+        XCTAssertEqual(h.engine.phase, .connecting)
+        h.engine.backgroundTimeExpiring()
+        XCTAssertEqual(h.engine.phase, .idle)
+        XCTAssertTrue(h.engine.recoveryNeeded)
+        XCTAssertEqual(services.state.failures, 0)
+        XCTAssertNil(services.state.retryAt)
+    }
+
+    func testTransientDropResumesOnceThenBacksOffAndNeverStartsFromACancelledRecovery() async throws {
+        for action in ["continue", "disable", "expire", "cancel"] {
+            let services = AutomationSpy()
+            let h = try Harness(services: services)
+            defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+            streaming(h)
+            h.radio.drop()
+            h.radio.restore(device, state: .disconnected)
+            h.radio.ready()
+            if action == "disable" { h.engine.setAutomaticEnabled(false) }
+            if action == "expire" { h.background.expiration?() }
+            if action == "cancel" { h.engine.cancel() }
+            confirmStop(h)
+            XCTAssertFalse(h.engine.recoveryNeeded)
+            if action == "expire" {
+                XCTAssertEqual(services.state.failures, 0)
+                XCTAssertNil(services.state.retryAt)
+            }
+            if action == "continue" {
+                XCTAssertEqual(h.engine.phase, .finding)
+                h.radio.restore(device, state: .connected)
+                h.radio.send(.payload(status(oldest: 1, newest: 7, request: h.radio.lastRequest)))
+                deliver(h, [1, 2, 3])
+                h.radio.drop()
+                h.radio.restore(device, state: .disconnected)
+                h.radio.ready()
+                confirmStop(h)
+                XCTAssertNotNil(services.state.retryAt)
+            }
+            XCTAssertEqual(h.engine.phase, .idle, action)
+            XCTAssertNil(services.state.lastAutomatic)
+        }
+    }
+
+    func testShortReturnWakeWaitsForEnoughTimeAndCleanupExpiryKeepsTheGate() async throws {
+        let h = try Harness(services: AutomationSpy())
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        streaming(h)
+        h.radio.drop()
+        h.scheduler.fire()
+        h.background.remainingBackgroundTime = 2
+        h.radio.onConnection?(device, .returned)
+        XCTAssertEqual(h.engine.phase, .idle)
+        h.background.remainingBackgroundTime = 25
+        var results: [Bool] = []
+        h.engine.backgroundRefresh { results.append($0) }
+        XCTAssertEqual(h.engine.phase, .finding)
+        h.engine.expireRefresh()
+        XCTAssertEqual(results, [false])
+        XCTAssertTrue(h.engine.recoveryNeeded)
+        XCTAssertEqual(h.engine.phase, .idle)
+        XCTAssertEqual(h.radio.standing, device)
+        XCTAssertEqual(h.engine.automation?.state.failures, 0)
+        XCTAssertNil(h.engine.automation?.state.retryAt)
+    }
+
+    func testReturnMissSpacesRepeatedLinksAndFinishesSkippedRefresh() async throws {
+        let services = AutomationSpy()
+        let h = try Harness(services: services)
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        streaming(h)
+        services.isInBackground = true
+        h.radio.drop()
+        h.scheduler.fire()
+        var results: [Bool] = []
+        let searches = h.radio.searches.count
+        h.engine.backgroundRefresh { results.append($0) }
+        XCTAssertEqual(results, [true], "A scheduled skip must release the refresh immediately")
+        XCTAssertEqual(h.radio.searches.count, searches)
+        h.radio.onConnection?(device, .connected)
+        XCTAssertEqual(h.engine.phase, .finding)
+        h.scheduler.fire()
+        XCTAssertEqual(h.engine.phase, .idle)
+        let count = h.radio.searches.count
+        h.radio.onConnection?(device, .connected)
+        h.radio.onConnection?(device, .returned)
+        XCTAssertEqual(h.radio.searches.count, count)
+        XCTAssertEqual(h.engine.phase, .idle)
+        let interval = try XCTUnwrap(h.scheduler.live?.seconds)
+        XCTAssertEqual(interval, AutoSyncScheduler.appSwitchSpacing)
+        h.clock.date += interval
+        h.scheduler.fire()
+        XCTAssertEqual(h.radio.searches.count, count + 1)
+    }
+
+    func testLockedReturnNeedsDurableRetirementBeforeAnotherCopy() async throws {
+        for fail in [false, true] {
+            let policy = FaultPolicy()
+            let h = try Harness(policy: policy, services: AutomationSpy())
+            defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+            streaming(h)
+            let original = try XCTUnwrap(h.engine.journal.active?.id)
+            h.engine.setProtectedDataAvailable(false)
+            h.radio.drop()
+            h.scheduler.fire()
+            h.radio.onConnection?(device, .returned)
+            XCTAssertEqual(h.engine.phase, .finding)
+            h.radio.restore(device, state: .disconnected)
+            h.radio.ready()
+            policy.failJournal = fail
+            let searches = h.radio.searches.count
+            confirmStop(h)
+            if fail {
+                XCTAssertTrue(h.engine.recoveryNeeded)
+                XCTAssertEqual(h.engine.journal.active?.id, original)
+                XCTAssertEqual(h.radio.searches.count, searches)
+                XCTAssertEqual(h.engine.phase, .idle)
+            } else {
+                XCTAssertEqual(h.engine.lastOutcome?.id, original)
+                XCTAssertNil(h.engine.journal.active)
+                XCTAssertEqual(h.engine.phase, .finding)
+                h.radio.restore(device, state: .connected)
+                h.radio.send(.payload(status(oldest: 1, newest: 7, request: h.radio.lastRequest)))
+                XCTAssertEqual(h.engine.phase, .receiving)
+                XCTAssertFalse(h.engine.protectedDataAvailable)
+            }
+        }
+    }
+
+    func testImmediateRetryOfManualBatchKeepsManualOrigin() async throws {
+        let services = AutomationSpy()
+        let h = try Harness(services: services)
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        h.engine.launch()
+        startSync(h, oldest: 1, newest: 1)
+        deliver(h, [1])
+        confirmStop(h)
+        startSync(h, oldest: 1, newest: 5)
+        deliver(h, [1, 2])
+        h.radio.drop()
+        h.radio.restore(device, state: .disconnected)
+        h.radio.ready()
+        confirmStop(h)
+        XCTAssertEqual(h.engine.phase, .finding)
+        h.radio.restore(device, state: .connected)
+        h.radio.send(.payload(status(oldest: 1, newest: 7, request: h.radio.lastRequest)))
+        XCTAssertEqual(h.engine.journal.active?.origin, .manual)
+        deliver(h, [1, 2, 3, 4, 5, 6, 7])
+        confirmStop(h)
+        XCTAssertEqual(h.engine.lastOutcome?.origin, .manual)
+        XCTAssertNil(services.state.lastAutomatic)
+    }
+
+    func testRecoveryTimerAfterMissRespectsOptOutAndBackoffAfterUnconfirmedStop() async throws {
+        let services = AutomationSpy()
+        let h = try Harness(services: services)
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        streaming(h)
+        h.radio.drop()
+        h.scheduler.fire()
+        let delay = try XCTUnwrap(h.scheduler.live?.seconds)
+        XCTAssertGreaterThanOrEqual(delay, 60)
+        h.clock.date += delay
+        h.scheduler.fire()
+        XCTAssertEqual(h.engine.phase, .finding)
+        h.radio.restore(device, state: .disconnected)
+        h.radio.ready()
+        h.scheduler.fire()
+        XCTAssertTrue(h.engine.recoveryNeeded)
+        XCTAssertEqual(services.state.failures, 1)
+        h.radio.onConnection?(device, .returned)
+        XCTAssertEqual(h.engine.phase, .idle)
+        h.engine.setAutomaticEnabled(false)
+        h.clock.date += 3600
+        h.engine.wakeAutomatic(.foreground)
+        XCTAssertTrue(h.engine.recoveryNeeded)
+        XCTAssertNil(h.radio.standing)
+        XCTAssertEqual(h.engine.phase, .idle)
+        XCTAssertTrue(h.engine.todayTransferStatus?.contains("Pendant › Sync") == true)
+    }
+
     func testAutomaticAudioGetsTimeToTranscribeWithoutDelayingReconnectOrManualSync() async throws {
         let services = AutomationSpy()
         let h = try Harness(services: services)

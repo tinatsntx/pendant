@@ -18,6 +18,7 @@ struct SyncTab: View {
                             if engine.journalProblem != nil {
                                 Button("Retry") { engine.reloadJournal(); engine.launch() }
                             } else {
+                                Button("Retry sync now") { engine.syncNow() }.disabled(!engine.canSync)
                                 Button("Stop interrupted sync") { engine.stopInterruptedSync() }
                                 Button("Check connection") { engine.checkOnFreshConnection() }
                                 Text("Keep your Pendant paired. A factory reset erases recordings that haven’t synced.")
@@ -210,6 +211,11 @@ struct SyncTab: View {
                         }
                         if engine.autoFreeWaitingForUnlock {
                             Text("Auto-free is waiting to recheck your saved recordings. Keep your Pendant nearby when you unlock your iPhone.")
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
+                        }
+                        if let notice = engine.autoFreeEvidenceNotice {
+                            Label(notice, systemImage: "exclamationmark.triangle")
                                 .font(.footnote)
                                 .foregroundStyle(.secondary)
                         }

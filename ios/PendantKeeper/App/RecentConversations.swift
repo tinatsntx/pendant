@@ -341,10 +341,13 @@ private struct PendantUpdateStatus: View {
     @Environment(SyncEngine.self) private var engine
 
     var body: some View {
-        if engine.isBusy {
+        if let notice = engine.syncInterruptionNotice {
+            Label(notice, systemImage: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+            if engine.phase == .idle, engine.canSync {
+                Button("Retry sync now") { engine.syncNow() }
+            }
+        } else if engine.isBusy {
             Label("Updating from your Pendant…", systemImage: "arrow.triangle.2.circlepath")
-        } else if engine.recoveryNeeded || engine.journalProblem != nil || engine.diskFull {
-            Label("Sync paused. Open Pendant → Sync for details.", systemImage: "exclamationmark.triangle")
         } else if let sync = engine.automation {
             if !sync.state.enabled {
                 if sync.state.qualified {
