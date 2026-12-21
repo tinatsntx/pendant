@@ -230,6 +230,14 @@ final class SyncEngine {
     }
     private(set) var recoveryNeeded = false
     private var recoveryFailure: String?
+    // Remember only the interrupted copy, never a storage operation or permission to delete.
+    private var returningBatch: UUID?
+    private var recoveryCheck: Date?
+    private var retryingReturn = false
+    private var usedImmediateResume = false
+    private var recoveryExpired = false
+    private var standbyGeneration = UUID()
+    private var lostTransfer = false
     private(set) var journalProblem: String?
     private(set) var lastOutcome: SyncOutcome?
     private(set) var summary = ArchiveSummary()
@@ -615,6 +623,41 @@ final class SyncEngine {
         return libraryProblem ?? archiveSetupMessage ?? summary.state
     }
 
+    /// Shown even if the transfer began on another tab. Never put raw Bluetooth
+    /// diagnostics, journal paths or a stale tap instruction in the Today footer.
+    var syncInterruptionNotice: String? {
+        if phase != .idle {
+            if interruptedSyncMessage != nil { return "Download interrupted. Reconnecting to your Pendant…" }
+            return nil
+        }
+        if journalProblem != nil || diskFull || ioFaulted || (recoveryNeeded && !waitingForReturn) {
+            return "Sync paused. Open Pendant › Sync for details."
+        }
+        guard waitingForReturn || lostTransfer else { return nil }
+        guard automation?.state.enabled == true else { return "Download interrupted. Open Pendant › Sync to retry." }
+        if !automaticArchiveReady { return "Download interrupted. Waiting for the archive to reopen." }
+        if backoffPending, let retry = automation?.state.retryAt {
+            return "Download interrupted. Automatic retry after \(retry.formatted())."
+        }
+        return "Download interrupted. Keeper will retry automatically when your Pendant is available."
+    }
+
+    var todayTransferStatus: String? {
+        if let notice = syncInterruptionNotice { return notice }
+        guard phase == .receiving, let progress = displayedProgress else { return nil }
+        return "Syncing \(progress.received.formatted()) of \(progress.window.count.formatted()) pages · "
+            + "\(progress.newPages.formatted()) new · \(progress.replayed.formatted()) already saved"
+    }
+
+    var autoFreeEvidenceNotice: String? {
+        guard usesBacklogAutoFree, summary.hasEvidence else { return nil }
+        let pending = summary.recoveredPendingFiles
+        let reason = pending > 0
+            ? "\(pending.formatted()) pending archive \(pending == 1 ? "file needs" : "files need") verification."
+            : "Some saved data still needs verification."
+        return "Auto-free paused. " + reason + " Sync can repeat pages still on your Pendant."
+    }
+
     /// Keep recovery visible until the recorder confirms the stop. A normal, in-progress
     /// download also has a journal entry, but it belongs in the regular sync progress rows.
     var interruptedSyncMessage: String? {
@@ -673,7 +716,12 @@ final class SyncEngine {
         if !launched, journalProblem == nil {
             launched = true
             if recoveryNeeded && phase == .idle {
-                if journal.active?.peripheral != nil { stopInterruptedSync() }
+                if journal.active?.peripheral != nil {
+                    // Launch still does its usual STOP first. If the recorder is away,
+                    // its later return must be able to finish that cleanup.
+                    returningBatch = resumableBatch
+                    begin(.cleanup(thenSync: false))
+                }
             } else {
                 wakeAutomatic(.launch)
             }
@@ -781,6 +829,7 @@ final class SyncEngine {
             message = libraryProblem ?? KeeperArchiveError.notIndexed.errorDescription ?? ""
             return .notStarted(message)
         }
+        returningBatch = nil
         attempt = .manual
         automaticCleanupUsed = false
         lastInterruptionDetail = nil
@@ -799,6 +848,8 @@ final class SyncEngine {
 
     func stopInterruptedSync() {
         guard phase == .idle, activeFreeingJobs == 0, recoveryNeeded else { return }
+        returningBatch = nil
+        lostTransfer = false
         automaticCleanupUsed = false
         begin(.cleanup(thenSync: false))
     }
@@ -806,6 +857,8 @@ final class SyncEngine {
     /// Status only, no stop command: for when a stop write could not be confirmed.
     func checkOnFreshConnection() {
         guard phase == .idle, activeFreeingJobs == 0, recoveryNeeded else { return }
+        returningBatch = nil
+        lostTransfer = false
         automaticCleanupUsed = false
         begin(.freshStatus)
     }
@@ -844,7 +897,11 @@ final class SyncEngine {
 
     /// The user's Stop button. A running batch is stopped cleanly and stays resumable.
     func cancel() {
-        if isBusy { lastCancellation = now() }
+        if isBusy {
+            lastCancellation = now()
+            returningBatch = nil
+            lostTransfer = false
+        }
         manualReconnectRetries = 0
         activeManualRetryLabel = nil
         retryAfterStall = false
@@ -896,6 +953,26 @@ final class SyncEngine {
         return ready && journalProblem == nil && !recoveryNeeded
     }
 
+    /// A fresh STOP is allowed only for the original saved recorder. Never use
+    /// a stale, held, ambiguous or unconfirmed batch as a reason to start a copy.
+    private var resumableBatch: UUID? {
+        guard let automation, automation.state.enabled, automation.state.qualified,
+              journalProblem == nil, let record = journal.active, record.batchMayBeActive,
+              record.startConfirmed == true, !record.held, record.holdLocked != true,
+              let original = record.peripheral, original == pendant?.id else { return nil }
+        return record.id
+    }
+
+    private var waitingForReturn: Bool {
+        recoveryNeeded && returningBatch != nil && returningBatch == resumableBatch && !storagePending
+    }
+
+    private var readyForReturn: Bool {
+        automaticArchiveReady && !archiveOpening && !exporting && !maintainingStorage &&
+            activeFreeingJobs == 0 && !storagePending && !diskFull && !ioFaulted &&
+            libraryProblem == nil && journalProblem == nil && !backoffPending
+    }
+
     var automaticExpectation: String {
         if isBusy {
             if cleanupScheduled { return "Recovering interrupted sync" }
@@ -904,6 +981,10 @@ final class SyncEngine {
             case .freeBacklog, .reconcile: return "After storage check"
             case .sync: return attempt == .automatic ? "In progress" : "After current sync"
             }
+        }
+        if waitingForReturn {
+            if backoffPending, let retry = automation?.state.retryAt { return retry.formatted() }
+            return automaticArchiveReady ? "When Pendant reconnects" : "When archive is ready"
         }
         if recoveryNeeded || journalProblem != nil { return "After recovery" }
         if diskFull { return "After freeing space" }
@@ -918,6 +999,8 @@ final class SyncEngine {
         if value { wakeAutomatic(.foreground) }
         else {
             pendingWakes = []
+            returningBatch = nil
+            lostTransfer = false
             if attempt == .automatic { cancel() }
             completeRefresh(false)
         }
@@ -995,7 +1078,29 @@ final class SyncEngine {
             begin(.sync, grant: grant)
         case .wait:
             if automation.state.enabled && (!automaticArchiveReady || exporting) { pendingWakes = wakes }
-        case .recovery: automation.alert(.recovery, active: true)
+        case .recovery:
+            guard waitingForReturn else { automation.alert(.recovery, active: true); return }
+            // Spend one immediate return wake. If that search itself misses,
+            // a fresh standby callback must not start an unbounded reconnect loop.
+            let returned = wakes.contains(.reconnect)
+            if let check = recoveryCheck, check > now(), !returned || retryingReturn {
+                if returned {
+                    pendingWakes.insert(.reconnect)
+                    scheduleReturnCheck(check, automation: automation)
+                }
+                return
+            }
+            guard readyForReturn, radio.unavailable == nil, let grant = backgroundGrant() else {
+                pendingWakes = wakes
+                return
+            }
+            pendingWakes = []
+            retryingReturn = true
+            attempt = .automatic
+            automaticCleanupUsed = true
+            recoveryExpired = false
+            recordBluetoothDiagnostic(detail: "Original Pendant recovery started (\(trigger))")
+            begin(.cleanup(thenSync: false), grant: grant)
         case .diskFull: automation.alert(.diskFull, active: true)
         case .busy: break
         }
@@ -1037,7 +1142,7 @@ final class SyncEngine {
             else if let lastCancellation, time.timeIntervalSince(lastCancellation) < AutoSyncScheduler.appSwitchSpacing {
                 skip = "recent stop"
             } else if isBusy || refreshCompletion != nil { skip = "sync already running" }
-            else if recoveryNeeded || journalProblem != nil { skip = "waiting for recovery" }
+            else if (recoveryNeeded && !waitingForReturn) || journalProblem != nil { skip = "waiting for recovery" }
             else if diskFull { skip = "disk full" }
             else if pendant == nil { skip = "no saved Pendant" }
             else if storagePending || activeFreeingJobs > 0 || maintainingStorage || exporting ||
@@ -1092,32 +1197,50 @@ final class SyncEngine {
         completion?(success)
     }
 
+    private func scheduleReturnCheck(_ check: Date, automation: AutoSyncScheduler) {
+        let date = max(check, automation.state.retryAt ?? check)
+        autoTimer?.cancel()
+        autoTimer = scheduler.after(max(1, date.timeIntervalSince(now()))) { [weak self] in
+            self?.wakeAutomatic(.interval)
+        }
+    }
+
     private func configureAutomation() {
         guard let automation, launched, !isBusy, activeFreeingJobs == 0 else { return }
         autoTimer?.cancel()
         autoTimer = nil
         let enabled = automation.state.enabled
         automation.services.setRefreshEnabled(enabled)
-        automation.alert(.recovery, active: enabled && (recoveryNeeded || journalProblem != nil))
+        automation.alert(.recovery, active: enabled && ((recoveryNeeded && !waitingForReturn) || journalProblem != nil))
         automation.alert(.diskFull, active: enabled && diskFull)
         let pendingRecorder = freeing?.pendingScope.flatMap { UUID(uuidString: $0.device) }
         let original = recoveryNeeded ? journal.active?.peripheral : (pendingRecorder ?? pendant?.id)
         let id = enabled && journalProblem == nil ? original : nil
+        let generation = UUID()
+        standbyGeneration = generation
         radio.standby(id) { [weak self] recorder, link in
-            guard let self, recorder == id else { return }
+            guard let self, self.standbyGeneration == generation, recorder == id, !self.isBusy else { return }
             // Re-arming after an unreachable attempt clears the radio's loss flag. A pending connect that then
             // completes is still the recorder's return, however soon, and the idle link gives no later wake.
             // A link that was already up when re-armed is not a return, so it cannot restart the attempt.
-            let back = link == .returned || (link == .connected && automation.state.lastUnreachable != nil)
+            let back = link == .returned || (link == .connected && (self.waitingForReturn || automation.state.lastUnreachable != nil))
             self.wakeAutomatic(back ? .reconnect : .interval)
         }
         // A pending storage check waits for both its own spacing and a real fault's retry.
         let reconciliation = [nextReconciliation, backoffPending ? automation.state.retryAt : nil].compactMap { $0 }.max()
-        guard id != nil, !isBusy, !recoveryNeeded, automaticArchiveReady, !diskFull,
-              let date = storagePending && !reconciliationBlocked ? reconciliation : automation.nextExpected else { return }
-        // This timer only runs while iOS grants execution. BG refresh and BLE are independent wakes.
-        autoTimer = scheduler.after(max(1, date.timeIntervalSince(now()))) { [weak self] in
-            self?.wakeAutomatic(.interval)
+        guard id != nil, !isBusy, automaticArchiveReady, !diskFull else { return }
+        if recoveryNeeded {
+            guard waitingForReturn, let check = recoveryCheck else { return }
+            // After the initial retry, an absent recorder only needs normal polling.
+            // A real return can still bring the timer forward to the spacing limit.
+            let poll = retryingReturn && !pendingWakes.contains(.reconnect)
+                ? check.addingTimeInterval(max(0, automation.interval - AutoSyncScheduler.appSwitchSpacing)) : check
+            scheduleReturnCheck(poll, automation: automation)
+        } else {
+            guard let next = storagePending && !reconciliationBlocked ? reconciliation : automation.nextExpected else { return }
+            autoTimer = scheduler.after(max(1, next.timeIntervalSince(now()))) { [weak self] in
+                self?.wakeAutomatic(.interval)
+            }
         }
     }
 
@@ -1471,6 +1594,17 @@ final class SyncEngine {
         manualReconnectRetries = 0
         retryAfterStall = false
         suspendFreeing()
+        if attempt == .automatic || returningBatch != nil, case .cleanup = purpose {
+            recoveryExpired = true
+            if phase == .finding || phase == .connecting {
+                // Expiration before GATT is ready says nothing about the link,
+                // even if the radio has already delivered .linked.
+                outOfRange = .expired
+                automaticCleanupUsed = true
+                end("Waiting for more background time to reconnect.")
+            }
+            return
+        }
         if phase == .receiving {
             stopBatch(reason: "Background time expired. Tap Sync now to resume.")
         } else if (purpose == .sync || purpose == .reconcile || activeAutoFree != nil) && [.finding, .choosing, .connecting, .checkingStatus].contains(phase) {
@@ -2578,6 +2712,13 @@ final class SyncEngine {
             abandonAttemptBeforeDiscovery()
             return
         }
+        if next == .sync { lostTransfer = false }
+        if phase == .idle, recoveryNeeded {
+            // Give a fresh check exclusive ownership, just as disabling automatic
+            // sync would. Retire any pending or connected standby before discovery.
+            standbyGeneration = UUID()
+            radio.standby(nil) { _, _ in }
+        }
         holdRelease = nil
         retryAfterStall = false
         purpose = next
@@ -2900,6 +3041,10 @@ final class SyncEngine {
                     automaticCleanupUsed = true
                     manualReconnectRetries = 0
                     retryAfterStall = false
+                }
+                if purpose == .sync, phase == .receiving || (phase == .stopping && stopReason == nil) {
+                    lostTransfer = true
+                    if trialRecorder == nil, reserved == nil { returningBatch = resumableBatch }
                 }
                 let dropText = disconnectMessage(reason: reason, detail: detail)
                 recordBluetoothDiagnostic(detail: reason ?? detail ?? "Link disconnected (no error reported)")
@@ -3635,7 +3780,31 @@ final class SyncEngine {
         try commit(outcome(for: journal.active ?? record, result: .interrupted, note: interruptedNote))
         lastOutcome = journal.history.last
         outstanding = journal.outstanding ?? []
-        if purpose == .cleanup(thenSync: true) {
+        if attempt != nil, purpose == .cleanup(thenSync: false),
+           returningBatch == record.id, !usedImmediateResume {
+            // Only after correlated OFF, durable retirement and disconnect.
+            // Never enter the owner-initiated storage path or reuse a stale status.
+            usedImmediateResume = true
+            disconnect(then: { [weak self] in
+                guard let self else { return }
+                guard self.returningBatch == record.id, !self.recoveryExpired,
+                      self.automation?.state.enabled == true, self.automation?.state.qualified == true,
+                      self.pendant?.id == record.peripheral, self.journal.active == nil,
+                      self.readyForReturn, self.canStartArchive, let grant = self.backgroundGrant() else {
+                    // OFF and retirement succeeded. A missing grant, lock or
+                    // cancellation here is a deferral, not a failed recorder check.
+                    self.attempt = nil
+                    self.end("Interrupted download stopped. Waiting for the next sync.")
+                    return
+                }
+                // Keep the initiating attempt's origin for a manual copy.
+                self.returningBatch = nil
+                self.retryingReturn = true
+                self.automaticCleanupUsed = false
+                self.recordBluetoothDiagnostic(detail: "Interrupted download confirmed off. Checking for a new batch.")
+                self.begin(.sync, grant: grant)
+            })
+        } else if purpose == .cleanup(thenSync: true) {
             disconnect(then: { [weak self] in
                 guard let self else { return }
                 if self.storagePending {
@@ -3943,9 +4112,23 @@ final class SyncEngine {
         lastInterruptionDetail = nil
         activeManualRetryLabel = nil
         manualReconnectRetries = 0
-        message = gate
-            ? text + " The Pendant may still be sending. Tap “Stop interrupted sync” with the Pendant nearby."
-            : text
+        // A resumed copy may lose its link again before making progress.
+        // Keep spacing across the entire recovery chain until the gate is gone.
+        if !gate {
+            returningBatch = nil
+            retryingReturn = false
+        }
+        let retryReturn = waitingForReturn
+        recoveryCheck = retryReturn ? now().addingTimeInterval(AutoSyncScheduler.appSwitchSpacing) : nil
+        usedImmediateResume = false
+        recoveryExpired = false
+        if retryReturn {
+            message = text + " Keeper will retry automatically with your original Pendant nearby."
+        } else {
+            message = gate
+                ? text + " The Pendant may still be sending. Tap “Stop interrupted sync” with the Pendant nearby."
+                : text
+        }
         recoveryFailure = gate ? message : nil
         afterDisconnect = nil
         backgroundDeadline?.cancel()
@@ -3957,7 +4140,10 @@ final class SyncEngine {
         // original snapshot must not let a later wake skip checking the new recordings.
         let success = !gate && (verified || skippedRecent || (attempt == .automatic && completedWithGrowth))
         // A verified check satisfies any wake deferred while it ran or before it.
-        if success { pendingWakes = [] }
+        if success {
+            pendingWakes = []
+            lostTransfer = false
+        }
         // A completed check that found no recorder is not a failed refresh. An expired one did not complete.
         var checkedOutOfRange = false
         if let automation, let attempt {
@@ -3966,7 +4152,12 @@ final class SyncEngine {
                                      recorder: target, now: now(), skipped: skippedRecent,
                                      recordingGrew: completedWithGrowth, addedAudio: requestedCharging)
             } else if attempt == .automatic && !waitForUnlock && automation.state.enabled {
-                if !gate, let outOfRange {
+                let lostLink = purpose == .sync && lostTransfer && radio.unavailable != KeeperRadioPower.permissionOff
+                if retryReturn && (lostLink || outOfRange != nil || radio.unavailable == KeeperRadioPower.off) {
+                    // A missing link must not spend the only return wake on a failure delay.
+                    // Do not count a search as a completed sync or clear any existing fault.
+                    recordBluetoothDiagnostic(detail: "Waiting for the original Pendant after an interrupted transfer")
+                } else if !gate, let outOfRange {
                     automation.unreachable(now: now())
                     message = Self.notInRange
                     checkedOutOfRange = outOfRange == .timedOut

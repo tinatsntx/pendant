@@ -366,8 +366,9 @@ struct KeeperLibraryTab: View {
 
     /// The running sync's status while one runs, else the last pull's note (`TodayPullTracker.status`).
     private var todaySyncStatus: String? {
-        pull.status(idle: engine.phase == .idle, choosing: engine.phase == .choosing, canSync: engine.canSync,
-                    exportWaiting: engine.syncWaitsForExport, engineStatus: engine.syncStatusMessage)
+        if let status = engine.todayTransferStatus { return status }
+        return pull.status(idle: engine.phase == .idle, choosing: engine.phase == .choosing, canSync: engine.canSync,
+                           exportWaiting: engine.syncWaitsForExport, engineStatus: engine.syncStatusMessage)
     }
 
     private func openPassage(_ id: String, _ offset: TimeInterval) {
