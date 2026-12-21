@@ -973,6 +973,13 @@ final class SyncEngine {
             recovery: recoveryNeeded || journalProblem != nil, diskFull: diskFull)
         switch decision {
         case .start:
+            if protectedDataAvailable, !storagePending,
+               automation.leaveTimeForSpeech(wakes, recorder: pendant?.id, now: now()) {
+                pendingWakes = []
+                automation.noteBackground("Recent audio saved, leaving time for transcription", at: now())
+                completeRefresh(true)
+                return
+            }
             guard let grant = backgroundGrant() else {
                 if wakes.contains(.refresh) { automation.noteBackground("Too little time to search safely", at: now()) }
                 pendingWakes = wakes
@@ -992,6 +999,23 @@ final class SyncEngine {
         case .diskFull: automation.alert(.diskFull, active: true)
         case .busy: break
         }
+    }
+
+    /// A speech wake is another opportunity to fetch audio, even if the phone
+    /// was locked and speech had to defer. Never borrow an existing transfer or
+    /// bring forward a check. The task owns the search until the BLE handoff.
+    func checkAfterSpeech(id: UUID, completion: @escaping (Bool) -> Void) {
+        let time = now()
+        guard let automation, automation.services.isInBackground, launched,
+              automation.state.enabled, automation.state.qualified, pendant != nil,
+              let due = automation.nextExpected, due <= time,
+              lastCancellation.map({ time.timeIntervalSince($0) >= AutoSyncScheduler.appSwitchSpacing }) ?? true,
+              !isBusy, activeFreeingJobs == 0, !maintainingStorage, refreshCompletion == nil, pendingWakes.isEmpty,
+              !storagePending, !(protectedDataAvailable && autoFreeWaitingForUnlock), !exporting, !archiveOpening,
+              !recoveryNeeded, journalProblem == nil, !diskFull, !ioFaulted,
+              automaticArchiveReady else { completion(true); return }
+        automation.noteBackground("Checking overdue sync after transcription wake", at: time)
+        backgroundRefresh(id: id, completion: completion)
     }
 
     /// Processing and app refresh can be delivered together. An idle wake
@@ -3939,7 +3963,8 @@ final class SyncEngine {
         if let automation, let attempt {
             if success, let snapshot = checkedSnapshot, let target {
                 automation.succeeded(automatic: attempt == .automatic, snapshot: snapshot,
-                                     recorder: target, now: now(), skipped: skippedRecent, recordingGrew: completedWithGrowth)
+                                     recorder: target, now: now(), skipped: skippedRecent,
+                                     recordingGrew: completedWithGrowth, addedAudio: requestedCharging)
             } else if attempt == .automatic && !waitForUnlock && automation.state.enabled {
                 if !gate, let outOfRange {
                     automation.unreachable(now: now())

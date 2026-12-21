@@ -69,6 +69,9 @@ public struct AutoTranscriptionStatus: Codable, Equatable, Sendable {
     // recent export or recognition leaves this marker behind.
     var recentInFlight: String?
     var recentInterruptions: [String: Attempts]?
+    // A short charging window must not starve interrupted daily notes on
+    // successive wakes, even if new clips keep arriving.
+    var repairBeforePriority: Bool?
 
     func shortPassCount(for recording: TranscriptionRecording) -> Int {
         guard let prior = recentInterruptions?[recording.id],
@@ -266,7 +269,8 @@ public actor AutoTranscriptionQueue {
     /// Recent passes take the newest speech first, then a bounded slice of the older backlog.
     /// Counts, retry limits and the charging cursor still describe the full archive.
     public func run(_ recordings: [TranscriptionRecording], deadline: Date, recentSince: Date? = nil,
-                    olderLimit: Int = 0,
+                    olderLimit: Int = 0, chargingPrioritySince: Date? = nil,
+                    beforeChargingBacklog: @escaping @Sendable () async throws -> Void = {},
                     mayStartClip: @escaping @Sendable () async -> Bool = { true },
                     didSaveClip: @escaping @Sendable (Int) async -> Void = { _ in },
                     exportWAV: @escaping @Sendable (String) async throws -> URL) async throws {
@@ -278,6 +282,8 @@ public actor AutoTranscriptionQueue {
         do {
             try await withTranscriptionDeadline(deadline) {
                 try await self.process(recordings, recentSince: recentSince, olderLimit: olderLimit,
+                                       chargingPrioritySince: chargingPrioritySince,
+                                       beforeChargingBacklog: beforeChargingBacklog,
                                        mayStartClip: mayStartClip, didSaveClip: didSaveClip, exportWAV: exportWAV)
             }
         } catch {
@@ -307,6 +313,8 @@ public actor AutoTranscriptionQueue {
     }
 
     private func process(_ recordings: [TranscriptionRecording], recentSince: Date?, olderLimit: Int,
+                         chargingPrioritySince: Date?,
+                         beforeChargingBacklog: @Sendable () async throws -> Void,
                          mayStartClip: @Sendable () async -> Bool, didSaveClip: @Sendable (Int) async -> Void,
                          exportWAV: @Sendable (String) async throws -> URL) async throws {
         let work = try await pending(in: recordings)
@@ -341,6 +349,7 @@ public actor AutoTranscriptionQueue {
         // Resolve the languages before spending the older-work allowance. Keep one blocked
         // example if nothing can run, so Today can still explain the missing setup.
         let selected: [TranscriptionRecording]
+        var promoted = Set<String>()
         var deferred = 0
         if let recentSince {
             var older = max(0, olderLimit)
@@ -363,6 +372,16 @@ public actor AutoTranscriptionQueue {
                 eligible.append(clip)
             }
             selected = eligible.isEmpty && olderLimit > 0 ? Array(newest.prefix(1)) : eligible
+        } else if let chargingPrioritySince {
+            // Charging used to spend its entire grant in an old backlog. Give
+            // new speech one first try without moving the backlog cursor. If
+            // interrupted, the saved attempt returns it to normal rotation.
+            let fresh = work.filter {
+                $0.source.start.addingTimeInterval($0.source.duration) >= chargingPrioritySince &&
+                status.attempts?[$0.id]?.revision != $0.source.recognitionInput && issues[$0.id] == nil
+            }.sorted { ($0.source.start, $0.id) > ($1.source.start, $1.id) }.prefix(12)
+            promoted = Set(fresh.map(\.id))
+            selected = Array(fresh) + work.filter { !promoted.contains($0.id) }
         } else {
             selected = work
         }
@@ -386,7 +405,14 @@ public actor AutoTranscriptionQueue {
             return
         }
 
-        for recording in selected {
+        let repairAt = status.repairBeforePriority == true ? 0 : promoted.count
+        if repairAt > 0 { status.repairBeforePriority = true }
+        for (offset, recording) in selected.enumerated() {
+            if recentSince == nil, offset == repairAt {
+                try Task.checkCancellation()
+                try await beforeChargingBacklog()
+                status.repairBeforePriority = nil
+            }
             try Task.checkCancellation()
             // A sync can begin during recognition. Yield between clips, before
             // recording an attempt or moving the cursor for the next one.
@@ -403,7 +429,9 @@ public actor AutoTranscriptionQueue {
             let priorInterruption = status.recentInterruptions?[recording.id]
             let input = recording.source.recognitionInput
             let count = (prior?.revision == input ? prior?.count ?? 0 : 0) + 1
-            if recentSince == nil { status.cursor = .init(start: recording.source.start, id: recording.id) }
+            if recentSince == nil, !promoted.contains(recording.id) {
+                status.cursor = .init(start: recording.source.start, id: recording.id)
+            }
             if status.attempts == nil { status.attempts = [:] }
             if recentSince == nil { status.attempts?[recording.id] = .init(revision: input, count: count) }
             let lastAttempt = recentSince == nil && count >= Self.attemptLimit
@@ -485,6 +513,9 @@ public actor AutoTranscriptionQueue {
                 try Task.checkCancellation()
                 status.lastFailure = "\(recording.id): \(error.localizedDescription)"
             }
+            // With only priority clips there was no older-work boundary.
+            // A completed pass will run its normal post-transcription repair.
+            if recentSince == nil, offset == selected.count - 1 { status.repairBeforePriority = nil }
             track()
             try await store.saveStatus(status)
             if completedClips != savedBefore { await didSaveClip(status.queuedCount) }

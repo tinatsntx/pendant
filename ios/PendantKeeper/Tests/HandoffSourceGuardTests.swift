@@ -231,7 +231,10 @@ final class HandoffSourceGuardTests: XCTestCase {
         // Automatic transcription: its own scan, shown in the lists as on `main` (Codex findings 1 and 2
         // of the review of 7dd4031).
         let auto = try source("KeeperAutoTranscription.swift")
-        let refresh = section(auto, from: "private func refresh() async throws -> RecordingIndex.Snapshot {", to: "\n    }\n")
+        let reader = section(auto, from: "private func refresh() async throws -> RecordingIndex.Snapshot {", to: "\n    }\n")
+        XCTAssertTrue(reader.contains("let generation = KeeperArchive.privacyGeneration"))
+        XCTAssertTrue(reader.contains("scans.read(generation: generation) { try await self.scanArchive() }"))
+        let refresh = section(auto, from: "private func scanArchive() async throws -> RecordingIndex.Snapshot {", to: "\n    }\n")
         XCTAssertTrue(refresh.contains("let snapshot = try await KeeperTranscriptionScan.scan("))
         XCTAssertTrue(refresh.contains("finish: media.beginScan(),"))
         XCTAssertTrue(refresh.contains("locked: { !UIApplication.shared.isProtectedDataAvailable },"))

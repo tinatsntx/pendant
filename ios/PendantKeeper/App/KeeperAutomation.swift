@@ -19,6 +19,8 @@ final class KeeperAutomation {
     private let requestCharging: @MainActor (_ earliest: Date?) throws -> Void
     var requestRecent: (@MainActor (Date?) throws -> Void)?
     private var recentJob: Task<Void, Never>?
+    private var recentBudget: RecentSpeechBudget?
+    private var recentBackground: IPhoneBackgroundTask?
     private var recentGeneration: UInt64 = 0
     private var processingRecent = false
     private var recentRequested = false
@@ -102,6 +104,8 @@ final class KeeperAutomation {
         recentRequested = false
         recentJob?.cancel()
         recentJob = nil
+        recentBudget = nil
+        recentBackground = nil
         recentRunning = false
         recentStatus = nil
     }
@@ -158,22 +162,23 @@ final class KeeperAutomation {
         recentRequested = false
         recentGeneration &+= 1
         let generation = recentGeneration
+        let budget = RecentSpeechBudget()
+        recentBudget = budget
         let background = IPhoneBackgroundTask(name: "Finish recent conversations")
+        recentBackground = background
         if !catchUp.running {
-            background.begin(expiration: { [weak self] in
-                // IPhoneBackgroundTask ends the UIKit assertion itself after
-                // this callback, including when a continued task took over.
-                guard let self, self.recentGeneration == generation, !self.catchUp.running else { return }
-                self.retryBlockedWake(engine)
-                self.stopRecentWork()
-            })
+            armShort(background, budget: budget, engine: engine)
         }
         recentJob = Task {
             defer { background.end() }
+            var succeeded = false
             defer {
+                budget.finish(succeeded && !Task.isCancelled)
                 if generation == recentGeneration {
                     finishSpeechRefresh()
                     recentJob = nil
+                    recentBudget = nil
+                    recentBackground = nil
                     recentRunning = false
                     recentRequested = false
                 }
@@ -185,6 +190,7 @@ final class KeeperAutomation {
                     try Task.checkCancellation()
                     let pass = try await processRecent(auto, engine: engine, deadline: .now + 4 * 60, expiration: nil)
                     try Task.checkCancellation()
+                    succeeded = true
                     let active = UIApplication.shared.applicationState == .active
                     guard canReadRecent(engine) else { break }
                     guard ((active || catchUp.running) && recentRequested) ||
@@ -203,6 +209,7 @@ final class KeeperAutomation {
                     updateRecentWork(engine: engine, access: speechAccess(engine))
                 }
             } catch {
+                succeeded = false
                 if !Task.isCancelled {
                     catchUp.finish(success: false)
                     retryBlockedWake(engine)
@@ -214,6 +221,41 @@ final class KeeperAutomation {
 
     private func canReadRecent(_ engine: SyncEngine) -> Bool {
         speechAccess(engine) == .ready
+    }
+
+    private func armShort(_ background: IPhoneBackgroundTask, budget: RecentSpeechBudget, engine: SyncEngine) {
+        background.begin(expiration: { [weak self] in
+            guard let self, self.recentBudget === budget, budget.expireShort(), !self.catchUp.running else { return }
+            self.retryBlockedWake(engine)
+            self.stopRecentWork()
+        })
+    }
+
+    /// The recent task can arrive after the idle observer has already started
+    /// the same work. Let the writer keep its place, including mid-recognition.
+    fileprivate func extendRecentJob(engine: SyncEngine, task: BGProcessingTask, completion: TaskCompletion) -> Bool {
+        guard UIApplication.shared.applicationState == .background,
+              !processingRecent, !catchUp.running, canReadRecent(engine),
+              let budget = recentBudget, budget.adopt({ success in
+                  if success { completion.finishSpeech(engine: engine) }
+                  else { completion.finish(false) }
+              }) else { return false }
+        task.expirationHandler = { @Sendable [weak self, weak budget] in
+            Task { @MainActor in
+                if completion.expireSpeechSync(engine: engine) { return }
+                guard let budget, budget.expireProcessing(), let self, self.recentBudget === budget,
+                      !self.catchUp.running else { return }
+                if UIApplication.shared.applicationState != .background,
+                   let background = self.recentBackground, budget.rearmShort() {
+                    self.armShort(background, budget: budget, engine: engine)
+                    return
+                }
+                self.retryBlockedWake(engine)
+                self.stopRecentWork()
+            }
+        }
+        engine.automation?.noteBackground("Extending automatic transcription", at: Date())
+        return true
     }
 
     private func recentWake(_ engine: SyncEngine, occupied: Bool) -> RecentWake {
@@ -563,8 +605,25 @@ final class SpeechCatchUp {
 @MainActor
 fileprivate final class TaskCompletion {
     private var task: BGTask?
+    private var speechSync: UUID?
     var isPending: Bool { task != nil }
     init(_ task: BGTask) { self.task = task }
+
+    func finishSpeech(engine: SyncEngine) {
+        guard isPending, !Task.isCancelled else { finish(false); return }
+        let id = UUID()
+        speechSync = id
+        engine.checkAfterSpeech(id: id) { self.finish($0) }
+    }
+
+    /// The original expiration handler stays installed through the handoff.
+    /// A late expiration must never cancel another scheduler request.
+    func expireSpeechSync(engine: SyncEngine) -> Bool {
+        guard isPending, let speechSync else { return false }
+        engine.expireRefresh(id: speechSync)
+        finish(false)
+        return true
+    }
     func handleSyncExpiration(engine: SyncEngine, id: UUID) {
         task?.expirationHandler = { @Sendable in
             Task { @MainActor in
@@ -644,18 +703,21 @@ final class IPhoneAutomation: KeeperAutomationServices {
                 self.recentQueued = false
                 self.recentEarliest = nil
                 let completion = TaskCompletion(task)
+                if automation.extendRecentJob(engine: engine, task: task, completion: completion) { return }
                 let expiration = ChargingExpiration { completion.finish(false) }
                 let job = Task { @MainActor in
                     do {
                         try await automation.onRecentProcessing(engine: engine, deadline: .now + 3 * 60, expiration: expiration)
-                        completion.finish(!Task.isCancelled)
+                        completion.finishSpeech(engine: engine)
                     } catch { completion.finish(false) }
                 }
                 task.expirationHandler = {
                     job.cancel()
                     // Recognition may take longer to unwind than the expiration
                     // grace period. Request the next wake before releasing iOS.
-                    Task { @MainActor in automation.retryBlockedWake(engine) }
+                    Task { @MainActor in
+                        if !completion.expireSpeechSync(engine: engine) { automation.retryBlockedWake(engine) }
+                    }
                     DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { expiration.endedGracePeriod() }
                 }
             }
@@ -700,11 +762,12 @@ final class IPhoneAutomation: KeeperAutomationServices {
                 let job = Task { @MainActor in
                     do {
                         try await automation.onChargingProcessing(engine: engine, deadline: deadline, expiration: expiration)
-                        completion.finish(!Task.isCancelled)
+                        completion.finishSpeech(engine: engine)
                     } catch { completion.finish(false) }
                 }
                 task.expirationHandler = {
                     job.cancel()
+                    Task { @MainActor in _ = completion.expireSpeechSync(engine: engine) }
                     DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { expiration.endedGracePeriod() }
                 }
             }

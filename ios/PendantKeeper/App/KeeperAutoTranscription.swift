@@ -45,6 +45,48 @@ final class RecentSpeechObserver {
     }
 }
 
+/// One per automatic writer. A processing delivery may extend an existing
+/// UIKit assertion. Neither expiry may cancel work still covered by the other.
+@MainActor
+final class RecentSpeechBudget {
+    private var shortExpired = false
+    private var processing: ((Bool) -> Void)?
+    private var done = false
+
+    func adopt(_ completion: @escaping (Bool) -> Void) -> Bool {
+        guard !done, processing == nil, !shortExpired else { return false }
+        processing = completion
+        return true
+    }
+
+    func expireShort() -> Bool {
+        shortExpired = true
+        return !done && processing == nil
+    }
+
+    func expireProcessing() -> Bool {
+        guard let completion = processing else { return false }
+        processing = nil
+        completion(false)
+        return shortExpired && !done
+    }
+
+    /// Returning to the app can end a processing grant mid-clip. Re-arm
+    /// UIKit before the next app switch even if no other observer fires.
+    func rearmShort() -> Bool {
+        guard shortExpired, processing == nil, !done else { return false }
+        shortExpired = false
+        return true
+    }
+
+    func finish(_ success: Bool) {
+        done = true
+        let completion = processing
+        processing = nil
+        completion?(success)
+    }
+}
+
 /// A blocked speech delivery must not submit an immediate copy of itself.
 /// Disk and recovery faults wait for the engine to signal that work can resume.
 enum RecentWake: Equatable {
@@ -122,7 +164,59 @@ final class KeeperChargingStart {
     }
 }
 
-/// The scan automatic transcription works from: always its own, exactly as on `main`.
+/// Scheduling and the speech writer use the same automatic scan when they overlap.
+/// Never reuse a completed read or borrow a snapshot from a view or the privacy index.
+@MainActor
+final class AutomaticSpeechRead<Value: Sendable> {
+    @MainActor private final class Flight {
+        let id: UUID
+        let generation: UInt64
+        let task: Task<Value, Error>
+        var readers = Set<UUID>()
+        init(id: UUID, generation: UInt64, task: Task<Value, Error>) {
+            self.id = id
+            self.generation = generation
+            self.task = task
+        }
+    }
+
+    private var current: Flight?
+
+    func read(generation: UInt64, operation: @escaping @MainActor () async throws -> Value) async throws -> Value {
+        try Task.checkCancellation()
+        let flight: Flight
+        if let current, current.generation == generation, !current.task.isCancelled {
+            flight = current
+        } else {
+            let id = UUID()
+            let task = Task { @MainActor in
+                defer { if self.current?.id == id { self.current = nil } }
+                try Task.checkCancellation()
+                return try await operation()
+            }
+            flight = Flight(id: id, generation: generation, task: task)
+            current = flight
+        }
+        let reader = UUID()
+        flight.readers.insert(reader)
+        defer { release(reader, from: flight) }
+        return try await withTaskCancellationHandler {
+            let result = await flight.task.result
+            try Task.checkCancellation()
+            return try result.get()
+        } onCancel: {
+            Task { @MainActor in self.release(reader, from: flight) }
+        }
+    }
+
+    private func release(_ reader: UUID, from flight: Flight) {
+        guard flight.readers.remove(reader) != nil, flight.readers.isEmpty else { return }
+        if current === flight { current = nil }
+        flight.task.cancel()
+    }
+}
+
+/// Automatic transcription always works from its own scan.
 @MainActor
 enum KeeperTranscriptionScan {
     /// `main`'s lock rule: closed, protected pages can look like a shorter recording, so a scan made
@@ -181,6 +275,7 @@ import UIKit
 @MainActor
 final class KeeperAutoTranscription {
     private let media: KeeperMedia
+    private let scans = AutomaticSpeechRead<RecordingIndex.Snapshot>()
     private let store: TranscriptStore
     private let queue: AutoTranscriptionQueue
     private let requestCharging: @MainActor (_ earliest: Date?) throws -> Void
@@ -286,9 +381,12 @@ final class KeeperAutoTranscription {
         let byID = Dictionary(uniqueKeysWithValues: snapshot.recordings.map { ($0.id, $0) })
         let index = media.index
         let summarizer = DailySummarizer()
-        // Finish notes left by an interrupted run before potentially slow recognition.
-        if recentSince == nil { try await summarizer.regenerateChangedDays(in: store) }
+        // A charging wake can be the first chance to recognize the latest hour.
+        // Repair interrupted notes before the older backlog can consume the rest.
+        let hour = Date().addingTimeInterval(-3600)
         try await queue.run(recordings, deadline: deadline, recentSince: recentSince, olderLimit: olderLimit,
+                            chargingPrioritySince: recentSince == nil ? hour : nil,
+                            beforeChargingBacklog: { [store] in try await summarizer.regenerateChangedDays(in: store) },
                             mayStartClip: { await mayStartClip() }, didSaveClip: { await didSaveClip($0) }) { id in
             try Task.checkCancellation()
             guard let recording = byID[id], !recording.inICloudDrive else { throw CocoaError(.fileReadNoSuchFile) }
@@ -297,10 +395,13 @@ final class KeeperAutoTranscription {
         if recentSince == nil { try await summarizer.regenerateChangedDays(in: store) }
     }
 
-    /// This run's own scan, as on `main` (`KeeperTranscriptionScan.scan`), shown in the lists as on `main`
-    /// (`KeeperMedia.update`). The privacy index hears of it through `KeeperMedia.beginScan`, which numbers
-    /// it before it reads, so an older scan never publishes over a newer one there.
     private func refresh() async throws -> RecordingIndex.Snapshot {
+        // A commit, move, lock or unlock separates readers, even within one sync.
+        let generation = KeeperArchive.privacyGeneration
+        return try await scans.read(generation: generation) { try await self.scanArchive() }
+    }
+
+    private func scanArchive() async throws -> RecordingIndex.Snapshot {
         let index = media.index
         let snapshot = try await KeeperTranscriptionScan.scan(
             read: { try await Self.background { try index.refresh() } }, finish: media.beginScan(),
