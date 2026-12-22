@@ -1,0 +1,287 @@
+{
+ "data": {
+  "lifelogs": [
+   {
+    "id": "demo-2026-10-03-1",
+    "title": "Sorting the seed library",
+    "markdown": "# Sorting the seed library\n\n## Finding a system\n\n- Odette: I found three envelopes marked beans, question mark.\n\n- You: Let's grow one of each and label them properly this time.\n\n- Odette: The library table is ours until noon, so we could sort by planting month.\n\n- You: Month first, then colour. People remember the colour of a flower.\n\n## Before the swap\n\n- Odette: The seed swap is on the seventeenth. We need forty more envelopes.\n\n- You: I'll fold them from the old maps. They look nicer than plain paper.\n\n- Odette: Keep one map back. The one with the river is too good to cut up.",
+    "startTime": "2026-10-03T08:06:00.000-05:00",
+    "endTime": "2026-10-03T08:06:43.100-05:00",
+    "contents": [
+     {
+      "type": "heading1",
+      "content": "Sorting the seed library"
+     },
+     {
+      "type": "heading2",
+      "content": "Finding a system"
+     },
+     {
+      "type": "blockquote",
+      "content": "I found three envelopes marked beans, question mark.",
+      "speakerName": "Odette",
+      "startTime": "2026-10-03T08:06:00.000-05:00",
+      "endTime": "2026-10-03T08:06:03.700-05:00",
+      "startOffsetMs": 0,
+      "endOffsetMs": 3700
+     },
+     {
+      "type": "blockquote",
+      "content": "Let's grow one of each and label them properly this time.",
+      "speakerName": "You",
+      "startTime": "2026-10-03T08:06:04.500-05:00",
+      "endTime": "2026-10-03T08:06:09.300-05:00",
+      "startOffsetMs": 4500,
+      "endOffsetMs": 9300
+     },
+     {
+      "type": "blockquote",
+      "content": "The library table is ours until noon, so we could sort by planting month.",
+      "speakerName": "Odette",
+      "startTime": "2026-10-03T08:06:10.100-05:00",
+      "endTime": "2026-10-03T08:06:16.100-05:00",
+      "startOffsetMs": 10100,
+      "endOffsetMs": 16100
+     },
+     {
+      "type": "blockquote",
+      "content": "Month first, then colour. People remember the colour of a flower.",
+      "speakerName": "You",
+      "startTime": "2026-10-03T08:06:16.900-05:00",
+      "endTime": "2026-10-03T08:06:21.700-05:00",
+      "startOffsetMs": 16900,
+      "endOffsetMs": 21700
+     },
+     {
+      "type": "heading2",
+      "content": "Before the swap"
+     },
+     {
+      "type": "blockquote",
+      "content": "The seed swap is on the seventeenth. We need forty more envelopes.",
+      "speakerName": "Odette",
+      "startTime": "2026-10-03T08:06:22.500-05:00",
+      "endTime": "2026-10-03T08:06:27.700-05:00",
+      "startOffsetMs": 22500,
+      "endOffsetMs": 27700
+     },
+     {
+      "type": "blockquote",
+      "content": "I'll fold them from the old maps. They look nicer than plain paper.",
+      "speakerName": "You",
+      "startTime": "2026-10-03T08:06:28.500-05:00",
+      "endTime": "2026-10-03T08:06:34.100-05:00",
+      "startOffsetMs": 28500,
+      "endOffsetMs": 34100
+     },
+     {
+      "type": "blockquote",
+      "content": "Keep one map back. The one with the river is too good to cut up.",
+      "speakerName": "Odette",
+      "startTime": "2026-10-03T08:06:34.900-05:00",
+      "endTime": "2026-10-03T08:06:41.300-05:00",
+      "startOffsetMs": 34900,
+      "endOffsetMs": 41300
+     }
+    ]
+   },
+   {
+    "id": "demo-2026-10-03-2",
+    "title": "The gate that sings",
+    "markdown": "# The gate that sings\n\n- Bram: Your gate is playing the same two notes every time the wind gets up.\n\n- You: I know. The cat has started answering it.\n\n- Bram: It's only the top hinge. A drop of oil and a quarter turn on the screw.\n\n- You: Can I borrow your long screwdriver? Mine is holding up a tomato plant.\n\n- Bram: Keep it until Tuesday. Then I need it for the bird box.",
+    "startTime": "2026-10-03T12:08:00.000-05:00",
+    "endTime": "2026-10-03T12:08:32.300-05:00",
+    "contents": [
+     {
+      "type": "heading1",
+      "content": "The gate that sings"
+     },
+     {
+      "type": "blockquote",
+      "content": "Your gate is playing the same two notes every time the wind gets up.",
+      "speakerName": "Bram",
+      "startTime": "2026-10-03T12:08:00.000-05:00",
+      "endTime": "2026-10-03T12:08:06.000-05:00",
+      "startOffsetMs": 0,
+      "endOffsetMs": 6000
+     },
+     {
+      "type": "blockquote",
+      "content": "I know. The cat has started answering it.",
+      "speakerName": "You",
+      "startTime": "2026-10-03T12:08:06.800-05:00",
+      "endTime": "2026-10-03T12:08:10.500-05:00",
+      "startOffsetMs": 6800,
+      "endOffsetMs": 10500
+     },
+     {
+      "type": "blockquote",
+      "content": "It's only the top hinge. A drop of oil and a quarter turn on the screw.",
+      "speakerName": "Bram",
+      "startTime": "2026-10-03T12:08:11.300-05:00",
+      "endTime": "2026-10-03T12:08:18.100-05:00",
+      "startOffsetMs": 11300,
+      "endOffsetMs": 18100
+     },
+     {
+      "type": "blockquote",
+      "content": "Can I borrow your long screwdriver? Mine is holding up a tomato plant.",
+      "speakerName": "You",
+      "startTime": "2026-10-03T12:08:18.900-05:00",
+      "endTime": "2026-10-03T12:08:24.500-05:00",
+      "startOffsetMs": 18900,
+      "endOffsetMs": 24500
+     },
+     {
+      "type": "blockquote",
+      "content": "Keep it until Tuesday. Then I need it for the bird box.",
+      "speakerName": "Bram",
+      "startTime": "2026-10-03T12:08:25.300-05:00",
+      "endTime": "2026-10-03T12:08:30.500-05:00",
+      "startOffsetMs": 25300,
+      "endOffsetMs": 30500
+     }
+    ]
+   },
+   {
+    "id": "demo-2026-10-03-3",
+    "title": "A walk on Sunday",
+    "markdown": "# A walk on Sunday\n\n## The plan\n\n- You: Let's meet at the trailhead at nine. I'll bring the coffee.\n\n- Wren: Nine is fine. The ridge path is open again, and it's drier than the creek.\n\n- You: Ridge up, creek down? We can turn round if it's muddy.\n\n- Wren: Good. I'll bring the small telescope. The hawks are moving this week.\n\n## Who brings what\n\n- You: Coffee, pears, and the first aid kit for me.\n\n- Wren: Telescope, sandwiches, and a dry pair of socks for whoever falls in.",
+    "startTime": "2026-10-03T14:41:00.000-05:00",
+    "endTime": "2026-10-03T14:41:36.300-05:00",
+    "contents": [
+     {
+      "type": "heading1",
+      "content": "A walk on Sunday"
+     },
+     {
+      "type": "heading2",
+      "content": "The plan"
+     },
+     {
+      "type": "blockquote",
+      "content": "Let's meet at the trailhead at nine. I'll bring the coffee.",
+      "speakerName": "You",
+      "startTime": "2026-10-03T14:41:00.000-05:00",
+      "endTime": "2026-10-03T14:41:04.800-05:00",
+      "startOffsetMs": 0,
+      "endOffsetMs": 4800
+     },
+     {
+      "type": "blockquote",
+      "content": "Nine is fine. The ridge path is open again, and it's drier than the creek.",
+      "speakerName": "Wren",
+      "startTime": "2026-10-03T14:41:05.600-05:00",
+      "endTime": "2026-10-03T14:41:12.000-05:00",
+      "startOffsetMs": 5600,
+      "endOffsetMs": 12000
+     },
+     {
+      "type": "blockquote",
+      "content": "Ridge up, creek down? We can turn round if it's muddy.",
+      "speakerName": "You",
+      "startTime": "2026-10-03T14:41:12.800-05:00",
+      "endTime": "2026-10-03T14:41:17.600-05:00",
+      "startOffsetMs": 12800,
+      "endOffsetMs": 17600
+     },
+     {
+      "type": "blockquote",
+      "content": "Good. I'll bring the small telescope. The hawks are moving this week.",
+      "speakerName": "Wren",
+      "startTime": "2026-10-03T14:41:18.400-05:00",
+      "endTime": "2026-10-03T14:41:23.600-05:00",
+      "startOffsetMs": 18400,
+      "endOffsetMs": 23600
+     },
+     {
+      "type": "heading2",
+      "content": "Who brings what"
+     },
+     {
+      "type": "blockquote",
+      "content": "Coffee, pears, and the first aid kit for me.",
+      "speakerName": "You",
+      "startTime": "2026-10-03T14:41:24.400-05:00",
+      "endTime": "2026-10-03T14:41:28.500-05:00",
+      "startOffsetMs": 24400,
+      "endOffsetMs": 28500
+     },
+     {
+      "type": "blockquote",
+      "content": "Telescope, sandwiches, and a dry pair of socks for whoever falls in.",
+      "speakerName": "Wren",
+      "startTime": "2026-10-03T14:41:29.300-05:00",
+      "endTime": "2026-10-03T14:41:34.500-05:00",
+      "startOffsetMs": 29300,
+      "endOffsetMs": 34500
+     }
+    ]
+   },
+   {
+    "id": "demo-2026-10-03-4",
+    "title": "Dumplings, second attempt",
+    "markdown": "# Dumplings, second attempt\n\n- Odette: Less water this time. Last week's dough could have been wallpaper paste.\n\n- You: Two hundred grams of flour, one hundred of water, and we wait half an hour.\n\n- Odette: What's in the filling?\n\n- You: Mushroom, cabbage and too much ginger. I like too much ginger.\n\n- Odette: Write it down, then. You never remember what worked.",
+    "startTime": "2026-10-03T18:07:00.000-05:00",
+    "endTime": "2026-10-03T18:07:27.600-05:00",
+    "contents": [
+     {
+      "type": "heading1",
+      "content": "Dumplings, second attempt"
+     },
+     {
+      "type": "blockquote",
+      "content": "Less water this time. Last week's dough could have been wallpaper paste.",
+      "speakerName": "Odette",
+      "startTime": "2026-10-03T18:07:00.000-05:00",
+      "endTime": "2026-10-03T18:07:05.200-05:00",
+      "startOffsetMs": 0,
+      "endOffsetMs": 5200
+     },
+     {
+      "type": "blockquote",
+      "content": "Two hundred grams of flour, one hundred of water, and we wait half an hour.",
+      "speakerName": "You",
+      "startTime": "2026-10-03T18:07:06.000-05:00",
+      "endTime": "2026-10-03T18:07:12.400-05:00",
+      "startOffsetMs": 6000,
+      "endOffsetMs": 12400
+     },
+     {
+      "type": "blockquote",
+      "content": "What's in the filling?",
+      "speakerName": "Odette",
+      "startTime": "2026-10-03T18:07:13.200-05:00",
+      "endTime": "2026-10-03T18:07:15.300-05:00",
+      "startOffsetMs": 13200,
+      "endOffsetMs": 15300
+     },
+     {
+      "type": "blockquote",
+      "content": "Mushroom, cabbage and too much ginger. I like too much ginger.",
+      "speakerName": "You",
+      "startTime": "2026-10-03T18:07:16.100-05:00",
+      "endTime": "2026-10-03T18:07:20.900-05:00",
+      "startOffsetMs": 16100,
+      "endOffsetMs": 20900
+     },
+     {
+      "type": "blockquote",
+      "content": "Write it down, then. You never remember what worked.",
+      "speakerName": "Odette",
+      "startTime": "2026-10-03T18:07:21.700-05:00",
+      "endTime": "2026-10-03T18:07:25.800-05:00",
+      "startOffsetMs": 21700,
+      "endOffsetMs": 25800
+     }
+    ]
+   }
+  ]
+ },
+ "meta": {
+  "lifelogs": {
+   "nextCursor": null,
+   "count": 4
+  }
+ }
+}

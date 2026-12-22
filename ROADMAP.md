@@ -15,8 +15,7 @@ What is planned, what might come later, and what we decided against. The [README
 **Website**
 
 - Replace the previous site with a "we've moved" page.
-- A Lifelog viewer that runs in your browser: open an export folder from your computer to read, search and listen. It will upload nothing and store nothing.
-- Made-up demo data, so the viewer can be tried and screenshots never show real recordings.
+- Screenshots made from the demo data, so they never show real recordings.
 
 **Then, in the app, in this order**
 

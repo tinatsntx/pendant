@@ -1,0 +1,94 @@
+/* The viewer and its demo. Colours and type come from ../css/site.css. */
+[hidden] { display: none !important; }
+
+button, input, select { font: inherit; color: inherit; }
+button { cursor: pointer; }
+.soft { color: var(--soft); font-size: .95rem; }
+.quiet { padding: .35rem .8rem; border: 1px solid var(--soft); border-radius: .5rem; background: var(--panel); color: var(--teal); }
+.quiet:hover:enabled { border-color: var(--teal); }
+.quiet:disabled { opacity: .45; cursor: default; }
+.time { color: var(--soft); font-size: .9rem; font-variant-numeric: tabular-nums; }
+
+/* The real file input stays reachable by keyboard; the label is what people see. */
+#opener > p { max-width: 42rem; }
+.drop { max-width: 42rem; padding: 1rem 1.5rem; border: 2px dashed var(--soft); border-radius: .75rem; background: var(--panel); }
+.drop label { cursor: pointer; }
+.drop input { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+.drop:focus-within label { outline: 3px solid var(--orange); outline-offset: 3px; }
+
+.checks { padding: .25rem 1.1rem; border: 1px solid var(--line); border-radius: .6rem; background: var(--panel); }
+.checks.warning { padding: .25rem 1.1rem; border: 2px solid var(--orange); }
+.checks summary { margin-block: .75rem; cursor: pointer; color: var(--teal); }
+.files { padding-left: 1.2rem; font-size: .95rem; }
+.files code { unicode-bidi: isolate; overflow-wrap: anywhere; font-weight: 650; }
+
+.browse { display: grid; gap: 1.5rem 3rem; margin-top: 1.5rem; }
+.browse > * { min-width: 0; }
+.side label { display: block; font-weight: 650; color: var(--teal); }
+.side input, .side select { width: 100%; padding: .5rem .7rem; border: 1px solid var(--soft); border-radius: .5rem; background: var(--panel); }
+.calendar { width: 100%; border-collapse: collapse; table-layout: fixed; text-align: center; font-variant-numeric: tabular-nums; }
+.calendar th { color: var(--soft); font-size: .8rem; font-weight: 600; }
+.calendar td { padding: 1px; color: var(--soft); }
+.calendar button { position: relative; width: 100%; padding: .3rem 0; border: 1px solid var(--teal); border-radius: .4rem; background: var(--panel); color: var(--ink); font-weight: 650; }
+.calendar button[data-level="1"] { background: #d5e4e3; }
+.calendar button[data-level="2"] { background: #a9cac8; }
+.calendar button[data-level="3"] { background: #2b6f76; color: #fff; }
+.calendar button[data-level="4"] { background: var(--teal); color: #fff; }
+.calendar button[aria-current] { box-shadow: 0 0 0 3px var(--orange); }
+.calendar .flag { position: absolute; top: -.35rem; right: -.2rem; width: 1.05rem; border-radius: 50%; background: var(--orange); color: var(--ink); font-size: .75rem; font-weight: 700; line-height: 1.05rem; }
+
+.dayhead { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .5rem 1.5rem; }
+.dayhead h2, #results h2 { margin: 0; }
+.dayhead h2:focus { outline: none; }
+.steps-row { display: flex; gap: .5rem; }
+.note { padding-left: .8rem; border-left: 3px solid var(--orange); }
+
+.strip { margin: 1.25rem 0 1.5rem; }
+.strip figcaption { color: var(--soft); font-size: .95rem; }
+.strip figcaption strong { color: var(--ink); }
+.plot { position: relative; height: 5.5rem; margin-top: 1.6rem; border-bottom: 1px solid var(--soft); cursor: pointer; }
+.plot > .bar { position: absolute; bottom: 5px; max-height: calc(100% - 5px); min-width: 3px; border-radius: 2px 2px 0 0; background: var(--teal); }
+.plot > .sound { position: absolute; bottom: 0; height: 3px; background: #7d9f9d; border-inline: 1px solid var(--cream); }
+.plot > .private { position: absolute; inset-block: 0; }
+.private { background: repeating-linear-gradient(135deg, #b9c3bd 0 2px, transparent 2px 7px); }
+.tip { position: absolute; bottom: 100%; padding: .1rem .5rem; border-radius: .35rem; background: var(--ink); color: #fff; font-size: .85rem; white-space: nowrap; pointer-events: none; }
+.hours { position: relative; height: 1.5rem; color: var(--soft); font-size: .85rem; }
+.hours span { position: absolute; white-space: nowrap; }
+.legend { display: flex; flex-wrap: wrap; gap: .25rem 1.25rem; margin: .25rem 0 0; padding: 0; list-style: none; color: var(--soft); font-size: .88rem; }
+.legend li { margin: 0; }
+.legend i { display: inline-block; width: .9rem; height: .8rem; margin-right: .4rem; vertical-align: -.05rem; }
+.legend .bar { width: .3rem; background: var(--teal); }
+.legend .sound { height: 3px; background: #7d9f9d; vertical-align: .25rem; }
+.legend .private { border: 1px solid #b9c3bd; }
+
+.card { margin: .75rem 0; padding: .8rem 1.1rem; border: 1px solid var(--line); border-radius: .75rem; background: var(--panel); }
+.card summary { cursor: pointer; }
+.card h4 { display: inline; margin: 0 .6rem; color: var(--teal); font-size: 1.1rem; }
+.card.withheld { background: none; border-style: dashed; border-color: var(--soft); }
+.card.withheld h4 { margin-left: 0; }
+.card.withheld p { margin: .2rem 0 0; }
+.lines { margin: .8rem 0 0; padding: 0; list-style: none; }
+.lines li { display: grid; grid-template-columns: 7.5rem 1fr; gap: 0 1rem; align-items: baseline; margin: 0; padding: .2rem .3rem; border-radius: .35rem; }
+.lines li.heading { display: block; margin-top: .6rem; color: var(--teal); font-weight: 650; }
+.words { white-space: pre-wrap; overflow-wrap: anywhere; min-width: 0; }
+.play { padding: 0 .4rem; border: 1px solid transparent; border-radius: .35rem; background: none; color: var(--teal); font-size: .9rem; font-variant-numeric: tabular-nums; text-align: left; white-space: nowrap; }
+.play:hover { border-color: var(--teal); }
+.here { background: #ffe9db; }
+
+mark { padding: 0 .1em; border-radius: .2em; background: #ffd9c2; color: inherit; }
+.hit h3 { margin: 0 0 .5rem; }
+.hit p { margin: .15rem 0; overflow-wrap: anywhere; }
+.hit .context { color: var(--soft); }
+.hit button { margin-top: .5rem; }
+
+.player { position: sticky; bottom: 0; display: flex; flex-wrap: wrap; align-items: center; gap: .5rem 1rem; margin-top: 1.5rem; padding: .6rem 1rem; border: 1px solid var(--soft); border-radius: .75rem .75rem 0 0; background: var(--panel); box-shadow: 0 -4px 16px rgb(18 40 43 / .12); }
+.player p { flex: 1 1 18rem; margin: 0; font-size: .95rem; }
+.player audio { flex: 1 1 18rem; height: 2.6rem; }
+
+@media (min-width: 56rem) {
+  .browse { grid-template-columns: 17rem 1fr; align-items: start; }
+  .side { position: sticky; top: 0; }
+}
+@media (max-width: 34rem) {
+  .lines li { grid-template-columns: 1fr; }
+}

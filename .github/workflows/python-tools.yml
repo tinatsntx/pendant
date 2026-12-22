@@ -6,6 +6,7 @@ on:
     paths:
       - '*.py'
       - 'tests/**'
+      - 'site/**'
       - 'requirements-test.txt'
       - '.github/workflows/python-tools.yml'
       - '.github/workflows/pendant-core.yml'

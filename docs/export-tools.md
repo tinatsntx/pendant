@@ -76,6 +76,8 @@ python archive_verify.py scan "D:\path\to\LimitlessArchive\api-export" --out "D:
 
 **Request volume:** each day takes 12 audio requests (2-hour windows) plus one or more lifelog requests, at most about 150 a minute. A year of data takes roughly half an hour.
 
+To read, search and play the folder in a browser, open it in the [Lifelog viewer](https://tinatsntx.github.io/pendant/lifelog.html). Nothing is uploaded.
+
 ## Tests
 
 The tests use synthetic tones, synthetic JSON and a local fake API server only. No real recordings, account or key are involved.

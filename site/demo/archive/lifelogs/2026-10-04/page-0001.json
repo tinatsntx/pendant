@@ -1,0 +1,194 @@
+{
+ "data": {
+  "lifelogs": [
+   {
+    "id": "demo-2026-10-04-1",
+    "title": "Hawks from the ridge",
+    "markdown": "# Hawks from the ridge\n\n## Counting\n\n- Wren: Eleven so far, and two I couldn't be sure of.\n\n- You: Put the two down as maybes. Someone always argues with a round number.\n\n- Wren: There, over the water tower. It's turning, look at the tail.\n\n- You: Got it. That makes twelve, and a very cold cup of coffee.\n\n## The way down\n\n- Wren: The creek path is a creek. Shall we go back along the ridge?\n\n- You: Ridge. I like these socks.",
+    "startTime": "2026-10-04T10:04:00.000-05:00",
+    "endTime": "2026-10-04T10:04:33.900-05:00",
+    "contents": [
+     {
+      "type": "heading1",
+      "content": "Hawks from the ridge"
+     },
+     {
+      "type": "heading2",
+      "content": "Counting"
+     },
+     {
+      "type": "blockquote",
+      "content": "Eleven so far, and two I couldn't be sure of.",
+      "speakerName": "Wren",
+      "startTime": "2026-10-04T10:04:00.000-05:00",
+      "endTime": "2026-10-04T10:04:04.400-05:00",
+      "startOffsetMs": 0,
+      "endOffsetMs": 4400
+     },
+     {
+      "type": "blockquote",
+      "content": "Put the two down as maybes. Someone always argues with a round number.",
+      "speakerName": "You",
+      "startTime": "2026-10-04T10:04:05.200-05:00",
+      "endTime": "2026-10-04T10:04:10.800-05:00",
+      "startOffsetMs": 5200,
+      "endOffsetMs": 10800
+     },
+     {
+      "type": "blockquote",
+      "content": "There, over the water tower. It's turning, look at the tail.",
+      "speakerName": "Wren",
+      "startTime": "2026-10-04T10:04:11.600-05:00",
+      "endTime": "2026-10-04T10:04:16.400-05:00",
+      "startOffsetMs": 11600,
+      "endOffsetMs": 16400
+     },
+     {
+      "type": "blockquote",
+      "content": "Got it. That makes twelve, and a very cold cup of coffee.",
+      "speakerName": "You",
+      "startTime": "2026-10-04T10:04:17.200-05:00",
+      "endTime": "2026-10-04T10:04:22.400-05:00",
+      "startOffsetMs": 17200,
+      "endOffsetMs": 22400
+     },
+     {
+      "type": "heading2",
+      "content": "The way down"
+     },
+     {
+      "type": "blockquote",
+      "content": "The creek path is a creek. Shall we go back along the ridge?",
+      "speakerName": "Wren",
+      "startTime": "2026-10-04T10:04:23.200-05:00",
+      "endTime": "2026-10-04T10:04:28.800-05:00",
+      "startOffsetMs": 23200,
+      "endOffsetMs": 28800
+     },
+     {
+      "type": "blockquote",
+      "content": "Ridge. I like these socks.",
+      "speakerName": "You",
+      "startTime": "2026-10-04T10:04:29.600-05:00",
+      "endTime": "2026-10-04T10:04:32.100-05:00",
+      "startOffsetMs": 29600,
+      "endOffsetMs": 32100
+     }
+    ]
+   },
+   {
+    "id": "demo-2026-10-04-2",
+    "title": "Returning the screwdriver",
+    "markdown": "# Returning the screwdriver\n\n- You: One long screwdriver, clean, and the gate has stopped singing.\n\n- Bram: I'll miss it. So will the cat.\n\n- You: Do you want a hand with the bird box on Tuesday?\n\n- Bram: Yes, please. Bring pencils. I've measured it twice and got two answers.",
+    "startTime": "2026-10-04T16:03:00.000-05:00",
+    "endTime": "2026-10-04T16:03:21.900-05:00",
+    "contents": [
+     {
+      "type": "heading1",
+      "content": "Returning the screwdriver"
+     },
+     {
+      "type": "blockquote",
+      "content": "One long screwdriver, clean, and the gate has stopped singing.",
+      "speakerName": "You",
+      "startTime": "2026-10-04T16:03:00.000-05:00",
+      "endTime": "2026-10-04T16:03:04.400-05:00",
+      "startOffsetMs": 0,
+      "endOffsetMs": 4400
+     },
+     {
+      "type": "blockquote",
+      "content": "I'll miss it. So will the cat.",
+      "speakerName": "Bram",
+      "startTime": "2026-10-04T16:03:05.200-05:00",
+      "endTime": "2026-10-04T16:03:08.500-05:00",
+      "startOffsetMs": 5200,
+      "endOffsetMs": 8500
+     },
+     {
+      "type": "blockquote",
+      "content": "Do you want a hand with the bird box on Tuesday?",
+      "speakerName": "You",
+      "startTime": "2026-10-04T16:03:09.300-05:00",
+      "endTime": "2026-10-04T16:03:14.100-05:00",
+      "startOffsetMs": 9300,
+      "endOffsetMs": 14100
+     },
+     {
+      "type": "blockquote",
+      "content": "Yes, please. Bring pencils. I've measured it twice and got two answers.",
+      "speakerName": "Bram",
+      "startTime": "2026-10-04T16:03:14.900-05:00",
+      "endTime": "2026-10-04T16:03:20.100-05:00",
+      "startOffsetMs": 14900,
+      "endOffsetMs": 20100
+     }
+    ]
+   },
+   {
+    "id": "demo-2026-10-04-3",
+    "title": "Planning the week",
+    "markdown": "# Planning the week\n\n- You: Bird box on Tuesday, envelopes by Thursday, and nothing at all on Friday.\n\n- Odette: Nothing at all is a good plan. Shall I hold you to it?\n\n- You: Please do. And remind me the dumplings need less ginger.\n\n- Odette: You said you liked too much ginger.\n\n- You: I said that before I ate them.",
+    "startTime": "2026-10-04T20:05:00.000-05:00",
+    "endTime": "2026-10-04T20:05:27.200-05:00",
+    "contents": [
+     {
+      "type": "heading1",
+      "content": "Planning the week"
+     },
+     {
+      "type": "blockquote",
+      "content": "Bird box on Tuesday, envelopes by Thursday, and nothing at all on Friday.",
+      "speakerName": "You",
+      "startTime": "2026-10-04T20:05:00.000-05:00",
+      "endTime": "2026-10-04T20:05:05.600-05:00",
+      "startOffsetMs": 0,
+      "endOffsetMs": 5600
+     },
+     {
+      "type": "blockquote",
+      "content": "Nothing at all is a good plan. Shall I hold you to it?",
+      "speakerName": "Odette",
+      "startTime": "2026-10-04T20:05:06.400-05:00",
+      "endTime": "2026-10-04T20:05:12.000-05:00",
+      "startOffsetMs": 6400,
+      "endOffsetMs": 12000
+     },
+     {
+      "type": "blockquote",
+      "content": "Please do. And remind me the dumplings need less ginger.",
+      "speakerName": "You",
+      "startTime": "2026-10-04T20:05:12.800-05:00",
+      "endTime": "2026-10-04T20:05:17.200-05:00",
+      "startOffsetMs": 12800,
+      "endOffsetMs": 17200
+     },
+     {
+      "type": "blockquote",
+      "content": "You said you liked too much ginger.",
+      "speakerName": "Odette",
+      "startTime": "2026-10-04T20:05:18.000-05:00",
+      "endTime": "2026-10-04T20:05:21.300-05:00",
+      "startOffsetMs": 18000,
+      "endOffsetMs": 21300
+     },
+     {
+      "type": "blockquote",
+      "content": "I said that before I ate them.",
+      "speakerName": "You",
+      "startTime": "2026-10-04T20:05:22.100-05:00",
+      "endTime": "2026-10-04T20:05:25.400-05:00",
+      "startOffsetMs": 22100,
+      "endOffsetMs": 25400
+     }
+    ]
+   }
+  ]
+ },
+ "meta": {
+  "lifelogs": {
+   "nextCursor": null,
+   "count": 3
+  }
+ }
+}
