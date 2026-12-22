@@ -54,9 +54,27 @@ public enum RecordingTime {
         root.appendingPathComponent("clock-holds/\(scope.directoryName)/\(index)")
     }
 
-    // Ledger mtimes may move on restore. Only a positive decision made on
-    // first receipt can establish trust. Old vetoes, absent files (including
-    // older archives), and unreadable receipts all leave the page Private.
+    static func backfillMarker(in root: URL) -> URL {
+        root.appendingPathComponent("clock-holds/backfill-v1")
+    }
+
+    static let backfillVersion = Data("complete".utf8)
+
+    /// Transcript access can precede the archive open on a cold launch.
+    /// Never build daily projections from a partial migration.
+    public static func backfillComplete(in root: URL) throws -> Bool {
+        let marker = backfillMarker(in: root)
+        guard try LocalFiles.exists(marker) else { return false }
+        let attributes = try marker.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey])
+        guard attributes.isRegularFile == true, attributes.isSymbolicLink == false,
+              attributes.fileSize == backfillVersion.count, try LocalFiles().read(marker) == backfillVersion else {
+            throw CoreError.storageFailure
+        }
+        return true
+    }
+
+    // After migration, only an explicit positive receipt can establish trust.
+    // A missing or unreadable receipt never falls back to a restored mtime.
     static func receipt(_ stamp: UInt64?, receivedAt: Date) -> Data {
         guard let stamp, trusted(stamp, receivedAt: receivedAt) != nil else { return Data([1]) }
         return Data("trusted \(stamp)".utf8)
@@ -150,6 +168,17 @@ final class Ledger {
 
     func entry(_ scope: PageScope, _ index: UInt32) throws -> LedgerEntry? {
         try entry(scopeDirectory: scope.directoryName, index: index)
+    }
+
+    /// The best available estimate of first receipt for a pre-clock archive.
+    /// Only the one-time backfill may use this, since a restore can advance it.
+    func legacyReceiptTime(_ entry: LedgerEntry) throws -> Date {
+        let pointer = lookup(entry.scope.directoryName, entry.index)
+        try LocalFiles.checkPath(pointer)
+        let metadata = try FileManager.default.attributesOfItem(atPath: pointer.path)
+        guard metadata[.type] as? FileAttributeType == .typeRegular,
+              let time = metadata[.modificationDate] as? Date else { throw CoreError.corruptLedger }
+        return time
     }
 
     func hasLookup(_ scope: PageScope, _ index: UInt32) throws -> Bool {

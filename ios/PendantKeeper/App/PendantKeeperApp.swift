@@ -118,12 +118,18 @@ private struct KeeperRootView: View {
     }
 
     @ViewBuilder private func tabContent(_ tab: KeeperTab) -> some View {
-        switch tab {
-        case .today: KeeperLibraryTab(section: .today)
-        case .ask: AskTab()
-        case .reminders: RemindersTab()
-        case .recordings: KeeperLibraryTab(section: .recordings)
-        case .pendant: PendantTab()
+        // Keep the Pendant controls available while the archive queue finishes
+        // receipt migration. Library tabs must never render a partial date scan.
+        if tab != .pendant && engine.archiveOpening && !engine.archiveReady {
+            ProgressView("Opening recordings")
+        } else {
+            switch tab {
+            case .today: KeeperLibraryTab(section: .today)
+            case .ask: AskTab()
+            case .reminders: RemindersTab()
+            case .recordings: KeeperLibraryTab(section: .recordings)
+            case .pendant: PendantTab()
+            }
         }
     }
 }

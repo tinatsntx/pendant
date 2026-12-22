@@ -75,6 +75,108 @@ final class ArchiveOffloadTests: XCTestCase {
         }
     }
 
+    func testLegacyClockBackfillUsesLookupTimeOnceAndPreservesArchiveBytes() throws {
+        var f = try Fixture(self)
+        let files = FileManager.default
+        let received = Date(timeIntervalSince1970: 1_750_000_000)
+        let stamps: [UInt64?] = [1_750_000_000_000, 1_750_172_800_000, 1_750_172_800_001, nil, 1_000]
+        var entries = [f.entry]
+        for index in 2...stamps.count {
+            let bytes = synthetic(UInt32(index), timestamp: stamps[index - 1])
+            let result = try f.archive.captureEntry(storageBuffer: bytes, scope: f.scope, index: UInt32(index),
+                                                    day: "2025-06-15", receivedAt: f.now)
+            entries.append(result.entry)
+        }
+        f.archive.close()
+        let marker = RecordingTime.backfillMarker(in: f.root)
+        try files.removeItem(at: marker)
+        var originals: [URL: Data] = [:]
+        for entry in entries {
+            let receipt = RecordingTime.hold(in: f.root, scope: f.scope, index: entry.index)
+            try files.removeItem(at: receipt)
+            let pointer = f.root.appendingPathComponent("ledger/index/\(f.scope.directoryName)/\(entry.index).json")
+            try files.setAttributes([.modificationDate: received], ofItemAtPath: pointer.path)
+            originals[pointer] = try Data(contentsOf: pointer)
+            let raw = f.root.appendingPathComponent(entry.rawPath)
+            originals[raw] = try Data(contentsOf: raw)
+        }
+        let ledger = f.root.appendingPathComponent("ledger")
+        for segment in try files.contentsOfDirectory(at: ledger, includingPropertiesForKeys: nil)
+        where segment.pathExtension == "jsonl" {
+            originals[segment] = try Data(contentsOf: segment)
+        }
+        XCTAssertFalse(try RecordingTime.backfillComplete(in: f.root))
+        try f.reopen()
+        XCTAssertEqual(f.archive.state, .ready)
+        XCTAssertTrue(try RecordingTime.backfillComplete(in: f.root))
+        for (url, bytes) in originals {
+            XCTAssertEqual(try Data(contentsOf: url), bytes)
+            if url.pathExtension == "json" {
+                let attrs = try files.attributesOfItem(atPath: url.path)
+                XCTAssertEqual(attrs[.modificationDate] as? Date, received)
+                // Simulate restoring a backup with newer lookup times.
+                try files.setAttributes([.modificationDate: f.now], ofItemAtPath: url.path)
+            }
+        }
+        for _ in 0..<2 {
+            for entry in entries {
+                let stamp = stamps[Int(entry.index - 1)]
+                let expected = RecordingTime.trusted(stamp, receivedAt: received)
+                let file = RecordingTime.hold(in: f.root, scope: f.scope, index: entry.index)
+                XCTAssertEqual(try Data(contentsOf: file), RecordingTime.receipt(stamp, receivedAt: received))
+                XCTAssertEqual(RecordingTime.trustedDate(in: f.root, scope: f.scope, index: entry.index), expected)
+            }
+            try f.reopen()
+        }
+        f.drive.uploaded = true
+        XCTAssertEqual(try f.archive.offload(entries[2], now: f.now) { true }, .kept)
+        XCTAssertEqual(try f.run(), .offloaded)
+    }
+
+    func testInterruptedBackfillResumesWithoutReplacingDecisionsOrDownloadingOffloadedPages() throws {
+        var f = try Fixture(self)
+        f.drive.uploaded = true
+        XCTAssertEqual(try f.run(), .offloaded)
+        let received = Date(timeIntervalSince1970: 1_700_000_000)
+        for index: UInt32 in [2, 3, 4] {
+            _ = try f.archive.captureEntry(storageBuffer: synthetic(index), scope: f.scope, index: index,
+                                           day: "2025-06-15", receivedAt: index == 2 ? received : f.now)
+        }
+        f.archive.close()
+        let files = FileManager.default
+        let marker = RecordingTime.backfillMarker(in: f.root)
+        let decisions = (1...4).map { RecordingTime.hold(in: f.root, scope: f.scope, index: UInt32($0)) }
+        // Pages 2 and 3 were published before interruption. Give their
+        // lookups times that would produce the opposite answers on a retry.
+        for index in [2, 3] {
+            let path = f.root.appendingPathComponent("ledger/index/\(f.scope.directoryName)/\(index).json")
+            try files.setAttributes([.modificationDate: index == 2 ? f.now : received], ofItemAtPath: path.path)
+        }
+        for url in [marker, decisions[0], decisions[3]] { try files.removeItem(at: url) }
+        let pending = decisions[3].deletingLastPathComponent().appendingPathComponent(".pending-\(UUID())")
+        try Data("incomplete".utf8).write(to: pending)
+        var published: [URL] = []
+        let local = LocalFiles(beforePublish: { url in
+            if url.path.contains("/clock-holds/") { published.append(url) }
+        })
+        f.archive = try Archive(root: f.root, backupRoot: nil, local: local)
+        XCTAssertEqual(f.archive.state, .ready)
+        XCTAssertEqual(published.last, marker)
+        XCTAssertEqual(Set(published.dropLast()), [decisions[0], decisions[3]])
+        XCTAssertFalse(files.fileExists(atPath: pending.path))
+        XCTAssertFalse(files.fileExists(atPath: f.root.appendingPathComponent("recovery/pending").path))
+        XCTAssertFalse(f.drive.requested)
+        XCTAssertFalse(files.fileExists(atPath: f.raw.path))
+        XCTAssertEqual(try decisions.map { try Data(contentsOf: $0) }, [
+            Data("trusted 1750000000000".utf8), Data([1]), Data("trusted 1750000000000".utf8), Data("trusted 1750000000000".utf8)
+        ])
+        f.archive.close()
+        published.removeAll()
+        f.archive = try Archive(root: f.root, backupRoot: nil, local: local)
+        XCTAssertEqual(f.archive.state, .ready)
+        XCTAssertTrue(published.isEmpty, "no clock writes on the second launch")
+    }
+
     func testRestoredLedgerTimesNeverGrantTrustToMissingOrHeldReceipts() throws {
         var f = try Fixture(self)
         let received = Date(timeIntervalSince1970: 1_700_000_000)

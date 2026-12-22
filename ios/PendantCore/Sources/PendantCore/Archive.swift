@@ -149,6 +149,7 @@ public final class Archive {
                 try recoverRawRoutes(using: recovered)
                 try files.writeOnce(Self.rawLayoutVersion, to: rawLayoutMarker)
             }
+            try backfillRecordingTimes(using: recovered)
             ledger = recovered
             try prepareReserve()
             currentState = .ready
@@ -383,11 +384,35 @@ public final class Archive {
         try recoverPendingFiles()
         let recovered = try Ledger(root: root, files: files, local: local, verifyAllLookups: true)
         try recoverRawRoutes(using: recovered, verifySecondCopies: true)
+        try backfillRecordingTimes(using: recovered)
         try prepareReserve()
         try files.writeOnce(Self.rawLayoutVersion, to: rawLayoutMarker)
         try preserveFaultMarker()
         ledger = recovered
         currentState = .ready
+    }
+
+    /// Runs under the exclusive archive writer on Keeper's serial archive queue.
+    /// A pre-migration backup restored with newer lookup mtimes can admit a fast
+    /// recorder clock. After this pass, restored mtimes never change a decision.
+    private func backfillRecordingTimes(using recovered: Ledger) throws {
+        guard try !RecordingTime.backfillComplete(in: root) else { return }
+        try recovered.forEachEntry { entry in
+            let receipt = RecordingTime.hold(in: root, scope: entry.scope, index: entry.index)
+            guard try !LocalFiles.exists(receipt) else { return }
+            let received = try recovered.legacyReceiptTime(entry)
+            let stamp: UInt64?
+            if let offloaded = try offloadedPage(entry) {
+                // The verified upload manifest keeps the timestamp locally.
+                stamp = offloaded.timestampMilliseconds
+            } else {
+                let bytes = try readVerified(entry, in: root)
+                stamp = FlashPage.trialPage(storageBuffer: bytes).timestampMilliseconds
+            }
+            try local.writeOnce(RecordingTime.receipt(stamp, receivedAt: received), to: receipt)
+        }
+        // Each immutable receipt and its directory are synced before this rename.
+        try local.writeOnce(RecordingTime.backfillVersion, to: RecordingTime.backfillMarker(in: root))
     }
 
     private func recoverPendingFiles() throws {
@@ -410,6 +435,15 @@ public final class Archive {
                 }
                 if parts.first == "storage-freeing", parts.count == 2 {
                     try StorageFreeingCoordinator.recoverInterruptedWrite(item)
+                    return
+                }
+                // Unpublished clock receipts are safe to regenerate. The marker
+                // is always last, so a partial migration will run again.
+                if parts.first == "clock-holds",
+                   parts.count == 2 || (parts.count == 3 && PageScope.isDirectoryName(parent.lastPathComponent)) {
+                    try LocalFiles.checkPath(item)
+                    try FileManager.default.removeItem(at: item)
+                    try LocalFiles.syncDirectory(parent)
                     return
                 }
                 // A missing PC receipt requires a fresh import. A missing mixed-session

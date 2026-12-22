@@ -78,6 +78,36 @@ func temporaryDirectory() throws -> URL {
     #expect(try await store.transcript(for: "withheld") != nil)
 }
 
+@Test func backfillRebuildsLegacyDayAndPassageProjectionsOnRelaunch() async throws {
+    let directory = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let start = Date(timeIntervalSince1970: 1_700_000_000)
+    let id = "dev:1:e1:1:0"
+    do {
+        let prior = try TranscriptStore(directory: directory, timeZone: .gmt, hasCalendarDate: { _ in false })
+        try await prior.save(words(id, "Synthetic phrase", at: start),
+                             sourceRevision: RecordingRevision(start: start, duration: 5, revision: "1:2:2"), wallClockAt: nil)
+        #expect(try await prior.daysNeedingSummary().isEmpty)
+    }
+    // The previous build projected the library before legacy receipts existed.
+    try Data(("7 " + TimeZone.gmt.identifier).utf8).write(to: directory.appending(path: ".transcript-projections"))
+    for _ in 0..<2 {
+        let store = try TranscriptStore(directory: directory, timeZone: .gmt, hasCalendarDate: { transcript in
+            TranscriptSource.hasCalendarDate(recordingID: transcript.recordingID,
+                                             revision: transcript.sourceRevision?.revision) { _, page in
+                page == 1 || page == 2
+            }
+        })
+        #expect(try await store.daysNeedingSummary() == ["2023-11-14"])
+        let day = try await store.daySnapshot("2023-11-14")
+        #expect(day.day.passages.map(\.date) == [start])
+        let passages = try await store.passages(ofRecording: id, ordinals: 0...1)
+        #expect(passages.passages.map(\.date) == [start])
+        let markdown = try String(contentsOf: directory.appending(path: "transcripts/2023-11-14.md"), encoding: .utf8)
+        #expect(markdown.contains("Synthetic phrase"))
+    }
+}
+
 @Test func aFutureSecondPageKeepsLegacyWordsOutOfDailyProjections() async throws {
     let directory = try temporaryDirectory()
     defer { try? FileManager.default.removeItem(at: directory) }
@@ -87,7 +117,7 @@ func temporaryDirectory() throws -> URL {
     do {
         let legacy = try TranscriptStore(directory: directory, timeZone: .gmt)
         try await legacy.save(words(id, "Synthetic phrase", at: start),
-                              sourceRevision: RecordingRevision(start: start, duration: 3, revision: "1:2:2"))
+                              sourceRevision: RecordingRevision(start: start, duration: 3, revision: "1:2:2"), wallClockAt: nil)
         #expect(try await legacy.daysNeedingSummary() == ["2023-11-14"])
         #expect(FileManager.default.fileExists(atPath: export.path))
         #expect(try await legacy.passages(ofRecording: id, ordinals: 0...1).passages.count == 1)

@@ -109,6 +109,22 @@ private func oneScanWorld(_ items: [String: DateInterval]) -> (FixedTranscriptSo
         #expect(await marks.privateRecordings(among: ids) == ids)
     }
 
+    @Test func aFreshPrivacyIndexKeepsTheLegacyDateAndProtectsVetoedAudio() async throws {
+        let (library, support) = library()
+        defer { try? FileManager.default.removeItem(at: support) }
+        let dated = "dev:1:e1:1:0"
+        let vetoed = "dev:1:e1:2:0"
+        let sources = FixedTranscriptSources([dated: known(pages(1, 1)), vetoed: known(pages(2, 2))])
+        let archive = ArchivePageIndex(requiresTrustedDates: true)
+        let marks = checking(library, (sources, archive))
+        let legacy = timeline(1...2, base: "2023-11-14T12:00:00Z")
+        let clock = ArchivePageClock(pages: legacy, unknownDates: [pages(2, 2)])
+        archive.publish(clock, from: archive.beginScan())
+        #expect(await marks.privateRecordings(among: [dated, vetoed]) == [vetoed])
+        try library.setPrivate(true, day: "2023-11-14", shown: day("2023-11-14", in: utc), timeZone: "UTC")
+        #expect(await marks.privateRecordings(among: [dated, vetoed]) == [dated, vetoed])
+    }
+
     @Test func marksPersistAcrossInstances() throws {
         let (first, support) = library()
         defer { try? FileManager.default.removeItem(at: support) }

@@ -28,9 +28,12 @@ enum KeeperTranscripts {
         try lock.withLock { () throws -> TranscriptStore in
             let path = directory.standardizedFileURL.path
             if let opened, opened.path == path { return opened.store }
+            // Shortcuts and background readers can reach this before the archive
+            // opens. Refuse a partial projection instead of stamping it current.
+            let root = directory.deletingLastPathComponent().resolvingSymlinksInPath().appending(path: "Archive")
+            guard try RecordingTime.backfillComplete(in: root) else { throw KeeperArchiveError.notIndexed }
             try prepare(directory)
             // Every transcript save advances the privacy epoch at the write itself.
-            let root = directory.deletingLastPathComponent().appending(path: "Archive")
             let store = try TranscriptStore(directory: directory, timeZone: .current,
                                             hasCalendarDate: { transcript in
                 guard let source = transcript.sourceRevision, source.start == transcript.recordingStart else { return false }

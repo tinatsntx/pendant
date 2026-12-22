@@ -400,6 +400,8 @@ final class HandoffSourceGuardTests: XCTestCase {
     func testEveryFirstOpenOfTheTranscriptStorePreparesItsProtection() throws {
         let handoff = try source("KeeperHandoff.swift")
         let open = section(handoff, from: "static func store(at directory: URL) throws -> TranscriptStore {", to: "\n    }\n")
+        XCTAssertLessThan(offset(of: "guard try RecordingTime.backfillComplete(in: root)", in: open),
+                          offset(of: "TranscriptStore(directory: directory", in: open))
         XCTAssertLessThan(offset(of: "try prepare(directory)", in: open), offset(of: "TranscriptStore(directory: directory", in: open))
         let prepare = section(handoff, from: "private static func prepare(_ directory: URL) throws {", to: "\n    }\n")
         XCTAssertTrue(prepare.contains("SyncJournalStore.prepare(directory, policy: IPhoneFilePolicy())"))

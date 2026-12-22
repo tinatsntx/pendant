@@ -691,6 +691,34 @@ final class SyncEngineTests: XCTestCase, @unchecked Sendable {
         XCTAssertTrue(h.engine.canSync)
     }
 
+    func testColdArchiveBackfillsBeforeReadinessAndScheduling() async throws {
+        let work = BufferedWork()
+        work.hold = true
+        let h = try Harness(work: work, cold: true)
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        let scope = try PageScope(device: device.uuidString, session: 3, epoch: KeeperArchive.epoch)
+        let legacy = try Archive(root: h.archiveRoot, backupRoot: nil)
+        try legacy.capture(storageBuffer: page(1, stamp: 1_700_000_000_000), scope: scope, index: 1, day: "2023-11-14")
+        legacy.close()
+        try FileManager.default.removeItem(at: h.archiveRoot.appending(path: "clock-holds"))
+        var scheduled = false
+        h.engine.onArchiveNeedsScheduling = { library in
+            XCTAssertEqual(RecordingTime.trustedDate(in: library.root, scope: scope, index: 1),
+                           Date(timeIntervalSince1970: 1_700_000_000))
+            scheduled = true
+        }
+        h.engine.launch()
+        XCTAssertFalse(try RecordingTime.backfillComplete(in: h.archiveRoot))
+        XCTAssertFalse(h.engine.archiveReady)
+        XCTAssertFalse(scheduled)
+        work.runNext()
+        XCTAssertTrue(try RecordingTime.backfillComplete(in: h.archiveRoot))
+        XCTAssertFalse(h.engine.archiveReady)
+        work.drain()
+        XCTAssertTrue(h.engine.archiveReady)
+        XCTAssertTrue(scheduled)
+    }
+
     func testColdArchiveEnablesSyncAfterPreparationBeforeSummary() async throws {
         let work = BufferedWork()
         work.hold = true
