@@ -268,11 +268,13 @@ public actor AutoTranscriptionQueue {
 
     /// Recent passes take the newest speech first, then a bounded slice of the older backlog.
     /// Counts, retry limits and the charging cursor still describe the full archive.
+    /// `clipProgress` gets the recording being recognized and a fraction in 0...1, off any actor.
     public func run(_ recordings: [TranscriptionRecording], deadline: Date, recentSince: Date? = nil,
                     olderLimit: Int = 0, chargingPrioritySince: Date? = nil,
                     beforeChargingBacklog: @escaping @Sendable () async throws -> Void = {},
                     mayStartClip: @escaping @Sendable () async -> Bool = { true },
                     didSaveClip: @escaping @Sendable (Int) async -> Void = { _ in },
+                    clipProgress: @escaping @Sendable (String, Double) -> Void = { _, _ in },
                     exportWAV: @escaping @Sendable (String) async throws -> URL) async throws {
         guard !running else { throw TranscriptionWorkError.alreadyRunning }
         running = true
@@ -284,7 +286,8 @@ public actor AutoTranscriptionQueue {
                 try await self.process(recordings, recentSince: recentSince, olderLimit: olderLimit,
                                        chargingPrioritySince: chargingPrioritySince,
                                        beforeChargingBacklog: beforeChargingBacklog,
-                                       mayStartClip: mayStartClip, didSaveClip: didSaveClip, exportWAV: exportWAV)
+                                       mayStartClip: mayStartClip, didSaveClip: didSaveClip,
+                                       clipProgress: clipProgress, exportWAV: exportWAV)
             }
         } catch {
             running = false
@@ -316,6 +319,7 @@ public actor AutoTranscriptionQueue {
                          chargingPrioritySince: Date?,
                          beforeChargingBacklog: @Sendable () async throws -> Void,
                          mayStartClip: @Sendable () async -> Bool, didSaveClip: @Sendable (Int) async -> Void,
+                         clipProgress: @escaping @Sendable (String, Double) -> Void,
                          exportWAV: @Sendable (String) async throws -> URL) async throws {
         let work = try await pending(in: recordings)
         if let recentSince {
@@ -487,7 +491,9 @@ public actor AutoTranscriptionQueue {
                 let url = try await exportWAV(recording.id)
                 try Task.checkCancellation()
                 let result = try await transcriber.transcribe(audioURL: url, recordingID: recording.id,
-                                                              recordingStart: recording.source.start) { _ in }
+                                                              recordingStart: recording.source.start) {
+                    clipProgress(recording.id, $0)
+                }
                 try Task.checkCancellation()
                 switch result {
                 case .transcribed(let transcript):

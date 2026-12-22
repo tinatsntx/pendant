@@ -308,13 +308,16 @@ struct RecentConversations: View {
                     if automation.catchUp.running {
                         Label(engine.isBusy ? "Waiting for sync to finish…" :
                             "Background run · \(automation.catchUp.savedCount) saved", systemImage: "waveform")
-                        Button("Stop background run") { automation.stopRecentWork() }
+                        Button("Stop background run") { automation.stopRecentWork(.paused(.stopped)) }
                     } else if automation.catchUp.starting {
                         ProgressView("Starting background run…")
                     } else {
+                        let access = automation.speechAccess(engine)
                         Button("Start a longer run (optional)") { automation.catchUp.start(queued: queued) }
-                            .disabled(automation.speechAccess(engine) == .blocked)
-                        Text(automation.catchUp.notice ?? "Keeper transcribes automatically, newest clips first. For a large backlog, you can request extra time while using other apps. Locking your iPhone or iOS limits can pause it.")
+                            .disabled(access != .ready)
+                        Text(access == .betweenClips
+                            ? "Transcription waits while Keeper uses your Pendant. You can start a longer run after the sync finishes."
+                            : automation.catchUp.notice ?? "Keeper transcribes automatically, newest clips first. For a large backlog, you can request extra time while using other apps. Locking your iPhone or iOS limits can pause it.")
                             .font(.footnote).foregroundStyle(.secondary)
                     }
                 }

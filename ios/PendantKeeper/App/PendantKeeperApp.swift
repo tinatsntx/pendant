@@ -192,7 +192,7 @@ final class KeeperAppDelegate: NSObject, UIApplicationDelegate {
         // Synchronously, on the main actor, before the sync engine hears of it: text judged before a
         // lock is refused at its last check, and a scan spanning it is rejected.
         KeeperMedia.protectedDataChanged()
-        automation.stopRecentWork()
+        automation.stopRecentWork(.paused(.locked))
         engine.setProtectedDataAvailable(false)
         engine.noteLockState(idleTimerDisabled: application.isIdleTimerDisabled,
                              lowPowerMode: ProcessInfo.processInfo.isLowPowerModeEnabled,

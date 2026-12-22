@@ -116,6 +116,76 @@ struct RecentSpeechPass {
     }
 }
 
+/// How a longer run the owner started came to an end. iOS shows "Task failed" for anything reported as
+/// unsuccessful, so a planned pause (a sync, a lock, the owner's Stop) is not reported as a failure.
+/// The queue keeps the remaining clips either way.
+enum SpeechRunEnd: Equatable {
+    enum Pause { case sync, locked, archive, remaining, stopped }
+    case finished, paused(Pause), expired, failed
+
+    /// How long a run may wait for the archive before it is paused. iOS ends a run that reports no progress,
+    /// and a download can take hours. A quick check that finds nothing new fits within this.
+    static let syncGrace: TimeInterval = 30
+
+    static func afterPass(drained: Bool) -> Self { drained ? .finished : .paused(.remaining) }
+
+    /// Work that ended without the owner or Keeper asking. A lock explains an error it caused.
+    static func interrupted(unlocked: Bool) -> Self { unlocked ? .failed : .paused(.locked) }
+
+    /// The archive can't be used at all, unlike the short wait during a sync.
+    static func blocked(unlocked: Bool) -> Self { .paused(unlocked ? .archive : .locked) }
+
+    var success: Bool {
+        switch self {
+        case .finished, .paused: true
+        case .expired, .failed: false
+        }
+    }
+
+    var notice: String? {
+        let kept = " Saved transcripts are kept. Keeper continues automatically"
+        switch self {
+        case .finished: return nil
+        case .paused(.sync): return "Longer run paused for a sync." + kept + " when it finishes."
+        case .paused(.locked): return "Longer run paused when your iPhone locked." + kept + " after unlock."
+        case .paused(.archive): return "Longer run paused while the archive is unavailable." + kept + " when it reopens."
+        case .paused(.remaining): return "Longer run finished what it could for now." + kept + " with the remaining clips."
+        case .paused(.stopped): return "Longer run stopped." + kept + " when it can."
+        case .expired: return "iOS ended the longer run." + kept + " when it can."
+        case .failed: return "The longer run ran into a problem." + kept + " when it can."
+        }
+    }
+}
+
+/// Progress for iOS's display of a longer run. Every clip is worth 100 units, with one more share for preparing
+/// notes, so a long recording keeps moving while it is recognized.
+struct SpeechRunProgress: Equatable {
+    static let share: Int64 = 100
+    private(set) var total: Int64
+    private(set) var completed: Int64 = 0
+    private(set) var saved = 0
+    private var current: String?
+    private var lastSaved: String?
+
+    init(queued: Int) { total = (Int64(max(0, queued)) + 1) * Self.share }
+
+    /// A callback can arrive after its clip was saved. It must not count toward the next one.
+    mutating func recognizing(_ id: String, fraction: Double) {
+        guard fraction.isFinite, id != lastSaved else { return }
+        current = id
+        let part = Int64(min(0.99, max(0, fraction)) * Double(Self.share))
+        completed = max(completed, Int64(saved) * Self.share + part)
+    }
+
+    /// A sync can add clips, so the total is counted again at each save.
+    mutating func clipSaved(remaining: Int) {
+        saved += 1
+        lastSaved = current
+        completed = Int64(saved) * Self.share
+        total = (Int64(saved) + Int64(max(0, remaining)) + 1) * Self.share
+    }
+}
+
 @MainActor
 enum KeeperChargingRun {
     static func perform(work: () async throws -> Void, needsCharging: () async throws -> Bool,
@@ -225,6 +295,15 @@ enum KeeperTranscriptionScan {
         !(locked && unreadablePage)
     }
 
+    /// A lock during a scan makes pages unreadable until the unlock, which schedules a new scan itself.
+    /// The owner has nothing to fix, so that error isn't shown. Any other error is.
+    static func explainedByLock(_ error: any Error, locked: Bool, lockChanged: Bool) -> Bool {
+        guard locked || lockChanged else { return false }
+        let error = error as NSError
+        return (error.domain == NSCocoaErrorDomain && error.code == CocoaError.Code.fileReadNoPermission.rawValue) ||
+            (error.domain == NSPOSIXErrorDomain && [Int(EPERM), Int(EACCES)].contains(error.code))
+    }
+
     /// `main`'s refresh: scan, apply `main`'s lock rule, and return this scan's own snapshot. `finish` only
     /// tells the privacy index about the scan (`KeeperMedia.beginScan`); its outcome
     /// (accepted, superseded by a newer scan, or rejected) never changes what transcription sees (review
@@ -311,7 +390,8 @@ final class KeeperAutoTranscription {
     /// The live pass and iOS background deliveries share one writer with the charging pass.
     func runRecent(deadline: Date, expiration: ChargingExpiration?, extended: Bool,
                    mayStartClip: @escaping @MainActor @Sendable () -> Bool,
-                   didSaveClip: @escaping @MainActor @Sendable (Int) -> Void) async throws -> RecentSpeechPass {
+                   didSaveClip: @escaping @MainActor @Sendable (Int) -> Void,
+                   clipProgress: @escaping @Sendable (String, Double) -> Void) async throws -> RecentSpeechPass {
         defer { expiration?.finishedReadingArchive() }
         while running {
             guard Date() < deadline else { throw TranscriptionWorkError.deadlineReached }
@@ -331,7 +411,8 @@ final class KeeperAutoTranscription {
         var expired = false
         do {
             try await process(deadline: deadline, expiration: expiration, recentSince: since,
-                              olderLimit: extended ? 200 : 24, mayStartClip: mayStartClip, didSaveClip: didSaveClip)
+                              olderLimit: extended ? 200 : 24, mayStartClip: mayStartClip, didSaveClip: didSaveClip,
+                              clipProgress: clipProgress)
         } catch TranscriptionWorkError.deadlineReached {
             expired = true
         }
@@ -369,7 +450,8 @@ final class KeeperAutoTranscription {
 
     private func process(deadline: Date, expiration: ChargingExpiration?, recentSince: Date? = nil,
                          olderLimit: Int = 24, mayStartClip: @escaping @MainActor @Sendable () -> Bool = { true },
-                         didSaveClip: @escaping @MainActor @Sendable (Int) -> Void = { _ in }) async throws {
+                         didSaveClip: @escaping @MainActor @Sendable (Int) -> Void = { _ in },
+                         clipProgress: @escaping @Sendable (String, Double) -> Void = { _, _ in }) async throws {
         let snapshot = try await refresh()
         // All later input is a local file read. Neither recognition nor summaries
         // enter the archive or an NSFileCoordinator accessor.
@@ -387,7 +469,8 @@ final class KeeperAutoTranscription {
         try await queue.run(recordings, deadline: deadline, recentSince: recentSince, olderLimit: olderLimit,
                             chargingPrioritySince: recentSince == nil ? hour : nil,
                             beforeChargingBacklog: { [store] in try await summarizer.regenerateChangedDays(in: store) },
-                            mayStartClip: { await mayStartClip() }, didSaveClip: { await didSaveClip($0) }) { id in
+                            mayStartClip: { await mayStartClip() }, didSaveClip: { await didSaveClip($0) },
+                            clipProgress: clipProgress) { id in
             try Task.checkCancellation()
             guard let recording = byID[id], !recording.inICloudDrive else { throw CocoaError(.fileReadNoSuchFile) }
             return try await Self.background { try index.exportLocalWAV(recording) }

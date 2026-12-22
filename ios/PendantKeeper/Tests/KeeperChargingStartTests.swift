@@ -43,6 +43,54 @@ final class KeeperChargingStartTests: XCTestCase, @unchecked Sendable {
         }
     }
 
+    func testAPlannedPauseOfALongerRunIsNotReportedToIOSAsAFailure() async {
+        for pause in [SpeechRunEnd.Pause.sync, .locked, .archive, .remaining, .stopped] {
+            XCTAssertTrue(SpeechRunEnd.paused(pause).success, "\(pause)")
+            XCTAssertTrue(SpeechRunEnd.paused(pause).notice?.contains("Saved transcripts are kept.") == true, "\(pause)")
+        }
+        XCTAssertTrue(SpeechRunEnd.finished.success)
+        XCTAssertNil(SpeechRunEnd.finished.notice)
+        XCTAssertFalse(SpeechRunEnd.expired.success)
+        XCTAssertFalse(SpeechRunEnd.failed.success)
+        XCTAssertEqual(SpeechRunEnd.afterPass(drained: true), .finished)
+        XCTAssertEqual(SpeechRunEnd.afterPass(drained: false), .paused(.remaining))
+        // A real error stays a failure. Only a lock explains one away.
+        XCTAssertEqual(SpeechRunEnd.interrupted(unlocked: true), .failed)
+        XCTAssertEqual(SpeechRunEnd.interrupted(unlocked: false), .paused(.locked))
+        XCTAssertEqual(SpeechRunEnd.blocked(unlocked: false), .paused(.locked))
+        XCTAssertEqual(SpeechRunEnd.blocked(unlocked: true), .paused(.archive))
+    }
+
+    func testLongerRunProgressMovesDuringAClipAndNeverGoesBack() async {
+        var run = SpeechRunProgress(queued: 2)
+        XCTAssertEqual(run.total, 300)
+        run.recognizing("a", fraction: 0.5)
+        XCTAssertEqual(run.completed, 50)
+        run.recognizing("a", fraction: 0.2)
+        XCTAssertEqual(run.completed, 50)
+        run.recognizing("a", fraction: 1)
+        XCTAssertEqual(run.completed, 99, "a clip counts in full only once it is saved")
+        run.clipSaved(remaining: 1)
+        XCTAssertEqual([run.saved, Int(run.completed), Int(run.total)], [1, 100, 300])
+        run.recognizing("a", fraction: 1)
+        XCTAssertEqual(run.completed, 100, "a late callback must not count toward the next clip")
+        run.recognizing("b", fraction: .nan)
+        run.recognizing("b", fraction: 0.4)
+        XCTAssertEqual(run.completed, 140)
+        run.clipSaved(remaining: 5)
+        XCTAssertEqual([run.saved, Int(run.completed), Int(run.total)], [2, 200, 800])
+    }
+
+    func testOnlyALockExplainsAnUnreadableArchiveScan() async {
+        let locked = CocoaError(.fileReadNoPermission)
+        XCTAssertTrue(KeeperTranscriptionScan.explainedByLock(locked, locked: true, lockChanged: false))
+        XCTAssertTrue(KeeperTranscriptionScan.explainedByLock(locked, locked: false, lockChanged: true))
+        XCTAssertFalse(KeeperTranscriptionScan.explainedByLock(locked, locked: false, lockChanged: false))
+        let posix = NSError(domain: NSPOSIXErrorDomain, code: Int(EPERM))
+        XCTAssertTrue(KeeperTranscriptionScan.explainedByLock(posix, locked: true, lockChanged: false))
+        XCTAssertFalse(KeeperTranscriptionScan.explainedByLock(CocoaError(.fileReadCorruptFile), locked: true, lockChanged: true))
+    }
+
     /// Item 4: a failed check never leaves an earlier check's spaced start on the retry request that
     /// `KeeperChargingRun.perform` submits after a work error.
     func testAFailedCheckNeverLeavesAnEarlierSpacedStart() async throws {
