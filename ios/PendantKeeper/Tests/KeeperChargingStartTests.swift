@@ -44,7 +44,7 @@ final class KeeperChargingStartTests: XCTestCase, @unchecked Sendable {
     }
 
     func testAPlannedPauseOfALongerRunIsNotReportedToIOSAsAFailure() async {
-        for pause in [SpeechRunEnd.Pause.sync, .locked, .archive, .remaining, .stopped] {
+        for pause in [SpeechRunEnd.Pause.sync, .busy, .locked, .archive, .remaining, .stopped] {
             XCTAssertTrue(SpeechRunEnd.paused(pause).success, "\(pause)")
             XCTAssertTrue(SpeechRunEnd.paused(pause).notice?.contains("Saved transcripts are kept.") == true, "\(pause)")
         }
@@ -61,46 +61,9 @@ final class KeeperChargingStartTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(SpeechRunEnd.interrupted(by: denied, deadline: false, unlocked: true), .failed)
         XCTAssertEqual(SpeechRunEnd.interrupted(by: denied, deadline: false, unlocked: false), .paused(.locked))
         XCTAssertEqual(SpeechRunEnd.interrupted(by: damaged, deadline: false, unlocked: false), .failed)
-        XCTAssertEqual(SpeechRunEnd.interrupted(by: damaged, deadline: true, unlocked: true), .paused(.remaining))
+        XCTAssertEqual(SpeechRunEnd.interrupted(by: damaged, deadline: true, unlocked: true), .paused(.busy))
         XCTAssertEqual(SpeechRunEnd.blocked(unlocked: false), .paused(.locked))
         XCTAssertEqual(SpeechRunEnd.blocked(unlocked: true), .paused(.archive))
-    }
-
-    func testLongerRunProgressMovesDuringAClipAndNeverGoesBack() async {
-        var run = SpeechRunProgress(queued: 2)
-        XCTAssertEqual(run.total, 300)
-        run.recognizing(0.5)
-        run.recognizing(0.2)
-        XCTAssertEqual(run.completed, 50)
-        run.recognizing(1)
-        XCTAssertEqual(run.completed, 99, "a clip counts in full only once it ends")
-        run.clipEnded(saved: true)
-        run.remaining(1)
-        XCTAssertEqual([run.saved, Int(run.completed), Int(run.total)], [1, 100, 300])
-        run.recognizing(.nan)
-        run.recognizing(0.4)
-        XCTAssertEqual(run.completed, 140)
-        // A failed clip is passed, not saved, so the next one still moves the run.
-        run.clipEnded(saved: false)
-        XCTAssertEqual([run.saved, Int(run.completed)], [1, 200])
-        run.recognizing(0.1)
-        XCTAssertEqual(run.completed, 210)
-        run.clipEnded(saved: true)
-        run.clipEnded(saved: true)
-        XCTAssertGreaterThan(run.total, run.completed, "the total never falls behind")
-    }
-
-    func testOnlyTheClipInProgressCanEndOrCount() async {
-        var clip = SpeechClipInProgress()
-        let first = UUID(), second = UUID()
-        clip.began(first)
-        XCTAssertTrue(clip.ended(first))
-        XCTAssertNil(clip.id, "a late callback finds no clip to count toward")
-        clip.began(second)
-        XCTAssertFalse(clip.ended(first))
-        XCTAssertEqual(clip.id, second)
-        clip.abandon()
-        XCTAssertFalse(clip.ended(second))
     }
 
     func testOnlyALockExplainsAnUnreadableArchiveScan() async {

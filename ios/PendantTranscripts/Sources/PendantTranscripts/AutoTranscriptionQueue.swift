@@ -88,12 +88,6 @@ public struct AutoTranscriptionStatus: Codable, Equatable, Sendable {
     public internal(set) var lastFailure: String?
 }
 
-/// One try at recognizing one clip. The ID is new for every try, so a late progress callback can be told apart
-/// from the clip after it. An interrupted try ends with its run and sends no `ended`.
-public enum ClipAttempt: Sendable, Equatable {
-    case began(UUID), ended(UUID, saved: Bool)
-}
-
 public enum TranscriptionWorkError: Error { case deadlineReached, alreadyRunning }
 
 /// Why no installed engine can transcribe a recording right now.
@@ -158,7 +152,7 @@ public actor AutoTranscriptionQueue {
     private static let shortPassLimit = 2
     /// Count real progress even if a concurrent sync adds more recordings than we finish.
     public private(set) var completedClips = 0
-    /// Clips whose export, recognition or save threw. An unavailable engine is not one of these.
+    /// Clips whose export, recognition or save threw. A clip waiting for an engine is not one of these.
     public private(set) var failedClips = 0
     /// Bumped by every refresh and run. A refresh writes its counts only if no newer refresh or run
     /// started while it waited on engine checks, and never while a run owns the counts.
@@ -276,14 +270,11 @@ public actor AutoTranscriptionQueue {
 
     /// Recent passes take the newest speech first, then a bounded slice of the older backlog.
     /// Counts, retry limits and the charging cursor still describe the full archive.
-    /// `clipProgress` gets the attempt's ID and a fraction in 0...1, off any actor.
     public func run(_ recordings: [TranscriptionRecording], deadline: Date, recentSince: Date? = nil,
                     olderLimit: Int = 0, chargingPrioritySince: Date? = nil,
                     beforeChargingBacklog: @escaping @Sendable () async throws -> Void = {},
                     mayStartClip: @escaping @Sendable () async -> Bool = { true },
                     didSaveClip: @escaping @Sendable (Int) async -> Void = { _ in },
-                    clipAttempt: @escaping @Sendable (ClipAttempt) async -> Void = { _ in },
-                    clipProgress: @escaping @Sendable (UUID, Double) -> Void = { _, _ in },
                     exportWAV: @escaping @Sendable (String) async throws -> URL) async throws {
         guard !running else { throw TranscriptionWorkError.alreadyRunning }
         running = true
@@ -295,8 +286,7 @@ public actor AutoTranscriptionQueue {
                 try await self.process(recordings, recentSince: recentSince, olderLimit: olderLimit,
                                        chargingPrioritySince: chargingPrioritySince,
                                        beforeChargingBacklog: beforeChargingBacklog,
-                                       mayStartClip: mayStartClip, didSaveClip: didSaveClip,
-                                       clipAttempt: clipAttempt, clipProgress: clipProgress, exportWAV: exportWAV)
+                                       mayStartClip: mayStartClip, didSaveClip: didSaveClip, exportWAV: exportWAV)
             }
         } catch {
             running = false
@@ -328,8 +318,6 @@ public actor AutoTranscriptionQueue {
                          chargingPrioritySince: Date?,
                          beforeChargingBacklog: @Sendable () async throws -> Void,
                          mayStartClip: @Sendable () async -> Bool, didSaveClip: @Sendable (Int) async -> Void,
-                         clipAttempt: @Sendable (ClipAttempt) async -> Void,
-                         clipProgress: @escaping @Sendable (UUID, Double) -> Void,
                          exportWAV: @Sendable (String) async throws -> URL) async throws {
         let work = try await pending(in: recordings)
         if let recentSince {
@@ -476,8 +464,6 @@ public actor AutoTranscriptionQueue {
             // export or recognition the durable marker survives for the next pass.
             status.recentInterruptions?[recording.id] = nil
             if status.recentInFlight == recording.id { status.recentInFlight = nil }
-            let attemptID = UUID()
-            var began = false
             do {
                 // A saved file that is damaged (not UTF-8, not JSON, or naming another recording) reads as
                 // no transcript, so the new transcript replaces it after the store moves it aside. JSON this
@@ -500,14 +486,10 @@ public actor AutoTranscriptionQueue {
                     return
                 }
                 try Task.checkCancellation()
-                began = true
-                await clipAttempt(.began(attemptID))
                 let url = try await exportWAV(recording.id)
                 try Task.checkCancellation()
                 let result = try await transcriber.transcribe(audioURL: url, recordingID: recording.id,
-                                                              recordingStart: recording.source.start) {
-                    clipProgress(attemptID, $0)
-                }
+                                                              recordingStart: recording.source.start) { _ in }
                 try Task.checkCancellation()
                 switch result {
                 case .transcribed(let transcript):
@@ -534,7 +516,6 @@ public actor AutoTranscriptionQueue {
                 failedClips &+= 1
                 status.lastFailure = "\(recording.id): \(error.localizedDescription)"
             }
-            if began { await clipAttempt(.ended(attemptID, saved: completedClips != savedBefore)) }
             // With only priority clips there was no older-work boundary.
             // A completed pass will run its normal post-transcription repair.
             if recentSince == nil, offset == selected.count - 1 { status.repairBeforePriority = nil }

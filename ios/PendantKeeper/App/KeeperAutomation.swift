@@ -25,7 +25,6 @@ final class KeeperAutomation {
     private var processingRecent = false
     private var recentRequested = false
     let catchUp = SpeechCatchUp()
-    private var clip = SpeechClipInProgress()
     private(set) var lastBackgroundSave: Date?
     private var speechRefresh: TaskCompletion?
 
@@ -105,21 +104,17 @@ final class KeeperAutomation {
         else if access == .betweenClips { waitForSync(engine) }
     }
 
-    /// No clip can start while a sync or storage check uses the archive. The wait covers a writer that is
-    /// scanning, preparing notes or queued behind another one. A clip already being recognized may finish.
+    /// No clip can start while a sync or storage check uses the archive. Pausing the longer run doesn't cancel
+    /// the writer. A clip it is still recognizing gets UIKit's short grace period, as on any app switch.
     private func waitForSync(_ engine: SyncEngine) {
-        catchUp.waitForSync(recognizing: { [weak self] in self?.clip.id != nil },
-                            waiting: { [weak self] in self?.speechAccess(engine) == .betweenClips })
-    }
-
-    private func clipChanged(_ event: ClipAttempt) {
-        switch event {
-        case .began(let id): clip.began(id)
-        case .ended(let id, let saved): if clip.ended(id) { catchUp.clipEnded(saved: saved) }
+        catchUp.waitForSync { [weak self] in
+            guard let self, self.speechAccess(engine) == .betweenClips else { return false }
+            if let background = self.recentBackground, let budget = self.recentBudget {
+                self.armShort(background, budget: budget, engine: engine)
+            }
+            return true
         }
     }
-
-    @MainActor private final class OwnClip { var id: UUID? }
 
     func stopRecentWork(_ end: SpeechRunEnd) {
         catchUp.finish(end)
@@ -127,8 +122,6 @@ final class KeeperAutomation {
         recentGeneration &+= 1
         recentRequested = false
         recentJob?.cancel()
-        // A charging or processing delivery owns its own clip and is not cancelled here.
-        if recentJob != nil { clip.abandon() }
         recentJob = nil
         recentBudget = nil
         recentBackground = nil
@@ -223,7 +216,7 @@ final class KeeperAutomation {
                     guard ((active || catchUp.running) && recentRequested) ||
                             pass.continueNow(active: active, continued: catchUp.running, retried: retried) else {
                         if recentRequested { queueRecentWake() }
-                        catchUp.finish(.afterPass(drained: pass.drained && !recentRequested, failed: pass.failed,
+                        catchUp.finish(.afterPass(drained: pass.drained && !recentRequested, failed: catchUp.sawFailure,
                                                   saved: catchUp.savedCount))
                         break
                     }
@@ -239,14 +232,18 @@ final class KeeperAutomation {
             } catch {
                 succeeded = false
                 if !Task.isCancelled {
-                    var deadline = false
-                    if case TranscriptionWorkError.deadlineReached = error { deadline = true }
-                    catchUp.finish(.interrupted(by: error, deadline: deadline, unlocked: KeeperMedia.isUnlocked))
+                    catchUp.finish(Self.runEnd(for: error))
                     retryBlockedWake(engine)
                     recentStatus = "Transcription paused. Keeper will try again on the next check."
                 }
             }
         }
+    }
+
+    private static func runEnd(for error: any Error) -> SpeechRunEnd {
+        var deadline = false
+        if case TranscriptionWorkError.deadlineReached = error { deadline = true }
+        return .interrupted(by: error, deadline: deadline, unlocked: KeeperMedia.isUnlocked)
     }
 
     private func canReadRecent(_ engine: SyncEngine) -> Bool {
@@ -342,24 +339,28 @@ final class KeeperAutomation {
         recentRunning = true
         recentStatus = "Transcribing on this iPhone…"
         let speechDeadline = deadline.addingTimeInterval(-45)
-        // A deadline or an expiry can interrupt a clip without ending its attempt.
-        let own = OwnClip()
-        defer { if let id = own.id, clip.id == id { clip.abandon() } }
-        let pass = try await auto.runRecent(deadline: speechDeadline, expiration: expiration,
-            extended: catchUp.running, mayStartClip: { self.canReadRecent(engine) },
-            didSaveClip: { remaining in
-                if UIApplication.shared.applicationState == .background { self.lastBackgroundSave = Date() }
-                self.catchUp.saved(remaining: remaining)
-                self.finishSpeechRefresh()
-            }, clipAttempt: { event in
-                if case .began(let id) = event { own.id = id }
-                self.clipChanged(event)
-            }, clipProgress: { [weak self] id, fraction in
-                Task { @MainActor in
-                    guard let self, self.clip.id == id else { return }
-                    self.catchUp.recognizing(fraction)
+        let pass: RecentSpeechPass
+        do {
+            pass = try await auto.runRecent(deadline: speechDeadline, expiration: expiration,
+                extended: { self.catchUp.running }, mayStartClip: { self.canReadRecent(engine) },
+                didSaveClip: { remaining in
+                    if UIApplication.shared.applicationState == .background { self.lastBackgroundSave = Date() }
+                    self.catchUp.saved(remaining: remaining)
+                    self.finishSpeechRefresh()
+                })
+        } catch {
+            // Either writer can serve a longer run, over several passes. Only the live one ends it on an error,
+            // so remember a failure met here. Waiting for a busy queue ends it from either.
+            if !Task.isCancelled, !(error is CancellationError) {
+                switch Self.runEnd(for: error) {
+                case .failed: catchUp.noteFailure()
+                case .paused(.busy): if catchUp.running { catchUp.finish(.paused(.busy)) }
+                default: break
                 }
-            })
+            }
+            throw error
+        }
+        if pass.failed { catchUp.noteFailure() }
         try Task.checkCancellation()
         // Schedule before notes: iOS can expire this wake during either step.
         if pass.requestWake {
@@ -553,8 +554,10 @@ final class SpeechCatchUp {
     private var request: UUID?
     private var task: BGTask?
     private var syncWait: Task<Void, Never>?
-    private var progress = SpeechRunProgress(queued: 0)
-    var savedCount: Int { progress.saved }
+    private var initialCount = 0
+    private(set) var savedCount = 0
+    /// A clip failed at some point in this run.
+    private(set) var sawFailure = false
     private(set) var notice: String?
     var starting: Bool { request != nil && task == nil }
     var running: Bool { task != nil }
@@ -572,7 +575,8 @@ final class SpeechCatchUp {
                     return
                 }
                 self.task = job
-                self.showProgress()
+                job.progress.totalUnitCount = Int64(self.initialCount) + 1
+                job.progress.completedUnitCount = 0
                 job.expirationHandler = { @Sendable [weak self] in
                     Task { @MainActor in
                         guard self?.request == token else { return }
@@ -596,7 +600,9 @@ final class SpeechCatchUp {
         }
         let token = UUID()
         request = token
-        progress = SpeechRunProgress(queued: queued)
+        initialCount = queued
+        savedCount = 0
+        sawFailure = false
         notice = nil
         let job = BGContinuedProcessingTaskRequest(identifier: identifier, title: "Transcribing recordings",
                                                    subtitle: "Newest first · \(queued) waiting")
@@ -617,40 +623,24 @@ final class SpeechCatchUp {
 
     func saved(remaining: Int) {
         guard #available(iOS 26.0, *), let job = task as? BGContinuedProcessingTask else { return }
-        progress.remaining(remaining)
-        showProgress()
+        savedCount += 1
+        // A sync can add clips. Reserve one final step for preparing notes.
+        job.progress.totalUnitCount = Int64(savedCount + remaining) + 1
+        job.progress.completedUnitCount = Int64(savedCount)
         job.updateTitle("Transcribing recordings", subtitle: "\(savedCount) saved · \(remaining) waiting")
     }
 
-    /// iOS ends a run whose progress stands still, so one long clip has to move it too.
-    func recognizing(_ fraction: Double) {
-        guard running else { return }
-        progress.recognizing(fraction)
-        showProgress()
-    }
-
-    func clipEnded(saved: Bool) {
-        guard running else { return }
-        progress.clipEnded(saved: saved)
-        showProgress()
-    }
-
-    private func showProgress() {
-        guard #available(iOS 26.0, *), let job = task as? BGContinuedProcessingTask else { return }
-        job.progress.totalUnitCount = progress.total
-        job.progress.completedUnitCount = progress.completed
-    }
+    func noteFailure() { if running { sawFailure = true } }
 
     /// A short check keeps the run. A download pauses it before iOS ends it for standing still and shows it
-    /// as failed. A clip being recognized still moves, so the pause waits for it.
-    func waitForSync(recognizing: @escaping @MainActor () -> Bool, waiting: @escaping @MainActor () -> Bool) {
+    /// as failed. `stillWaiting` is asked once, at the end of the wait.
+    func waitForSync(stillWaiting: @escaping @MainActor () -> Bool) {
         guard running, syncWait == nil, let token = request else { return }
         syncWait = Task { [weak self] in
-            try? await Task.sleep(for: .seconds(SpeechRunEnd.syncGrace))
-            while !Task.isCancelled, recognizing() { try? await Task.sleep(for: .seconds(1)) }
+            try? await Task.sleep(for: .seconds(SpeechRunEnd.grace))
             guard !Task.isCancelled, let self, self.request == token else { return }
             self.syncWait = nil
-            if waiting() { self.finish(.paused(.sync)) }
+            if stillWaiting() { self.finish(.paused(.sync)) }
         }
     }
 

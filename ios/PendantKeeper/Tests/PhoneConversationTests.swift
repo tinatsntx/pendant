@@ -82,9 +82,9 @@ final class PhoneConversationTests: XCTestCase {
         // iOS shows "Task failed" for a run that stands still or is reported unsuccessful.
         XCTAssertTrue(automation.contains("delivered.setTaskCompleted(success: end.success)"))
         XCTAssertTrue(automation.contains("else if access == .betweenClips { waitForSync(engine) }"))
-        XCTAssertTrue(automation.contains("while !Task.isCancelled, recognizing()"))
+        XCTAssertTrue(automation.contains("if pass.failed { catchUp.noteFailure() }"))
+        XCTAssertTrue(worker.contains("timeIntervalSince(since) >= SpeechRunEnd.grace"))
         XCTAssertTrue(automation.contains("case .ready: catchUp.syncEnded()"))
-        XCTAssertTrue(automation.contains("guard let self, self.clip.id == id else { return }"))
         XCTAssertTrue(app.contains("automation.stopRecentWork(.paused(.locked))"))
         XCTAssertTrue(automation.contains("automation.catchUp.register("))
         XCTAssertTrue(automation.contains("await automation.useRefreshTime(engine: engine"))
