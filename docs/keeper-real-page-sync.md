@@ -101,6 +101,16 @@ A page from a later session cannot fill an earlier window, and pages from anothe
 
 A page that names a single index but fails verification now counts as activity and resets the 20-second stall timer. An envelope that names several candidate indices is kept as evidence but identifies no page: it neither resets the timer nor counts toward stopping. If every expected page has arrived but some could not be verified, Keeper stops the batch immediately. A valid copy that arrives before the Pendant confirms the stop supersedes the unverified one, and the final message counts only pages still lacking a verified copy.
 
-## Storage freeing remains blocked
+## Storage freeing: blocked then, shipped since
 
-These changes do not change ACK eligibility. Boundary and status-chunk pages are never classified `.audio`, so `AckBoundary` blocks them as `unsafePage`. `StorageFreeingStatus` still requires one occupied slot for each reported index, so it refuses an open-newest status. `StorageFreeingBatch` still requires every page to be `.audio` and to belong to the status session, but real windows mix historical sessions. The unverified evidence files from the earlier syncs also block every boundary until they are reviewed. Each of these conditions independently keeps storage freeing locked on this firmware.
+The changes described in this note did not enable storage freeing. When they were written, three rules each kept it locked on this firmware: the supervised trial accepts only `.audio` pages, and boundary and status pages are never `.audio`; it requires one occupied slot for each reported index, which an open newest page breaks; and it requires every page to belong to the current session, while real windows mix sessions. Those rules still apply to the supervised trial.
+
+Freeing a real Pendant's backlog now works by a separate path, added on December 10, 2026 (`bdcef50`, `ee78fbb`). It accepts what real windows contain: `unverified` pages that hold audio frames, pages from earlier sessions of the same recorder, and an open newest page, which it leaves alone. It works forward from the oldest stored page, frees 32 pages first on each connection and then at most 256 at a time, and reads the Pendant's status after each step. The newest 64 pages always stay.
+
+**Auto-free Pendant space** runs that path after a complete sync, and is off until the owner turns it on. Later changes:
+
+- **#85** rechecks after an unlock, and rereads each local copy's bytes, checksum and identity right before freeing.
+- **#89** lets the owner turn Auto-free off during an ordinary download.
+- **#94** stops an interrupted write from blocking it when an identical verified copy exists, and accepts a device-status page that the completed sync copied in full.
+
+Two limits remain. Any file still in `unverified/`, `conflicts/` or `quarantine/` blocks this path, the seven files above included, until the owner clears it under **Archive → Review skipped files**. Before clearing anything, save a backup and check the copy: see [Check a backup](guide.md#check-a-backup). And this path has no minimum age: the 24-hour wait applies only to the supervised trial's path. A wait for this one is on the [roadmap](../ROADMAP.md).
