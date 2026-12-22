@@ -188,7 +188,8 @@ const KeeperViewer = (() => {
       ? el("p", { class: "verdict" }, el("strong", {}, "This export has files that don't check out: "),
         `${bad.map((state) => `${count(state).toLocaleString("en-US")} ${{ altered: "altered", missing: "missing", extra: "extra", unread: "couldn't be checked" }[state]}`).join(", ")}.`,
         " Those files aren't shown or played.")
-      : el("p", { class: "verdict" }, el("strong", {}, !count("ok") ? "Nothing in this export has a fingerprint to check."
+      : el("p", { class: "verdict" }, el("strong", {}, !count("ok") && count("waiting") ? "Still checking this export's recordings."
+        : !count("ok") ? "Nothing in this export has a fingerprint to check."
         : count("unlisted") ? `${plural(count("ok"), "file")} checked, and each matches the export's own records.`
           : `${plural(count("ok"), "file")} checked, and every one matches the export's own records.`));
     const rest = ["unlisted", "absent", "waiting", "ok", "record"].filter(count);
@@ -502,7 +503,11 @@ const KeeperViewer = (() => {
       if (!buffer) {
         audio.removeAttribute("src");
         audio.load();
-        words.textContent = "That recording doesn't match its fingerprint, so it won't be played.";
+        if (playing) URL.revokeObjectURL(playing.url);
+        playing = null;
+        const altered = sound.files.some((item) => box.report.get(item.path).state === "altered");
+        words.textContent = altered ? "That recording doesn't match its fingerprint, so it won't be played."
+          : "That recording couldn't be read. It may have been moved or changed since you opened the folder.";
         drawChecks();
         refreshSound();
         return;

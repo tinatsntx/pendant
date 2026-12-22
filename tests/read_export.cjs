@@ -46,6 +46,12 @@ async function read(folder) {
   const stopped = await KeeperExport.search(demo, "e", { slice: -1, stopped: () => true });
   const paused = (await KeeperExport.search(demo, "e", { slice: -1 })).total;
   const straight = (await KeeperExport.search(demo, "e")).total;
-  const springForward = KeeperExport.midnight("2026-03-09", "America/Chicago") - KeeperExport.midnight("2026-03-08", "America/Chicago");
-  process.stdout.write(JSON.stringify({ results, stopped, paused, straight, springForward, polluted: {}.polluted === true }));
+  const days = Object.fromEntries([["2026-03-08", "America/Chicago"], ["2026-11-01", "America/Chicago"],
+    ["2026-09-05", "America/Santiago"], ["2026-09-06", "America/Santiago"], ["2026-09-07", "America/Santiago"],
+    ["2026-04-04", "America/Santiago"], ["2026-04-05", "America/Santiago"], ["2026-11-01", "America/Havana"],
+    ["2026-10-03", "Asia/Kolkata"], ["2026-10-03", "Pacific/Kiritimati"]].map(([day, zone]) => {
+    const { start, end, bins } = KeeperExport.speech({ day, zone, talks: [] });
+    return [`${day} ${zone}`, [new Date(start).toISOString().slice(0, 16), (end - start) / 3600000, bins.length]];
+  }));
+  process.stdout.write(JSON.stringify({ results, stopped, paused, straight, days, polluted: {}.polluted === true }));
 })();

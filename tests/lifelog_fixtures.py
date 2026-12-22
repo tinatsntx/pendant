@@ -190,6 +190,20 @@ def half_private(root):
     write_sound(root, [(at(24, "2026-10-06"), "0000-0200.ogg", b"OggS SECRET four")], day="2026-10-07")
 
 
+def skipped_midnight(root):
+    """Santiago, where September 6 starts at 1 am. Its Private times are damaged; the evening before is fine."""
+    def on(id_, title, start, end):
+        return {**talk(id_, title, []), "startTime": start, "endTime": end}
+    write_day(root, [[on("a", "Late evening", "2026-09-05T23:10:00-04:00", "2026-09-05T23:50:00-04:00")]],
+              day="2026-09-05", timezone="America/Santiago")
+    write_day(root, [[]], day="2026-09-06", timezone="America/Santiago", withheld=["damaged"])
+    write_day(root, [[on("b", "SECRET", "2026-09-06T01:00:00-03:00", "2026-09-06T01:05:00-03:00")]],
+              day="2026-09-07", timezone="America/Santiago")
+    start = 1_788_660_000_000                   # 22:00 in Santiago on September 5; the day ends two hours later
+    write_sound(root, [(start, "2200-0100.ogg", b"OggS evening")], day="2026-09-05")
+    write_sound(root, [(start + 7_200_000, "0100-0300.ogg", b"OggS SECRET")], day="2026-09-06")
+
+
 def odd_types(root):
     """Values of the wrong type everywhere, and records that are missing or aren't what they should be."""
     trap = {"toString": 1, "valueOf": None}
@@ -224,7 +238,7 @@ def heavy(root):
                            for hour in range(0, 24, 2)], day=day)
 
 
-ALL = {make.__name__: make for make in (hostile, tampered, private, unfinished, damaged, conflicts, half_private,
+ALL = {make.__name__: make for make in (hostile, tampered, private, unfinished, damaged, conflicts, half_private, skipped_midnight,
                                         odd_types, heavy)}
 
 if __name__ == "__main__":

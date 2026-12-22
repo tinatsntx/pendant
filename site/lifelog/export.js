@@ -506,7 +506,8 @@ const KeeperExport = (() => {
 
   // ---- Days and times
 
-  // Midnight at the start of a day in a time zone.
+  // The first moment of a day in a time zone. That is midnight, unless the clocks skip it: then it is the moment
+  // they jump past it.
   function midnight(day, zone) {
     const format = new Intl.DateTimeFormat("en-US", { timeZone: zone, hourCycle: "h23", year: "numeric", month: "numeric",
       day: "numeric", hour: "numeric", minute: "numeric", second: "numeric" });
@@ -514,9 +515,11 @@ const KeeperExport = (() => {
       const part = Object.fromEntries(format.formatToParts(time).map((p) => [p.type, Number(p.value)]));
       return Date.UTC(part.year, part.month - 1, part.day, part.hour, part.minute, part.second) - time;
     };
+    // Midnight by the clocks of the day before and of the day after. They differ only around a clock change, and
+    // then the first one that has really reached the day is right.
     const wall = Date.parse(`${day}T00:00:00Z`);
-    const guess = wall - offset(wall);
-    return wall - offset(guess);
+    const [first, second] = [wall - offset(wall - 24 * HOUR), wall - offset(wall + 24 * HOUR)].sort((a, b) => a - b);
+    return first + offset(first) >= wall ? first : second;
   }
 
   const nextDay = (day, by = 1) => new Date(Date.parse(`${day}T00:00:00Z`) + by * 86400000).toISOString().slice(0, 10);

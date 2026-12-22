@@ -198,6 +198,25 @@ class StaticChecks(unittest.TestCase):
             self.assertFalse(list(built.rglob("*.py")) + list(built.rglob("*.md")))
 
 
+@unittest.skipUnless(NODE or os.environ.get("GITHUB_ACTIONS"), "needs Node to run the viewer's own page script")
+class PageScript(unittest.TestCase):
+    """Runs site/lifelog/view.js over a stand-in for the page. Only a browser can test how it looks."""
+
+    def test_a_recording_that_fails_does_not_break_the_one_before_it(self):
+        done = subprocess.run([NODE, str(ROOT / "tests/play_export.cjs")], capture_output=True, text=True, encoding="utf-8")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        steps = json.loads(done.stdout)
+        self.assertIn("Still checking", steps["checking"])
+        self.assertIn("2 files checked, and each matches", steps["checked"])
+        for failure, words in (("altered", "doesn't match its fingerprint"), ("unread", "couldn't be read")):
+            with self.subTest(failure):
+                step = steps[failure]
+                self.assertEqual(step["first"], {"src": "blob:1", "playing": True, "revoked": []})
+                self.assertIn(words, step["message"])
+                self.assertEqual(step["failed"], {"src": "", "playing": False, "revoked": ["blob:1"]})
+                self.assertEqual(step["again"], {"src": "blob:2", "playing": True, "revoked": ["blob:1"]})
+
+
 @unittest.skipUnless(NODE or os.environ.get("GITHUB_ACTIONS"), "needs Node to run the viewer's own reader")
 class Reader(unittest.TestCase):
     """Runs site/lifelog/export.js itself, over the demo and over exports made to trip it."""
@@ -235,7 +254,6 @@ class Reader(unittest.TestCase):
         self.assertEqual(demo["search"]["Odette telescope"]["total"], 0)
         self.assertEqual(demo["search"]["seed library"]["titles"], ["Sorting the seed library"])
         self.assertEqual([len(s["bins"]) for s in demo["speech"]], [288, 288])
-        self.assertEqual(self.output["springForward"], 23 * 3_600_000)
 
     def test_altered_missing_and_extra_files_are_all_flagged_and_unused(self):
         tampered = self.read["tampered"]
@@ -312,6 +330,25 @@ class Reader(unittest.TestCase):
         self.assertIn("can't be read", first["notes"][0])
         self.assertIn("runs into a day", second["notes"][0])
         self.assertIn("Nothing from this day is shown, searched or played.", third["notes"][0])
+
+    def test_days_start_and_end_when_they_really_do(self):
+        self.assertEqual(self.output["days"], {
+            "2026-10-03 Asia/Kolkata": ["2026-10-02T18:30", 24, 288],
+            "2026-10-03 Pacific/Kiritimati": ["2026-10-02T10:00", 24, 288],
+            "2026-03-08 America/Chicago": ["2026-03-08T06:00", 23, 276],
+            "2026-11-01 America/Chicago": ["2026-11-01T05:00", 25, 300],
+            "2026-09-05 America/Santiago": ["2026-09-05T04:00", 24, 288],
+            "2026-09-06 America/Santiago": ["2026-09-06T04:00", 23, 276],     # no midnight; the day starts at 1 am
+            "2026-09-07 America/Santiago": ["2026-09-07T03:00", 24, 288],
+            "2026-04-04 America/Santiago": ["2026-04-04T03:00", 25, 300],
+            "2026-04-05 America/Santiago": ["2026-04-05T04:00", 24, 288],
+            "2026-11-01 America/Havana": ["2026-11-01T04:00", 25, 300]})      # midnight happens twice
+
+    def test_a_withheld_day_ends_where_its_neighbour_begins(self):
+        skipped = self.read["skipped_midnight"]
+        self.assertEqual(self.titles("skipped_midnight"), ["Late evening"])
+        self.assertEqual([(s["withheld"], s["bytes"]) for s in skipped["sounds"]],
+                         [(False, "OggS evening"), (True, None)])
 
     def test_values_of_the_wrong_type_cost_only_themselves(self):
         odd = self.read["odd_types"]
