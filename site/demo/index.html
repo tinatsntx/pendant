@@ -1,0 +1,66 @@
+<!DOCTYPE html>
+<html lang="en" translate="no">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; media-src blob:; connect-src 'self'; form-action 'none'; base-uri 'none'; require-trusted-types-for 'script'; trusted-types 'none'">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <meta name="google" content="notranslate">
+  <meta name="theme-color" content="#063F46">
+  <title>Demo: Pendant Keeper</title>
+  <meta name="description" content="Two made-up days to read, search and play in the Lifelog viewer.">
+  <link rel="icon" type="image/png" href="../brand/pendant-keeper-app-icon.png">
+  <link rel="apple-touch-icon" href="../brand/pendant-keeper-app-icon.png">
+  <link rel="stylesheet" href="../css/site.css">
+  <link rel="stylesheet" href="../lifelog/lifelog.css">
+  <script src="../lifelog/export.js" defer></script>
+  <script src="../lifelog/view.js" defer></script>
+  <script src="demo.js" defer></script>
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+  <header class="top">
+    <a class="logo" href="../index.html"><img src="../brand/pendant-keeper-logo.svg" width="240" height="48" alt="Pendant Keeper, home"></a>
+    <nav aria-label="Main">
+      <ul>
+        <li><a href="../index.html">Home</a></li>
+        <li><a href="../install.html">Install</a></li>
+        <li><a href="../privacy.html">Privacy</a></li>
+        <li><a href="../moving.html">Moving from Limitless</a></li>
+        <li><a href="../lifelog.html" aria-current="true">Lifelog viewer</a></li>
+      </ul>
+    </nav>
+  </header>
+  <main id="main">
+    <h1>Lifelog demo</h1>
+    <p class="lead">Two made-up days, opened in the real viewer.</p>
+    <p>Every person, conversation and sound here is invented. Soft tones stand in for voices. One stretch of Sunday is marked Private, to show what that looks like. <a href="../lifelog/index.html">Open your own export</a> when you’re ready.</p>
+    <p id="status" role="status">Loading the demo…</p>
+    <div id="viewer" hidden>
+      <section id="checks" class="checks" aria-label="File check"></section>
+      <div class="browse">
+        <div class="side">
+          <p><label for="search">Search every day</label> <input id="search" type="search" maxlength="200" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false"></p>
+          <p><label for="months">Month</label> <select id="months" autocomplete="off"></select></p>
+          <table id="calendar" class="calendar" aria-label="Days in the export"></table>
+          <p class="soft">Darker days hold more conversations.</p>
+        </div>
+        <div>
+          <section id="day" aria-label="Day"></section>
+          <section id="results" aria-label="Search results" hidden></section>
+        </div>
+      </div>
+    </div>
+    <aside id="player" class="player" aria-label="Player" hidden>
+      <p id="playing" role="status"></p>
+      <audio id="audio" controls preload="metadata" disableremoteplayback></audio>
+      <button id="stop" type="button" class="quiet">Close player</button>
+    </aside>
+  </main>
+  <footer>
+    <p>Not affiliated with Limitless.</p>
+    <p><a href="https://github.com/tinatsntx/pendant/blob/main/LICENSE">MIT licence</a> · <a href="https://github.com/tinatsntx/pendant">Source on GitHub</a> · <a href="https://github.com/tinatsntx/pendant/blob/main/SECURITY.md">Report a security problem</a></p>
+    <p>Built from commit <a href="https://github.com/tinatsntx/pendant/commit/@@COMMIT@@"><code>@@COMMIT_SHORT@@</code></a></p>
+  </footer>
+</body>
+</html>

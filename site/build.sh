@@ -11,17 +11,19 @@ esac
 short="$(printf '%.7s' "$commit")"
 
 rm -rf _site
-mkdir -p _site/brand
+mkdir -p _site/brand _site/lifelog _site/demo
 cp -R site/css site/img _site/
+cp site/lifelog/*.js site/lifelog/*.css _site/lifelog/
+cp -R site/demo/demo.js site/demo/files.json site/demo/archive _site/demo/
 cp docs/brand/pendant-keeper-logo.svg docs/brand/pendant-keeper-app-icon.png _site/brand/
 
-for page in site/*.html; do
-  sed -e "s/@@COMMIT@@/$commit/g" -e "s/@@COMMIT_SHORT@@/$short/g" "$page" > "_site/$(basename "$page")"
+for page in site/*.html site/lifelog/index.html site/demo/index.html; do
+  sed -e "s/@@COMMIT@@/$commit/g" -e "s/@@COMMIT_SHORT@@/$short/g" "$page" > "_site/${page#site/}"
 done
 
 # grep exits 1 when it finds nothing, and higher when it could not look.
 found=0
-grep -l '@@' _site/*.html || found=$?
+grep -l '@@' _site/*.html _site/*/*.html || found=$?
 case "$found" in
   0) echo 'A placeholder was left in the pages listed above.' >&2; exit 1 ;;
   1) ;;

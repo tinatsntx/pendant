@@ -2,6 +2,8 @@
 *.ogg
 *.opus
 *.oga
+# The website's made-up demo has synthetic tones only.
+!site/demo/archive/audio/**/*.ogg
 *.zip
 export*/
 reports/
