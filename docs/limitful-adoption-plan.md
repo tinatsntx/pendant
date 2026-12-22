@@ -146,7 +146,7 @@ The export-tool manual moves to `docs/export-tools.md`.
 - Use a UI test in the simulator, recorded with `simctl`, with captions added separately. A redesign then means re-running the test, not re-shooting.
 - Use fictional data, synthetic voices or none, Keeper's own artwork, and a "made-up conversations" label.
 
-## Decisions for Tina
+## Owner decisions
 
 1. **Auto-free wait.** Wait 24 h after a verified copy (Claude, Codex), or keep a shorter wait so a nearly full Pendant (about 38 h) isn't stuck (Gemini)? *Recommended: 24 h, with Keeper warning you when the Pendant is above about 80% full.*
 2. **GitHub Pages public, with ChatGPT Sites as a "moved" page before 31 Jan?** *Recommended: yes.*

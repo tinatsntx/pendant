@@ -17,7 +17,7 @@ What each screen does, and what to do when something goes wrong. To install the 
 
 1. Close the Limitless app. The Pendant should already be paired with this iPhone; pairing a new one with Keeper has not been verified.
 2. Keep the Pendant nearby and the iPhone unlocked. Open Keeper, go to **Pendant → Sync**, tap **Sync now**, allow Bluetooth and choose your Pendant.
-3. Stay in Keeper until the sync finishes. **Complete** means every stored page arrived. **Partial** means some are still to come: sync again to continue.
+3. Stay in Keeper until the sync finishes. **Complete** means every finished page arrived. The page the Pendant is still recording isn't counted; a later sync picks it up. **Incomplete — tap Sync now to finish** means finished pages are still missing.
 4. On iOS 26, go to **Pendant → Archive → Speech model**. If it offers **Download speech model**, tap it once. On earlier versions, open a recording, tap **Transcribe** and allow speech recognition if asked.
 5. Open **Recordings**, play something you remember, and check that the day and the sound match.
 
@@ -85,11 +85,13 @@ What Private does **not** do:
 - It does not keep the raw audio out of an iPhone backup.
 - It does not leave the recording out of **Save backup to Files**.
 - It does not stop you sharing the audio yourself.
-- It does not erase Ask chats, to-dos or recaps made earlier. Delete those yourself.
+- It does not erase Ask chats made earlier, or to-dos you already accepted. Delete those yourself. An accepted to-do keeps its own text, but the lines it came from are hidden.
+- It does not change a backup you already have. That still holds whatever was in Keeper when it was made.
 - It does not hide imported Limitless history on the phone. Ask does skip history from days you marked Private.
 
 Some details worth knowing:
 
+- Turning Private on removes the recap text drawn from that recording or day, and any to-do suggestions from it that you haven't accepted or dismissed. Later backups won't have them.
 - A day's mark covers the hours that day had when you turned it on, so changing time zone does not uncover anything.
 - A transcript counts as Private if any part of its audio falls inside a marked day.
 - Turning a recording's mark off affects that recording only.
@@ -125,7 +127,12 @@ The Pendant holds [about 38 hours](pendant.md#how-much-it-holds). Copying record
 - **Free space on Pendant** (in **Archive**) clears older recordings once, when you ask.
 - **Auto-free Pendant space** (in **Sync** or **Archive**) does it after each complete sync. It is off until you turn it on.
 
-Both work from the oldest page forward. Before each group, Keeper reads its copy on this iPhone again and checks it. It stops at a gap or a copy it can't verify, does nothing while there are [skipped files to review](#when-something-goes-wrong), and always keeps at least the newest 64 pages, about a minute and a half, on the Pendant. If the phone locks first, Auto-free checks again after you unlock it with the Pendant nearby.
+Both work from the oldest page forward. Before each group, Keeper reads its copy on this iPhone again and checks it. It stops at a gap or a copy it can't verify, and always keeps at least the newest 64 pages, about a minute and a half, on the Pendant. If the phone locks first, Auto-free checks again after you unlock it with the Pendant nearby.
+
+[Skipped files](#when-something-goes-wrong) can hold freeing back. Which kind you have is under **Archive → Review skipped files**:
+
+- **Unverified packets, differing copies or quarantined files** stop both kinds of freeing until they are dealt with.
+- **Interrupted writes** are leftovers from a save that was cut short. Auto-free compares each one with your saved recordings, and carries on if it finds an identical copy of every one. You don't need to delete them. **Free space on Pendant** doesn't make that comparison, so it won't run while any are there.
 
 There is no waiting period yet between copying a recording and freeing it, and Keeper cannot tell whether an iCloud backup has finished. If you want a second copy first, check your last iPhone backup or save one to Files before you free space. A 24-hour wait is on the [roadmap](../ROADMAP.md).
 
@@ -135,7 +142,7 @@ There is no waiting period yet between copying a recording and freeing it, and K
 
 - **Copy meeting prompt and transcript:** stays on the clipboard for 10 minutes.
 - **Share meeting:** goes to the app you pick.
-- **Use ChatGPT in Writing Tools:** opens an editable copy. Select the text, then **Writing Tools → Compose**. Copy the result before you close it.
+- **Use ChatGPT in Writing Tools:** opens an editable copy and hands it to iOS. Select the text, then **Writing Tools → Compose** to use ChatGPT. The Writing Tools action you pick decides where the text is processed. Copy the result before you close it.
 
 Keeper asks you to confirm each time and refuses if any part is Private or the transcript has changed.
 
@@ -148,22 +155,26 @@ Keeper asks you to confirm each time and refuses if any part is Private or the t
 5. Under **Automation**, run the shortcut when you open an app you use often, such as Mail, with **Run Immediately**.
 6. Back in Keeper, turn on **Allow meeting text in Shortcuts**.
 
-**That switch applies to any shortcut you run while the phone is unlocked, not only this one.** Each run can get at most one work-like conversation from the last 24 hours that started after you turned it on. Private and unverified ones are left out. Turning it off stops new requests but can't recall text already shared.
+**That switch applies to any shortcut you run while the phone is unlocked, not only this one.** Each run can get at most one work-like conversation from the last 24 hours that started after you turned it on, with a prompt and a random reference number that lets Keeper match the notes to it. Private and unverified ones are left out. Turning it off stops new requests but can't recall text already shared.
 
-The draft appears on that conversation, marked **Notes ready**. Check names, dates and decisions against the transcript. Nothing is sent to anyone else.
+The draft appears on that conversation, marked **Notes ready**. Check names, dates and decisions against the transcript. The shortcut sends that text to the model you chose in **Use Model**. Keeper sends nothing to the people who were in the meeting.
 
 ## Limitless history
 
 If you exported your Limitless data with [`api_export.py`](export-tools.md), open **Today → History → Import Export Folder…** and choose the folder that contains `lifelogs` and `audio`. Keeper reads the folder without changing it and saves its own copy. You can import again later; nothing is added twice.
 
-You can browse, search and play the history. Ask can quote it, on the phone only. It stays separate from your Pendant recordings and can't be copied, shared or exported. It is not in your iPhone backup, so **keep the export folder.**
+You can browse, search and play the history. Ask can quote it, on the phone only. It stays separate from your Pendant recordings and can't be copied, shared or exported. The imported history is not in your iPhone backup, so **keep the export folder.** Ask chats are in the backup, though, **including any lines they quote from this history.** Delete a chat if you don't want it in later backups.
 
 An official Limitless export zip can't be imported yet.
 
 ## Backups
 
-- **iPhone backup.** Raw recordings, Ask chats, stars, to-dos and recaps are included when Keeper is part of your iPhone's backup. Transcripts are not; Keeper can make them again from the audio. Restoring on a phone has not been tested.
-- **Save backup to Files** (in **Archive**) writes a dated folder to **Files → On My iPhone → Pendant Keeper → Exports**. Copy it to a computer, then check it with [`archive_verify.py`](export-tools.md). To save one recording you can play anywhere, share its audio instead.
+- **iPhone backup.** Raw recordings, Ask chats, stars, to-dos and recaps are included when Keeper is part of your iPhone's backup. Ask chats bring along anything they quote, including imported Limitless history. Meeting-note drafts from Shortcuts are left out. So are transcripts; Keeper can make them again from the audio. Restoring on a phone has not been tested.
+- **Save backup to Files** (in **Archive**) writes a dated folder to **Files → On My iPhone → Pendant Keeper → Exports**. Copy it to a computer, then [check the copy](#check-a-backup). To save one recording you can play anywhere, share its audio instead.
+
+### Check a backup
+
+A Keeper backup has its own list of files, `export-manifest.json`. On the computer, run `archive_verify.py` against the copied folder and look for **PASS**. The exact commands are in step 6 of [First iPhone check](../ios/PendantKeeper/README.md#first-iphone-check). They differ from the ones for a Limitless export.
 
 Deleting Keeper deletes everything in it, including the Exports folder.
 
@@ -179,8 +190,12 @@ Deleting Keeper deletes everything in it, including the Exports folder.
 
 **Transcription isn't moving.** Look at **Archive → Transcription** for the reason. A missing speech model or permission is the usual one. Otherwise, leave the phone charging.
 
-**Archive shows "Review skipped files".** These are pages Keeper could not verify, or copies that differ. Your other recordings are unaffected, but Keeper won't free Pendant space while such files are there. Sync again first, since a good copy may still be on the Pendant. **Clear skipped files** then removes them for good.
+**Archive shows "Review skipped files".** These are pages Keeper could not verify, or copies that differ. Your other recordings are unaffected, but these files can [hold back freeing](#freeing-space-on-the-pendant).
+
+1. Sync again, since a good copy may still be on the Pendant.
+2. Save a backup to Files, copy it to a computer and [check it](#check-a-backup). It includes the skipped files.
+3. Only then consider **Clear skipped files**, which removes the unverified, differing and quarantined ones for good. It leaves **Interrupted writes** alone, and those don't need clearing.
 
 **iOS refuses an update.** Keep the app you have. Deleting it erases its recordings. Check that Signulous signed the update with the same account.
 
-**Reporting a problem.** [Open an issue](https://github.com/tinatsntx/pendant/issues/new/choose) with the build and commit from **Archive → About**. The report in **Archive → Diagnostics** has no audio or transcripts, but it does show dates, page counts and your Pendant's ID, so read it before you post it. Never post transcripts or API keys.
+**Reporting a problem.** [Open an issue](https://github.com/tinatsntx/pendant/issues/new/choose) with the build and commit from **Archive → About**. Issues are public. If the report in **Archive → Diagnostics** helps, **post only the few lines that show the problem, never the whole report.** First remove your Pendant's name and every ID, every folder path (such as **Archive root** and **Journal path**), and any dates you'd rather keep to yourself. The report has no audio or transcripts; never post those or API keys. For anything that could expose recordings, follow [Security](../SECURITY.md) instead.

@@ -19,8 +19,12 @@ for page in site/*.html; do
   sed -e "s/@@COMMIT@@/$commit/g" -e "s/@@COMMIT_SHORT@@/$short/g" "$page" > "_site/$(basename "$page")"
 done
 
-if grep -rq '@@' _site --include='*.html'; then
-  echo 'A placeholder was left in a page.' >&2
-  exit 1
-fi
+# grep exits 1 when it finds nothing, and higher when it could not look.
+found=0
+grep -l '@@' _site/*.html || found=$?
+case "$found" in
+  0) echo 'A placeholder was left in the pages listed above.' >&2; exit 1 ;;
+  1) ;;
+  *) echo 'Could not check the pages for placeholders.' >&2; exit 1 ;;
+esac
 echo "Built _site/ from $short"

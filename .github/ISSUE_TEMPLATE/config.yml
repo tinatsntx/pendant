@@ -1,8 +1,8 @@
 blank_issues_enabled: true
 contact_links:
   - name: Report a security or privacy problem privately
-    url: https://github.com/tinatsntx/pendant/security/advisories/new
-    about: For anything that could expose or lose someone's recordings, transcripts or keys. Please don't open a public issue.
+    url: https://github.com/tinatsntx/pendant/blob/main/SECURITY.md
+    about: For anything that could expose or lose someone's recordings, transcripts or keys. Explains how to reach us without posting any details.
   - name: Read the guide
     url: https://github.com/tinatsntx/pendant/blob/main/docs/guide.md
     about: How each screen works, and what to try when a sync or transcription gets stuck.

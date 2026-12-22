@@ -55,7 +55,7 @@ Never edit the project's bundle ID. If your team can't use `com.tinatsntx.pendan
 ## First iPhone check
 
 1. **Sync.** Close Limitless and keep the already-paired Pendant near the unlocked iPhone. Open Keeper, go to **Sync → Sync now**, allow Bluetooth access if prompted, and select your Pendant. Keep Keeper in the foreground.
-2. **Check coverage.** Watch the received page count, rate and estimated time. In **Last sync**, look for **Complete** or **Partial — sync again to continue**. For a partial result, check **Still to download**, **Outstanding pages from saved windows**, and the counts kept for review. In **Archive**, outstanding evidence appears under **Review skipped files**.
+2. **Check coverage.** Watch the received page count, rate and estimated time. In **Last sync**, look for **Complete** or **Incomplete — tap Sync now to finish**. For an incomplete result, check **Remaining** and the counts kept for review. In **Archive**, outstanding evidence appears under **Review skipped files**.
 
    The Pendant's status can name, as its newest page, the page it is still writing. When the free-page count shows that page is not yet stored, Keeper expects only the stored pages, ending one index before it. A later sync collects that page after the Pendant seals it, and a page sealed during the batch is archived without blocking completion. When the counts match the full reported range, Keeper expects every reported page. When they match neither reading, or the bounds are reversed while slots are occupied, Keeper reports that the status doesn't agree and the sync stays incomplete; it never counts as complete or empty.
 

@@ -63,7 +63,7 @@ These come from [Limitful's experiments page](https://github.com/andreibondarev/
 
 - **Question:** What does the Whisper speech model write when nobody is talking?
 - **Method:** Several settings, run on twelve Pendant recordings with no speech.
-- **Result:** With careful settings, nothing. With a looser speech detector it invented three lines: "Thank you." twice, and a line of Russian.
+- **Result:** Limitful's normal settings added no text. When the step that decides what counts as speech was made more permissive, Whisper wrote three lines nobody had said, one of them in another language.
 - **Decision:** Keeper uses Apple's recognizer, not Whisper, so this doesn't carry over directly. We have not yet tested Apple's on silent Pendant audio. That check is on the [roadmap](../ROADMAP.md).
 
 ### Can the Pendant change phones without being erased?

@@ -140,7 +140,7 @@ The options considered:
 
 **ChatGPT and claude.ai connectors** need an internet-reachable server, so mark them Won't. Also note that over MCP, Keeper's quote-checked citations can't be enforced, because the client's model writes the answer.
 
-## 7. Decisions for Tina
+## 7. Owner decisions
 
 1. **Run the USB `ble unpair` test on your Pendant** (full sync first, page counts compared)? *Recommended: yes, soon.*
 2. **Clock test, then setTime?** Run the flat-battery clock test. If dates come back wrong, allow Keeper to send setTime once per connect (it deletes nothing), after Claude's Bluetooth review. *Recommended: test first. Add the defensive "pre-2020 = Private" rule now either way.*

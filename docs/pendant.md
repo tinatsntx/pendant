@@ -51,12 +51,20 @@ A change in progress will have Keeper set the clock when it connects. Recordings
 
 **Reported by the Limitful project on firmware 1.1.20; not yet tried with Keeper.**
 
-The Pendant refuses a new phone while it remembers the old one. A factory reset makes it forget, but deletes unsynced recordings. Limitful found another way: a command over USB that makes it forget its pairings and keep its recordings. In their test, the 1,400 pages stored on it survived. They used a computer that had been paired before; a device that had never seen the Pendant was not tried.
+The Pendant refuses a new phone while it remembers the old one. Limitful found a command over USB that makes it forget its pairings and keep its recordings. In their test, the 1,400 pages stored on it survived. They used a computer that had been paired before; a device that had never seen the Pendant was not tried.
 
-1. **Sync first.** In Keeper on the old phone, sync until it says **Complete**. Don't free space or delete Keeper there.
-2. **Connect the Pendant to a computer** with its USB cable.
-3. **Open a serial terminal** on the Pendant's port at 115200 baud. You should see the prompt `uart:~$`.
-4. **Type only this**, press Return, and wait for it to say the devices are unpaired:
+**Before you connect the cable**, on the old phone:
+
+1. **Sync** until the status says **Complete** and no **Remaining** pages are listed. The page the Pendant is still recording isn't counted and stays on the Pendant.
+2. **Look for skipped files.** If **Archive** shows **Review skipped files**, open it and note the counts. Don't clear them.
+3. **Save a backup, copy it to a computer and check the copy**, following [Check a backup](guide.md#check-a-backup). Go on only if it says **PASS**, and keep that copy.
+4. Don't free space on the Pendant or delete Keeper.
+
+**Then change phones.** Stop if anything looks different from what is written here, and don't try other commands.
+
+1. **Connect the Pendant to a computer** with its USB cable.
+2. **Open a serial terminal** on the Pendant's port at 115200 baud. The prompt should be exactly `uart:~$`; log lines may scroll past it. If you don't see that prompt, unplug the Pendant and stop.
+3. **Type only this** and press Return:
 
    ```
    ble unpair
@@ -64,8 +72,10 @@ The Pendant refuses a new phone while it remembers the old one. A factory reset 
 
    > **Type nothing else.** The same prompt accepts commands that erase every recording.
 
-5. **On the old phone,** open **Settings → Bluetooth**, tap the **ⓘ** beside the Pendant and choose **Forget This Device**.
-6. **On the new phone,** turn Bluetooth off and on, open Keeper, go to **Pendant → Sync** and tap **Sync now**. Accept the pairing request if iOS shows one.
+   The reply should be `Unpaired BLE devices`. If you see anything else, or nothing, unplug the Pendant and stop. Don't type it again.
+
+4. **On the old phone,** open **Settings → Bluetooth**, tap the **ⓘ** beside the Pendant and choose **Forget This Device**.
+5. **On the new phone,** turn Bluetooth off and on, open Keeper, go to **Pendant → Sync** and tap **Sync now**. Accept the pairing request if iOS shows one. If it won't pair, stop there. Your checked backup is safe, and the recordings should still be on the Pendant.
 
 Your archive does not move with the Pendant. What Keeper already copied stays on the old phone, so keep that phone, or a backup you have checked, until you are sure. The new phone may also download pages the old one already has.
 

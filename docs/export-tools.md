@@ -58,7 +58,7 @@ This downloads lifelogs (raw JSON) and Pendant audio (raw Ogg Opus) for a date r
 - **Recent audio waits.** Audio windows that ended less than 24 h ago are skipped (`--settle-hours`), because the Pendant may still be syncing them. Run the command again later to pick them up.
 - **Resumable.** If a run stops, run the same command again; finished days and windows are skipped.
 
-**Running it (PowerShell).** The key is typed at a prompt, so it doesn't land in your command history. Your Developers page already lists two keys. If you don't have one of them saved, creating a new key is your decision.
+**Running it (PowerShell).** The key is typed at a prompt, so it doesn't land in your command history. If you saved a key earlier, use that one. Otherwise you would need to create one on the Developers page of your Limitless account.
 
 ```powershell
 $env:LIMITLESS_API_KEY = Read-Host "Paste Limitless API key"

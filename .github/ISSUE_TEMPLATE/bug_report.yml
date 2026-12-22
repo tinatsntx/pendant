@@ -7,7 +7,7 @@ body:
       value: |
         **This page is public.** Please don't paste transcripts, recordings, API keys, or file paths from your computer (they can contain your name). Check screenshots for the same things.
 
-        Found something that could expose someone's recordings? Use the [private report form](https://github.com/tinatsntx/pendant/security/advisories/new) instead.
+        Found something that could expose someone's recordings? Don't describe it here. Use GitHub's private vulnerability reporting (Security tab → Report a vulnerability). If that button isn't shown, open an issue titled "Private contact needed" with no details. See [Security](https://github.com/tinatsntx/pendant/blob/main/SECURITY.md).
   - type: textarea
     id: what
     attributes:
@@ -49,13 +49,17 @@ body:
   - type: textarea
     id: diagnostics
     attributes:
-      label: Diagnostic report (optional)
-      description: From Pendant → Archive → Diagnostics. It has no audio or transcripts, but it does show dates, page counts and your Pendant's name and ID. Read it first and remove anything you don't want public.
+      label: Redacted lines from the diagnostic report (optional)
+      description: |
+        **Don't paste the whole report.** From Pendant → Archive → Diagnostics, copy only the few lines that show the problem. Before you paste them, remove:
+        - your Pendant's name, and every ID (long strings of letters, numbers and dashes)
+        - every folder path, such as the "Archive root" and "Journal path" lines and anything starting with /var or /private
+        - any dates or times you'd rather not share
       render: text
   - type: checkboxes
     id: private
     attributes:
       label: Before you post
       options:
-        - label: I checked that there are no transcripts, recordings, API keys or local file paths in this report.
+        - label: I checked that there are no transcripts, recordings, API keys, folder paths, or Pendant names or IDs in this issue.
           required: true
