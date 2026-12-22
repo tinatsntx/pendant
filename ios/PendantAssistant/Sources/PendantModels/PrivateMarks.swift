@@ -585,11 +585,14 @@ public struct ArchivePageClock: Sendable, Equatable {
     private var byScope: [String: [Entry]] = [:]
     /// Pages the scan found but could not use (unreadable, damaged, missing), as whole-page ranges.
     public private(set) var unreadable: [RecordingRange]
+    /// Audio with an untrusted date is Private even with an empty marks file.
+    public let unknownDates: [RecordingRange]
 
     /// `unreadable` lists the pages a completed scan, made with the iPhone unlocked throughout, could
     /// not read. Only a transcript whose audio touches one of them is refused for it; the rest of the
     /// archive is judged as usual.
-    public init(pages: [Page], unreadable: [RecordingRange] = []) {
+    public init(pages: [Page], unreadable: [RecordingRange] = [], unknownDates: [RecordingRange] = []) {
+        self.unknownDates = unknownDates
         self.unreadable = unreadable
         for page in pages {
             byScope["\(page.device):\(page.session):\(page.epoch)", default: []].append(Entry(page: page.page, span: page.span))
@@ -601,6 +604,10 @@ public struct ArchivePageClock: Sendable, Equatable {
     /// while a day is marked such a transcript is Private.
     public func touchesUnreadable(_ range: RecordingRange) -> Bool {
         unreadable.contains { $0.sameScope(range) && $0.firstPage <= range.lastPage && range.firstPage <= $0.lastPage }
+    }
+
+    public func touchesUnknownDate(_ range: RecordingRange) -> Bool {
+        unknownDates.contains { $0.sameScope(range) && $0.firstPage <= range.lastPage && range.firstPage <= $0.lastPage }
     }
 
     /// The span of every page holding audio of `range`, from the earliest start to the latest end. Nil
@@ -674,7 +681,13 @@ public final class ArchivePageIndex: @unchecked Sendable {
     /// Advanced whenever the accepted scan changes (`PrivacyEpoch`).
     public let epoch: PrivacyEpoch
 
-    public init(archiveGeneration: @escaping @Sendable () -> UInt64 = { 0 }, epoch: PrivacyEpoch = PrivacyEpoch()) {
+    /// Keeper supplies page-date evidence for every recording. Standalone
+    /// mark stores without a recorder can only judge their explicit marks.
+    public let requiresTrustedDates: Bool
+
+    public init(archiveGeneration: @escaping @Sendable () -> UInt64 = { 0 }, epoch: PrivacyEpoch = PrivacyEpoch(),
+                requiresTrustedDates: Bool = false) {
+        self.requiresTrustedDates = requiresTrustedDates
         self.archiveGeneration = archiveGeneration
         self.epoch = epoch
     }
@@ -883,7 +896,19 @@ public struct StoredPrivacyMarks: PrivacyMarks {
         let valid = ids.subtracting(invalid)
         guard !valid.isEmpty else { return invalid }
         let read = await sources(valid)
-        return Self.privateRecordings(among: valid, marks: marks, sources: read, clock: archive.current).union(invalid)
+        let clock = archive.current
+        if archive.requiresTrustedDates {
+            guard let clock else { return ids }
+            // Without complete current coverage, a stale transcript could
+            // span a quarantined page that the latest scan could not read.
+            let unplaced = valid.filter { id in
+                guard let source = read[id], source.endKnown else { return true }
+                return clock.touchesUnreadable(source.range) || clock.span(of: source.range) == nil
+            }
+            return Self.privateRecordings(among: valid, marks: marks, sources: read, clock: clock)
+                .union(unplaced).union(invalid)
+        }
+        return Self.privateRecordings(among: valid, marks: marks, sources: read, clock: clock).union(invalid)
     }
 
     /// The archive index's generation (`ArchivePageIndex.generation`), which a hand-off records when it
@@ -892,15 +917,16 @@ public struct StoredPrivacyMarks: PrivacyMarks {
         { [archive] in archive.generation }
     }
 
-    /// True while any day is marked (or the marks cannot be read): the check then reads the archive's
-    /// page clock, so an archive change can change the answer.
+    /// Date quarantine, like a day mark, depends on the current archive scan.
     public func dependsOnArchive() async -> Bool {
+        if archive.requiresTrustedDates { return true }
         guard var marks = try? library.loadPrivateMarks() else { return true }
         marks.formUnion(pending.snapshot)
         return !marks.dayMarks.isEmpty
     }
 
     public func unavailable() async -> String? {
+        if archive.requiresTrustedDates && archive.current == nil { return Self.stillChecking }
         guard var marks = try? library.loadPrivateMarks() else { return nil }
         marks.formUnion(pending.snapshot)
         return !marks.dayMarks.isEmpty && archive.current == nil ? Self.stillChecking : nil
@@ -922,7 +948,7 @@ public struct StoredPrivacyMarks: PrivacyMarks {
         // and an ID with no source that names no recording range fails closed. A recording ID with no
         // source is judged by its ID, as on `main`. Whatever the sources say, an ID that is not a
         // recording ID is Private: a source never vouches for a malformed ID.
-        guard !marks.isEmpty else {
+        guard !marks.isEmpty || clock?.unknownDates.isEmpty == false else {
             return ids.filter {
                 !PrivateMarkSet.isRecordingID($0) || ((sources[$0] ?? TranscriptSource.unknown($0))?.untrusted ?? true)
             }
@@ -936,7 +962,7 @@ public struct StoredPrivacyMarks: PrivacyMarks {
                 continue
             }
             let range = source.endKnown ? source.range : source.range.throughEndOfSession
-            if marks.covers(range: range) {
+            if clock?.touchesUnknownDate(range) == true || marks.covers(range: range) {
                 result.insert(id)
                 continue
             }
@@ -976,7 +1002,9 @@ public struct StoredPrivacyMarks: PrivacyMarks {
     /// The outbound gate for these marks, bound to `settingsRevision`, with the generation of marks still
     /// being written as its holds counter, so a decision taken before a Private tap is no longer current.
     public func outboundGate(policies: @escaping @Sendable () async -> [Feature: FeaturePolicy]) -> OutboundGate {
-        OutboundGate(policies: policies, marks: self, revision: settingsRevision, holds: { [pending] in pending.generation })
+        OutboundGate(policies: policies, marks: self, revision: settingsRevision, holds: { [pending, archive] in
+            pending.generation &+ (archive.requiresTrustedDates ? archive.epoch.value : 0)
+        })
     }
 }
 

@@ -272,11 +272,11 @@ struct RecentConversations: View {
                 Label("Last automatic save \(lastTranscribedAt.formatted(date: .abbreviated, time: .shortened))",
                       systemImage: "text.bubble")
                     .font(.subheadline)
-                if let date = lastTranscribedRecordingStart {
+                if let date = lastTranscribedRecordingStart, automation.media?.includesCalendarStart(date) == true {
                     Text("Recorded \(date.formatted(date: .abbreviated, time: .shortened))")
                         .font(.footnote).foregroundStyle(.secondary)
                 } else {
-                    Text("The recording may be older.").font(.footnote).foregroundStyle(.secondary)
+                    Text(lastTranscribedRecordingStart == nil ? "The recording may be older." : Recording.unknownDateLabel).font(.footnote).foregroundStyle(.secondary)
                 }
             }
             if let saved = automation.lastBackgroundSave {

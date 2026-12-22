@@ -150,13 +150,30 @@ final class StorageOffloadTests: XCTestCase {
         for path in protectedPaths { XCTAssertTrue(files.fileExists(atPath: root.appendingPathComponent(path).path), path) }
     }
 
+    // StorageBuffer session 3, page 1, timestamp 1_600_000_000_000 ms.
+    private var oldPage: Data { Data([16, 3, 40, 1, 50, 7, 8, 128, 128, 186, 187, 200, 46]) }
+
+    func testFallbackDayNeverMakesAnEpochPageEligibleForOffload() throws {
+        let root = try sandbox()
+        let keeper = try KeeperArchive(root: root.appending(path: "Archive"), protectedDataAvailable: true,
+                                       policy: Policy(), now: { Date(timeIntervalSince1970: 1_600_000_000) })
+        let bytes = Data([16, 3, 40, 1, 50, 2, 8, 1])
+        _ = try keeper.ingest(bytes, device: UUID())
+        let entry = try XCTUnwrap(keeper.storageEntries.first)
+        let drive = Drive()
+        let storage = KeeperStorageOffload(library: keeper, store: drive, journalAllowsRemoval: { _ in true })
+        try storage.runMaintenance(deadline: .distantFuture)
+        XCTAssertTrue(drive.data.isEmpty)
+        XCTAssertEqual(try keeper.archive.verifiedPrimary(entry), bytes)
+    }
+
     func testMaintenanceJournalCoverageAndBothExportModes() throws {
         let root = try sandbox()
         let old = Date(timeIntervalSince1970: 1_600_000_000)
         let keeper = try KeeperArchive(root: root.appending(path: "Archive"), protectedDataAvailable: true, policy: Policy(), now: { old })
         let device = UUID()
-        // StorageBuffer session 3, index 1, FlashPage timestamp 1 (fallback to capture day).
-        let bytes = Data([16, 3, 40, 1, 50, 2, 8, 1])
+        // A trusted old recording is eligible once the journal permits removal.
+        let bytes = oldPage
         XCTAssertEqual(try keeper.ingest(bytes, device: device), .stored(1, audioSeconds: 0))
         let entry = try XCTUnwrap(keeper.storageEntries.first)
         let drive = Drive()
@@ -198,7 +215,7 @@ final class StorageOffloadTests: XCTestCase {
         let root = try sandbox()
         let keeper = try KeeperArchive(root: root.appending(path: "Archive"), protectedDataAvailable: true,
                                        policy: Policy(), now: { Date(timeIntervalSince1970: 1_600_000_000) })
-        _ = try keeper.ingest(Data([16, 3, 40, 1, 50, 2, 8, 1]), device: UUID())
+        _ = try keeper.ingest(oldPage, device: UUID())
         let entry = try XCTUnwrap(keeper.storageEntries.first)
         let maintenance = KeeperStorageOffload(library: keeper, store: Drive(), journalAllowsRemoval: { _ in true })
         let folder = keeper.root.appending(path: "storage-freeing")

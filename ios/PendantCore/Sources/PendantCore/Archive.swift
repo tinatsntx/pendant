@@ -669,7 +669,8 @@ public final class Archive {
     }
 
     @discardableResult
-    public func captureEntry(storageBuffer: Data, scope: PageScope, index: UInt32, day: String) throws -> (page: FlashPage, entry: LedgerEntry) {
+    public func captureEntry(storageBuffer: Data, scope: PageScope, index: UInt32, day: String,
+                             receivedAt: Date = Date()) throws -> (page: FlashPage, entry: LedgerEntry) {
         lock.lock()
         defer { lock.unlock() }
         guard !closed, let ledger, currentState == .ready ||
@@ -703,6 +704,12 @@ public final class Archive {
                 let entry = LedgerEntry(scope: scope, index: index, rawPath: path, sha256: hash,
                                         classification: classification, verified: true, backupVerified: backupVerified,
                                         ackable: classification == .audio)
+                // Missing and pre-2020 times are intrinsically invalid. A future
+                // time needs a durable veto before this entry becomes visible.
+                if let stamp = FlashPage.trialPage(storageBuffer: storageBuffer).timestampMilliseconds,
+                   stamp >= 1_577_836_800_000, RecordingTime.trusted(stamp, receivedAt: receivedAt) == nil {
+                    try local.writeOnce(Data([1]), to: RecordingTime.hold(in: root, scope: scope, index: index))
+                }
                 try ledger.append(entry)
                 committed = entry
             }

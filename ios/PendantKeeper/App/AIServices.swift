@@ -41,7 +41,8 @@ final class KeeperPrivacy: Sendable {
         let pending = PendingPrivateMarks(epoch: .shared)
         pendingMarks = pending
         // Stale the moment the archive commits a page, before any screen hears of it.
-        let archive = ArchivePageIndex(archiveGeneration: { KeeperArchive.privacyGeneration }, epoch: .shared)
+        let archive = ArchivePageIndex(archiveGeneration: { KeeperArchive.privacyGeneration }, epoch: .shared,
+                                       requiresTrustedDates: true)
         archiveIndex = archive
         marks = StoredPrivacyMarks(library: library, transcripts: KeeperTranscriptSources(use: .onDevice),
                                    archive: archive, pending: pending, epoch: .shared)

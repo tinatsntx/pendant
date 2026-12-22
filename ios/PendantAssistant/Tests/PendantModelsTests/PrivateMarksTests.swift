@@ -78,6 +78,37 @@ private func oneScanWorld(_ items: [String: DateInterval]) -> (FixedTranscriptSo
         StoredPrivacyMarks(library: library, transcripts: FixedTranscriptSources([:]), archive: ArchivePageIndex(), pending: pending)
     }
 
+    @Test func unknownDatesStayPrivateWithoutMarksAtSourceAndTransport() async throws {
+        let (library, support) = library()
+        defer { try? FileManager.default.removeItem(at: support) }
+        let index = ArchivePageIndex(requiresTrustedDates: true)
+        let bad = ["dev:1:e1:1:0", "dev:1:e1:2:0", "dev:1:e1:3:0", "dev:1:e1:4:0"]
+        let good = "dev:1:e1:6:0"
+        let sources = [bad[0]: known(pages(1, 1)), bad[1]: known(pages(2, 2)), bad[2]: known(pages(3, 3)),
+                       bad[3]: known(pages(4, 5)), good: known(pages(6, 6))]
+        let marks = checking(library, (FixedTranscriptSources(sources), index))
+        let ids = Set(sources.keys)
+        #expect(await marks.privateRecordings(among: ids) == ids)
+        // Epoch, future, missing and a legacy transcript spanning a clock jump.
+        let clock = ArchivePageClock(pages: timeline(1...6, base: "2026-12-01T00:00:00Z"),
+                                     unknownDates: [pages(1, 3), pages(5, 5)])
+        index.publish(clock, from: index.beginScan())
+        let items = ids.map { SourcedItem(sources: [$0], value: $0) }
+        #expect(await SourceCheck.filter(items, marks: marks).allowedSources == [good])
+        #expect(await SourceCheck.filter(items, marks: marks, snapshots: sources).allowedSources == [good])
+        #expect(await SourceCheck.filter(items, marks: marks, snapshots: [:]).allowed.isEmpty)
+        let gate = marks.outboundGate(policies: { [.ask: FeaturePolicy(allowCloud: true)] })
+        let spec = try #require(try library.loadCatalog(defaults: Data(Self.config.utf8)).provider("cloud"))
+        let url = try #require(URL(string: Self.endpoint + "/v1/messages"))
+        for id in ids {
+            let verdict = await gate.verdicts(provider: spec, url: url,
+                                             purpose: .feature(.ask, background: false, sources: .recordings([id])))
+            #expect(verdict.foreground == (id == good ? nil : OutboundRefusal.privateMaterial))
+        }
+        index.archiveDidChange()
+        #expect(await marks.privateRecordings(among: ids) == ids)
+    }
+
     @Test func marksPersistAcrossInstances() throws {
         let (first, support) = library()
         defer { try? FileManager.default.removeItem(at: support) }

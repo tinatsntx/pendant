@@ -51,6 +51,30 @@ final class ArchiveOffloadTests: XCTestCase {
         }
     }
 
+    func testRecordingTimeBoundariesAndNoOffloadAfterPhoneCatchesUp() throws {
+        let received = Date(timeIntervalSince1970: 1_700_000_000)
+        XCTAssertNil(RecordingTime.trusted(1_577_836_799_999, receivedAt: received))
+        XCTAssertNotNil(RecordingTime.trusted(1_577_836_800_000, receivedAt: received))
+        XCTAssertNotNil(RecordingTime.trusted(1_700_172_800_000, receivedAt: received))
+        let cases: [UInt64?] = [1_000, nil, 1_700_172_800_001, .max]
+        var f = try Fixture(self)
+        for (offset, time) in cases.enumerated() {
+            XCTAssertNil(RecordingTime.trusted(time, receivedAt: received))
+            let index = UInt32(offset + 10)
+            let bytes = synthetic(index, timestamp: time)
+            let entry = try f.archive.captureEntry(storageBuffer: bytes, scope: f.scope, index: index,
+                                                   day: "2023-11-14", receivedAt: received).entry
+            try f.reopen()
+            let replay = try f.archive.captureEntry(storageBuffer: bytes, scope: f.scope, index: index,
+                                                   day: "2026-09-01", receivedAt: f.now).entry
+            XCTAssertEqual(replay, entry)
+            f.drive.uploaded = true
+            XCTAssertEqual(try f.archive.offload(entry, now: f.now) { true }, .kept)
+            XCTAssertNil(f.drive.bytes)
+            XCTAssertEqual(try f.archive.verifiedPrimary(entry), bytes)
+        }
+    }
+
     func testInterruptEveryStepAndReconcileAfterReopen() throws {
         for stop in OffloadStep.allCases {
             var f = try Fixture(self)

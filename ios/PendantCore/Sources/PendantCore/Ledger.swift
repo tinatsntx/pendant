@@ -37,6 +37,36 @@ public struct PageScope: Codable, Hashable, Sendable {
     }
 }
 
+/// Only the phone's observation of a page can bound its date. In particular,
+/// opening the library next year must not rehabilitate a future timestamp.
+public enum RecordingTime {
+    public static func trusted(_ milliseconds: UInt64?, receivedAt: Date) -> Date? {
+        guard let milliseconds else { return nil }
+        let date = Date(timeIntervalSince1970: Double(milliseconds) / 1_000)
+        return trusted(date, receivedAt: receivedAt) ? date : nil
+    }
+
+    private static func trusted(_ date: Date, receivedAt: Date) -> Bool {
+        date.timeIntervalSince1970 >= 1_577_836_800 && date <= receivedAt.addingTimeInterval(48 * 3600)
+    }
+
+    static func hold(in root: URL, scope: PageScope, index: UInt32) -> URL {
+        root.appendingPathComponent("clock-holds/\(scope.directoryName)/\(index)")
+    }
+
+    /// The immutable per-page lookup is written on first commit and stays
+    /// local even after offload or a replay. Its modification time is the
+    /// closest phone-side receipt evidence for archives made by older builds.
+    /// A hold also covers a delayed commit crossing the 48-hour boundary.
+    public static func trusted(_ date: Date, in root: URL, scope: PageScope, index: UInt32) -> Bool {
+        let pointer = root.appendingPathComponent("ledger/index/\(scope.directoryName)/\(index).json")
+        guard (try? LocalFiles.exists(hold(in: root, scope: scope, index: index))) == false,
+              let metadata = try? FileManager.default.attributesOfItem(atPath: pointer.path),
+              let committed = metadata[.modificationDate] as? Date else { return false }
+        return trusted(date, receivedAt: committed)
+    }
+}
+
 public struct LedgerEntry: Codable, Equatable, Sendable {
     public let scope: PageScope
     public let index: UInt32

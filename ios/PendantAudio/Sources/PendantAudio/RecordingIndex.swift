@@ -9,8 +9,8 @@ public struct RecordingIndex: Sendable {
         public let recordings: [Recording]
         /// Includes issues in scopes with no playable recordings.
         public let issues: [RecordingIssue]
-        /// Counts from this exact scan, keyed by archive folder day, which
-        /// may be the receipt date when a page has no usable clock.
+        /// Counts by archive folder day, except that undated audio has its
+        /// own group even when the archive used a fallback folder.
         public let audioByDay: [String: RecordingDayCoverage]
     }
 
@@ -360,7 +360,6 @@ private extension OffloadedPage {
         if classification == .suspectedEncrypted { return .issue(.unavailableAudio) }
         guard classification == .audio || classification == .unverified, packetCount > 0 else { return .skipped }
         guard packetTOCs.allSatisfy({ PendantOpus.supports(Data([$0])) }) else { return .issue(.unsupportedPackets) }
-        guard let timestampMilliseconds else { return .issue(.malformedPage) }
         return .audio(timestamp: timestampMilliseconds, packets: packetCount)
     }
 }
@@ -417,7 +416,7 @@ private struct CachedPage: Codable, Equatable, Sendable {
         }
         guard (classification == .audio || classification == .unverified), packetCount > 0 else { return .skipped }
         guard supportedPackets else { return .issue(.unsupportedPackets) }
-        guard let timestampMilliseconds, packetCount <= stamp.size else {
+        guard packetCount <= stamp.size else {
             return .issue(.malformedPage)
         }
         return .audio(timestamp: timestampMilliseconds, packets: packetCount)

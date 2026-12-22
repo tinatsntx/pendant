@@ -75,6 +75,20 @@ private final class FakeRadio: KeeperRadio {
     var requestBase: UInt32 = 0
     var lastRequest: UInt32 { requestBase + UInt32(commands.count) }
     /// A command whose GATT write throws once, as when the link fails mid-write.
+    // Use a separate request range for clock writes so replay scripts can
+    // keep their existing status IDs. Record the position in the command log.
+    var failClock = false
+    private(set) var clocks: [(position: Int, packet: Data)] = []
+    func writeClock(milliseconds: UInt64) throws -> UInt32 {
+        guard connected, !failClock else { throw CoreError.conflict }
+        let id = UInt32.max - UInt32(clocks.count)
+        let packet = try KeeperWriteBoundary.clockPacket(milliseconds: milliseconds, index: id)
+        try KeeperWriteBoundary.send(packet, index: id, clockMilliseconds: milliseconds) {
+            clocks.append((commands.count, $0))
+        }
+        return id
+    }
+
     var failingWrite: KeeperCommand?
     func write(_ command: KeeperCommand) throws -> UInt32 {
         guard connected else { throw CoreError.conflict }
@@ -518,6 +532,31 @@ private func confirmStop(_ h: Harness, file: StaticString = #filePath, line: UIn
 @MainActor
 final class SyncEngineTests: XCTestCase, @unchecked Sendable {
     @MainActor
+    func testClockAfterValidOffBeforeStartOncePerLinkAndFailureIsNonfatal() async throws {
+        let h = try Harness()
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        h.engine.launch()
+        for turn in 0...3 {
+            h.radio.failClock = turn == 3
+            startSync(h, oldest: 1, newest: 3)
+            XCTAssertEqual(h.radio.clocks.map(\.position), Array([1, 5, 9].prefix(turn + 1)))
+            if turn == 0 {
+                let expected = try CommandPolicy.setTime(milliseconds: UInt64(h.clock.date.timeIntervalSince1970 * 1000))
+                    .encode(messageIndex: .max, requestID: UInt64(UInt32.max))
+                XCTAssertEqual(h.radio.clocks.first?.packet, expected)
+                h.radio.send(.payload(message(6, scalar(1, UInt64(UInt32.max)))))
+            } else if turn == 1 {
+                h.radio.send(.clockWriteFailed)
+            }
+            deliver(h, [1, 2, 3])
+            confirmStop(h)
+            XCTAssertEqual(h.engine.lastOutcome?.received, 3)
+            let events = h.engine.diagnostics.bluetoothEvents ?? []
+            XCTAssertEqual(events.filter { $0.detail == "Pendant clock write failed." }.count, [0, 1, 1, 2][turn])
+            XCTAssertEqual(events.filter { $0.detail.contains("No Pendant clock reply") }.count, turn >= 2 ? 1 : 0)
+        }
+    }
+
     func testLiveReadingsDuringConfirmedDownloadOnly() async throws {
         let h = try Harness()
         defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
@@ -854,6 +893,7 @@ final class SyncEngineTests: XCTestCase, @unchecked Sendable {
         deliver(h, Array(0...19))
         confirmStop(h)
         XCTAssertEqual(h.radio.commands, [.stopBatch, .status, .status, .startBatch, .stopBatch, .status])
+        XCTAssertEqual(h.radio.clocks.map(\.position), [3], "no clock during cleanup")
         let outcome = try XCTUnwrap(h.engine.lastOutcome)
         XCTAssertEqual(outcome.result, .complete)
         XCTAssertEqual(outcome.replayed, 5)
@@ -1148,6 +1188,7 @@ final class SyncEngineTests: XCTestCase, @unchecked Sendable {
             h.scheduler.fire()
             XCTAssertEqual(h.engine.phase, .idle, name)
             XCTAssertEqual(h.radio.commands, [.status], name)
+            XCTAssertTrue(h.radio.clocks.isEmpty, name)
             XCTAssertNil(h.engine.journal.active, name)
             XCTAssertFalse(h.engine.recoveryNeeded, name)
             XCTAssertTrue(h.engine.message.contains("downloads are off"), name)
@@ -10395,6 +10436,7 @@ final class StatusDiagnosticsTests: XCTestCase, @unchecked Sendable {
         let h = try Harness()
         defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
         startSync(h, oldest: 1, newest: 2)
+        h.radio.send(.payload(message(6, scalar(1, UInt64(UInt32.max)))))
         deliver(h, [1, 2])
         confirmStop(h)
         XCTAssertEqual(h.engine.phase, .idle)
@@ -11242,6 +11284,7 @@ final class DownloadsOnRecoveryTests: XCTestCase, @unchecked Sendable {
             forbidStorageWrites(h)
             if afterStop { enterRecovery(h, .awaitingOff) } else { preflight(h) }
             let request = h.radio.lastRequest
+            XCTAssertTrue(h.radio.clocks.isEmpty)
             let commandsBeforeWait = h.radio.commands
             let statusTimer = try XCTUnwrap(h.scheduler.live)
             work.hold = true
@@ -11269,6 +11312,7 @@ final class DownloadsOnRecoveryTests: XCTestCase, @unchecked Sendable {
             XCTAssertNil(h.engine.journal.active)
             h.radio.send(.payload(status(oldest: 11, newest: 14, request: refreshed)))
             XCTAssertEqual(h.radio.commands, commandsBeforeWait + [.status, .startBatch])
+            XCTAssertEqual(h.radio.clocks.map(\.position), [commandsBeforeWait.count])
             XCTAssertEqual(h.engine.journal.active?.window?.oldest, 11)
         }
     }
@@ -12420,6 +12464,7 @@ final class DownloadsOnRecoveryTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(h.engine.phase, .idle)
         XCTAssertNil(h.engine.backlogFreeingProgress)
         XCTAssertEqual(acks, [1031, 1287, 1335])
+        XCTAssertTrue(h.radio.clocks.isEmpty)
         XCTAssertTrue(h.engine.storageFreeingNotice?.contains("Freed 336 archived pages") == true,
                       h.engine.storageFreeingNotice ?? "")
         XCTAssertTrue(h.engine.diagnostics.bluetoothEvents?.contains { $0.detail.contains("Backlog probe confirmed") } == true)

@@ -352,6 +352,7 @@ extension TranscriptStore {
     /// The passages a transcript adds to the index: each segment with words, in order, with the day it
     /// starts on, by the same rule as Today (`read`).
     func passageRows(in transcript: Transcript) -> [PassageRow] {
+        guard hasCalendarDate(transcript) else { return [] }
         var rows: [PassageRow] = []
         for segment in transcript.segments {
             let text = segment.text.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")

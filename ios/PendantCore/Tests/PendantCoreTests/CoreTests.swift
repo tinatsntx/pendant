@@ -13,10 +13,10 @@ func hex(_ string: String) -> Data {
     return data
 }
 
-func synthetic(_ index: UInt32, session: UInt32 = 7, packet: Data? = nil) -> Data {
+func synthetic(_ index: UInt32, session: UInt32 = 7, packet: Data? = nil, timestamp: UInt64? = 1_750_000_000_000) -> Data {
     let frame = packet ?? (Data([0xb8]) + Data(repeating: UInt8(index % 200), count: 39))
     let audio = Wire.bytes(4, frame) + Wire.integer(11, 1)
-    let page = Wire.integer(1, 1_750_000_000_000) + Wire.bytes(3, Wire.integer(1, 0) + Wire.bytes(2, audio))
+    let page = (timestamp.map { Wire.integer(1, $0) } ?? Data()) + Wire.bytes(3, Wire.integer(1, 0) + Wire.bytes(2, audio))
     return Wire.integer(2, UInt64(session)) + Wire.integer(4, UInt64(index)) + Wire.integer(5, UInt64(index)) + Wire.bytes(6, page)
 }
 
@@ -797,11 +797,22 @@ final class FormatAndSafetyTests: XCTestCase {
         """
 
     // Pendant Keeper keeps the same single sink, bound to its own packet allowlist.
+    private static let clockEncoder = "try CommandPolicy.setTime(milliseconds: milliseconds).encode(messageIndex: index, requestID: UInt64(index))"
+
+    func testClockAndForbiddenServiceGuards() {
+        XCTAssertNil(forbiddenSource(in: Self.clockEncoder, probe: false, keeperFile: "KeeperRuntime.swift"))
+        for extra in [Self.clockEncoder, "CommandPolicy . setTime", "radio.writeClock(milliseconds: 1)",
+                      "8D53DC1D-1DB7-4CD3-868B-8A527460AA84", "6e400001-b5a3-f393-e0a9-e50e24dcca9e"] {
+            XCTAssertNotNil(forbiddenSource(in: extra, probe: false, keeperFile: "Other.swift"))
+            XCTAssertNotNil(forbiddenSource(in: Self.clockEncoder + "\n" + extra, probe: false, keeperFile: "KeeperRuntime.swift"))
+        }
+    }
+
     private static let keeperGATTBoundary = """
         enum KeeperWriteBoundary {
             @MainActor
-            static func send(_ packet: Data, index: UInt32, peripheral: CBPeripheral, characteristic: CBCharacteristic) throws {
-                try send(packet, index: index) { allowedPacket in
+            static func send(_ packet: Data, index: UInt32, clockMilliseconds: UInt64? = nil, peripheral: CBPeripheral, characteristic: CBCharacteristic) throws {
+                try send(packet, index: index, clockMilliseconds: clockMilliseconds) { allowedPacket in
                     peripheral.writeValue(allowedPacket, for: characteristic, type: .withResponse)
                 }
             }
@@ -821,6 +832,9 @@ final class FormatAndSafetyTests: XCTestCase {
                          "AcknowledgeProcessedData", "DeleteFlashPage", "URLSession", "FoundationNetworking",
                          "Network.framework", "import Network", "AccessorySetupKit", "http://", "https://"]
         if let term = forbidden.first(where: source.contains) { return term }
+        for service in ["8d53dc1d", "6e400001"] where source.localizedCaseInsensitiveContains(service) {
+            return "Forbidden Bluetooth service " + service
+        }
 
         if source.contains("@_spi") && (probe || trialFile != nil || (keeperFile != nil && keeperFile != "StorageFreeing.swift")) {
             return "privileged import outside Keeper storage freeing"
@@ -853,10 +867,19 @@ final class FormatAndSafetyTests: XCTestCase {
                       source[first.upperBound...].range(of: write, options: .regularExpression) == nil
                 else { return "writeValue outside the KeeperWriteBoundary sink" }
             }
-            // Keeper may express only status and non-realtime batch start/stop.
-            let extra = #"\.setTime\b|realtime:\s*true|\back\s*\("#
+            let extra = #"\bsetTime\b|realtime:\s*true|\back\s*\("#
             let auditedCall = "try CommandPolicy.ack(token, scope: scope, connection: connection, index: index, transmit: transmit)"
             var checked = source
+            if keeperFile == "KeeperRuntime.swift", let only = checked.range(of: Self.clockEncoder) {
+                checked.removeSubrange(only)
+            }
+            if keeperFile == "SyncEngine.swift",
+               let only = checked.range(of: "clockRequest = try radio.writeClock(milliseconds: value)") {
+                checked.removeSubrange(only)
+            }
+            if checked.range(of: #"\.\s*writeClock\b"#, options: .regularExpression) != nil {
+                return "Clock write outside sync preflight"
+            }
             if keeperFile == "StorageFreeing.swift", let only = checked.range(of: auditedCall) {
                 checked.removeSubrange(only)
             }

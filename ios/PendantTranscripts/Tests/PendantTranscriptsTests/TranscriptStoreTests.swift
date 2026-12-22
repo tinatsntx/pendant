@@ -53,6 +53,30 @@ func temporaryDirectory() throws -> URL {
     return root
 }
 
+@Test func undatedTranscriptsRemainLocalByIDButLeaveTodayAndConversationDays() async throws {
+    let directory = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let speech = FakeTranscriber(segments: [.init(startOffset: 0, endOffset: 1, text: "Synthetic words")])
+    let epoch = Date(timeIntervalSince1970: 1)
+    do {
+        let legacy = try TranscriptStore(directory: directory, timeZone: .gmt)
+        _ = try await transcribeAndSave(with: speech, directory: directory, store: legacy, id: "old", start: epoch)
+        #expect(try await legacy.daysNeedingSummary() == ["1970-01-01"])
+    }
+    let store = try TranscriptStore(directory: directory, timeZone: .gmt,
+                                    hasCalendarDate: { $0.recordingID == "known" })
+    #expect(try await store.daysNeedingSummary().isEmpty)
+    #expect(try await store.daySnapshot("1970-01-01").day.passages.isEmpty)
+    #expect(try await store.transcript(for: "old") != nil)
+    let today = Date(timeIntervalSince1970: 1_700_000_000)
+    for id in ["known", "withheld"] {
+        _ = try await transcribeAndSave(with: speech, directory: directory, store: store, id: id, start: today)
+    }
+    let day = try await store.daySnapshot("2023-11-14")
+    #expect(day.day.passages.map(\.recordingID) == ["known"])
+    #expect(try await store.transcript(for: "withheld") != nil)
+}
+
 @Test func jsonMarkdownAndFTSPhraseSearch() async throws {
     let directory = try temporaryDirectory()
     defer { try? FileManager.default.removeItem(at: directory) }

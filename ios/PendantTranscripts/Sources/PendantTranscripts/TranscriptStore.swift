@@ -55,6 +55,8 @@ public actor TranscriptStore {
     private let staging: URL
     private let projectionStamp: URL
     private let stampContents: Data
+    // Undated transcripts stay readable by ID but have no daily projections.
+    let hasCalendarDate: @Sendable (Transcript) -> Bool
     private let queueStatusFile: URL
     let dayFormat: DateFormatter
     private let timeFormat: DateFormatter
@@ -109,7 +111,9 @@ public actor TranscriptStore {
     static let rebuildReserve: Int64 = 8 << 20
 
     public init(directory: URL, timeZone: TimeZone = .current,
+                hasCalendarDate: (@Sendable (Transcript) -> Bool)? = nil,
                 privacyChanged: @escaping @Sendable () -> Void = {}) throws {
+        self.hasCalendarDate = hasCalendarDate ?? { _ in true }
         guard directory.isFileURL else { throw CocoaError(.fileWriteUnsupportedScheme) }
         records = directory.appending(path: "recordings", directoryHint: .isDirectory)
         quarantine = directory.appending(path: "recordings-damaged", directoryHint: .isDirectory)
@@ -122,7 +126,8 @@ public actor TranscriptStore {
         // keeping every word it holds.
         // 5: the index holds passages for Ask (phase 3a, `PassageIndex.swift`). The same rebuild adds them
         // from the JSON and keeps the words of an index written by 3 or 4, carried-over words included.
-        stampContents = Data(("5 " + timeZone.identifier).utf8)
+        // Rebuild legacy daily projections once when the host supplies date evidence.
+        stampContents = Data(((hasCalendarDate == nil ? "5 " : "6 ") + timeZone.identifier).utf8)
         queueStatusFile = directory.appending(path: "auto-transcription.json")
         dayFormat = Self.formatter("yyyy-MM-dd", timeZone: timeZone)
         timeFormat = Self.formatter("HH:mm:ss", timeZone: timeZone)
@@ -805,6 +810,7 @@ public actor TranscriptStore {
     }
 
     private func days(in transcript: Transcript) -> Set<String> {
+        guard hasCalendarDate(transcript) else { return [] }
         let dates = transcript.segments.compactMap { segment in
             segment.text.contains(where: { !$0.isWhitespace }) ? transcript.startDate(for: segment) : nil
         }
@@ -845,6 +851,7 @@ public actor TranscriptStore {
             let data = try Data(contentsOf: file(for: id))
             let transcript = try Self.decode(Transcript.self, from: data)
             guard transcript.recordingID == id else { throw CocoaError(.fileReadCorruptFile) }
+            guard hasCalendarDate(transcript) else { continue }
             let before = passages.count
             for segment in transcript.segments {
                 let date = transcript.startDate(for: segment)

@@ -124,8 +124,10 @@ extension Archive {
             guard page.flashPageBytes != nil, page.classification != .malformed,
                   page.index == entry.index, page.session == entry.scope.session else { return .kept }
             // Older writers or imported archives can have a stale day folder. Honor the newer date.
-            if let timestamp = page.timestampMilliseconds,
-               Date(timeIntervalSince1970: Double(timestamp) / 1_000) >= cutoff { return .kept }
+            guard let timestamp = page.timestampMilliseconds else { return .kept }
+            let recorded = Date(timeIntervalSince1970: Double(timestamp) / 1_000)
+            guard RecordingTime.trusted(recorded, in: root, scope: entry.scope, index: entry.index),
+                  recorded < cutoff else { return .kept }
             let strict = FlashPage(storageBuffer: bytes)
             let record = OffloadedPage(entry: entry, byteCount: bytes.count, classification: page.classification,
                                        strictClassification: strict.classification, decodeVerified: verifiedDecodeBeforeOffload(entry, page: strict),

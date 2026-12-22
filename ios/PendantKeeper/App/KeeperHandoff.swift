@@ -1,6 +1,7 @@
 import Foundation
 import Observation
 import PendantAssistant
+import PendantCore
 import PendantModels
 import PendantTranscripts
 
@@ -29,8 +30,16 @@ enum KeeperTranscripts {
             if let opened, opened.path == path { return opened.store }
             try prepare(directory)
             // Every transcript save advances the privacy epoch at the write itself.
+            let root = directory.deletingLastPathComponent().appending(path: "Archive")
             let store = try TranscriptStore(directory: directory, timeZone: .current,
-                                            privacyChanged: { PrivacyEpoch.shared.advance() })
+                                            hasCalendarDate: { transcript in
+                guard let range = RecordingRange(recordingID: transcript.recordingID),
+                      let scope = try? PageScope(device: range.device, session: range.session, epoch: range.epoch)
+                else { return false }
+                // Recording starts include the split offset within the first page.
+                let pageStart = transcript.recordingStart.addingTimeInterval(-Double(range.start.packet) / 50)
+                return RecordingTime.trusted(pageStart, in: root, scope: scope, index: range.firstPage)
+            }, privacyChanged: { PrivacyEpoch.shared.advance() })
             opened = (path, store)
             return store
         }

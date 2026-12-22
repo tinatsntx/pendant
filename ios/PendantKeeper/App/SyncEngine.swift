@@ -420,6 +420,9 @@ final class SyncEngine {
     private var historyCheck: HistoryCheck?
     private let background: (any KeeperBackgroundTask)?
     private var connection = UUID()
+    private var clockAttempt: UUID?
+    private var clockRequest: UInt32?
+    private var clockTimer: (any SyncTimer)?
     private let radio: any KeeperRadio
     private let store: SyncJournalStore
     private let scheduler: any SyncScheduler
@@ -472,6 +475,7 @@ final class SyncEngine {
     }
     private struct HeldTraffic {
         let event: KeeperRadioEvent
+        let receivedAt: Date
         var evidence: EnvelopeEvidence?
     }
     /// Messages received while `startResponsePending`, in arrival order, in memory only. After `confirmStart` has
@@ -2830,6 +2834,7 @@ final class SyncEngine {
 
     private func bindNewGeneration() {
         cancelHistoryCheck()
+        finishClockCheck("No Pendant clock reply before reconnect.")
         let generation = UUID()
         connection = generation
         radioClosed = false
@@ -2879,8 +2884,14 @@ final class SyncEngine {
         fail(reason)
     }
 
-    private func receive(_ event: KeeperRadioEvent, heldEvidence: EnvelopeEvidence? = nil) {
+    private func receive(_ event: KeeperRadioEvent, heldEvidence: EnvelopeEvidence? = nil, receivedAt: Date? = nil) {
         guard phase != .idle else { return }
+        if case .payload(let bytes) = event, let request = clockRequest,
+           (try? StorageFreeingStatus.matchesResponse(bytes, requestID: request)) == true {
+            // Observe only. Never consume traffic that the batch or storage checks must examine.
+            finishClockCheck()
+        }
+        if case .disconnected = event { finishClockCheck("No Pendant clock reply before disconnect.") }
         let releasing = holdRelease != nil && !replayingHeldTraffic
         if releasing, case .disconnected = event {
             holdReleaseFailed("the link closed before the batch was confirmed off", onlyWhileGated: true)
@@ -3038,14 +3049,17 @@ final class SyncEngine {
                 switch phase {
                 case .freeing: try reserved?.receive(data)
                 case .checkingStatus: try preflight(data)
-                case .receiving: capture(data)
+                case .receiving: capture(data, receivedAt: receivedAt ?? now())
                 case .stopping:
-                    capture(data)
+                    capture(data, receivedAt: receivedAt ?? now())
                     try confirmStop(data)
                 case .stoppingInterrupted: try confirmStop(data)
                 default: break
                 }
             case let .statusWritten(id): reserved?.didWriteStatus(id)
+            case .clockWriteFailed:
+                finishClockCheck()
+                recordBluetoothDiagnostic(detail: "Pendant clock write failed.")
             case .storageFreeWritten: reserved?.didWriteStorageFree()
             case .wrote(.startBatch): confirmStart()
             case let .wrote(command):
@@ -3094,6 +3108,34 @@ final class SyncEngine {
     @discardableResult
     private func send(_ command: KeeperCommand) throws -> UInt32 {
         try radio.write(command)
+    }
+
+    // Queue before START. A reply is diagnostic only and never owns a sync
+    // deadline or grants storage access. A repeated preflight is the same link.
+    private func updateClockOnce() {
+        guard purpose == .sync, phase == .checkingStatus, reserved == nil,
+              clockAttempt != connection else { return }
+        clockAttempt = connection
+        let milliseconds = (now().timeIntervalSince1970 * 1_000).rounded(.down)
+        do {
+            guard let value = UInt64(exactly: milliseconds) else { throw CoreError.overflow }
+            clockRequest = try radio.writeClock(milliseconds: value)
+            let generation = connection
+            clockTimer = scheduler.after(timing.status) { [weak self] in
+                guard let self, self.connection == generation else { return }
+                self.finishClockCheck("No Pendant clock reply.")
+            }
+        } catch {
+            recordBluetoothDiagnostic(detail: "Pendant clock write failed.")
+        }
+    }
+
+    private func finishClockCheck(_ diagnostic: String? = nil) {
+        guard clockRequest != nil else { return }
+        clockRequest = nil
+        clockTimer?.cancel()
+        clockTimer = nil
+        if let diagnostic { recordBluetoothDiagnostic(detail: diagnostic) }
     }
 
     private func requestPreflightStatus() throws {
@@ -3160,6 +3202,7 @@ final class SyncEngine {
             }
         }
         checkedSnapshot = snapshot
+        updateClockOnce()
         if attempt == .automatic, automation?.recentlyVerified(snapshot, recorder: target, now: now()) == true {
             if usesBacklogAutoFree, archiveReady, protectedDataAvailable, !maintainingStorage, !exporting, !storagePending,
                !snapshot.isEmpty, let state = try? StorageState(snapshot: snapshot),
@@ -3393,7 +3436,7 @@ final class SyncEngine {
     }
 
     private func holdEarly(_ event: KeeperRadioEvent, size: Int) {
-        earlyTraffic.append(HeldTraffic(event: event))
+        earlyTraffic.append(HeldTraffic(event: event, receivedAt: now()))
         earlyTrafficBytes += size
         if earlyTraffic.count > Self.earlyTrafficLimit.notifications || earlyTrafficBytes > Self.earlyTrafficLimit.bytes {
             overflowEarlyTraffic()
@@ -3500,7 +3543,7 @@ final class SyncEngine {
                 break
             }
             replayingHeldTraffic = true
-            receive(traffic.event, heldEvidence: traffic.evidence)
+            receive(traffic.event, heldEvidence: traffic.evidence, receivedAt: traffic.receivedAt)
             replayingHeldTraffic = false
         }
         // The hold stays until the replayed messages' archive results are durable: archive work runs in order, so this
@@ -3552,7 +3595,7 @@ final class SyncEngine {
         try? store.releaseHold(id)
     }
 
-    private func capture(_ data: Data) {
+    private func capture(_ data: Data, receivedAt: Date) {
         let parsed = FlashPage.storageBufferPrefix(in: data)
         guard !parsed.buffers.isEmpty || !parsed.complete else { return }
         guard mayPersistBatchTraffic, let library, let record = journal.active, progress != nil else {
@@ -3563,7 +3606,7 @@ final class SyncEngine {
             var results: [IngestResult] = []
             do {
                 if !parsed.complete { try library.preserve(data, index: 0, conflict: false) }
-                for buffer in parsed.buffers { results.append(try library.ingest(buffer, during: record)) }
+                for buffer in parsed.buffers { results.append(try library.ingest(buffer, during: record, receivedAt: receivedAt)) }
                 return (results, nil as String?, nil as UInt32?)
             } catch let error as KeeperArchiveError {
                 if case let .unreadablePrimary(index, _) = error { return (results, error.localizedDescription, index) }

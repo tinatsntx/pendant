@@ -25,15 +25,23 @@ enum KeeperCommand: String, CaseIterable, Codable {
     }
 }
 
-/// Every GATT write passes through this allowlist. It is the same three-packet
-/// boundary that Pendant Trial used on hardware (status, batch start, batch stop).
+/// Ordinary packets remain limited to status, batch start and stop.
+/// Only the dedicated clock path can supply a phone time.
 #if SWIFT_PACKAGE
 // The app declares this type alongside its audited GATT sink in KeeperBluetooth.swift.
 enum KeeperWriteBoundary {}
 #endif
 
 extension KeeperWriteBoundary {
-    static func send(_ packet: Data, index: UInt32, transmit: (Data) -> Void) throws {
+    static func clockPacket(milliseconds: UInt64, index: UInt32) throws -> Data {
+        try CommandPolicy.setTime(milliseconds: milliseconds).encode(messageIndex: index, requestID: UInt64(index))
+    }
+
+    static func send(_ packet: Data, index: UInt32, clockMilliseconds: UInt64? = nil, transmit: (Data) -> Void) throws {
+        if let clockMilliseconds {
+            guard try packet == clockPacket(milliseconds: clockMilliseconds, index: index) else { throw CoreError.invalidScope }
+            return transmit(packet)
+        }
         let allowed: [CommandPolicy] = [.getStatus, .downloadPages(batch: true, realtime: false),
                                         .downloadPages(batch: false, realtime: false)]
         guard try allowed.contains(where: { try $0.encode(messageIndex: index, requestID: UInt64(index)) == packet }) else {
@@ -44,6 +52,7 @@ extension KeeperWriteBoundary {
 }
 
 enum KeeperRadioEvent {
+    case clockWriteFailed
     /// `linked` is the physical connection. `ready` follows once service discovery and notifications succeed.
     case found(UUID, String), linked, ready, payload(Data), invalidPayload(Data, String), wrote(KeeperCommand), statusWritten(UInt32), storageFreeWritten, disconnected(String?, detail: String? = nil), failed(String)
     /// One raw GATT notification of this many bytes. Sent for every notification before the reassembler sees it, and
@@ -169,6 +178,7 @@ protocol KeeperRadio: AnyObject {
     func find(_ lookup: KeeperLookup, fresh: Bool)
     func connect(_ id: UUID)
     func beginGeneration(_ generation: UUID)
+    func writeClock(milliseconds: UInt64) throws -> UInt32
     func write(_ command: KeeperCommand) throws -> UInt32
     func writeStorageFree(_ token: AckBoundary.Token) throws
     /// Drops every incomplete multipart message on this connection, so no fragment received before now can complete

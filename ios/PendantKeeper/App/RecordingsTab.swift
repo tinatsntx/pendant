@@ -71,7 +71,7 @@ final class KeeperMedia: ArchiveConsumer {
     func update(_ snapshot: RecordingIndex.Snapshot) {
         recordings = Dictionary(uniqueKeysWithValues: snapshot.recordings.map { ($0.id, $0) })
         audioByDay = snapshot.audioByDay
-        latestRecordingStart = snapshot.recordings.first?.start
+        latestRecordingStart = snapshot.recordings.first?.calendarStart
         hasIndexed = true
     }
 
@@ -124,7 +124,10 @@ final class KeeperMedia: ArchiveConsumer {
                 ArchivePageClock.Page(device: recording.scope.device, session: recording.scope.session,
                                       epoch: recording.scope.epoch, page: $0.page, span: $0.span)
             }
-        }, unreadable: problemPages(snapshot))
+        }, unreadable: problemPages(snapshot), unknownDates: snapshot.recordings.compactMap {
+            $0.hasTrustedDate ? nil : RecordingRange.pages(device: $0.scope.device, session: $0.scope.session,
+                                                            epoch: $0.scope.epoch, first: $0.firstIndex, last: $0.lastIndex)
+        })
     }
 
     /// The pages a snapshot reports a problem with, any problem, as whole-page ranges.
@@ -173,6 +176,14 @@ final class KeeperMedia: ArchiveConsumer {
         } catch {
             _ = finish(nil)
         }
+    }
+
+    func includesCalendarStart(_ date: Date) -> Bool {
+        recordings.values.contains { $0.calendarStart == date }
+    }
+
+    var undated: [Recording] {
+        recordings.values.filter { !$0.hasTrustedDate }.sorted { $0.id < $1.id }
     }
 
     func recording(id: String) -> Recording? { recordings[id] }
@@ -296,7 +307,25 @@ struct KeeperLibraryTab: View {
                           openDay: { path.append($0) },
                           cards: TodayCards(loader: KeeperAutomation.todayCards(store: store),
                                             privacyRevision: aiState.privacyRevision, privacyReadable: aiState.privacyReadable),
-                          recent: { AnyView(RecentConversations(store: store, refresh: media.refreshID)) },
+                          recent: { AnyView(Group {
+                              RecentConversations(store: store, refresh: media.refreshID)
+                              if !media.undated.isEmpty {
+                                  SwiftUI.Section(Recording.unknownDateLabel) {
+                                      NavigationLink {
+                                          List(media.undated) { recording in
+                                              NavigationLink {
+                                                  KeeperRecordingDetail(recording: recording, index: media.index, transcripts: store)
+                                              } label: {
+                                                  Label("Private · Page \(recording.firstIndex)", systemImage: "lock")
+                                              }
+                                          }
+                                          .navigationTitle(Recording.unknownDateLabel)
+                                      } label: {
+                                          Label("Private recordings", systemImage: "lock")
+                                      }
+                                  }
+                              }
+                          }) },
                           listedDayAccessory: { listed in
                     KeeperDayAccessory(listed: listed)
                     HistoryDaySection(day: listed.day)
@@ -475,7 +504,13 @@ private struct KeeperRecordingDetail: View {
                 // Read again once this screen saves a transcript (review round 1 of PR #60, Gemini G4).
                 RecordingStarsSection(recordingID: recording.id, seek: seek, transcriptSaves: transcriptSaves)
             }
-            PrivateMarkSection(subject: .recording(recording.id, range: recording.archiveRange))
+            if recording.hasTrustedDate {
+                PrivateMarkSection(subject: .recording(recording.id, range: recording.archiveRange))
+            } else {
+                Section("Private") {
+                    Text("Keeper keeps this recording Private because its date is unknown.")
+                }
+            }
             // Transcript export is off in this release (`KeeperFeatures.transcriptExport`).
             if KeeperFeatures.transcriptExport, transcripts != nil {
                 AskAppsSection(selection: .recording(recording.id))
