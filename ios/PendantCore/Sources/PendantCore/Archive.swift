@@ -400,7 +400,7 @@ public final class Archive {
         var scopes = Set<URL>()
         var lastReceipt: URL?
         try recovered.forEachEntry { entry in
-            let receipt = RecordingTime.hold(in: root, scope: entry.scope, index: entry.index)
+            let receipt = try RecordingTime.hold(in: root, scope: entry.scope, index: entry.index)
             let directory = receipt.deletingLastPathComponent()
             if scopes.insert(directory).inserted {
                 try LocalFiles.checkPath(directory)
@@ -415,21 +415,37 @@ public final class Archive {
                 try local.publishBackfill(Data([1]), to: receipt, replacingTorn: true)
                 return
             }
-            let received = try recovered.legacyReceiptTime(entry)
-            let stamp: UInt64?
-            do {
-                let bytes = try readVerified(entry, in: root)
-                stamp = FlashPage.trialPage(storageBuffer: bytes).timestampMilliseconds
-            } catch ArchiveOffloadError.phoneCopyRequired {
-                // The verified upload manifest keeps the timestamp locally.
-                stamp = try uploadedReceipt(entry)?.timestampMilliseconds
-            }
-            try local.publishBackfill(RecordingTime.receipt(stamp, receivedAt: received), to: receipt, replacingTorn: false)
+            let decision = try recovered.legacyReceiptTime(entry).map { received in
+                RecordingTime.receipt(try legacyPageTimestamp(entry), receivedAt: received)
+            } ?? Data([1])
+            try local.publishBackfill(decision, to: receipt, replacingTorn: false)
         }
         if let lastReceipt {
             try LocalFiles.finishBackfill(scopes: scopes, lastReceipt: lastReceipt)
         }
         try local.writeOnce(RecordingTime.backfillVersion, to: RecordingTime.backfillMarker(in: root))
+    }
+
+    /// Only page evidence is optional. Unsafe paths, ledger recovery and
+    /// decision publication must still stop the migration on failure.
+    private func legacyPageTimestamp(_ entry: LedgerEntry) throws -> UInt64? {
+        do {
+            do {
+                let page = FlashPage.trialPage(storageBuffer: try readVerified(entry, in: root))
+                guard page.classification != .malformed, page.index == entry.index,
+                      page.session == entry.scope.session else { return nil }
+                return page.timestampMilliseconds
+            } catch ArchiveOffloadError.phoneCopyRequired {
+                // Only a verified, entry-matched upload can stand in for local bytes.
+                guard let record = try uploadedReceipt(entry), record.classification != .malformed else { return nil }
+                return record.timestampMilliseconds
+            }
+        } catch CoreError.unsafePath {
+            throw CoreError.unsafePath
+        } catch {
+            // readVerified also reports a page hash mismatch as corruptLedger.
+            return nil
+        }
     }
 
     private func recoverPendingFiles() throws {
@@ -758,7 +774,7 @@ public final class Archive {
                 // Persist the first receipt decision before publishing the entry.
                 // A replay, even after a restore, never grants new trust.
                 let stamp = FlashPage.trialPage(storageBuffer: storageBuffer).timestampMilliseconds
-                let receipt = RecordingTime.hold(in: root, scope: scope, index: index)
+                let receipt = try RecordingTime.hold(in: root, scope: scope, index: index)
                 if try !LocalFiles.exists(receipt) {
                     try local.writeOnce(RecordingTime.receipt(stamp, receivedAt: receivedAt), to: receipt)
                 }

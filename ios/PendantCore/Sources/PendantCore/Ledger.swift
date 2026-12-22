@@ -35,6 +35,15 @@ public struct PageScope: Codable, Hashable, Sendable {
                                         epoch: String(sessionAndEpoch[separator.upperBound...])) else { return false }
         return scope.directoryName == name
     }
+
+    /// Decoding a PageScope does not call its validating initializer.
+    static func checkedFile(in directory: URL, scopeDirectory: String, name: String) throws -> URL {
+        guard isDirectoryName(scopeDirectory) else { throw CoreError.unsafePath }
+        let url = directory.appendingPathComponent(scopeDirectory).appendingPathComponent(name).standardizedFileURL
+        guard url.path.hasPrefix(directory.standardizedFileURL.path + "/") else { throw CoreError.unsafePath }
+        try LocalFiles.checkPath(url)
+        return url
+    }
 }
 
 /// Only the phone's observation of a page can bound its date. In particular,
@@ -50,8 +59,9 @@ public enum RecordingTime {
         date.timeIntervalSince1970 >= 1_577_836_800 && date <= receivedAt.addingTimeInterval(48 * 3600)
     }
 
-    static func hold(in root: URL, scope: PageScope, index: UInt32) -> URL {
-        root.appendingPathComponent("clock-holds/\(scope.directoryName)/\(index)")
+    static func hold(in root: URL, scope: PageScope, index: UInt32) throws -> URL {
+        try PageScope.checkedFile(in: root.appendingPathComponent("clock-holds"),
+                                  scopeDirectory: scope.directoryName, name: String(index))
     }
 
     static func backfillMarker(in root: URL) -> URL {
@@ -81,10 +91,10 @@ public enum RecordingTime {
     }
 
     public static func trustedDate(in root: URL, scope: PageScope, index: UInt32) -> Date? {
-        let file = hold(in: root, scope: scope, index: index)
-        let pointer = root.appendingPathComponent("ledger/index/\(scope.directoryName)/\(index).json")
-        guard (try? LocalFiles.exists(pointer)) == true,
-              (try? LocalFiles.checkPath(file)) != nil,
+        guard let file = try? hold(in: root, scope: scope, index: index),
+              let pointer = try? PageScope.checkedFile(in: root.appendingPathComponent("ledger/index"),
+                                                       scopeDirectory: scope.directoryName, name: "\(index).json"),
+              (try? LocalFiles.exists(pointer)) == true,
               let bytes = try? Data(contentsOf: file) else { return nil }
         return date(fromReceipt: bytes)
     }
@@ -166,8 +176,9 @@ final class Ledger {
         try files.writeOnce(Data(String(length.uint64Value).utf8), to: url.appendingPathExtension("sealed"))
     }
 
-    private func lookup(_ scopeDirectory: String, _ index: UInt32) -> URL {
-        directory.appendingPathComponent("index/\(scopeDirectory)/\(index).json")
+    private func lookup(_ scopeDirectory: String, _ index: UInt32) throws -> URL {
+        try PageScope.checkedFile(in: directory.appendingPathComponent("index"),
+                                  scopeDirectory: scopeDirectory, name: "\(index).json")
     }
 
     func entry(_ scope: PageScope, _ index: UInt32) throws -> LedgerEntry? {
@@ -176,17 +187,15 @@ final class Ledger {
 
     /// The best available estimate of first receipt for a pre-clock archive.
     /// Only the one-time backfill may use this, since a restore can advance it.
-    func legacyReceiptTime(_ entry: LedgerEntry) throws -> Date {
-        let pointer = lookup(entry.scope.directoryName, entry.index)
-        try LocalFiles.checkPath(pointer)
-        let metadata = try FileManager.default.attributesOfItem(atPath: pointer.path)
-        guard metadata[.type] as? FileAttributeType == .typeRegular,
-              let time = metadata[.modificationDate] as? Date else { throw CoreError.corruptLedger }
-        return time
+    func legacyReceiptTime(_ entry: LedgerEntry) throws -> Date? {
+        let pointer = try lookup(entry.scope.directoryName, entry.index)
+        guard let metadata = try? FileManager.default.attributesOfItem(atPath: pointer.path),
+              metadata[.type] as? FileAttributeType == .typeRegular else { return nil }
+        return metadata[.modificationDate] as? Date
     }
 
     func hasLookup(_ scope: PageScope, _ index: UInt32) throws -> Bool {
-        let pointer = lookup(scope.directoryName, index)
+        let pointer = try lookup(scope.directoryName, index)
         guard try LocalFiles.exists(pointer) else { return false }
         let type = try FileManager.default.attributesOfItem(atPath: pointer.path)[.type] as? FileAttributeType
         return type == .typeRegular
@@ -198,7 +207,7 @@ final class Ledger {
     }
 
     private func location(for scopeDirectory: String, _ index: UInt32) throws -> Location? {
-        let pointer = lookup(scopeDirectory, index)
+        let pointer = try lookup(scopeDirectory, index)
         guard try LocalFiles.exists(pointer) else { return nil }
         return try decoder.decode(Location.self, from: files.read(pointer))
     }
@@ -311,6 +320,16 @@ final class Ledger {
         var existingLookups: [String: Set<UInt32>] = [:]
         var seenEntries: [String: [UInt32: (entry: LedgerEntry, slot: Int)]] = [:]
 
+        func restoreLookup(_ entry: LedgerEntry, bytes: Data, offset: UInt64, name: String) throws {
+            // A repaired lookup has today's mtime. Persist the veto first so
+            // even a crash after repair cannot give an old page a new date.
+            if try !LocalFiles.exists(RecordingTime.backfillMarker(in: root)) {
+                let hold = try RecordingTime.hold(in: root, scope: entry.scope, index: entry.index)
+                if try !LocalFiles.exists(hold) { try files.writeOnce(Data([1]), to: hold) }
+            }
+            try publish(entry, bytes: bytes, offset: offset, name: name)
+        }
+
         func lookupSet(for scope: String) throws -> Set<UInt32> {
             if let cached = existingLookups[scope] { return cached }
             let loaded = try existingLookupIndices(for: scope)
@@ -357,7 +376,7 @@ final class Ledger {
                     }
                     let present = try lookupSet(for: scope)
                     if !present.contains(recovered.index) {
-                        try self.publish(recovered, bytes: bytes, offset: offset, name: segmentName)
+                        try restoreLookup(recovered, bytes: bytes, offset: offset, name: segmentName)
                         existingLookups[scope, default: []].insert(recovered.index)
                     }
                     let slot = self.committedEntries.count
@@ -368,7 +387,7 @@ final class Ledger {
                 }
                 let present = try lookupSet(for: scope)
                 guard present.contains(recovered.index), let location = try self.location(for: scope, recovered.index) else {
-                    try self.publish(recovered, bytes: bytes, offset: offset, name: segmentName)
+                    try restoreLookup(recovered, bytes: bytes, offset: offset, name: segmentName)
                     existingLookups[scope, default: []].insert(recovered.index)
                     if let prior = seenEntries[scope]?[recovered.index] {
                         guard prior.entry.rawPath == recovered.rawPath, prior.entry.sha256 == recovered.sha256 else {

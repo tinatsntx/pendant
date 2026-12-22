@@ -87,6 +87,9 @@ func temporaryDirectory() throws -> URL {
         let prior = try TranscriptStore(directory: directory, timeZone: .gmt, hasCalendarDate: { _ in false })
         try await prior.save(words(id, "Synthetic phrase", at: start),
                              sourceRevision: RecordingRevision(start: start, duration: 5, revision: "1:2:2"), wallClockAt: nil)
+        // The scan vetoed a missing page and a page with a hash mismatch.
+        try await prior.save(words("dev:1:e1:3:0", "Damaged source", at: start),
+                             sourceRevision: RecordingRevision(start: start, duration: 5, revision: "3:4:2"), wallClockAt: nil)
         #expect(try await prior.daysNeedingSummary().isEmpty)
     }
     // The previous build projected the library before legacy receipts existed.
@@ -101,6 +104,8 @@ func temporaryDirectory() throws -> URL {
         #expect(try await store.daysNeedingSummary() == ["2023-11-14"])
         let day = try await store.daySnapshot("2023-11-14")
         #expect(day.day.passages.map(\.date) == [start])
+        #expect(day.day.passages.map(\.recordingID) == [id])
+        #expect(try await store.transcript(for: "dev:1:e1:3:0") != nil)
         let passages = try await store.passages(ofRecording: id, ordinals: 0...1)
         #expect(passages.passages.map(\.date) == [start])
         let markdown = try String(contentsOf: directory.appending(path: "transcripts/2023-11-14.md"), encoding: .utf8)

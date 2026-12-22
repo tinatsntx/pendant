@@ -92,7 +92,7 @@ final class ArchiveOffloadTests: XCTestCase {
         try files.removeItem(at: marker)
         var originals: [URL: Data] = [:]
         for entry in entries {
-            let receipt = RecordingTime.hold(in: f.root, scope: f.scope, index: entry.index)
+            let receipt = try RecordingTime.hold(in: f.root, scope: f.scope, index: entry.index)
             try files.removeItem(at: receipt)
             let pointer = f.root.appendingPathComponent("ledger/index/\(f.scope.directoryName)/\(entry.index).json")
             try files.setAttributes([.modificationDate: received], ofItemAtPath: pointer.path)
@@ -122,7 +122,7 @@ final class ArchiveOffloadTests: XCTestCase {
             for entry in entries {
                 let stamp = stamps[Int(entry.index - 1)]
                 let expected = RecordingTime.trusted(stamp, receivedAt: received)
-                let file = RecordingTime.hold(in: f.root, scope: f.scope, index: entry.index)
+                let file = try RecordingTime.hold(in: f.root, scope: f.scope, index: entry.index)
                 XCTAssertEqual(try Data(contentsOf: file), RecordingTime.receipt(stamp, receivedAt: received))
                 XCTAssertEqual(RecordingTime.trustedDate(in: f.root, scope: f.scope, index: entry.index), expected)
             }
@@ -145,7 +145,7 @@ final class ArchiveOffloadTests: XCTestCase {
         f.archive.close()
         let files = FileManager.default
         let marker = RecordingTime.backfillMarker(in: f.root)
-        let decisions = (1...4).map { RecordingTime.hold(in: f.root, scope: f.scope, index: UInt32($0)) }
+        let decisions = try (1...4).map { try RecordingTime.hold(in: f.root, scope: f.scope, index: UInt32($0)) }
         // Pages 2 and 3 were published before interruption. Give their
         // lookups times that would produce the opposite answers on a retry.
         for index in [2, 3] {
@@ -177,10 +177,96 @@ final class ArchiveOffloadTests: XCTestCase {
         XCTAssertTrue(published.isEmpty, "no clock writes on the second launch")
     }
 
+    func testDamagedLegacyPagesCannotBlockHealthyDatesOrTranscriptReadiness() throws {
+        var f = try Fixture(self)
+        let files = FileManager.default
+        var entries = [f.entry]
+        for index: UInt32 in 2...6 {
+            // The hash of page 3 is correct, but a truncated field follows its plausible timestamp.
+            let broken = Wire.integer(2, 7) + Wire.integer(5, 3) +
+                Wire.bytes(6, Wire.integer(1, 1_750_000_000_000) + Data([0x1a, 0x08]))
+            let bytes = index == 3 ? broken : synthetic(index)
+            entries.append(try f.archive.captureEntry(storageBuffer: bytes, scope: f.scope, index: index,
+                                                      day: "2025-06-15", receivedAt: f.now).entry)
+        }
+        f.archive.close()
+        let raw = entries.map { f.root.appendingPathComponent($0.rawPath) }
+        try files.removeItem(at: f.root.appendingPathComponent("clock-holds"))
+        try files.removeItem(at: raw[0])
+        try synthetic(2, timestamp: 1_750_000_000_001).write(to: raw[1])
+        try files.removeItem(at: raw[3])
+        let manifest = f.root.appendingPathComponent("offload-index/" + entries[3].rawPath + ".json")
+        try files.createDirectory(at: manifest.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("incomplete".utf8).write(to: manifest)
+        try files.removeItem(at: raw[4])
+        try files.createDirectory(at: raw[4], withIntermediateDirectories: false)
+        let segments = try files.contentsOfDirectory(at: f.root.appendingPathComponent("ledger"),
+                                                     includingPropertiesForKeys: nil).filter { $0.pathExtension == "jsonl" }
+        let originals = try (segments + [raw[1], raw[2], raw[5], manifest]).map { ($0, try Data(contentsOf: $0)) }
+        for _ in 0..<2 {
+            try f.reopen()
+            XCTAssertEqual(f.archive.state, .ready)
+            XCTAssertTrue(try RecordingTime.backfillComplete(in: f.root), "the transcript store can open")
+            for index: UInt32 in 1...5 {
+                let hold = try RecordingTime.hold(in: f.root, scope: f.scope, index: index)
+                XCTAssertEqual(try Data(contentsOf: hold), Data([1]))
+                XCTAssertNil(RecordingTime.trustedDate(in: f.root, scope: f.scope, index: index))
+            }
+            XCTAssertEqual(RecordingTime.trustedDate(in: f.root, scope: f.scope, index: 6),
+                           Date(timeIntervalSince1970: 1_750_000_000))
+            for (url, bytes) in originals { XCTAssertEqual(try Data(contentsOf: url), bytes) }
+            XCTAssertFalse(files.fileExists(atPath: raw[0].path))
+            XCTAssertFalse(files.fileExists(atPath: raw[3].path))
+        }
+    }
+
+    func testRebuiltAndNonFileLookupsCannotSupplyLegacyReceiptTimes() throws {
+        var f = try Fixture(self)
+        for index: UInt32 in 2...3 {
+            try f.archive.capture(storageBuffer: synthetic(index), scope: f.scope, index: index, day: "2025-06-15")
+        }
+        f.archive.close()
+        let files = FileManager.default
+        try files.removeItem(at: f.root.appendingPathComponent("clock-holds"))
+        let folder = f.root.appendingPathComponent("ledger/index/\(f.scope.directoryName)")
+        try files.removeItem(at: folder.appendingPathComponent("1.json"))
+        let odd = folder.appendingPathComponent("2.json")
+        try files.removeItem(at: odd)
+        try files.createDirectory(at: odd, withIntermediateDirectories: false)
+        try f.reopen()
+        XCTAssertEqual(f.archive.state, .ready)
+        XCTAssertTrue(try RecordingTime.backfillComplete(in: f.root))
+        for index: UInt32 in 1...2 {
+            let hold = try RecordingTime.hold(in: f.root, scope: f.scope, index: index)
+            XCTAssertEqual(try Data(contentsOf: hold), Data([1]))
+        }
+        XCTAssertNotNil(RecordingTime.trustedDate(in: f.root, scope: f.scope, index: 3))
+    }
+
+    func testClockAndLookupPathsRejectDecodedTraversalAndSymlinks() throws {
+        let f = try Fixture(self)
+        let crafted = Data(#"{"device":"test","session":7,"epoch":"../outside"}"#.utf8)
+        let invalid = try JSONDecoder().decode(PageScope.self, from: crafted)
+        XCTAssertThrowsError(try RecordingTime.hold(in: f.root, scope: invalid, index: 1))
+        XCTAssertThrowsError(try f.archive.committedEntry(scope: invalid, index: 1))
+        XCTAssertNil(RecordingTime.trustedDate(in: f.root, scope: invalid, index: 1))
+        f.archive.close()
+        let files = FileManager.default
+        let hold = try RecordingTime.hold(in: f.root, scope: f.scope, index: 1)
+        let target = f.root.appendingPathComponent("other")
+        try files.moveItem(at: hold, to: target)
+        try files.createSymbolicLink(at: hold, withDestinationURL: target)
+        try files.removeItem(at: RecordingTime.backfillMarker(in: f.root))
+        let reopened = try Archive(root: f.root, backupRoot: nil)
+        XCTAssertNotEqual(reopened.state, .ready)
+        XCTAssertFalse(try RecordingTime.backfillComplete(in: f.root))
+        XCTAssertEqual(try Data(contentsOf: target), Data("trusted 1750000000000".utf8))
+    }
+
     func testTornBackfillDecisionBecomesVetoBeforeCompletion() throws {
         var f = try Fixture(self)
         f.archive.close()
-        let receipt = RecordingTime.hold(in: f.root, scope: f.scope, index: 1)
+        let receipt = try RecordingTime.hold(in: f.root, scope: f.scope, index: 1)
         try FileManager.default.removeItem(at: RecordingTime.backfillMarker(in: f.root))
         try Data("trusted 17500".utf8).write(to: receipt)
         XCTAssertNil(RecordingTime.trustedDate(in: f.root, scope: f.scope, index: 1))
@@ -229,7 +315,7 @@ final class ArchiveOffloadTests: XCTestCase {
         XCTAssertTrue(try RecordingTime.backfillComplete(in: f.root))
         XCTAssertNotNil(RecordingTime.trustedDate(in: f.root, scope: f.scope, index: 1))
         XCTAssertNotNil(RecordingTime.trustedDate(in: f.root, scope: scope, index: count))
-        let directory = RecordingTime.hold(in: f.root, scope: scope, index: count).deletingLastPathComponent()
+        let directory = try RecordingTime.hold(in: f.root, scope: scope, index: count).deletingLastPathComponent()
         XCTAssertEqual(try files.contentsOfDirectory(atPath: directory.path).count, Int(count) - 1)
         if large { print("First archive open including \(count) clock decisions took \(elapsed)") }
     }
