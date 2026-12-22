@@ -1,0 +1,61 @@
+name: Something doesn't work
+description: Syncing, transcription, search, Ask, reminders, installing, or anything else that went wrong.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **This page is public.** Please don't paste transcripts, recordings, API keys, or file paths from your computer (they can contain your name). Check screenshots for the same things.
+
+        Found something that could expose someone's recordings? Use the [private report form](https://github.com/tinatsntx/pendant/security/advisories/new) instead.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you did, what you expected, and what you got instead. Include the exact message if Keeper showed one.
+    validations:
+      required: true
+  - type: input
+    id: build
+    attributes:
+      label: Build number
+      description: In Keeper, open Pendant → Archive → About. The build is the number in brackets.
+      placeholder: "0.2.0 (123)"
+    validations:
+      required: true
+  - type: input
+    id: commit
+    attributes:
+      label: Commit
+      description: On the same line, after the build. "Local build" is fine if you built it yourself.
+      placeholder: 27ebb16
+    validations:
+      required: true
+  - type: input
+    id: phone
+    attributes:
+      label: iPhone and iOS version
+      placeholder: iPhone 16, iOS 26.2
+    validations:
+      required: true
+  - type: input
+    id: firmware
+    attributes:
+      label: Pendant firmware
+      description: Keeper can't show this yet. If you saw it in the Limitless app, write it here. Otherwise put "unknown".
+      placeholder: 1.1.20, or unknown
+    validations:
+      required: true
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Diagnostic report (optional)
+      description: From Pendant → Archive → Diagnostics. It has no audio or transcripts, but it does show dates, page counts and your Pendant's name and ID. Read it first and remove anything you don't want public.
+      render: text
+  - type: checkboxes
+    id: private
+    attributes:
+      label: Before you post
+      options:
+        - label: I checked that there are no transcripts, recordings, API keys or local file paths in this report.
+          required: true

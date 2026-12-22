@@ -1,0 +1,137 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src 'self'; style-src 'self'; font-src 'self'; base-uri 'none'; form-action 'none'">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <meta name="theme-color" content="#063F46">
+  <title>What leaves your iPhone: Pendant Keeper privacy</title>
+  <meta name="description" content="Every way data can leave Pendant Keeper: what is sent, where it goes, what triggers it, and what happens to Private recordings.">
+  <link rel="icon" type="image/png" href="brand/pendant-keeper-app-icon.png">
+  <link rel="apple-touch-icon" href="brand/pendant-keeper-app-icon.png">
+  <link rel="stylesheet" href="css/site.css">
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+  <header class="top">
+    <a class="logo" href="index.html"><img src="brand/pendant-keeper-logo.svg" width="240" height="48" alt="Pendant Keeper, home"></a>
+    <nav aria-label="Main">
+      <ul>
+        <li><a href="index.html">Home</a></li>
+        <li><a href="install.html">Install</a></li>
+        <li><a href="privacy.html" aria-current="page">Privacy</a></li>
+        <li><a href="moving.html">Moving from Limitless</a></li>
+        <li><a href="lifelog.html">Lifelog viewer</a></li>
+      </ul>
+    </nav>
+  </header>
+  <main id="main">
+    <h1>What leaves your iPhone</h1>
+    <p class="lead">There is no Keeper account, no Keeper server and no analytics. Transcription, search, Ask, notes and to-dos run on the phone. These are the ways something can leave it.</p>
+
+    <table class="leaves" role="table">
+      <caption>What leaves your iPhone, feature by feature</caption>
+      <thead role="rowgroup">
+        <tr role="row">
+          <th role="columnheader" scope="col">Feature</th>
+          <th role="columnheader" scope="col">On by default?</th>
+          <th role="columnheader" scope="col">What is sent</th>
+          <th role="columnheader" scope="col">Where to</th>
+          <th role="columnheader" scope="col">What triggers it</th>
+          <th role="columnheader" scope="col">Private recordings</th>
+        </tr>
+      </thead>
+      <tbody role="rowgroup">
+        <tr role="row">
+          <th role="rowheader" scope="row">iPhone backup</th>
+          <td role="cell" data-label="On by default?">Follows your iPhone’s own backup setting</td>
+          <td role="cell" data-label="What is sent">The raw audio of every recording still on this iPhone and its index, Ask chats, stars, to-dos, recaps, saved AI notes, AI settings, your Private marks and small app settings. Transcripts, daily notes, speaker names, imported Limitless history and exports are left out.</td>
+          <td role="cell" data-label="Where to">iCloud, or your computer if you back up there</td>
+          <td role="cell" data-label="What triggers it">iOS makes a device backup</td>
+          <td role="cell" data-label="Private recordings"><strong>Included.</strong> The backup holds their raw audio too.</td>
+        </tr>
+        <tr role="row">
+          <th role="rowheader" scope="row">Copy, share or edit one meeting</th>
+          <td role="cell" data-label="On by default?">Available, but nothing goes until you confirm</td>
+          <td role="cell" data-label="What is sent">One conversation’s transcript with dates, times and recording IDs, plus a note-writing prompt</td>
+          <td role="cell" data-label="Where to">Share: the app you pick. Copy: this iPhone’s clipboard for 10 minutes. Writing Tools: Apple’s editor, and OpenAI if you use ChatGPT there.</td>
+          <td role="cell" data-label="What triggers it">You tap it in a conversation and confirm, each time</td>
+          <td role="cell" data-label="Private recordings">Refused. If any part is Private, nothing is released.</td>
+        </tr>
+        <tr role="row">
+          <th role="rowheader" scope="row">ChatGPT meeting notes through Shortcuts (iOS 26)</th>
+          <td role="cell" data-label="On by default?">Off</td>
+          <td role="cell" data-label="What is sent">At most one work-like conversation per run, from the last 24 hours, with the same prompt</td>
+          <td role="cell" data-label="Where to">The shortcut that asks, and wherever it sends the text, such as ChatGPT</td>
+          <td role="cell" data-label="What triggers it">You turn on <strong>Allow meeting text in Shortcuts</strong>. After that, any shortcut you run while the iPhone is unlocked can ask, without confirming each time.</td>
+          <td role="cell" data-label="Private recordings">Left out</td>
+        </tr>
+        <tr role="row">
+          <th role="rowheader" scope="row">Share a recording’s audio</th>
+          <td role="cell" data-label="On by default?">Available, but nothing goes until you tap</td>
+          <td role="cell" data-label="What is sent">That recording’s audio, as M4A or Ogg Opus</td>
+          <td role="cell" data-label="Where to">The app or person you pick</td>
+          <td role="cell" data-label="What triggers it">You tap <strong>Share</strong> on a recording</td>
+          <td role="cell" data-label="Private recordings"><strong>Not blocked.</strong> A Private recording can be shared like any other.</td>
+        </tr>
+        <tr role="row">
+          <th role="rowheader" scope="row">Save backup to Files</th>
+          <td role="cell" data-label="On by default?">Available, but nothing is saved until you tap</td>
+          <td role="cell" data-label="What is sent">The raw audio of the whole archive, its index, the sync history and any files kept for review</td>
+          <td role="cell" data-label="Where to">A folder in Files on this iPhone. It goes further only if you copy it, or connect a computer and take it.</td>
+          <td role="cell" data-label="What triggers it">You tap <strong>Save backup to Files</strong></td>
+          <td role="cell" data-label="Private recordings"><strong>Included.</strong> The export is the whole archive.</td>
+        </tr>
+        <tr role="row">
+          <th role="rowheader" scope="row">AI providers (Claude, OpenAI, a model on your Mac)</th>
+          <td role="cell" data-label="On by default?">Off until you set one up</td>
+          <td role="cell" data-label="What is sent">In this version, setup requests only: your key, a request for the model list, and one fixed test sentence. No audio and no transcript text.</td>
+          <td role="cell" data-label="Where to">The provider you set up</td>
+          <td role="cell" data-label="What triggers it">You tap <strong>Test key</strong>, <strong>Refresh models</strong> or <strong>Send test prompt</strong></td>
+          <td role="cell" data-label="Private recordings">Never sent. This version treats every recording as Private here.</td>
+        </tr>
+        <tr role="row">
+          <th role="rowheader" scope="row">Speech model download (iOS 26)</th>
+          <td role="cell" data-label="On by default?">Off until you tap</td>
+          <td role="cell" data-label="What is sent">A request for Apple’s speech model for your language. No audio and no text.</td>
+          <td role="cell" data-label="Where to">Apple</td>
+          <td role="cell" data-label="What triggers it">You tap <strong>Download speech model</strong></td>
+          <td role="cell" data-label="Private recordings">Not involved</td>
+        </tr>
+        <tr role="row">
+          <th role="rowheader" scope="row">Diagnostic report</th>
+          <td role="cell" data-label="On by default?">Available, but nothing goes until you tap</td>
+          <td role="cell" data-label="What is sent">App and iOS version, the Pendant’s name and ID, sync times, errors, and page counts per day. No audio, transcripts or notes.</td>
+          <td role="cell" data-label="Where to">A file in Files, then the app you pick; or this iPhone’s clipboard for 10 minutes</td>
+          <td role="cell" data-label="What triggers it">You tap export or copy in <strong>Diagnostics</strong></td>
+          <td role="cell" data-label="Private recordings">No content, but page counts cover every day, Private ones included.</td>
+        </tr>
+      </tbody>
+    </table>
+
+    <h2>Private protects words, not audio files</h2>
+    <p>Marking a day or recording Private stops its transcript from being handed over. It does not keep the raw audio out of:</p>
+    <ul>
+      <li>your iPhone backup</li>
+      <li>a backup you save to Files</li>
+      <li>a recording you share yourself</li>
+    </ul>
+    <p>An Ask chat, to-do or recap made before you marked something Private also stays in your backup until you delete it.</p>
+
+    <h2>iCloud</h2>
+    <p>If your iPhone backs up to iCloud and Keeper is included, your raw recordings are in that backup. To change that, open <strong>Settings</strong>, tap your name, then <strong>iCloud</strong>, and look under <strong>iCloud Backup</strong>. Without a backup, the phone may hold the only copy.</p>
+    <p>The code also has an option to move old recordings to iCloud Drive. It is not in the app you install from here.</p>
+
+    <h2>This website</h2>
+    <p>These pages load nothing from anyone else: no fonts, scripts, trackers or cookies of ours. They are hosted on GitHub Pages, so GitHub sees the usual visit details, such as your IP address.</p>
+
+    <p>Found something that doesn’t match this page? <a href="https://github.com/tinatsntx/pendant/security/advisories/new">Tell us privately</a>.</p>
+  </main>
+  <footer>
+    <p>Not affiliated with Limitless.</p>
+    <p><a href="https://github.com/tinatsntx/pendant/blob/main/LICENSE">MIT licence</a> · <a href="https://github.com/tinatsntx/pendant">Source on GitHub</a> · <a href="https://github.com/tinatsntx/pendant/security/advisories/new">Report a security problem</a></p>
+    <p>Built from commit <a href="https://github.com/tinatsntx/pendant/commit/@@COMMIT@@"><code>@@COMMIT_SHORT@@</code></a></p>
+  </footer>
+</body>
+</html>
