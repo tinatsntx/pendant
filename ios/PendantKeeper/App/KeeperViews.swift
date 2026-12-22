@@ -310,7 +310,7 @@ private struct ProgressRows: View {
                 .font(.caption)
                 .foregroundStyle(.secondary)
             if running, progress.replayed > progress.newPages, progress.received < progress.window.count {
-                Text("The Pendant sends older pages too. Keeper checks them without adding duplicate recordings.")
+                Text("The Pendant sends older pages too. Keeper checks them without adding duplicate recordings. If the connection drops, pages already saved stay on this iPhone, but the Pendant starts again from its oldest page. Freeing space on your Pendant makes the next sync shorter.")
                     .font(.footnote).foregroundStyle(.secondary)
             }
         }

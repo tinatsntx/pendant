@@ -305,17 +305,30 @@ struct RecentConversations: View {
                     Text("\(queued) clips waiting for transcription").foregroundStyle(.secondary)
                 }
                 if #available(iOS 26.0, *), speechIssue == nil {
+                    let access = automation.speechAccess(engine)
                     if automation.catchUp.running {
-                        Label(engine.isBusy ? "Waiting for sync to finish…" :
+                        Label(access == .betweenClips ? "Waiting for a sync or storage check to finish…" :
                             "Background run · \(automation.catchUp.savedCount) saved", systemImage: "waveform")
-                        Button("Stop background run") { automation.stopRecentWork() }
+                        Button("Stop background run") { automation.stopRecentWork(.paused(.stopped)) }
                     } else if automation.catchUp.starting {
                         ProgressView("Starting background run…")
                     } else {
-                        Button("Start a longer run (optional)") { automation.catchUp.start(queued: queued) }
-                            .disabled(automation.speechAccess(engine) == .blocked)
-                        Text(automation.catchUp.notice ?? "Keeper transcribes automatically, newest clips first. For a large backlog, you can request extra time while using other apps. Locking your iPhone or iOS limits can pause it.")
-                            .font(.footnote).foregroundStyle(.secondary)
+                        Button("Start a longer run (optional)") {
+                            // A sync can start after this button was drawn.
+                            guard automation.speechAccess(engine) == .ready else { return }
+                            automation.catchUp.start(queued: queued)
+                        }
+                            .disabled(access != .ready)
+                        if let notice = automation.catchUp.notice {
+                            Text(notice).font(.footnote).foregroundStyle(.secondary)
+                        }
+                        if access == .betweenClips {
+                            Text("Transcription waits while Keeper syncs or checks storage. You can start a longer run when that finishes.")
+                                .font(.footnote).foregroundStyle(.secondary)
+                        } else if automation.catchUp.notice == nil {
+                            Text("Keeper transcribes automatically, newest clips first. For a large backlog, you can request extra time while using other apps. Locking your iPhone or iOS limits can pause it.")
+                                .font(.footnote).foregroundStyle(.secondary)
+                        }
                     }
                 }
             }
