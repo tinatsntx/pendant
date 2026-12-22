@@ -121,18 +121,19 @@ struct RecentSpeechPass {
 /// unsuccessful, so a planned pause (a sync, a lock, the owner's Stop) is not reported as a failure.
 /// The queue keeps the remaining clips either way.
 enum SpeechRunEnd: Equatable {
-    enum Pause { case sync, busy, locked, archive, remaining, stopped }
+    enum Pause { case sync, busy, locked, archive, remaining, someFailed, stopped }
     case finished, paused(Pause), expired, failed
 
     /// How long a run may wait for a sync or storage check before it is paused. iOS ends a run that reports no
     /// progress, and a download can take hours. A quick check that finds nothing new fits within this.
     static let grace: TimeInterval = 30
 
-    /// A run that saved nothing and whose last pass had failing clips is a failure. After real progress, the clips that
-    /// failed stay queued, and Today says some couldn't be transcribed.
+    /// A run that saved nothing and whose last pass had failing clips is a failure. After real progress it
+    /// isn't, but iOS and Today both say that some clips couldn't be transcribed. Those clips stay queued.
     static func afterPass(drained: Bool, failed: Bool, saved: Int) -> Self {
         if drained { return .finished }
-        return failed && saved == 0 ? .failed : .paused(.remaining)
+        guard failed else { return .paused(.remaining) }
+        return saved == 0 ? .failed : .paused(.someFailed)
     }
 
     /// Only a lock explains an unreadable file. `deadline` means another automatic writer kept the queue busy.
@@ -152,6 +153,11 @@ enum SpeechRunEnd: Equatable {
         }
     }
 
+    /// What iOS shows for a run that ended early without failing.
+    var pausedTitle: String {
+        self == .paused(.someFailed) ? "Some clips couldn’t be transcribed" : "Transcription paused"
+    }
+
     var notice: String? {
         let kept = " Saved transcripts are kept. Keeper continues automatically"
         switch self {
@@ -161,6 +167,7 @@ enum SpeechRunEnd: Equatable {
         case .paused(.locked): return "Longer run paused when your iPhone locked." + kept + " after unlock."
         case .paused(.archive): return "Longer run paused while the archive is unavailable." + kept + " when it reopens."
         case .paused(.remaining): return "Longer run finished what it could for now." + kept + " with the remaining clips."
+        case .paused(.someFailed): return "Longer run ended. Some clips couldn’t be transcribed." + kept + " with the remaining clips."
         case .paused(.stopped): return "Longer run stopped." + kept + " when it can."
         case .expired: return "iOS ended the longer run." + kept + " when it can."
         case .failed: return "The longer run ran into a problem." + kept + " when it can."

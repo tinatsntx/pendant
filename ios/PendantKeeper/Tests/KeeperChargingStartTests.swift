@@ -44,7 +44,7 @@ final class KeeperChargingStartTests: XCTestCase, @unchecked Sendable {
     }
 
     func testAPlannedPauseOfALongerRunIsNotReportedToIOSAsAFailure() async {
-        for pause in [SpeechRunEnd.Pause.sync, .busy, .locked, .archive, .remaining, .stopped] {
+        for pause in [SpeechRunEnd.Pause.sync, .busy, .locked, .archive, .remaining, .someFailed, .stopped] {
             XCTAssertTrue(SpeechRunEnd.paused(pause).success, "\(pause)")
             XCTAssertTrue(SpeechRunEnd.paused(pause).notice?.contains("Saved transcripts are kept.") == true, "\(pause)")
         }
@@ -55,7 +55,12 @@ final class KeeperChargingStartTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(SpeechRunEnd.afterPass(drained: true, failed: false, saved: 3), .finished)
         XCTAssertEqual(SpeechRunEnd.afterPass(drained: false, failed: false, saved: 0), .paused(.remaining))
         XCTAssertEqual(SpeechRunEnd.afterPass(drained: false, failed: true, saved: 0), .failed)
-        XCTAssertEqual(SpeechRunEnd.afterPass(drained: false, failed: true, saved: 3), .paused(.remaining))
+        // One bad clip after real progress isn't a failed run, but it is never passed off as a plain pause.
+        let partial = SpeechRunEnd.afterPass(drained: false, failed: true, saved: 3)
+        XCTAssertEqual(partial, .paused(.someFailed))
+        XCTAssertEqual(partial.pausedTitle, "Some clips couldn’t be transcribed")
+        XCTAssertTrue(partial.notice?.contains("Some clips couldn’t be transcribed.") == true)
+        XCTAssertEqual(SpeechRunEnd.paused(.remaining).pausedTitle, "Transcription paused")
         // A real error stays a failure, even on a locked phone. Only a lock explains an unreadable file.
         let denied = CocoaError(.fileReadNoPermission), damaged = CocoaError(.fileReadCorruptFile)
         XCTAssertEqual(SpeechRunEnd.interrupted(by: denied, deadline: false, unlocked: true), .failed)

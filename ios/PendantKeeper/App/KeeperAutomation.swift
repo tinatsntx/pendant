@@ -639,7 +639,7 @@ final class SpeechCatchUp {
             delivered.expirationHandler = nil
             if #available(iOS 26.0, *), let job = delivered as? BGContinuedProcessingTask {
                 if end == .finished { job.progress.completedUnitCount = job.progress.totalUnitCount }
-                else if end.success { job.updateTitle("Transcription paused", subtitle: "\(savedCount) saved · the rest will continue later") }
+                else if end.success { job.updateTitle(end.pausedTitle, subtitle: "\(savedCount) saved · the rest will continue later") }
             }
             delivered.setTaskCompleted(success: end.success)
         } else if let identifier {
