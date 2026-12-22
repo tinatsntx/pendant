@@ -980,26 +980,44 @@ private actor ScriptedEngines {
     #expect(try await queue.needsCharging())
 }
 
-@Test func recognitionProgressNamesTheClipItBelongsTo() async throws {
+@Test func everyClipAttemptIsBracketedAndNamesItsProgress() async throws {
     struct Halfway: Transcriber {
         func transcribe(audioURL: URL, recordingID: String, recordingStart: Date,
                         progress: @escaping @Sendable (Double) -> Void) async throws -> TranscriptionResult {
             progress(0.5)
-            return .transcribed(Transcript(recordingID: recordingID, recordingStart: recordingStart, segments: [],
+            if recordingID == "broken" { throw CocoaError(.fileReadUnknown) }
+            return .transcribed(Transcript(recordingID: recordingID, recordingStart: recordingStart,
+                                           segments: [.init(startOffset: 0, endOffset: 1, text: "Synthetic")],
                                            engine: .speechAnalyzer, localeIdentifier: "en_US"))
         }
     }
     final class Seen: @unchecked Sendable {
         private let lock = NSLock()
+        private var names: [UUID] = []
         private var values: [String] = []
-        func add(_ id: String, _ fraction: Double) { lock.withLock { values.append("\(id) \(fraction)") } }
+        private func name(_ id: UUID) -> Int {
+            if let known = names.firstIndex(of: id) { return known }
+            names.append(id)
+            return names.count - 1
+        }
+        func add(_ event: ClipAttempt) {
+            lock.withLock {
+                switch event {
+                case .began(let id): values.append("began \(name(id))")
+                case .ended(let id, let saved): values.append("ended \(name(id)) \(saved)")
+                }
+            }
+        }
+        func add(_ id: UUID, _ fraction: Double) { lock.withLock { values.append("\(name(id)) at \(fraction)") } }
         var all: [String] { lock.withLock { values } }
     }
     let root = try temporaryDirectory()
     defer { try? FileManager.default.removeItem(at: root) }
     let seen = Seen()
     let queue = AutoTranscriptionQueue(store: try TranscriptStore(directory: root), transcriber: Halfway()) { nil }
-    try await queue.run([recording("older", 1), recording("newer", 2)], deadline: .now + 30, recentSince: .distantPast,
-                        clipProgress: { seen.add($0, $1) }, exportWAV: wave)
-    #expect(seen.all == ["newer 0.5", "older 0.5"])
+    try await queue.run([recording("older", 1), recording("broken", 2)], deadline: .now + 30, recentSince: .distantPast,
+                        clipAttempt: { seen.add($0) }, clipProgress: { seen.add($0, $1) }, exportWAV: wave)
+    #expect(seen.all == ["began 0", "0 at 0.5", "ended 0 false", "began 1", "1 at 0.5", "ended 1 true"])
+    #expect(await queue.completedClips == 1)
+    #expect(await queue.failedClips == 1)
 }

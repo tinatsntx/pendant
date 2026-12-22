@@ -315,10 +315,16 @@ struct RecentConversations: View {
                         let access = automation.speechAccess(engine)
                         Button("Start a longer run (optional)") { automation.catchUp.start(queued: queued) }
                             .disabled(access != .ready)
-                        Text(access == .betweenClips
-                            ? "Transcription waits while Keeper uses your Pendant. You can start a longer run after the sync finishes."
-                            : automation.catchUp.notice ?? "Keeper transcribes automatically, newest clips first. For a large backlog, you can request extra time while using other apps. Locking your iPhone or iOS limits can pause it.")
-                            .font(.footnote).foregroundStyle(.secondary)
+                        if let notice = automation.catchUp.notice {
+                            Text(notice).font(.footnote).foregroundStyle(.secondary)
+                        }
+                        if access == .betweenClips {
+                            Text("Transcription waits while Keeper uses your Pendant. You can start a longer run after the sync finishes.")
+                                .font(.footnote).foregroundStyle(.secondary)
+                        } else if automation.catchUp.notice == nil {
+                            Text("Keeper transcribes automatically, newest clips first. For a large backlog, you can request extra time while using other apps. Locking your iPhone or iOS limits can pause it.")
+                                .font(.footnote).foregroundStyle(.secondary)
+                        }
                     }
                 }
             }
