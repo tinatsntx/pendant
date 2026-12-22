@@ -277,8 +277,8 @@ enum KeeperTranscriptionScan {
         !(locked && unreadablePage)
     }
 
-    /// A lock during a scan makes pages unreadable until the unlock, which schedules a new scan itself.
-    /// The owner has nothing to fix, so that error isn't shown. Any other error is.
+    /// A lock during a scan, or the queue check after it, makes files unreadable until the unlock, which
+    /// schedules both again. The owner has nothing to fix, so that error isn't shown. Any other error is.
     nonisolated static func explainedByLock(_ error: any Error, locked: Bool, lockChanged: Bool) -> Bool {
         guard locked || lockChanged else { return false }
         let error = error as NSError

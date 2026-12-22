@@ -95,6 +95,7 @@ final class PhoneConversationTests: XCTestCase {
         let today = try self.app("RecentConversations.swift")
         XCTAssertTrue(today.contains("Start a longer run (optional)"))
         XCTAssertTrue(today.contains(".disabled(access != .ready)"))
+        XCTAssertTrue(today.contains("guard automation.speechAccess(engine) == .ready else { return }"))
         XCTAssertFalse(today.contains("Resume transcription"))
         XCTAssertTrue(today.contains("guard !Task.isCancelled, read == key else { return }"))
         XCTAssertTrue(today.contains("preview = key"))

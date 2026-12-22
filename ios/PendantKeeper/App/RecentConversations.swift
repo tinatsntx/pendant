@@ -305,15 +305,19 @@ struct RecentConversations: View {
                     Text("\(queued) clips waiting for transcription").foregroundStyle(.secondary)
                 }
                 if #available(iOS 26.0, *), speechIssue == nil {
+                    let access = automation.speechAccess(engine)
                     if automation.catchUp.running {
-                        Label(engine.isBusy ? "Waiting for sync to finish…" :
+                        Label(access == .betweenClips ? "Waiting for a sync or storage check to finish…" :
                             "Background run · \(automation.catchUp.savedCount) saved", systemImage: "waveform")
                         Button("Stop background run") { automation.stopRecentWork(.paused(.stopped)) }
                     } else if automation.catchUp.starting {
                         ProgressView("Starting background run…")
                     } else {
-                        let access = automation.speechAccess(engine)
-                        Button("Start a longer run (optional)") { automation.catchUp.start(queued: queued) }
+                        Button("Start a longer run (optional)") {
+                            // A sync can start after this button was drawn.
+                            guard automation.speechAccess(engine) == .ready else { return }
+                            automation.catchUp.start(queued: queued)
+                        }
                             .disabled(access != .ready)
                         if let notice = automation.catchUp.notice {
                             Text(notice).font(.footnote).foregroundStyle(.secondary)
