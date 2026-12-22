@@ -725,13 +725,14 @@ private actor HeldAvailability {
     await #expect(throws: CancellationError.self) { try await check.value }
 }
 
-/// Fails every store status write after the first `allowed` ones with ENOSPC, like a disk that fills mid-run.
+/// Fails every store write of one kind after the first `allowed` ones with ENOSPC, like a disk that fills mid-run.
 private final class FullAfterWrites: @unchecked Sendable {
     private let lock = NSLock()
     private var remaining: Int
-    init(allowed: Int) { remaining = allowed }
+    private let step: String
+    init(allowed: Int, step: String = "status.write") { remaining = allowed; self.step = step }
     func check(_ step: String) throws {
-        guard step == "status.write" else { return }
+        guard step == self.step else { return }
         let full = lock.withLock {
             remaining -= 1
             return remaining < 0
@@ -990,4 +991,22 @@ private actor ScriptedEngines {
                         recentSince: .distantPast, exportWAV: wave)
     #expect(await queue.completedClips == 1)
     #expect(await queue.failedClips == 1)
+}
+
+/// The first clip is saved, then the disk fills. The status write still fits and must not hide the wait.
+@Test func aFullDiskAfterASavedClipLeavesTheQueueWaitingForSpace() async throws {
+    let root = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let store = try TranscriptStore(directory: root)
+    let space = await stubbedSpace(store, 64 << 20)
+    let queue = AutoTranscriptionQueue(store: store, transcriber: QueueSpeech()) { nil }
+    let disk = FullAfterWrites(allowed: 1, step: "save.record.write")
+    await store.setCheckpoint { try disk.check($0) }
+    try await queue.run([recording("first", 1), recording("second", 2)], deadline: .now + 30,
+                        recentSince: .distantPast, exportWAV: wave)
+    #expect(await queue.completedClips == 1)
+    #expect(await queue.failedClips == 1)
+    #expect(await queue.isWaitingForSpace())
+    space.value += TranscriptStore.retryGrowth
+    #expect(await !queue.isWaitingForSpace())
 }

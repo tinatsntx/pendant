@@ -165,7 +165,10 @@ final class KeeperAutomation {
     /// adopt the same writer under the longer grant (including mid-clip).
     func updateRecentWork(engine: SyncEngine, access: RecentSpeechObserver.Work.Access) {
         switch access {
-        case .blocked: stopRecentWork(.blocked(unlocked: KeeperMedia.isUnlocked)); return
+        case .blocked:
+            let fault = engine.diskFull || engine.ioFaulted || engine.journalProblem != nil || engine.libraryProblem != nil
+            stopRecentWork(.blocked(unlocked: KeeperMedia.isUnlocked, fault: fault))
+            return
         case .betweenClips:
             if recentJob != nil || catchUp.running { retryBlockedWake(engine) }
             waitForSync(engine)
@@ -217,7 +220,7 @@ final class KeeperAutomation {
                             pass.continueNow(active: active, continued: catchUp.running, retried: retried) else {
                         if recentRequested { queueRecentWake() }
                         catchUp.finish(.afterPass(drained: pass.drained && !recentRequested, failed: pass.failed,
-                                                  saved: catchUp.savedCount))
+                                                  outOfSpace: pass.outOfSpace, saved: catchUp.savedCount))
                         break
                     }
                     recentRequested = false

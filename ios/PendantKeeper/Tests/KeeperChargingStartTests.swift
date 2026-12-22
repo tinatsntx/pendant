@@ -52,11 +52,11 @@ final class KeeperChargingStartTests: XCTestCase, @unchecked Sendable {
         XCTAssertNil(SpeechRunEnd.finished.notice)
         XCTAssertFalse(SpeechRunEnd.expired.success)
         XCTAssertFalse(SpeechRunEnd.failed.success)
-        XCTAssertEqual(SpeechRunEnd.afterPass(drained: true, failed: false, saved: 3), .finished)
-        XCTAssertEqual(SpeechRunEnd.afterPass(drained: false, failed: false, saved: 0), .paused(.remaining))
-        XCTAssertEqual(SpeechRunEnd.afterPass(drained: false, failed: true, saved: 0), .failed)
+        XCTAssertEqual(SpeechRunEnd.afterPass(drained: true, failed: false, outOfSpace: false, saved: 3), .finished)
+        XCTAssertEqual(SpeechRunEnd.afterPass(drained: false, failed: false, outOfSpace: false, saved: 0), .paused(.remaining))
+        XCTAssertEqual(SpeechRunEnd.afterPass(drained: false, failed: true, outOfSpace: false, saved: 0), .failed)
         // One bad clip after real progress isn't a failed run, but it is never passed off as a plain pause.
-        let partial = SpeechRunEnd.afterPass(drained: false, failed: true, saved: 3)
+        let partial = SpeechRunEnd.afterPass(drained: false, failed: true, outOfSpace: false, saved: 3)
         XCTAssertEqual(partial, .paused(.someFailed))
         XCTAssertEqual(partial.pausedTitle, "Some clips couldn’t be transcribed")
         XCTAssertTrue(partial.notice?.contains("Some clips couldn’t be transcribed.") == true)
@@ -67,8 +67,12 @@ final class KeeperChargingStartTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(SpeechRunEnd.interrupted(by: denied, deadline: false, unlocked: false), .paused(.locked))
         XCTAssertEqual(SpeechRunEnd.interrupted(by: damaged, deadline: false, unlocked: false), .failed)
         XCTAssertEqual(SpeechRunEnd.interrupted(by: damaged, deadline: true, unlocked: true), .paused(.busy))
-        XCTAssertEqual(SpeechRunEnd.blocked(unlocked: false), .paused(.locked))
-        XCTAssertEqual(SpeechRunEnd.blocked(unlocked: true), .paused(.archive))
+        XCTAssertEqual(SpeechRunEnd.blocked(unlocked: false, fault: false), .paused(.locked))
+        XCTAssertEqual(SpeechRunEnd.blocked(unlocked: true, fault: false), .paused(.archive))
+        // A full iPhone or a damaged archive needs the owner, even after clips were saved.
+        XCTAssertEqual(SpeechRunEnd.blocked(unlocked: true, fault: true), .failed)
+        XCTAssertEqual(SpeechRunEnd.afterPass(drained: false, failed: true, outOfSpace: true, saved: 3), .failed)
+        XCTAssertEqual(SpeechRunEnd.afterPass(drained: true, failed: false, outOfSpace: true, saved: 3), .finished)
     }
 
     func testOnlyALockExplainsAnUnreadableArchiveScan() async {

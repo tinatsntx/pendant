@@ -109,6 +109,8 @@ struct RecentSpeechPass {
     let message: String?
     var drained = false
     var failed = false
+    /// A transcript couldn't be saved for lack of space, so the queue can't go on until there is more.
+    var outOfSpace = false
 
     var requestWake: Bool { ready && (progressed || expired) }
 
@@ -130,8 +132,10 @@ enum SpeechRunEnd: Equatable {
 
     /// A run that saved nothing and whose last pass had failing clips is a failure. After real progress it
     /// isn't, but iOS and Today both say that some clips couldn't be transcribed. Those clips stay queued.
-    static func afterPass(drained: Bool, failed: Bool, saved: Int) -> Self {
+    /// A full iPhone stops the queue until there is more space, so that is always a failure.
+    static func afterPass(drained: Bool, failed: Bool, outOfSpace: Bool, saved: Int) -> Self {
         if drained { return .finished }
+        if outOfSpace { return .failed }
         guard failed else { return .paused(.remaining) }
         return saved == 0 ? .failed : .paused(.someFailed)
     }
@@ -143,8 +147,12 @@ enum SpeechRunEnd: Equatable {
             ? .paused(.locked) : .failed
     }
 
-    /// The archive can't be used at all, unlike the short wait during a sync.
-    static func blocked(unlocked: Bool) -> Self { .paused(unlocked ? .archive : .locked) }
+    /// The archive can't be used at all, unlike the short wait during a sync. `fault` is a full iPhone or an
+    /// archive or journal error, which needs the owner.
+    static func blocked(unlocked: Bool, fault: Bool) -> Self {
+        guard unlocked else { return .paused(.locked) }
+        return fault ? .failed : .paused(.archive)
+    }
 
     var success: Bool {
         switch self {
@@ -421,7 +429,8 @@ final class KeeperAutoTranscription {
         else { message = nil }
         return RecentSpeechPass(ready: pending && ready && status.queuedCount > 0 && status.engineUnavailableReason == nil,
                                 progressed: progressed, expired: expired, message: message, drained: status.queuedCount == 0,
-                                failed: await queue.failedClips != failedBefore)
+                                failed: await queue.failedClips != failedBefore,
+                                outOfSpace: await queue.isWaitingForSpace())
     }
 
     /// Cancel the enclosing task from the BGProcessingTask expiration handler.
