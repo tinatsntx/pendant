@@ -1,0 +1,69 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src 'self'; style-src 'self'; font-src 'self'; base-uri 'none'; form-action 'none'">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <meta name="theme-color" content="#063F46">
+  <title>Install Pendant Keeper</title>
+  <meta name="description" content="How to install and update Pendant Keeper on an iPhone with Signulous. No Mac needed.">
+  <link rel="icon" type="image/png" href="brand/pendant-keeper-app-icon.png">
+  <link rel="apple-touch-icon" href="brand/pendant-keeper-app-icon.png">
+  <link rel="stylesheet" href="css/site.css">
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+  <header class="top">
+    <a class="logo" href="index.html"><img src="brand/pendant-keeper-logo.svg" width="240" height="48" alt="Pendant Keeper, home"></a>
+    <nav aria-label="Main">
+      <ul>
+        <li><a href="index.html">Home</a></li>
+        <li><a href="install.html" aria-current="page">Install</a></li>
+        <li><a href="privacy.html">Privacy</a></li>
+        <li><a href="moving.html">Moving from Limitless</a></li>
+        <li><a href="lifelog.html">Lifelog viewer</a></li>
+      </ul>
+    </nav>
+  </header>
+  <main id="main">
+    <h1>Install Pendant Keeper</h1>
+    <p class="lead">Keeper isn’t in the App Store. GitHub builds the app file, and a service called Signulous signs it so your iPhone will accept it. You don’t need a Mac.</p>
+
+    <h2>What you need</h2>
+    <ul>
+      <li>A Limitless Pendant already paired with this iPhone. Pairing a new one with Keeper hasn’t been verified.</li>
+      <li>iOS 18 or later. Ask and the longer background runs need iOS 26.</li>
+      <li>A GitHub account, to download the file.</li>
+      <li>A <a href="https://www.signulous.com/">Signulous</a> account.</li>
+    </ul>
+
+    <h2>Install</h2>
+    <ol class="steps">
+      <li>Open the <a href="https://github.com/tinatsntx/pendant/actions/workflows/keeper-ipa.yml?query=branch%3Amain+is%3Asuccess">list of successful builds</a> and pick the newest one titled <strong>Install: Pendant Keeper build</strong>.</li>
+      <li>Download <strong>Pendant-Keeper-unsigned-ipa</strong> and unzip it. GitHub keeps each build for 30 days.</li>
+      <li>Upload the <code>.ipa</code> file to Signulous and install it from there.</li>
+    </ol>
+    <p class="warning"><strong>Never install a file that starts with <code>TEST-</code>.</strong> Those are unfinished test builds. They show up as “PK TEST” on the home screen.</p>
+
+    <h2>Your first sync</h2>
+    <ol class="steps">
+      <li>Close the Limitless app. Keep the Pendant nearby and the iPhone unlocked.</li>
+      <li>In Keeper, go to <strong>Pendant</strong>, then <strong>Sync</strong>, and tap <strong>Sync now</strong>. Allow Bluetooth and choose your Pendant.</li>
+      <li>Leave Keeper open until it says <strong>Complete</strong>. If it says <strong>Incomplete</strong>, tap <strong>Sync now</strong> again.</li>
+      <li>Open <strong>Recordings</strong> and play something you remember.</li>
+    </ol>
+
+    <h2>Update</h2>
+    <p>Follow the same three steps. The new version installs over the old one and keeps your recordings, as long as you sign it with the same Signulous account.</p>
+    <p class="warning"><strong>If iOS refuses an update, keep the app you have.</strong> Deleting it erases its recordings.</p>
+
+    <p>Next: <a href="https://github.com/tinatsntx/pendant/blob/main/docs/guide.md">the guide to every screen</a>.</p>
+  </main>
+  <footer>
+    <p>Not affiliated with Limitless.</p>
+    <p><a href="https://github.com/tinatsntx/pendant/blob/main/LICENSE">MIT licence</a> · <a href="https://github.com/tinatsntx/pendant">Source on GitHub</a> · <a href="https://github.com/tinatsntx/pendant/blob/main/SECURITY.md">Report a security problem</a></p>
+    <p>Built from commit <a href="https://github.com/tinatsntx/pendant/commit/@@COMMIT@@"><code>@@COMMIT_SHORT@@</code></a></p>
+  </footer>
+</body>
+</html>

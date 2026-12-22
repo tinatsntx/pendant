@@ -152,6 +152,8 @@ public actor AutoTranscriptionQueue {
     private static let shortPassLimit = 2
     /// Count real progress even if a concurrent sync adds more recordings than we finish.
     public private(set) var completedClips = 0
+    /// Clips whose export, recognition or save threw. A clip waiting for an engine is not one of these.
+    public private(set) var failedClips = 0
     /// Bumped by every refresh and run. A refresh writes its counts only if no newer refresh or run
     /// started while it waited on engine checks, and never while a run owns the counts.
     private var countEpoch = 0
@@ -248,6 +250,9 @@ public actor AutoTranscriptionQueue {
         // Daily notes need no recognizer, so they never wait.
         return try await store.daysNeedingSummary().isEmpty ? start : .distantPast
     }
+
+    /// True while the queue can't go on until free space grows (`TranscriptStore.isWaitingForSpace`).
+    public func isWaitingForSpace() async -> Bool { await store.isWaitingForSpace() }
 
     /// Recordings an engine can serve now or after a temporary outage, and those it can serve now.
     private func servable(_ work: [TranscriptionRecording]) async throws -> (servable: Int, ready: Int, deferred: Int) {
@@ -511,6 +516,7 @@ public actor AutoTranscriptionQueue {
                 throw CancellationError()
             } catch {
                 try Task.checkCancellation()
+                failedClips &+= 1
                 status.lastFailure = "\(recording.id): \(error.localizedDescription)"
             }
             // With only priority clips there was no older-work boundary.
