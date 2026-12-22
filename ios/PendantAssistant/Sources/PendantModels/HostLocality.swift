@@ -3,7 +3,7 @@ import Foundation
 /// Classifies an endpoint by its host (§4.2). The config cannot declare an endpoint local:
 /// only loopback, link-local, private-range addresses and `.local` / `.home.arpa` names count as
 /// the home network. Everything else, including single-label names that a DNS search domain could
-/// resolve anywhere and carrier-grade NAT ranges, is treated as cloud.
+/// resolve anywhere, carrier-grade NAT ranges and the Tailscale IPv6 prefix, is treated as cloud.
 public enum HostLocality {
     public static func host(of url: URL) -> String? {
         guard var host = url.host, !host.isEmpty else { return nil }
@@ -52,7 +52,10 @@ public enum HostLocality {
         if address.hasPrefix("::ffff:"), let octets = ipv4(String(address.dropFirst("::ffff:".count))) {
             return isPrivate(octets)
         }
-        guard let first = address.split(separator: ":", omittingEmptySubsequences: false).first,
+        let groups = address.split(separator: ":", maxSplits: 3, omittingEmptySubsequences: false)
+        // Tailscale's fd7a:115c:a1e0::/48 is a VPN range, even though it falls inside fc00::/7.
+        if groups.prefix(3).elementsEqual(["fd7a", "115c", "a1e0"]) { return false }
+        guard let first = groups.first,
               (1...4).contains(first.count), let value = Int(first, radix: 16) else { return false }
         let hextet = value   // "fd" is 0x00fd: groups drop leading zeros, not trailing ones.
         return hextet & 0xfe00 == 0xfc00 || hextet & 0xffc0 == 0xfe80   // fc00::/7 unique local, fe80::/10 link-local
