@@ -6,8 +6,8 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="referrer" content="no-referrer">
   <meta name="theme-color" content="#063F46">
-  <title>Lifelog viewer (coming soon): Pendant Keeper</title>
-  <meta name="description" content="A planned viewer that opens your export folder in the browser and uploads nothing. Coming soon.">
+  <title>Lifelog viewer: Pendant Keeper</title>
+  <meta name="description" content="Read, search and play an export folder in your browser. It uploads nothing and stores nothing.">
   <link rel="icon" type="image/png" href="brand/pendant-keeper-app-icon.png">
   <link rel="apple-touch-icon" href="brand/pendant-keeper-app-icon.png">
   <link rel="stylesheet" href="css/site.css">
@@ -28,10 +28,40 @@
   </header>
   <main id="main">
     <h1>Lifelog viewer</h1>
-    <p class="lead">Coming soon. There is nothing to use here yet.</p>
-    <p>The plan is a page that opens an export folder from your computer, so you can read, search and listen to your days on a bigger screen. Your files will stay on your computer: the page will upload nothing and store nothing.</p>
-    <p>The first version will read folders made with <a href="https://github.com/tinatsntx/pendant/blob/main/docs/export-tools.md"><code>api_export.py</code></a>. Follow it on the <a href="https://github.com/tinatsntx/pendant/blob/main/ROADMAP.md">roadmap</a>.</p>
-    <p>Until then, <a href="moving.html">Keeper can open that folder on your iPhone</a>.</p>
+    <p class="lead">Read, search and listen to your old days on a bigger screen. Your files stay on your computer.</p>
+    <p class="actions"><a class="button" href="lifelog/index.html">Open your export</a> <a href="demo/index.html">Try it with made-up data</a></p>
+
+    <p>It opens a folder made with <a href="https://github.com/tinatsntx/pendant/blob/main/docs/export-tools.md"><code>api_export.py</code></a>. It can’t open the official Limitless export zip, or recordings made with Keeper. To bring the same folder into the app instead, see <a href="moving.html">Moving from Limitless</a>.</p>
+
+    <h2>What it does</h2>
+    <ul>
+      <li>Shows each day’s conversations, with a calendar to move between days and a strip showing when there was speech.</li>
+      <li>Searches every day at once, and shows the lines before and after each match.</li>
+      <li>Plays the recording from the time of a line. That time is counted from the start of the recording, so it can be a little off.</li>
+    </ul>
+
+    <h2>What it checks</h2>
+    <p>The exporter saves a fingerprint of each finished page of text and each recording. The viewer works them out again and compares. A match means the file agrees with the export’s own records. It doesn’t prove the file is genuine beyond that.</p>
+    <ul>
+      <li><strong>Altered:</strong> the file doesn’t match. Its text isn’t shown and its sound isn’t played.</li>
+      <li><strong>Missing:</strong> the export lists the file, but it isn’t there.</li>
+      <li><strong>Extra:</strong> the file is there, but the export doesn’t list it. It isn’t shown or played.</li>
+      <li><strong>Couldn’t be checked:</strong> the export’s own records are damaged or disagree about the file. It isn’t shown or played.</li>
+      <li><strong>Not checked:</strong> text from a day with no completion record has no fingerprint to compare. The export may be unfinished, or a file may be missing. The text is shown, and labelled in the day and in search results.</li>
+    </ul>
+    <p>This finds damage and stray files. It can’t find a change made to a file and its fingerprint together, because both are in the same folder. It also can’t tell when a whole day’s folder is gone. <a href="https://github.com/tinatsntx/pendant/blob/main/docs/export-tools.md"><code>archive_verify.py</code></a> can, if you keep its report somewhere else.</p>
+
+    <h2>What happens to your files</h2>
+    <ul>
+      <li><strong>Nothing is uploaded.</strong> The viewer makes no network requests while it reads an export. Its security policy lets the page load only this website’s own scripts, styles and images.</li>
+      <li><strong>Nothing is stored.</strong> No cookies, saved data or history of what you opened. Closing the tab forgets everything.</li>
+      <li><strong>Browser extensions are outside its control.</strong> One that can read web pages can read this one. A private window usually turns extensions off.</li>
+    </ul>
+    <p class="warning"><strong>Don’t rely on Private marks in these exports.</strong> <code>api_export.py</code> adds none of its own and saves the API’s responses as received. The viewer leaves out anything a response marks as Private, but we don’t know of one that does. What you marked Private in Keeper stays in Keeper, and the viewer can’t know about it.</p>
+
+    <h2>Which browser</h2>
+    <p>Use a current Chrome, Edge or Firefox on a computer. We haven’t tested Safari: the recordings are Ogg Opus, which older versions can’t play. If your browser can’t play them, the viewer says so, and reading and search still work.</p>
+    <p>On an iPhone, some versions can’t open a folder from a web page, and sound may not play. <a href="moving.html">Import the folder into Keeper</a> there instead.</p>
   </main>
   <footer>
     <p>Not affiliated with Limitless.</p>

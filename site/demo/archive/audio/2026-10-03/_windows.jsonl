@@ -1,0 +1,12 @@
+{"start_ms": 1791003600000, "end_ms": 1791010800000, "checked": "2026-10-06T08:00:00-05:00", "status": "empty", "http": 404}
+{"start_ms": 1791010800000, "end_ms": 1791018000000, "checked": "2026-10-06T08:00:00-05:00", "status": "empty", "http": 404}
+{"start_ms": 1791018000000, "end_ms": 1791025200000, "checked": "2026-10-06T08:00:00-05:00", "status": "empty", "http": 404}
+{"start_ms": 1791025200000, "end_ms": 1791032400000, "checked": "2026-10-06T08:00:00-05:00", "status": "empty", "http": 404}
+{"start_ms": 1791032400000, "end_ms": 1791039600000, "checked": "2026-10-06T08:00:00-05:00", "status": "saved", "file": "0800-1000.ogg", "bytes": 21971, "sha256": "a670e061c4fd97a7644fc2767f762488f39791ab4a69f9c25cc70e54fa49ea75"}
+{"start_ms": 1791039600000, "end_ms": 1791046800000, "checked": "2026-10-06T08:00:00-05:00", "status": "empty", "http": 404}
+{"start_ms": 1791046800000, "end_ms": 1791054000000, "checked": "2026-10-06T08:00:00-05:00", "status": "saved", "file": "1200-1400.ogg", "bytes": 22820, "sha256": "34cb760a9bc9ccbc05d173b795d0150d6178fe75a5147eb71c9c006e9bdc8d5a"}
+{"start_ms": 1791054000000, "end_ms": 1791061200000, "checked": "2026-10-06T08:00:00-05:00", "status": "saved", "file": "1400-1600.ogg", "bytes": 86890, "sha256": "ebbc80573b36b7a0c918da16d9f3d14aa9aa79d92a2b0c04d7377a38f03547f0"}
+{"start_ms": 1791061200000, "end_ms": 1791068400000, "checked": "2026-10-06T08:00:00-05:00", "status": "empty", "http": 404}
+{"start_ms": 1791068400000, "end_ms": 1791075600000, "checked": "2026-10-06T08:00:00-05:00", "status": "saved", "file": "1800-2000.ogg", "bytes": 20819, "sha256": "0dcc0bbcaacbd8b1592d5d8544649f350a23515042aac686663186e3d9f9c52a"}
+{"start_ms": 1791075600000, "end_ms": 1791082800000, "checked": "2026-10-06T08:00:00-05:00", "status": "empty", "http": 404}
+{"start_ms": 1791082800000, "end_ms": 1791090000000, "checked": "2026-10-06T08:00:00-05:00", "status": "empty", "http": 404}

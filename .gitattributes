@@ -8,4 +8,5 @@ ios/PendantKeeper/Assets.xcassets/**/*.png binary -eol
 .github/workflows/pendant-core.yml text eol=lf
 # The website builds on Linux and Windows from the same bytes.
 site/** text eol=lf
+site/**/*.ogg binary -eol
 .github/workflows/site.yml text eol=lf
