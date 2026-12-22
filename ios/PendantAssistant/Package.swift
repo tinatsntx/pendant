@@ -38,7 +38,7 @@ let package = Package(
         .testTarget(name: "PendantAssistantStoreTests", dependencies: ["PendantAssistantStore", "PendantAssistant", "PendantModels"]),
         .testTarget(name: "PendantHistoryTests", dependencies: ["PendantHistory", "PendantModels"]),
         .testTarget(name: "PendantModelsTransportTests",
-                    dependencies: ["PendantModels", "PendantModelsTransport", "PendantModelsTesting"],
+                    dependencies: ["PendantModels", "PendantModelsTransport", "PendantModelsTesting", "PendantAssistant"],
                     resources: [.copy("Fixtures")]),
     ]
 )

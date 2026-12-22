@@ -110,14 +110,43 @@ public struct NetworkModelProvider: ModelProvider {
         }
     }
 
-    private func run(_ request: ModelRequest, setup: Bool, into pipe: EventPipe<ModelEvent>) async throws {
+    private func run(_ original: ModelRequest, setup: Bool, into pipe: EventPipe<ModelEvent>) async throws {
         let purpose: OutboundGate.Purpose = setup
-            ? .setup(background: request.background)
-            : .feature(request.feature, background: request.background, sources: request.sources)
+            ? .setup(background: original.background)
+            : .feature(original.feature, background: original.background, sources: original.sources)
         let transport = ProviderTransport(spec: spec, environment: environment)
-        var log = transport.entry(model: request.model, feature: setup ? "setup" : request.feature.rawValue,
-                                  purpose: setup ? .setup : .feature, background: request.background,
-                                  passageCount: request.passageCount)
+        var log = transport.entry(model: original.model, feature: setup ? "setup" : original.feature.rawValue,
+                                  purpose: setup ? .setup : .feature, background: original.background,
+                                  passageCount: original.passageCount)
+        let path = switch wire {
+        case .anthropicMessages: AnthropicMessagesWire.messagesPath
+        case .openAIChatCompletions: OpenAIChatWire.chatPath
+        }
+        // Take the policy snapshot before fitting the prompt or reserving usage. A refusal
+        // must reach the router even when the request also exceeds the model's context.
+        // The first attempt reuses this snapshot and checks its revision again before sending.
+        let snapshot = await transport.verdicts(for: path, purpose: purpose)
+        let upFront = await transport.refusal(snapshot)
+        if let refusal = upFront.refusal {
+            log.background = original.background || !upFront.foreground
+            await transport.record(log, outcome: .blocked(refusal))
+            throw ModelError.blocked(refusal)
+        }
+
+        let model = spec.model(original.model)
+        let request: ModelRequest
+        if spec.usesLocalContextBudget {
+            let context = model?.capabilities.contextTokens ?? ProviderSpec.defaultLocalContext
+            guard let fitted = Self.fit(original, context: context) else {
+                log.background = original.background || !upFront.foreground
+                log.passageCount = 0
+                await transport.record(log, outcome: .failed(.contextTooLong, httpStatus: nil))
+                throw ModelError.contextTooLong
+            }
+            request = fitted
+        } else {
+            request = original
+        }
         // The body is built before the reservation, which is for exactly the output cap it sends.
         let wireRequest: WireRequest
         let headers = spec.headers
@@ -131,24 +160,11 @@ public struct NetworkModelProvider: ModelProvider {
             decoder = OpenAIStreamDecoder()
         }
 
-        // The gate before anything is reserved, so a refused request reserves nothing. One snapshot
-        // of the policy for this exact address gives the verdicts for both scene states, and the first
-        // attempt reuses it, so the switches are read once for both. A refusal is logged with the
-        // scene state its decision read.
-        let snapshot = await transport.verdicts(for: wireRequest, purpose: purpose)
-        let upFront = await transport.refusal(snapshot)
-        if let refusal = upFront.refusal {
-            log.background = request.background || !upFront.foreground
-            await transport.record(log, outcome: .blocked(refusal))
-            throw ModelError.blocked(refusal)
-        }
-
         guard let outputCap = wireRequest.outputCap else {
             await transport.record(log, outcome: .failed(.notConfigured, httpStatus: nil))
             throw ModelError.notConfigured
         }
 
-        let model = spec.model(request.model)
         let budget = await environment.budget(spec.id)
         let reservation: UsageLedger.Reservation
         do {
@@ -242,6 +258,42 @@ public struct NetworkModelProvider: ModelProvider {
         }
     }
 
+    /// Reserve space for output and the full system message. If necessary, drop history
+    /// first. Only requests with owner text and no passages can have their final message
+    /// shortened. Requests with tool messages are sent whole or refused.
+    private static func fit(_ original: ModelRequest, context: Int) -> ModelRequest? {
+        guard context > 0 else { return nil }
+        let inputBudget = context - max(1, original.maxOutputTokens)
+        guard inputBudget > 0 else { return nil }
+        if UsageLedger.inputTokenCeiling(original) <= inputBudget { return original }
+        guard original.tools.isEmpty, let last = original.messages.last, last.role == .user,
+              original.messages.allSatisfy({ message in
+                  message.parts.allSatisfy { part in
+                      if case .text = part { return true }
+                      return false
+                  }
+              }) else { return nil }
+
+        var request = original
+        request.messages = [last]
+        if UsageLedger.inputTokenCeiling(request) <= inputBudget { return request }
+
+        guard original.passageCount == 0, original.sources == .ownerTextOnly else { return nil }
+        request.messages = [.user("")]
+        let fixedInput = UsageLedger.inputTokenCeiling(request)
+        guard inputBudget > fixedInput else { return nil }
+        var remaining = inputBudget - fixedInput
+        let suffix = last.text.reversed().prefix { character in
+            let bytes = character.utf8.count
+            guard bytes <= remaining else { return false }
+            remaining -= bytes
+            return true
+        }
+        guard !suffix.isEmpty else { return nil }
+        request.messages = [.user(String(suffix.reversed()))]
+        return request
+    }
+
     /// Parses the body as server-sent events and forwards model events as they arrive. The response
     /// is stopped on every way out: the end, a parser or decoder error, or cancellation.
     private func stream(_ response: HTTPStreamResponse, decoder: inout any ModelStreamDecoder,
@@ -297,8 +349,8 @@ struct ProviderTransport: Sendable {
 
     /// One snapshot of the gate for this exact request: its verdicts in both scene states, from the
     /// switches, model list and Private marks read once, with the policy revision they were read at.
-    func verdicts(for wire: WireRequest, purpose: OutboundGate.Purpose) async -> OutboundGate.Verdicts {
-        guard let url = url(for: wire.path) else {
+    func verdicts(for path: String, purpose: OutboundGate.Purpose) async -> OutboundGate.Verdicts {
+        guard let url = url(for: path) else {
             return OutboundGate.Verdicts(foreground: .hostNotInConfig, background: .hostNotInConfig, revision: environment.gate.revision(),
                                          holds: environment.gate.holds())
         }

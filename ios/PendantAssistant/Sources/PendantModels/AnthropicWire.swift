@@ -2,6 +2,8 @@ import Foundation
 
 /// The Anthropic Messages API: `POST v1/messages` with server-sent events (§3.2).
 public enum AnthropicMessagesWire {
+    package static let messagesPath = "v1/messages"
+
     /// The request body. Current Claude models reject sampling parameters, so none are added here;
     /// the config's own `parameters` pass through, except the keys this layer owns.
     public static func messagesRequest(_ request: ModelRequest, headers: [String: String]) -> WireRequest {
@@ -28,7 +30,7 @@ public enum AnthropicMessagesWire {
         var allHeaders = headers
         allHeaders["content-type"] = "application/json"
         allHeaders["accept"] = "text/event-stream"
-        return WireRequest(method: .post, path: "v1/messages", headers: allHeaders, body: JSONValue.object(body).bodyData,
+        return WireRequest(method: .post, path: messagesPath, headers: allHeaders, body: JSONValue.object(body).bodyData,
                            outputCap: cap)
     }
 

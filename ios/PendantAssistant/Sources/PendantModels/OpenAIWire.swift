@@ -3,6 +3,8 @@ import Foundation
 /// OpenAI-compatible chat completions: `POST …/chat/completions` with server-sent events (§3.2).
 /// OpenAI, Ollama, LM Studio and llama.cpp's server speak it.
 public enum OpenAIChatWire {
+    package static let chatPath = "chat/completions"
+
     public static func chatRequest(_ request: ModelRequest, headers: [String: String], maxTokensField: String?) -> WireRequest {
         var body: [String: JSONValue] = request.passThroughParameters
         body["model"] = .string(request.model)
@@ -39,7 +41,7 @@ public enum OpenAIChatWire {
         var allHeaders = headers
         allHeaders["content-type"] = "application/json"
         allHeaders["accept"] = "text/event-stream"
-        return WireRequest(method: .post, path: "chat/completions", headers: allHeaders, body: JSONValue.object(body).bodyData,
+        return WireRequest(method: .post, path: chatPath, headers: allHeaders, body: JSONValue.object(body).bodyData,
                            outputCap: cap)
     }
 

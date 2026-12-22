@@ -211,7 +211,7 @@ final class AISettingsModel {
                 return after.map { "Too many requests. Try again \(ProviderErrors.waitDescription($0))." } ?? "Too many requests. Try again shortly."
             case .overBudget: return "This month's budget for this provider is used up."
             case .offline: return "The endpoint could not be reached."
-            case .contextTooLong: return "The request was too long for the model."
+            case .contextTooLong: return "The model’s context window is too small for this request."
             case .server(let status): return "The provider returned an error (HTTP \(status))."
             case .invalidResponse: return "The provider sent a reply Keeper could not read."
             case .responseTooLarge: return "The reply was too large to hold, so Keeper stopped it."
