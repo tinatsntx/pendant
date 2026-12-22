@@ -43,6 +43,48 @@ final class KeeperChargingStartTests: XCTestCase, @unchecked Sendable {
         }
     }
 
+    func testAPlannedPauseOfALongerRunIsNotReportedToIOSAsAFailure() async {
+        for pause in [SpeechRunEnd.Pause.sync, .busy, .locked, .archive, .remaining, .someFailed, .stopped] {
+            XCTAssertTrue(SpeechRunEnd.paused(pause).success, "\(pause)")
+            XCTAssertTrue(SpeechRunEnd.paused(pause).notice?.contains("Saved transcripts are kept.") == true, "\(pause)")
+        }
+        XCTAssertTrue(SpeechRunEnd.finished.success)
+        XCTAssertNil(SpeechRunEnd.finished.notice)
+        XCTAssertFalse(SpeechRunEnd.expired.success)
+        XCTAssertFalse(SpeechRunEnd.failed.success)
+        XCTAssertEqual(SpeechRunEnd.afterPass(drained: true, failed: false, outOfSpace: false, saved: 3), .finished)
+        XCTAssertEqual(SpeechRunEnd.afterPass(drained: false, failed: false, outOfSpace: false, saved: 0), .paused(.remaining))
+        XCTAssertEqual(SpeechRunEnd.afterPass(drained: false, failed: true, outOfSpace: false, saved: 0), .failed)
+        // One bad clip after real progress isn't a failed run, but it is never passed off as a plain pause.
+        let partial = SpeechRunEnd.afterPass(drained: false, failed: true, outOfSpace: false, saved: 3)
+        XCTAssertEqual(partial, .paused(.someFailed))
+        XCTAssertEqual(partial.pausedTitle, "Some clips couldn’t be transcribed")
+        XCTAssertTrue(partial.notice?.contains("Some clips couldn’t be transcribed.") == true)
+        XCTAssertEqual(SpeechRunEnd.paused(.remaining).pausedTitle, "Transcription paused")
+        // A real error stays a failure, even on a locked phone. Only a lock explains an unreadable file.
+        let denied = CocoaError(.fileReadNoPermission), damaged = CocoaError(.fileReadCorruptFile)
+        XCTAssertEqual(SpeechRunEnd.interrupted(by: denied, deadline: false, unlocked: true), .failed)
+        XCTAssertEqual(SpeechRunEnd.interrupted(by: denied, deadline: false, unlocked: false), .paused(.locked))
+        XCTAssertEqual(SpeechRunEnd.interrupted(by: damaged, deadline: false, unlocked: false), .failed)
+        XCTAssertEqual(SpeechRunEnd.interrupted(by: damaged, deadline: true, unlocked: true), .paused(.busy))
+        XCTAssertEqual(SpeechRunEnd.blocked(unlocked: false, fault: false), .paused(.locked))
+        XCTAssertEqual(SpeechRunEnd.blocked(unlocked: true, fault: false), .paused(.archive))
+        // A full iPhone or a damaged archive needs the owner, even after clips were saved.
+        XCTAssertEqual(SpeechRunEnd.blocked(unlocked: true, fault: true), .failed)
+        XCTAssertEqual(SpeechRunEnd.afterPass(drained: false, failed: true, outOfSpace: true, saved: 3), .failed)
+        XCTAssertEqual(SpeechRunEnd.afterPass(drained: true, failed: false, outOfSpace: true, saved: 3), .finished)
+    }
+
+    func testOnlyALockExplainsAnUnreadableArchiveScan() async {
+        let locked = CocoaError(.fileReadNoPermission)
+        XCTAssertTrue(KeeperTranscriptionScan.explainedByLock(locked, locked: true, lockChanged: false))
+        XCTAssertTrue(KeeperTranscriptionScan.explainedByLock(locked, locked: false, lockChanged: true))
+        XCTAssertFalse(KeeperTranscriptionScan.explainedByLock(locked, locked: false, lockChanged: false))
+        let posix = NSError(domain: NSPOSIXErrorDomain, code: Int(EPERM))
+        XCTAssertTrue(KeeperTranscriptionScan.explainedByLock(posix, locked: true, lockChanged: false))
+        XCTAssertFalse(KeeperTranscriptionScan.explainedByLock(CocoaError(.fileReadCorruptFile), locked: true, lockChanged: true))
+    }
+
     /// Item 4: a failed check never leaves an earlier check's spaced start on the retry request that
     /// `KeeperChargingRun.perform` submits after a work error.
     func testAFailedCheckNeverLeavesAnEarlierSpacedStart() async throws {

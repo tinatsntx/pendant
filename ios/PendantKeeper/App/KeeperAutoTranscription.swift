@@ -108,11 +108,78 @@ struct RecentSpeechPass {
     let expired: Bool
     let message: String?
     var drained = false
+    var failed = false
+    /// A transcript couldn't be saved for lack of space, so the queue can't go on until there is more.
+    var outOfSpace = false
 
     var requestWake: Bool { ready && (progressed || expired) }
 
     func continueNow(active: Bool, continued: Bool = false, retried: Bool) -> Bool {
         (active || continued) && ready && (progressed || (expired && !retried))
+    }
+}
+
+/// How a longer run the owner started came to an end. iOS shows "Task failed" for anything reported as
+/// unsuccessful, so a planned pause (a sync, a lock, the owner's Stop) is not reported as a failure.
+/// The queue keeps the remaining clips either way.
+enum SpeechRunEnd: Equatable {
+    enum Pause { case sync, busy, locked, archive, remaining, someFailed, stopped }
+    case finished, paused(Pause), expired, failed
+
+    /// How long a run may wait for a sync or storage check before it is paused. iOS ends a run that reports no
+    /// progress, and a download can take hours. A quick check that finds nothing new fits within this.
+    static let grace: TimeInterval = 30
+
+    /// A run that saved nothing and whose last pass had failing clips is a failure. After real progress it
+    /// isn't, but iOS and Today both say that some clips couldn't be transcribed. Those clips stay queued.
+    /// A full iPhone stops the queue until there is more space, so that is always a failure.
+    static func afterPass(drained: Bool, failed: Bool, outOfSpace: Bool, saved: Int) -> Self {
+        if drained { return .finished }
+        if outOfSpace { return .failed }
+        guard failed else { return .paused(.remaining) }
+        return saved == 0 ? .failed : .paused(.someFailed)
+    }
+
+    /// Only a lock explains an unreadable file. `deadline` means another automatic writer kept the queue busy.
+    static func interrupted(by error: any Error, deadline: Bool, unlocked: Bool) -> Self {
+        if deadline { return .paused(.busy) }
+        return KeeperTranscriptionScan.explainedByLock(error, locked: !unlocked, lockChanged: false)
+            ? .paused(.locked) : .failed
+    }
+
+    /// The archive can't be used at all, unlike the short wait during a sync. `fault` is a full iPhone or an
+    /// archive or journal error, which needs the owner.
+    static func blocked(unlocked: Bool, fault: Bool) -> Self {
+        guard unlocked else { return .paused(.locked) }
+        return fault ? .failed : .paused(.archive)
+    }
+
+    var success: Bool {
+        switch self {
+        case .finished, .paused: true
+        case .expired, .failed: false
+        }
+    }
+
+    /// What iOS shows for a run that ended early without failing.
+    var pausedTitle: String {
+        self == .paused(.someFailed) ? "Some clips couldn’t be transcribed" : "Transcription paused"
+    }
+
+    var notice: String? {
+        let kept = " Saved transcripts are kept. Keeper continues automatically"
+        switch self {
+        case .finished: return nil
+        case .paused(.sync): return "Longer run paused while Keeper syncs or checks storage." + kept + " when that finishes."
+        case .paused(.busy): return "Longer run paused because Keeper is already transcribing." + kept + "."
+        case .paused(.locked): return "Longer run paused when your iPhone locked." + kept + " after unlock."
+        case .paused(.archive): return "Longer run paused while the archive is unavailable." + kept + " when it reopens."
+        case .paused(.remaining): return "Longer run finished what it could for now." + kept + " with the remaining clips."
+        case .paused(.someFailed): return "Longer run ended. Some clips couldn’t be transcribed." + kept + " with the remaining clips."
+        case .paused(.stopped): return "Longer run stopped." + kept + " when it can."
+        case .expired: return "iOS ended the longer run." + kept + " when it can."
+        case .failed: return "The longer run ran into a problem." + kept + " when it can."
+        }
     }
 }
 
@@ -225,6 +292,15 @@ enum KeeperTranscriptionScan {
         !(locked && unreadablePage)
     }
 
+    /// A lock during a scan, or the queue check after it, makes files unreadable until the unlock, which
+    /// schedules both again. The owner has nothing to fix, so that error isn't shown. Any other error is.
+    nonisolated static func explainedByLock(_ error: any Error, locked: Bool, lockChanged: Bool) -> Bool {
+        guard locked || lockChanged else { return false }
+        let error = error as NSError
+        return (error.domain == NSCocoaErrorDomain && error.code == CocoaError.Code.fileReadNoPermission.rawValue) ||
+            (error.domain == NSPOSIXErrorDomain && [Int(EPERM), Int(EACCES)].contains(error.code))
+    }
+
     /// `main`'s refresh: scan, apply `main`'s lock rule, and return this scan's own snapshot. `finish` only
     /// tells the privacy index about the scan (`KeeperMedia.beginScan`); its outcome
     /// (accepted, superseded by a newer scan, or rejected) never changes what transcription sees (review
@@ -328,6 +404,7 @@ final class KeeperAutoTranscription {
         let began = Date()
         let since = began.addingTimeInterval(-AutoTranscriptionQueue.recentWindow)
         let before = await queue.completedClips
+        let failedBefore = await queue.failedClips
         var expired = false
         do {
             try await process(deadline: deadline, expiration: expiration, recentSince: since,
@@ -351,7 +428,9 @@ final class KeeperAutoTranscription {
         else if status.lastFailure != nil { message = "Some clips couldn’t be transcribed." }
         else { message = nil }
         return RecentSpeechPass(ready: pending && ready && status.queuedCount > 0 && status.engineUnavailableReason == nil,
-                                progressed: progressed, expired: expired, message: message, drained: status.queuedCount == 0)
+                                progressed: progressed, expired: expired, message: message, drained: status.queuedCount == 0,
+                                failed: await queue.failedClips != failedBefore,
+                                outOfSpace: await queue.isWaitingForSpace())
     }
 
     /// Cancel the enclosing task from the BGProcessingTask expiration handler.
