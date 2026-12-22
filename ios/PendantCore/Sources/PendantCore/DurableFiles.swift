@@ -156,6 +156,35 @@ final class LocalFiles: DurableFiles {
         try Self.syncDirectory(parent)
     }
 
+    /// Only for clock migration under the exclusive archive writer. Push each
+    /// inode's data to the device before publishing, but defer the device cache
+    /// flush and directory syncs to finishBackfill. Never use for live capture.
+    func publishBackfill(_ bytes: Data, to url: URL, replacingTorn: Bool) throws {
+        let temporary = url.deletingLastPathComponent().appendingPathComponent(".pending-" + UUID().uuidString)
+        let handle = try create(temporary)
+        defer { try? handle.close() }
+        try handle.write(contentsOf: bytes)
+        while fsync(handle.fileDescriptor) != 0 {
+            if errno != EINTR { throw Self.posixError() }
+        }
+        try handle.close()
+        beforePublish(url)
+        if replacingTorn {
+            guard rename(temporary.path, url.path) == 0 else { throw Self.posixError() }
+        } else {
+            try FileManager.default.moveItem(at: temporary, to: url)
+        }
+    }
+
+    static func finishBackfill(scopes: Set<URL>, lastReceipt: URL) throws {
+        // Include scopes published during an interrupted run. Even if every
+        // receipt exists, its rename may still need the directory sync.
+        for directory in scopes { try syncDirectory(directory) }
+        let handle = try FileHandle(forUpdating: lastReceipt)
+        defer { try? handle.close() }
+        try sync(handle)
+    }
+
     func append(_ bytes: Data, through handle: FileHandle, at url: URL) throws {
         let offset = try handle.offset()
         try handle.write(contentsOf: bytes)

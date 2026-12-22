@@ -281,6 +281,7 @@ final class SyncEngine {
     private var lockedCaptureReady = false
     private var waitForUnlock = false
     private(set) var archiveOpening = false { didSet { notifyKeepScreenAwakeIfNeeded() } }
+    private var openingGeneration = 0
     var onKeepScreenAwakeChanged: (@MainActor (Bool) -> Void)?
     var shouldKeepScreenAwake: Bool {
         phase != .idle || archiveOpening || recoveringArchive || exporting || maintainingStorage
@@ -423,6 +424,7 @@ final class SyncEngine {
     private var clockAttempt: UUID?
     private var clockRequest: UInt32?
     private var clockWritten = false
+    private var clockRetryPending = false
     private var afterClock: (() -> Void)?
     private var skipClock = false
     private let radio: any KeeperRadio
@@ -754,22 +756,12 @@ final class SyncEngine {
                 self.library = library
                 self.storage = KeeperStorageOffload(library: library)
                 self.libraryProblem = nil
-                self.prepareOpeningArchive(library)
+                self.setProtectedDataAvailable(self.protectedDataAvailable, preparingArchive: true)
             case .failure(let error):
                 self.libraryProblem = "The archive could not be opened (\(error))."
                 self.completeRefresh(false)
                 self.finishOpening(result)
             }
-        }
-    }
-
-    private func prepareOpeningArchive(_ library: KeeperArchive) {
-        setProtectedDataAvailable(protectedDataAvailable) { [weak self] state in
-            guard let self else { return }
-            if case .success(.ready) = state, self.protectedDataAvailable {
-                self.onArchiveNeedsScheduling?(library)
-            }
-            self.finishOpening(state.map { _ in library })
         }
     }
 
@@ -782,12 +774,27 @@ final class SyncEngine {
         archiveWaiters.removeAll()
     }
 
+    /// Leave the ordinary privacy check deadline in place on migrated archives.
+    /// Only the first upgrade can legitimately take longer than that deadline.
+    func waitForRecordingUpdate() async throws {
+        guard archiveOpening else { return }
+        let directory = store.directory
+        let complete = try await Task.detached {
+            let root = directory.resolvingSymlinksInPath().appending(path: "Archive")
+            return try RecordingTime.backfillComplete(in: root)
+        }.value
+        if !complete { _ = try await archiveForProcessing() }
+    }
+
     /// A charging wake can arrive during a cold launch. Expiration cancels the wait
     /// without cancelling the archive open that sync and the foreground UI share.
     func archiveForProcessing() async throws -> KeeperArchive {
         try Task.checkCancellation()
-        if let library, !archiveOpening { return library }
-        guard openArchive != nil else { throw KeeperArchiveError.notIndexed }
+        if let library, !archiveOpening {
+            guard archiveReady else { throw KeeperArchiveError.notIndexed }
+            return library
+        }
+        guard archiveOpening || openArchive != nil else { throw KeeperArchiveError.notIndexed }
         let (stream, waiter) = AsyncStream<Result<KeeperArchive, Error>>.makeStream()
         archiveWaiters.append(waiter)
         launch()
@@ -909,6 +916,7 @@ final class SyncEngine {
 
     /// The user's Stop button. A running batch is stopped cleanly and stays resumable.
     func cancel() {
+        clockRetryPending = false
         if isBusy {
             lastCancellation = now()
             returningBatch = nil
@@ -1276,8 +1284,7 @@ final class SyncEngine {
         wakeAutomatic(.foreground)
     }
 
-    func setProtectedDataAvailable(_ available: Bool,
-                                   afterUpdate: (@MainActor (Result<ArchiveState, Error>) -> Void)? = nil) {
+    func setProtectedDataAvailable(_ available: Bool, preparingArchive: Bool = false) {
         let unlocked = available && !protectedDataAvailable
         protectedDataAvailable = available
         if unlocked {
@@ -1317,11 +1324,19 @@ final class SyncEngine {
         }
         if available && phase == .idle && journalProblem != nil { reloadJournal(); launch() }
         guard let library else { return }
+        // A locked cold launch can create the wrapper without opening the ledger.
+        // Unlock may even arrive before the queued locked preparation returns.
+        let opening = preparingArchive || (available && !lockedCaptureReady && (unlocked || !archiveOpening))
+        if opening {
+            openingGeneration += 1
+            archiveOpening = true
+        }
+        let generation = openingGeneration
         work.submit({
             try library.setProtectedDataAvailable(available)
             return (state: library.state, indexed: library.indexed, lastFault: library.archive.lastFaultDetail)
         }) { [weak self] result in
-            guard let self else { return }
+            guard let self, generation == self.openingGeneration else { return }
             let wasUnavailable = self.libraryProblem != nil
             if case let .failure(error) = result {
                 self.libraryProblem = error.localizedDescription
@@ -1343,11 +1358,15 @@ final class SyncEngine {
                 self.updateArchiveReadiness(state: readiness.state, indexed: readiness.indexed)
             }
             if available { library.notifyConsumers() }
-            if unlocked || (wasUnavailable && !self.archiveOpening && self.protectedDataAvailable && self.libraryProblem == nil),
+            if opening || unlocked || (wasUnavailable && !self.archiveOpening && self.protectedDataAvailable && self.libraryProblem == nil),
                case .success(let readiness) = result, readiness.state == .ready, self.protectedDataAvailable {
                 self.onArchiveNeedsScheduling?(library)
             }
-            afterUpdate?(result.map { $0.state })
+            if opening {
+                self.finishOpening(result.flatMap { _ in
+                    self.archiveReady ? .success(library) : .failure(KeeperArchiveError.notIndexed)
+                })
+            }
             self.refreshSummary()
         }
     }
@@ -1362,10 +1381,9 @@ final class SyncEngine {
     func retryArchivePreparation() {
         guard phase == .idle, protectedDataAvailable, !archiveOpening,
               libraryProblem != nil || archivePausedUnlocked else { return }
-        guard let library else { launch(); return }
-        archiveOpening = true
+        guard library != nil else { launch(); return }
         libraryProblem = nil
-        prepareOpeningArchive(library)
+        setProtectedDataAvailable(protectedDataAvailable, preparingArchive: true)
     }
 
     func retryAfterFreeingSpace() {
@@ -1603,6 +1621,7 @@ final class SyncEngine {
     }
 
     func backgroundTimeExpiring() {
+        clockRetryPending = false
         manualReconnectRetries = 0
         retryAfterStall = false
         suspendFreeing()
@@ -3148,7 +3167,8 @@ final class SyncEngine {
                 // late one might confirm START. Retry once on a fresh link.
                 self.cancelClockCheck()
                 self.recordBluetoothDiagnostic(detail: "No Pendant clock write response. Reconnecting.")
-                let retry: () -> Void = { [weak self] in self?.begin(.sync, skipClock: true) }
+                self.clockRetryPending = true
+                let retry: () -> Void = { [weak self] in self?.retryWithoutClock() }
                 self.disconnect(then: retry, onTimeout: retry)
             }
         }
@@ -3157,6 +3177,29 @@ final class SyncEngine {
         } catch {
             clockRequest = nil
             finishClockCheck("Pendant clock write failed.")
+        }
+    }
+
+    // Stop and expiry invalidate both disconnect callbacks. Finish tearing down
+    // the old link even when there is no longer permission to start a new one.
+    private func retryWithoutClock() {
+        let pending = clockRetryPending
+        clockRetryPending = false
+        guard pending, attempt != nil, canStartArchive else {
+            let stopped = !pending && attempt == .manual
+            attempt = nil
+            end(stopped ? "Cancelled." : "Waiting for the next sync.")
+            return
+        }
+        if attempt == .automatic {
+            guard let grant = backgroundGrant() else {
+                attempt = nil
+                end("Waiting for the next sync.")
+                return
+            }
+            begin(.sync, grant: grant, skipClock: true)
+        } else {
+            begin(.sync, skipClock: true)
         }
     }
 

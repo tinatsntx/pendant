@@ -397,21 +397,38 @@ public final class Archive {
     /// recorder clock. After this pass, restored mtimes never change a decision.
     private func backfillRecordingTimes(using recovered: Ledger) throws {
         guard try !RecordingTime.backfillComplete(in: root) else { return }
+        var scopes = Set<URL>()
+        var lastReceipt: URL?
         try recovered.forEachEntry { entry in
             let receipt = RecordingTime.hold(in: root, scope: entry.scope, index: entry.index)
-            guard try !LocalFiles.exists(receipt) else { return }
+            let directory = receipt.deletingLastPathComponent()
+            if scopes.insert(directory).inserted {
+                try LocalFiles.checkPath(directory)
+                try LocalFiles.directory(directory)
+            }
+            lastReceipt = receipt
+            if try LocalFiles.exists(receipt) {
+                guard try fileType(receipt) == .typeRegular else { throw CoreError.unsafePath }
+                let bytes = try local.read(receipt)
+                guard bytes != Data([1]), RecordingTime.date(fromReceipt: bytes) == nil else { return }
+                // Never infer a positive decision from a torn receipt on resume.
+                try local.publishBackfill(Data([1]), to: receipt, replacingTorn: true)
+                return
+            }
             let received = try recovered.legacyReceiptTime(entry)
             let stamp: UInt64?
-            if let offloaded = try offloadedPage(entry) {
-                // The verified upload manifest keeps the timestamp locally.
-                stamp = offloaded.timestampMilliseconds
-            } else {
+            do {
                 let bytes = try readVerified(entry, in: root)
                 stamp = FlashPage.trialPage(storageBuffer: bytes).timestampMilliseconds
+            } catch ArchiveOffloadError.phoneCopyRequired {
+                // The verified upload manifest keeps the timestamp locally.
+                stamp = try uploadedReceipt(entry)?.timestampMilliseconds
             }
-            try local.writeOnce(RecordingTime.receipt(stamp, receivedAt: received), to: receipt)
+            try local.publishBackfill(RecordingTime.receipt(stamp, receivedAt: received), to: receipt, replacingTorn: false)
         }
-        // Each immutable receipt and its directory are synced before this rename.
+        if let lastReceipt {
+            try LocalFiles.finishBackfill(scopes: scopes, lastReceipt: lastReceipt)
+        }
         try local.writeOnce(RecordingTime.backfillVersion, to: RecordingTime.backfillMarker(in: root))
     }
 

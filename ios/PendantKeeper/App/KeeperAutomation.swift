@@ -50,13 +50,9 @@ final class KeeperAutomation {
             problem = nil
         }
         if let auto { return auto }
-        let shared: KeeperMedia
-        if let media { shared = media }
-        else {
-            shared = try KeeperMedia(library: library)
-            media = shared
-        }
+        let shared = try KeeperMedia(library: library)
         let coordinator = try KeeperAutoTranscription(media: shared, requestCharging: requestCharging)
+        media = shared
         auto = coordinator
         return coordinator
     }

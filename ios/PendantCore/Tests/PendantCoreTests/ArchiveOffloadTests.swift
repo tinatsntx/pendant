@@ -177,6 +177,63 @@ final class ArchiveOffloadTests: XCTestCase {
         XCTAssertTrue(published.isEmpty, "no clock writes on the second launch")
     }
 
+    func testTornBackfillDecisionBecomesVetoBeforeCompletion() throws {
+        var f = try Fixture(self)
+        f.archive.close()
+        let receipt = RecordingTime.hold(in: f.root, scope: f.scope, index: 1)
+        try FileManager.default.removeItem(at: RecordingTime.backfillMarker(in: f.root))
+        try Data("trusted 17500".utf8).write(to: receipt)
+        XCTAssertNil(RecordingTime.trustedDate(in: f.root, scope: f.scope, index: 1))
+        try f.reopen()
+        XCTAssertTrue(try RecordingTime.backfillComplete(in: f.root))
+        XCTAssertEqual(try Data(contentsOf: receipt), Data([1]))
+        XCTAssertNil(RecordingTime.trustedDate(in: f.root, scope: f.scope, index: 1))
+    }
+
+    /// Set PENDANT_CLOCK_TIMING=1 to measure a large first open on the test volume.
+    /// Seed a sealed segment directly so the timer excludes live capture barriers.
+    func testBackfillAcrossScopesAndTimeFirstOpen() throws {
+        var f = try Fixture(self)
+        f.archive.close()
+        let large = ProcessInfo.processInfo.environment["PENDANT_CLOCK_TIMING"] == "1"
+        let count: UInt32 = large ? 20_000 : 10
+        let files = FileManager.default
+        try files.removeItem(at: f.root.appendingPathComponent("clock-holds"))
+        let segment = f.root.appendingPathComponent("ledger/\(UUID()).jsonl")
+        let encoder = JSONEncoder()
+        var log = Data()
+        let scope = try PageScope(device: "second", session: 7, epoch: "test")
+        let folder = "raw/2025-06-15/\(scope.directoryName)"
+        let pointers = f.root.appendingPathComponent("ledger/index/\(scope.directoryName)")
+        for url in [pointers, f.root.appendingPathComponent(folder)] {
+            try files.createDirectory(at: url, withIntermediateDirectories: true)
+        }
+        for index in 2...count {
+            let page = synthetic(index)
+            let path = "\(folder)/\(index).page"
+            try page.write(to: f.root.appendingPathComponent(path))
+            let entry = LedgerEntry(scope: scope, index: index, rawPath: path, sha256: SHA256.hex(page),
+                                    classification: .audio, verified: true, backupVerified: false, ackable: false)
+            let line = try encoder.encode(entry) + Data([10])
+            let location = Ledger.Location(segment: segment.lastPathComponent, offset: UInt64(log.count),
+                                           length: line.count, digest: SHA256.hex(line))
+            try encoder.encode(location).write(to: pointers.appendingPathComponent("\(index).json"))
+            log.append(line)
+        }
+        try log.write(to: segment)
+        try Data(String(log.count).utf8).write(to: segment.appendingPathExtension("sealed"))
+        let start = ContinuousClock.now
+        try f.reopen()
+        let elapsed = start.duration(to: .now)
+        XCTAssertEqual(f.archive.state, .ready)
+        XCTAssertTrue(try RecordingTime.backfillComplete(in: f.root))
+        XCTAssertNotNil(RecordingTime.trustedDate(in: f.root, scope: f.scope, index: 1))
+        XCTAssertNotNil(RecordingTime.trustedDate(in: f.root, scope: scope, index: count))
+        let directory = RecordingTime.hold(in: f.root, scope: scope, index: count).deletingLastPathComponent()
+        XCTAssertEqual(try files.contentsOfDirectory(atPath: directory.path).count, Int(count) - 1)
+        if large { print("First archive open including \(count) clock decisions took \(elapsed)") }
+    }
+
     func testRestoredLedgerTimesNeverGrantTrustToMissingOrHeldReceipts() throws {
         var f = try Fixture(self)
         let received = Date(timeIntervalSince1970: 1_700_000_000)

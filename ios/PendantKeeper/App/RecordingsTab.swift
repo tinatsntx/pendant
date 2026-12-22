@@ -46,6 +46,9 @@ final class KeeperMedia: ArchiveConsumer {
     /// Opens the shared archive and its media, waiting for an open already under way, as a cold-launch
     /// charging wake does (`KeeperAutomation.openMedia`). Set at launch.
     static var opener: (@MainActor () async throws -> KeeperMedia)?
+    /// Join an ongoing archive upgrade before timing the privacy check. A
+    /// cancelled wake stops waiting, but never cancels the shared upgrade.
+    static var waitForArchiveUpdate: (@MainActor () async throws -> Void)?
 
     func openTranscriptStore() throws -> TranscriptStore {
         if let transcripts { return transcripts }
@@ -148,6 +151,12 @@ final class KeeperMedia: ArchiveConsumer {
     /// iPhone is locked, or the scan failed (`PrivacyIndexRefresh`).
     static func ensurePrivacyIndex() async {
         guard let index = KeeperPrivacy.shared?.archiveIndex else { return }
+        if index.current == nil {
+            do {
+                try await waitForArchiveUpdate?()
+                try Task.checkCancellation()
+            } catch { return }
+        }
         _ = await PrivacyIndexRefresh.ensure(index: index, timeout: archiveOpenTimeout,
                                              open: { try await openForPrivacy() }, scan: { await scanForPrivacy() })
     }

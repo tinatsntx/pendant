@@ -85,8 +85,12 @@ public enum RecordingTime {
         let pointer = root.appendingPathComponent("ledger/index/\(scope.directoryName)/\(index).json")
         guard (try? LocalFiles.exists(pointer)) == true,
               (try? LocalFiles.checkPath(file)) != nil,
-              let bytes = try? Data(contentsOf: file),
-              let stamp = UInt64(String(decoding: bytes.dropFirst("trusted ".utf8.count), as: UTF8.self)),
+              let bytes = try? Data(contentsOf: file) else { return nil }
+        return date(fromReceipt: bytes)
+    }
+
+    static func date(fromReceipt bytes: Data) -> Date? {
+        guard let stamp = UInt64(String(decoding: bytes.dropFirst("trusted ".utf8.count), as: UTF8.self)),
               stamp >= 1_577_836_800_000, bytes == Data("trusted \(stamp)".utf8) else { return nil }
         return Date(timeIntervalSince1970: Double(stamp) / 1_000)
     }
