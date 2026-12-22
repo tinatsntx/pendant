@@ -361,7 +361,7 @@ final class KeeperBluetooth: NSObject, KeeperRadio, @preconcurrency CBCentralMan
         event?(.ready)
     }
 
-    func writeClock(milliseconds: UInt64) throws -> UInt32 {
+    func writeClock(milliseconds: UInt64, register: (UInt32) -> Void) throws {
         guard !closing, let p = target, p.state == .connected, let tx, notificationsReady,
               index < UInt32.max, pending.count < 3 else { throw CoreError.conflict }
         let requestID = index
@@ -370,7 +370,7 @@ final class KeeperBluetooth: NSObject, KeeperRadio, @preconcurrency CBCentralMan
         try KeeperWriteBoundary.send(data, index: requestID, clockMilliseconds: milliseconds, peripheral: p, characteristic: tx)
         index += 1
         pending.append(.clock)
-        return requestID
+        register(requestID)
     }
 
     func write(_ command: KeeperCommand) throws -> UInt32 {
@@ -426,7 +426,7 @@ final class KeeperBluetooth: NSObject, KeeperRadio, @preconcurrency CBCentralMan
             return
         }
         switch completed {
-        case .clock: break
+        case .clock: event?(.clockWritten)
         case .command(.status, let id): event?(.statusWritten(id))
         case .command(let command, _): event?(.wrote(command))
         case .storageFree: event?(.storageFreeWritten)

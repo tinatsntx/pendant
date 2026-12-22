@@ -78,15 +78,23 @@ private final class FakeRadio: KeeperRadio {
     // Use a separate request range for clock writes so replay scripts can
     // keep their existing status IDs. Record the position in the command log.
     var failClock = false
+    var clockResponse = WriteResponse.success
+    var replyToClock = true
     private(set) var clocks: [(position: Int, packet: Data)] = []
-    func writeClock(milliseconds: UInt64) throws -> UInt32 {
+    func writeClock(milliseconds: UInt64, register: (UInt32) -> Void) throws {
         guard connected, !failClock else { throw CoreError.conflict }
         let id = UInt32.max - UInt32(clocks.count)
         let packet = try KeeperWriteBoundary.clockPacket(milliseconds: milliseconds, index: id)
         try KeeperWriteBoundary.send(packet, index: id, clockMilliseconds: milliseconds) {
             clocks.append((commands.count, $0))
         }
-        return id
+        register(id)
+        switch clockResponse {
+        case .success: event?(.clockWritten)
+        case .failure: event?(.clockWriteFailed); return
+        case .held: break
+        }
+        if replyToClock { event?(.payload(message(6, scalar(1, UInt64(id))))) }
     }
 
     var failingWrite: KeeperCommand?
@@ -489,7 +497,7 @@ private func notification(_ pages: [Data]) -> Data {
 
 @MainActor
 private func startSync(_ h: Harness, oldest: UInt32, newest: UInt32, free: UInt64? = nil, total: UInt64 = 100_000,
-                       session: UInt32 = 3, file: StaticString = #filePath, line: UInt = #line) {
+                       session: UInt32 = 3, timeOutClock: Bool = false, file: StaticString = #filePath, line: UInt = #line) {
     h.engine.syncNow()
     if h.engine.phase == .choosing {
         h.radio.send(.found(device, "Test Pendant"))
@@ -504,6 +512,10 @@ private func startSync(_ h: Harness, oldest: UInt32, newest: UInt32, free: UInt6
     XCTAssertEqual(h.radio.commands.last, .status, file: file, line: line)
     h.radio.send(.payload(status(oldest: oldest, newest: newest, request: UInt32(h.radio.commands.count), free: free, total: total,
                                  session: session)))
+    if timeOutClock {
+        XCTAssertEqual(h.engine.phase, .checkingStatus, file: file, line: line)
+        h.scheduler.fire()
+    }
     XCTAssertEqual(h.engine.phase, .receiving, file: file, line: line)
     XCTAssertEqual(h.radio.commands.last, .startBatch, file: file, line: line)
 }
@@ -538,15 +550,14 @@ final class SyncEngineTests: XCTestCase, @unchecked Sendable {
         h.engine.launch()
         for turn in 0...3 {
             h.radio.failClock = turn == 3
-            startSync(h, oldest: 1, newest: 3)
+            h.radio.clockResponse = turn == 1 ? .failure : .success
+            h.radio.replyToClock = turn == 0
+            startSync(h, oldest: 1, newest: 3, timeOutClock: turn == 2)
             XCTAssertEqual(h.radio.clocks.map(\.position), Array([1, 5, 9].prefix(turn + 1)))
             if turn == 0 {
                 let expected = try CommandPolicy.setTime(milliseconds: UInt64(h.clock.date.timeIntervalSince1970 * 1000))
                     .encode(messageIndex: .max, requestID: UInt64(UInt32.max))
                 XCTAssertEqual(h.radio.clocks.first?.packet, expected)
-                h.radio.send(.payload(message(6, scalar(1, UInt64(UInt32.max)))))
-            } else if turn == 1 {
-                h.radio.send(.clockWriteFailed)
             }
             deliver(h, [1, 2, 3])
             confirmStop(h)
@@ -555,6 +566,59 @@ final class SyncEngineTests: XCTestCase, @unchecked Sendable {
             XCTAssertEqual(events.filter { $0.detail == "Pendant clock write failed." }.count, [0, 1, 1, 2][turn])
             XCTAssertEqual(events.filter { $0.detail.contains("No Pendant clock reply") }.count, turn >= 2 ? 1 : 0)
         }
+    }
+
+    func testClockWaitCancelsOnEndEvenIfTheReplyAndTimerArriveLater() async throws {
+        let h = try Harness()
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        h.radio.replyToClock = false
+        h.engine.syncNow()
+        h.radio.send(.found(device, "Synthetic"))
+        h.engine.choose(device)
+        h.radio.ready()
+        h.radio.send(.payload(status(oldest: 1, newest: 2, request: h.radio.lastRequest)))
+        XCTAssertEqual(h.radio.clocks.count, 1)
+        let event = h.radio.event
+        let timer = try XCTUnwrap(h.scheduler.live)
+        h.engine.cancel()
+        XCTAssertTrue(timer.cancelled)
+        event?(.payload(message(6, scalar(1, UInt64(UInt32.max)))))
+        timer.action()
+        XCTAssertEqual(h.engine.phase, .idle)
+        XCTAssertEqual(h.radio.commands, [.status])
+        XCTAssertNil(h.engine.journal.active)
+    }
+
+    func testClockSkipsInvalidPhoneTimeAndRecoversMissingWriteCallbackOnFreshLink() async throws {
+        let h = try Harness()
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        h.engine.launch()
+        h.clock.date = Date(timeIntervalSince1970: 1_577_836_799)
+        startSync(h, oldest: 1, newest: 1)
+        XCTAssertTrue(h.radio.clocks.isEmpty)
+        deliver(h, [1])
+        confirmStop(h)
+        h.clock.date = Date(timeIntervalSince1970: 1_796_083_200)
+        h.radio.clockResponse = .held
+        h.engine.syncNow()
+        h.radio.send(.found(device, "Synthetic"))
+        h.radio.ready()
+        h.radio.send(.payload(status(oldest: 1, newest: 2, request: h.radio.lastRequest)))
+        XCTAssertEqual(h.engine.phase, .checkingStatus, "reply alone cannot complete a pending GATT write")
+        XCTAssertEqual(h.radio.commands.last, .status)
+        let stale = h.radio.event
+        h.scheduler.fire()
+        XCTAssertEqual(h.engine.phase, .finding)
+        h.radio.send(.found(device, "Synthetic"))
+        h.radio.ready()
+        h.radio.send(.payload(status(oldest: 1, newest: 2, request: h.radio.lastRequest)))
+        XCTAssertEqual(h.radio.clocks.count, 1)
+        XCTAssertEqual(h.radio.commands.last, .startBatch)
+        stale?(.clockWritten)
+        XCTAssertNil(h.engine.journal.active?.startConfirmed)
+        deliver(h, [1, 2])
+        confirmStop(h)
+        XCTAssertEqual(h.engine.lastOutcome?.received, 2)
     }
 
     func testLiveReadingsDuringConfirmedDownloadOnly() async throws {
@@ -4799,7 +4863,9 @@ final class RealPageReviewTests: XCTestCase, @unchecked Sendable {
         h.engine.wakeAutomatic(.foreground)
         h.radio.send(.found(device, "Synthetic"))
         h.radio.ready()
+        let priorClocks = h.radio.clocks.count
         h.radio.send(.payload(status(oldest: 5, newest: 3, request: UInt32(h.radio.commands.count), free: 99_000)))
+        XCTAssertEqual(h.radio.clocks.count, priorClocks)
         if h.engine.phase == .disconnecting { h.radio.send(.disconnected(nil)) }
         XCTAssertEqual(h.engine.phase, .idle)
         XCTAssertEqual(services.state.lastVerified, prior)
@@ -5799,6 +5865,94 @@ private final class StorageSyncFixture {
 
 @MainActor
 final class StorageSyncIntegrationTests: XCTestCase, @unchecked Sendable {
+    func testRecentVerifiedBacklogGoesStraightToFreeingWithoutClock() async throws {
+        let f = try StorageSyncFixture()
+        let h = f.h
+        defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+        try await f.initialSync()
+        h.engine.setAutoFreeAfterSync(true)
+        h.clock.date -= 86_401 - 60
+        h.radio.onConnection?(device, .returned)
+        f.connect()
+        let count = h.radio.clocks.count
+        f.reply(oldest: 1)
+        XCTAssertTrue(h.engine.isFreeingBacklog)
+        XCTAssertEqual(h.radio.clocks.count, count)
+        h.engine.cancel()
+        try await f.until("backlog exit") { h.engine.phase == .idle }
+    }
+
+    func testClockReplyBeforeStartAndLateReplyBeforeConfirmationAllowSubsequentFreeing() async throws {
+        for late in [false, true] {
+            let f = try StorageSyncFixture()
+            let h = f.h
+            defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+            try await f.initialSync()
+            h.radio.replyToClock = false
+            h.radio.startResponse = .held
+            h.engine.startStorageTrial()
+            f.connect()
+            f.reply(oldest: 1)
+            XCTAssertEqual(h.radio.clocks.count, 2)
+            XCTAssertEqual(h.radio.commands.last, .status)
+            XCTAssertTrue(f.writes.isEmpty)
+            if late {
+                h.scheduler.fire()
+                XCTAssertEqual(h.radio.commands.last, .startBatch)
+            }
+            h.radio.send(.payload(message(6, scalar(1, UInt64(UInt32.max - 1)))))
+            XCTAssertEqual(h.radio.commands.last, .startBatch)
+            h.radio.respondToStart(.success)
+            XCTAssertEqual(h.engine.journal.active?.held, false)
+            f.deliverAndStop(oldest: 1)
+            XCTAssertTrue(f.writes.isEmpty)
+            let pre = try await f.waitForGET(after: h.radio.commands.count)
+            h.radio.send(.statusWritten(pre))
+            f.reply(oldest: 1)
+            try await f.until("trial submission") { f.writes == [32] }
+            XCTAssertEqual(h.radio.clocks.count, 2)
+            h.radio.send(.storageFreeWritten)
+            let post = try await f.waitForGET(after: Int(pre))
+            h.radio.send(.statusWritten(post))
+            h.radio.startResponse = .success
+            f.reply(oldest: 33)
+            try await f.until("trial observation") { h.engine.phase == .receiving }
+            f.deliverAndStop(oldest: 33)
+            try await f.until("qualified") { h.engine.phase == .idle && h.engine.storageTrialPassed }
+            XCTAssertEqual(h.radio.clocks.count, 2)
+        }
+    }
+
+    func testOnlyMatchingStandaloneLateClockReplyBypassesTheEarlyHold() async throws {
+        for mixed in [false, true] {
+            let work = BufferedWork()
+            let f = try StorageSyncFixture(work: work)
+            let h = f.h
+            defer { h.close(); try? FileManager.default.removeItem(at: h.root) }
+            h.radio.replyToClock = false
+            h.radio.startResponse = .held
+            h.engine.syncNow()
+            f.connect()
+            f.reply(oldest: 1)
+            h.scheduler.fire()
+            work.hold = true
+            let other = message(6, scalar(1, 123))
+            let mixedReply = message(6, scalar(1, UInt64(UInt32.max))) + notification([archivePage(150)])
+            h.radio.send(.payload(mixed ? mixedReply : other))
+            h.radio.respondToStart(.success)
+            XCTAssertEqual(h.engine.journal.active?.held, true)
+            h.radio.drop()
+            work.drain()
+            f.connect()
+            XCTAssertEqual(h.radio.commands.last, .stopBatch)
+            h.radio.send(.wrote(.stopBatch))
+            f.reply(oldest: 1)
+            XCTAssertFalse(lockReasons(h).isEmpty)
+            XCTAssertTrue(f.writes.isEmpty)
+            XCTAssertFalse(h.engine.storageTrialPassed)
+        }
+    }
+
     func testManualOptOutWithCoordinatorSkipsReservationEvenOnPreferenceFailure() async throws {
         for failWrite in [false, true] {
             let policy = ThreadRecordingPolicy()
@@ -11309,10 +11463,11 @@ final class DownloadsOnRecoveryTests: XCTestCase, @unchecked Sendable {
             XCTAssertNotEqual(refreshed, request)
             h.radio.send(.payload(status(oldest: 10, newest: 13, request: request)))
             XCTAssertEqual(h.radio.commands, commandsBeforeWait + [.status], "an old reply cannot start the batch")
+            XCTAssertTrue(h.radio.clocks.isEmpty, "the first OFF status expired before archive readiness")
             XCTAssertNil(h.engine.journal.active)
             h.radio.send(.payload(status(oldest: 11, newest: 14, request: refreshed)))
             XCTAssertEqual(h.radio.commands, commandsBeforeWait + [.status, .startBatch])
-            XCTAssertEqual(h.radio.clocks.map(\.position), [commandsBeforeWait.count])
+            XCTAssertEqual(h.radio.clocks.map(\.position), [commandsBeforeWait.count + 1])
             XCTAssertEqual(h.engine.journal.active?.window?.oldest, 11)
         }
     }

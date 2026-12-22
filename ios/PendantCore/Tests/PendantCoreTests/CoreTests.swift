@@ -715,6 +715,11 @@ final class FormatAndSafetyTests: XCTestCase {
             let source = try String(contentsOf: file, encoding: .utf8)
             let trialFile = trial ? file.lastPathComponent : nil
             let keeperFile = keeper ? file.lastPathComponent : nil
+            if let keeperFile {
+                for audited in Self.clockSites[keeperFile] ?? [] {
+                    XCTAssertEqual(source.components(separatedBy: audited).count, 2, "Expected exactly one \(audited) in \(keeperFile)")
+                }
+            }
             if let match = forbiddenSource(in: source, probe: probe, trialFile: trialFile, keeperFile: keeperFile) {
                 XCTFail("\(file.path): \(match)")
             }
@@ -799,9 +804,34 @@ final class FormatAndSafetyTests: XCTestCase {
     // Pendant Keeper keeps the same single sink, bound to its own packet allowlist.
     private static let clockEncoder = "try CommandPolicy.setTime(milliseconds: milliseconds).encode(messageIndex: index, requestID: UInt64(index))"
 
+    private static let clockDeclaration = "func writeClock(milliseconds: UInt64, register: (UInt32) -> Void) throws"
+    private static let clockSites = [
+        "KeeperRuntime.swift": [clockEncoder, clockDeclaration,
+            "static func clockPacket(milliseconds: UInt64, index: UInt32) throws -> Data",
+            "guard try packet == clockPacket(milliseconds: clockMilliseconds, index: index)"],
+        "KeeperBluetooth.swift": [clockDeclaration,
+            "let data = try KeeperWriteBoundary.clockPacket(milliseconds: milliseconds, index: requestID)",
+            "try KeeperWriteBoundary.send(data, index: requestID, clockMilliseconds: milliseconds, peripheral: p, characteristic: tx)",
+            "try KeeperWriteBoundary.send(data, index: requestID, peripheral: p, characteristic: tx)",
+            "try KeeperWriteBoundary.send(token, scope: scope, connection: generation, index: index,"],
+        "SyncEngine.swift": ["private func updateClockOnce(then resume: @escaping () -> Void)",
+            "self.updateClockOnce { [weak self] in",
+            "try radio.writeClock(milliseconds: value) { clockRequest = $0 }"]
+    ]
+
     func testClockAndForbiddenServiceGuards() {
+        for (file, sites) in Self.clockSites {
+            let allowed = sites.joined(separator: "\n")
+            XCTAssertNil(forbiddenSource(in: allowed, probe: false, keeperFile: file))
+            for site in sites {
+                XCTAssertNotNil(forbiddenSource(in: allowed + "\n" + site, probe: false, keeperFile: file), site)
+            }
+        }
         XCTAssertNil(forbiddenSource(in: Self.clockEncoder, probe: false, keeperFile: "KeeperRuntime.swift"))
         for extra in [Self.clockEncoder, "CommandPolicy . setTime", "radio.writeClock(milliseconds: 1)",
+                      "writeClock(milliseconds: 1)", "updateClockOnce()", "KeeperWriteBoundary.send(clockPacket)",
+                      "KeeperWriteBoundary . send(bytes, index: 1, clockMilliseconds: 1)",
+                      "6E400002", "6e400003", "da2e7828",
                       "8D53DC1D-1DB7-4CD3-868B-8A527460AA84", "6e400001-b5a3-f393-e0a9-e50e24dcca9e"] {
             XCTAssertNotNil(forbiddenSource(in: extra, probe: false, keeperFile: "Other.swift"))
             XCTAssertNotNil(forbiddenSource(in: Self.clockEncoder + "\n" + extra, probe: false, keeperFile: "KeeperRuntime.swift"))
@@ -832,7 +862,7 @@ final class FormatAndSafetyTests: XCTestCase {
                          "AcknowledgeProcessedData", "DeleteFlashPage", "URLSession", "FoundationNetworking",
                          "Network.framework", "import Network", "AccessorySetupKit", "http://", "https://"]
         if let term = forbidden.first(where: source.contains) { return term }
-        for service in ["8d53dc1d", "6e400001"] where source.localizedCaseInsensitiveContains(service) {
+        for service in ["8d53dc1d", "da2e7828", "6e400001", "6e400002", "6e400003"] where source.localizedCaseInsensitiveContains(service) {
             return "Forbidden Bluetooth service " + service
         }
 
@@ -870,15 +900,12 @@ final class FormatAndSafetyTests: XCTestCase {
             let extra = #"\bsetTime\b|realtime:\s*true|\back\s*\("#
             let auditedCall = "try CommandPolicy.ack(token, scope: scope, connection: connection, index: index, transmit: transmit)"
             var checked = source
-            if keeperFile == "KeeperRuntime.swift", let only = checked.range(of: Self.clockEncoder) {
-                checked.removeSubrange(only)
+            for site in Self.clockSites[keeperFile] ?? [] {
+                if let only = checked.range(of: site) { checked.removeSubrange(only) }
             }
-            if keeperFile == "SyncEngine.swift",
-               let only = checked.range(of: "clockRequest = try radio.writeClock(milliseconds: value)") {
-                checked.removeSubrange(only)
-            }
-            if checked.range(of: #"\.\s*writeClock\b"#, options: .regularExpression) != nil {
-                return "Clock write outside sync preflight"
+            let clock = #"\b(?:writeClock|clockPacket|updateClockOnce)\b|\bKeeperWriteBoundary\s*\.\s*send\b"#
+            if checked.range(of: clock, options: .regularExpression) != nil {
+                return "Clock write or command outside audited Keeper path"
             }
             if keeperFile == "StorageFreeing.swift", let only = checked.range(of: auditedCall) {
                 checked.removeSubrange(only)

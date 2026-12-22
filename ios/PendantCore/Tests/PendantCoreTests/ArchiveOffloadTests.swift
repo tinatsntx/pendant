@@ -75,6 +75,27 @@ final class ArchiveOffloadTests: XCTestCase {
         }
     }
 
+    func testRestoredLedgerTimesNeverGrantTrustToMissingOrHeldReceipts() throws {
+        var f = try Fixture(self)
+        let received = Date(timeIntervalSince1970: 1_700_000_000)
+        for index: UInt32 in [11, 12] {
+            let stamp: UInt64 = index == 11 ? 1_700_000_000_000 : 1_700_172_800_001
+            let bytes = synthetic(index, timestamp: stamp)
+            let entry = try f.archive.captureEntry(storageBuffer: bytes, scope: f.scope, index: index,
+                                                   day: "2023-11-14", receivedAt: received).entry
+            let pointer = f.root.appendingPathComponent("ledger/index/\(f.scope.directoryName)/\(index).json")
+            try FileManager.default.setAttributes([.modificationDate: f.now], ofItemAtPath: pointer.path)
+            let date = Date(timeIntervalSince1970: Double(stamp) / 1000)
+            XCTAssertEqual(RecordingTime.trusted(date, in: f.root, scope: f.scope, index: index), index == 11)
+            try FileManager.default.removeItem(at: RecordingTime.hold(in: f.root, scope: f.scope, index: index))
+            try f.reopen()
+            _ = try f.archive.captureEntry(storageBuffer: bytes, scope: f.scope, index: index,
+                                           day: "2026-09-01", receivedAt: f.now)
+            XCTAssertNil(RecordingTime.trustedDate(in: f.root, scope: f.scope, index: index))
+            XCTAssertEqual(try f.archive.offload(entry, now: f.now) { true }, .kept)
+        }
+    }
+
     func testInterruptEveryStepAndReconcileAfterReopen() throws {
         for stop in OffloadStep.allCases {
             var f = try Fixture(self)

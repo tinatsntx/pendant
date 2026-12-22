@@ -35,7 +35,7 @@ final class KeeperMedia: ArchiveConsumer {
         index = try RecordingIndex(archive: library.archive, derivedRoot: audio)
         transcriptDirectory = support.appending(path: "Transcript Library", directoryHint: .isDirectory)
         privacyIndex = KeeperPrivacy.shared?.archiveIndex
-            ?? ArchivePageIndex(archiveGeneration: { KeeperArchive.privacyGeneration })
+            ?? ArchivePageIndex(archiveGeneration: { KeeperArchive.privacyGeneration }, requiresTrustedDates: true)
         library.addConsumer(self)
         Self.active = self
     }

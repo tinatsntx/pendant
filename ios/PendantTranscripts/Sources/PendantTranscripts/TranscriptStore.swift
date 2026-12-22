@@ -126,8 +126,9 @@ public actor TranscriptStore {
         // keeping every word it holds.
         // 5: the index holds passages for Ask (phase 3a, `PassageIndex.swift`). The same rebuild adds them
         // from the JSON and keeps the words of an index written by 3 or 4, carried-over words included.
-        // Rebuild legacy daily projections once when the host supplies date evidence.
-        stampContents = Data(((hasCalendarDate == nil ? "5 " : "6 ") + timeZone.identifier).utf8)
+        // 7: rebuild legacy daily projections and passage rows once with
+        // receipt evidence for every page, including after a first-page-only scan.
+        stampContents = Data(((hasCalendarDate == nil ? "5 " : "7 ") + timeZone.identifier).utf8)
         queueStatusFile = directory.appending(path: "auto-transcription.json")
         dayFormat = Self.formatter("yyyy-MM-dd", timeZone: timeZone)
         timeFormat = Self.formatter("HH:mm:ss", timeZone: timeZone)

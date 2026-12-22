@@ -860,6 +860,8 @@ struct StarredPassagesView: View {
             return
         }
         do {
+            await ask.engine.preparePrivacyIndex()
+            guard !Task.isCancelled, list.isCurrent(token) else { return }
             let read = try await ask.stars.list().map(AskStarRow.init)
             // A read the privacy revision moved past is dropped: a later one follows (`task(id:)`).
             guard !Task.isCancelled else { return }

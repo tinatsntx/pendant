@@ -422,7 +422,9 @@ final class SyncEngine {
     private var connection = UUID()
     private var clockAttempt: UUID?
     private var clockRequest: UInt32?
-    private var clockTimer: (any SyncTimer)?
+    private var clockWritten = false
+    private var afterClock: (() -> Void)?
+    private var skipClock = false
     private let radio: any KeeperRadio
     private let store: SyncJournalStore
     private let scheduler: any SyncScheduler
@@ -2730,7 +2732,9 @@ final class SyncEngine {
 
     /// An automatic sync passes the grant its wake was checked against. A second reading could fall below the
     /// reserve and expire the attempt before any search, after its wake was spent.
-    private func begin(_ next: Purpose, grant: BackgroundGrant? = nil, rediscover: Bool = false) {
+    private func begin(_ next: Purpose, grant: BackgroundGrant? = nil, rediscover: Bool = false,
+                       skipClock: Bool = false) {
+        self.skipClock = skipClock
         recoveryFailure = nil
         // No discovery, sync or reconciliation while a stopped record cannot be retired.
         guard retireStoppedRecord() else {
@@ -2834,7 +2838,7 @@ final class SyncEngine {
 
     private func bindNewGeneration() {
         cancelHistoryCheck()
-        finishClockCheck("No Pendant clock reply before reconnect.")
+        cancelClockCheck()
         let generation = UUID()
         connection = generation
         radioClosed = false
@@ -2846,7 +2850,7 @@ final class SyncEngine {
 
     private func find(_ lookup: KeeperLookup) {
         bindNewGeneration()
-        radio.find(lookup, fresh: purpose != .sync)
+        radio.find(lookup, fresh: purpose != .sync || skipClock)
     }
 
     private func connect() {
@@ -2886,12 +2890,18 @@ final class SyncEngine {
 
     private func receive(_ event: KeeperRadioEvent, heldEvidence: EnvelopeEvidence? = nil, receivedAt: Date? = nil) {
         guard phase != .idle else { return }
+        // A timed-out reply may still arrive before START's write response.
+        // Exempt exactly one matching response alone, never mixed traffic.
         if case .payload(let bytes) = event, let request = clockRequest,
+           (try? TrialStorageSnapshot.fieldNumbers(in: bytes)) == [6],
            (try? StorageFreeingStatus.matchesResponse(bytes, requestID: request)) == true {
-            // Observe only. Never consume traffic that the batch or storage checks must examine.
-            finishClockCheck()
+            clockRequest = nil
+            if clockWritten { finishClockCheck() }
+            return
         }
-        if case .disconnected = event { finishClockCheck("No Pendant clock reply before disconnect.") }
+        if afterClock != nil, case .payload = event {
+            unresolvedTraffic("Unexpected traffic while setting the Pendant clock")
+        }
         let releasing = holdRelease != nil && !replayingHeldTraffic
         if releasing, case .disconnected = event {
             holdReleaseFailed("the link closed before the batch was confirmed off", onlyWhileGated: true)
@@ -3057,9 +3067,12 @@ final class SyncEngine {
                 default: break
                 }
             case let .statusWritten(id): reserved?.didWriteStatus(id)
+            case .clockWritten:
+                clockWritten = true
+                if clockRequest == nil { finishClockCheck() }
             case .clockWriteFailed:
-                finishClockCheck()
-                recordBluetoothDiagnostic(detail: "Pendant clock write failed.")
+                clockRequest = nil
+                finishClockCheck("Pendant clock write failed.")
             case .storageFreeWritten: reserved?.didWriteStorageFree()
             case .wrote(.startBatch): confirmStart()
             case let .wrote(command):
@@ -3110,32 +3123,56 @@ final class SyncEngine {
         try radio.write(command)
     }
 
-    // Queue before START. A reply is diagnostic only and never owns a sync
-    // deadline or grants storage access. A repeated preflight is the same link.
-    private func updateClockOnce() {
-        guard purpose == .sync, phase == .checkingStatus, reserved == nil,
-              clockAttempt != connection else { return }
+    // Only a download that passed archive readiness gets a clock write.
+    // The transport callback and the Pendant's reply can arrive in either order.
+    private func updateClockOnce(then resume: @escaping () -> Void) {
+        guard purpose == .sync, phase == .checkingStatus, reserved == nil else { return }
         clockAttempt = connection
-        let milliseconds = (now().timeIntervalSince1970 * 1_000).rounded(.down)
-        do {
-            guard let value = UInt64(exactly: milliseconds) else { throw CoreError.overflow }
-            clockRequest = try radio.writeClock(milliseconds: value)
-            let generation = connection
-            clockTimer = scheduler.after(timing.status) { [weak self] in
-                guard let self, self.connection == generation else { return }
+        let phone = now()
+        guard let value = UInt64(exactly: (phone.timeIntervalSince1970 * 1_000).rounded(.down)),
+              RecordingTime.trusted(value, receivedAt: phone) != nil else {
+            recordBluetoothDiagnostic(detail: "Skipped Pendant clock update: invalid phone time.")
+            resume()
+            return
+        }
+        let generation = connection
+        clockWritten = false
+        afterClock = resume
+        arm(min(2, timing.status)) { [weak self] in
+            guard let self, self.connection == generation, self.afterClock != nil else { return }
+            if self.clockWritten {
                 self.finishClockCheck("No Pendant clock reply.")
+            } else {
+                // CoreBluetooth reports writes in FIFO order, without IDs. A
+                // missing callback cannot safely be skipped on this link: a
+                // late one might confirm START. Retry once on a fresh link.
+                self.cancelClockCheck()
+                self.recordBluetoothDiagnostic(detail: "No Pendant clock write response. Reconnecting.")
+                let retry: () -> Void = { [weak self] in self?.begin(.sync, skipClock: true) }
+                self.disconnect(then: retry, onTimeout: retry)
             }
+        }
+        do {
+            try radio.writeClock(milliseconds: value) { clockRequest = $0 }
         } catch {
-            recordBluetoothDiagnostic(detail: "Pendant clock write failed.")
+            clockRequest = nil
+            finishClockCheck("Pendant clock write failed.")
         }
     }
 
     private func finishClockCheck(_ diagnostic: String? = nil) {
-        guard clockRequest != nil else { return }
-        clockRequest = nil
-        clockTimer?.cancel()
-        clockTimer = nil
+        guard let resume = afterClock else { return }
+        afterClock = nil
+        cancelTimer()
         if let diagnostic { recordBluetoothDiagnostic(detail: diagnostic) }
+        resume()
+    }
+
+    private func cancelClockCheck() {
+        if afterClock != nil { cancelTimer() }
+        afterClock = nil
+        clockRequest = nil
+        clockWritten = false
     }
 
     private func requestPreflightStatus() throws {
@@ -3202,9 +3239,8 @@ final class SyncEngine {
             }
         }
         checkedSnapshot = snapshot
-        updateClockOnce()
         if attempt == .automatic, automation?.recentlyVerified(snapshot, recorder: target, now: now()) == true {
-            if usesBacklogAutoFree, archiveReady, protectedDataAvailable, !maintainingStorage, !exporting, !storagePending,
+            if clockAttempt != connection, usesBacklogAutoFree, archiveReady, protectedDataAvailable, !maintainingStorage, !exporting, !storagePending,
                !snapshot.isEmpty, let state = try? StorageState(snapshot: snapshot),
                let liveScope = try? PageScope(device: target.uuidString, session: state.session, epoch: KeeperArchive.epoch),
                let status = try? StorageFreeingStatus(backlogPayload: data, scope: liveScope, connection: connection, requestID: request),
@@ -3262,21 +3298,32 @@ final class SyncEngine {
             if allowOpenFiles && library.canCapture { return }
             try library.checkReady()
         }) { [weak self] result in
-            guard let self, self.phase == .checkingStatus, self.connection == generation else { return }
-            do {
-                try result.get()
-                guard self.canStartArchive else { throw KeeperArchiveError.notIndexed }
-                // If local work outlasted the status window, recheck before starting from older storage bounds.
-                let age = self.now().timeIntervalSince(receivedAt)
-                guard age >= 0, age < self.timing.status else {
-                    try self.requestPreflightStatus()
-                    return
-                }
-                try self.startBatch(state: state, target: target)
-            } catch {
-                if !self.protectedDataAvailable { self.waitForUnlock = true }
-                self.fail("Could not start the sync (\(error)).")
+            self?.prepareDownload(result, state: state, target: target, receivedAt: receivedAt, generation: generation)
+        }
+    }
+
+    private func prepareDownload(_ readiness: Result<Void, Error>, state: StorageState, target: UUID,
+                                 receivedAt: Date, generation: UUID) {
+        guard phase == .checkingStatus, connection == generation else { return }
+        do {
+            try readiness.get()
+            guard canStartArchive else { throw KeeperArchiveError.notIndexed }
+            // Neither the archive wait nor the clock wait can extend the OFF status window.
+            let age = now().timeIntervalSince(receivedAt)
+            guard age >= 0, age < timing.status else {
+                try requestPreflightStatus()
+                return
             }
+            if !skipClock, clockAttempt != connection {
+                self.updateClockOnce { [weak self] in
+                    self?.prepareDownload(readiness, state: state, target: target, receivedAt: receivedAt, generation: generation)
+                }
+                return
+            }
+            try startBatch(state: state, target: target)
+        } catch {
+            if !protectedDataAvailable { waitForUnlock = true }
+            fail("Could not start the sync (\(error)).")
         }
     }
 
@@ -4063,6 +4110,7 @@ final class SyncEngine {
     }
 
     private func end(_ text: String, retryAfterDisconnect: Bool = false, retryBacklogAfterDisconnect: Bool = false) {
+        cancelClockCheck()
         retryAfterStall = false
         if let current = progress { setProgress(current, forceDisplay: true) }
         // Before anything else, even a repeated end: an open or link-dropped message is reported, never lost.

@@ -275,7 +275,7 @@ struct RecentConversations: View {
                 if let date = lastTranscribedRecordingStart, automation.media?.includesCalendarStart(date) == true {
                     Text("Recorded \(date.formatted(date: .abbreviated, time: .shortened))")
                         .font(.footnote).foregroundStyle(.secondary)
-                } else {
+                } else if automation.media?.hasIndexed == true {
                     Text(lastTranscribedRecordingStart == nil ? "The recording may be older." : Recording.unknownDateLabel).font(.footnote).foregroundStyle(.secondary)
                 }
             }

@@ -52,7 +52,7 @@ extension KeeperWriteBoundary {
 }
 
 enum KeeperRadioEvent {
-    case clockWriteFailed
+    case clockWritten, clockWriteFailed
     /// `linked` is the physical connection. `ready` follows once service discovery and notifications succeed.
     case found(UUID, String), linked, ready, payload(Data), invalidPayload(Data, String), wrote(KeeperCommand), statusWritten(UInt32), storageFreeWritten, disconnected(String?, detail: String? = nil), failed(String)
     /// One raw GATT notification of this many bytes. Sent for every notification before the reassembler sees it, and
@@ -178,7 +178,7 @@ protocol KeeperRadio: AnyObject {
     func find(_ lookup: KeeperLookup, fresh: Bool)
     func connect(_ id: UUID)
     func beginGeneration(_ generation: UUID)
-    func writeClock(milliseconds: UInt64) throws -> UInt32
+    func writeClock(milliseconds: UInt64, register: (UInt32) -> Void) throws
     func write(_ command: KeeperCommand) throws -> UInt32
     func writeStorageFree(_ token: AckBoundary.Token) throws
     /// Drops every incomplete multipart message on this connection, so no fragment received before now can complete

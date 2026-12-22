@@ -494,6 +494,16 @@ public struct TranscriptSource: Sendable, Equatable {
         }
     }
 
+    /// A legacy revision may locate the audio for a local day projection.
+    /// It cannot establish export coverage. An ID alone gives no last page.
+    public static func hasCalendarDate(recordingID: String, revision: String?,
+                                       trusted: (RecordingRange, UInt32) -> Bool) -> Bool {
+        guard let source = checked(recordingID: recordingID, audio: nil, revision: revision, span: nil, version: nil),
+              source.endKnown, !source.untrusted else { return false }
+        let range = source.range
+        return (range.firstPage...range.lastPage).allSatisfy { trusted(range, $0) }
+    }
+
     /// What a saved transcript's provenance says, checked against its ID: `audio` is its saved archive
     /// audio, `revision` its source revision (`first:last:pageCount`, as Keeper writes it). Saved audio
     /// must name the ID's device, session, epoch and start position, give an end packet above zero when

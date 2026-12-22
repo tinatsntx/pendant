@@ -53,6 +53,14 @@ final class AskSourceGuardTests: XCTestCase {
         }
     }
 
+    func testAskAndStarredRefreshThePrivacyIndexBeforeReading() throws {
+        XCTAssertTrue(try code("KeeperAsk.swift").contains("engine.refreshPrivacyIndex = { await KeeperAutomation.todayPrivacyRefresh.run() }"))
+        let views = try code("AskViews.swift")
+        let refresh = try XCTUnwrap(views.range(of: "await ask.engine.preparePrivacyIndex()"))
+        let read = try XCTUnwrap(views.range(of: "try await ask.stars.list()"))
+        XCTAssertLessThan(refresh.lowerBound, read.lowerBound)
+    }
+
     func testAskHasNoCopyOrShare() throws {
         let ask = try code("KeeperAsk.swift")
         for forbidden in ["UIPasteboard", "ShareLink", "UIActivityViewController", "HandoffComposer", "composer",

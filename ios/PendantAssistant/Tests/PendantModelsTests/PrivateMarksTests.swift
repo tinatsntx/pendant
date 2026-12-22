@@ -1063,3 +1063,12 @@ private func oneScanWorld(_ items: [String: DateInterval]) -> (FixedTranscriptSo
           "routes": {} }
         """
 }
+
+@Test func localCalendarRequiresEveryKnownPageOfTheLegacyRevision() {
+    let id = "dev:1:e1:1:0"
+    for revision: String? in [nil, "1:2:1", "1:0:0", "2:2:1"] {
+        #expect(!TranscriptSource.hasCalendarDate(recordingID: id, revision: revision) { _, _ in true })
+    }
+    #expect(TranscriptSource.hasCalendarDate(recordingID: id, revision: "1:1:1") { _, index in index == 1 })
+    #expect(!TranscriptSource.hasCalendarDate(recordingID: id, revision: "1:2:2") { _, index in index == 1 })
+}

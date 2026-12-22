@@ -1,4 +1,5 @@
 import Foundation
+import PendantModels
 @testable import PendantTranscripts
 import Testing
 
@@ -75,6 +76,34 @@ func temporaryDirectory() throws -> URL {
     let day = try await store.daySnapshot("2023-11-14")
     #expect(day.day.passages.map(\.recordingID) == ["known"])
     #expect(try await store.transcript(for: "withheld") != nil)
+}
+
+@Test func aFutureSecondPageKeepsLegacyWordsOutOfDailyProjections() async throws {
+    let directory = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let start = Date(timeIntervalSince1970: 1_700_000_000)
+    let id = "dev:1:e1:1:0"
+    let export = directory.appending(path: "transcripts/2023-11-14.md")
+    do {
+        let legacy = try TranscriptStore(directory: directory, timeZone: .gmt)
+        try await legacy.save(words(id, "Synthetic phrase", at: start),
+                              sourceRevision: RecordingRevision(start: start, duration: 3, revision: "1:2:2"))
+        #expect(try await legacy.daysNeedingSummary() == ["2023-11-14"])
+        #expect(FileManager.default.fileExists(atPath: export.path))
+        #expect(try await legacy.passages(ofRecording: id, ordinals: 0...1).passages.count == 1)
+    }
+    let store = try TranscriptStore(directory: directory, timeZone: .gmt, hasCalendarDate: { transcript in
+        TranscriptSource.hasCalendarDate(recordingID: transcript.recordingID,
+                                         revision: transcript.sourceRevision?.revision) { _, index in
+            let date = index == 1 ? start : start.addingTimeInterval(48 * 3600 + 1)
+            return date <= start.addingTimeInterval(48 * 3600)
+        }
+    })
+    #expect(try await store.daysNeedingSummary().isEmpty)
+    #expect(try await store.daySnapshot("2023-11-14").day.passages.isEmpty)
+    #expect(!FileManager.default.fileExists(atPath: export.path))
+    #expect(try await store.passages(ofRecording: id, ordinals: 0...1).passages.isEmpty)
+    #expect(try await store.transcript(for: id) != nil)
 }
 
 @Test func jsonMarkdownAndFTSPhraseSearch() async throws {

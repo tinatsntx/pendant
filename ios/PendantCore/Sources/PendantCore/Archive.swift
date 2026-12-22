@@ -704,11 +704,12 @@ public final class Archive {
                 let entry = LedgerEntry(scope: scope, index: index, rawPath: path, sha256: hash,
                                         classification: classification, verified: true, backupVerified: backupVerified,
                                         ackable: classification == .audio)
-                // Missing and pre-2020 times are intrinsically invalid. A future
-                // time needs a durable veto before this entry becomes visible.
-                if let stamp = FlashPage.trialPage(storageBuffer: storageBuffer).timestampMilliseconds,
-                   stamp >= 1_577_836_800_000, RecordingTime.trusted(stamp, receivedAt: receivedAt) == nil {
-                    try local.writeOnce(Data([1]), to: RecordingTime.hold(in: root, scope: scope, index: index))
+                // Persist the first receipt decision before publishing the entry.
+                // A replay, even after a restore, never grants new trust.
+                let stamp = FlashPage.trialPage(storageBuffer: storageBuffer).timestampMilliseconds
+                let receipt = RecordingTime.hold(in: root, scope: scope, index: index)
+                if try !LocalFiles.exists(receipt) {
+                    try local.writeOnce(RecordingTime.receipt(stamp, receivedAt: receivedAt), to: receipt)
                 }
                 try ledger.append(entry)
                 committed = entry

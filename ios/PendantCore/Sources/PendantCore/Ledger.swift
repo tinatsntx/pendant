@@ -54,16 +54,27 @@ public enum RecordingTime {
         root.appendingPathComponent("clock-holds/\(scope.directoryName)/\(index)")
     }
 
-    /// The immutable per-page lookup is written on first commit and stays
-    /// local even after offload or a replay. Its modification time is the
-    /// closest phone-side receipt evidence for archives made by older builds.
-    /// A hold also covers a delayed commit crossing the 48-hour boundary.
-    public static func trusted(_ date: Date, in root: URL, scope: PageScope, index: UInt32) -> Bool {
+    // Ledger mtimes may move on restore. Only a positive decision made on
+    // first receipt can establish trust. Old vetoes, absent files (including
+    // older archives), and unreadable receipts all leave the page Private.
+    static func receipt(_ stamp: UInt64?, receivedAt: Date) -> Data {
+        guard let stamp, trusted(stamp, receivedAt: receivedAt) != nil else { return Data([1]) }
+        return Data("trusted \(stamp)".utf8)
+    }
+
+    public static func trustedDate(in root: URL, scope: PageScope, index: UInt32) -> Date? {
+        let file = hold(in: root, scope: scope, index: index)
         let pointer = root.appendingPathComponent("ledger/index/\(scope.directoryName)/\(index).json")
-        guard (try? LocalFiles.exists(hold(in: root, scope: scope, index: index))) == false,
-              let metadata = try? FileManager.default.attributesOfItem(atPath: pointer.path),
-              let committed = metadata[.modificationDate] as? Date else { return false }
-        return trusted(date, receivedAt: committed)
+        guard (try? LocalFiles.exists(pointer)) == true,
+              (try? LocalFiles.checkPath(file)) != nil,
+              let bytes = try? Data(contentsOf: file),
+              let stamp = UInt64(String(decoding: bytes.dropFirst("trusted ".utf8.count), as: UTF8.self)),
+              stamp >= 1_577_836_800_000, bytes == Data("trusted \(stamp)".utf8) else { return nil }
+        return Date(timeIntervalSince1970: Double(stamp) / 1_000)
+    }
+
+    public static func trusted(_ date: Date, in root: URL, scope: PageScope, index: UInt32) -> Bool {
+        trustedDate(in: root, scope: scope, index: index) == date
     }
 }
 

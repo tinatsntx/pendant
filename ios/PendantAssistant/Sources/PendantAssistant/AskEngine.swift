@@ -197,6 +197,14 @@ enum AskPromptText {
 /// Ask on this iPhone (design §2.3): a pure core with its store, retrieval and model passed in.
 public struct AskEngine: Sendable {
     public var retriever: PassageRetriever
+    public var refreshPrivacyIndex: (@Sendable () async -> Void)?
+
+    /// An index can go stale between turns, even within the same chat.
+    /// Retrieval and stars still check the current marks after a failed refresh.
+    public func preparePrivacyIndex() async {
+        if let refreshPrivacyIndex, await marks.unavailable() != nil { await refreshPrivacyIndex() }
+    }
+
     public var model: any AskModelSource
     public var history: any AskHistoryStore
     /// Phrase search over the whole library, for words the passage index has no passage for.
@@ -374,6 +382,8 @@ public struct AskEngine: Sendable {
         request.commitmentsOnly = commitments
         let result: RetrievalResult
         do {
+            await preparePrivacyIndex()
+            if control.isStopped { return reply(.model, "", state: .stopped) }
             result = try await retriever.retrieve(request)
         } catch {
             return reply(.model, "", state: .failed(AskWording.searchFailed(error)))
