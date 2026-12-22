@@ -177,6 +177,60 @@ final class ArchiveOffloadTests: XCTestCase {
         XCTAssertTrue(published.isEmpty, "no clock writes on the second launch")
     }
 
+    func testLockDuringBackfillPausesWithoutVetoingUnreadPagesAndResumesOnUnlock() throws {
+        final class ProtectedFiles: DurableFiles {
+            let base = LocalFiles(protection: .completeUnlessOpen)
+            var denied: Error?
+            func read(_ url: URL) throws -> Data {
+                if url.pathExtension == "page", let denied { throw denied }
+                return try base.read(url)
+            }
+            func writeOnce(_ bytes: Data, to url: URL) throws { try base.writeOnce(bytes, to: url) }
+            func append(_ bytes: Data, through handle: FileHandle, at url: URL) throws {
+                try base.append(bytes, through: handle, at: url)
+            }
+        }
+
+        // The kernel can deny a read before the lock notification reaches Keeper.
+        for denial: Error? in [POSIXError(.EPERM), CocoaError(.fileReadNoPermission), nil] {
+            let f = try Fixture(self)
+            for index: UInt32 in 2...9 {
+                try f.archive.capture(storageBuffer: synthetic(index), scope: f.scope, index: index, day: "2025-06-15")
+            }
+            let damaged = try XCTUnwrap(f.archive.committedEntry(scope: f.scope, index: 9))
+            f.archive.close()
+            try Data([0]).write(to: f.root.appendingPathComponent(damaged.rawPath))
+            try FileManager.default.removeItem(at: f.root.appendingPathComponent("clock-holds"))
+            let receipts = try (1...9).map { try RecordingTime.hold(in: f.root, scope: f.scope, index: UInt32($0)) }
+            let files = ProtectedFiles()
+            weak var opening: Archive?
+            let local = LocalFiles(protection: .completeUnlessOpen, beforePublish: { url in
+                guard url == receipts[2] else { return }
+                if let denial { files.denied = denial }
+                else { opening?.markProtectedDataUnavailable() }
+            })
+            let archive = try Archive(root: f.root, backupRoot: nil, local: local, files: files,
+                                      protectedDataAvailable: false)
+            defer { archive.close() }
+            opening = archive
+            try archive.setProtectedDataAvailable(true)
+            XCTAssertEqual(archive.state, .paused)
+            XCTAssertFalse(try RecordingTime.backfillComplete(in: f.root))
+            for url in receipts.prefix(3) { XCTAssertTrue(try LocalFiles.exists(url)) }
+            for url in receipts.dropFirst(3) { XCTAssertFalse(try LocalFiles.exists(url)) }
+
+            files.denied = nil
+            try archive.setProtectedDataAvailable(true)
+            XCTAssertEqual(archive.state, .ready)
+            XCTAssertTrue(try RecordingTime.backfillComplete(in: f.root))
+            for index: UInt32 in 1...8 {
+                XCTAssertEqual(RecordingTime.trustedDate(in: f.root, scope: f.scope, index: index),
+                               Date(timeIntervalSince1970: 1_750_000_000))
+            }
+            XCTAssertEqual(try Data(contentsOf: receipts[8]), Data([1]))
+        }
+    }
+
     func testDamagedLegacyPagesCannotBlockHealthyDatesOrTranscriptReadiness() throws {
         var f = try Fixture(self)
         let files = FileManager.default
@@ -245,6 +299,9 @@ final class ArchiveOffloadTests: XCTestCase {
 
     func testClockAndLookupPathsRejectDecodedTraversalAndSymlinks() throws {
         let f = try Fixture(self)
+        for name in ["", ".", "..", "1/2", "../1", "1/../2", "/1", "1\u{0}"] {
+            XCTAssertThrowsError(try PageScope.checkedFile(in: f.root, scopeDirectory: f.scope.directoryName, name: name))
+        }
         let crafted = Data(#"{"device":"test","session":7,"epoch":"../outside"}"#.utf8)
         let invalid = try JSONDecoder().decode(PageScope.self, from: crafted)
         XCTAssertThrowsError(try RecordingTime.hold(in: f.root, scope: invalid, index: 1))

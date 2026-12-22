@@ -22,25 +22,35 @@ public struct PageScope: Codable, Hashable, Sendable {
     var directoryName: String { "d\(device.utf8.count)-\(device)-s\(session)-e\(epoch)" }
 
     static func isDirectoryName(_ name: String) -> Bool {
+        scope(fromDirectoryName: name) != nil
+    }
+
+    private static func scope(fromDirectoryName name: String) -> PageScope? {
         let parts = name.split(separator: "-", maxSplits: 1)
         guard parts.count == 2, parts[0].first == "d",
-              let deviceLength = Int(parts[0].dropFirst()), (1...80).contains(deviceLength) else { return false }
+              let deviceLength = Int(parts[0].dropFirst()), (1...80).contains(deviceLength) else { return nil }
         let device = parts[1].prefix(deviceLength)
         let suffix = parts[1].dropFirst(deviceLength)
-        guard suffix.hasPrefix("-s") else { return false }
+        guard suffix.hasPrefix("-s") else { return nil }
         let sessionAndEpoch = suffix.dropFirst(2)
         guard let separator = sessionAndEpoch.range(of: "-e"),
               let session = UInt32(sessionAndEpoch[..<separator.lowerBound]),
               let scope = try? PageScope(device: String(device), session: session,
-                                        epoch: String(sessionAndEpoch[separator.upperBound...])) else { return false }
-        return scope.directoryName == name
+                                         epoch: String(sessionAndEpoch[separator.upperBound...])),
+              scope.directoryName == name else { return nil }
+        return scope
     }
 
     /// Decoding a PageScope does not call its validating initializer.
     static func checkedFile(in directory: URL, scopeDirectory: String, name: String) throws -> URL {
-        guard isDirectoryName(scopeDirectory) else { throw CoreError.unsafePath }
-        let url = directory.appendingPathComponent(scopeDirectory).appendingPathComponent(name).standardizedFileURL
-        guard url.path.hasPrefix(directory.standardizedFileURL.path + "/") else { throw CoreError.unsafePath }
+        guard let scope = scope(fromDirectoryName: scopeDirectory),
+              !name.isEmpty, name != ".", name != "..", !name.utf8.contains(0),
+              !name.utf8.contains(UInt8(ascii: "/")) else { throw CoreError.unsafePath }
+        let parent = directory.appendingPathComponent(scope.directoryName, isDirectory: true).standardizedFileURL
+        let url = parent.appendingPathComponent(name, isDirectory: false).standardizedFileURL
+        guard parent.deletingLastPathComponent().standardizedFileURL.path == directory.standardizedFileURL.path,
+              url.deletingLastPathComponent().standardizedFileURL.path == parent.path,
+              url.lastPathComponent == name else { throw CoreError.unsafePath }
         try LocalFiles.checkPath(url)
         return url
     }
@@ -189,9 +199,16 @@ final class Ledger {
     /// Only the one-time backfill may use this, since a restore can advance it.
     func legacyReceiptTime(_ entry: LedgerEntry) throws -> Date? {
         let pointer = try lookup(entry.scope.directoryName, entry.index)
-        guard let metadata = try? FileManager.default.attributesOfItem(atPath: pointer.path),
-              metadata[.type] as? FileAttributeType == .typeRegular else { return nil }
-        return metadata[.modificationDate] as? Date
+        do {
+            let metadata = try FileManager.default.attributesOfItem(atPath: pointer.path)
+            guard metadata[.type] as? FileAttributeType == .typeRegular else { return nil }
+            return metadata[.modificationDate] as? Date
+        } catch let error as NSError where error.domain == NSPOSIXErrorDomain && error.code == Int(ENOENT) {
+            return nil
+        } catch let error as NSError where error.domain == NSCocoaErrorDomain &&
+            [NSFileReadNoSuchFileError, NSFileNoSuchFileError].contains(error.code) {
+            return nil
+        }
     }
 
     func hasLookup(_ scope: PageScope, _ index: UInt32) throws -> Bool {

@@ -160,7 +160,13 @@ final class LocalFiles: DurableFiles {
     /// inode's data to the device before publishing, but defer the device cache
     /// flush and directory syncs to finishBackfill. Never use for live capture.
     func publishBackfill(_ bytes: Data, to url: URL, replacingTorn: Bool) throws {
-        let temporary = url.deletingLastPathComponent().appendingPathComponent(".pending-" + UUID().uuidString)
+        try Self.checkPath(url)
+        let parent = url.deletingLastPathComponent().standardizedFileURL
+        let temporary = parent.appendingPathComponent(".pending-" + UUID().uuidString)
+        guard temporary.deletingLastPathComponent().standardizedFileURL.path == parent.path else {
+            throw CoreError.unsafePath
+        }
+        try Self.checkPath(temporary)
         let handle = try create(temporary)
         defer { try? handle.close() }
         try handle.write(contentsOf: bytes)

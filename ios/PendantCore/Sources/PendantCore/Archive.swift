@@ -400,6 +400,11 @@ public final class Archive {
         var scopes = Set<URL>()
         var lastReceipt: URL?
         try recovered.forEachEntry { entry in
+            // Class B can still create a veto while locked, but cannot read
+            // the closed page needed to make that decision. Resume on unlock.
+            if protection == .completeUnlessOpen && (!dataAvailable || !isProtectedDataAvailable) {
+                throw POSIXError(.EPERM)
+            }
             let receipt = try RecordingTime.hold(in: root, scope: entry.scope, index: entry.index)
             let directory = receipt.deletingLastPathComponent()
             if scopes.insert(directory).inserted {
@@ -442,6 +447,8 @@ public final class Archive {
             }
         } catch CoreError.unsafePath {
             throw CoreError.unsafePath
+        } catch where Self.isAccessError(error as NSError) {
+            throw error
         } catch {
             // readVerified also reports a page hash mismatch as corruptLedger.
             return nil
