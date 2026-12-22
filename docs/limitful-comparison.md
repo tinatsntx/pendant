@@ -12,7 +12,7 @@
 - **Where Keeper is ahead.** Freeing Pendant storage safely, protocol strictness, crash safety, privacy enforcement, quote-checked citations, to-do quality, cost controls and background sync. Limitful can free Pendant pages it never received and never checks the result. Don't move toward its model.
 - **A correction to our own records.** Keeper already ships real-Pendant backlog freeing (commit bdcef50, 10 Dec). It works in chunks and reads the Pendant's status after every free. `docs/keeper-real-page-sync.md` still says freeing is "blocked".
 - **Most worth taking:**
-  1. A USB route to move the Pendant to a new phone without erasing it (hardware test first).
+  1. A USB route to move the Pendant to a new phone without erasing it (on hold, see decision 1).
   2. A persistent wake diary, so we can finally measure background sync.
   3. Clear "the Pendant forgot this iPhone" guidance.
   4. Ask that can see the to-do list.
@@ -37,7 +37,7 @@
 | 12 | **Speaker labels survive re-transcription** (added in review): when a transcript is replaced, carry labels over by time overlap, or tell the owner they were dropped | Labels are keyed by a hash of the words, so the Phase 1 language override will silently lose them | S–M | `SpeakerLabels.swift` | No |
 | 13 | **SECURITY.md, issue form, build-numbered CHANGELOG, ROADMAP with "dropped, with reasons"**. The issue form asks for build, commit and firmware, and warns against pasting transcripts, keys or local paths | A public repo with none of these | S | repo root, `.github/ISSUE_TEMPLATE/` | No |
 | 14 | **Run the root Python tests in CI** | The api_export "never calls DELETE" guard isn't run by CI. Note that `tests/test_ack_trial_policy.py` is pytest-style, so `unittest discover` would skip it silently. Convert it to unittest rather than adding pytest | S | `.github/workflows/` | No (yes if adding pytest) |
-| 15 | **Web Serial Pendant console** (Chrome or Edge on a computer): read-only commands only (`dev ver`, `battery info`, `storage status`). `ble unpair` comes later, behind a typed confirmation and a before-and-after page count | Fills in the firmware version (parity row 53), helps settle the 77% vs 100% battery question, and makes the unpair route easy | M | `site/` (companion page, not the app) | Yes (for the unpair button) |
+| 15 | **Web Serial Pendant console** (Chrome or Edge on a computer): read-only commands only (`dev ver`, `battery info`, `storage status`). Unpairing is on hold (decision 1) | Fills in the firmware version (parity row 53) and helps settle the 77% vs 100% battery question | M | `site/` (companion page, not the app) | No |
 
 Worth doing later (all lower value):
 - Name a speaker once per imported conversation, after checking what the API's `speakerName` really contains.
@@ -142,7 +142,7 @@ The options considered:
 
 ## 7. Owner decisions
 
-1. **Run the USB `ble unpair` test on your Pendant** (full sync first, page counts compared)? *Recommended: yes, soon.*
+1. **On hold: no unpairing until Keeper has a reviewed, tested procedure for moving to a new iPhone.**
 2. **Clock test, then setTime?** Run the flat-battery clock test. If dates come back wrong, allow Keeper to send setTime once per connect (it deletes nothing), after Claude's Bluetooth review. *Recommended: test first. Add the defensive "pre-2020 = Private" rule now either way.*
 3. **Backlog freeing and the 24-hour backup wait.** Should backlog freeing also wait for the 24-hour backup, as your policy says, or is a phone copy enough for this path? *Recommended: add the 24-hour wait.*
 4. **Host:** GitHub Pages from the repo, with chatgpt.site redirecting to it and no grok.me? *Recommended: yes.*
@@ -150,7 +150,7 @@ The options considered:
 6. **Do you have an official Limitless export zip, or only api_export.py output?** *Recommended: check before any reader is built.*
 7. **Change the Phase 5 Speaker ID exit criterion** to "beats always-guess-the-main-speaker on real recordings you labelled"? *Recommended: yes. Keep Phase 5 deferred.*
 8. **Add a "Pause" button that marks time as Private** (nothing is deleted)? *Recommended: yes.*
-9. **Web Serial console:** *Recommended: read-only first. Add the unpair button only after decision 1's test passes.*
+9. **Web Serial console:** *Recommended: read-only first. No unpair button while decision 1 is on hold.*
 10. **Use your iPhone calendar (EventKit, opt-in, on-device) to spell names and recognise meetings?** It's a new permission. *Recommended: not now. Revisit after 6e.*
 11. **Let SpeakerBook names bias speech recognition?** *Recommended: no for now. Use only the 6e word dictionary.*
 12. **Demo dataset, plus a public web demo built from it?** *Recommended: yes.*

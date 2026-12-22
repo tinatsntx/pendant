@@ -51,7 +51,7 @@ A change in progress will have Keeper set the clock when it connects. Recordings
 
 **Keeper doesn't support moving the Pendant to a new iPhone yet. Keep using the same iPhone.**
 
-The [Limitful](https://github.com/andreibondarev/limitful/blob/56c4617/docs/pendant.md) project reports that typing `ble unpair` in the Pendant's USB console, on firmware 1.1.20, makes it forget paired phones while keeping its stored recordings. Keeper hasn't tested this, and nobody has verified that Keeper on a new iPhone can recover the recordings still on the Pendant. We will add a checked procedure here after testing it.
+The [Limitful](https://github.com/andreibondarev/limitful/blob/56c4617/docs/pendant.md) project reports a USB route that keeps the recordings, on firmware 1.1.20. Keeper hasn't tested it, and nobody has verified that Keeper on a new iPhone can recover the recordings still on the Pendant. We will add a checked procedure here after testing it.
 
 **Never use the erase or factory-reset commands.** They delete recordings.
 
