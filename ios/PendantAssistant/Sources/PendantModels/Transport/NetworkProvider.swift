@@ -138,6 +138,8 @@ public struct NetworkModelProvider: ModelProvider {
         if spec.usesLocalContextBudget {
             let context = model?.capabilities.contextTokens ?? ProviderSpec.defaultLocalContext
             guard let fitted = Self.fit(original, context: context) else {
+                log.background = original.background || !upFront.foreground
+                log.passageCount = 0
                 await transport.record(log, outcome: .failed(.contextTooLong, httpStatus: nil))
                 throw ModelError.contextTooLong
             }
@@ -257,8 +259,8 @@ public struct NetworkModelProvider: ModelProvider {
     }
 
     /// Reserve space for output and the full system message. If necessary, drop history
-    /// first and then shorten the current user text from the front to keep the final question.
-    /// Requests with tool messages are sent whole or refused so their structure stays valid.
+    /// first. Only requests with owner text and no passages can have their final message
+    /// shortened. Requests with tool messages are sent whole or refused.
     private static func fit(_ original: ModelRequest, context: Int) -> ModelRequest? {
         guard context > 0 else { return nil }
         let inputBudget = context - max(1, original.maxOutputTokens)
@@ -276,6 +278,7 @@ public struct NetworkModelProvider: ModelProvider {
         request.messages = [last]
         if UsageLedger.inputTokenCeiling(request) <= inputBudget { return request }
 
+        guard original.passageCount == 0, original.sources == .ownerTextOnly else { return nil }
         request.messages = [.user("")]
         let fixedInput = UsageLedger.inputTokenCeiling(request)
         guard inputBudget > fixedInput else { return nil }
