@@ -8,15 +8,16 @@
 //   _runs/*.json                         a summary of each run
 //
 // Every name, time and word in the folder is untrusted. A page or recording is used only when its bytes match
-// their fingerprint. The one exception is a page of an unfinished day, which has no fingerprint to match: it is
-// used, and labelled as not checked.
+// their fingerprint. The one exception is a page of a day with no completion record, which has no fingerprint to
+// match: it is used, and labelled as not checked.
 "use strict";
 
 const KeeperExport = (() => {
   const MB = 1024 * 1024;
   const LIMITS = { record: MB, ledger: 8 * MB, page: 16 * MB, audio: 512 * MB };
-  const MAX_WINDOW = 2 * 60 * 60 * 1000;
-  const MAX_TALK = 48 * 60 * 60 * 1000;
+  const HOUR = 60 * 60 * 1000;
+  const MAX_WINDOW = 2 * HOUR;
+  const MAX_TALK = 48 * HOUR;
   const HEX = /^[0-9a-f]{64}$/;
   const PAGE = /^page-(\d{4,6})\.json$/;
   const AUDIO = /^\d{4}-\d{4}(\.recheck-\d{1,20})?\.ogg$/;
@@ -28,6 +29,8 @@ const KeeperExport = (() => {
 
   const pageName = (number) => `page-${String(number).padStart(4, "0")}.json`;
   const isObject = (value) => typeof value === "object" && value !== null && !Array.isArray(value);
+  // A pattern alone would turn an array or object into a string first, and accept or choke on it.
+  const matches = (pattern, value) => typeof value === "string" && pattern.test(value);
   const text = (value) => (typeof value === "string" ? value.trim() : "");
 
   function isDay(name) {
@@ -38,7 +41,7 @@ const KeeperExport = (() => {
 
   // A time without an offset is refused, because its instant is unknown.
   function instant(value) {
-    if (typeof value !== "string" || !TIME.test(value)) return null;
+    if (!matches(TIME, value)) return null;
     const time = Date.parse(value.replace(/([+-]\d{2})(\d{2})$/, "$1:$2"));
     return Number.isNaN(time) ? null : time;
   }
@@ -66,7 +69,8 @@ const KeeperExport = (() => {
 
   // ---- Lifelogs
 
-  // An export has no way to mark something Private. These flags are honoured in case one ever does.
+  // api_export.py adds no Private marks of its own, and saves the API's responses as received. These flags are
+  // honoured in case a response ever has one.
   const saysPrivate = (item) => ["private", "isPrivate", "withheld"].some((key) => item[key] !== undefined
     && item[key] !== null && item[key] !== false);
 
@@ -79,7 +83,7 @@ const KeeperExport = (() => {
       if (!isObject(node)) continue;
       if (saysPrivate(node)) return null;
       const words = text(node.content);
-      const heading = /^heading[1-3]$/.test(node.type);
+      const heading = matches(/^heading[1-3]$/, node.type);
       if (words && !(heading && !lines.length && words === title)) {
         lines.push({ heading, text: words, speaker: text(node.speakerName).slice(0, 256),
           start: instant(node.startTime), end: instant(node.endTime) });
@@ -100,6 +104,20 @@ const KeeperExport = (() => {
   const touches = (talk, stretches) => overlaps(talk.start, Math.max(talk.end, talk.start + 1), stretches)
     || talk.lines.some((line) => line.start !== null
       && overlaps(line.start, Math.max(line.end ?? 0, line.start + 1), stretches));
+
+  // All the time a day could cover. With no time zone to go by, that is the day anywhere on Earth.
+  function wholeDay(day, zone) {
+    if (zone) return { start: midnight(day, zone), end: midnight(nextDay(day), zone) };
+    const start = Date.parse(`${day}T00:00:00Z`);
+    return { start: start - 14 * HOUR, end: start + 36 * HOUR };
+  }
+
+  // Whether a recording's window is one the exporter could have asked for on that day, in some time zone.
+  function isWindow(start, end, day) {
+    const { start: first, end: last } = wholeDay(day, null);
+    return Number.isSafeInteger(start) && Number.isSafeInteger(end) && end > start && end - start <= MAX_WINDOW
+      && start >= first && end <= last;
+  }
 
   // ---- The folder
 
@@ -144,6 +162,7 @@ const KeeperExport = (() => {
       return days.get(day);
     };
     const withheld = [];
+    const blocked = new Map();  // day -> its zone, for days whose Private times can't be known
     const pages = [];           // the pages to read: { day, path, sha256 or null }
     const expected = new Map(); // day -> how many lifelogs its record promises
     const incomplete = new Set(); // days with a listed page missing
@@ -153,8 +172,9 @@ const KeeperExport = (() => {
       const folder = `lifelogs/${day}/`;
       const entry = dayOf(day);
       const present = [...names].filter((name) => PAGE.test(name) && pageName(Number(PAGE.exec(name)[1])) === name).sort();
+      const isPage = new Set(present);
       for (const name of names) {
-        if (name !== "_complete.json" && !present.includes(name)) {
+        if (name !== "_complete.json" && !isPage.has(name)) {
           mark(folder + name, "extra", name.endsWith(".part") ? "An unfinished write." : "Not part of an export.");
         }
       }
@@ -165,18 +185,22 @@ const KeeperExport = (() => {
           if (!names.has(pageName(number))) mark(folder + pageName(number), "missing", "A later page is here, but this one isn't.");
         }
         for (const name of present) pages.push({ day, path: folder + name, sha256: null });
-        entry.notes.push("The export hadn't finished this day, so its text has no fingerprint to check against.");
+        mark(`${folder}_complete.json`, "absent", "Without it, this day's text can't be checked.");
+        entry.notes.push("This day has no completion record, so its text can't be checked. The export may be unfinished, or a file may be missing.");
         continue;
       }
       const record = await readDayRecord(day, folder);
-      if (!record) {
-        entry.notes.push("This day's record is damaged, so its text can't be checked and isn't shown.");
-        for (const name of present) mark(folder + name, "unread", "The day's record is damaged, so this can't be checked.");
-        continue;
-      }
       entry.zone = record.zone;
       entry.withheld = record.withheld;
       withheld.push(...record.withheld);
+      if (record.damage) {
+        blocked.set(day, record.zone);
+        entry.notes.push(`${record.damage} Nothing from this day is shown, searched or played.`);
+      }
+      if (!record.pages) {
+        for (const name of present) mark(folder + name, "unread", "The day's record is damaged, so this can't be checked or shown.");
+        continue;
+      }
       expected.set(day, record.count);
       const listed = new Set(record.pages.map((page) => page.file));
       for (const name of present) if (!listed.has(name)) mark(folder + name, "extra", "The day's record doesn't list it.");
@@ -189,25 +213,42 @@ const KeeperExport = (() => {
       }
     }
 
+    // The day's record. `damage` says why its Private times can't be known, and then the whole day is withheld.
+    // The times that can be read are always returned, because they may cover part of a neighbouring day.
     async function readDayRecord(day, folder) {
       const path = `${folder}_complete.json`;
+      const record = { zone: null, withheld: [], damage: "", pages: null, count: 0 };
       const { buffer, why } = await load(path, LIMITS.record);
-      if (!buffer) return void mark(path, "unread", why);
+      let raw = null;
       try {
-        const raw = JSON.parse(decode(buffer));
-        if (raw.day !== day || !Number.isSafeInteger(raw.lifelogs) || !Array.isArray(raw.pages) || !raw.pages.length
-          || !raw.pages.every((page, i) => page.file === pageName(i + 1) && HEX.test(page.sha256))) throw new Error();
-        // Only the website's demo has this. A stretch that can't be read withholds the whole day.
-        let stretches = [];
-        if (raw.withheld !== undefined) {
-          stretches = raw.withheld.map((s) => ({ start: instant(s.startTime), end: instant(s.endTime) }));
-          if (!stretches.every((s) => s.start !== null && s.end !== null && s.end > s.start)) throw new Error();
-        }
-        mark(path, "record");
-        return { count: raw.lifelogs, pages: raw.pages, zone: validZone(raw.timezone), withheld: stretches };
+        if (buffer) raw = JSON.parse(decode(buffer));
       } catch {
-        return void mark(path, "altered", "The day's record isn't one the exporter could have written.");
+        // Reported below.
       }
+      if (!isObject(raw)) {
+        mark(path, buffer ? "altered" : "unread", why ?? "The day's record isn't one the exporter could have written.");
+        record.damage = "This day's record can't be read, so any Private times in it are unknown.";
+        return record;
+      }
+      record.zone = validZone(raw.timezone);
+      // Only the website's demo has this.
+      if (raw.withheld !== undefined) {
+        const stretches = (Array.isArray(raw.withheld) ? raw.withheld : [null])
+          .map((s) => (isObject(s) ? { start: instant(s.startTime), end: instant(s.endTime) } : { start: null, end: null }));
+        record.withheld = stretches.filter((s) => s.start !== null && s.end !== null && s.end > s.start);
+        if (record.withheld.length !== stretches.length) {
+          record.damage = "One of this day's Private times can't be read, so it isn't known what to leave out.";
+        }
+      }
+      const sound = raw.day === day && Number.isSafeInteger(raw.lifelogs) && Array.isArray(raw.pages) && raw.pages.length > 0
+        && raw.pages.every((page, i) => isObject(page) && page.file === pageName(i + 1) && matches(HEX, page.sha256));
+      if (!sound) record.damage ||= "This day's record is damaged, so its Private times can't be relied on.";
+      if (record.damage) mark(path, "altered", record.damage);
+      else {
+        mark(path, "record");
+        Object.assign(record, { pages: raw.pages, count: raw.lifelogs });
+      }
+      return record;
     }
 
     // 2. The pages.
@@ -228,6 +269,9 @@ const KeeperExport = (() => {
         spoil("altered", "It doesn't match its fingerprint, so its text isn't shown.");
         continue;
       }
+      // Nothing from a page is kept unless the whole page can be read, so one bad page costs only itself.
+      const kept = [];
+      let unusable = 0;
       let raws;
       let more;
       try {
@@ -235,39 +279,47 @@ const KeeperExport = (() => {
         raws = body.data.lifelogs;
         more = body.meta?.lifelogs?.nextCursor;
         if (!Array.isArray(raws)) throw new Error();
+        for (const raw of raws) {
+          if (!isObject(raw)) {
+            unusable++;
+            continue;
+          }
+          const title = text(raw.title).slice(0, 4096);
+          const lines = saysPrivate(raw) ? null : readLines(raw, title);
+          const { id } = raw;
+          const start = instant(raw.startTime);
+          const end = instant(raw.endTime);
+          if (typeof id !== "string" || !id || start === null || end === null || end < start || end - start > MAX_TALK) {
+            unusable++;
+            if (!lines && !blocked.has(page.day)) {
+              blocked.set(page.day, entry.zone);
+              entry.notes.push("Something on this day is marked Private at a time that can't be read. Nothing from this day is shown, searched or played.");
+            }
+            continue;
+          }
+          if (!lines) {
+            const stretch = { start, end: Math.max(end, start + 1) };
+            hidden.add(id);
+            withheld.push(stretch);
+            entry.withheld.push(stretch);
+            continue;
+          }
+          kept.push({ id, day: page.day, title, start, end, lines, checked: page.sha256 !== null,
+            updated: instant(raw.updatedAt) ?? 0 });
+        }
       } catch {
         spoil("unread", "It isn't a page of lifelogs.");
         continue;
       }
+      for (const talk of kept) {
+        const other = talks.get(talk.id);
+        if (!other || (talk.checked - other.checked || talk.updated - other.updated) > 0) talks.set(talk.id, talk);
+      }
       if (page.sha256) mark(page.path, "ok");
-      else mark(page.path, "unlisted", "Shown, but the export has no fingerprint for it yet.");
+      else mark(page.path, "unlisted", "Shown, but there is no fingerprint to check it against.");
       if (found.get(page.day) !== null) found.set(page.day, (found.get(page.day) ?? 0) + raws.length);
       if (!page.sha256 && more && page === pages.findLast((p) => p.day === page.day)) {
-        entry.notes.push("The exporter stopped partway through this day.");
-      }
-
-      let unusable = 0;
-      for (const raw of raws) {
-        const id = isObject(raw) ? raw.id : null;
-        const start = isObject(raw) ? instant(raw.startTime) : null;
-        const end = isObject(raw) ? instant(raw.endTime) : null;
-        if (typeof id !== "string" || !id || start === null || end === null || end < start || end - start > MAX_TALK) {
-          unusable++;
-          continue;
-        }
-        const title = text(raw.title).slice(0, 4096);
-        const lines = saysPrivate(raw) ? null : readLines(raw, title);
-        if (!lines) {
-          const stretch = { start, end: Math.max(end, start + 1) };
-          hidden.add(id);
-          withheld.push(stretch);
-          entry.withheld.push(stretch);
-          continue;
-        }
-        const talk = { id, day: page.day, title, start, end, lines, checked: page.sha256 !== null,
-          updated: instant(raw.updatedAt) ?? 0 };
-        const other = talks.get(id);
-        if (!other || (talk.checked - other.checked || talk.updated - other.updated) > 0) talks.set(id, talk);
+        entry.notes.push("The last page here says that more pages follow.");
       }
       if (unusable) entry.notes.push(`${unusable} ${unusable === 1 ? "entry has" : "entries have"} no usable time and ${unusable === 1 ? "isn't" : "aren't"} shown.`);
     }
@@ -278,16 +330,26 @@ const KeeperExport = (() => {
     }
     // A conversation that touches a Private stretch is withheld whole: no title, no words, nothing to search.
     // This waits until every page is read, because a later page can mark time that an earlier one covers.
+    const zones = [...days.values()].map((d) => d.zone).filter(Boolean);
+    const lostDays = [...blocked].map(([day, zone]) => wholeDay(day, zone ?? zones.at(-1)));
+    withheld.push(...lostDays);
     for (const talk of talks.values()) {
-      if (!hidden.has(talk.id) && !touches(talk, withheld)) dayOf(talk.day).talks.push(talk);
+      if (hidden.has(talk.id) || blocked.has(talk.day)) continue;
+      if (!touches(talk, withheld)) dayOf(talk.day).talks.push(talk);
+      else if (touches(talk, lostDays)) {
+        const note = "A conversation that runs into a day whose Private times can't be read isn't shown.";
+        if (!dayOf(talk.day).notes.includes(note)) dayOf(talk.day).notes.push(note);
+      }
     }
 
     // 3. The recordings. Sizes and names now, fingerprints later: there can be many gigabytes.
-    const sounds = new Map();   // "start-end" -> { start, end, files: [newest first] }
+    // Every line of a day's list is read before any recording is accepted. A recording becomes playable only if
+    // everything said about it agrees, so each one has a single window, size and fingerprint.
+    const sounds = new Map();   // "start-end" -> { start, end, withheld, files: [newest first] }
     for (const [day, names] of [...inside.audio].sort()) {
       const folder = `audio/${day}/`;
       const entry = dayOf(day);
-      const listed = new Set();
+      const claims = new Map(); // file name -> { versions, usable, saved }
       if (names.has("_windows.jsonl")) {
         const path = `${folder}_windows.jsonl`;
         const { buffer, why } = await load(path, LIMITS.ledger);
@@ -301,38 +363,58 @@ const KeeperExport = (() => {
         let bad = 0;
         for (const line of ledger.split("\n")) {
           if (!line.trim()) continue;
-          let saved;
+          let saved = null;
           try {
             saved = JSON.parse(line);
-            if (!Number.isSafeInteger(saved.start_ms) || !Number.isSafeInteger(saved.end_ms) || saved.end_ms <= saved.start_ms
-              || saved.end_ms - saved.start_ms > MAX_WINDOW) throw new Error();
-            if (saved.status === "empty") continue;
-            if (saved.status !== "saved" || !AUDIO.test(saved.file) || !HEX.test(saved.sha256)
-              || !Number.isSafeInteger(saved.bytes)) throw new Error();
           } catch {
+            // Counted below.
+          }
+          if (!isObject(saved)) {
             bad++;
             continue;
           }
-          const file = folder + saved.file;
-          listed.add(saved.file);
-          if (!names.has(saved.file)) mark(file, "missing", "The day's list of recordings includes it.");
-          else if (byPath.get(file).size !== saved.bytes) mark(file, "altered", "Its size is wrong, so it can't be played.");
-          else if (saved.bytes > LIMITS.audio) mark(file, "unread", "Too big to read safely.");
-          else mark(file, "waiting");
-          const key = `${saved.start_ms}-${saved.end_ms}`;
-          if (!sounds.has(key)) sounds.set(key, { start: saved.start_ms, end: saved.end_ms, files: [] });
-          sounds.get(key).files.unshift({ path: file, file: byPath.get(file), sha256: saved.sha256 });
+          const name = matches(AUDIO, saved.file) ? saved.file : null;
+          const usable = isWindow(saved.start_ms, saved.end_ms, day) && (saved.status === "empty" ? saved.file === undefined
+            : saved.status === "saved" && name !== null && matches(HEX, saved.sha256) && Number.isSafeInteger(saved.bytes));
+          if (!usable) bad++;
+          if (name === null) continue;
+          if (!claims.has(name)) claims.set(name, { versions: new Set(), usable: true, saved });
+          const claim = claims.get(name);
+          claim.versions.add(JSON.stringify([saved.status, saved.start_ms, saved.end_ms, saved.bytes, saved.sha256]));
+          claim.usable &&= usable;
         }
-        if (bad) entry.notes.push(`${bad} ${bad === 1 ? "line" : "lines"} of this day's list of recordings can't be read. An export that was interrupted can leave one.`);
+        if (bad) {
+          const words = `${bad} ${bad === 1 ? "line" : "lines"} of this day's list of recordings can't be used, so any recording listed there can't be checked or played.`;
+          mark(path, "unread", words);
+          entry.notes.push(words);
+        }
+      } else if ([...names].some((name) => AUDIO.test(name))) {
+        mark(`${folder}_windows.jsonl`, "missing", "Without this list, the day's recordings can't be checked or played.");
+      }
+      for (const [name, { versions, usable, saved }] of claims) {
+        const path = folder + name;
+        if (!names.has(name)) mark(path, "missing", "The day's list of recordings includes it.");
+        else if (versions.size > 1) mark(path, "unread", "The day's list describes it in more than one way, so it isn't played.");
+        else if (!usable) mark(path, "unread", "Its line in the day's list can't be used, so it isn't played.");
+        else if (byPath.get(path).size !== saved.bytes) mark(path, "altered", "Its size is wrong, so it can't be played.");
+        else if (saved.bytes > LIMITS.audio) mark(path, "unread", "Too big to read safely.");
+        else {
+          mark(path, "waiting");
+          const key = `${saved.start_ms}-${saved.end_ms}`;
+          // A recording that touches a Private stretch can't be played at all, not even the rest of it.
+          if (!sounds.has(key)) sounds.set(key, { start: saved.start_ms, end: saved.end_ms, files: [], withheld: overlaps(saved.start_ms, saved.end_ms, withheld) });
+          const sound = sounds.get(key);
+          sound.withheld ||= blocked.has(day);
+          sound.files.unshift({ path, file: byPath.get(path), sha256: saved.sha256 });
+        }
       }
       for (const name of names) {
-        if (name === "_windows.jsonl" || listed.has(name)) continue;
+        if (name === "_windows.jsonl" || claims.has(name)) continue;
         mark(folder + name, "extra", AUDIO.test(name) ? "No record of saving it, so it can't be checked or played."
           : name.endsWith(".part") ? "An unfinished write." : "Not part of an export.");
       }
     }
 
-    const zones = [...days.values()].map((d) => d.zone).filter(Boolean);
     const fallback = zones.at(-1) ?? Intl.DateTimeFormat().resolvedOptions().timeZone;
     for (const entry of days.values()) {
       entry.zoneKnown = entry.zone !== null || zones.length > 0;
@@ -343,9 +425,7 @@ const KeeperExport = (() => {
     return {
       days: [...days.values()].sort((a, b) => (a.day < b.day ? -1 : 1)),
       report,
-      // A recording that touches a Private stretch can't be played at all, not even the rest of it.
-      sounds: [...sounds.values()].sort((a, b) => a.start - b.start)
-        .map((sound) => ({ ...sound, withheld: overlaps(sound.start, sound.end, withheld) })),
+      sounds: [...sounds.values()].sort((a, b) => a.start - b.start),
       digest,
     };
   }
@@ -397,21 +477,28 @@ const KeeperExport = (() => {
 
   // ---- Search
 
-  // Matches lines that contain every word, in any order. Returns { talk, index, line } with index -1 for a title.
-  function search(box, query, limit = 200) {
+  // Finds lines that contain every word, in any order. Resolves to { hits: [{ talk, index }], total, pattern }, with
+  // index -1 for a title, or to null if stopped. Pauses every few milliseconds so a big export can't freeze the page.
+  async function search(box, query, { limit = 200, stopped = () => false, slice = 12 } = {}) {
     const words = [...new Set(query.trim().split(/\s+/).filter(Boolean))].sort((a, b) => b.length - a.length);
     if (!words.length) return { hits: [], total: 0, pattern: null };
     const escaped = words.map((word) => word.replace(/[\\^$.*+?()[\]{}|/]/g, "\\$&"));
     const tests = escaped.map((word) => new RegExp(word, "iu"));
     const hits = [];
     let total = 0;
+    let since = performance.now();
     for (const { talks } of box.days) {
       for (const talk of talks) {
-        const check = (words_, index) => {
-          if (tests.every((test) => test.test(words_)) && ++total <= limit) hits.push({ talk, index });
-        };
-        if (talk.title) check(talk.title, -1);
-        talk.lines.forEach((line, index) => check(line.speaker ? `${line.speaker}: ${line.text}` : line.text, index));
+        for (let index = talk.title ? -1 : 0; index < talk.lines.length; index++) {
+          if (performance.now() - since > slice) {
+            await new Promise((resume) => { setTimeout(resume); });
+            if (stopped()) return null;
+            since = performance.now();
+          }
+          const line = talk.lines[index];
+          const content = index < 0 ? talk.title : line.speaker ? `${line.speaker}: ${line.text}` : line.text;
+          if (tests.every((test) => test.test(content)) && ++total <= limit) hits.push({ talk, index });
+        }
       }
     }
     return { hits, total, pattern: new RegExp(escaped.join("|"), "giu") };

@@ -38,7 +38,7 @@
         <p><label class="button" for="folder">Choose the export folder</label> <input id="folder" type="file" webkitdirectory autocomplete="off"></p>
         <p>Or drop the folder anywhere on this page. Pick the one that contains <code>lifelogs</code> and <code>audio</code>.</p>
       </div>
-      <p>Your browser may ask whether to “upload” the files. That is its standard wording for letting a page read a folder. This page can’t send them anywhere, and closing the tab forgets them.</p>
+      <p>Your browser may ask whether to “upload” the files. That is its standard wording for letting a page read a folder. This page makes no network requests while it reads them, and closing the tab forgets them.</p>
       <p><a href="../lifelog.html">What it checks, and what it can’t</a> · <a href="../demo/index.html">Try it with made-up data</a></p>
     </div>
     <p id="status" role="status"></p>
@@ -48,7 +48,7 @@
       <p><button id="close" type="button" class="quiet">Close this export</button></p>
       <div class="browse">
         <div class="side">
-          <p><label for="search">Search every day</label> <input id="search" type="search" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false"></p>
+          <p><label for="search">Search every day</label> <input id="search" type="search" maxlength="200" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false"></p>
           <p><label for="months">Month</label> <select id="months" autocomplete="off"></select></p>
           <table id="calendar" class="calendar" aria-label="Days in the export"></table>
           <p class="soft">Darker days hold more conversations.</p>

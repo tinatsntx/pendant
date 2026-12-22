@@ -10,7 +10,7 @@ const KeeperViewer = (() => {
   const LABELS = {
     altered: "Altered", missing: "Missing", extra: "Extra, not in the export's lists", unread: "Couldn't be checked",
     unlisted: "Shown but not checked", waiting: "Waiting to be checked", ok: "Matches its fingerprint",
-    record: "The export's own records, which have no fingerprint",
+    record: "The export's own records, which have no fingerprint", absent: "No completion record",
   };
 
   let box = null;       // the open export
@@ -18,6 +18,8 @@ const KeeperViewer = (() => {
   let turn = 0;         // goes up when an export is opened or closed, so older work stops
   let playing = null;   // { sound, url }
   let playTurn = 0;
+  let searchTurn = 0;
+  let progress = null;  // the line of the report that says how far the check has got
 
   // ---- Building blocks
 
@@ -50,17 +52,63 @@ const KeeperViewer = (() => {
   const showName = (path) => path.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu,
     (character) => `\\u{${character.codePointAt(0).toString(16)}}`);
 
+  const short = (words, limit) => (words.length > limit ? `${words.slice(0, limit)}…` : words);
+
+  // Text with its matches highlighted, up to fifty of them. Long text is cut to the part around the first match.
   function marked(words, pattern) {
-    if (!pattern) return [words];
+    if (!pattern) return [short(words, 300)];
+    if (words.length > 1000) {
+      const from = Math.max(words.search(pattern) - 300, 0);
+      words = `${from ? "…" : ""}${short(words.slice(from), 1000)}`;
+    }
     const parts = [];
     let at = 0;
     for (const match of words.matchAll(pattern)) {
-      if (!match[0]) continue;
+      if (parts.length >= 100) break;
       parts.push(words.slice(at, match.index), el("mark", {}, match[0]));
       at = match.index + match[0].length;
     }
     return [...parts, words.slice(at)];
   }
+
+  // A very long line starts short and grows when asked, so one line can't hold up the page.
+  function longText(words) {
+    let shown = 4000;
+    if (words.length <= shown) return [words];
+    const node = document.createTextNode(words.slice(0, shown));
+    const left = () => `Show more of this line (${plural(words.length - shown, "character")} left)`;
+    const more = el("button", { type: "button", class: "quiet more", click: () => {
+      node.appendData(words.slice(shown, shown + 20000));
+      shown += 20000;
+      if (shown >= words.length) more.remove();
+      else more.textContent = left();
+    } }, left());
+    return [node, more];
+  }
+
+  // Adds items to a list a few hundred at a time, with a button for the rest. show(n) makes sure n are there.
+  function paged(list, items, draw, step) {
+    let shown = 0;
+    const more = el("button", { type: "button", class: "quiet more", click: () => show(shown + step) });
+    function show(count) {
+      for (; shown < Math.min(count, items.length); shown++) list.append(draw(items[shown]));
+      more.hidden = shown >= items.length;
+      more.textContent = `Show more (${(items.length - shown).toLocaleString("en-US")} left)`;
+    }
+    return { more, show, start: () => show(Math.max(shown, step)) };
+  }
+
+  // Runs at most a few times a second, however often it is called.
+  function throttled(run, gap = 200) {
+    let last = -Infinity;
+    return (...values) => {
+      if (performance.now() - last < gap) return;
+      last = performance.now();
+      run(...values);
+    };
+  }
+
+  const unchecked = () => el("span", { class: "unchecked" }, "not checked");
 
   function say(message) {
     $("status").textContent = message;
@@ -75,7 +123,7 @@ const KeeperViewer = (() => {
     try {
       if (!globalThis.crypto?.subtle) throw new KeeperExport.ExportError("This page needs a secure (https) address to check files.");
       const opened = await KeeperExport.read(files, {
-        onProgress: (done, total) => { if (mine === turn) say(`Checking pages: ${done + 1} of ${total}…`); },
+        onProgress: throttled((done, total) => { if (mine === turn) say(`Checking pages: ${done + 1} of ${total}…`); }),
       });
       if (mine !== turn) return;
       box = opened;
@@ -91,19 +139,24 @@ const KeeperViewer = (() => {
     fillMonths();
     showDay((spoken.at(-1) ?? box.days.at(-1)).day);
     say(`Opened ${plural(box.days.length, "day")}.`);
-    drawChecks("Checking recordings…");
+    drawChecks();
     await KeeperExport.checkSound(box, {
       stopped: () => mine !== turn,
-      onProgress: (done, total) => { if (mine === turn) drawChecks(`Checking recordings: ${done + 1} of ${total}…`); },
+      onProgress: throttled((done, total) => {
+        if (mine !== turn) return;
+        progress.hidden = false;
+        progress.textContent = `Checking recordings: ${done + 1} of ${total}…`;
+      }),
     });
     if (mine !== turn) return;
     drawChecks();
     drawCalendar();
-    if (!$("search").value.trim()) refreshSound();
+    refreshSound();
   }
 
   function close() {
     turn++;
+    stopSearch();
     box = null;
     day = null;
     stopSound();
@@ -116,7 +169,8 @@ const KeeperViewer = (() => {
 
   // ---- The check
 
-  function drawChecks(progress = "") {
+  // Draws the whole report. Its progress line can then change without drawing it all again.
+  function drawChecks() {
     const groups = new Map(Object.keys(LABELS).map((state) => [state, []]));
     for (const item of box.report.values()) groups.get(item.state).push(item);
     const count = (state) => groups.get(state).length;
@@ -133,19 +187,21 @@ const KeeperViewer = (() => {
     const summary = bad.length
       ? el("p", { class: "verdict" }, el("strong", {}, "This export has files that don't check out: "),
         `${bad.map((state) => `${count(state).toLocaleString("en-US")} ${{ altered: "altered", missing: "missing", extra: "extra", unread: "couldn't be checked" }[state]}`).join(", ")}.`,
-        " Altered and extra files aren't shown or played.")
-      : el("p", { class: "verdict" }, el("strong", {}, count("ok") ? `${plural(count("ok"), "file")} checked, and every one matches its fingerprint.`
-        : "Nothing in this export has a fingerprint to check."));
-    const rest = ["unlisted", "waiting", "ok", "record"].filter(count);
+        " Those files aren't shown or played.")
+      : el("p", { class: "verdict" }, el("strong", {}, !count("ok") ? "Nothing in this export has a fingerprint to check."
+        : count("unlisted") ? `${plural(count("ok"), "file")} checked, and each matches the export's own records.`
+          : `${plural(count("ok"), "file")} checked, and every one matches the export's own records.`));
+    const rest = ["unlisted", "absent", "waiting", "ok", "record"].filter(count);
     const wasOpen = $("checks").querySelector("details.every")?.open;
     const every = el("details", { class: "every" }, el("summary", {}, `Every file (${box.report.size.toLocaleString("en-US")})`),
       rest.flatMap(list));
     every.open = Boolean(wasOpen);
     $("checks").className = bad.length ? "checks warning" : "checks";
+    progress = el("p", { class: "soft", hidden: true });
     $("checks").replaceChildren(summary,
-      ...(count("unlisted") ? [el("p", {}, `${plural(count("unlisted"), "page")} from an unfinished day ${count("unlisted") === 1 ? "has" : "have"} no fingerprint yet. The text is shown, marked “not checked”.`)] : []),
-      ...(progress ? [el("p", { class: "soft" }, progress)] : []),
-      ...bad.flatMap(list).filter(Boolean), every);
+      ...(count("unlisted") ? [el("p", {}, el("strong", {}, `${plural(count("unlisted"), "page")} can't be checked. `),
+        `${plural(count("absent"), "day")} ${count("absent") === 1 ? "has" : "have"} no completion record. The export may be unfinished, or a file may be missing. The text is shown, marked “not checked”.`)] : []),
+      progress, ...bad.flatMap(list).filter(Boolean), every);
   }
 
   // ---- The calendar
@@ -191,10 +247,14 @@ const KeeperViewer = (() => {
 
   // ---- A day
 
-  const drawn = new WeakMap();    // a conversation's element -> { talk, fill }
+  let drawn = new Map();              // conversation on screen -> { node, list, pages }
+  let reach = () => {};               // draws the day down to a conversation
+  const timed = new WeakMap();        // play button -> { line, entry }
 
   function showDay(name, focus = false) {
     day = name;
+    stopSearch();
+    drawn = new Map();
     const at = box.days.findIndex((d) => d.day === name);
     const entry = box.days[at];
     $("months").value = monthOf(name);
@@ -206,7 +266,7 @@ const KeeperViewer = (() => {
       click: () => showDay(other.day, true) }, words);
     const title = el("h2", { tabindex: "-1" }, dayName(name));
     const items = [
-      ...entry.talks.map((talk) => ({ start: talk.start, draw: () => card(talk, entry, expand) })),
+      ...entry.talks.map((talk) => ({ talk, start: talk.start, draw: () => card(talk, entry, expand) })),
       ...entry.withheld.map((stretch) => ({ start: stretch.start, draw: () => el("div", { class: "card withheld" },
         el("h4", {}, "Private"), el("p", {}, el("span", { class: "time" }, `${clock(stretch.start, entry.zone)} to ${clock(stretch.end, entry.zone)}`),
           " Withheld. Nothing said in this stretch is shown, searched or played.")) })),
@@ -216,19 +276,26 @@ const KeeperViewer = (() => {
       const hour = Number(format(time, entry.zone, { hour: "numeric", hourCycle: "h23" }));
       return hour < 5 ? "Night" : hour < 12 ? "Morning" : hour < 17 ? "Afternoon" : "Evening";
     };
-    const cards = [];
     let heading = "";
     for (const item of items) {
-      if (part(item.start) !== heading) cards.push(el("h3", {}, heading = part(item.start)));
-      cards.push(item.draw());
+      if (part(item.start) !== heading) item.heading = heading = part(item.start);
     }
+    const cards = el("div");
+    const pages = paged(cards, items, (item) => {
+      const group = document.createDocumentFragment();
+      if (item.heading) group.append(el("h3", {}, item.heading));
+      group.append(item.draw());
+      return group;
+    }, 100);
+    pages.start();
+    reach = (talk) => pages.show(items.findIndex((item) => item.talk === talk) + 1);
     $("day").replaceChildren(
       el("div", { class: "dayhead" }, title, el("div", { class: "steps-row" },
         step(box.days[at - 1], "← Earlier"), step(box.days[at + 1], "Later →"))),
       el("p", { class: "soft" }, `Times are in ${entry.zone}${entry.zoneKnown ? "" : ", this computer's time zone, because the export doesn't name one"}.`),
       ...entry.notes.map((note) => el("p", { class: "note" }, note)),
       strip(entry),
-      ...(cards.length ? cards : [el("p", {}, "There are no conversations to show for this day.")]));
+      cards, pages.more, items.length ? "" : el("p", {}, "There are no conversations to show for this day."));
     if (focus) title.focus();
   }
 
@@ -290,7 +357,7 @@ const KeeperViewer = (() => {
     return el("figure", { class: "strip" },
       el("figcaption", {}, el("strong", {}, "When there was speech. "),
         total ? `About ${long} in all. Each bar is five minutes; the tallest has ${plural(Math.round(top), "second")} of speech. Click the strip to jump to a conversation.`
-          : "No line on this day has a time, so there is nothing to draw."),
+          : "There is no timed speech to draw for this day."),
       plot, hours,
       el("ul", { class: "legend" }, el("li", {}, el("i", { class: "bar" }), "Speech"),
         el("li", {}, el("i", { class: "sound" }), "A recording covers this time"),
@@ -301,27 +368,27 @@ const KeeperViewer = (() => {
     const speakers = [...new Set(talk.lines.map((line) => line.speaker).filter(Boolean))];
     const lines = talk.lines.filter((line) => !line.heading).length;
     const list = el("ol", { class: "lines" });
+    const pages = paged(list, talk.lines, (line) => lineRow(line, entry), 200);
+    pages.more.hidden = true;
     const node = el("details", { class: "card" },
-      el("summary", {}, el("span", { class: "time" }, clock(talk.start, entry.zone)), el("h4", {}, talk.title || "Untitled"),
-        el("span", { class: "soft" }, [speakers.slice(0, 4).join(", ") + (speakers.length > 4 ? ` and ${speakers.length - 4} more` : ""),
-          plural(lines, "line"), talk.checked ? "" : "not checked"].filter(Boolean).join(" · "))),
-      list);
-    const fill = () => {
-      if (!list.childElementCount) list.append(...talk.lines.map((line) => lineRow(line, talk, entry)));
-    };
-    node.addEventListener("toggle", () => { if (node.open) fill(); });
+      el("summary", {}, el("span", { class: "time" }, clock(talk.start, entry.zone)), el("h4", {}, short(talk.title, 300) || "Untitled"),
+        el("span", { class: "soft" }, [speakers.slice(0, 4).map((name) => short(name, 60)).join(", ")
+          + (speakers.length > 4 ? ` and ${speakers.length - 4} more` : ""), plural(lines, "line")].filter(Boolean).join(" · ")),
+        talk.checked ? null : unchecked()),
+      list, pages.more);
+    node.addEventListener("toggle", () => { if (node.open) pages.start(); });
     if (expand) {
       node.open = true;
-      fill();
+      pages.start();
     }
-    drawn.set(node, { talk, fill });
+    drawn.set(talk, { node, list, pages });
     return node;
   }
 
-  function lineRow(line, talk, entry) {
-    if (line.heading) return el("li", { class: "heading" }, line.text);
+  function lineRow(line, entry) {
+    if (line.heading) return el("li", { class: "heading" }, longText(line.text));
     return el("li", {}, timeMark(line, entry), el("div", { class: "words" },
-      line.speaker ? el("strong", {}, `${line.speaker}: `) : null, line.text));
+      line.speaker ? el("strong", {}, `${line.speaker}: `) : null, longText(line.text)));
   }
 
   // A play button when a recording covers the moment, otherwise just the time.
@@ -329,28 +396,30 @@ const KeeperViewer = (() => {
     if (line.start === null) return el("span", { class: "time" });
     const time = clockSeconds(line.start, entry.zone);
     if (!KeeperExport.soundAt(box, line.start)) return el("span", { class: "time" }, time);
-    return el("button", { type: "button", class: "play", "aria-label": `Play from ${time}`, click: () => play(line.start, entry.zone) },
+    const button = el("button", { type: "button", class: "play", "aria-label": `Play from ${time}`, click: () => play(line.start, entry.zone) },
       el("span", { "aria-hidden": "true" }, "▶"), ` ${time}`);
+    timed.set(button, { line, entry });
+    return button;
   }
 
-  // Redraws a day once its recordings are checked, so a bad one loses its play buttons. Keeps what was open.
+  // Once recordings are checked, takes the play buttons and the strip's marks away from any that turned out bad.
   function refreshSound() {
-    if (![...box.report.values()].some((r) => r.path.startsWith("audio/") && ["altered", "unread"].includes(r.state))) return;
-    const wasOpen = [...$("day").querySelectorAll("details.card")].map((node) => node.open);
-    showDay(day);
-    $("day").querySelectorAll("details.card").forEach((node, i) => {
-      if (wasOpen[i]) drawn.get(node).fill();
-      node.open = wasOpen[i];
-    });
+    for (const button of $("day").querySelectorAll(".play")) {
+      const { line, entry } = timed.get(button);
+      if (!KeeperExport.soundAt(box, line.start)) button.replaceWith(timeMark(line, entry));
+    }
+    $("day").querySelector(".strip").replaceWith(strip(box.days.find((d) => d.day === day)));
   }
 
   function goTo(talk, index) {
     if (day !== talk.day || $("day").hidden) showDay(talk.day);
-    const node = [...$("day").querySelectorAll("details.card")].find((n) => drawn.get(n).talk === talk);
-    drawn.get(node).fill();
+    reach(talk);
+    const { node, list, pages } = drawn.get(talk);
+    pages.start();
+    pages.show(index + 1);
     node.open = true;
     for (const old of $("day").querySelectorAll(".here")) old.classList.remove("here");
-    const target = index < 0 ? node : node.querySelectorAll("li")[index];
+    const target = index < 0 ? node : list.children[index];
     target.classList.add("here");
     target.scrollIntoView({ block: "center" });
     (target.querySelector("button, summary") ?? target).focus({ preventScroll: true });
@@ -358,9 +427,21 @@ const KeeperViewer = (() => {
 
   // ---- Search
 
-  function showResults() {
-    const query = $("search").value;
-    const { hits, total, pattern } = KeeperExport.search(box, query);
+  function stopSearch() {
+    searchTurn++;
+    if ($("status").textContent === "Searching…") say("");
+  }
+
+  async function showResults() {
+    stopSearch();
+    const mine = searchTurn;
+    const stopped = () => mine !== searchTurn;
+    const slow = setTimeout(() => { if (!stopped()) say("Searching…"); }, 300);
+    const found = await KeeperExport.search(box, $("search").value, { stopped });
+    clearTimeout(slow);
+    if (!found || stopped()) return;
+    if ($("status").textContent === "Searching…") say("");
+    const { hits, total, pattern } = found;
     if (!pattern) {
       $("results").hidden = true;
       $("day").hidden = false;
@@ -378,8 +459,9 @@ const KeeperViewer = (() => {
         const zone = box.days.find((d) => d.day === talk.day).zone;
         const line = index < 0 ? null : talk.lines[index];
         return el("article", { class: "card hit" },
-          el("p", { class: "soft" }, `${dayName(talk.day, { weekday: "short", month: "short", day: "numeric", year: "numeric" })}, ${clock(line?.start ?? talk.start, zone)}`),
-          el("h3", {}, index < 0 ? marked(talk.title, pattern) : talk.title || "Untitled"),
+          el("p", { class: "soft" }, `${dayName(talk.day, { weekday: "short", month: "short", day: "numeric", year: "numeric" })}, ${clock(line?.start ?? talk.start, zone)}`,
+            talk.checked ? null : unchecked()),
+          el("h3", {}, index < 0 ? marked(talk.title, pattern) : short(talk.title, 300) || "Untitled"),
           row(talk.lines[index - 1], "context", null), row(line, "found", pattern), row(talk.lines[index + 1], "context", null),
           el("button", { type: "button", class: "quiet", click: () => { $("search").value = ""; goTo(talk, index); } }, "Open the conversation"));
       }));

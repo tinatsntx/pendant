@@ -3,6 +3,7 @@
     python tests/lifelog_fixtures.py OUT    writes them all, to open in a browser by hand
 """
 
+import datetime as dt
 import hashlib
 import json
 import shutil
@@ -49,6 +50,20 @@ def write_day(root, pages, day=DAY, complete=True, count=None, **marker):
         (folder / "_complete.json").write_text(json.dumps({
             "day": day, "lifelogs": sum(map(len, pages)) if count is None else count, "pages": listed,
             "timezone": "America/Chicago", **marker}), encoding="utf-8")
+
+
+def at(hour, day=DAY):
+    """Milliseconds of an hour of the day in Chicago."""
+    start = dt.datetime.fromisoformat(f"{day}T00:00:00-05:00")
+    return int((start + dt.timedelta(hours=hour)).timestamp() * 1000)
+
+
+def write_rows(root, rows, day=DAY):
+    """Lines of a day's list of recordings, as given."""
+    folder = root / "audio" / day
+    folder.mkdir(parents=True, exist_ok=True)
+    with open(folder / "_windows.jsonl", "a", encoding="utf-8", newline="\n") as ledger:
+        ledger.writelines(json.dumps(row) + "\n" for row in rows)
 
 
 def write_sound(root, files, day=DAY):
@@ -132,7 +147,85 @@ def damaged(root):
     marker.write_text(marker.read_text().replace("page-0001.json", "../2026-10-03/page-0001.json"))
 
 
-ALL = {"hostile": hostile, "tampered": tampered, "private": private, "unfinished": unfinished, "damaged": damaged}
+def conflicts(root):
+    """Recordings whose lines in the day's list disagree. Only the one listed twice identically is any good."""
+    write_day(root, [[talk("a", PAYLOADS[1], [line(f"at {hour}", f"{hour:02d}:30:00") for hour in range(8, 24, 2)],
+                           "08:00:00", "23:00:00")]])
+    folder = root / "audio" / DAY
+    folder.mkdir(parents=True)
+    rows = []
+    for hour in range(8, 22, 2):
+        name, data = f"{hour:02d}00-{hour + 2:02d}00.ogg", f"OggS sound at {hour}".encode()
+        (folder / name).write_bytes(data)
+        good = {"start_ms": at(hour), "end_ms": at(hour + 2), "status": "saved", "file": name, "bytes": len(data),
+                "sha256": hashlib.sha256(data).hexdigest()}
+        rows += {
+            8: [good, {**good, "start_ms": at(22), "end_ms": at(24)}],      # same bytes, another time
+            10: [{**good, "bytes": len(data) + 1}, good],                   # a wrong size, then a right one
+            12: [good, {**good, "sha256": "0" * 64}],
+            14: [good, good],
+            16: [{**good, "sha256": [good["sha256"]]}, good],               # one line unusable, then a right one
+            18: [{**good, "start_ms": at(18, "2020-01-01"), "end_ms": at(20, "2020-01-01")}],
+            20: [good, {**good, "status": "empty"}],
+        }[hour]
+    write_rows(root, [*rows, {**rows[0], "file": PAYLOADS[1]}])
+
+
+def half_private(root):
+    """Private times that can only partly be read, with recordings and text across them and the next day."""
+    write_day(root, [[talk("a", "SECRET morning", [line("SECRET one")])]],
+              withheld=[{"startTime": f"{DAY}T12:00:00-05:00", "endTime": f"{DAY}T13:00:00-05:00"},
+                        {"startTime": "noon", "endTime": None}])
+    write_sound(root, [(at(8), "0800-1000.ogg", b"OggS SECRET"), (at(12), "1200-1400.ogg", b"OggS SECRET too")])
+    late = {**talk("late", "SECRET midnight", [line("SECRET two", "23:55:00")], "23:50:00"),
+            "endTime": "2026-10-04T00:10:00-05:00"}
+    write_day(root, [[late, {**talk("b", "Next day", []), "startTime": "2026-10-04T09:00:00-05:00",
+                             "endTime": "2026-10-04T09:05:00-05:00"}]], day="2026-10-04")
+    write_sound(root, [(at(22), "2200-0000.ogg", b"OggS SECRET three"), (at(32), "0800-1000.ogg", b"OggS open")], day="2026-10-04")
+    # A damaged record still protects the part of the next day that its readable Private time covers.
+    write_day(root, [[]], day="2026-10-06", count="none",
+              withheld=[{"startTime": "2026-10-06T23:00:00-05:00", "endTime": "2026-10-07T01:00:00-05:00"}])
+    write_day(root, [[{**talk("c", "SECRET past midnight", [line("SECRET four")]),
+                       "startTime": "2026-10-07T00:30:00-05:00", "endTime": "2026-10-07T00:40:00-05:00"}]], day="2026-10-07")
+    write_sound(root, [(at(24, "2026-10-06"), "0000-0200.ogg", b"OggS SECRET four")], day="2026-10-07")
+
+
+def odd_types(root):
+    """Values of the wrong type everywhere, and records that are missing or aren't what they should be."""
+    trap = {"toString": 1, "valueOf": None}
+    nodes = [{"type": trap, "content": f"after a trap {PAYLOADS[1]}"}, {"type": ["heading1"], "content": trap}, {"type": 7, "content": 7},
+             {"type": "heading2", "content": None}, None, "text", [], {"content": "children", "children": "none"},
+             line("odd speaker", speaker=["a"]), line("odd time") | {"startTime": trap, "endTime": 5}]
+    write_day(root, [[talk("a", trap, nodes, updatedAt=trap), talk("b", "Markdown", trap, markdown=trap),
+                      talk(trap, "No ID", []), talk("c", "Bad start", []) | {"startTime": trap}]], timezone=trap)
+    write_sound(root, [(at(8), "0800-1000.ogg", b"OggS")])
+    (root / "audio" / DAY / "_windows.jsonl").unlink()
+    for number, body in enumerate(({"data": {"lifelogs": {"length": 1}}}, {"data": None}, [], "page"), 10):
+        day = f"2026-10-{number}"
+        write_day(root, [[]], day=day)
+        data = json.dumps(body).encode()
+        (root / "lifelogs" / day / "page-0001.json").write_bytes(data)
+        marker = root / "lifelogs" / day / "_complete.json"
+        marker.write_text(json.dumps({**json.loads(marker.read_text()),
+                                      "pages": [{"file": "page-0001.json", "sha256": hashlib.sha256(data).hexdigest()}]}))
+    # Marked Private, at a time that can't be read.
+    write_day(root, [[talk("d", "SECRET", [line("SECRET")], isPrivate=True) | {"startTime": "noon"},
+                      talk("e", "SECRET too", [line("SECRET")])]], day="2026-10-20")
+    write_sound(root, [(at(8, "2026-10-20"), "0800-1000.ogg", b"OggS SECRET")], day="2026-10-20")
+
+
+def heavy(root):
+    """Enough to freeze a page that isn't careful."""
+    write_day(root, [[talk("long", "needle " * 500, [line("needle " * 40_000), line("start " + "x" * 50_000 + " needle end")]),
+                      talk("many", "Many lines", [line(f"line {n}") for n in range(3000)], "10:00:00", "11:00:00")]])
+    for number in range(40):
+        day = (dt.date(2026, 11, 2) + dt.timedelta(days=number)).isoformat()
+        write_sound(root, [(at(hour, day), f"{hour:02d}00-{hour + 2:02d}00.ogg", f"OggS {day} {hour}".encode())
+                           for hour in range(0, 24, 2)], day=day)
+
+
+ALL = {make.__name__: make for make in (hostile, tampered, private, unfinished, damaged, conflicts, half_private,
+                                        odd_types, heavy)}
 
 if __name__ == "__main__":
     for name, make in ALL.items():

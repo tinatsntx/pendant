@@ -20,4 +20,4 @@ There are no voices. Each line starts with a short soft tone, pitched for whoeve
 
 `lifelogs/2026-10-04/_complete.json` has a `withheld` list with the start and end of one Private stretch. The words were never written, so there is nothing to find in the files. No recording covers that time either.
 
-`api_export.py` never writes `withheld`, and Limitless exports have no Private mark. It exists here to show how the viewer treats one: it withholds any conversation or recording that touches the stretch.
+`api_export.py` never writes `withheld`. It adds no Private markers of its own and saves the API's responses as received. It exists here to show how the viewer treats one: it withholds any conversation or recording that touches the stretch.

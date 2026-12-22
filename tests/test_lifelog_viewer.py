@@ -212,7 +212,7 @@ class Reader(unittest.TestCase):
         (root / "empty").mkdir()
         (root / "empty" / "holiday.txt").write_text("x")
         names = [*fixtures.ALL, "empty"]
-        words = ["needle", "SECRET", "HIDDEN", "public", "ridge hawks", "Odette telescope", "(", ".*", "seed library", "hello"]
+        words = ["needle", "SECRET", "HIDDEN", "public", "ridge hawks", "Odette telescope", "(", ".*", "seed library", "hello", "trap"]
         done = subprocess.run([NODE, str(ROOT / "tests/read_export.cjs"), str(ARCHIVE), *(str(root / n) for n in names)],
                               input=json.dumps({"search": words}), capture_output=True, text=True, encoding="utf-8")
         if done.returncode:
@@ -246,7 +246,7 @@ class Reader(unittest.TestCase):
             "audio/2026-10-04/1600-1800.ogg": "missing",
             "lifelogs/2026-10-04/page-0002.json": "extra"})
         self.assertEqual([len(day["talks"]) for day in tampered["days"]], [0, 3])
-        self.assertEqual(sum(sound["bytes"] is None for sound in tampered["sounds"]), 2)
+        self.assertEqual(sum(sound["bytes"] is None for sound in tampered["sounds"]), 1)     # the missing one has no window
         self.assertEqual(tampered["search"]["seed library"]["total"], 0)
 
     def test_nothing_private_survives_reading(self):
@@ -273,6 +273,8 @@ class Reader(unittest.TestCase):
         unfinished = self.read["unfinished"]
         report = unfinished["report"]
         self.assertEqual(report[day + "page-0001.json"], "unlisted")
+        self.assertEqual(report[day + "_complete.json"], "absent")
+        self.assertEqual(report[f"audio/{fixtures.DAY}/_windows.jsonl"], "unread")       # its last line is torn
         self.assertEqual(report[day + "page-0002.json"], "missing")
         self.assertEqual(report[day + "page-0004.json.part"], "extra")
         self.assertNotIn(day + ".DS_Store", report)
@@ -287,6 +289,46 @@ class Reader(unittest.TestCase):
         self.assertEqual(states, ["altered"] * 3)
         self.assertEqual(self.titles("damaged"), ["Count is wrong"])
         self.assertEqual(damaged["search"]["HIDDEN"]["total"], 0)
+
+    def test_a_recording_its_list_disagrees_about_never_plays(self):
+        conflicts = self.read["conflicts"]
+        folder = f"audio/{fixtures.DAY}/"
+        self.assertEqual({path[len(folder):]: state for path, state in conflicts["report"].items() if path.startswith(folder)}, {
+            "_windows.jsonl": "unread", "0800-1000.ogg": "unread", "1000-1200.ogg": "unread", "1200-1400.ogg": "unread",
+            "1400-1600.ogg": "ok", "1600-1800.ogg": "unread", "1800-2000.ogg": "unread", "2000-2200.ogg": "unread"})
+        self.assertEqual([(s["start"], s["bytes"]) for s in conflicts["sounds"]], [(fixtures.at(14), "OggS sound at 14")])
+
+    def test_private_times_that_cannot_all_be_read_withhold_the_day(self):
+        half = self.read["half_private"]
+        self.assertEqual(self.titles("half_private"), ["Next day"])
+        self.assertNotIn("SECRET", json.dumps(half["days"]))
+        self.assertEqual(half["search"]["SECRET"]["total"], 0)
+        # The day's own recordings, one filed under the next day, and one under a readable Private time.
+        self.assertEqual([(s["withheld"], s["bytes"]) for s in half["sounds"]],
+                         [(True, None)] * 3 + [(False, "OggS open"), (True, None)])
+        self.assertEqual(half["report"][f"lifelogs/{fixtures.DAY}/_complete.json"], "altered")
+        first, second, third, _ = half["days"]
+        self.assertEqual(len(first["withheld"]), 1)                 # the time that can be read is still shown as Private
+        self.assertIn("can't be read", first["notes"][0])
+        self.assertIn("runs into a day", second["notes"][0])
+        self.assertIn("Nothing from this day is shown, searched or played.", third["notes"][0])
+
+    def test_values_of_the_wrong_type_cost_only_themselves(self):
+        odd = self.read["odd_types"]
+        self.assertEqual(self.titles("odd_types"), ["", "Markdown"])
+        self.assertEqual([entry["text"] for entry in odd["days"][0]["talks"][0]["lines"]],
+                         [f"after a trap {fixtures.PAYLOADS[1]}", "children", "odd speaker", "odd time"])
+        for day in range(10, 14):
+            self.assertEqual(odd["report"][f"lifelogs/2026-10-{day}/page-0001.json"], "unread")
+        self.assertEqual(odd["report"][f"audio/{fixtures.DAY}/_windows.jsonl"], "missing")
+        self.assertEqual(odd["report"][f"audio/{fixtures.DAY}/0800-1000.ogg"], "extra")
+        self.assertNotIn("SECRET", json.dumps(odd["days"]))
+        self.assertEqual([(s["withheld"], s["bytes"]) for s in odd["sounds"]], [(True, None)])
+
+    def test_search_pauses_and_can_be_stopped(self):
+        self.assertIsNone(self.output["stopped"])
+        self.assertGreater(self.output["paused"], 20)
+        self.assertEqual(self.output["paused"], self.output["straight"])
 
     def test_a_folder_that_is_not_an_export_is_refused(self):
         self.assertTrue(self.read["empty"]["expected"])

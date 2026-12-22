@@ -41,22 +41,23 @@
     </ul>
 
     <h2>What it checks</h2>
-    <p>The exporter saves a fingerprint of each finished page of text and each recording. The viewer works them out again and compares.</p>
+    <p>The exporter saves a fingerprint of each finished page of text and each recording. The viewer works them out again and compares. A match means the file agrees with the export’s own records. It doesn’t prove the file is genuine beyond that.</p>
     <ul>
       <li><strong>Altered:</strong> the file doesn’t match. Its text isn’t shown and its sound isn’t played.</li>
       <li><strong>Missing:</strong> the export lists the file, but it isn’t there.</li>
       <li><strong>Extra:</strong> the file is there, but the export doesn’t list it. It isn’t shown or played.</li>
-      <li><strong>Not checked:</strong> text from a day the exporter hadn’t finished has no fingerprint yet. It is shown and labelled.</li>
+      <li><strong>Couldn’t be checked:</strong> the export’s own records are damaged or disagree about the file. It isn’t shown or played.</li>
+      <li><strong>Not checked:</strong> text from a day with no completion record has no fingerprint to compare. The export may be unfinished, or a file may be missing. The text is shown, and labelled in the day and in search results.</li>
     </ul>
     <p>This finds damage and stray files. It can’t find a change made to a file and its fingerprint together, because both are in the same folder. It also can’t tell when a whole day’s folder is gone. <a href="https://github.com/tinatsntx/pendant/blob/main/docs/export-tools.md"><code>archive_verify.py</code></a> can, if you keep its report somewhere else.</p>
 
     <h2>What happens to your files</h2>
     <ul>
-      <li><strong>Nothing is uploaded.</strong> The page is set up so that your browser blocks any request it tries to make after loading.</li>
+      <li><strong>Nothing is uploaded.</strong> The viewer makes no network requests while it reads an export. Its security policy lets the page load only this website’s own scripts, styles and images.</li>
       <li><strong>Nothing is stored.</strong> No cookies, saved data or history of what you opened. Closing the tab forgets everything.</li>
       <li><strong>Browser extensions are outside its control.</strong> One that can read web pages can read this one. A private window usually turns extensions off.</li>
     </ul>
-    <p class="warning"><strong>These exports don’t mark anything as Private.</strong> The viewer shows everything Limitless put in the folder. What you marked Private in Keeper stays in Keeper, and the viewer can’t know about it.</p>
+    <p class="warning"><strong>Don’t rely on Private marks in these exports.</strong> <code>api_export.py</code> adds none of its own and saves the API’s responses as received. The viewer leaves out anything a response marks as Private, but we don’t know of one that does. What you marked Private in Keeper stays in Keeper, and the viewer can’t know about it.</p>
 
     <h2>Which browser</h2>
     <p>Use a current Chrome, Edge or Firefox on a computer. We haven’t tested Safari: the recordings are Ogg Opus, which older versions can’t play. If your browser can’t play them, the viewer says so, and reading and search still work.</p>

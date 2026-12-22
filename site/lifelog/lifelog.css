@@ -8,6 +8,8 @@ button { cursor: pointer; }
 .quiet:hover:enabled { border-color: var(--teal); }
 .quiet:disabled { opacity: .45; cursor: default; }
 .time { color: var(--soft); font-size: .9rem; font-variant-numeric: tabular-nums; }
+.unchecked { margin-left: .6rem; padding: 0 .5rem; border: 1px solid var(--orange); border-radius: 1rem; background: var(--panel); color: var(--ink); font-size: .85rem; white-space: nowrap; }
+.more { display: block; margin-top: .5rem; }
 
 /* The real file input stays reachable by keyboard; the label is what people see. */
 #opener > p { max-width: 42rem; }
