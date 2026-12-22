@@ -1,6 +1,6 @@
 # Roadmap
 
-What is planned, what might come later, and what we decided against. The [README](README.md#status) says what works today. The reasoning is in the [adoption plan](docs/limitful-adoption-plan.md).
+What is planned, what might come later, and what we decided against. The [README](README.md#status) says what works today.
 
 ## Next
 
