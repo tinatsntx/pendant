@@ -17,7 +17,7 @@ What each screen does, and what to do when something goes wrong. To install the 
 
 1. Close the Limitless app. The Pendant should already be paired with this iPhone; pairing a new one with Keeper has not been verified.
 2. Keep the Pendant nearby and the iPhone unlocked. Open Keeper, go to **Pendant → Sync**, tap **Sync now**, allow Bluetooth and choose your Pendant.
-3. Stay in Keeper until the sync finishes. **Complete** means every finished page arrived. The page the Pendant is still recording isn't counted; a later sync picks it up. **Incomplete — tap Sync now to finish** means finished pages are still missing.
+3. Stay in Keeper until the sync finishes. **Complete** means every finished page the Pendant listed for this sync arrived. The page the Pendant is still recording isn't counted; a later sync picks it up. **Incomplete — tap Sync now to finish** means finished pages are still missing.
 4. On iOS 26, go to **Pendant → Archive → Speech model**. If it offers **Download speech model**, tap it once. On earlier versions, open a recording, tap **Transcribe** and allow speech recognition if asked.
 5. Open **Recordings**, play something you remember, and check that the day and the sound match.
 
@@ -67,7 +67,7 @@ Keeper filters out vague or incomplete suggestions, so it can miss a real one. T
 
 Recordings are grouped by day. Open one to play it, change speed, transcribe it, star passages, share the audio or mark it **Private**. **Search** looks through every transcript; tap a result to hear it.
 
-**Who's speaking?** Tap a passage, then **Who's speaking?**, and choose **This is me** or a person. The name belongs to those words only. Keeper does not learn voices or recognize the same person elsewhere. Names stay on this phone, are not in backups, and are not sent with a meeting.
+**Who's speaking?** Tap a passage, then **Who's speaking?**, and choose **This is me** or a person. The name belongs to those words only. Keeper does not learn voices or recognize the same person elsewhere. Names are not sent with a meeting, and Keeper marks them to be left out of iPhone backups.
 
 ## The Pendant tab
 
@@ -91,7 +91,7 @@ What Private does **not** do:
 
 Some details worth knowing:
 
-- Turning Private on removes the recap text drawn from that recording or day, and any to-do suggestions from it that you haven't accepted or dismissed. Later backups won't have them.
+- After you turn Private on, Keeper tries to remove what it made from those words: conversation cards, to-do suggestions you haven't accepted or dismissed, recap text and the text of scheduled prompts. It usually does this soon afterwards, in the background, and doesn't tell you if it fails. An iPhone backup made before it finishes, or if it fails, may still contain some of that text.
 - A day's mark covers the hours that day had when you turned it on, so changing time zone does not uncover anything.
 - A transcript counts as Private if any part of its audio falls inside a marked day.
 - Turning a recording's mark off affects that recording only.
@@ -163,18 +163,20 @@ The draft appears on that conversation, marked **Notes ready**. Check names, dat
 
 If you exported your Limitless data with [`api_export.py`](export-tools.md), open **Today → History → Import Export Folder…** and choose the folder that contains `lifelogs` and `audio`. Keeper reads the folder without changing it and saves its own copy. You can import again later; nothing is added twice.
 
-You can browse, search and play the history. Ask can quote it, on the phone only. It stays separate from your Pendant recordings and can't be copied, shared or exported. The imported history is not in your iPhone backup, so **keep the export folder.** Ask chats are in the backup, though, **including any lines they quote from this history.** Delete a chat if you don't want it in later backups.
+You can browse, search and play the history. Ask can quote it, on the phone only. It stays separate from your Pendant recordings and can't be copied, shared or exported. Keeper marks the imported history to be left out of iPhone backups, so **keep the export folder.** Ask chats are included in backups, though, **with any lines they quote from this history.** Deleting a chat removes it from Keeper, but not from a backup that already exists.
 
 An official Limitless export zip can't be imported yet.
 
 ## Backups
 
-- **iPhone backup.** Raw recordings, Ask chats, stars, to-dos and recaps are included when Keeper is part of your iPhone's backup. Ask chats bring along anything they quote, including imported Limitless history. Meeting-note drafts from Shortcuts are left out. So are transcripts; Keeper can make them again from the audio. Restoring on a phone has not been tested.
+- **iPhone backup.** Raw recordings, Ask chats, stars, to-dos and recaps are included when Keeper is part of your iPhone's backup. Ask chats bring along anything they quote, including imported Limitless history. Keeper marks these to be left out: transcripts, conversation cards, daily notes, speaker names, imported history, exports and meeting-note drafts from Shortcuts. Keeper can make transcripts again from the audio. Restoring on a phone has not been tested.
 - **Save backup to Files** (in **Archive**) writes a dated folder to **Files → On My iPhone → Pendant Keeper → Exports**. Copy it to a computer, then [check the copy](#check-a-backup). To save one recording you can play anywhere, share its audio instead.
 
 ### Check a backup
 
 A Keeper backup has its own list of files, `export-manifest.json`. On the computer, run `archive_verify.py` against the copied folder and look for **PASS**. The exact commands are in step 6 of [First iPhone check](../ios/PendantKeeper/README.md#first-iphone-check). They differ from the ones for a Limitless export.
+
+**PASS** means the copy matches that list. It doesn't show that every page on the Pendant ever reached Keeper.
 
 Deleting Keeper deletes everything in it, including the Exports folder.
 

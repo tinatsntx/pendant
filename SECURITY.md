@@ -4,11 +4,11 @@ Pendant Keeper holds recordings of people's lives. If you find a way to expose o
 
 ## Reporting a problem
 
-Use GitHub's private vulnerability reporting: open this repository's [Security tab](https://github.com/tinatsntx/pendant/security) and choose **Report a vulnerability**. Only the maintainers can see the report.
+[Open an issue titled "Private contact needed"](https://github.com/tinatsntx/pendant/issues/new?title=Private%20contact%20needed) with no details. We will arrange somewhere private. **Issues are public, so never describe the problem in one,** not even briefly.
 
-If that button isn't shown, [open an issue titled "Private contact needed"](https://github.com/tinatsntx/pendant/issues/new?title=Private%20contact%20needed) with no details. We will arrange somewhere private. **Issues are public, so never describe the problem in one,** not even briefly.
+If the repository shows a **Report a vulnerability** button under [Security](https://github.com/tinatsntx/pendant/security), you can use that instead. Only the maintainers can see those reports.
 
-In the private report, tell us what you did, what happened, and the build and commit from **Pendant → Archive → About**. Please don't include real recordings, transcripts or API keys. This is a personal project, so replies can take a few days.
+Once we are talking privately, tell us what you did, what happened, and the build and commit from **Pendant → Archive → About**. Please don't include real recordings, transcripts or API keys. This is a personal project, so replies can take a few days.
 
 Only the latest build from `main` is supported.
 

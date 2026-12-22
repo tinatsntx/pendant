@@ -15,7 +15,7 @@ There is one button, on the side, and one light.
 | Leave recovery mode (solid red light) | Hold for ten seconds or more, until the light goes out |
 | Factory reset | Press and release, then straight away press and hold until the purple light goes out |
 
-> **A factory reset deletes recordings you haven't synced.** It is also how the Pendant enters pairing mode. Sync first, or use the [USB route](#moving-to-a-new-phone).
+> **A factory reset deletes recordings you haven't synced.** It is also how the Pendant enters pairing mode. Don't use it to change phones; see [Moving to a new phone](#moving-to-a-new-phone).
 
 | Light | Meaning |
 |---|---|
@@ -55,10 +55,15 @@ The Pendant refuses a new phone while it remembers the old one. Limitful found a
 
 **Before you connect the cable**, on the old phone:
 
-1. **Sync** until the status says **Complete** and no **Remaining** pages are listed. The page the Pendant is still recording isn't counted and stays on the Pendant.
-2. **Look for skipped files.** If **Archive** shows **Review skipped files**, open it and note the counts. Don't clear them.
-3. **Save a backup, copy it to a computer and check the copy**, following [Check a backup](guide.md#check-a-backup). Go on only if it says **PASS**, and keep that copy.
-4. Don't free space on the Pendant or delete Keeper.
+1. **Turn off Auto-free Pendant space** in **Pendant → Sync**, before the last sync. Don't use **Free space on Pendant** either.
+2. **Tap Sync now** until **Last sync** says **Complete** with no **Remaining** row. This covers only the latest sync. The page the Pendant is still recording isn't counted and stays on the Pendant.
+3. **Check for pages missing from earlier syncs.** After that sync, open **Pendant → Archive → Diagnostics** and tap **Export & share diagnostic report**. Open the saved file in **Files → On My iPhone → Pendant Keeper → Exports** and look under **Selected Pendant & Sync Journal**.
+   - If there is a line starting **Outstanding windows**, pages from an earlier sync are still missing. **Stop here and don't unpair.**
+   - Also stop if the report has a line starting **journalProblem** or **libraryProblem**, because the check can't be trusted then.
+   - With none of those lines, go on. Keep the report to yourself; it contains your Pendant's name and ID.
+4. **Look for skipped files.** If **Archive** shows **Review skipped files**, open it and note the counts. Don't clear them.
+5. **Tap Save backup to Files, copy the folder to a computer and check the copy**, following [Check a backup](guide.md#check-a-backup). Go on only if it says **PASS**, and keep that copy. PASS shows that the copy matches what Keeper exported, not that Keeper has every page. That is why step 3 matters.
+6. Keep Keeper and its recordings on the old phone.
 
 **Then change phones.** Stop if anything looks different from what is written here, and don't try other commands.
 

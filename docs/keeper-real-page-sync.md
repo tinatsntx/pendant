@@ -113,4 +113,4 @@ Freeing a real Pendant's backlog now works by a separate path, added on December
 - **#89** lets the owner turn Auto-free off during an ordinary download.
 - **#94** stops an interrupted write from blocking it when an identical verified copy exists, and accepts a device-status page that the completed sync copied in full.
 
-Two limits remain. Any file still in `unverified/`, `conflicts/` or `quarantine/` blocks this path, the seven files above included, until the owner clears it under **Archive → Review skipped files**. And this path has no minimum age: the 24-hour wait applies only to the supervised trial's path. A wait for this one is on the [roadmap](../ROADMAP.md).
+Two limits remain. Any file still in `unverified/`, `conflicts/` or `quarantine/` blocks this path, the seven files above included, until the owner clears it under **Archive → Review skipped files**. Before clearing anything, save a backup and check the copy: see [Check a backup](guide.md#check-a-backup). And this path has no minimum age: the 24-hour wait applies only to the supervised trial's path. A wait for this one is on the [roadmap](../ROADMAP.md).

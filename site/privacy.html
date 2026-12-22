@@ -46,7 +46,7 @@
         <tr role="row">
           <th role="rowheader" scope="row">iPhone backup</th>
           <td role="cell" data-label="On by default?">Follows your iPhone’s own backup setting</td>
-          <td role="cell" data-label="What is sent">The raw audio of every recording still on this iPhone and its index, Ask chats, stars, to-dos, recaps, any AI notes in Keeper’s library, AI settings, your Private marks and small app settings. <strong>Ask chats can quote your imported Limitless history, and those quotes are included.</strong> Left out: the imported history itself, transcripts, daily notes, meeting-note drafts from Shortcuts, speaker names and exports.</td>
+          <td role="cell" data-label="What is sent">The raw audio of every recording still on this iPhone and its index, Ask chats, stars, to-dos, recaps, any AI notes in Keeper’s library, AI settings, your Private marks and small app settings. <strong>Ask chats can quote your imported Limitless history, and those quotes are included.</strong> Keeper marks these to be left out: the imported history itself, transcripts, conversation cards, daily notes, meeting-note drafts from Shortcuts, speaker names and exports. iOS makes the backup.</td>
           <td role="cell" data-label="Where to">iCloud, or your computer if you back up there</td>
           <td role="cell" data-label="What triggers it">iOS makes a device backup</td>
           <td role="cell" data-label="Private recordings"><strong>Included.</strong> The backup holds their raw audio, and any Ask chats or accepted to-dos made from them.</td>
@@ -102,10 +102,10 @@
         <tr role="row">
           <th role="rowheader" scope="row">Diagnostic report</th>
           <td role="cell" data-label="On by default?">Available, but nothing goes until you tap</td>
-          <td role="cell" data-label="What is sent">App and iOS version, iPhone model, the Pendant’s name and ID, sync times, errors, the names of some archive files, the folder paths of the archive and sync journal, and page counts for the last 30 days in the archive. No audio, transcripts or notes.</td>
+          <td role="cell" data-label="What is sent">App and iOS version, iPhone model, the Pendant’s name and ID, sync times, errors, the names of some archive files, the folder paths of the archive and sync journal, and page counts for up to the 30 most recent days that have recordings. No audio, transcripts or notes.</td>
           <td role="cell" data-label="Where to">A file in Files, then the app you pick; or this iPhone’s clipboard for 10 minutes</td>
           <td role="cell" data-label="What triggers it">You tap export or copy in <strong>Diagnostics</strong></td>
-          <td role="cell" data-label="Private recordings">No content, but the page counts include Private days.</td>
+          <td role="cell" data-label="Private recordings">No content, but the page counts can include Private days.</td>
         </tr>
         <tr role="row">
           <th role="rowheader" scope="row">Copy the version line in About</th>
@@ -125,7 +125,7 @@
       <li>a backup you save to Files</li>
       <li>a recording you share yourself</li>
     </ul>
-    <p>Marking something Private also removes the recap text drawn from it and any to-do suggestions you haven’t decided on. Ask chats and to-dos you already accepted stay until you delete them. This changes future backups only: a backup already made keeps what it had.</p>
+    <p>After you mark something Private, Keeper also tries to remove what it made from those words: conversation cards, to-do suggestions you haven’t decided on, recap text and the text of scheduled prompts. This usually happens soon afterwards, in the background; a backup made before it finishes, or if it fails, may still contain some of that text. Ask chats and to-dos you already accepted stay until you delete them, and nothing is removed from a backup that already exists.</p>
 
     <h2>iCloud</h2>
     <p>If your iPhone backs up to iCloud and Keeper is included, your raw recordings are in that backup. To change that, open <strong>Settings</strong>, tap your name, then <strong>iCloud</strong>, and look under <strong>iCloud Backup</strong>. Without a backup, the phone may hold the only copy.</p>
