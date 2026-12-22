@@ -149,6 +149,7 @@ public final class Archive {
                 try recoverRawRoutes(using: recovered)
                 try files.writeOnce(Self.rawLayoutVersion, to: rawLayoutMarker)
             }
+            try backfillRecordingTimes(using: recovered)
             ledger = recovered
             try prepareReserve()
             currentState = .ready
@@ -383,11 +384,75 @@ public final class Archive {
         try recoverPendingFiles()
         let recovered = try Ledger(root: root, files: files, local: local, verifyAllLookups: true)
         try recoverRawRoutes(using: recovered, verifySecondCopies: true)
+        try backfillRecordingTimes(using: recovered)
         try prepareReserve()
         try files.writeOnce(Self.rawLayoutVersion, to: rawLayoutMarker)
         try preserveFaultMarker()
         ledger = recovered
         currentState = .ready
+    }
+
+    /// Runs under the exclusive archive writer on Keeper's serial archive queue.
+    /// A pre-migration backup restored with newer lookup mtimes can admit a fast
+    /// recorder clock. After this pass, restored mtimes never change a decision.
+    private func backfillRecordingTimes(using recovered: Ledger) throws {
+        guard try !RecordingTime.backfillComplete(in: root) else { return }
+        var scopes = Set<URL>()
+        var lastReceipt: URL?
+        try recovered.forEachEntry { entry in
+            // Class B can still create a veto while locked, but cannot read
+            // the closed page needed to make that decision. Resume on unlock.
+            if protection == .completeUnlessOpen && (!dataAvailable || !isProtectedDataAvailable) {
+                throw POSIXError(.EPERM)
+            }
+            let receipt = try RecordingTime.hold(in: root, scope: entry.scope, index: entry.index)
+            let directory = receipt.deletingLastPathComponent()
+            if scopes.insert(directory).inserted {
+                try LocalFiles.checkPath(directory)
+                try LocalFiles.directory(directory)
+            }
+            lastReceipt = receipt
+            if try LocalFiles.exists(receipt) {
+                guard try fileType(receipt) == .typeRegular else { throw CoreError.unsafePath }
+                let bytes = try local.read(receipt)
+                guard bytes != Data([1]), RecordingTime.date(fromReceipt: bytes) == nil else { return }
+                // Never infer a positive decision from a torn receipt on resume.
+                try local.publishBackfill(Data([1]), to: receipt, replacingTorn: true)
+                return
+            }
+            let decision = try recovered.legacyReceiptTime(entry).map { received in
+                RecordingTime.receipt(try legacyPageTimestamp(entry), receivedAt: received)
+            } ?? Data([1])
+            try local.publishBackfill(decision, to: receipt, replacingTorn: false)
+        }
+        if let lastReceipt {
+            try LocalFiles.finishBackfill(scopes: scopes, lastReceipt: lastReceipt)
+        }
+        try local.writeOnce(RecordingTime.backfillVersion, to: RecordingTime.backfillMarker(in: root))
+    }
+
+    /// Only page evidence is optional. Unsafe paths, ledger recovery and
+    /// decision publication must still stop the migration on failure.
+    private func legacyPageTimestamp(_ entry: LedgerEntry) throws -> UInt64? {
+        do {
+            do {
+                let page = FlashPage.trialPage(storageBuffer: try readVerified(entry, in: root))
+                guard page.classification != .malformed, page.index == entry.index,
+                      page.session == entry.scope.session else { return nil }
+                return page.timestampMilliseconds
+            } catch ArchiveOffloadError.phoneCopyRequired {
+                // Only a verified, entry-matched upload can stand in for local bytes.
+                guard let record = try uploadedReceipt(entry), record.classification != .malformed else { return nil }
+                return record.timestampMilliseconds
+            }
+        } catch CoreError.unsafePath {
+            throw CoreError.unsafePath
+        } catch where Self.isAccessError(error as NSError) {
+            throw error
+        } catch {
+            // readVerified also reports a page hash mismatch as corruptLedger.
+            return nil
+        }
     }
 
     private func recoverPendingFiles() throws {
@@ -410,6 +475,15 @@ public final class Archive {
                 }
                 if parts.first == "storage-freeing", parts.count == 2 {
                     try StorageFreeingCoordinator.recoverInterruptedWrite(item)
+                    return
+                }
+                // Unpublished clock receipts are safe to regenerate. The marker
+                // is always last, so a partial migration will run again.
+                if parts.first == "clock-holds",
+                   parts.count == 2 || (parts.count == 3 && PageScope.isDirectoryName(parent.lastPathComponent)) {
+                    try LocalFiles.checkPath(item)
+                    try FileManager.default.removeItem(at: item)
+                    try LocalFiles.syncDirectory(parent)
                     return
                 }
                 // A missing PC receipt requires a fresh import. A missing mixed-session
@@ -669,7 +743,8 @@ public final class Archive {
     }
 
     @discardableResult
-    public func captureEntry(storageBuffer: Data, scope: PageScope, index: UInt32, day: String) throws -> (page: FlashPage, entry: LedgerEntry) {
+    public func captureEntry(storageBuffer: Data, scope: PageScope, index: UInt32, day: String,
+                             receivedAt: Date = Date()) throws -> (page: FlashPage, entry: LedgerEntry) {
         lock.lock()
         defer { lock.unlock() }
         guard !closed, let ledger, currentState == .ready ||
@@ -703,6 +778,13 @@ public final class Archive {
                 let entry = LedgerEntry(scope: scope, index: index, rawPath: path, sha256: hash,
                                         classification: classification, verified: true, backupVerified: backupVerified,
                                         ackable: classification == .audio)
+                // Persist the first receipt decision before publishing the entry.
+                // A replay, even after a restore, never grants new trust.
+                let stamp = FlashPage.trialPage(storageBuffer: storageBuffer).timestampMilliseconds
+                let receipt = try RecordingTime.hold(in: root, scope: scope, index: index)
+                if try !LocalFiles.exists(receipt) {
+                    try local.writeOnce(RecordingTime.receipt(stamp, receivedAt: receivedAt), to: receipt)
+                }
                 try ledger.append(entry)
                 committed = entry
             }

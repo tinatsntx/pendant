@@ -530,14 +530,14 @@ public final class KeeperArchive: @unchecked Sendable {
         observedSync == sync ? observedCopies : nil
     }
 
-    func ingest(_ bytes: Data, during record: SyncRecord) throws -> IngestResult {
+    func ingest(_ bytes: Data, during record: SyncRecord, receivedAt: Date? = nil) throws -> IngestResult {
         guard let device = record.peripheral, let window = record.window else { throw JournalError.wrongRecorder }
         if observedSync != record.id {
             observedSync = record.id
             observedCopies.removeAll()
             observedBytes = 0
         }
-        let (result, matchedSession) = try ingestWithSession(bytes, device: device, window: window)
+        let (result, matchedSession) = try ingestWithSession(bytes, device: device, window: window, receivedAt: receivedAt)
         // Provenance for this sync's window (see `remaining(in:)`): the sync is marked at its first capture, and
         // every page that arrives unverified at a unique index inside the window gets an arrival witness.
         try markProvenance(of: record.id, device: device)
@@ -625,9 +625,10 @@ public final class KeeperArchive: @unchecked Sendable {
         try ingestWithSession(bytes, device: device).result
     }
 
-    private func ingestWithSession(_ bytes: Data, device: UUID, window: SyncWindow? = nil) throws -> (result: IngestResult, matchedSession: UInt32?) {
+    private func ingestWithSession(_ bytes: Data, device: UUID, window: SyncWindow? = nil,
+                                   receivedAt: Date? = nil) throws -> (result: IngestResult, matchedSession: UInt32?) {
         do {
-            let outcome = try ingestPage(bytes, device: device, window: window)
+            let outcome = try ingestPage(bytes, device: device, window: window, receivedAt: receivedAt ?? now())
             if outcome.result.changesArchive { Self.archiveChanged() }
             return outcome
         } catch {
@@ -658,7 +659,7 @@ public final class KeeperArchive: @unchecked Sendable {
         return nil
     }
 
-    private func ingestPage(_ bytes: Data, device: UUID, window: SyncWindow?) throws -> (result: IngestResult, matchedSession: UInt32?) {
+    private func ingestPage(_ bytes: Data, device: UUID, window: SyncWindow?, receivedAt: Date) throws -> (result: IngestResult, matchedSession: UInt32?) {
         guard indexed else { throw KeeperArchiveError.notIndexed }
         guard canCapture else { throw KeeperArchiveError.unavailable(String(describing: archive.state)) }
         guard let page = Self.validPage(bytes), let index = page.index, let session = page.session else {
@@ -713,7 +714,8 @@ public final class KeeperArchive: @unchecked Sendable {
         Self.archiveChanged()
         let entry: LedgerEntry
         do {
-            (_, entry) = try archive.captureEntry(storageBuffer: bytes, scope: scope, index: index, day: day(for: bytes))
+            (_, entry) = try archive.captureEntry(storageBuffer: bytes, scope: scope, index: index,
+                                                  day: day(for: page, receivedAt: receivedAt), receivedAt: receivedAt)
         } catch {
             // A capture can fail after its page landed.
             Self.archiveChanged()
@@ -727,7 +729,7 @@ public final class KeeperArchive: @unchecked Sendable {
         // Omi fab07e226686d94f8ae506f5f83c64de947f53b6
         // app/ios/Runner/Batch/LimitlessBatchAudioWriter.swift:28,91-95 (50 packets/second).
         let playable = (page.classification == .audio || page.classification == .unverified)
-            && page.timestampMilliseconds != nil && page.frames.allSatisfy { packet in
+            && !page.frames.isEmpty && page.frames.allSatisfy { packet in
                 guard let toc = packet.first else { return false }
                 return [0xb8, 0x78, 0xf8].contains(toc)
             }
@@ -764,20 +766,13 @@ public final class KeeperArchive: @unchecked Sendable {
 
     /// Day folder from the page's own timestamp when plausible, else today's date.
     /// UNVERIFIED: that the Pendant timestamp is Unix milliseconds on every firmware.
-    private func day(for bytes: Data) -> String {
+    private func day(for page: FlashPage, receivedAt: Date) -> String {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.calendar = Calendar(identifier: .gregorian)
         formatter.timeZone = .current
         formatter.dateFormat = "yyyy-MM-dd"
-        let current = now()
-        if let ms = FlashPage.trialPage(storageBuffer: bytes).timestampMilliseconds {
-            let date = Date(timeIntervalSince1970: Double(ms) / 1000)
-            if date > Date(timeIntervalSince1970: 1_577_836_800), date < current.addingTimeInterval(2 * 86_400) {
-                return formatter.string(from: date)
-            }
-        }
-        return formatter.string(from: current)
+        return formatter.string(from: RecordingTime.trusted(page.timestampMilliseconds, receivedAt: receivedAt) ?? receivedAt)
     }
 
     static func hash(_ data: Data) -> String {

@@ -2,7 +2,7 @@ import Foundation
 import PendantCore
 
 enum PageOutcome: Sendable {
-    case audio(timestamp: UInt64, packets: Int)
+    case audio(timestamp: UInt64?, packets: Int)
     case skipped
     case issue(RecordingIssue.Reason)
 }
@@ -76,6 +76,7 @@ struct RecordingGroups {
     private var scope: PageScope?
     private var previousIndex: UInt32?
     private var previousTime: UInt64?
+    private var trusted = false
     private var slices: [PageSlice] = []
     private var clock = RecordingClock(packetsPerSecond: PendantOpus.packetsPerSecond)
 
@@ -86,9 +87,15 @@ struct RecordingGroups {
 
     mutating func add(_ entry: LedgerEntry, result: PageOutcome, inCloud: Bool = false,
                       layout: FlashPage.PacketlessLayout? = nil) {
-        // Use the ledger route just like the archive summary. Never infer a
-        // recording time from the arrival of a Bluetooth message.
-        if entry.rawPath.hasPrefix("raw/") {
+        // Preserve the archive route. A fallback day folder is not a recording date.
+        let pageDate: Date?
+        if case let .audio(milliseconds, _) = result, let milliseconds {
+            let date = Date(timeIntervalSince1970: Double(milliseconds) / 1_000)
+            pageDate = RecordingTime.trusted(date, in: root, scope: entry.scope, index: entry.index) ? date : nil
+        } else { pageDate = nil }
+        if case .audio = result, pageDate == nil {
+            audioByDay[Recording.unknownDateLabel, default: RecordingDayCoverage()].add(result, layout: layout)
+        } else if entry.rawPath.hasPrefix("raw/") {
             let day = entry.rawPath.dropFirst(4).prefix { $0 != "/" }
             audioByDay[String(day), default: RecordingDayCoverage()].add(result, layout: layout)
         }
@@ -112,18 +119,19 @@ struct RecordingGroups {
             endRecording()
             addIssue(reason, indices: entry.index...entry.index, scope: entry.scope)
         case let .audio(timestamp, packets):
-            appendAudio(entry, timestamp: timestamp, count: packets, inCloud: inCloud)
+            appendAudio(entry, timestamp: timestamp ?? 0, date: pageDate, count: packets, inCloud: inCloud)
         }
     }
 
-    private mutating func appendAudio(_ entry: LedgerEntry, timestamp: UInt64, count: Int, inCloud: Bool) {
+    private mutating func appendAudio(_ entry: LedgerEntry, timestamp: UInt64, date: Date?, count: Int, inCloud: Bool) {
         // Omi's pinned LimitlessProtocol.swift:245-270 reads the page timestamp in epoch milliseconds.
-        let pageStart = Date(timeIntervalSince1970: Double(timestamp) / 1_000)
+        let pageStart = date ?? Date(timeIntervalSince1970: 0)
         if let previousTime,
-           timestamp < previousTime || Double(timestamp - previousTime) / 1_000 > maximumGap ||
+           trusted != (date != nil) || timestamp < previousTime || Double(timestamp - previousTime) / 1_000 > maximumGap ||
            pageStart.timeIntervalSince(clock.start) >= PendantOpus.maximumDuration {
             endRecording()
         }
+        trusted = date != nil
         if !pendingIssues.isEmpty {
             attachIssuesToPrevious()
             currentIssues = pendingIssues
@@ -135,7 +143,8 @@ struct RecordingGroups {
             let length = min(maximumPackets - clock.packetCount, count - offset)
             let packets = offset..<(offset + length)
             slices.append(PageSlice(entry: entry, packets: packets, inCloud: inCloud, reachesPageEnd: packets.upperBound == count))
-            clock.append(pageStart: pageStart, packets: packets)
+            // Unknown pages still have a usable relative playback timeline.
+            clock.append(pageStart: date ?? pageStart.addingTimeInterval(clock.duration), packets: packets)
             offset += length
             previousTime = timestamp
             if clock.packetCount == maximumPackets { endRecording() }
@@ -158,7 +167,7 @@ struct RecordingGroups {
     private mutating func endRecording() {
         guard let scope, !slices.isEmpty else { return }
         recordings.append(Recording(scope: scope, issues: currentIssues,
-                                    archiveRoot: root, slices: slices, clock: clock))
+                                    archiveRoot: root, slices: slices, clock: clock, hasTrustedDate: trusted))
         currentIssues.removeAll()
         slices.removeAll()
         clock = RecordingClock(packetsPerSecond: PendantOpus.packetsPerSecond)
@@ -169,6 +178,7 @@ struct RecordingGroups {
         endRecording()
         attachIssuesToPrevious()
         recordings.sort {
+            if $0.hasTrustedDate != $1.hasTrustedDate { return $0.hasTrustedDate }
             if $0.start != $1.start { return $0.start > $1.start }
             return $0.id < $1.id
         }

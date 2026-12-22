@@ -4,8 +4,8 @@ import PendantCore
 
 enum KeeperWriteBoundary {
     @MainActor
-    static func send(_ packet: Data, index: UInt32, peripheral: CBPeripheral, characteristic: CBCharacteristic) throws {
-        try send(packet, index: index) { allowedPacket in
+    static func send(_ packet: Data, index: UInt32, clockMilliseconds: UInt64? = nil, peripheral: CBPeripheral, characteristic: CBCharacteristic) throws {
+        try send(packet, index: index, clockMilliseconds: clockMilliseconds) { allowedPacket in
             peripheral.writeValue(allowedPacket, for: characteristic, type: .withResponse)
         }
     }
@@ -30,7 +30,7 @@ final class KeeperBluetooth: NSObject, KeeperRadio, @preconcurrency CBCentralMan
     // pendant-cli@5e0eace94042096a74944861cc4d60060cd3aa8f proto/server.proto:140-150.
     // Seed the request IDs to reduce reuse across relaunches. UNVERIFIED across firmware.
     private var index = UInt32.random(in: 1...(UInt32.max / 2))
-    private enum Pending { case command(KeeperCommand, UInt32), storageFree }
+    private enum Pending { case command(KeeperCommand, UInt32), clock, storageFree }
     private var pending: [Pending] = []
     private var generation: UUID?
     private var liveScope: PageScope?
@@ -361,6 +361,18 @@ final class KeeperBluetooth: NSObject, KeeperRadio, @preconcurrency CBCentralMan
         event?(.ready)
     }
 
+    func writeClock(milliseconds: UInt64, register: (UInt32) -> Void) throws {
+        guard !closing, let p = target, p.state == .connected, let tx, notificationsReady,
+              index < UInt32.max, pending.count < 3 else { throw CoreError.conflict }
+        let requestID = index
+        let data = try KeeperWriteBoundary.clockPacket(milliseconds: milliseconds, index: requestID)
+        guard data.count <= p.maximumWriteValueLength(for: .withResponse) else { throw CoreError.limit }
+        try KeeperWriteBoundary.send(data, index: requestID, clockMilliseconds: milliseconds, peripheral: p, characteristic: tx)
+        index += 1
+        pending.append(.clock)
+        register(requestID)
+    }
+
     func write(_ command: KeeperCommand) throws -> UInt32 {
         guard !closing, let p = target, p.state == .connected, let tx, notificationsReady,
               index < UInt32.max, pending.count < 3 else { throw CoreError.conflict }
@@ -408,8 +420,13 @@ final class KeeperBluetooth: NSObject, KeeperRadio, @preconcurrency CBCentralMan
     func peripheral(_ p: CBPeripheral, didWriteValueFor c: CBCharacteristic, error: Error?) {
         guard !closing, target === p, c === tx, !pending.isEmpty else { return }
         let completed = pending.removeFirst()
-        if let error { event?(.failed("Pendant write failed: \(error.localizedDescription)")); return }
+        if let error {
+            if case .clock = completed { event?(.clockWriteFailed) }
+            else { event?(.failed("Pendant write failed: \(error.localizedDescription)")) }
+            return
+        }
         switch completed {
+        case .clock: event?(.clockWritten)
         case .command(.status, let id): event?(.statusWritten(id))
         case .command(let command, _): event?(.wrote(command))
         case .storageFree: event?(.storageFreeWritten)

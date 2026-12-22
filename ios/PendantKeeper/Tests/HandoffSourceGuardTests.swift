@@ -6,6 +6,22 @@ import XCTest
 /// actions' authentication policy, the confirmation and final release of transcripts, the last check
 /// before the share sheet, and the preview's selectable text (Codex review of PR #28, item 8).
 final class HandoffSourceGuardTests: XCTestCase {
+    func testArchiveUpdatePrecedesPrivacyTimeoutAndMediaPublicationWaitsForTranscription() throws {
+        let app = try source("PendantKeeperApp.swift")
+        XCTAssertTrue(app.contains("engine.archiveOpening && !engine.archiveReady"))
+        XCTAssertTrue(app.contains("ProgressView(\"Updating recordings\")"))
+        XCTAssertTrue(app.contains("try await engine.waitForRecordingUpdate()"))
+        let ensure = section(try source("RecordingsTab.swift"), from: "static func ensurePrivacyIndex()",
+                             to: "private static func openForPrivacy()")
+        XCTAssertLessThan(offset(of: "try await waitForArchiveUpdate?()", in: ensure),
+                          offset(of: "PrivacyIndexRefresh.ensure(", in: ensure))
+        let coordinator = section(try source("KeeperAutomation.swift"), from: "private func coordinator(for",
+                                  to: "func schedule(in")
+        XCTAssertEqual(occurrences(of: "media = shared", in: coordinator), 1)
+        XCTAssertLessThan(offset(of: "try KeeperAutoTranscription(media: shared", in: coordinator),
+                          offset(of: "media = shared", in: coordinator))
+    }
+
     private func source(_ name: String) throws -> String {
         let app = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
             .appendingPathComponent("App").appendingPathComponent(name)
@@ -198,7 +214,7 @@ final class HandoffSourceGuardTests: XCTestCase {
         XCTAssertTrue(media.contains("    func update(_ snapshot: RecordingIndex.Snapshot) {\n"
             + "        recordings = Dictionary(uniqueKeysWithValues: snapshot.recordings.map { ($0.id, $0) })\n"
             + "        audioByDay = snapshot.audioByDay\n"
-            + "        latestRecordingStart = snapshot.recordings.first?.start\n"
+            + "        latestRecordingStart = snapshot.recordings.first?.calendarStart\n"
             + "        hasIndexed = true\n    }\n"))
         XCTAssertEqual(occurrences(of: "recordings = ", in: media), 1)
         XCTAssertTrue(media.contains("    private var recordings: [String: Recording] = [:]\n"))
@@ -400,6 +416,8 @@ final class HandoffSourceGuardTests: XCTestCase {
     func testEveryFirstOpenOfTheTranscriptStorePreparesItsProtection() throws {
         let handoff = try source("KeeperHandoff.swift")
         let open = section(handoff, from: "static func store(at directory: URL) throws -> TranscriptStore {", to: "\n    }\n")
+        XCTAssertLessThan(offset(of: "guard try RecordingTime.backfillComplete(in: root)", in: open),
+                          offset(of: "TranscriptStore(directory: directory", in: open))
         XCTAssertLessThan(offset(of: "try prepare(directory)", in: open), offset(of: "TranscriptStore(directory: directory", in: open))
         let prepare = section(handoff, from: "private static func prepare(_ directory: URL) throws {", to: "\n    }\n")
         XCTAssertTrue(prepare.contains("SyncJournalStore.prepare(directory, policy: IPhoneFilePolicy())"))

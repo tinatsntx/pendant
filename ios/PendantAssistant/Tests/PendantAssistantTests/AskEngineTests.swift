@@ -142,6 +142,24 @@ import Testing
     #expect(!found.notices.contains(.searchIncomplete))
 }
 
+@Test func askRefreshesStalePrivacyBeforeEachRetrievalAndStillHonorsPrivateMarks() async throws {
+    let world = AskWorld()
+    world.index.add(askID(10), day: "2026-11-29", ["The kite is blue."])
+    world.index.add(askID(11), day: "2026-11-29", ["Another kite is red."])
+    var engine = try world.engine(apple: [.finish], unavailable: "Unavailable")
+    let marks = world.marks
+    engine.refreshPrivacyIndex = {
+        marks.set([askID(11)])
+        marks.setUnavailable(nil)
+    }
+    for reason in ["Cold launch", "New sync"] {
+        marks.set([askID(10), askID(11)])
+        marks.setUnavailable(reason)
+        let answer = try #require(await collect(engine.ask("Which kite?")).turn?.answer)
+        #expect(answer.results.map(\.text) == ["The kite is blue."])
+    }
+}
+
 /// Marks that can't be judged now say why.
 @Test func marksThatCantBeCheckedSayWhy() async throws {
     let world = AskWorld()

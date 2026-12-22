@@ -31,9 +31,10 @@ struct KeeperAsk: Sendable {
         let index = KeeperPassageIndex(store: transcripts)
         let phrases = KeeperPhraseSearch(index: index)
         let history = AssistantStore(support: library.support)
-        let engine = AskEngine(retriever: PassageRetriever(index: index, marks: privacy.marks),
+        var engine = AskEngine(retriever: PassageRetriever(index: index, marks: privacy.marks),
                                model: OnDeviceAskModel(router: router), history: history,
                                phrases: phrases, importedHistory: KeeperHistoryAskSource())
+        engine.refreshPrivacyIndex = { await KeeperAutomation.todayPrivacyRefresh.run() }
         return KeeperAsk(engine: engine, stars: AskStars(history: history, index: index, marks: privacy.marks), history: history)
     }
 

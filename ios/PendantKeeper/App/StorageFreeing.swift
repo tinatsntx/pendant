@@ -142,7 +142,7 @@ struct KeeperArchiveBackupPolicy: KeeperFilePolicy {
     /// archive children. New raw/ledger files inherit eligibility from their parents.
     func migrateExistingArchive() throws {
         try apply()
-        for name in ["raw", "ledger", "offload-index"] {
+        for name in ["raw", "ledger", "offload-index", "clock-holds"] {
             let directory = support.appending(path: "Archive").appending(path: name)
             guard FileManager.default.fileExists(atPath: directory.path) else { continue }
             var failure: Error?
@@ -235,7 +235,7 @@ struct KeeperArchiveBackupPolicy: KeeperFilePolicy {
             let journal = archive.appending(path: "storage-freeing")
             try files.createDirectory(at: journal, withIntermediateDirectories: true)
             for child in try children(archive) {
-                let included = ["raw", "ledger", "offload-index"].contains(child.lastPathComponent)
+                let included = ["raw", "ledger", "offload-index", "clock-holds"].contains(child.lastPathComponent)
                 do {
                     guard try child.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink != true else {
                         throw CoreError.unsafePath

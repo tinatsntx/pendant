@@ -37,6 +37,7 @@ private final class PhoneRig {
     let connection = UUID()
     let newest: UInt32
     let policy: PhoneStoragePolicy
+    let pageTime: UInt64
     var elapsed: TimeInterval = 0
     var wallJump: TimeInterval = 0
     var request: UInt32 = 100
@@ -49,7 +50,8 @@ private final class PhoneRig {
     let ownsDirectory: Bool
 
     @MainActor init(directory explicit: URL? = nil, newest: UInt32 = 13, margin: UInt32 = 2, secondCopy: Bool = false,
-         omit: UInt32? = nil, load: Bool = false) throws {
+         omit: UInt32? = nil, load: Bool = false, pageTime: UInt64 = 1_750_000_000_000) throws {
+        self.pageTime = pageTime
         directory = explicit ?? FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         ownsDirectory = explicit == nil
         scope = try PageScope(device: "synthetic", session: 7, epoch: "keeper")
@@ -65,7 +67,7 @@ private final class PhoneRig {
             uptime: { [unowned self] in 1_000 + elapsed })
         if !load {
             for index in 10...newest where index != omit {
-                try archive.capture(storageBuffer: synthetic(index), scope: scope, index: index, day: "2026-12-02")
+                try archive.capture(storageBuffer: synthetic(index, timestamp: pageTime), scope: scope, index: index, day: "2026-12-02")
             }
         }
     }
@@ -88,7 +90,7 @@ private final class PhoneRig {
 
     func batch(oldest: UInt32 = 10, pages: [UInt32]? = nil) throws -> StorageFreeingBatch {
         var batch = StorageFreeingBatch(scope: scope, connection: connection)
-        for index in pages ?? Array(oldest...newest) { batch.receive(Wire.bytes(2, synthetic(index))) }
+        for index in pages ?? Array(oldest...newest) { batch.receive(Wire.bytes(2, synthetic(index, timestamp: pageTime))) }
         try batch.finish(status(oldest: oldest))
         return batch
     }
@@ -343,6 +345,18 @@ final class PhoneStorageTests: XCTestCase, @unchecked Sendable {
             } catch StorageFreeingError.evidence {}
             XCTAssertEqual(r.writes, 0, folder)
         }
+    }
+
+    func testEpochPageCannotShortenPhoneVerificationAge() async throws {
+        let r = try PhoneRig(pageTime: 1_000)
+        assertNilValue(try await r.coordinator.planAfterSync(r.batch(), supervisedTrial: true))
+        r.elapsed = 86_399
+        r.wallJump = 10 * 86_400
+        assertNilValue(try await r.coordinator.planAfterSync(r.batch(), supervisedTrial: true))
+        r.elapsed = 86_400
+        r.wallJump = 0
+        _ = try requiredPlan(try await r.coordinator.planAfterSync(r.batch(), supervisedTrial: true))
+        XCTAssertEqual(r.writes, 0)
     }
 
     func testAgeFloorMarginTrialCapAndLegacyReadback() async throws {

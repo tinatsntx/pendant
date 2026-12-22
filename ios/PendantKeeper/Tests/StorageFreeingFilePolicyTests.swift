@@ -77,7 +77,7 @@ final class StorageFreeingFilePolicyTests: XCTestCase {
         let archive = support.appending(path: "Archive")
         let flags = FlagFixture()
         let policy = KeeperArchiveBackupPolicy(support: support, documents: documents, flags: flags)
-        for name in ["raw", "ledger", "offload-index", "storage-freeing", "windows", "conflicts"] {
+        for name in ["raw", "ledger", "clock-holds", "offload-index", "storage-freeing", "windows", "conflicts"] {
             let dir = archive.appending(path: name)
             try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
             try flags.setExcluded(true, at: dir)
@@ -87,7 +87,8 @@ final class StorageFreeingFilePolicyTests: XCTestCase {
         let page = archive.appending(path: "raw/legacy.page")
         let segment = archive.appending(path: "ledger/legacy.jsonl")
         let receipt = archive.appending(path: "offload-index/legacy.json")
-        for file in [page, segment, receipt] {
+        let clock = archive.appending(path: "clock-holds/legacy")
+        for file in [page, segment, receipt, clock] {
             try Data([0]).write(to: file)
             try flags.setExcluded(true, at: file)
         }
@@ -105,9 +106,11 @@ final class StorageFreeingFilePolicyTests: XCTestCase {
         XCTAssertEqual(flags.value(page), false)
         XCTAssertEqual(flags.value(segment), false)
         XCTAssertEqual(flags.value(receipt), false)
+        XCTAssertEqual(flags.value(clock), false)
         // The real sync journal re-prepares this exact parent after every journal commit.
         try SyncJournalStore.prepare(support, policy: policy)
-        for path in [support, archive, archive.appending(path: "raw"), archive.appending(path: "ledger"), archive.appending(path: "offload-index")] {
+        for path in [support, archive, archive.appending(path: "raw"), archive.appending(path: "ledger"),
+                     archive.appending(path: "clock-holds"), archive.appending(path: "offload-index")] {
             XCTAssertEqual(flags.value(path), false, path.path)
         }
         for path in [archive.appending(path: "storage-freeing"), archive.appending(path: "conflicts"),

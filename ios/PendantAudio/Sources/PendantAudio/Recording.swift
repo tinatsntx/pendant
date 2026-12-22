@@ -10,6 +10,12 @@ public struct Recording: Identifiable, Sendable {
     public let scope: PageScope
     public var firstIndex: UInt32 { slices[0].entry.index }
     public var lastIndex: UInt32 { slices[slices.count - 1].entry.index }
+    /// Only trusted recordings belong on a calendar. For unknown dates the
+    /// playback clock is relative to zero and must never be displayed as a date.
+    public let hasTrustedDate: Bool
+    public var calendarStart: Date? { hasTrustedDate ? start : nil }
+    public static let unknownDateLabel = "Date unknown"
+
     /// Start time of the first included page, adjusted for a split within that page.
     public var start: Date { clock.start }
     /// Encoded audio duration, in seconds.
@@ -48,7 +54,8 @@ public struct Recording: Identifiable, Sendable {
     }
     package let playbackRevision: PlaybackRevision
 
-    init(scope: PageScope, issues: [RecordingIssue], archiveRoot: URL, slices: [PageSlice], clock: RecordingClock) {
+    init(scope: PageScope, issues: [RecordingIssue], archiveRoot: URL, slices: [PageSlice], clock: RecordingClock, hasTrustedDate: Bool) {
+        self.hasTrustedDate = hasTrustedDate
         self.scope = scope
         self.issues = issues
         self.archiveRoot = archiveRoot

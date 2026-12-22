@@ -93,7 +93,11 @@ private struct RecordingDetail: View {
                     Label(message, systemImage: "exclamationmark.triangle")
                 }
             } header: {
-                Text(recording.start, format: .dateTime.month().day().hour().minute().second())
+                if let start = recording.calendarStart {
+                    Text(start, format: .dateTime.month().day().hour().minute().second())
+                } else {
+                    Label(Recording.unknownDateLabel, systemImage: "lock")
+                }
             }
 
             if let supplement { supplement { playback.requestOffset($0) } }

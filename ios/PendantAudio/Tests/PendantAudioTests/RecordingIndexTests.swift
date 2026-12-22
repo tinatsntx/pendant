@@ -4,6 +4,64 @@ import PendantCore
 import XCTest
 
 final class RecordingIndexTests: XCTestCase {
+    func testUntrustedClockJumpSplitsCalendarAudioAndKeepsOriginalBytes() throws {
+        let rig = try SyntheticArchive()
+        defer { rig.close() }
+        let normal = SyntheticArchive.timestamp
+        let received = Date(timeIntervalSince1970: Double(normal) / 1_000)
+        let stamps: [UInt64?] = [normal, 1_000, nil, normal + 172_800_001, normal + 1_000]
+        var originals: [Data] = []
+        for (offset, stamp) in stamps.enumerated() {
+            let chunk = rig.message(2, rig.message(4, SyntheticArchive.packet) + rig.integer(11, 1))
+            let page = (stamp.map { rig.integer(1, $0) } ?? Data()) + rig.message(3, chunk)
+            let bytes = rig.integer(2, 7) + rig.integer(5, UInt64(offset + 1)) + rig.message(6, page)
+            originals.append(bytes)
+            try rig.archive.captureEntry(storageBuffer: bytes, scope: rig.scope, index: UInt32(offset + 1),
+                                         day: "2025-06-15", receivedAt: received)
+        }
+        let index = try RecordingIndex(archive: rig.archive, derivedRoot: rig.derivedRoot)
+        for _ in 0..<2 {
+            let scan = try index.refresh()
+            XCTAssertEqual(scan.recordings.compactMap(\.calendarStart).count, 2)
+            XCTAssertEqual(scan.recordings.filter { !$0.hasTrustedDate }.map(\.firstIndex).sorted(), [2, 3, 4])
+            XCTAssertEqual(scan.audioByDay["Date unknown"]?.audio, 3)
+            XCTAssertEqual(scan.audioByDay["2025-06-15"]?.audio, 2)
+            XCTAssertTrue(scan.issues.isEmpty)
+        }
+        for (offset, original) in originals.enumerated() {
+            let entry = try XCTUnwrap(rig.archive.committedEntry(scope: rig.scope, index: UInt32(offset + 1)))
+            XCTAssertEqual(try rig.archive.verifiedPrimary(entry), original)
+        }
+    }
+
+    func testLegacyArchivePublishesItsTrustedDateAndSplitsTheVetoedPageOnRelaunch() throws {
+        let rig = try SyntheticArchive()
+        defer { rig.close() }
+        let start = Date(timeIntervalSince1970: Double(SyntheticArchive.timestamp) / 1_000)
+        try rig.capture(1)
+        try rig.capture(2, offset: 1_000)
+        let root = rig.archive.root
+        rig.archive.close()
+        let files = FileManager.default
+        try files.removeItem(at: root.appending(path: "clock-holds"))
+        let scopes = try files.contentsOfDirectory(at: root.appending(path: "ledger/index"), includingPropertiesForKeys: nil)
+        let scope = try XCTUnwrap(scopes.first)
+        for page in [1, 2] {
+            try files.setAttributes([.modificationDate: start.addingTimeInterval(-48 * 3600)],
+                                    ofItemAtPath: scope.appending(path: "\(page).json").path)
+        }
+        for _ in 0..<2 {
+            let archive = try Archive(root: root, backupRoot: nil)
+            defer { archive.close() }
+            let index = try RecordingIndex(archive: archive, derivedRoot: rig.derivedRoot)
+            let snapshot = try index.refresh()
+            XCTAssertEqual(snapshot.recordings.compactMap(\.calendarStart), [start])
+            XCTAssertEqual(snapshot.recordings.filter { !$0.hasTrustedDate }.map(\.firstIndex), [2])
+            XCTAssertEqual(snapshot.audioByDay["2025-06-15"]?.audio, 1)
+            XCTAssertEqual(snapshot.audioByDay["Date unknown"]?.audio, 1)
+        }
+    }
+
     private func checkpointFiles(_ index: RecordingIndex) throws -> [URL] {
         let directory = try index.workingDirectory().appending(path: "page-index")
         return try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)

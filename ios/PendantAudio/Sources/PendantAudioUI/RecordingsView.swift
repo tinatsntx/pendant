@@ -155,12 +155,17 @@ private struct RecordingLibrary: View {
                                     }
                                     Text(clockTime(recording.duration)).monospacedDigit()
                                 } label: {
-                                    Text(recording.start, format: .dateTime.hour().minute().second())
+                                    if let start = recording.calendarStart {
+                                        Text(start, format: .dateTime.hour().minute().second())
+                                    } else {
+                                        Label("Private · Page \(recording.firstIndex)", systemImage: "lock")
+                                    }
                                 }
                             }
                         }
                     } header: {
-                        Text(day, format: .dateTime.weekday(.wide).month(.wide).day().year())
+                        if day == .distantPast { Text(Recording.unknownDateLabel) }
+                        else { Text(day, format: .dateTime.weekday(.wide).month(.wide).day().year()) }
                     }
                 }
             }
@@ -189,7 +194,9 @@ private struct RecordingLibrary: View {
     private func recordingsByDay(_ recordings: [Recording]) -> [Date: [Recording]] {
         var calendar = calendar
         calendar.timeZone = timeZone
-        return Dictionary(grouping: recordings, by: { calendar.startOfDay(for: $0.start) })
+        return Dictionary(grouping: recordings) { recording in
+            recording.calendarStart.map { calendar.startOfDay(for: $0) } ?? .distantPast
+        }
     }
 
     @MainActor
@@ -203,7 +210,7 @@ private struct RecordingCoverageRows: View {
     let days: [String: RecordingDayCoverage]
 
     var body: some View {
-        let recent = days.keys.sorted(by: >).prefix(2)
+        let recent = days.keys.filter { $0 != Recording.unknownDateLabel }.sorted(by: >).prefix(2)
         if let newest = recent.first, days[newest]?.missingAudioExplanation != nil {
             Section("Latest archive days") {
                 ForEach(Array(recent), id: \.self) { day in

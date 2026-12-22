@@ -118,12 +118,18 @@ private struct KeeperRootView: View {
     }
 
     @ViewBuilder private func tabContent(_ tab: KeeperTab) -> some View {
-        switch tab {
-        case .today: KeeperLibraryTab(section: .today)
-        case .ask: AskTab()
-        case .reminders: RemindersTab()
-        case .recordings: KeeperLibraryTab(section: .recordings)
-        case .pendant: PendantTab()
+        // Keep the Pendant controls available while the archive queue finishes
+        // receipt migration. Library tabs must never render a partial date scan.
+        if tab != .pendant && engine.archiveOpening && !engine.archiveReady {
+            ProgressView("Updating recordings")
+        } else {
+            switch tab {
+            case .today: KeeperLibraryTab(section: .today)
+            case .ask: AskTab()
+            case .reminders: RemindersTab()
+            case .recordings: KeeperLibraryTab(section: .recordings)
+            case .pendant: PendantTab()
+            }
         }
     }
 }
@@ -180,6 +186,7 @@ final class KeeperAppDelegate: NSObject, UIApplicationDelegate {
         // Phase 4b-1: recaps and scheduled prompts queue their next run through the one charging request.
         KeeperRecapsService.shared.queueCharging = { [services] earliest in await services.submitRecapChargingRequest(earliest: earliest) }
         // A Shortcut can run while Keeper is still opening its archive after a cold launch.
+        KeeperMedia.waitForArchiveUpdate = { [engine] in try await engine.waitForRecordingUpdate() }
         KeeperMedia.opener = { [automation, engine] in try await automation.openMedia(engine: engine) }
         if options?[.bluetoothCentrals] != nil { radio.openForRestoration() }
         engine.launch()
