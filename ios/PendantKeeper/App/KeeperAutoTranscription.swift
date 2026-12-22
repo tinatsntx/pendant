@@ -124,11 +124,11 @@ enum SpeechRunEnd: Equatable {
     enum Pause { case sync, busy, locked, archive, remaining, stopped }
     case finished, paused(Pause), expired, failed
 
-    /// How long a run may wait for a sync or another writer before it is paused. iOS ends a run that reports no
+    /// How long a run may wait for a sync or storage check before it is paused. iOS ends a run that reports no
     /// progress, and a download can take hours. A quick check that finds nothing new fits within this.
     static let grace: TimeInterval = 30
 
-    /// A run that saved nothing because its clips failed is a failure. After real progress, the clips that
+    /// A run that saved nothing and whose last pass had failing clips is a failure. After real progress, the clips that
     /// failed stay queued, and Today says some couldn't be transcribed.
     static func afterPass(drained: Bool, failed: Bool, saved: Int) -> Self {
         if drained { return .finished }
@@ -156,7 +156,7 @@ enum SpeechRunEnd: Equatable {
         let kept = " Saved transcripts are kept. Keeper continues automatically"
         switch self {
         case .finished: return nil
-        case .paused(.sync): return "Longer run paused for a sync." + kept + " when it finishes."
+        case .paused(.sync): return "Longer run paused while Keeper syncs or checks storage." + kept + " when that finishes."
         case .paused(.busy): return "Longer run paused because Keeper is already transcribing." + kept + "."
         case .paused(.locked): return "Longer run paused when your iPhone locked." + kept + " after unlock."
         case .paused(.archive): return "Longer run paused while the archive is unavailable." + kept + " when it reopens."
@@ -370,21 +370,12 @@ final class KeeperAutoTranscription {
     }
 
     /// The live pass and iOS background deliveries share one writer with the charging pass.
-    func runRecent(deadline: Date, expiration: ChargingExpiration?,
-                   extended: @escaping @MainActor () -> Bool,
+    func runRecent(deadline: Date, expiration: ChargingExpiration?, extended: Bool,
                    mayStartClip: @escaping @MainActor @Sendable () -> Bool,
                    didSaveClip: @escaping @MainActor @Sendable (Int) -> Void) async throws -> RecentSpeechPass {
         defer { expiration?.finishedReadingArchive() }
-        var waitedSince: Date?
         while running {
             guard Date() < deadline else { throw TranscriptionWorkError.deadlineReached }
-            // A longer run shows no progress while the charging pass holds the queue. It can begin during this
-            // wait, so its own limit counts from when it is first seen.
-            if extended() {
-                let since = waitedSince ?? Date()
-                waitedSince = since
-                if Date().timeIntervalSince(since) >= SpeechRunEnd.grace { throw TranscriptionWorkError.deadlineReached }
-            } else { waitedSince = nil }
             try await Task.sleep(for: .milliseconds(250))
         }
         try Task.checkCancellation()
@@ -402,7 +393,7 @@ final class KeeperAutoTranscription {
         var expired = false
         do {
             try await process(deadline: deadline, expiration: expiration, recentSince: since,
-                              olderLimit: extended() ? 200 : 24, mayStartClip: mayStartClip, didSaveClip: didSaveClip)
+                              olderLimit: extended ? 200 : 24, mayStartClip: mayStartClip, didSaveClip: didSaveClip)
         } catch TranscriptionWorkError.deadlineReached {
             expired = true
         }

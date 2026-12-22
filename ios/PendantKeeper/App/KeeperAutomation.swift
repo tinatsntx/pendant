@@ -216,7 +216,7 @@ final class KeeperAutomation {
                     guard ((active || catchUp.running) && recentRequested) ||
                             pass.continueNow(active: active, continued: catchUp.running, retried: retried) else {
                         if recentRequested { queueRecentWake() }
-                        catchUp.finish(.afterPass(drained: pass.drained && !recentRequested, failed: catchUp.sawFailure,
+                        catchUp.finish(.afterPass(drained: pass.drained && !recentRequested, failed: pass.failed,
                                                   saved: catchUp.savedCount))
                         break
                     }
@@ -339,28 +339,13 @@ final class KeeperAutomation {
         recentRunning = true
         recentStatus = "Transcribing on this iPhone…"
         let speechDeadline = deadline.addingTimeInterval(-45)
-        let pass: RecentSpeechPass
-        do {
-            pass = try await auto.runRecent(deadline: speechDeadline, expiration: expiration,
-                extended: { self.catchUp.running }, mayStartClip: { self.canReadRecent(engine) },
-                didSaveClip: { remaining in
-                    if UIApplication.shared.applicationState == .background { self.lastBackgroundSave = Date() }
-                    self.catchUp.saved(remaining: remaining)
-                    self.finishSpeechRefresh()
-                })
-        } catch {
-            // Either writer can serve a longer run, over several passes. Only the live one ends it on an error,
-            // so remember a failure met here. Waiting for a busy queue ends it from either.
-            if !Task.isCancelled, !(error is CancellationError) {
-                switch Self.runEnd(for: error) {
-                case .failed: catchUp.noteFailure()
-                case .paused(.busy): if catchUp.running { catchUp.finish(.paused(.busy)) }
-                default: break
-                }
-            }
-            throw error
-        }
-        if pass.failed { catchUp.noteFailure() }
+        let pass = try await auto.runRecent(deadline: speechDeadline, expiration: expiration,
+            extended: catchUp.running, mayStartClip: { self.canReadRecent(engine) },
+            didSaveClip: { remaining in
+                if UIApplication.shared.applicationState == .background { self.lastBackgroundSave = Date() }
+                self.catchUp.saved(remaining: remaining)
+                self.finishSpeechRefresh()
+            })
         try Task.checkCancellation()
         // Schedule before notes: iOS can expire this wake during either step.
         if pass.requestWake {
@@ -556,8 +541,6 @@ final class SpeechCatchUp {
     private var syncWait: Task<Void, Never>?
     private var initialCount = 0
     private(set) var savedCount = 0
-    /// A clip failed at some point in this run.
-    private(set) var sawFailure = false
     private(set) var notice: String?
     var starting: Bool { request != nil && task == nil }
     var running: Bool { task != nil }
@@ -602,7 +585,6 @@ final class SpeechCatchUp {
         request = token
         initialCount = queued
         savedCount = 0
-        sawFailure = false
         notice = nil
         let job = BGContinuedProcessingTaskRequest(identifier: identifier, title: "Transcribing recordings",
                                                    subtitle: "Newest first · \(queued) waiting")
@@ -629,8 +611,6 @@ final class SpeechCatchUp {
         job.progress.completedUnitCount = Int64(savedCount)
         job.updateTitle("Transcribing recordings", subtitle: "\(savedCount) saved · \(remaining) waiting")
     }
-
-    func noteFailure() { if running { sawFailure = true } }
 
     /// A short check keeps the run. A download pauses it before iOS ends it for standing still and shows it
     /// as failed. `stillWaiting` is asked once, at the end of the wait.
