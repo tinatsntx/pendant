@@ -15,7 +15,7 @@ There is one button, on the side, and one light.
 | Leave recovery mode (solid red light) | Hold for ten seconds or more, until the light goes out |
 | Factory reset | Press and release, then straight away press and hold until the purple light goes out |
 
-> **A factory reset deletes recordings you haven't synced.** It is also how the Pendant enters pairing mode. Don't use it to change phones; see [Moving to a new phone](#moving-to-a-new-phone).
+> **A factory reset deletes recordings you haven't synced.** It is also how the Pendant enters pairing mode. Don't use it to change phones; see [Moving to a new iPhone](#moving-to-a-new-iphone).
 
 | Light | Meaning |
 |---|---|
@@ -47,42 +47,13 @@ The Pendant stamps each page with its own clock. Limitful sets that clock every 
 
 A change in progress will have Keeper set the clock when it connects. Recordings with an impossible date will show as **Date unknown** and count as Private. Dates stamped before the clock was set may still be wrong. The [changelog](../CHANGELOG.md) will say when it ships.
 
-## Moving to a new phone
+## Moving to a new iPhone
 
-**Reported by the Limitful project on firmware 1.1.20; not yet tried with Keeper.**
+**Keeper doesn't support moving the Pendant to a new iPhone yet. Keep using the same iPhone.**
 
-The Pendant refuses a new phone while it remembers the old one. Limitful found a command over USB that makes it forget its pairings and keep its recordings. In their test, the 1,400 pages stored on it survived. They used a computer that had been paired before; a device that had never seen the Pendant was not tried.
+The [Limitful](https://github.com/andreibondarev/limitful/blob/56c4617/docs/pendant.md) project reports that typing `ble unpair` in the Pendant's USB console, on firmware 1.1.20, makes it forget paired phones while keeping its stored recordings. Keeper hasn't tested this, and nobody has verified that Keeper on a new iPhone can recover the recordings still on the Pendant. We will add a checked procedure here after testing it.
 
-**Before you connect the cable**, on the old phone:
-
-1. **Turn off Auto-free Pendant space** in **Pendant → Sync**, before the last sync. Don't use **Free space on Pendant** either.
-2. **Tap Sync now** until **Last sync** says **Complete** with no **Remaining** row. This covers only the latest sync. The page the Pendant is still recording isn't counted and stays on the Pendant.
-3. **Check for pages missing from earlier syncs.** After that sync, open **Pendant → Archive → Diagnostics** and tap **Export & share diagnostic report**. Open the saved file in **Files → On My iPhone → Pendant Keeper → Exports** and look under **Selected Pendant & Sync Journal**.
-   - If there is a line starting **Outstanding windows**, pages from an earlier sync are still missing. **Stop here and don't unpair.**
-   - Also stop if the report has a line starting **journalProblem** or **libraryProblem**, because the check can't be trusted then.
-   - With none of those lines, go on. Keep the report to yourself; it contains your Pendant's name and ID.
-4. **Look for skipped files.** If **Archive** shows **Review skipped files**, open it and note the counts. Don't clear them.
-5. **Tap Save backup to Files, copy the folder to a computer and check the copy**, following [Check a backup](guide.md#check-a-backup). Go on only if it says **PASS**, and keep that copy. PASS shows that the copy matches what Keeper exported, not that Keeper has every page. That is why step 3 matters.
-6. Keep Keeper and its recordings on the old phone.
-
-**Then change phones.** Stop if anything looks different from what is written here, and don't try other commands.
-
-1. **Connect the Pendant to a computer** with its USB cable.
-2. **Open a serial terminal** on the Pendant's port at 115200 baud. The prompt should be exactly `uart:~$`; log lines may scroll past it. If you don't see that prompt, unplug the Pendant and stop.
-3. **Type only this** and press Return:
-
-   ```
-   ble unpair
-   ```
-
-   > **Type nothing else.** The same prompt accepts commands that erase every recording.
-
-   The reply should be `Unpaired BLE devices`. If you see anything else, or nothing, unplug the Pendant and stop. Don't type it again.
-
-4. **On the old phone,** open **Settings → Bluetooth**, tap the **ⓘ** beside the Pendant and choose **Forget This Device**.
-5. **On the new phone,** turn Bluetooth off and on, open Keeper, go to **Pendant → Sync** and tap **Sync now**. Accept the pairing request if iOS shows one. If it won't pair, stop there. Your checked backup is safe, and the recordings should still be on the Pendant.
-
-Your archive does not move with the Pendant. What Keeper already copied stays on the old phone, so keep that phone, or a backup you have checked, until you are sure. The new phone may also download pages the old one already has.
+**Never use the erase or factory-reset commands.** They delete recordings.
 
 ## Battery reading
 

@@ -54,7 +54,7 @@ Worth doing later (all lower value):
 ## 3. Hardware and experiment lessons
 
 1. **A new host can pair without a factory reset.** On firmware 1.1.20, typing `ble unpair` into the Pendant's USB shell made it forget its paired devices, and its 1,400 stored pages survived. The parity plan (line 59) assumes a factory reset is needed, which may wipe unsynced recordings.
-   - **Your hardware check:** do a full Keeper sync and note the stored page count. Plug the Pendant into a computer and open a serial terminal at 115200. Type *only* `ble unpair` (the shell also offers erase commands) and wait for "Unpaired BLE devices". On the old iPhone, use Forget This Device; on the new one, toggle Bluetooth and open Keeper. Write down whether iOS shows a pairing prompt and which error appears first, then compare page counts. A host that had never seen the Pendant was not tested.
+   - **Hardware check:** not done with Keeper yet. It needs a reviewed procedure first. A host that had never seen the Pendant was not tested.
 2. **Keeper never sets the Pendant's clock** (setTime is on its refused list). Limitful sets it on every connect, and it rebuilds the time of pages recorded before the clock was set from the Pendant's uptime. Keeper uses the raw timestamp (`RecordingGroups.swift:55-57`). With the Limitless app gone, nothing resets the clock after a flat-battery reboot. Recordings could land in 1970: on the wrong day, and **outside a day's Private mark**.
    - **Your hardware check:** let the Pendant run flat, charge it, record before Keeper connects, then sync and look at the dates.
    - **Until then:** treat any recording dated before 2020 as Private and "date unknown". Check that the offload and freeing age rules never trust such dates.

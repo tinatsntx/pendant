@@ -69,6 +69,6 @@ These come from [Limitful's experiments page](https://github.com/andreibondarev/
 ### Can the Pendant change phones without being erased?
 
 - **Question:** Is a factory reset the only way to pair with a new device?
-- **Method:** Type `ble unpair` into the Pendant's USB console on firmware 1.1.20, then pair again.
+- **Method:** Limitful used the `ble unpair` command in the Pendant's USB console, on firmware 1.1.20, and paired again.
 - **Result:** It paired again and its 1,400 stored pages survived. A device that had never seen the Pendant was not tried.
-- **Decision:** Document it, marked as not yet tried with Keeper. See [moving to a new phone](pendant.md#moving-to-a-new-phone).
+- **Decision:** Keeper doesn't support changing phones yet, because we haven't tested this ourselves. See [moving to a new iPhone](pendant.md#moving-to-a-new-iphone).

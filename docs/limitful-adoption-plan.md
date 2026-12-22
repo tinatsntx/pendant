@@ -51,7 +51,7 @@ There are two lanes that barely share files. S is up to 1 week; M is 1–3 weeks
 | A1 | **Untrusted dates.** Pages dated before 2020, in the future or without a time show "Date unknown", count as Private, and never qualify for age-based freeing or offload | 1970, future and clock-jump fixtures stay protected; raw bytes unchanged | S–M | — |
 | A2 | **Set the clock** once per sync connection, after a valid status reply and before downloads start. Also ban writes to the firmware-update (SMP) and Nordic UART services | Fake radio sees exactly one msg 6 before START, none during cleanup or freeing; the source guard allows only that call | M | Claude Bluetooth review; first real sync confirms |
 | A3 | **Make backlog freeing / Auto-free wait and re-check.** Require a verified copy that is at least N hours old, and re-check its contents before freeing | A page verified 23 h ago is refused and one verified 25 h ago passes; a clock change can't shorten the wait; a damaged copy is refused | M | **Decision: N = 24 h, or shorter** (see below) |
-| A4 | **"Pendant forgot this iPhone" help.** CBError 14 and the pairing and encryption errors show steps and stop background retries; ordinary timeouts still retry. Write the USB move-to-a-new-phone guide | Simulated errors show the steps; timeouts unchanged | S | First real use confirms the codes |
+| A4 | **"Pendant forgot this iPhone" help.** CBError 14 and the pairing and encryption errors show steps and stop background retries; ordinary timeouts still retry. A guide to moving to a new iPhone waits until the move has been tested with Keeper | Simulated errors show the steps; timeouts unchanged | S | First real use confirms the codes |
 | A5 | **Pre-cloud hardening.** Treat Tailscale `fd7a:115c:a1e0::/48` as cloud; size Ollama from `num_ctx`, defaulting to 4,096 | Unit tests | S | — |
 | A6 | **New-phone duplicate check.** A new iPhone sees the Pendant under a different Bluetooth ID, so check that this doesn't cause duplicate downloads (Claude's inference) | Simulated device-ID change with the same pages adds nothing twice | S–M | Before the "move phones" guide is promoted |
 
@@ -123,7 +123,7 @@ The export-tool manual moves to `docs/export-tools.md`.
 
 **New docs:**
 - `docs/guide.md`, everyday use: Today, Ask, Reminders, Recordings, Private and Pause, languages, sync, troubleshooting. Taken out of the 9,000-word Keeper README.
-- `docs/pendant.md`: buttons and lights, about 38 h capacity, no off switch, clock, moving to a new phone over USB. The USB guide says "reported by Limitful on firmware 1.1.20", "sync first" and "type only `ble unpair`".
+- `docs/pendant.md`: buttons and lights, about 38 h capacity, no off switch, clock. It says that moving to a new iPhone isn't supported yet.
 - `docs/experiments.md`: question, method, result, decision, including negative results, with Limitful credited for its measurements.
 
 **`ios/PendantKeeper/README.md`** keeps the build, CI, diagnostics and recovery internals.

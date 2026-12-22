@@ -91,7 +91,7 @@ What Private does **not** do:
 
 Some details worth knowing:
 
-- After you turn Private on, Keeper tries to remove what it made from those words: conversation cards, to-do suggestions you haven't accepted or dismissed, recap text and the text of scheduled prompts. It usually does this soon afterwards, in the background, and doesn't tell you if it fails. An iPhone backup made before it finishes, or if it fails, may still contain some of that text.
+- After you turn Private on, Keeper tries to remove what it made from those words: conversation cards, to-do suggestions you haven't accepted or dismissed, recap text and the results of scheduled prompts. It usually does this soon afterwards, in the background, and doesn't tell you if it fails. An iPhone backup made before it finishes, or if it fails, may still contain some of that text.
 - A day's mark covers the hours that day had when you turned it on, so changing time zone does not uncover anything.
 - A transcript counts as Private if any part of its audio falls inside a marked day.
 - Turning a recording's mark off affects that recording only.

@@ -32,7 +32,7 @@ There is no Keeper account, no Keeper server and no analytics. Transcription, se
 | **Diagnostic report** | Available, but nothing goes until you tap | App and iOS version, iPhone model, the Pendant’s name and ID, sync times, errors, the names of some archive files, the folder paths of the archive and sync journal, and page counts for up to the 30 most recent days that have recordings. No audio, transcripts or notes. | A file in Files, then the app you pick; or this iPhone’s clipboard for 10 minutes | You tap export or copy in **Diagnostics** | No content, but the page counts can include Private days. |
 | **Copy the version line in About** | Available, but nothing goes until you tap | The app’s name, version, build and commit | This iPhone’s clipboard. If Handoff is on, your nearby Apple devices can paste it too. | You tap **Copy** in **About**, or copy the line by hand | Not involved |
 
-**Private protects words, not audio files.** It stops a recording's transcript from being handed over. It does not keep the raw audio out of an iPhone backup, a backup saved to Files, or a share you start yourself. After you mark something Private, Keeper also tries to remove what it made from those words: conversation cards, to-do suggestions you haven't decided on, recap text and the text of scheduled prompts. This usually happens soon afterwards, in the background; a backup made before it finishes, or if it fails, may still contain some of that text. Ask chats and to-dos you already accepted stay until you delete them, and nothing is removed from a backup that already exists.
+**Private protects words, not audio files.** It stops a recording's transcript from being handed over. It does not keep the raw audio out of an iPhone backup, a backup saved to Files, or a share you start yourself. After you mark something Private, Keeper also tries to remove what it made from those words: conversation cards, to-do suggestions you haven't decided on, recap text and the results of scheduled prompts. This usually happens soon afterwards, in the background; a backup made before it finishes, or if it fails, may still contain some of that text. Ask chats and to-dos you already accepted stay until you delete them, and nothing is removed from a backup that already exists.
 
 The code also has an option to move old recordings to iCloud Drive. It is not in the app you install from here.
 
@@ -58,7 +58,7 @@ Early, and built around one person's Pendant and iPhone.
 
 **Not yet verified:**
 
-- Pairing a Pendant that is new, or was last paired with a different phone, and [moving to a new iPhone](docs/pendant.md#moving-to-a-new-phone).
+- Pairing a Pendant that is new, or was last paired with a different phone, and moving to a new iPhone, which [isn't supported yet](docs/pendant.md#moving-to-a-new-iphone).
 - Any Pendant or firmware other than the one it was built on (firmware 1.1.20).
 - How often iOS really lets Keeper sync and transcribe overnight or while the phone is locked.
 - Restoring the archive from an iCloud device backup.
@@ -74,7 +74,7 @@ Early, and built around one person's Pendant and iPhone.
 ## More
 
 - [Using Pendant Keeper](docs/guide.md): every screen, and what to do when something goes wrong
-- [The Pendant](docs/pendant.md): button and lights, capacity, the clock, moving to a new phone
+- [The Pendant](docs/pendant.md): button and lights, capacity and the clock
 - [Experiments](docs/experiments.md): what was measured, including what did not work
 - [Export tools](docs/export-tools.md): save and check a Limitless export from a computer
 - [Roadmap](ROADMAP.md), [changelog](CHANGELOG.md) and [reporting a security problem](SECURITY.md)
