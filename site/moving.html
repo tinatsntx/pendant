@@ -1,0 +1,78 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src 'self'; style-src 'self'; font-src 'self'; base-uri 'none'; form-action 'none'">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <meta name="theme-color" content="#063F46">
+  <title>Moving from Limitless to Pendant Keeper</title>
+  <meta name="description" content="A checklist for moving from the Limitless app to Pendant Keeper without losing recordings.">
+  <link rel="icon" type="image/png" href="brand/pendant-keeper-app-icon.png">
+  <link rel="apple-touch-icon" href="brand/pendant-keeper-app-icon.png">
+  <link rel="stylesheet" href="css/site.css">
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+  <header class="top">
+    <a class="logo" href="index.html"><img src="brand/pendant-keeper-logo.svg" width="240" height="48" alt="Pendant Keeper, home"></a>
+    <nav aria-label="Main">
+      <ul>
+        <li><a href="index.html">Home</a></li>
+        <li><a href="install.html">Install</a></li>
+        <li><a href="privacy.html">Privacy</a></li>
+        <li><a href="moving.html" aria-current="page">Moving from Limitless</a></li>
+        <li><a href="lifelog.html">Lifelog viewer</a></li>
+      </ul>
+    </nav>
+  </header>
+  <main id="main">
+    <h1>Moving from Limitless</h1>
+    <p class="lead">A checklist for keeping your old conversations and everything still on the Pendant.</p>
+
+    <p class="warning"><strong>Don’t factory-reset the Pendant.</strong> A reset deletes every recording that hasn’t been synced, and putting it in pairing mode is a reset.</p>
+
+    <h2>1. Keep your Limitless export</h2>
+    <ul class="check">
+      <li>Find the export you downloaded from Limitless, if you made one, and leave it unopened and unchanged.</li>
+      <li>Keep a second copy on another drive.</li>
+      <li>Check both copies with <a href="https://github.com/tinatsntx/pendant/blob/main/docs/export-tools.md"><code>archive_verify.py</code></a>. It reads the files and changes nothing.</li>
+    </ul>
+    <p>Limitless’s service has <a href="https://github.com/andreibondarev/limitful">reportedly ended</a>, so an export you already have may be the only one you’ll get.</p>
+
+    <h2>2. Sync everything on the Pendant</h2>
+    <ul class="check">
+      <li><a href="install.html">Install Keeper</a> on the iPhone the Pendant is already paired with.</li>
+      <li>Close the Limitless app. Only one app can use the Pendant at a time.</li>
+      <li>If you’ve already used Keeper, check that <strong>Auto-free Pendant space</strong> (<strong>Pendant</strong>, then <strong>Sync</strong>) is off, and don’t use <strong>Free space on Pendant</strong>, until your checked backup is done.</li>
+      <li>Tap <strong>Sync now</strong> and repeat until it says <strong>Complete</strong>. The page the Pendant is still recording isn’t counted; Keeper picks it up in a later sync once the Pendant finishes it.</li>
+      <li>Play a few recordings to check the day and the sound.</li>
+    </ul>
+
+    <h2>3. Make a checked backup</h2>
+    <ul class="check">
+      <li>In Keeper, go to <strong>Pendant</strong>, then <strong>Archive</strong>, and tap <strong>Save backup to Files</strong>.</li>
+      <li>Copy the folder to a computer, then <a href="https://github.com/tinatsntx/pendant/blob/main/docs/guide.md#check-a-backup">check the copy</a>. Do this again now and then.</li>
+      <li>Decide whether Keeper should be in your iPhone backup. <a href="privacy.html">See what that includes.</a></li>
+    </ul>
+    <p>Freeing space on the Pendant, including Auto-free, isn’t part of moving. <a href="https://github.com/tinatsntx/pendant/blob/main/docs/guide.md#freeing-space-on-the-pendant">The guide explains it.</a></p>
+
+    <h2>4. Bring in your history</h2>
+    <p>Keeper can open an export made with our own tool, <a href="https://github.com/tinatsntx/pendant/blob/main/docs/export-tools.md"><code>api_export.py</code></a>. <strong>It can’t open the official Limitless export zip yet.</strong></p>
+    <ul class="check">
+      <li>Copy the export folder to the iPhone, or to a place the Files app can open.</li>
+      <li>In Keeper, go to <strong>Today</strong>, then <strong>History</strong>, and tap <strong>Import Export Folder…</strong></li>
+      <li>Choose the folder that contains <code>lifelogs</code> and <code>audio</code>.</li>
+      <li>Keep the original folder. Keeper marks the imported history to be left out of iPhone backups, but <strong>Ask chats that quote it are included</strong>.</li>
+    </ul>
+    <p>Keeper copies what it needs and leaves the folder as it was. You can then read, search and play your history, and Ask can quote it. It stays separate from new recordings, and importing again adds nothing twice.</p>
+
+    <p>Keep using the same iPhone. <a href="https://github.com/tinatsntx/pendant/blob/main/docs/pendant.md#moving-to-a-new-iphone">Keeper doesn’t support moving the Pendant to a new one yet.</a></p>
+  </main>
+  <footer>
+    <p>Not affiliated with Limitless.</p>
+    <p><a href="https://github.com/tinatsntx/pendant/blob/main/LICENSE">MIT licence</a> · <a href="https://github.com/tinatsntx/pendant">Source on GitHub</a> · <a href="https://github.com/tinatsntx/pendant/blob/main/SECURITY.md">Report a security problem</a></p>
+    <p>Built from commit <a href="https://github.com/tinatsntx/pendant/commit/@@COMMIT@@"><code>@@COMMIT_SHORT@@</code></a></p>
+  </footer>
+</body>
+</html>

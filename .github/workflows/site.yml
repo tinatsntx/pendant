@@ -1,0 +1,48 @@
+# Needs Settings → Pages → Source set to "GitHub Actions" in this repository; until then the deploy step fails.
+name: Website
+
+on:
+  push:
+    branches: [main]
+    paths: ['site/**', 'docs/brand/**', '.github/workflows/site.yml']
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency: pages
+
+jobs:
+  build:
+    # A manual run from another branch must not replace the public site.
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build the site
+        run: sh site/build.sh
+      - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
+        with:
+          path: _site
+
+  # Only this job can publish. It runs no code from the repository.
+  deploy:
+    if: github.ref == 'refs/heads/main'
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      # Fails early, with a clear message, if Pages is not set up.
+      - uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d # v6.0.0
+      - id: deployment
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
