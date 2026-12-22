@@ -110,14 +110,26 @@ public struct NetworkModelProvider: ModelProvider {
         }
     }
 
-    private func run(_ request: ModelRequest, setup: Bool, into pipe: EventPipe<ModelEvent>) async throws {
+    private func run(_ original: ModelRequest, setup: Bool, into pipe: EventPipe<ModelEvent>) async throws {
         let purpose: OutboundGate.Purpose = setup
-            ? .setup(background: request.background)
-            : .feature(request.feature, background: request.background, sources: request.sources)
+            ? .setup(background: original.background)
+            : .feature(original.feature, background: original.background, sources: original.sources)
         let transport = ProviderTransport(spec: spec, environment: environment)
-        var log = transport.entry(model: request.model, feature: setup ? "setup" : request.feature.rawValue,
-                                  purpose: setup ? .setup : .feature, background: request.background,
-                                  passageCount: request.passageCount)
+        var log = transport.entry(model: original.model, feature: setup ? "setup" : original.feature.rawValue,
+                                  purpose: setup ? .setup : .feature, background: original.background,
+                                  passageCount: original.passageCount)
+        let model = spec.model(original.model)
+        let request: ModelRequest
+        if spec.usesLocalContextBudget {
+            let context = model?.capabilities.contextTokens ?? ProviderSpec.defaultLocalContext
+            guard let fitted = Self.fit(original, context: context) else {
+                await transport.record(log, outcome: .failed(.contextTooLong, httpStatus: nil))
+                throw ModelError.contextTooLong
+            }
+            request = fitted
+        } else {
+            request = original
+        }
         // The body is built before the reservation, which is for exactly the output cap it sends.
         let wireRequest: WireRequest
         let headers = spec.headers
@@ -148,7 +160,6 @@ public struct NetworkModelProvider: ModelProvider {
             throw ModelError.notConfigured
         }
 
-        let model = spec.model(request.model)
         let budget = await environment.budget(spec.id)
         let reservation: UsageLedger.Reservation
         do {
@@ -240,6 +251,39 @@ public struct NetworkModelProvider: ModelProvider {
             AILog.notice(.transport, "request ended", .error(AILog.ErrorKind(mapped)), .status(lastStatus ?? 0))
             throw mapped
         }
+    }
+
+    /// Reserve space for output and the full system message. If necessary, drop history
+    /// first and then shorten the current user text from the front to keep the final question.
+    /// Requests with tool messages are sent whole or refused so their structure stays valid.
+    private static func fit(_ original: ModelRequest, context: Int) -> ModelRequest? {
+        let inputBudget = context - max(1, original.maxOutputTokens)
+        if UsageLedger.inputTokenCeiling(original) <= inputBudget { return original }
+        guard original.tools.isEmpty, let last = original.messages.last, last.role == .user,
+              original.messages.allSatisfy({ message in
+                  message.parts.allSatisfy { part in
+                      if case .text = part { return true }
+                      return false
+                  }
+              }) else { return nil }
+
+        var request = original
+        request.messages = [last]
+        if UsageLedger.inputTokenCeiling(request) <= inputBudget { return request }
+
+        request.messages = [.user("")]
+        let fixedInput = UsageLedger.inputTokenCeiling(request)
+        guard inputBudget > fixedInput else { return nil }
+        var remaining = inputBudget - fixedInput
+        let suffix = last.text.reversed().prefix { character in
+            let bytes = character.utf8.count
+            guard bytes <= remaining else { return false }
+            remaining -= bytes
+            return true
+        }
+        guard !suffix.isEmpty else { return nil }
+        request.messages = [.user(String(suffix.reversed()))]
+        return request
     }
 
     /// Parses the body as server-sent events and forwards model events as they arrive. The response

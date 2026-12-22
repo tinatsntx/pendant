@@ -258,6 +258,40 @@ private func text(_ events: [ModelEvent]) -> String {
         #expect(await rig.ledger.spending(provider: "mac") == 0)
     }
 
+    @Test func macPromptTruncationKeepsTheFullSystemGuardBeforeUserText() async throws {
+        let host = uniqueHost("local")
+        let rig = Rig(host: host, replies: [.sse(try fixture("openai-text.sse"))])
+        let user = #"{"schema":1,"providers":[{"id":"mac","baseURL":"http://\#(host):11434/v1"}]}"#
+        let catalog = try ModelCatalog.resolveShippedDefaults(user: Data(user.utf8), discovered: [
+            "mac": [ModelEntry(id: "chat-model")]
+        ])
+        let spec = try #require(catalog.provider("mac"))
+        var original = askRequest(model: "chat-model")
+        let question = "What happened in the synthetic recording?"
+        let userText = String(repeating: "🪁", count: 2_000) + "\n" + question
+        original.messages = [.user("old question"), .assistant("old answer"), .user(userText)]
+
+        let (_, error) = await drain(rig.provider(spec).send(original))
+        #expect(error == nil)
+        let sent = try #require(rig.server.requests.first?.json)
+        let messages = try #require(sent["messages"]?.arrayValue)
+        #expect(messages.count == 2)
+        #expect(messages.first?["role"] == .string("system"))
+        #expect(messages.first?["content"] == .string(markerSystem))
+        #expect(messages.last?["role"] == .string("user"))
+        let sentText = try #require(messages.last?["content"]?.stringValue)
+        #expect(sentText.count < userText.count)
+        #expect(userText.hasSuffix(sentText))
+        #expect(sentText.hasSuffix(question))
+
+        var fitted = original
+        fitted.messages = [.user(sentText)]
+        let inputTokens = UsageLedger.inputTokenCeiling(fitted)
+        let outputTokens = try #require(sent["max_tokens"]?.intValue)
+        #expect(outputTokens == original.maxOutputTokens)
+        #expect(inputTokens + outputTokens <= 4_096)
+    }
+
     @Test func aStreamThatStopsWithoutDoneOrFinishIsInvalid() async throws {
         let host = uniqueHost("local")
         let rig = Rig(host: host, replies: [.sse(try fixture("openai-truncated.sse"))])

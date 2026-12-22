@@ -92,11 +92,31 @@ import Testing
     #expect(mac.model("llama")?.capabilities.contextTokens == 64_000)
     // The owner's file wins over a live list, and a discovered model without a size gets a safe default.
     #expect(mac.model("mistral")?.capabilities.contextTokens == 12_000)
-    #expect(try catalog(defaults, discovered: discovered).provider("mac")?.model("mistral")?.capabilities.contextTokens == 8_192)
+    #expect(try catalog(defaults, discovered: discovered).provider("mac")?.model("mistral")?.capabilities.contextTokens == 4_096)
     #expect(merged.provider("cloud")?.model("sneaky") == nil)
     // A route may name a model the live list has not delivered yet.
     let pending = try catalog(defaults, user: #"{ "schema": 1, "routes": { "ask": ["mac/not-yet-listed"] } }"#)
     #expect(pending.userLayer == .applied)
+}
+
+@Test func contextFallbackAppliesToLocalCompatibleModelsAndTheMacOverTailscale() throws {
+    let user = #"""
+        {"schema":1,"providers":[
+          {"id":"mac","baseURL":"http://[fd7a:115c:a1e0::1]:11434/v1"},
+          {"id":"lan","name":"LAN","kind":"openai-chat-completions","baseURL":"http://192.168.0.50/v1",
+           "models":[{"id":"default"},{"id":"configured","context":8192}]}
+        ]}
+        """#
+    let catalog = try ModelCatalog.resolveShippedDefaults(user: Data(user.utf8), discovered: [
+        "mac": [ModelEntry(id: "discovered")],
+        "openai": [ModelEntry(id: "discovered")]
+    ])
+    #expect(catalog.userLayer == .applied)
+    #expect(catalog.provider("mac")?.locality == .cloud)
+    #expect(catalog.provider("mac")?.model("discovered")?.capabilities.contextTokens == 4_096)
+    #expect(catalog.provider("lan")?.model("default")?.capabilities.contextTokens == 4_096)
+    #expect(catalog.provider("lan")?.model("configured")?.capabilities.contextTokens == 8_192)
+    #expect(catalog.provider("openai")?.model("discovered")?.capabilities.contextTokens == 8_192)
 }
 
 @Test(arguments: [
@@ -151,6 +171,9 @@ func anInvalidUserFileIsReportedAndTheDefaultsStay(user: String, expected: Strin
         ("172.32.0.1", .cloud), ("192.168.0.10", .homeNetwork), ("169.254.1.1", .homeNetwork), ("127.0.0.1", .homeNetwork),
         ("100.64.0.1", .cloud), ("8.8.8.8", .cloud), ("010.0.0.1", .cloud), ("10.0.0.256", .cloud),
         ("::1", .homeNetwork), ("fe80::1", .homeNetwork), ("fd12:3456::1", .homeNetwork), ("fc00::1", .homeNetwork),
+        ("FD7A:115C:A1E0::1", .cloud), ("fd7a:115c:a1e0::", .cloud),
+        ("fd7a:115c:a1e0:ffff:ffff:ffff:ffff:ffff", .cloud),
+        ("fd7a:115c:a1df:ffff:ffff:ffff:ffff:ffff", .homeNetwork), ("fd7a:115c:a1e1::", .homeNetwork),
         ("fd::1", .cloud), ("2001:db8::1", .cloud), ("::ffff:192.168.1.1", .homeNetwork), ("::ffff:8.8.8.8", .cloud),
         ("mac", .cloud), ("api.example.invalid", .cloud), ("local.example.invalid", .cloud),
     ]

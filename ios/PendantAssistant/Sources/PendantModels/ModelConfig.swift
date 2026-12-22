@@ -144,6 +144,10 @@ public enum OutputCapField {
 // MARK: - Resolved catalog
 
 public struct ProviderSpec: Sendable, Equatable, Identifiable {
+    // The model list can give a context size. Ollama's /api/show would require another
+    // outbound path, so use this fallback when the catalog has no size for a local model.
+    package static let defaultLocalContext = 4_096
+
     public var id: String
     public var kind: String
     public var name: String
@@ -175,6 +179,10 @@ public struct ProviderSpec: Sendable, Equatable, Identifiable {
     }
 
     public func model(_ id: String) -> ModelSpec? { models.first { $0.id == id } }
+
+    package var usesLocalContextBudget: Bool {
+        kind == ProviderKind.openAIChatCompletions && (id == "mac" || locality == .homeNetwork)
+    }
 }
 
 public struct ModelSpec: Sendable, Equatable, Identifiable {
@@ -543,10 +551,14 @@ enum ConfigRules {
         }
         let discover = entry.discoverModels ?? false
         let jsonLimit = ProviderKind.jsonLimit[kind]
-        var models: [ModelSpec] = []
+        let auth = entry.auth.flatMap(AuthScheme.init(rawValue:)) ?? .none
+        var spec = ProviderSpec(id: entry.id, kind: kind, name: name, baseURL: url, auth: onDevice ? .none : auth,
+                                headers: entry.headers ?? [:], maxTokensField: entry.maxTokensField, discoverModels: discover,
+                                parameters: entry.parameters ?? [:], monthlyBudgetUSD: entry.monthlyBudgetUSD, models: [],
+                                locality: onDevice ? .onDevice : HostLocality.classify(url))
+        let fallbackContext = spec.usesLocalContextBudget ? ProviderSpec.defaultLocalContext : (discover ? discoveredContext : nil)
         for model in entry.models ?? [] where model.enabled != false {
-            // Only a discovered model may omit its context; every file entry was checked for one below.
-            guard let context = model.context ?? (discover ? discoveredContext : nil) else {
+            guard let context = model.context ?? fallbackContext else {
                 error("Model \"\(entry.id)/\(model.id)\" needs a context size.")
                 continue
             }
@@ -562,13 +574,9 @@ enum ConfigRules {
                 maxOutputTokens: min(model.maxOutput ?? defaultMaxOutput, context))
             // On-device models cost nothing, whatever the config says.
             let price = onDevice ? nil : model.price ?? entry.price
-            models.append(ModelSpec(id: model.id, name: model.name ?? model.id, capabilities: capabilities,
-                                    price: price, parameters: (entry.parameters ?? [:]).merging(model.parameters ?? [:]) { $1 }))
+            spec.models.append(ModelSpec(id: model.id, name: model.name ?? model.id, capabilities: capabilities,
+                                         price: price, parameters: (entry.parameters ?? [:]).merging(model.parameters ?? [:]) { $1 }))
         }
-        let auth = entry.auth.flatMap(AuthScheme.init(rawValue:)) ?? .none
-        return ProviderSpec(id: entry.id, kind: kind, name: name, baseURL: url, auth: onDevice ? .none : auth,
-                            headers: entry.headers ?? [:], maxTokensField: entry.maxTokensField, discoverModels: discover,
-                            parameters: entry.parameters ?? [:], monthlyBudgetUSD: entry.monthlyBudgetUSD, models: models,
-                            locality: onDevice ? .onDevice : HostLocality.classify(url))
+        return spec
     }
 }
