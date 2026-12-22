@@ -38,7 +38,7 @@ Days follow when the words were spoken, not when they were synced. Two lines at 
 
 Keeper writes summaries with Apple's on-device model when the phone has it. Otherwise it picks sentences from the transcript. Check either against the recording before relying on it.
 
-**Catching up on a long queue.** Keeper transcribes the newest audio first, and works through older recordings while the iPhone charges. On iOS 26, **Start a longer run (optional)** asks iOS for more background time. Wait for it to start before you switch apps. It can pause when the phone locks.
+**Catching up on a long queue.** Keeper transcribes the newest audio first, and works through older recordings while the iPhone charges. On iOS 26, **Start a longer run (optional)** asks iOS for more background time. Wait for it to start before you switch apps. It can't start during a sync, and it can pause for one or when the phone locks. Keeper carries on later by itself. If iOS shows **Task failed**, saved transcripts are still kept.
 
 **TV mode** (iOS 26) tells Keeper you are watching something, so it is less likely to suggest to-dos or draft meeting notes from the dialogue. It ends after four hours. The TV mode screen also shows how to have Shortcuts switch it when an app such as Netflix opens and closes. Audio and transcripts are kept either way. A real conversation during a show can be missed as a suggestion.
 

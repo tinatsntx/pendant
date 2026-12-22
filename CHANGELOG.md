@@ -2,6 +2,10 @@
 
 What changed in Pendant Keeper, newest first, by the day it reached `main`. Numbers are pull requests. To see which build you have, open **Pendant → Archive → About**; the commit there tells you what it includes.
 
+## 2026-12-22
+
+- A longer transcription run pauses for a sync or a locked phone instead of showing as failed, and Keeper continues it later. ([#95](https://github.com/tinatsntx/pendant/pull/95))
+
 ## 2026-12-21
 
 - Auto-free no longer gets stuck on an interrupted write when an identical checked copy exists, or on a status page that was fully copied. ([#94](https://github.com/tinatsntx/pendant/pull/94))
